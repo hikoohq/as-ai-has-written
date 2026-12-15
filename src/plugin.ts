@@ -7,7 +7,8 @@ import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
 import { groupImageScope, imageReadInput, imageUploadInput, readImage, uploadImage, type AttachmentScope } from './attachments.js';
 import { AskUserCoordinator, askUserInputs } from './ask-user.js';
-import { GROUP_TOOLS, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS } from './contract.js';
+import { GROUP_TOOLS, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS,
+  setupWorkspaceSchema, workspaceInspectTargetsSchema, type WorkspaceCleanupSummary, type WorkspaceInspectTargetsResult } from './contract.js';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
 import { createStoreQueue, GroupStore, hasGroupSecretary, id, text } from './store.js';
 import { getGroupUsage } from './group-usage.js';
@@ -67,20 +68,11 @@ const hostMcpCatalog: HostMcpCatalog = {
 };
 
 const workspaceInput = z.object({ workspaceId: hikooIdSchema });
-const workspaceQuickCreateInput = z.strictObject({
-  id: hikooIdSchema.optional(),
-  name: nonEmptyStringSchema,
-  rootPath: z.string().optional(),
-  repos: z.array(z.strictObject({
-    id: hikooIdSchema,
-    path: nonEmptyStringSchema,
-    defaultBranch: nonEmptyStringSchema.optional(),
-  })).optional(),
-  tags: z.array(z.string()).max(32).optional(),
-});
+const workspaceQuickCreateInput = setupWorkspaceSchema.extend({ rootPath: z.string().optional() });
 const workspaceSetArchivedInput = z.strictObject({
   workspaceId: hikooIdSchema,
   archived: z.boolean(),
+  stopActive: z.boolean().optional(),
 });
 const memberInput = z.object({ workspaceId: hikooIdSchema, memberId: hikooIdSchema });
 const fallbackApplyInput = memberInput.extend({ identityId: hikooIdSchema.optional() });
@@ -208,16 +200,43 @@ export const createAsAiHasWrittenPlugin = (
     },
   );
   const hasActiveSessions = async (workspaceId: string) => {
-    const active = await context.host.callCapability<unknown[]>('harness.runtime', 'sessions.activeInWorkspace', { workspaceId }).catch(() => []);
-    return Array.isArray(active) && active.length > 0;
+    const active = await members.call<unknown[]>('sessions.activeInWorkspace',
+      { workspaceId, includePending: true });
+    if (!Array.isArray(active)) throw failedPrecondition('未能确认工作区的活动会话。');
+    return active.length > 0;
   };
   const reclaimWorkspaceServices = (workspaceId: string) => members.workspaceServices.reclaim(workspaceId);
+  const prepareWorkspaceArchive = async (workspaceId: string, stopActive = false) => {
+    const { root } = await store.location(workspaceId);
+    const project = await store.workspaceGroup(workspaceId);
+    if (!stopActive) {
+      await store.requireWorkspaceArchivable(workspaceId, root, hasActiveSessions);
+      if (project?.group.members.some(member => members.isChanging(workspaceId, member.id)))
+        throw failedPrecondition('工作区的成员会话正在变更，请先停止后再归档。', { code: 'WORKSPACE_ACTIVE_SESSIONS' });
+    } else if (project) {
+      const ids = new Set(await members.liveMemberIds(workspaceId, project.group, (_, error) => { throw error; }));
+      for (const member of project.group.members) {
+        if (members.isChanging(workspaceId, member.id)) ids.add(member.id);
+      }
+      for (const memberId of ids) await members.stop({ workspaceId, memberId }, { quotaFallback: true });
+    }
+    await relay.stopWorkspace(workspaceId, stopActive);
+    if (project) await members.cancelWorkspaceDirectQueues(workspaceId, project.group.members.map(member => member.id));
+    await store.requireWorkspaceArchivable(workspaceId, root, hasActiveSessions);
+    await members.workspaceServices.reclaim(workspaceId, true);
+  };
   const listPrefs = new ListPrefsStore(store, context.dataDir, async (workspaceId, archived) => {
     groupList = undefined;
     await idleWatch.notifyActivity(workspaceId);
     await patrol.onGroupChanged(workspaceId);
     if (!archived) delivery.kick(workspaceId);
-  }, hasActiveSessions, reclaimWorkspaceServices);
+  }, hasActiveSessions, async (workspaceId, stopActive) => {
+    try { await prepareWorkspaceArchive(workspaceId, stopActive); }
+    catch (error) {
+      if (!isVortexError(error) || error.details?.code !== 'WORKSPACE_NOT_FOUND') throw error;
+      await members.workspaceServices.reclaim(workspaceId, true);
+    }
+  });
   store.setArchiveSyncHandler(async (workspaceId, archived) => {
     await listPrefs.syncGroupArchived(workspaceId, archived, false);
   });
@@ -250,7 +269,7 @@ export const createAsAiHasWrittenPlugin = (
     rotating: (workspaceId, memberId) => delivery.isRotating(workspaceId, memberId),
     fallbackBeforeStart: (workspaceId, memberId) => delivery.reconcileFallback(workspaceId, memberId, 'start'),
     kick: (workspaceId, memberId) => delivery.kick(workspaceId, memberId),
-  }, context.logger);
+  }, context.logger, context.dataDir || undefined);
   const relay = new RelayService(members, liveTurns, askUser, context.logger, ({ workspaceId, threadId }, catalogChanged) => {
     if (catalogChanged) groupList = undefined;
     kit.events.emit('changed', { workspaceId, threadId, relayChanged: true });
@@ -283,11 +302,11 @@ export const createAsAiHasWrittenPlugin = (
     groupList = undefined;
     members.invalidateWorktrees();
     const data = payload as { workspaceId?: string; workspaceChanged?: boolean; tagsChanged?: boolean; archived?: boolean;
-      groupSynced?: boolean; removed?: boolean; filesChanged?: boolean } | undefined;
+      groupSynced?: boolean; removed?: boolean; filesChanged?: boolean; servicesStopped?: boolean } | undefined;
     if (!data?.filesChanged || data.workspaceChanged || data.tagsChanged || data.archived !== undefined || data.groupSynced || data.removed)
       store.invalidateGroupBindings();
     if (!data) return;
-    if (typeof data.workspaceId === 'string' && (data.archived === true || data.removed === true))
+    if (typeof data.workspaceId === 'string' && (data.removed === true || (data.archived === true && !data.servicesStopped)))
       void reclaimWorkspaceServices(data.workspaceId);
     if (typeof data.workspaceId === 'string' && data.removed === true) {
       const wsId = data.workspaceId;
@@ -608,6 +627,10 @@ export const createAsAiHasWrittenPlugin = (
         return { ...result, workspaces, groups, idleAlerts, ...summaries, adapterCapabilities, relayThreads, listPrefs: prefs };
       },
     }),
+    'workspaces.inspectTargets': ownUi({
+      input: workspaceInspectTargetsSchema,
+      handler: input => library<WorkspaceInspectTargetsResult>('workspaces.inspectTargets', input),
+    }),
     'workspaces.quickCreate': ownUi({
       input: workspaceQuickCreateInput,
       handler: async p => {
@@ -622,19 +645,23 @@ export const createAsAiHasWrittenPlugin = (
     'workspaceFiles.reveal': ownUi({ handler: workspaceFiles('reveal') }),
     'workspaceFiles.cleanupSummary': ownUi({
       input: workspaceInput.strict(),
-      handler: async input => {
-        const { workspaceId, totalBytes, totalBytesPartial, recommendedReclaimBytes, groupCompleted, archived } =
-          await library<{ workspaceId: string; totalBytes: number; totalBytesPartial?: boolean; recommendedReclaimBytes: number;
-            groupCompleted: boolean; archived: boolean }>('workspaces.cleanup.inspect', input);
-        return { workspaceId, totalBytes, totalBytesPartial, recommendedReclaimBytes, groupCompleted, archived };
+      handler: async (input): Promise<WorkspaceCleanupSummary> => {
+        const { workspaceId, totalBytes, totalBytesPartial, recommendedReclaimBytes, groupCompleted, archived,
+          ownership = 'unknown', hikooManagedReclaimBytes = 0 } =
+          await library<WorkspaceCleanupSummary>('workspaces.cleanup.inspect', input);
+        return { workspaceId, totalBytes, totalBytesPartial, recommendedReclaimBytes, ownership, hikooManagedReclaimBytes, groupCompleted, archived };
       },
     }),
-    'workspaces.setArchived': ownUi({
+    'workspaces.setArchived': rpcMethod({
+      access: { kind: 'plugin', allowPlugins: ['hikoo.library-of-ai'], allowOwnUi: true },
+      capability: 'groups', forbiddenMessage: GROUP_FORBIDDEN,
       input: workspaceSetArchivedInput,
-      handler: async ({ workspaceId, archived }) => {
+      handler: async ({ workspaceId, archived, stopActive }) => {
         groupList = undefined;
-        const result = await store.setWorkspaceArchived(workspaceId, archived, { hasActiveSessions });
-        if (archived) await reclaimWorkspaceServices(workspaceId);
+        const result = await store.withArchiving(archived ? [workspaceId] : [], async () => {
+          if (archived) await prepareWorkspaceArchive(workspaceId, stopActive);
+          return store.setWorkspaceArchived(workspaceId, archived, { hasActiveSessions });
+        });
         if (result.hasGroup) {
           await idleWatch.notifyActivity(workspaceId);
           await patrol.onGroupChanged(workspaceId);
@@ -1014,11 +1041,7 @@ export const createAsAiHasWrittenPlugin = (
     'listPrefs.setMany': ownUi({ input: listPrefsSetManyInput, handler: ({ items }) => listPrefs.setMany(items) }),
     'listPrefs.archiveCompleted': ownUi({
       input: z.strictObject({}),
-      handler: async () => {
-        const result = await listPrefs.archiveCompleted();
-        await Promise.all(result.archived.map(({ key }) => reclaimWorkspaceServices(key.slice('group:'.length))));
-        return result;
-      },
+      handler: () => listPrefs.archiveCompleted(),
     }),
     'groups.setLifecycle': ownUi({
       input: workspaceInput.extend({ lifecycle: z.enum(['active', 'paused', 'completed']) }),

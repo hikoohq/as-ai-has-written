@@ -23,7 +23,7 @@ import { INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_QUESTION_TOOL_RULE } from './rul
 import { RelayStore, type RelayThreadState } from './relay-store.js';
 import { removeWorkspaceWorktree } from './worktree-fallback.js';
 import { identityKey, threadKey,
-  type RelayCheckpoint, type RelayCommandReceipt, type RelayIdentityOverride, type RelayInput, type RelayParticipantSession, type RelayScope, type RelaySession,
+  type RelayCheckpoint, type RelayCommandReceipt, type RelayEvent, type RelayIdentityOverride, type RelayInput, type RelayParticipantSession, type RelayScope, type RelaySession,
   type RelaySyncMode, type RelayThreadDetailResponse, type RelayThreadMeta,
   type RelayThreadRef, type RelayThreadSummary } from './relay-types.js';
 
@@ -38,16 +38,22 @@ interface Turn extends RelayScope {
   meta: RelayThreadMeta;
   ref: CoreIdentityRef;
   previousSeq: number;
+  anchorSeq: number;
   text: string;
   attachments?: ChatImageAttachment[];
   startedAt: string;
+  opening?: Promise<void>;
+  closeOnArchive?: true;
+  pendingSessionId?: string;
   session?: RelaySession;
   identity?: CoreIdentityItem;
   appliedOverride?: RelayIdentityOverride;
   context?: { text: string; syncMode: RelaySyncMode; syncedDeltaCount?: number; images: HarnessImageAttachment[] };
   summarizingFrom?: string;
   abortSummary?: () => void;
+  stopInFlight?: Promise<void>;
   sent?: true;
+  delivery?: Promise<HarnessTurnResult>;
   stopping?: boolean;
   finishing?: true;
 }
@@ -89,15 +95,14 @@ function setIdentityOverride(meta: RelayThreadMeta, key: string, override?: Rela
   }
 }
 
-function updateIdentityOverride(meta: RelayThreadMeta, ref: CoreIdentityRef, { model, reasoningEffort, contextWindowTokens }: OverridePatch,
+function validateIdentityOverride(previous: RelayIdentityOverride | undefined, { model, reasoningEffort, contextWindowTokens }: OverridePatch,
   capabilities?: HarnessCapabilities) {
-  const key = identityKey(ref), previous = meta.identityOverrides?.[key];
   const next = normalizeOverride({
     model: model === undefined ? previous?.model : model,
     reasoningEffort: reasoningEffort === undefined ? previous?.reasoningEffort : reasoningEffort,
     contextWindowTokens: contextWindowTokens === undefined ? previous?.contextWindowTokens : contextWindowTokens,
   });
-  if (sameOverride(previous, next)) return false;
+  if (sameOverride(previous, next)) return previous;
   const supported = supportedOverride(next, capabilities);
   if (next?.model !== previous?.model && next?.model !== supported?.model)
     throw notSupported('当前引擎不支持临时覆写模型。');
@@ -105,6 +110,13 @@ function updateIdentityOverride(meta: RelayThreadMeta, ref: CoreIdentityRef, { m
     throw notSupported('当前引擎不支持所选的思考程度。');
   if (next?.contextWindowTokens !== previous?.contextWindowTokens && next?.contextWindowTokens !== supported?.contextWindowTokens)
     throw notSupported('当前引擎不支持临时覆写上下文窗口。');
+  return next;
+}
+
+function updateIdentityOverride(meta: RelayThreadMeta, ref: CoreIdentityRef, patch: OverridePatch, capabilities?: HarnessCapabilities) {
+  const key = identityKey(ref), previous = meta.identityOverrides?.[key];
+  const next = validateIdentityOverride(previous, patch, capabilities);
+  if (sameOverride(previous, next)) return false;
   setIdentityOverride(meta, key, next);
   return true;
 }
@@ -265,7 +277,9 @@ export class RelayService {
     const { workspace, root } = await this.location(p.workspaceId);
     const scope = { workspaceId: p.workspaceId, threadId: p.threadId, root };
     const { meta, events, subagents } = await this.disk.withThread(scope, async () => {
-      const { meta, paths, subagents } = await this.disk.load(scope);
+      const state = await this.disk.load(scope);
+      if (!workspace.archived) await this.startQueuedTurn(scope, state).catch(error => this.log(error));
+      const { meta, paths, subagents } = state;
       const events = await this.disk.events(paths, p.limit ?? 500);
       return { meta, events, subagents };
     });
@@ -277,17 +291,22 @@ export class RelayService {
     const tui = this.tui.status(key);
     const participant = ref && meta.participantSessions[identityKey(ref)];
     const tuiHistory = this.histories.get(key)?.get(participant?.recordId);
-    const identity = ref ? await this.identities().then(items => this.identity(items, ref)).catch(() => undefined) : undefined;
-    const status = command ? command.status : session
-      && await this.members.call<HarnessSessionStatus>('harness.status', { sessionId: session.id }).catch(() => undefined);
-    const nativeCommands = await this.members.privateCommands.snapshot(session?.targetId ?? identity?.targetId, root, status,
-      resolveSessionRoute(identity).mode === 'native').catch(() => undefined);
+    const [identity, status, adapters] = await Promise.all([
+      ref ? this.identities().then(items => this.identity(items, ref)).catch(() => undefined) : undefined,
+      command ? command.status : session &&
+        this.members.call<HarnessSessionStatus>('harness.status', { sessionId: session.id }).catch(() => undefined),
+      ref ? this.members.adapters().catch(() => undefined) : undefined,
+    ]);
+    const targetId = session?.targetId ?? identity?.targetId;
+    const nativeCommands = targetId && !adapters ? undefined :
+      await this.members.privateCommands.snapshot(targetId, root, status,
+        resolveSessionRoute(identity).mode === 'native', adapters).catch(() => undefined);
     return { meta, workspaceName: workspace.name, workspaceRootPath: root,
       events, subagents, activeSessionId,
       ...(summarizingFrom && { summarizingFrom }),
       ...(tui && { tui }), ...(tuiHistory && { tuiHistory }), ...(status?.metrics && { activeMetrics: status.metrics }),
       ...(nativeCommands && { nativeCommands }),
-      liveTurn: this.live.snapshot(activeSessionId).liveTurn };
+      liveTurn: this.live.snapshot(activeSessionId, turn && { messageId: turn.id, seq: turn.anchorSeq }).liveTurn };
   }
 
   async updatePolicy(p: RelayInput<'updatePolicy'>) {
@@ -297,7 +316,7 @@ export class RelayService {
       const key = threadKey(scope);
       this.requireNoCommand(key);
       if (this.takeovers.has(key)) throw busy('请先退出接力 TUI。');
-      const active = meta.status === 'active' || this.activeTurns.has(key);
+      const active = meta.status === 'active' || this.activeTurns.has(key) || Boolean(meta.queuedUserSeqs?.length);
       if (p.currentIdentityRef && active)
         throw busy('请先结束当前接力回合。');
       const selected = p.currentIdentityRef && await this.requireInteractiveBinding(p.currentIdentityRef);
@@ -416,34 +435,37 @@ export class RelayService {
     const scope = await this.scope(p), { root } = scope, key = threadKey(scope);
     const command = privateSendCommand(p.text ?? '', p.commandMode);
     const submission = await this.disk.withThread(scope, async () => {
+      this.members.store.requireGroupAvailable(scope.workspaceId);
+      if ((await this.members.store.location(scope.workspaceId)).workspace.archived) throw failedPrecondition('请先恢复已归档的工作区。');
       this.requireNoCommand(key);
       const state = await this.disk.load(scope), { meta } = state;
-      if (this.disposed || meta.status !== 'idle' || this.activeTurns.has(key) || this.takeovers.has(key))
+      if (this.disposed || meta.status === 'archived' || this.takeovers.has(key))
         throw failedPrecondition('当前接力线程无法开始新回合。');
+      if (command && (meta.status !== 'idle' || this.activeTurns.has(key) || meta.queuedUserSeqs?.length))
+        throw busy('请先结束当前接力回合。');
       const ref = p.identityRef ?? meta.currentIdentityRef;
       if (!ref) throw failedPrecondition('请先为接力选择一个身份。');
       const { capabilities } = await this.requireInteractiveBinding(ref);
-      const turnId = randomUUID(), previousSeq = meta.lastSeq;
+      this.members.store.requireGroupAvailable(scope.workspaceId);
+      const turnId = randomUUID();
       if (command) {
         if (command.name === 'handoff') this.members.privateCommands.select(command, 'relay',
           { mode: p.commandMode, quotes: p.quotes, attachments: p.attachments });
         this.commandThreads.set(key, { id: turnId, ...(command.name === 'handoff' && { cancellation: new AbortController() }) });
         return { command, meta, ref, turnId };
       }
-      updateIdentityOverride(meta, ref, p, capabilities);
+      const override = validateIdentityOverride(meta.identityOverrides?.[identityKey(ref)], p, capabilities);
       const { quotes } = p;
       const attachments = await bindChatImages(this.members.host, { root, parent: state.paths.dir }, p.attachments);
+      this.members.store.requireGroupAvailable(scope.workspaceId);
       const { text, ...flags } = chatBody(p.text, quotes, attachments?.length);
-      Object.assign(meta, { status: 'active', activeTurnId: turnId, currentIdentityRef: ref });
-      const { ts: startedAt } = await this.disk.append(state, {
-        type: 'user', text, targetIdentityRef: ref, ...flags, ...(quotes && { quotes }), ...(attachments && { attachments }),
+      const user = await this.disk.append(state, {
+        type: 'user', messageId: turnId, text, targetIdentityRef: ref, ...flags, ...(quotes && { quotes }), ...(attachments && { attachments }),
+        queued: { ...(override && { override }), ...(p.commandMode === 'text' && { literalText: true }) },
       });
-      const turn: Turn = { ...scope, id: turnId, meta, ref, previousSeq,
-        text: composePromptWithQuotes(p.commandMode === 'text' ? plainCommandText(text) : text, quotes, flags.xQuoteOnly), attachments, startedAt };
-      this.activeTurns.set(key, turn);
-      void this.execute(turn).catch(error => this.log(error));
-      this.changed(scope);
-      return { accepted: true, turnId, meta };
+      const started = await this.startQueuedTurn(scope, state, user).catch(error => this.log(error));
+      if (started !== turnId) this.changed(scope);
+      return { accepted: true, turnId, meta: state.meta, ...(started !== turnId && { queued: true as const }) };
     });
     if (!submission.command) return submission;
     try {
@@ -452,6 +474,42 @@ export class RelayService {
       if (this.commandThreads.get(key)?.id === submission.turnId) this.commandThreads.delete(key);
       if (!this.disposed) this.changed(scope);
     }
+  }
+
+  private async startQueuedTurn(scope: RelayScope, state: RelayThreadState, submitted?: RelayEvent) {
+    const { meta } = state, key = threadKey(scope);
+    const [seq, ...remaining] = meta.queuedUserSeqs ?? [];
+    const blocked = () => this.disposed || this.members.store.isArchiving(scope.workspaceId) || this.members.store.isDeleting(scope.workspaceId);
+    if (seq === undefined || blocked() || meta.status !== 'idle' || this.activeTurns.has(key) ||
+        this.commandThreads.has(key) || this.takeovers.has(key)) return;
+    if ((await this.members.store.location(scope.workspaceId)).workspace.archived) return;
+    const user = submitted?.seq === seq ? submitted : await this.disk.eventAt(state.paths, seq);
+    if (user?.type !== 'user' || !user.messageId || !user.targetIdentityRef || !user.queued)
+      throw failedPrecondition('接力队列无法读回对应的用户消息。');
+    if (blocked()) return;
+    const { messageId: id, targetIdentityRef: ref, ts: startedAt, queued, text, quotes, xQuoteOnly, attachments } = user;
+    const nextMeta = { ...meta, status: 'active' as const, activeTurnId: id, currentIdentityRef: ref,
+      ...(meta.identityOverrides && { identityOverrides: { ...meta.identityOverrides } }) };
+    if (remaining.length) nextMeta.queuedUserSeqs = remaining;
+    else delete nextMeta.queuedUserSeqs;
+    setIdentityOverride(nextMeta, identityKey(ref), queued.override);
+    const turn: Turn = { ...scope, id, meta: nextMeta, ref, previousSeq: meta.lastSeq, anchorSeq: seq,
+      text: composePromptWithQuotes(queued.literalText ? plainCommandText(text) : text, quotes, xQuoteOnly), attachments, startedAt };
+    await this.disk.saveMeta({ ...state, meta: nextMeta });
+    if (blocked()) {
+      await this.disk.saveMeta(state);
+      return;
+    }
+    state.meta = nextMeta;
+    this.activeTurns.set(key, turn);
+    void this.execute(turn).catch(error => this.log(error));
+    this.changed(scope);
+    return id;
+  }
+
+  private async cancelQueuedTurns(state: RelayThreadState) {
+    for (const seq of state.meta.queuedUserSeqs ?? [])
+      await this.disk.append(state, { type: 'error', message: '已取消排队中的接力消息。', cancelledUserSeq: seq });
   }
 
   private requireNoCommand(key: string) {
@@ -726,9 +784,9 @@ export class RelayService {
     return this.members.host.callCapability('hikoo.core', 'locations.openDesktop', { ...ref, cwd: scope.root });
   }
 
-  private async identities() {
+  private async identities({ includeSystemPrompt = false } = {}) {
     return (await this.members.host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list',
-      { includeDefault: true, includeSystemPrompt: true }, { pluginId: 'vortex.core' })).identities;
+      { includeDefault: true, includeSystemPrompt }, { pluginId: 'vortex.core' })).identities;
   }
   private identity(items: CoreIdentityItem[], ref: CoreIdentityRef) {
     const item = items.find(item => identityKey(item.ref) === identityKey(ref));
@@ -737,7 +795,7 @@ export class RelayService {
   }
 
   private async resolveBinding(ref: CoreIdentityRef) {
-    const [items, adapters] = await Promise.all([this.identities(), this.members.adapters()]);
+    const [items, adapters] = await Promise.all([this.identities({ includeSystemPrompt: true }), this.members.adapters()]);
     const identity = this.identity(items, ref);
     const capabilities = adapters.find(adapter => adapter.targetId === identity.targetId)?.capabilities;
     return { items, identity, adapters, capabilities };
@@ -821,12 +879,17 @@ export class RelayService {
     const desired = supportedOverride(turn.meta.identityOverrides?.[identityId], capabilities);
     const overrideChanged = (participant && !sameOverride(participant.appliedOverride, desired)) ||
       (held?.identityKey === identityId && !sameOverride(held.appliedOverride, desired));
-    const coveredSeq = held && held.identityKey !== identityId && outgoing?.recordId === held.session.recordId
-      ? outgoing.lastSyncedSeq : undefined;
     const { paths } = await this.disk.load(turn);
     const events = await this.disk.events(paths);
+    let coveredSeq: number | undefined;
+    if (held && held.identityKey !== identityId && outgoing?.recordId === held.session.recordId) {
+      const userCursor = outgoing.lastSyncedUserSeq ?? outgoing.lastSyncedSeq;
+      const unseen = events.find(event => event.type === 'user' && event.seq > userCursor);
+      coveredSeq = Math.min(outgoing.lastSyncedSeq, unseen ? unseen.seq - 1 : Infinity);
+    }
     if (turn.stopping) return;
-    const route = { events, previousSeq, participant, checkpoint, coveredSeq, overrideChanged };
+    const beforeUserSeq = turn.anchorSeq;
+    const route = { events, previousSeq, beforeUserSeq, participant, checkpoint, coveredSeq, overrideChanged };
     let plan = planRelaySync(route);
     let session: RelaySession | undefined, nextCheckpoint: RelayCheckpoint | undefined;
     try {
@@ -861,7 +924,7 @@ export class RelayService {
       const syncedDeltaCount = plan.syncMode === 'delta' ? plan.events.length : undefined;
       const body = plan.syncMode === 'reuse' ? '' : plan.syncMode === 'delta'
         ? await buildRelayContext(area, plan.events, { delta: true })
-        : await buildRelayContext(area, events, { previousSeq, checkpoint: nextCheckpoint ?? checkpoint });
+        : await buildRelayContext(area, events, { previousSeq, beforeUserSeq, checkpoint: nextCheckpoint ?? checkpoint });
       const header = syncedDeltaCount ? '自你上次发言以来的增量上下文（共 ' + syncedDeltaCount + ' 条）' : '工作区多身份接力 · 历史上下文';
       const text = body ? [header, body, '本轮用户指令', instruction].join('\n\n') : instruction;
       await this.disk.withThread(turn, async () => {
@@ -876,7 +939,7 @@ export class RelayService {
         if (nextCheckpoint || (from && identityKey(from) !== identityId)) {
           if (nextCheckpoint) state.meta.checkpoint = nextCheckpoint;
           await this.disk.append(state, { type: 'handoff', fromIdentityRef: from, fromDisplayName: name,
-            toIdentityRef: turn.ref, toDisplayName: identity.name, syncMode, syncedDeltaCount,
+            toIdentityRef: turn.ref, toDisplayName: identity.name, syncMode, syncedDeltaCount, anchorSeq: turn.anchorSeq,
             ...(nextCheckpoint && { source: nextCheckpoint.source, throughSeq: nextCheckpoint.throughSeq, summary: nextCheckpoint.summary }),
           }, nextCheckpoint?.createdAt);
         }
@@ -889,19 +952,29 @@ export class RelayService {
         this.changed(turn);
       });
     } finally {
-      if (session && turn.session !== session && held?.session !== session) void this.retireSession(session.id);
+      if (session && turn.session !== session && held?.session !== session) {
+        if (turn.closeOnArchive) turn.pendingSessionId = session.id;
+        else void this.retireSession(session.id);
+      }
     }
   }
 
   private async execute(turn: Turn) {
     try {
-      await this.open(turn);
+      turn.opening = this.open(turn);
+      try { await turn.opening; }
+      finally { delete turn.opening; }
       if (turn.stopping || !turn.session || !turn.context) return;
+      if (this.members.store.isArchiving(turn.workspaceId)) {
+        await this.stopTurn(turn, 'session_stopped', true);
+        return;
+      }
       turn.sent = true;
-      const result = await this.members.call<HarnessTurnResult>('harness.send', {
+      turn.delivery = this.members.call<HarnessTurnResult>('harness.send', {
         sessionId: turn.session.id, messageId: turn.id, text: turn.context.text,
         ...(turn.context.images.length && { attachments: turn.context.images }),
       });
+      const result = await turn.delivery;
       if (result.complete || !result.accepted || result.error) await this.finish(turn, result);
     } catch (error) { await this.finish(turn, undefined, error); }
   }
@@ -922,12 +995,12 @@ export class RelayService {
         const { appliedOverride } = turn;
         meta.participantSessions[identityId] = { identityRef: turn.ref, recordId: session.recordId,
           nativeSessionId: result.nativeSessionId ?? session.status?.nativeSessionId ?? session.nativeSessionId ?? null,
-          targetId: session.targetId, sessionId: session.id, lastSyncedSeq: meta.lastSeq + 1, updatedAt: stamp(),
+          targetId: session.targetId, sessionId: session.id, lastSyncedSeq: meta.lastSeq + 1, lastSyncedUserSeq: turn.anchorSeq, updatedAt: stamp(),
           ...(appliedOverride && { appliedOverride }),
           lastContextPercent: result.metrics?.contextPercent ?? (syncMode === 'reuse' || syncMode === 'delta'
             ? meta.participantSessions[identityId]?.lastContextPercent : undefined) };
         await this.disk.append(state, { type: 'assistant', identityRef: turn.ref, displayName: turn.identity.name, targetId: session.targetId,
-          ...reply, model: reply.model ?? appliedOverride?.model ?? turn.identity.model, syncMode, syncedDeltaCount });
+          ...reply, model: reply.model ?? appliedOverride?.model ?? turn.identity.model, syncMode, syncedDeltaCount, anchorSeq: turn.anchorSeq });
       } else {
         if (turn.sent) delete meta.participantSessions[identityId];
         const held = this.sessions.get(key);
@@ -946,6 +1019,7 @@ export class RelayService {
       }
       this.activeTurns.delete(key);
       this.changed(turn);
+      if (!turn.stopping) await this.startQueuedTurn(turn, state).catch(error => this.log(error));
     });
   }
 
@@ -997,22 +1071,71 @@ export class RelayService {
     this.live.clear(sessionId);
   }
 
-  private async stopTurn(turn: Turn, reason: AskUserCancelReason = 'turn_interrupted') {
-    turn.stopping = true;
-    this.askUser.cancelScope(askScope(turn), reason);
-    turn.abortSummary?.();
-    await this.finish(turn);
+  private stopTurn(turn: Turn, reason: AskUserCancelReason = 'turn_interrupted', close = false) {
+    if (turn.stopInFlight) return turn.stopInFlight;
+    const stop = async () => {
+      turn.stopping = true;
+      if (close) turn.closeOnArchive = true;
+      this.askUser.cancelScope(askScope(turn), reason);
+      turn.abortSummary?.();
+      if (close) {
+        await turn.opening?.catch(() => undefined);
+        if (turn.pendingSessionId) {
+          await this.closeSession(turn.pendingSessionId);
+          delete turn.pendingSessionId;
+        }
+        await this.closeHeld(threadKey(turn), reason);
+      }
+      await this.finish(turn);
+    };
+    return turn.stopInFlight = stop().finally(() => { delete turn.stopInFlight; });
+  }
+
+  async stopWorkspace(workspaceId: string, stopActive = true) {
+    const { root } = await this.location(workspaceId);
+    // Let submissions already inside their thread queue publish the turn before enumerating.
+    for (const threadId of await this.disk.threadIds(root)) {
+      await this.disk.withThread({ root, workspaceId, threadId }, async () => undefined);
+    }
+    const prefix = workspaceId + '/';
+    if (!stopActive && ([...this.activeTurns.keys(), ...this.commandThreads.keys()].some(key => key.startsWith(prefix)) ||
+        this.tui.listActive().some(({ key }) => key.startsWith(prefix))))
+      throw failedPrecondition('工作区仍有活跃的多身份接力，请先停止后再归档。', { code: 'RELAY_ACTIVE' });
+    for (const threadId of await this.disk.threadIds(root)) {
+      const scope = { root, workspaceId, threadId };
+      await this.disk.withThread(scope, async () => this.cancelQueuedTurns(await this.disk.load(scope)));
+    }
+    for (const [key, command] of this.commandThreads) {
+      if (!key.startsWith(prefix)) continue;
+      if (!command.cancellation) throw busy('接力线程正在执行命令，请结束后再归档。');
+      command.cancellation.abort();
+    }
+    for (const { key } of this.tui.listActive()) if (key.startsWith(prefix)) await this.tui.onMemberStop(key);
+    for (const turn of this.activeTurns.values()) if (turn.workspaceId === workspaceId) await this.stopTurn(turn, 'session_stopped', true);
+    for (const key of this.sessions.keys()) if (key.startsWith(prefix)) await this.closeHeld(key);
   }
 
   async stop(p: RelayInput<'stop'>) {
-    const key = threadKey(p), turn = this.activeTurns.get(key), command = this.commandThreads.get(key);
+    const scope = await this.scope(p), key = threadKey(scope);
+    const { turn, cancelled } = await this.disk.withThread(scope, async () => {
+      const state = await this.disk.load(scope);
+      const cancelled = Boolean(state.meta.queuedUserSeqs?.length);
+      if (cancelled) {
+        await this.cancelQueuedTurns(state);
+        this.changed(scope);
+      }
+      const turn = this.activeTurns.get(key);
+      if (turn) turn.stopping = true;
+      return { turn, cancelled };
+    });
+    const command = this.commandThreads.get(key);
     if (turn) await this.stopTurn(turn);
     else if (command?.cancellation) {
       delete command.summarizingFrom;
       command.cancellation.abort();
       return { stopped: true };
-    } else await this.disk.load(await this.scope(p));
-    return { stopped: !!turn };
+    }
+    return { stopped: !!turn || cancelled };
   }
 
   onSessionEvent({ sessionId, event }: { sessionId?: string; event?: HarnessTurnEvent }) {
@@ -1044,10 +1167,13 @@ export class RelayService {
     }
     const turn = [...this.activeTurns.values()].find(turn => turn.session?.id === sessionId);
     if (!turn || turn.stopping) return;
-    if (event.type === 'turn-completed' && event.result.messageId === turn.id)
-      void this.finish(turn, event.result).catch(error => this.log(error));
-    if (event.type === 'session-closed' || (event.type === 'turn-failed' && event.messageId === turn.id))
-      void this.finish(turn, undefined, new Error(event.type === 'session-closed' ? event.reason : event.error)).catch(error => this.log(error));
+    if (event.type === 'session-closed') {
+      void this.finish(turn, undefined, new Error(event.reason)).catch(error => this.log(error));
+    } else if (event.type === 'turn-completed' && event.result.messageId === turn.id) {
+      void Promise.resolve(turn.delivery).catch(() => undefined).then(() => this.finish(turn, event.result)).catch(error => this.log(error));
+    } else if (event.type === 'turn-failed' && event.messageId === turn.id) {
+      void Promise.resolve(turn.delivery).catch(() => undefined).then(() => this.finish(turn, undefined, new Error(event.error))).catch(error => this.log(error));
+    }
   }
 
   async dispose() {

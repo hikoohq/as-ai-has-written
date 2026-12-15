@@ -20,7 +20,7 @@ const storedPrefs = z.object({
 export type ListPrefs = { pinned: string[]; archived: string[] };
 
 export const listPrefsSetInput = z.strictObject({
-  key: listKey, pinned: z.boolean().optional(), archived: z.boolean().optional(),
+  key: listKey, pinned: z.boolean().optional(), archived: z.boolean().optional(), stopActive: z.boolean().optional(),
 }).refine(({ pinned, archived }) => pinned !== undefined || archived !== undefined, 'Set pinned or archived.');
 export const listPrefsSetManyInput = z.strictObject({ items: z.array(listPrefsSetInput).min(1) })
   .refine(({ items }) => new Set(items.map(({ key }) => key)).size === items.length, 'List preference keys must be unique.');
@@ -34,7 +34,7 @@ export class ListPrefsStore {
     dataDir: string,
     private readonly onGroupArchiveSynced?: (workspaceId: string, archived: boolean) => Promise<void> | void,
     private readonly hasActiveSessions?: (workspaceId: string) => Promise<boolean>,
-    private readonly reclaimServices?: (workspaceId: string) => Promise<void>,
+    private readonly prepareWorkspaceArchive?: (workspaceId: string, stopActive?: boolean) => Promise<void>,
   ) {
     this.file = join(dataDir || join(store.home, 'data', PLUGIN_ID), 'list-prefs.json');
   }
@@ -86,44 +86,57 @@ export class ListPrefsStore {
     if (location) await this.store.requireWorkspaceArchivable(workspaceId, location.root, this.hasActiveSessions);
   }
 
-  archiveCompleted() {
-    return this.store.queue.run(async () => {
+  private async prepareArchive(workspaceId: string, stopActive?: boolean) {
+    if (!this.prepareWorkspaceArchive) return this.requireArchivable(workspaceId);
+    await this.prepareWorkspaceArchive(workspaceId, stopActive);
+  }
+
+  async archiveCompleted() {
+    const pending = await this.store.queue.run(async () => {
       const { groups } = await this.store.listGroupRows();
-      const result = await this.fileQueue.run(async () => {
-        const prefs = await this.readUnlocked();
-        const pinned = new Set(prefs.pinned), archivedKeys = new Set(prefs.archived);
-        const archived = [];
-        for (const { workspaceId, lifecycle } of groups) {
-          const key = 'group:' + workspaceId;
-          if (lifecycle !== 'completed' || archivedKeys.has(key)) continue;
-          archivedKeys.add(key);
-          archived.push({ key, workspaceId, wasPinned: pinned.delete(key) });
-        }
-        for (const { workspaceId } of archived) await this.requireArchivable(workspaceId);
-        const saved = archived.length
-          ? await this.saveUnlocked({ pinned: [...pinned], archived: [...archivedKeys] }, true)
-          : prefs;
-        return { prefs: saved, archived };
+      const prefs = await this.read();
+      return groups.filter(row => row.lifecycle === 'completed' && !prefs.archived.includes('group:' + row.workspaceId))
+        .map(row => row.workspaceId);
+    });
+    return this.store.withArchiving(pending, async () => {
+      const { groups } = await this.store.listGroupRows();
+      const ready = groups.filter(row => row.lifecycle === 'completed' && pending.includes(row.workspaceId)).map(row => row.workspaceId);
+      for (const workspaceId of ready) await this.prepareArchive(workspaceId);
+      return this.store.queue.run(async () => {
+        for (const workspaceId of ready) await this.requireArchivable(workspaceId);
+        const result = await this.fileQueue.run(async () => {
+          const prefs = await this.readUnlocked();
+          const pinned = new Set(prefs.pinned), archivedKeys = new Set(prefs.archived);
+          const archived = ready.flatMap(workspaceId => {
+            const key = 'group:' + workspaceId;
+            if (archivedKeys.has(key)) return [];
+            archivedKeys.add(key);
+            return [{ workspaceId, key, wasPinned: pinned.delete(key) }];
+          });
+          const saved = archived.length ? await this.saveUnlocked({ pinned: [...pinned], archived: [...archivedKeys] }, true) : prefs;
+          return { prefs: saved, archived };
+        });
+        for (const { workspaceId } of result.archived) await this.store.syncGroupArchivedFromListPrefs(workspaceId, true);
+        return { prefs: result.prefs, archived: result.archived.map(({ key, wasPinned }) => ({ key, wasPinned })) };
       });
-      for (const item of result.archived) {
-        await this.store.syncGroupArchivedFromListPrefs(item.workspaceId, true);
-      }
-      return {
-        prefs: result.prefs,
-        archived: result.archived.map(({ key, wasPinned }) => ({ key, wasPinned })),
-      };
     });
   }
 
   async setMany(items: z.output<typeof listPrefsSetManyInput>['items']) {
     if (items.some(({ pinned, archived }) => pinned && archived))
       throw invalidArgument('A list item cannot be pinned and archived.');
-    const archiveIds = items.filter(({ key, archived }) => archived === true && key.startsWith('group:'))
-      .map(({ key }) => key.slice('group:'.length));
+    const archives = items.filter(({ key, archived }) => archived === true && key.startsWith('group:'))
+      .map(({ key, stopActive }) => ({ workspaceId: key.slice('group:'.length), stopActive }));
+    return this.store.withArchiving(archives.map(({ workspaceId }) => workspaceId), async () => {
+      for (const { workspaceId, stopActive } of archives) await this.prepareArchive(workspaceId, stopActive);
+      return this.saveItems(items, archives);
+    });
+  }
+
+  private async saveItems(items: z.output<typeof listPrefsSetManyInput>['items'], archives: Array<{ workspaceId: string }>) {
     const synced: Array<{ workspaceId: string; archived: boolean }> = [];
-    let prefsSaved = false;
     const saved = await this.store.queue.run(async () => {
-      for (const workspaceId of archiveIds) await this.requireArchivable(workspaceId);
+      for (const { workspaceId } of archives) await this.requireArchivable(workspaceId);
       const prefs = await this.fileQueue.run(async () => {
         const current = await this.readUnlocked();
         const pinnedKeys = new Set(current.pinned), archivedKeys = new Set(current.archived);
@@ -135,7 +148,6 @@ export class ListPrefsStore {
         }
         return this.saveUnlocked({ pinned: [...pinnedKeys], archived: [...archivedKeys] }, true);
       });
-      prefsSaved = true;
       for (const { key, archived } of items) {
         if (typeof archived !== 'boolean' || !key.startsWith('group:')) continue;
         const workspaceId = key.slice('group:'.length);
@@ -143,8 +155,6 @@ export class ListPrefsStore {
         if (res.synced) synced.push({ workspaceId, archived });
       }
       return prefs;
-    }).finally(async () => {
-      if (prefsSaved) await Promise.all(archiveIds.map(workspaceId => this.reclaimServices?.(workspaceId)));
     });
     for (const item of synced) {
       await this.onGroupArchiveSynced?.(item.workspaceId, item.archived);

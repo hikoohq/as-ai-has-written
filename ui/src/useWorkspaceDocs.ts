@@ -12,6 +12,7 @@ export function useWorkspaceDocs(workspaceId: string, docsSignal: number) {
   const [readingError, setReadingError] = useState<string | null>(null);
 
   const wsSeqRef = useRef(0);
+  const lastDocsSignal = useRef(docsSignal);
   const docReadSeqRef = useRef(0);
   const readingNameRef = useRef<string | null>(null);
   readingNameRef.current = readingName;
@@ -91,7 +92,8 @@ export function useWorkspaceDocs(workspaceId: string, docsSignal: number) {
   }, [workspaceId, loadDocs]);
 
   useEffect(() => {
-    if (docsSignal === 0) return;
+    if (lastDocsSignal.current === docsSignal) return;
+    lastDocsSignal.current = docsSignal;
     void loadDocs();
     if (readingNameRef.current) readDoc(readingNameRef.current);
   }, [docsSignal, loadDocs, readDoc]);

@@ -86,14 +86,16 @@ export class WorkspaceServices {
     }
   }
 
-  reclaim(workspaceId: string) {
-    const existing = this.stops.get(workspaceId);
-    if (existing) return existing;
-    const inFlightStart = this.autoStarts.get(workspaceId)?.inFlightStart;
-    this.autoStarts.delete(workspaceId);
-    const stopping = this.stopAll(workspaceId, inFlightStart);
-    this.stops.set(workspaceId, stopping);
-    return stopping;
+  reclaim(workspaceId: string, strict = false) {
+    let stopping = this.stops.get(workspaceId);
+    if (!stopping) {
+      const inFlightStart = this.autoStarts.get(workspaceId)?.inFlightStart;
+      this.autoStarts.delete(workspaceId);
+      stopping = this.stopAll(workspaceId, inFlightStart);
+      this.stops.set(workspaceId, stopping);
+    }
+    return strict ? stopping : stopping.catch(error => this.logger.warn('Could not reclaim workspace services and ports.',
+      { workspaceId, error: String(error) }));
   }
 
   private async stopAll(workspaceId: string, inFlightStart?: Promise<unknown>) {
@@ -101,8 +103,6 @@ export class WorkspaceServices {
       // The canceled cycle can't submit more starts. Let an already submitted start settle before stopping.
       await inFlightStart?.catch(() => undefined);
       await this.call('workspace.services.stop', { workspaceId, releaseAllPorts: true });
-    } catch (error) {
-      this.logger.warn('Could not reclaim workspace services and ports.', { workspaceId, error: String(error) });
     } finally {
       this.stops.delete(workspaceId);
     }

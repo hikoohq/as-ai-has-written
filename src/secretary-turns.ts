@@ -65,6 +65,11 @@ export class SecretaryTurns {
   get firstPendingSeq() { return this.pending.values().next().value?.chatSeq; }
   get escalation() { return this.running?.turn.escalation; }
   get isPatrol() { return this.running?.turn.patrol === true; }
+  runningAnchor(sessionId?: string) {
+    const running = this.running;
+    if (running && running.sessionId === sessionId && running.turn.chatSeq !== undefined)
+      return { messageId: running.turn.messageId, seq: running.turn.chatSeq };
+  }
 
   questionTurn(sessionId: string) {
     const running = this.running;
@@ -359,7 +364,7 @@ export class SecretaryTurns {
   }
 
   private replyEntry(turn: PersistedTurn, entry: SecretaryChatEntry): SecretaryChatEntry {
-    return entry.role === 'secretary' ? { ...entry, replyToMessageId: turn.messageId } : entry;
+    return entry.role === 'secretary' ? { ...entry, replyToMessageId: turn.messageId, anchorSeq: turn.chatSeq } : entry;
   }
 
   private async prepareReply(reply: Reply, turn?: Turn): Promise<Reply> {

@@ -275,7 +275,7 @@ export class Secretary {
       slot.nativeCommands(config, { catalog, status: rawStatus, targetId: session.targetId, adapters: adapters ?? [] }).catch(() => undefined),
       adapters && this.fallbackContext([config], catalog, adapters),
     ]);
-    const liveTurn = this.liveTurns.snapshot(session.sessionId).liveTurn;
+    const liveTurn = slot.liveTurnSnapshot(session.sessionId);
     const tuiHistory = slot.historySupplement(session.recordId ?? config.sessionRecordId);
     const approvalMode = resolveApprovalMode(config), autonomousGroupControl = approvalMode === 'auto-all';
     const permissions = resolveSecretaryPermissions(config);

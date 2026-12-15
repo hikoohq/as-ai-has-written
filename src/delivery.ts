@@ -281,8 +281,9 @@ export class DeliveryQueue {
   }
 
   async pump(workspaceId: string, memberId?: string) {
-    if (this.closed) return;
+    if (this.closed || this.store.isArchiving(workspaceId)) return;
     const snapshot = await this.store.snapshot(workspaceId);
+    if (snapshot.workspaceArchived) return;
     const members = memberId === undefined ? snapshot.group.members : snapshot.group.members.filter(m => m.id === memberId);
     if (memberId !== undefined && !members.length) this.clearRecheck(this.members.key(workspaceId, memberId));
     const queued = new Map<string, boolean>(), imageTargets = new Set<string>();
@@ -398,7 +399,7 @@ export class DeliveryQueue {
 
   private async dispatch(workspaceId: string, memberId: string, steerable: boolean) {
     const key = this.members.key(workspaceId, memberId);
-    if (this.closed || this.isRotating(workspaceId, memberId) || this.members.isInTui(workspaceId, memberId) ||
+    if (this.closed || this.store.isArchiving(workspaceId) || this.isRotating(workspaceId, memberId) || this.members.isInTui(workspaceId, memberId) ||
       this.steering.has(key) || (this.sending.has(key) && !steerable)) return;
     if (this.members.isChanging(workspaceId, memberId)) { this.scheduleRecheck(workspaceId, memberId); return; }
     const previous = this.checks.get(key);
@@ -414,13 +415,13 @@ export class DeliveryQueue {
         void this.reconcileFallback(workspaceId, memberId);
         return;
       }
-      const current = () => this.checks.get(key) === check && !this.closed
+      const current = () => this.checks.get(key) === check && !this.closed && !this.store.isArchiving(workspaceId)
         && !this.isRotating(workspaceId, memberId) && !this.members.isChanging(workspaceId, memberId)
         && !this.members.isInTui(workspaceId, memberId) && !this.quota?.isScopeExhausted(scope);
       if (!current() || this.steering.has(key)) return;
       const state = session === null ? 'unknown' : session?.status.state;
       if (!state || state === 'exited' || state === 'error') { this.clearRecheck(key); return; }
-      if (session && canDispatch(state) && !this.sending.has(key)) {
+      if (session && canDispatch(state) && !this.sending.has(key) && !this.members.hasDirectTurn(workspaceId, memberId)) {
         await this.beginSend(workspaceId, memberId, session, current);
         return;
       }
@@ -611,6 +612,7 @@ export class DeliveryQueue {
     const release = (next?: AfterSend) => {
       this.activeReminderDelivery.delete(key);
       this.sending.delete(key);
+      this.members.kickDirectQueue(workspaceId, memberId);
       const rotating = next === 'check-rotation' && this.sessionRotator?.checkAndRotate(workspaceId, memberId, session.id);
       void this.reconcileFallback(workspaceId, memberId);
       this.store.changed(workspaceId, { chatChanged: true });

@@ -19,6 +19,12 @@ export interface DirectFailedEventPayload {
   ts?: string;
 }
 
+export interface MemberQueuedMessage {
+  messageId: string;
+  text: string;
+  createdAt: string;
+}
+
 export interface MemberContextResponse {
   workspaceId: string;
   memberId: string;
@@ -41,6 +47,7 @@ export interface MemberContextResponse {
   liveTurn?: SessionLiveTurn;
   recentNotices?: ContextNotice[];
   directFailures?: DirectFailureRecord[];
+  queuedMessages?: MemberQueuedMessage[];
   historyNote?: string;
   metrics?: HarnessSessionMetrics;
   tui?: TuiTakeoverStatus;
@@ -289,6 +296,9 @@ export function applyLiveTurnEvent(
     };
   }
   if (event.type === "turn-failed") {
+    if (current && current.messageId !== "pending" && current.messageId !== event.messageId) {
+      return { liveTurn: current, terminal: false };
+    }
     return {
       liveTurn: applyTurnEventToLiveTurn(current, event),
       notice: { ts: now, level: "error", text: event.error },
@@ -296,6 +306,9 @@ export function applyLiveTurnEvent(
     };
   }
   if (event.type === "turn-completed") {
+    if (current && current.messageId !== "pending" && current.messageId !== event.result.messageId) {
+      return { liveTurn: current, terminal: false };
+    }
     return {
       liveTurn: applyTurnEventToLiveTurn(current, event),
       ...(!event.result.complete && event.result.error
@@ -445,6 +458,29 @@ function replayMissingEvents(base: SessionLiveTurn, events: readonly HarnessTurn
   return merged;
 }
 
+function preserveLiveTurnAnchor(chosen: SessionLiveTurn, other: SessionLiveTurn): SessionLiveTurn {
+  const anchorSeq = chosen.anchorSeq ?? other.anchorSeq;
+  const anchorMessageId = chosen.anchorMessageId ?? other.anchorMessageId;
+  const createdAt = chosen.createdAt ?? other.createdAt;
+  if (
+    anchorSeq === chosen.anchorSeq &&
+    anchorMessageId === chosen.anchorMessageId &&
+    createdAt === chosen.createdAt
+  ) {
+    return chosen;
+  }
+  return {
+    ...chosen,
+    ...(anchorSeq !== undefined ? { anchorSeq } : {}),
+    ...(anchorMessageId !== undefined ? { anchorMessageId } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  };
+}
+
+function mergeReconciledTurn(chosen: SessionLiveTurn, other: SessionLiveTurn): SessionLiveTurn {
+  return preserveLiveTurnAnchor(preserveTerminalTools(chosen, other), other);
+}
+
 export function reconcileLiveTurnSnapshot(
   snapshotTurn: SessionLiveTurn | undefined,
   localTurn: SessionLiveTurn | null,
@@ -456,17 +492,20 @@ export function reconcileLiveTurnSnapshot(
   if (!localTurn) return snapshotTurn;
   if (localTurn.messageId === snapshotTurn.messageId) {
     if (buf.startedEmpty && buf.events.length > 0) {
-      return preserveTerminalTools(replayMissingEvents(snapshotTurn, buf.events), localTurn);
+      return preserveLiveTurnAnchor(
+        preserveTerminalTools(replayMissingEvents(snapshotTurn, buf.events), localTurn),
+        snapshotTurn,
+      );
     }
     if (buf.touchedMessageIds.has(localTurn.messageId)) {
-      return preserveTerminalTools(localTurn, snapshotTurn);
+      return mergeReconciledTurn(localTurn, snapshotTurn);
     }
     const chosen =
       liveTurnProgressScore(localTurn) >= liveTurnProgressScore(snapshotTurn)
         ? localTurn
         : snapshotTurn;
     const other = chosen === localTurn ? snapshotTurn : localTurn;
-    return preserveTerminalTools(chosen, other);
+    return mergeReconciledTurn(chosen, other);
   }
   return buf.touchedMessageIds.has(localTurn.messageId) ? localTurn : snapshotTurn;
 }

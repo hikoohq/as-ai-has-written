@@ -2,13 +2,13 @@ import { strict as assert } from 'node:assert';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { forbidden, notFound, notSupported, timeoutError, unavailable, type HarnessTurnEvent, type HarnessTurnResult, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
+import { conflict, forbidden, HARNESS_STEER_REASONS, notFound, notSupported, timeoutError, unavailable, type HarnessSteerResult, type HarnessTurnEvent, type HarnessTurnResult, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
 import { writeSessionIndex, type Document } from '@hikoo-core/ai-scroll-spec';
 import type { readMemberContextView } from './context.js';
 import { remoteTui, TuiTakeover, type TuiTakeoverDependencies } from './tui-takeover.js';
 import { PLUGIN_ID } from './contract.js';
 import { asAiHasWrittenPlugin } from './plugin.js';
-import { capabilityStub, deferred, fixtureContext, fixtureHost, fixtureMcp, fixtureRpc, group, groupFixture, stamp } from '../testing/groups.js';
+import { capabilityStub, deferred, fixtureContext, fixtureHost, fixtureMcp, fixtureRpc, group, groupFixture, stamp, until } from '../testing/groups.js';
 
 const target = { workspaceId: 'team', memberId: 'worker' };
 const msg = { id: 'oldest', role: 'assistant', parts: [{ type: 'text', text: 'Previously persisted' }] } as const;
@@ -22,7 +22,7 @@ async function fixture(t: TestContext) {
   const { root, home, store: { host }, caller, states } = f;
   const faults: {
     history?: Error; missingRecord?: string; echoesMissing?: boolean; echoesError?: Error;
-    interrupt?: boolean; directSend?: (params?: Document) => Promise<unknown>;
+    interrupt?: boolean; directSend?: (params?: Document) => Promise<unknown>; steer?: boolean; steerReply?: HarnessSteerResult;
   } = {};
   states.set('worker', 'running');
   const record = { id: 'record', harness: 'test-cli', harnessId: 'test-cli', targetId: 'test-cli', nativeSessionId: 'worker',
@@ -38,7 +38,8 @@ async function fixture(t: TestContext) {
       if (faults.echoesError) throw faults.echoesError;
       return params.preferOffline ? { ...history, source: 'offline' } : { method, params, pluginId };
     }
-    if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: true, history: true, interrupt: faults.interrupt === true } }];
+    if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: faults.steer ?? true, history: true, interrupt: faults.interrupt === true } }];
+    if (method === 'harness.steer') return faults.steerReply;
     if (method === 'sessions.listRecords') {
       assert.deepEqual(params, { workspaceId: target.workspaceId, includeNative: false, ...(params.limit !== undefined ? { limit: 200 } : {}) });
       const item = { ...target, sourceKind: 'workspace', targetId: record.targetId, nativeSessionId: record.nativeSessionId };
@@ -67,6 +68,10 @@ async function fixture(t: TestContext) {
   plugin = await asAiHasWrittenPlugin.activate(fixtureContext(home, host, root));
   const rpc = fixtureRpc(() => plugin!);
   return { faults, rpc, caller, states, host, home, snapshot: f.snapshot,
+    reloadPlugin: async () => {
+      await plugin?.dispose?.();
+      plugin = await asAiHasWrittenPlugin.activate(fixtureContext(home, host, root));
+    },
     context: (params: Document = {}, c?: RpcCallContext) => rpc<Awaited<ReturnType<typeof readMemberContextView>>>('members.context', { ...target, ...params }, c),
     tool: <T = { params: Document }>(tool: string, args: Document, memberId = 'lead') => fixtureMcp<T>(rpc, caller(memberId), 'hikoo-group-chat', tool, args),
     emit: (event: HarnessTurnEvent) => f.emit('harness.session.event', { sessionId: 'worker', event }),
@@ -84,7 +89,12 @@ test('member context scopes live data and routes historical reads through Echoes
   assert.deepEqual([latest.messages, latest.state, latest.targetId, latest.recordId, latest.oldestId], [[msg], 'running', 'test-cli', 'record', 'oldest']);
   assert.deepEqual(latest.records.map(({ id, isCurrent }) => [id, isCurrent]), [['record', true], ['previous', false]]);
   const part = latest.liveTurn?.parts[0]; assert.equal(latest.liveTurn?.messageId, 'turn');
+  assert.equal(latest.liveTurn?.anchorMessageId, 'turn');
+  assert.ok(Number.isFinite(Date.parse(latest.liveTurn?.createdAt ?? '')));
   assert.ok(part?.type === 'tool' && part.output === 'done' && part.input && Buffer.byteLength(part.input) <= 16 * 1024);
+  f.emit({ type: 'turn-failed', messageId: 'previous-turn', error: 'Late receipt' });
+  f.emit({ type: 'turn-started', messageId: 'turn' });
+  assert.deepEqual((await f.context()).liveTurn, latest.liveTurn);
   const earlier = await Promise.all([f.context({ beforeId: latest.oldestId }), f.context({ recordId: 'previous' })]);
   assert.deepEqual(earlier.map(({ liveTurn, recentNotices }) => [liveTurn, recentNotices]), [[undefined, undefined], [undefined, undefined]]);
   await assert.rejects(f.context({ recordId: 'foreign' }), { details: { code: 'RECORD_NOT_FOUND' } });
@@ -233,6 +243,75 @@ test('late direct errors distinguish ambiguous delivery from a confirmed not-sen
     assert.deepEqual(emit.mock.calls.filter(c => c.arguments[0] === `${PLUGIN_ID}.direct.failed`).at(-1)?.arguments,
       [`${PLUGIN_ID}.direct.failed`, { ...target, ...failure }]);
   }
+});
+
+test('non-steer private messages survive plugin reload and are dispatched once in order', async t => {
+  const f = await fixture(t), release = deferred(), releaseSecond = deferred();
+  f.faults.steer = false;
+  f.states.set('worker', 'idle');
+  const sent: Document[] = [];
+  let previousTurnStillSettling = true;
+  f.faults.directSend = async (params = {}) => {
+    if (params.text === 'B' && previousTurnStillSettling) {
+      previousTurnStillSettling = false;
+      throw conflict('The runtime has not released A yet.');
+    }
+    sent.push(params);
+    if (params.text === 'A') {
+      f.states.set('worker', 'running');
+      await release.promise;
+    } else if (params.text === 'B') {
+      f.states.set('worker', 'running');
+      await releaseSecond.promise;
+    }
+    return { messageId: params.messageId, nativeSessionId: 'worker', accepted: true, complete: true };
+  };
+  t.after(() => release.resolve());
+  t.after(() => releaseSecond.resolve());
+  const before = (await f.snapshot()).events;
+  const send = (text: string) => f.rpc<{ sent: boolean; mode: string; sessionId: string; messageId: string }>('members.directSend', { ...target, text });
+  const first = await send('A'), second = await send('B'), third = await send('C');
+  assert.equal(first.mode, 'send');
+  assert.deepEqual([second.mode, third.mode, second.sessionId, second.sent], ['queued', 'queued', 'worker', true]);
+  assert.deepEqual(sent.map(row => row.text), ['A']);
+  const pending = (await f.context()).queuedMessages;
+  assert.deepEqual(pending?.map(row => [row.messageId, row.text]), [[second.messageId, 'B'], [third.messageId, 'C']]);
+  await f.reloadPlugin();
+  assert.deepEqual((await f.context()).queuedMessages, pending);
+  f.states.set('worker', 'idle');
+  release.resolve();
+  const terminal = { type: 'turn-completed', result: { messageId: first.messageId, nativeSessionId: 'worker', accepted: true, complete: true } } as const;
+  f.emit(terminal);
+  f.emit(terminal);
+  await until(() => sent.length === 2);
+  await f.reloadPlugin();
+  assert.deepEqual((await f.context()).queuedMessages, pending);
+  f.states.set('worker', 'idle');
+  releaseSecond.resolve();
+  f.emit({ ...terminal, result: { ...terminal.result, messageId: second.messageId } });
+  await until(async () => sent.length === 3 && !(await f.context()).queuedMessages);
+  assert.deepEqual(sent.map(row => row.messageId), [first.messageId, second.messageId, third.messageId]);
+  assert.equal((await f.context()).directFailures, undefined);
+  assert.deepEqual((await f.snapshot()).events, before);
+});
+
+test('direct steering preserves accepted and uncertain outcomes, and stopping cancels waiting private messages', async t => {
+  const f = await fixture(t);
+  const send = (text: string) => f.rpc<{ mode: string; messageId: string }>('members.directSend', { ...target, text });
+  const transport = f.faults.directSend = t.mock.fn(async () => ({ accepted: true, complete: true }));
+  f.faults.steerReply = { accepted: true, mode: 'native' };
+  assert.equal((await send('Live steer')).mode, 'steer');
+  f.faults.steerReply = { accepted: false, outcome: 'unverified', reason: HARNESS_STEER_REASONS.BRIDGE_UNCONFIRMED };
+  await assert.rejects(send('Uncertain steer'), { details: { code: HARNESS_STEER_REASONS.BRIDGE_UNCONFIRMED } });
+  assert.equal((await f.context()).queuedMessages, undefined);
+  f.faults.steer = false;
+  const queued = await send('Wait for idle');
+  assert.equal(queued.mode, 'queued');
+  await f.rpc('members.stop', target);
+  const detail = await f.context();
+  assert.equal(detail.queuedMessages, undefined);
+  assert.ok(detail.directFailures?.some(receipt => receipt.messageId === queued.messageId && receipt.outcome === 'not-sent'));
+  assert.equal(transport.mock.callCount(), 0);
 });
 
 function takeoverFixture(options: Partial<TuiTakeoverDependencies> = {}) {

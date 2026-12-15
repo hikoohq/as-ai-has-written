@@ -152,10 +152,13 @@ export function RelayCreateDrawer({
     async (input: WorkspaceQuickCreateInput): Promise<WorkspaceQuickCreateResult> => {
       if (!bridge) throw new Error(t("written.relay.create.notConnected", "当前未连接到本地服务。"));
       const explicitRoot = input.rootPath?.trim();
+      const storageParentDir = input.storageParentDir?.trim();
       const created = await bridge.invoke<WorkspaceItem>("workspaces.quickCreate", {
         name: input.name,
         ...(explicitRoot ? { rootPath: explicitRoot } : {}),
         ...(input.id ? { id: input.id } : {}),
+        ...(input.targets?.length ? { targets: input.targets, ...(input.targetMode ? { targetMode: input.targetMode } : {}) } : {}),
+        ...(storageParentDir ? { storageParentDir } : {}),
         ...(input.tags?.length ? { tags: input.tags } : {}),
       });
       setLocalCreatedWorkspaces((prev) => [

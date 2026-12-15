@@ -26,6 +26,7 @@ import {
 import { applySessionEventMetrics, type HarnessSessionEventPayload } from "./live-context.js";
 import { sameUnreportedTurns } from "./system-notice-pref.js";
 import { useWorkspaceDocs } from "./useWorkspaceDocs.js";
+import { createChatRefreshRunner } from "./chat-refresh.js";
 
 export interface UseWorkspaceDataOptions {
   summary: GroupSummary;
@@ -53,11 +54,9 @@ export function useWorkspaceData({
   const bridge = useUiBridge();
   const { mergeQuotaSnapshots, identities } = useWrittenIdentityContext();
   const workspaceId = summary.workspaceId;
-  const docs = useWorkspaceDocs(workspaceId, docsSignal);
-  const { loadDocs } = docs;
-
   const [groupDetail, setGroupDetail] = useState<GroupDetailResponse | null>(null);
   const [chat, setChat] = useState<ChatListResponse | null>(null);
+  const [chatError, setChatError] = useState<string | null>(null);
   const [statuses, setStatuses] = useState<Map<string, MemberStatusItem>>(new Map());
   const [statusesWorkspaceId, setStatusesWorkspaceId] = useState<string | null>(null);
   const [progress, setProgress] = useState<ProgressRecord | null>(null);
@@ -68,13 +67,15 @@ export function useWorkspaceData({
   const [togglingLifecycle, setTogglingLifecycle] = useState(false);
 
   const wsLoadSeqRef = useRef(0);
-  const chatLoadSeqRef = useRef(0);
+  const chatRunner = useMemo(createChatRefreshRunner, []);
   const statusReqSeqRef = useRef(0);
   const refreshQuotaInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
   const metricsPatchVerRef = useRef<Map<string, number>>(new Map());
   const chatRef = useRef<ChatListResponse | null>(null);
   const loadingOlderRef = useRef(false);
   const lastChatSignalsRef = useRef({ chatSignal, groupChangedSignal });
+  const lastProgressSignal = useRef(progressSignal);
+  const lastStatusSignal = useRef(statusSignal);
   const retryRef = useRef({ group: false, chat: false, fullChat: false, statuses: false, progress: false });
 
   const group: Group | null = chat?.group ?? groupDetail?.group ?? null;
@@ -96,17 +97,24 @@ export function useWorkspaceData({
     setGroupDetail(data);
   }, [bridge, workspaceId]);
 
-  const loadChat = useCallback(async (full = false) => {
+  const readChat = useCallback(async ({ full }: { full: boolean }) => {
     if (!bridge) return;
     const seq = wsLoadSeqRef.current;
-    const chatSeq = ++chatLoadSeqRef.current;
     const initial = !full && chatRef.current && chatRef.current.events.length > 0 ? chatRef.current : null;
     const requestedAfterSeq = initial?.events.at(-1)?.seq ?? 0;
-    const data = await bridge.invoke<ChatListResponse>(
-      "chat.list",
-      initial ? { workspaceId, afterSeq: requestedAfterSeq } : { workspaceId, limit: 100 },
-    );
-    if (seq !== wsLoadSeqRef.current || chatSeq !== chatLoadSeqRef.current) return;
+    let data: ChatListResponse;
+    try {
+      data = await bridge.invoke<ChatListResponse>(
+        "chat.list",
+        initial ? { workspaceId, afterSeq: requestedAfterSeq } : { workspaceId, limit: 100 },
+      );
+    } catch (err) {
+      if (seq !== wsLoadSeqRef.current) return;
+      if (!chatRef.current) setChatError(formatVortexError(err));
+      throw err;
+    }
+    if (seq !== wsLoadSeqRef.current) return;
+    setChatError(null);
     const latest = initial ? chatRef.current : null;
     let events = data.events;
     const sameGroup = Boolean(latest && JSON.stringify(latest.group) === JSON.stringify(data.group));
@@ -142,6 +150,11 @@ export function useWorkspaceData({
     if (full) retryRef.current.fullChat = false;
     setChat(next);
   }, [bridge, workspaceId]);
+
+  const loadChat = useCallback(
+    (full = false) => chatRunner.run(workspaceId, { full }, readChat),
+    [chatRunner, workspaceId, readChat],
+  );
 
   const loadOlderChat = useCallback(async () => {
     if (!bridge || loadingOlderRef.current) return;
@@ -236,7 +249,6 @@ export function useWorkspaceData({
 
   useEffect(() => {
     wsLoadSeqRef.current++;
-    chatLoadSeqRef.current++;
     statusReqSeqRef.current++;
     metricsPatchVerRef.current.clear();
     loadingOlderRef.current = false;
@@ -245,6 +257,7 @@ export function useWorkspaceData({
     setGroupDetail(null);
     chatRef.current = null;
     setChat(null);
+    setChatError(null);
     setStatuses(new Map());
     setStatusesWorkspaceId(null);
     setProgress(null);
@@ -252,15 +265,30 @@ export function useWorkspaceData({
     onNotice(null);
 
     void Promise.all([
-      loadGroupDetail().then(() => { retryRef.current.group = false; }).catch(() => { retryRef.current.group = true; }),
       loadChat().catch((err) => {
         retryRef.current.chat = true;
         onStatus(formatVortexError(err), true);
       }),
+      loadGroupDetail().then(() => { retryRef.current.group = false; }).catch(() => { retryRef.current.group = true; }),
       loadStatuses().then(() => { retryRef.current.statuses = false; }).catch(() => { retryRef.current.statuses = true; }),
       loadProgress(),
     ]);
-  }, [workspaceId, loadGroupDetail, loadChat, loadStatuses, loadProgress, onStatus, onNotice]);
+    return () => {
+      wsLoadSeqRef.current++;
+      chatRunner.cancel();
+    };
+  }, [workspaceId, loadGroupDetail, loadChat, loadStatuses, loadProgress, onStatus, onNotice, chatRunner]);
+
+  const docs = useWorkspaceDocs(workspaceId, docsSignal);
+  const { loadDocs } = docs;
+
+  useUiEvent("throne.disconnected", () => {
+    // A pending read from the old connection must not block the reconnect refresh.
+    wsLoadSeqRef.current++;
+    chatRunner.cancel();
+    loadingOlderRef.current = false;
+    setLoadingOlderChat(false);
+  });
 
   useEffect(() => {
     const previous = lastChatSignalsRef.current;
@@ -288,14 +316,16 @@ export function useWorkspaceData({
   }, [chatSignal, groupChangedSignal, loadGroupDetail, loadChat, loadStatuses, onStatus]);
 
   useEffect(() => {
-    if (progressSignal === 0) return;
+    if (lastProgressSignal.current === progressSignal) return;
+    lastProgressSignal.current = progressSignal;
     void loadProgress().then((res) => {
       retryRef.current.progress = res === undefined;
     });
   }, [progressSignal, loadProgress]);
 
   useEffect(() => {
-    if (statusSignal === 0) return;
+    if (lastStatusSignal.current === statusSignal) return;
+    lastStatusSignal.current = statusSignal;
     void loadStatuses().then(() => { retryRef.current.statuses = false; }).catch(() => { retryRef.current.statuses = true; });
   }, [statusSignal, loadStatuses]);
 
@@ -869,7 +899,7 @@ export function useWorkspaceData({
       commandMode?: import("./types.js").PrivateCommandMode,
     ): Promise<{
       sent: boolean;
-      mode?: "steer" | "send";
+      mode?: "steer" | "send" | "queued";
       sessionId?: string;
       messageId?: string;
       commandResult?: import("./types.js").PrivateCommandResult;
@@ -877,7 +907,7 @@ export function useWorkspaceData({
       if (!bridge) throw new Error("暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。");
       const res = await bridge.invoke<{
         sent: boolean;
-        mode?: "steer" | "send";
+        mode?: "steer" | "send" | "queued";
         sessionId?: string;
         messageId?: string;
         commandResult?: import("./types.js").PrivateCommandResult;
@@ -907,7 +937,7 @@ export function useWorkspaceData({
 
   return useMemo(
     () => ({
-      group, memberNames, chat, statuses, statusesLoaded,
+      group, memberNames, chat, chatError, statuses, statusesLoaded,
       ...docs,
       progress, progressError, scrollSignal, refreshing, loadingOlderChat, togglingLifecycle,
       loadOlderChat, loadProgress, refreshMemberStatuses, refreshAll, toggleLifecycle,
@@ -915,7 +945,7 @@ export function useWorkspaceData({
       openDesktop, openTerminal, enterTui, exitTui, refreshQuota, applyMemberFallback, restoreMemberFallback, saveProgress, clearProgress, assignTask, reassignTask, setTaskStatus, updateGroup,
     }),
     [
-      group, memberNames, chat, statuses, statusesLoaded,
+      group, memberNames, chat, chatError, statuses, statusesLoaded,
       docs,
       progress, progressError, scrollSignal, refreshing, loadingOlderChat, togglingLifecycle,
       loadOlderChat, loadProgress, refreshMemberStatuses, refreshAll, toggleLifecycle,

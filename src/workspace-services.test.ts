@@ -24,7 +24,8 @@ function service(id: string, status: WorkspaceServiceSnapshot['status'] = 'stopp
   return { spec: { id, name: id, command: ['preview'], autoStart }, status };
 }
 
-async function fixture(t: TestContext, handle: (method: string, params: Document) => unknown = () => ({})) {
+async function fixture(t: TestContext, handle: (method: string, params: Document) => unknown = () => ({}),
+  activeSessions?: (params: Document) => Array<{ memberId: string; recordId: string }>) {
   const calls: { method: string; capability: string; params: Document }[] = [];
   const warnings: string[] = [];
   let libraryListener: ((payload: unknown) => void) | undefined;
@@ -35,6 +36,7 @@ async function fixture(t: TestContext, handle: (method: string, params: Document
       host: {
         ...host,
         async callCapability<T>(capability: string, method: string, params: Document = {}, options?: { pluginId?: string }) {
+          if (method === 'sessions.activeInWorkspace') return (activeSessions?.(params) ?? []) as T;
           if (capability !== 'hikoo.core' || !/^workspace\.(services|ports)\./.test(method)) {
             return host.callCapability<T>(capability, method, params, options);
           }
@@ -103,6 +105,45 @@ test('member service tools reject injected workspace IDs and only list the calle
   assert.equal(f.calls.length, 2);
 });
 
+test('confirmed workspace and sidebar archives stop members and services before committing', async t => {
+  for (const method of ['workspaces.setArchived', 'listPrefs.set']) {
+    await t.test(method, async t => {
+      let active: { id: string; recordId: string } | undefined, live: ReadonlyMap<string, unknown> | undefined;
+      let failStop = true;
+      const f = await fixture(t, async name => {
+        if (name === stopMethod) {
+          assert.ok(active && !live?.has(active.id));
+          assert.notEqual((await readWorkspaceFile(f.root))?.archived, true);
+          if (failStop) throw new Error('Core stop failed');
+        }
+        return { services: [] };
+      }, () => active && live?.has(active.id) ? [{ memberId: 'lead', recordId: active.recordId }] : []);
+      live = f.live;
+      active = await f.rpc<{ id: string; recordId: string }>('members.start', lead);
+      const params = method === 'listPrefs.set' ? { key: 'group:main', archived: true } : { workspaceId, archived: true };
+      if (method === 'workspaces.setArchived') {
+        await assert.rejects(f.rpc(method, { ...params, stopActive: true }, { callerKind: 'plugin', callerId: 'example.other' }), { code: 'FORBIDDEN' });
+      }
+      await assert.rejects(f.rpc(method, params), error => isVortexError(error) && error.details?.code === 'WORKSPACE_ACTIVE_SESSIONS');
+      assert.ok(f.live.has(active.id));
+
+      const archive = () => method === 'workspaces.setArchived'
+        ? f.rpc(method, { ...params, stopActive: true }, { callerKind: 'plugin', callerId: 'hikoo.library-of-ai' })
+        : f.rpc(method, { ...params, stopActive: true });
+      await assert.rejects(archive(), /Core stop failed/);
+      assert.notEqual((await readWorkspaceFile(f.root))?.archived, true);
+      failStop = false;
+      await archive();
+      assert.equal((await readWorkspaceFile(f.root))?.archived, true);
+      assert.equal((await readGroup(f.root))?.lifecycle, 'completed');
+      const { listPrefs } = await f.rpc<{ listPrefs: { archived: string[] } }>('groups.list');
+      assert.ok(listPrefs.archived.includes('group:main'));
+      await assert.rejects(f.rpc('members.start', lead), /恢复已归档/);
+      assert.deepEqual(f.calls.filter(call => call.method === stopMethod).map(call => call.params), [reclaim, reclaim]);
+    });
+  }
+});
+
 test('the service and port tools forward only the params for their action', async t => {
   const f = await fixture(t, (method, params) => ({ method, serviceId: params.serviceId }));
   await f.addHelper();
@@ -151,18 +192,12 @@ test('registration conflicts expose the requested port and optional suggested po
   await assert.rejects(register(), { code: 'CONFLICT', details: { code: DETAIL_CODES.PORT_CONFLICT, port } });
 });
 
-test('group lifecycle and archive entry points reclaim regardless of Core stop failure', async t => {
+test('group lifecycle cleanup and Library synchronization report service stop failures', async t => {
   const cases: { name: string; run(f: Awaited<ReturnType<typeof fixture>>): Promise<unknown> }[] = [
     { name: 'stop all', run: f => f.rpc('members.stopAll', { workspaceId }) },
     { name: 'pause', run: f => f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'paused' }) },
     { name: 'group settings', run: f => f.rpc('groups.update', { workspaceId, group: { ...secretaryGroup, lifecycle: 'completed' } }) },
     { name: 'delete group', run: f => f.rpc('groups.delete', { workspaceId }) },
-    { name: 'archive workspace', run: f => f.rpc('workspaces.setArchived', { workspaceId, archived: true }) },
-    { name: 'archive group preference', run: f => f.rpc('listPrefs.set', { key: 'group:' + workspaceId, archived: true }) },
-    { name: 'archive completed groups', async run(f) {
-      await writeGroup(f.root, { ...secretaryGroup, lifecycle: 'completed' });
-      return f.rpc('listPrefs.archiveCompleted');
-    } },
     { name: 'archive synchronization from Library', async run(f) {
       f.libraryChanged({ workspaceId, archived: true, groupSynced: true });
       await until(() => f.warnings.length > 0);
@@ -179,6 +214,39 @@ test('group lifecycle and archive entry points reclaim regardless of Core stop f
       assert.deepEqual(f.calls, [{ method: stopMethod, capability: 'hikoo.core', params: reclaim }]);
       assert.equal(f.warnings.length, 1);
       if (name === 'idle watcher closes a completed group') assert.equal((await readWorkspaceFile(f.root))?.archived, true);
+    });
+  }
+});
+
+test('workspace and list archives check pending sessions and keep their state on query or stop failure', async t => {
+  for (const method of ['workspaces.setArchived', 'listPrefs.set', 'listPrefs.archiveCompleted']) {
+    await t.test(method, async t => {
+      let pending = true, failQuery = false, failStop = true;
+      const f = await fixture(t, () => {
+        if (failStop) throw new Error('Core stop failed');
+        return {};
+      }, params => {
+        if (failQuery) throw new Error('Session lookup failed');
+        return pending && params.includePending === true ? [{ memberId: 'lead', recordId: 'pending' }] : [];
+      });
+      if (method === 'listPrefs.archiveCompleted') await writeGroup(f.root, { ...secretaryGroup, lifecycle: 'completed' });
+      const initial = await readGroup(f.root);
+      const archive = () => f.rpc(method, method === 'workspaces.setArchived' ? { workspaceId, archived: true }
+        : method === 'listPrefs.set' ? { key: 'group:' + workspaceId, archived: true } : {});
+      await assert.rejects(archive(), { details: { code: 'WORKSPACE_ACTIVE_SESSIONS' } });
+      pending = false;
+      failQuery = true;
+      await assert.rejects(archive(), /Session lookup failed/);
+      assert.deepEqual(f.calls, []);
+      failQuery = false;
+      await assert.rejects(archive(), /Core stop failed/);
+      assert.notEqual((await readWorkspaceFile(f.root))?.archived, true);
+      assert.deepEqual(await readGroup(f.root), initial);
+      assert.deepEqual((await f.rpc<{ listPrefs: unknown }>('groups.list')).listPrefs, { pinned: [], archived: [] });
+      failStop = false;
+      await archive();
+      assert.equal((await readWorkspaceFile(f.root))?.archived, true);
+      assert.equal((await readGroup(f.root))?.lifecycle, 'completed');
     });
   }
 });

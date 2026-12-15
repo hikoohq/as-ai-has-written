@@ -6,19 +6,20 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge,
 } from '@hikoo-core/ai-law-contracts';
-import { KeyedSerialQueue, hikooIdSchema, z, parseWithSchema, runProcess } from '@hikoo-core/ai-tide-core';
-import { appendEvent, checkId, createWorkspace, createWorkspaceInDefaultDir, inspectRelayCleanupGuard, normalizeUserTags, object, readCatalog, readCursors, readEvents, readGroup, readResource, readUserTagsFile, readWorkspaceFile, resolveIdentity, resolveResourceUserTags, resolveTools, resolveWorkspaceArchived, validateGroup, validateWorkspaceFile, workspacePaths, writeGroup, writeWorkspaceFile, type Catalog, type Cursors, type Document, type Group, type GroupEvent, type GroupMember, type WorkspaceEntry, type WorkspaceRepo } from '@hikoo-core/ai-scroll-spec';
+import { isPathWithin, KeyedSerialQueue, hikooIdSchema, z, parseWithSchema, runProcess } from '@hikoo-core/ai-tide-core';
+import { appendEvent, canonicalSandboxPath, checkId, createWorkspace, createWorkspaceInDefaultDir, inspectRelayCleanupGuard, normalizeUserTags, object, otherWorkspaceLocations, readCatalog, readCursors, readEvents, readGroup, readResource, readUserTagsFile, readWorkspaceFile, resolveIdentity, resolveResourceUserTags, resolveTools, resolveWorkspaceArchived, validateGroup, validateWorkspaceFile, workspacePaths, writeGroup, writeWorkspaceFile, type Catalog, type Cursors, type Document, type Group, type GroupEvent, type GroupMember, type WorkspaceEntry, type WorkspaceRepo } from '@hikoo-core/ai-scroll-spec';
 import { DEFAULT_GROUP_RULES, memberDisplayName, memberRef, memberTools, SECRETARY_ID, type DeliveryIntent, type IdleWatchNotice, type Message, type MessagePart, type SecretaryAuthor } from './rules.js';
 import { ChatEventLog, ChatEventReader, type ChatWindowInput, type InspectChatEvents } from './chat-events.js';
 import { fallbackConfigSchema, fallbackIdentitiesSchema, idleWatchConfigSchema, sessionRotationConfigSchema,
-  type GroupFallbackConfig, type GroupSessionRotationConfig } from './contract.js';
+  workspaceTargetFields, type GroupFallbackConfig, type GroupSessionRotationConfig } from './contract.js';
 import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun } from './fallback.js';
 import { parseFallbackIdentityHints, type MarketIdentityHint } from './market-identity-match.js';
 import { removeOrgChartFile } from './org-chart.js';
 import { readProgress, writeProgressPatch } from './progress.js';
 import { RelayStore } from './relay-store.js';
 export { canContactSecretary } from './rules.js';
-type WorkspaceRegistrationInput = Omit<Parameters<typeof createWorkspace>[1], 'rootPath'> & { rootPath?: string; tags?: string[] };
+type WorkspaceRegistrationInput = { id?: string; name: string; repos: WorkspaceRepo[]; rootPath?: string; tags?: string[] } &
+  z.infer<typeof workspaceTargetFields>;
 export type QueueLike = {
   run<T>(task: () => Promise<T>): Promise<T>;
   run<T>(key: string, task: () => Promise<T>): Promise<T>;
@@ -310,6 +311,7 @@ export class GroupStore {
   private readonly eventLogs = new Map<string, { root: string; log: Promise<ChatEventLog> }>();
   private readonly chatReaders = new Map<string, { root: string; reader: ChatEventReader }>();
   private readonly deletingGroups = new Set<string>();
+  private readonly archivingWorkspaces = new Set<string>();
   private readonly relayStore = new RelayStore();
   private groupBindingsCache?: { bindings: readonly GroupBindingRow[]; workspacesSig: string; expiresAt: number };
   private groupBindingsGen = 0;
@@ -595,6 +597,7 @@ export class GroupStore {
     const suppliedId = typeof value.id === 'string' && !value.id.trim() ? undefined : value.id;
     const generateId = rootPath !== undefined && suppliedId === undefined && !/[a-z0-9]/i.test(name.normalize('NFKD'));
     const input: WorkspaceRegistrationInput = {
+      ...parseWithSchema(workspaceTargetFields, value, 'workspace targets'),
       ...(suppliedId === undefined ? {} : { id: id(suppliedId) }),
       name,
       ...(rootPath !== undefined ? { rootPath } : {}),
@@ -655,26 +658,40 @@ export class GroupStore {
     });
   }
   private async registerWorkspace(input: WorkspaceRegistrationInput): Promise<{ id: string; rootPath?: string }> {
+    const library = input.targets?.length || input.storageParentDir !== undefined ? { pluginId: 'hikoo.library-of-ai' } : undefined;
     try {
-      return await this.host.callCapability<{ id: string; rootPath?: string }>('workspaces', 'workspaces.create', input);
+      return await this.host.callCapability<{ id: string; rootPath?: string }>('workspaces', 'workspaces.create', input, library);
     } catch (error) {
       if (!isVortexError(error) || error.code !== 'NOT_FOUND'
         || error.details?.capability !== 'workspaces' || error.details.code !== undefined) throw error;
     }
-    const { tags, rootPath, ...workspaceInput } = input;
+    const { tags, rootPath, targets, targetMode: _targetMode, storageParentDir, ...workspaceInput } = input;
+    if (targets?.length) throw failedPrecondition('创建带目标目录的工作区需要智识库。', { code: 'WORKSPACE_TARGETS_UNAVAILABLE' });
     if (rootPath && !isAbsolute(rootPath)) throw invalidArgument('Workspace root must be absolute.');
+    if (rootPath) {
+      const candidate = await canonicalSandboxPath(rootPath);
+      const locations = await otherWorkspaceLocations(this.home, '');
+      const conflict = locations.find(({ root, repositories }) => [root, ...repositories]
+        .some(path => isPathWithin(path, candidate) || isPathWithin(candidate, path)));
+      if (conflict) throw failedPrecondition('工作区目录与已登记的工作区或仓库重叠。',
+        { code: 'WORKSPACE_ROOT_OVERLAP', workspaceId: conflict.workspaceId });
+    }
     const { repos } = validateWorkspaceFile({ ...workspaceInput, specVersion: '1', id: workspaceInput.id ?? 'workspace' });
     for (const repo of repos) {
       const result = await runProcess('git', ['rev-parse', '--git-dir'], { cwd: repo.path, timeoutMs: 30_000 });
       if (result.code !== 0 || result.error || result.timedOut)
         throw failedPrecondition('Git repository is unavailable.', { repoId: repo.id, reason: result.error || result.stderr.trim() });
     }
-    const created = rootPath
-      ? await createWorkspace(this.home, { ...workspaceInput, rootPath, repos })
-      : await createWorkspaceInDefaultDir(this.home, { ...workspaceInput, repos });
-    if (tags && tags.length > 0) {
-      await this.host.callCapability<string[]>('hikoo.core', 'tags.set', { kind: 'workspace', id: created.id, tags });
-    }
+    const afterRegister = tags?.length ? async (id: string) => {
+      try { await this.host.callCapability<string[]>('hikoo.core', 'tags.set', { kind: 'workspace', id, tags }); }
+      catch (error) {
+        await this.host.callCapability('hikoo.core', 'tags.remove', { kind: 'workspace', id }).catch(() => undefined);
+        throw error;
+      }
+    } : undefined;
+    const created = rootPath && storageParentDir === undefined
+      ? await createWorkspace(this.home, { ...workspaceInput, rootPath, repos }, afterRegister)
+      : await createWorkspaceInDefaultDir(this.home, { ...workspaceInput, repos, storageParentDir }, { rootPath, afterRegister });
     return created;
   }
   /** Internal unlocked helper called from ListPrefsStore while holding the global store queue barrier. */
@@ -713,8 +730,8 @@ export class GroupStore {
       throw failedPrecondition('工作区存在运行中的成员会话，请先停止后再归档。', { code: 'WORKSPACE_ACTIVE_SESSIONS' });
     }
     const guard = await inspectRelayCleanupGuard(root);
-    if (guard.activeThreads.length) {
-      throw failedPrecondition('工作区存在活跃的多身份接力线程，请先停止后再归档。', { code: 'RELAY_ACTIVE', ...guard });
+    if (guard.activeThreads.length || guard.activeSubagents.some(run => run.status === 'queued' || run.status === 'running')) {
+      throw failedPrecondition('工作区存在活跃的多身份接力线程或子 Agent，请先停止后再归档。', { code: 'RELAY_ACTIVE', ...guard });
     }
   }
 
@@ -753,9 +770,18 @@ export class GroupStore {
     });
   }
   isDeleting(workspaceId: string): boolean { return this.deletingGroups.has(workspaceId); }
+  isArchiving(workspaceId: string): boolean { return this.archivingWorkspaces.has(workspaceId); }
+
+  async withArchiving<T>(workspaces: readonly string[], run: () => Promise<T>): Promise<T> {
+    for (const workspaceId of workspaces) this.requireGroupAvailable(workspaceId);
+    for (const workspaceId of workspaces) this.archivingWorkspaces.add(workspaceId);
+    try { return await run(); }
+    finally { for (const workspaceId of workspaces) this.archivingWorkspaces.delete(workspaceId); }
+  }
 
   requireGroupAvailable(workspaceId: string): void {
     if (this.isDeleting(workspaceId)) throw busy('项目组正在解绑。');
+    if (this.isArchiving(workspaceId)) throw busy('工作区正在归档。');
   }
 
   async delete(workspaceId: string, stopMembers: (memberIds: string[]) => Promise<void>,

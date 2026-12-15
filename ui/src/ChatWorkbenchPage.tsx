@@ -7,18 +7,20 @@ import {
   formatVortexError,
   usePaperToast,
   useUiBridge,
+  useUiEvent,
   useUiLocale,
   useViewportTier,
   type ListDetailMode,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { ChatPreviews } from "./chat-previews.js";
 import { buildArchiveCompletedPlan, buildUndoArchivedCompletedItems } from "./group-runtime-status.js";
 import { SessionListPane } from "./GroupListPane.js";
 import { GroupWorkspaceView } from "./GroupWorkspaceView.js";
 import { RelayCreateDrawer } from "./RelayCreateDrawer.js";
 import { RelayWorkspaceView } from "./RelayWorkspaceView.js";
 import { SecretaryView } from "./SecretaryView.js";
-import { pruneSecretarySnapshots, syncSecretarySnapshotBridge } from "./secretary-snapshot.js";
+import { clearSecretarySnapshots, pruneSecretarySnapshots, syncSecretarySnapshotBridge } from "./secretary-snapshot.js";
 import { RelayRenameDialog } from "./SidebarMenu.js";
 import { TaskAssignDrawer } from "./TaskAssignDrawer.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
@@ -46,6 +48,7 @@ import {
   type SecretarySummary,
   type StandardIdentityItem,
   type TaskAssignResult,
+  type WorkspaceCleanupSummary,
   type WorkspaceFilesSignal,
 } from "./types.js";
 
@@ -124,6 +127,7 @@ export function ChatWorkbenchPage({
 }: ChatWorkbenchPageProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const previews = useMemo(() => new ChatPreviews(), [bridge]);
   const toast = usePaperToast();
   const tier = useViewportTier();
   const { openScanHarness } = useWrittenIdentityContext();
@@ -141,6 +145,8 @@ export function ChatWorkbenchPage({
   const [deleteTarget, setDeleteTarget] = useState<RelayThreadSummary | null>(null);
   const [deletingRelay, setDeletingRelay] = useState(false);
   const [deleteRelayError, setDeleteRelayError] = useState<string | null>(null);
+  const [archiveStopTarget, setArchiveStopTarget] = useState<{ key: string; name: string } | null>(null);
+  const [archivingStopActive, setArchivingStopActive] = useState(false);
 
   useEffect(() => {
     if (!relayCreateRequest?.seq) return;
@@ -152,6 +158,15 @@ export function ChatWorkbenchPage({
     syncSecretarySnapshotBridge(bridge);
   }, [bridge]);
 
+  useUiEvent("throne.disconnected", () => {
+    previews.clear();
+    clearSecretarySnapshots();
+  });
+
+  useLayoutEffect(() => {
+    if (loaded) previews.prune(catalog);
+  }, [previews, loaded, catalog]);
+
   useEffect(() => {
     if (!loaded) return;
     pruneSecretarySnapshots(new Set((catalog.secretaries ?? []).map((s) => s.id)));
@@ -162,6 +177,7 @@ export function ChatWorkbenchPage({
     setRenameTarget(null);
     setDeleteTarget(null);
     setDeleteRelayError(null);
+    setArchiveStopTarget(null);
   }, [sectionEpoch]);
 
   const secretaries = catalog.secretaries ?? [];
@@ -297,49 +313,81 @@ export function ChatWorkbenchPage({
     [bridge, runKeyAction, onRefreshCatalog, onStatus],
   );
 
-  const promptArtifactsCleanup = useCallback(
+  const promptArtifactsCleanupIfReclaimable = useCallback(
     (workspaceId: string, groupName: string) => {
-      if (!catalog.workspaces.some((w) => w.id === workspaceId)) return;
-      toast.push({
-        tone: "info",
-        text: t("written.artifacts.reclaimToastText", "项目组「{name}」已归档或完结，可按需安全回收中间产物。", {
-          name: groupName,
-        }),
-        durationMs: 6500,
-        action: {
-          label: t("written.artifacts.reclaimHint", "前往结项清理 ↗"),
-          onClick: () =>
-            onNavigateSection({
-              pageId: "plugin-hikoo-library-of-ai",
-              workspaceId,
-              tab: "cleanup",
+      if (!bridge || !catalog.workspaces.some((w) => w.id === workspaceId)) return;
+      void bridge
+        .invoke<WorkspaceCleanupSummary>("workspaceFiles.cleanupSummary", { workspaceId })
+        .then((summary) => {
+          if (!summary || (summary.hikooManagedReclaimBytes ?? 0) <= 0) return;
+          toast.push({
+            tone: "info",
+            text: t("written.artifacts.reclaimToastText", "项目组「{name}」已完结，可按需安全回收托管中间产物。", {
+              name: groupName,
             }),
-        },
-      });
+            durationMs: 6500,
+            action: {
+              label: t("written.artifacts.reclaimHint", "前往结项清理 ↗"),
+              onClick: () =>
+                onNavigateSection({
+                  pageId: "plugin-hikoo-library-of-ai",
+                  workspaceId,
+                  tab: "cleanup",
+                }),
+            },
+          });
+        })
+        .catch(() => undefined);
     },
-    [catalog.workspaces, onNavigateSection, toast],
+    [bridge, catalog.workspaces, onNavigateSection, toast],
   );
 
   const handleToggleArchive = useCallback(
     (key: string, nextArchived: boolean) => {
       if (!bridge) return;
       void runKeyAction(key, async () => {
-        await bridge.invoke("listPrefs.set", { key, archived: nextArchived });
-        await onRefreshCatalog();
-        onStatus(
-          nextArchived
-            ? "已归档，可在底部「已归档」展开查看或恢复。"
-            : "已取消归档并恢复至主列表。",
-        );
-        if (nextArchived && key.startsWith("group:")) {
-          const wsId = key.slice("group:".length);
-          const group = catalog.groups.find((g) => g.workspaceId === wsId);
-          if (group) promptArtifactsCleanup(wsId, group.name);
+        try {
+          await bridge.invoke("listPrefs.set", { key, archived: nextArchived });
+          await onRefreshCatalog();
+          onStatus(
+            nextArchived
+              ? t("written.archive.doneCollapsed", "已归档，可在底部「已归档」展开查看或恢复。")
+              : t("written.archive.restored", "已取消归档并恢复至主列表。"),
+          );
+        } catch (err) {
+          const code = (err as { details?: { code?: string } } | null)?.details?.code;
+          if (nextArchived && (code === "WORKSPACE_ACTIVE_SESSIONS" || code === "RELAY_ACTIVE")) {
+            const wsId = key.startsWith("group:") ? key.slice("group:".length) : "";
+            const groupName = catalog.groups.find((g) => g.workspaceId === wsId)?.name ?? wsId;
+            setArchiveStopTarget({ key, name: groupName || key });
+            return;
+          }
+          throw err;
         }
       });
     },
-    [bridge, catalog.groups, runKeyAction, onRefreshCatalog, onStatus, promptArtifactsCleanup],
+    [bridge, catalog.groups, runKeyAction, onRefreshCatalog, onStatus],
   );
+
+  const handleConfirmArchiveStopActive = useCallback(async () => {
+    if (!bridge || !archiveStopTarget || archivingStopActive) return;
+    setArchivingStopActive(true);
+    try {
+      await bridge.invoke("listPrefs.set", {
+        key: archiveStopTarget.key,
+        archived: true,
+        stopActive: true,
+      });
+      await onRefreshCatalog();
+      setArchiveStopTarget(null);
+      onStatus(t("written.archive.doneStoppedAndCollapsed", "已停止活跃会话并归档，可在底部「已归档」展开查看或恢复。"));
+    } catch (err) {
+      onStatus(formatVortexError(err), true);
+      setArchiveStopTarget(null);
+    } finally {
+      setArchivingStopActive(false);
+    }
+  }, [archiveStopTarget, archivingStopActive, bridge, onRefreshCatalog, onStatus]);
 
   const handleArchiveCompleted = useCallback(() => {
     if (!bridge || archivingCompleted) return;
@@ -408,11 +456,11 @@ export function ChatWorkbenchPage({
               : "已恢复项目组";
         onStatus(`${verb}「${group.name}」。`);
         if (lifecycle === "completed") {
-          promptArtifactsCleanup(group.workspaceId, group.name);
+          promptArtifactsCleanupIfReclaimable(group.workspaceId, group.name);
         }
       });
     },
-    [bridge, runKeyAction, onRefreshCatalog, onStatus, promptArtifactsCleanup],
+    [bridge, runKeyAction, onRefreshCatalog, onStatus, promptArtifactsCleanupIfReclaimable],
   );
 
   const handleGroupStopAll = useCallback(
@@ -672,6 +720,7 @@ export function ChatWorkbenchPage({
           activeRelay ? (
             <RelayWorkspaceView
               key={`${activeRelay.workspaceId}:${activeRelay.threadId}`}
+              previews={previews}
               workspaceId={activeRelay.workspaceId}
               threadId={activeRelay.threadId}
               identities={standardIdentities}
@@ -710,7 +759,8 @@ export function ChatWorkbenchPage({
             />
           ) : selectedGroup ? (
             <GroupWorkspaceView
-              key={selectedGroup.workspaceId}
+              key={`${selectedGroup.workspaceId}:${selectedGroup.rootPath}`}
+              previews={previews}
               summary={selectedGroup}
               archived={isGroupArchived(selectedGroup, catalog.listPrefs)}
               groups={catalog.groups}
@@ -886,6 +936,28 @@ export function ChatWorkbenchPage({
           }
         }}
         onConfirm={() => void handleRelayDeleteConfirm()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(archiveStopTarget)}
+        title={t("written.archive.stopActiveTitle", "停止活跃会话并归档？")}
+        text={
+          archiveStopTarget
+            ? t(
+                "written.archive.stopActiveText",
+                "「{name}」当前存在运行中的会话或接力任务。确认后将先停止相关会话与托管服务，再收起至「已归档」（绝不删除磁盘文件）。",
+                { name: archiveStopTarget.name },
+              )
+            : ""
+        }
+        confirmLabel={t("written.archive.stopActiveConfirm", "停止会话并归档")}
+        cancelLabel={t("written.action.cancel", "取消")}
+        danger
+        busy={archivingStopActive}
+        onCancel={() => {
+          if (!archivingStopActive) setArchiveStopTarget(null);
+        }}
+        onConfirm={() => void handleConfirmArchiveStopActive()}
       />
     </div>
   );

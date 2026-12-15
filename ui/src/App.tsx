@@ -380,6 +380,7 @@ export function App() {
   const [progressSignal, setProgressSignal] = useState(0);
   const [statusSignal, setStatusSignal] = useState(0);
   const [secretarySignal, setSecretarySignal] = useState(0);
+  const [secretaryEditorSignal, setSecretaryEditorSignal] = useState(0);
   const [relaySignal, setRelaySignal] = useState(0);
   const [historianSignal, setHistorianSignal] = useState(0);
   const [historianJobsSignal, setHistorianJobsSignal] = useState(0);
@@ -393,6 +394,13 @@ export function App() {
   chatDetailVisibleRef.current = chatDetailVisible;
   const chatSelectedIdRef = useRef<string | null>(chatSelectedId);
   chatSelectedIdRef.current = chatSelectedId;
+  const signalSecretaryChange = useCallback((id?: string) => {
+    // The configuration page can have a different secretary selected.
+    setSecretaryEditorSignal((n) => n + 1);
+    if (!id || id === parseSecretaryId(chatSelectedIdRef.current)) {
+      setSecretarySignal((n) => n + 1);
+    }
+  }, []);
   const catalogRef = useRef<CatalogResponse>(catalog);
   catalogRef.current = catalog;
   const loadedRef = useRef(loaded);
@@ -979,7 +987,7 @@ export function App() {
       dirty.historianJobs = false;
       dirty.knowledge = false;
       void refreshCatalog();
-      if (snapshot.secretary) setSecretarySignal((n) => n + 1);
+      if (snapshot.secretary) signalSecretaryChange();
       if (snapshot.relay) setRelaySignal((n) => n + 1);
       if (historianEnabled) {
         if (snapshot.historian) setHistorianSignal((n) => n + 1);
@@ -996,7 +1004,7 @@ export function App() {
       else if (snapshot.chat) setChatSignal((n) => n + 1);
       if (snapshot.status && !snapshot.group) setStatusSignal((n) => n + 1);
     },
-    [refreshCatalog],
+    [refreshCatalog, signalSecretaryChange],
   );
 
   useUiEvent<MainSectionNavPayload>("shell.section", (payload) => {
@@ -1114,18 +1122,21 @@ export function App() {
       if (!data.groupChanged && !data.secretaryChanged && !data.relayChanged && !data.docsChanged && !data.progressChanged && !data.workspaceId) return;
     }
     if (data.relayChanged) {
+      const affectsSelection = activeRelaySel &&
+        (!data.workspaceId || data.workspaceId === activeRelaySel.workspaceId) &&
+        (!data.threadId || data.threadId === activeRelaySel.threadId);
       if (visible) {
-        setRelaySignal((n) => n + 1);
+        if (affectsSelection) setRelaySignal((n) => n + 1);
         scheduleCatalogRefresh();
       } else {
-        dirty.relay = true;
+        if (affectsSelection) dirty.relay = true;
         dirty.catalog = true;
       }
       if (!data.groupChanged && !data.secretaryChanged && !data.docsChanged && !data.progressChanged) return;
     }
     if (data.secretaryChanged) {
       if (visible) {
-        setSecretarySignal((n) => n + 1);
+        signalSecretaryChange(data.secretaryId);
         setGroupsConfigSignal((n) => n + 1);
         scheduleCatalogRefresh();
       } else {
@@ -1153,7 +1164,7 @@ export function App() {
     }
     if (data.groupChanged) {
       if (visible) {
-        setSecretarySignal((n) => n + 1);
+        signalSecretaryChange();
         setGroupsConfigSignal((n) => n + 1);
         scheduleCatalogRefresh();
       } else {
@@ -1263,9 +1274,13 @@ export function App() {
 
   useUiEvent<{ kind?: string }>("opendata.changed", (payload) => {
     if (payload?.kind && !CATALOG_OPENDATA_KINDS.has(payload.kind)) return;
+    const updateRelay = parseRelaySelection(chatSelectedIdRef.current) &&
+      (!payload?.kind || ["identity", "harness", "gateway", "workspace"].includes(payload.kind));
     if (viewVisibleRef.current) {
+      if (updateRelay) setRelaySignal((n) => n + 1);
       scheduleCatalogRefresh();
     } else {
+      if (updateRelay) hiddenDirtyRef.current.relay = true;
       hiddenDirtyRef.current.catalog = true;
     }
   });
@@ -1294,7 +1309,7 @@ export function App() {
       return;
     }
     void refreshCatalog();
-    setSecretarySignal((n) => n + 1);
+    signalSecretaryChange();
     setRelaySignal((n) => n + 1);
     if (historianEnabled) {
       setHistorianSignal((n) => n + 1);
@@ -1633,7 +1648,7 @@ export function App() {
                       onOnboardingCreateHandled={(seq) => {
                         setOnboardingCreateSecretary((prev) => (prev?.seq === seq ? null : prev));
                       }}
-                      secretarySignal={secretarySignal}
+                      secretarySignal={secretaryEditorSignal}
                       sectionEpoch={sectionEpoch}
                       active={activeSection === "secretary" && viewVisible}
                       onNavigateSection={navigateSection}

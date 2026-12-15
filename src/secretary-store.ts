@@ -216,6 +216,7 @@ export interface SecretaryMessage {
   seq: number;
   id: string;
   ts: string;
+  anchorSeq?: number;
   role: 'user' | 'secretary' | 'system';
   text: string;
   replyToMessageId?: string;

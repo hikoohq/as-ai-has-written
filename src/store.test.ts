@@ -22,6 +22,13 @@ import { inferAutoOrgChart, orgChartPath, OrgChartService, reconcileOrgChart } f
 import { Tasks } from './tasks.js';
 import { capabilityStub, deferred, fixtureContext, fixtureHost, fixturePlugin, group, groupFixture, secretaryFixture, secretaryGroup, stamp, until } from '../testing/groups.js';
 
+function mockNoActiveWorkspaceSessions(t: TestContext) {
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    return method === 'sessions.activeInWorkspace' ? Promise.resolve([]) : call.call(this, method, params);
+  });
+}
+
 test('workspace archiving preserves service settings saved during the archive checks', async t => {
   const { store, root, workspaceId } = await groupFixture(t);
   const workspace = (await readWorkspaceFile(root))!;
@@ -513,6 +520,7 @@ test('sidebar RPCs update lifecycle, reconcile activity and stop only live membe
 });
 
 test('archiveCompleted uses the committed lifecycle inside the list preferences mutation', async t => {
+  mockNoActiveWorkspaceSessions(t);
   const f = await secretaryFixture(t);
   await f.workspace('ready');
   type Archived = { prefs: { pinned: string[]; archived: string[] }; archived: { key: string; wasPinned: boolean }[] };
@@ -680,7 +688,11 @@ test('late sessions.open is closed once after the 60-second timeout', async t =>
 });
 
 test('workspaces.quickCreate tags workspaces and 3-way archive sync keeps workspace, group and listPrefs aligned', async t => {
+  mockNoActiveWorkspaceSessions(t);
   const f = await secretaryFixture(t);
+  await assert.rejects(f.rpc('workspaces.quickCreate', { name: 'Overlapping', rootPath: f.root }), {
+    code: 'FAILED_PRECONDITION', details: { code: 'WORKSPACE_ROOT_OVERLAP', workspaceId: 'main' },
+  });
   const quickRoot = join(f.dir, 'quick-ws');
   await mkdir(quickRoot, { recursive: true });
 

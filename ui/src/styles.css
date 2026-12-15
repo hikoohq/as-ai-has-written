@@ -2801,6 +2801,10 @@ b .written-mention-inline {
   padding: 10px 0 4px;
 }
 
+.written-transcript > .written-sec-stream-host {
+  padding: 0;
+}
+
 /* G-17 Member live working context panel */
 .written-member-top.is-clickable {
   cursor: pointer;

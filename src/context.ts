@@ -88,6 +88,7 @@ export async function readMemberContextView(
   const origin = route.mode === 'native' && adapter?.kind === 'desktop' ? 'desktop' as const : 'client' as const;
   const activeViewMode = viewMode === 'auto' ? (origin === 'desktop' || !isLatest ? 'history' : 'live') : viewMode;
   const preferOffline = activeViewMode === 'history';
+  const queuedMessages = isLatest && !beforeId ? await members.queuedMessagesFor(workspaceId, memberId, live) : [];
   const history = selectedRecordId === undefined && current
     ? { messages: [], truncated: false, source: 'offline' as const, nodeId: 'local', historyNote: '该成员尚未产生会话历史记录。' }
     : await memberHistory(store.host, { ...input, recordId: selectedRecordId }, !!live && !preferOffline, preferOffline, store.home);
@@ -116,6 +117,7 @@ export async function readMemberContextView(
     messages, truncated, ...(oldestId ? { oldestId } : {}),
     ...(fallbackMeta ? { meta: fallbackMeta } : {}),
     ...(directFailures.length ? { directFailures } : {}),
+    ...(queuedMessages.length ? { queuedMessages } : {}),
     ...(activeViewMode === 'live' && isLatest && !beforeId ? liveTurns.snapshot(live?.id) : {}), ...(historyNote ? { historyNote } : {}),
   };
 }

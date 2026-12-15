@@ -1426,8 +1426,32 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.chat.ccLabel": { "zh-CN": "抄送：{targets}", en: "CC: {targets}" },
   "written.artifacts.reclaimHint": { "zh-CN": "前往结项清理 ↗", en: "Open Cleanup ↗" },
   "written.artifacts.reclaimToastText": {
-    "zh-CN": "项目组「{name}」已归档或完结，可按需勾选将克隆仓与临时产物移入废纸篓。",
-    en: "Group \"{name}\" is archived or completed. You can selectively move clones & temp files to Trash.",
+    "zh-CN": "项目组「{name}」已完结，可按需安全回收托管中间产物。",
+    en: "Group \"{name}\" is completed. You can selectively reclaim Hikoo-managed artifacts to Trash.",
+  },
+  "written.archive.doneCollapsed": {
+    "zh-CN": "已归档，可在底部「已归档」展开查看或恢复。",
+    en: "Archived. Expand “Archived” at the bottom to view or restore.",
+  },
+  "written.archive.doneStoppedAndCollapsed": {
+    "zh-CN": "已停止活跃会话并归档，可在底部「已归档」展开查看或恢复。",
+    en: "Stopped active sessions and archived. Expand “Archived” at the bottom to view or restore.",
+  },
+  "written.archive.restored": {
+    "zh-CN": "已取消归档并恢复至主列表。",
+    en: "Unarchived and restored to the main list.",
+  },
+  "written.archive.stopActiveTitle": {
+    "zh-CN": "停止活跃会话并归档？",
+    en: "Stop active sessions and archive?",
+  },
+  "written.archive.stopActiveText": {
+    "zh-CN": "「{name}」当前存在运行中的会话或接力任务。确认后将先停止相关会话与托管服务，再收起至「已归档」（绝不删除磁盘文件）。",
+    en: "“{name}” has active sessions or relay tasks running. Confirm to stop them and managed services first, then collapse to Archived (no files will be deleted).",
+  },
+  "written.archive.stopActiveConfirm": {
+    "zh-CN": "停止会话并归档",
+    en: "Stop & Archive",
   },
   // Secretary managed groups collapsible header bar (#4)
   "written.sec.groups.summaryMixed": {
@@ -2739,6 +2763,28 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.askUser.receiptTitle": { "zh-CN": "已回复提问", en: "Response Sent" },
   "written.askUser.receiptOtherPrefix": { "zh-CN": "其他：", en: "Other: " },
   "written.askUser.receiptDismiss": { "zh-CN": "收起回执", en: "Dismiss receipt" },
+  "written.msgAction.reply": { "zh-CN": "回复整条", en: "Reply" },
+  "written.msgAction.replyAria": { "zh-CN": "回复 {author}{seq}", en: "Reply to {author}{seq}" },
+  "written.msgAction.copyMarkdown": { "zh-CN": "复制 Markdown 原文", en: "Copy Markdown" },
+  "written.msgAction.copied": { "zh-CN": "已复制", en: "Copied" },
+  "written.msgAction.copiedMarkdownStatus": { "zh-CN": "已复制 Markdown 原文。", en: "Copied Markdown." },
+  "written.msgAction.copyFailed": { "zh-CN": "复制失败，请手动复制。", en: "Copy failed. Please copy manually." },
+  "written.msgAction.distill": { "zh-CN": "转为评测题", en: "Save as eval scenario" },
+  "written.msgAction.distillAria": { "zh-CN": "将此条消息提炼为评测题", en: "Distill message into eval scenario" },
+  "written.msgAction.distillSaved": { "zh-CN": "已保存本机评测考题「{name}」。", en: "Saved local eval scenario \"{name}\"." },
+  "written.msgAction.forward": { "zh-CN": "转发", en: "Forward" },
+  "written.msgAction.forwardAria": { "zh-CN": "转发消息", en: "Forward message" },
+  "written.member.directQueued": {
+    "zh-CN": "已排队，当前回合结束后将自动发送给「{name}」（未写入群聊）。",
+    en: "Queued; will be sent automatically to \"{name}\" after the current turn finishes (not posted to group chat).",
+  },
+  "written.relay.queued": {
+    "zh-CN": "已加入队列，当前回合结束后将自动继续。",
+    en: "Queued; will continue automatically after the current turn finishes.",
+  },
+  "written.chat.loadFailed": { "zh-CN": "未能加载群聊消息", en: "Could not load group messages" },
+  "written.chat.loadingGroup": { "zh-CN": "正在加载项目组…", en: "Loading group…" },
+  "written.action.retry": { "zh-CN": "重试", en: "Retry" },
 };
 
 i18n.register(WRITTEN_MESSAGES);

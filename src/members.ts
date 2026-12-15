@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { relative, resolve, sep } from 'node:path';
+import { rm } from 'node:fs/promises';
+import { join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { busy, failedPrecondition, forbidden, HARNESS_STEER_REASONS, HOST_MCP_BY_SCOPE, invalidArgument, isValidQuotaBucket, isVortexError, notFound, notSupported, supportsTuiLaunch, supportsTuiResume, VortexError, type HarnessCapabilities, type HarnessOpenDesktopResult, type HarnessRecoverResult, type HarnessRecoveryAction, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessSteerResult, type HarnessTargetKind, type HarnessTurnEvent, type HarnessTurnResult, type PluginHostBridge, type PluginLogger, type QuotaScopeRef, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { parseSessionRoute, readCatalog, readResource, readSessionIndex, resolveIdentity, resolveSessionRoute, sameSessionRoute, type Catalog, type Document, type Group, type GroupMember, type Harness, type Identity, type SessionRecord } from '@hikoo-core/ai-scroll-spec';
-import { SerialQueue } from '@hikoo-core/ai-tide-core';
+import { readJsonValidated, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { GroupStore, id, requireLeadFullControl, sessionRotationSettings, type Project, type ProjectGroup, type ProjectGroupMember } from './store.js';
 import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRoot, loginTerminal, memberDisplayName, memberRef, memberTools, normalizePromptForResume, resolveMemberIdentityName, ROTATION_CONTEXT_HEADER, route, teamPrompt, type Message } from './rules.js';
 import { readProgress } from './progress.js';
@@ -30,6 +31,14 @@ type TakeoverDelivery = { busy(key: string): boolean; rotating?(workspaceId: str
   fallbackBeforeStart?(workspaceId: string, memberId: string): Promise<boolean | void> | undefined; kick(workspaceId: string, memberId: string): void };
 interface SessionProblem { state: 'exited' | 'error'; reason?: string; warnings?: { code: string }[] }
 export interface DirectFailure { messageId: string; error: string; ts: string; outcome?: DeliveryOutcome }
+const directMessageSchema = z.object({ messageId: z.string(), text: z.string(), createdAt: z.string() });
+const directQueueSchema = z.object({
+  sessionId: z.string(), pending: z.array(directMessageSchema), claimed: directMessageSchema.optional(),
+});
+type DirectMessage = z.infer<typeof directMessageSchema>;
+type DirectQueue = z.infer<typeof directQueueSchema>;
+type DirectIssue = { reason: string; outcome: DeliveryOutcome };
+type DirectTerminal = { sessionId: string; messageId?: string; issue?: DirectIssue };
 interface MemberLiveStatus {
   session?: Opened;
   warnings: Opened['warnings'];
@@ -43,6 +52,11 @@ export const isOnline = (state?: MemberState) => isRunning(state) || state === '
 const worktreesUnavailable = '暂时无法读取';
 const tuiUnsupported = 'This member Harness does not support TUI takeover.';
 const directFailureFallback = '成员未能接收该条直发消息。';
+const cancelledDirectMessage = '成员会话已停止或变更，排队中的消息已取消。';
+function directReceiptIssue(receipt: HarnessTurnResult): DirectIssue | undefined {
+  if (!receipt.accepted) return { reason: safeFailureReason({ code: receipt.error }, directFailureFallback), outcome: 'not-sent' };
+  if (receipt.complete === false || receipt.error) return { reason: deliveryInterruptedMessage, outcome: 'follow-up-failed' };
+}
 const problemReason = (error: unknown) => (error instanceof Error ? error.message : String(error)).trim() || undefined;
 const problemCode = (error: unknown) => {
   const code = (error as { details?: { code?: unknown } } | null | undefined)?.details?.code;
@@ -127,6 +141,9 @@ export class Members {
   private readonly deliveryErrors = new Map<string, { sessionId: string; reason: string; hard: boolean; recoverableOnMcp?: boolean; attemptId?: string }>();
   private readonly activeSince = new Map<string, string>();
   private readonly directFailures = new Map<string, DirectFailure[]>();
+  private readonly directTurns = new Map<string, { sessionId: string; messageId: string }>();
+  private readonly membersWithQueuedMessages = new Set<string>();
+  private readonly directQueueWrites = new Set<Promise<void>>();
   private readonly intentionalCloses = new Set<string>();
   private readonly lifecycle = new Map<string, { queue: SerialQueue; pending: number }>();
   private readonly starting = new Map<string, number>();
@@ -140,7 +157,8 @@ export class Members {
   constructor(readonly store: GroupStore, readonly host: PluginHostBridge, readonly pluginId: string,
     private readonly liveTurns?: LiveTurnTracker, private readonly quota?: GatewayQuota,
     private readonly onDirectFailure?: (failure: DirectFailure & { workspaceId: string; memberId: string }) => void,
-    private readonly takeoverDelivery?: TakeoverDelivery, logger: Pick<PluginLogger, 'warn'> = console) {
+    private readonly takeoverDelivery?: TakeoverDelivery, private readonly logger: Pick<PluginLogger, 'warn'> = console,
+    private readonly dataDir = join(store.home, 'data', pluginId)) {
     this.workspaceServices = new WorkspaceServices(host, logger);
     const remote = remoteTui(host);
     const target = (key: string) => this.takeoverTargets.get(key)!;
@@ -198,6 +216,9 @@ export class Members {
   }
   isStarting(workspaceId: string, memberId: string) {
     return this.starting.has(this.key(workspaceId, memberId));
+  }
+  hasDirectTurn(workspaceId: string, memberId: string) {
+    return this.directTurns.has(this.key(workspaceId, memberId));
   }
   private beginStarting(workspaceId: string, memberId: string) {
     const key = this.key(workspaceId, memberId);
@@ -402,6 +423,15 @@ export class Members {
     if (!key) return;
     const current = this.sessions.get(key);
     if (current && current.id !== sessionId) return;
+    const [workspaceId, memberId] = key.split('/');
+    if (closed) {
+      void this.change(key, () => this.cancelDirectQueue(workspaceId, memberId, sessionId)).catch(error => this.logDirectQueueError(error));
+    } else if (event.type === 'turn-completed') {
+      this.kickDirectQueue(workspaceId, memberId, { sessionId, messageId: event.result.messageId, issue: directReceiptIssue(event.result) });
+    } else if (event.type === 'turn-failed' || event.type === 'turn-cancelled') {
+      this.kickDirectQueue(workspaceId, memberId, { sessionId, messageId: event.messageId,
+        issue: { reason: deliveryInterruptedMessage, outcome: 'follow-up-failed' } });
+    }
     if (event.type === 'commands' && current) {
       const { workspaceId, memberId } = this.ownerOf(sessionId)!;
       void this.store.project(workspaceId).then(({ root, group }) => {
@@ -426,7 +456,6 @@ export class Members {
       if (current && !closed) current.status = { ...current.status, metrics };
       if (event.type === 'metrics' || event.type === 'async-reply') return;
     }
-    const workspaceId = key.slice(0, key.indexOf('/'));
     if (closed) {
       this.sessions.delete(key);
       if (!intentional) this.problems.set(key, { state: 'exited', reason: event.reason });
@@ -640,6 +669,7 @@ export class Members {
     if (this.tui.isInTui(key)) throw busy('Member is in TUI takeover.');
     this.store.requireGroupAvailable(workspaceId);
     const project = await this.store.project(workspaceId), member = requireEnabledMember(project.group, memberId);
+    if (project.workspaceArchived) throw failedPrecondition('请先恢复已归档的工作区。');
     if (member.fallbackRun?.stopped) await this.clearQuotaStop(workspaceId, memberId);
     const existing = await this.find(workspaceId, memberId, undefined, project.root);
     if (existing) {
@@ -708,16 +738,21 @@ export class Members {
       }
     }
     if (commandMode === 'text') text = plainCommandText(text);
-    const { mode, sessionId, turn, failures } = await this.change(key, async () => {
+    const message: DirectMessage = { messageId, text, createdAt: new Date().toISOString() };
+    const result = await this.change(key, async () => {
       if (this.takeoverDelivery?.rotating?.(workspaceId, memberId)) throw busy('Member is rotating its session.');
       const session = await this.ensureStarted(workspaceId, memberId, key);
-      const params = { sessionId: session.id, text, messageId };
-      const steer = session.status.state === 'running' &&
+      const saved = await this.readDirectQueue(workspaceId, memberId);
+      if (saved && saved.sessionId !== session.id) await this.cancelDirectQueue(workspaceId, memberId);
+      const queue: DirectQueue = saved?.sessionId === session.id ? saved : { sessionId: session.id, pending: [] };
+      const waiting = queue.pending.length > 0 || Boolean(queue.claimed);
+      const steer = !waiting && session.status.state === 'running' &&
         (await this.adapters()).some(a => a.targetId === session.targetId && a.capabilities?.steer === true);
+      this.store.requireGroupAvailable(workspaceId);
       if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
       if (steer) {
         this.liveTurns?.excludeGroupTurn(session.id);
-        const receipt = await this.call<HarnessSteerResult>('harness.steer', params);
+        const receipt = await this.call<HarnessSteerResult>('harness.steer', { sessionId: session.id, text, messageId });
         if (receipt.accepted) return { mode: 'steer' as const, sessionId: session.id };
         if (receipt.outcome === 'unverified') {
           throw failedPrecondition('Direct steer could not be confirmed.', {
@@ -727,43 +762,180 @@ export class Members {
         }
         if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
       }
-      // Release the session lane after dispatch so arrivals can steer the in-flight turn.
-      let failures = this.directFailures.get(key);
-      if (!failures) this.directFailures.set(key, failures = []);
-      return { mode: 'send' as const, sessionId: session.id, turn: this.call<HarnessTurnResult>('harness.send', params), failures };
+      if (waiting || steer || session.status.state !== 'idle' || this.directTurns.has(key) || this.takeoverDelivery?.busy(key)) {
+        this.store.requireGroupAvailable(workspaceId);
+        await this.writeDirectQueue(workspaceId, memberId, { ...queue, pending: [...queue.pending, message] });
+        this.store.changed(workspaceId);
+        return { mode: 'queued' as const, sessionId: session.id };
+      }
+      this.store.requireGroupAvailable(workspaceId);
+      const awaitAcceptance = this.dispatchDirect(workspaceId, memberId, session.id, message);
+      return { mode: 'send' as const, sessionId: session.id, awaitAcceptance };
     });
-    if (mode === 'send') {
-      let responded = false;
-      const reportFailure = (error: string, outcome: DeliveryOutcome) => {
-        // A late result from before a stop or rotation belongs to the discarded array.
-        if (this.directFailures.get(key) !== failures) return;
-        const failure = { messageId, error, outcome, ts: new Date().toISOString() };
-        failures.push(failure);
-        if (failures.length > 5) failures.shift();
-        this.onDirectFailure?.({ workspaceId, memberId, ...failure });
-      };
-      const confirmation = turn.then(receipt => {
-        if (!receipt.accepted) {
-          const reason = safeFailureReason({ code: receipt.error }, directFailureFallback);
-          if (!responded) throw failedPrecondition(reason);
-          reportFailure(reason, 'not-sent');
-        } else if (receipt.complete === false || receipt.error) {
-          reportFailure(deliveryInterruptedMessage, 'follow-up-failed');
-        }
+    if (result.mode === 'send') await result.awaitAcceptance();
+    if (result.mode === 'queued') this.kickDirectQueue(workspaceId, memberId);
+    return { sent: true as const, mode: result.mode, sessionId: result.sessionId, messageId };
+  }
+
+  private directQueueFile(workspaceId: string, memberId: string) {
+    return join(this.dataDir, 'direct-queues', id(workspaceId), id(memberId) + '.json');
+  }
+
+  private readDirectQueue(workspaceId: string, memberId: string) {
+    return readJsonValidated(this.directQueueFile(workspaceId, memberId), directQueueSchema);
+  }
+
+  private async writeDirectQueue(workspaceId: string, memberId: string, queue?: DirectQueue) {
+    if (this.disposed) throw failedPrecondition('成员会话服务已关闭。');
+    const key = this.key(workspaceId, memberId), file = this.directQueueFile(workspaceId, memberId);
+    const write = queue && (queue.pending.length || queue.claimed)
+      ? writeJsonAtomic(file, queue, { mode: 0o600 }).then(() => { this.membersWithQueuedMessages.add(key); })
+      : rm(file, { force: true }).then(() => { this.membersWithQueuedMessages.delete(key); });
+    this.directQueueWrites.add(write);
+    try { await write; }
+    finally { this.directQueueWrites.delete(write); }
+  }
+
+  async queuedMessagesFor(workspaceId: string, memberId: string, session?: SessionSummary): Promise<DirectMessage[]> {
+    const queue = await this.readDirectQueue(workspaceId, memberId);
+    if (!queue) return [];
+    this.membersWithQueuedMessages.add(this.key(workspaceId, memberId));
+    if (queue.sessionId !== session?.id || (session.status.state !== 'unknown' && !isRunning(session.status.state)))
+      this.kickDirectQueue(workspaceId, memberId);
+    return queue.sessionId === session?.id ? [...(queue.claimed ? [queue.claimed] : []), ...queue.pending] : [];
+  }
+
+  private logDirectQueueError(error: unknown) {
+    this.logger.warn('Could not advance a private member queue.', { code: isVortexError(error) ? error.code : undefined });
+  }
+
+  private recordDirectFailure(workspaceId: string, memberId: string, messageId: string, error: string, outcome: DeliveryOutcome) {
+    const key = this.key(workspaceId, memberId), failures = this.directFailures.get(key) ?? [];
+    this.directFailures.set(key, failures);
+    const failure = { messageId, error, outcome, ts: new Date().toISOString() };
+    failures.push(failure);
+    if (failures.length > 5) failures.shift();
+    this.onDirectFailure?.({ workspaceId, memberId, ...failure });
+  }
+
+  private async cancelDirectQueue(workspaceId: string, memberId: string, sessionId?: string) {
+    const queue = await this.readDirectQueue(workspaceId, memberId);
+    if (!queue || sessionId !== undefined && sessionId !== queue.sessionId) return;
+    this.directTurns.delete(this.key(workspaceId, memberId));
+    await this.writeDirectQueue(workspaceId, memberId);
+    if (queue.claimed)
+      this.recordDirectFailure(workspaceId, memberId, queue.claimed.messageId, deliveryUnverifiedMessage, 'unverified');
+    for (const row of queue.pending)
+      this.recordDirectFailure(workspaceId, memberId, row.messageId, cancelledDirectMessage, 'not-sent');
+    this.store.changed(workspaceId);
+  }
+
+  async cancelWorkspaceDirectQueues(workspaceId: string, memberIds: readonly string[]) {
+    for (const memberId of memberIds)
+      await this.change(this.key(workspaceId, memberId), () => this.cancelDirectQueue(workspaceId, memberId));
+  }
+
+  private directDispatchBlocked(workspaceId: string, memberId: string, key: string) {
+    return this.disposed || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId) ||
+      this.bindingChanges.has(key) || this.tui.isInTui(key) || this.takeoverDelivery?.rotating?.(workspaceId, memberId);
+  }
+
+  kickDirectQueue(workspaceId: string, memberId: string, terminal?: DirectTerminal) {
+    const key = this.key(workspaceId, memberId);
+    if (!this.membersWithQueuedMessages.has(key) || this.disposed) return;
+    const blocked = () => this.directDispatchBlocked(workspaceId, memberId, key);
+    void this.change(key, async () => {
+      if (blocked() || this.directTurns.has(key) || this.takeoverDelivery?.busy(key)) return;
+      const queue = await this.readDirectQueue(workspaceId, memberId);
+      if (!queue) { this.membersWithQueuedMessages.delete(key); return; }
+      const project = await this.store.workspaceGroup(workspaceId);
+      const session = project && await this.find(workspaceId, memberId, undefined, project.root);
+      const enabled = project?.group.members.some(member => member.id === memberId && member.disabled !== true);
+      if (session?.id !== queue.sessionId || !enabled || project?.workspaceArchived) {
+        await this.cancelDirectQueue(workspaceId, memberId, queue.sessionId);
+        return;
+      }
+      if (session.status.state === 'exited' || session.status.state === 'error') {
+        await this.cancelDirectQueue(workspaceId, memberId, queue.sessionId);
+        return;
+      }
+      if (session.status.state !== 'idle' || blocked()) return;
+      if (queue.claimed) {
+        const issue = terminal?.sessionId === queue.sessionId && terminal.messageId === queue.claimed.messageId
+          ? terminal.issue : { reason: deliveryUnverifiedMessage, outcome: 'unverified' as const };
+        if (issue) this.recordDirectFailure(workspaceId, memberId, queue.claimed.messageId, issue.reason, issue.outcome);
+        delete queue.claimed;
+      }
+      const [next, ...pending] = queue.pending;
+      await this.writeDirectQueue(workspaceId, memberId, { ...queue, pending, claimed: next });
+      if (next) {
+        if (blocked()) await this.writeDirectQueue(workspaceId, memberId, queue);
+        else this.dispatchDirect(workspaceId, memberId, queue.sessionId, next, true);
+      }
+      this.store.changed(workspaceId);
+    }).catch(error => this.logDirectQueueError(error));
+  }
+
+  private dispatchDirect(workspaceId: string, memberId: string, sessionId: string, { text, messageId }: DirectMessage, queued = false) {
+    const key = this.key(workspaceId, memberId), dispatch = { sessionId, messageId };
+    this.directTurns.set(key, dispatch);
+    let acknowledged = queued;
+    const reportFailure = (reason: string, outcome: DeliveryOutcome) => {
+      if (this.directTurns.get(key) === dispatch) this.recordDirectFailure(workspaceId, memberId, messageId, reason, outcome);
+    };
+    const send = () => this.call<HarnessTurnResult>('harness.send', { sessionId, text, messageId });
+    const delivery = Promise.resolve().then(send).catch(async error => {
+      // The terminal event can arrive before the runtime releases its per-session turn.
+      if (!queued || !isVortexError(error) || error.code !== 'CONFLICT' || deliveryIssue(error, true).outcome !== 'not-sent') throw error;
+      await delay(100);
+      const retry = await this.change(key, async () => {
+        const allowed = () => this.directTurns.get(key) === dispatch && !this.directDispatchBlocked(workspaceId, memberId, key) &&
+          !this.takeoverDelivery?.busy(key);
+        if (!allowed()) return;
+        const session = await this.find(workspaceId, memberId);
+        if (allowed() && session?.id === sessionId && session.status.state === 'idle') return { result: send() };
+      });
+      if (!retry) throw error;
+      return retry.result;
+    });
+    const confirmation = delivery.then(receipt => {
+        const issue = directReceiptIssue(receipt);
+        if (!issue) return;
+        if (issue.outcome === 'not-sent' && !acknowledged) throw failedPrecondition(issue.reason);
+        reportFailure(issue.reason, issue.outcome);
       }, error => {
         const issue = deliveryIssue(error, true);
         const outcome = issue.outcome === 'not-sent' ? 'not-sent' : 'unverified';
         const reason = outcome === 'not-sent' ? issue.reason : deliveryUnverifiedMessage;
-        if (!responded) {
+        if (!acknowledged) {
           if (isVortexError(error)) throw new VortexError(error.code, reason, error.details);
           throw failedPrecondition(reason);
         }
         reportFailure(reason, outcome);
+      }).finally(async () => {
+        if (this.directTurns.get(key) !== dispatch) return;
+        try {
+          if (queued) await this.change(key, async () => {
+            const queue = await this.readDirectQueue(workspaceId, memberId);
+            if (queue?.sessionId === sessionId && queue.claimed?.messageId === messageId) {
+              delete queue.claimed;
+              await this.writeDirectQueue(workspaceId, memberId, queue);
+              this.store.changed(workspaceId);
+            }
+          });
+        } finally {
+          if (this.directTurns.get(key) === dispatch) {
+            this.directTurns.delete(key);
+            this.kickDirectQueue(workspaceId, memberId);
+            this.takeoverDelivery?.kick(workspaceId, memberId);
+          }
+        }
       });
+    if (queued) void confirmation.catch(error => this.logDirectQueueError(error));
+    return async () => {
       await Promise.race([confirmation, delay(100)]);
-      responded = true;
-    }
-    return { sent: true as const, mode, sessionId, messageId };
+      acknowledged = true;
+    };
   }
 
   directFailuresFor(workspaceId: string, memberId: string): readonly DirectFailure[] {
@@ -834,7 +1006,7 @@ export class Members {
     this.workspaceServices.autoStart(workspaceId, async () => {
       const current = await this.store.workspaceGroup(workspaceId);
       return Boolean(current && current.workspaceArchived !== true &&
-        (current.group.lifecycle ?? 'active') === 'active' && !this.store.isDeleting(workspaceId));
+        (current.group.lifecycle ?? 'active') === 'active' && !this.store.isDeleting(workspaceId) && !this.store.isArchiving(workspaceId));
     });
   }
 
@@ -871,6 +1043,13 @@ export class Members {
       const title = displayLine(memberDisplayName(member, identityName));
       const predecessor = handoff ? undefined : predecessorRecordId ?? ownedExisting?.id;
       handoff?.requireCurrent();
+      if (newSession) {
+        const key = this.key(workspaceId, memberId);
+        this.directFailures.delete(key);
+        this.directTurns.delete(key);
+        await this.cancelDirectQueue(workspaceId, memberId);
+        handoff?.requireCurrent();
+      }
       const opened = await this.call<Opened>('sessions.openMember', {
         workspaceId, memberId, extra: { systemPrompt, title },
         hostMcp: [{ name: HOST_MCP_BY_SCOPE.member }],
@@ -885,7 +1064,6 @@ export class Members {
         }
         this.memberMetrics.delete(this.key(workspaceId, memberId));
       }
-      if (newSession) this.directFailures.delete(this.key(workspaceId, memberId));
       const scope = quotaScopeOf(memberRef(member), catalog, opened, this.quota?.bucketedTargets());
       const session = { ...opened, ...quotaBinding(opened.quotaScope ?? scope) };
       this.liveBindings.set(session, resolvedBinding(member, catalog));
@@ -1037,8 +1215,8 @@ export class Members {
           const replacement = latest?.group.members.find(row => row.id === memberId);
           if (latest && replacement && replacement.disabled !== true && !this.store.isDeleting(workspaceId)) {
             await this.open(latest, replacement, true, undefined, { includeRecentContext: true });
-          }
-        }
+          } else await this.cancelDirectQueue(workspaceId, memberId);
+        } else await this.cancelDirectQueue(workspaceId, memberId);
         this.bindingChanges.delete(key);
         this.reconcileGroupActivity(workspaceId);
         this.store.changed(workspaceId);
@@ -1126,6 +1304,7 @@ export class Members {
         } catch (error) { this.recordError(workspaceId, memberId, error); throw error; }
       }
       const resumed = Boolean(opened);
+      if (resumed) await this.cancelDirectQueue(workspaceId, memberId);
       opened ??= await this.open(project, member, true, catalog, { includeRecentContext: !automatic, predecessorRecordId });
       if (!automatic && handoffText) handoff = await this.queueHandoff(workspaceId, memberId, requesterId ?? 'user', handoffText, handled);
       return { memberId, restarted: true, resumed, sessionId: opened.id, recordId: opened.recordId, status: opened.status,
@@ -1170,6 +1349,8 @@ export class Members {
       this.bindingChanges.delete(key);
       this.problems.delete(key);
       this.directFailures.delete(key);
+      this.directTurns.delete(key);
+      await this.cancelDirectQueue(workspaceId, memberId);
       const removed = options.removeBy !== undefined || !group.members.some(member => member.id === memberId);
       this.setMetrics(key, removed ? undefined : stripSessionSpeed(opened?.status.metrics ?? this.memberMetrics.get(key)));
       this.reconcileGroupActivity(workspaceId);
@@ -1250,7 +1431,9 @@ export class Members {
   }
   async dispose() {
     this.disposed = true;
+    this.directTurns.clear();
     for (const key of this.cancelHandoffs.keys()) this.cancelMemberHandoff(key);
+    await Promise.allSettled(this.directQueueWrites);
     await Promise.allSettled(this.tui.listActive().map(({ key }) => this.tui.onMemberStop(key)));
   }
   async openDesktop(p: Document) {

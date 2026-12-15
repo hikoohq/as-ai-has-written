@@ -1,4 +1,4 @@
-import { useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import type { IdentityOption } from "./types.js";
 
@@ -43,7 +43,10 @@ export function IdentityEffectiveSummary({
   useUiLocale();
   if (!identity) return null;
 
-  const harnessLabel = identity.targetId || identity.harnessId || t("written.idSummary.harnessNone", "未指定引擎");
+  const rawHarnessId = identity.targetId || identity.harnessId;
+  const harnessLabel = rawHarnessId
+    ? targetLabel(rawHarnessId)
+    : t("written.idSummary.harnessNone", "未指定引擎");
   const modelLabel = identity.model
     ? identity.reasoningEffort
       ? `${identity.model} (${identity.reasoningEffort})`
@@ -59,7 +62,9 @@ export function IdentityEffectiveSummary({
       <div className="written-id-summary-row">
         <span className="written-id-summary-item">
           <span className="written-id-summary-k">{t("written.idSummary.harness", "AI 引擎")}</span>
-          <span className="written-id-summary-v">{harnessLabel}</span>
+          <span className="written-id-summary-v" title={rawHarnessId && rawHarnessId !== harnessLabel ? rawHarnessId : undefined}>
+            {harnessLabel}
+          </span>
         </span>
         <span className="written-id-summary-item">
           <span className="written-id-summary-k">{t("written.idSummary.model", "模型")}</span>

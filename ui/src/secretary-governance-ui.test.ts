@@ -14,10 +14,8 @@ import {
 } from "./secretary-convergence.js";
 import { resolveSecretaryDispatchOnly } from "./SecretaryApprovalModeField.js";
 import { useSecretaryDetailLoader } from "./SecretaryDetailEditor.js";
-import {
-  createSecretaryRefreshRunner,
-  shouldRefreshSecretaryForQuotaEvent,
-} from "./secretary-refresh.js";
+import { createChatRefreshRunner } from "./chat-refresh.js";
+import { shouldRefreshSecretaryForQuotaEvent } from "./secretary-refresh.js";
 import {
   applyAllowNonLeadSecretaryContact,
   groupAllowsNonLeadSecretaryContact,
@@ -507,7 +505,8 @@ describe("secretary detail editor draft stability on parent re-render (M1)", () 
 
     function ParentHost() {
       const [secretaryId, setSecretaryId] = useState("sec-1");
-      const [refreshSignal, setRefreshSignal] = useState(0);
+      // Opening the editor after earlier background updates must still hydrate once.
+      const [refreshSignal, setRefreshSignal] = useState(3);
       const [editorDirty, setEditorDirty] = useState(false);
       const rendersRef = useRef(0);
       rendersRef.current += 1;
@@ -642,7 +641,7 @@ describe("secretary view quota filtering and single-flight refresh (P0-3b)", () 
   });
 
   it("coalesces concurrent refreshes per secretary into one trailing rerun and unblocks secretary switches", async () => {
-    const runner = createSecretaryRefreshRunner();
+    const runner = createChatRefreshRunner();
     const starts: Array<{ id: string; silent: boolean }> = [];
     const gates: Array<() => void> = [];
     const startTask = (id: string) => (opts: { silent: boolean }) =>

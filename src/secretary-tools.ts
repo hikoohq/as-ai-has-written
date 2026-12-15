@@ -17,8 +17,8 @@ import {
   listSecretaryActions, needsActionApproval, redactSecretaryAction, requireCreateGroupWorkspaceAccess, requireForegroundAction, requireSecretaryAction,
   type SecretaryAction, type SecretaryActionContext, type SecretaryActionServices,
 } from './secretary-actions.js';
-import { appendTeamSummary, applySetupApproval, listSetupResources, plannedWorkspaceUnavailable, planNewWorkspace,
-  prepareCreateGroup, setupResultText, withPlannedWorkspaceRoot } from './secretary-h5.js';
+import { appendTeamSummary, applySetupApproval, approvedWorkspaceLocation, listSetupResources, needsPlannedWorkspaceRoot,
+  plannedWorkspaceUnavailable, planNewWorkspace, prepareCreateGroup, setupResultText } from './secretary-h5.js';
 import { chiefSecretaryRequired, requireSecretaryPermission, resolveSecretaryPermissions } from './secretary-permissions.js';
 import {
   escalationChannelNotice, resolveApprovalMode, resolveSecretaryDisplayName, type ApprovalDraft, type SecretaryApproval, type SecretaryChatEntry, type SecretaryConfig,
@@ -268,7 +268,7 @@ function workspaceForDefaultDirectory(action: string, params: Record<string, unk
   } else {
     return;
   }
-  if (workspace.rootPath === undefined || (typeof workspace.rootPath === 'string' && !workspace.rootPath.trim())) return workspace;
+  if (needsPlannedWorkspaceRoot(workspace)) return workspace;
 }
 
 function withWorkspaceParams(action: string, params: Record<string, unknown>, patch: Record<string, unknown>) {
@@ -347,8 +347,9 @@ async function executeClaimedApproval(deps: SecretaryToolsDeps, approval: Secret
         if (workspace) {
           const planned = approval.governedAction?.plannedRootPath;
           if (!planned) throw plannedWorkspaceUnavailable();
-          approval.result = governedResult(await withPlannedWorkspaceRoot(store.home, planned,
-            rootPath => execute(withWorkspaceParams(action.action, params, { rootPath }))));
+          const parent = workspace.storageParentDir === undefined ? undefined : requiredText(workspace.storageParentDir, 'storageParentDir');
+          const location = await approvedWorkspaceLocation(store.home, planned, parent);
+          approval.result = governedResult(await execute(withWorkspaceParams(action.action, params, location)));
         } else {
           approval.result = governedResult(await execute(params));
         }
@@ -411,8 +412,9 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     if (workspace) {
       const requestedId = action.action === 'groups.create' && typeof workspace.id === 'string' && !workspace.id.trim()
         ? undefined : workspace.id;
+      const parent = workspace.storageParentDir === undefined ? undefined : requiredText(workspace.storageParentDir, 'storageParentDir');
       const plan = await planNewWorkspace(deps.chat.store.home, requiredText(workspace.name, 'name'),
-        requestedId === undefined ? undefined : id(requestedId));
+        requestedId === undefined ? undefined : id(requestedId), parent);
       plannedRootPath = plan.plannedRootPath;
       approvalParams = withWorkspaceParams(action.action, params, { id: plan.id });
     }

@@ -104,6 +104,7 @@ test('T1 chief governance uses live RPCs, configured grants and approvals', { ti
   const call = Members.prototype.call;
   t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
     if (method === 'sessions.nativeCandidates') return Promise.resolve({ items: [{ nativeSessionId: 'candidate', targetId: 'test-cli' }] });
+    if (method === 'sessions.activeInWorkspace') return Promise.resolve([]);
     return call.call(this, method, params);
   });
   assert.equal(applied(await invoke<{ chiefSecretaryId: string }>('secretary.list')).chiefSecretaryId, 'chief');

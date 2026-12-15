@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute } from 'node:path';
 import { alreadyExists, failedPrecondition, forbidden, invalidArgument, isValidHikooId, isVortexError, notFound, type IdentitiesListResult } from '@hikoo-core/ai-law-contracts';
-import { allocatePlannedWorkspaceRootPath, findAvailableWorkspaceId, planWorkspaceRootPath, readCatalog,
-  readDefaultWorkspacesDir, releaseUnregisteredWorkspaceRoot, resolveTools, workspacePaths } from '@hikoo-core/ai-scroll-spec';
+import { findAvailableWorkspaceId, planWorkspaceRootPath, readCatalog, readDefaultWorkspacesDir, resolveTools,
+  validatePlannedWorkspaceRootPath, workspacePaths } from '@hikoo-core/ai-scroll-spec';
 import type { GroupToolInput, SecretaryToolInput } from './contract.js';
 import type { DeliveryQueue } from './delivery.js';
 import type { IdleWatcher } from './idle-watch.js';
@@ -37,9 +37,15 @@ function workspaceIdFrom(name: string, rootPath: string) {
     .find(isValidHikooId) ?? 'ws-' + randomUUID().slice(0, 8);
 }
 
-export async function planNewWorkspace(home: string, name: string, requestedId?: string) {
+export function needsPlannedWorkspaceRoot(workspace: Record<string, unknown>) {
+  if (workspace.rootPath !== undefined && !(typeof workspace.rootPath === 'string' && !workspace.rootPath.trim())) return false;
+  return workspace.storageParentDir !== undefined || workspace.targetMode !== 'in-place' ||
+    !Array.isArray(workspace.targets) || workspace.targets.length !== 1;
+}
+
+export async function planNewWorkspace(home: string, name: string, requestedId?: string, storageParentDir?: string) {
   const id = requestedId ?? await findAvailableWorkspaceId(home, name);
-  const plannedRootPath = await planWorkspaceRootPath(await readDefaultWorkspacesDir(home), id, home);
+  const plannedRootPath = await planWorkspaceRootPath(storageParentDir ?? await readDefaultWorkspacesDir(home), id, home);
   return { id, plannedRootPath };
 }
 
@@ -47,20 +53,14 @@ export function plannedWorkspaceUnavailable() {
   return failedPrecondition('默认目录已变更或无法使用审批中确认的目标目录，请重新发起提案。', { userFacing: true });
 }
 
-export async function withPlannedWorkspaceRoot<T>(home: string, path: string, use: (rootPath: string) => Promise<T>): Promise<T> {
-  let rootPath: string;
+export async function approvedWorkspaceLocation(home: string, rootPath: string, parent?: string) {
   try {
-    rootPath = await allocatePlannedWorkspaceRootPath(path, home);
+    const storageParentDir = await validatePlannedWorkspaceRootPath(rootPath, home, parent);
+    return { rootPath, storageParentDir };
   } catch (error) {
     if (isVortexError(error) && (error.code === 'FAILED_PRECONDITION' || error.details?.userFacing === true)) {
       throw plannedWorkspaceUnavailable();
     }
-    throw error;
-  }
-  try {
-    return await use(rootPath);
-  } catch (error) {
-    await releaseUnregisteredWorkspaceRoot(home, rootPath);
     throw error;
   }
 }
@@ -99,15 +99,20 @@ export async function prepareCreateGroup({ chat: { store }, templates }: Secreta
     if (await exists(workspacePaths(root).group)) throw alreadyExists('Workspace already contains a project group.');
     workspaceName = entry.name;
   } else {
-    const { rootPath, name, id } = workspace!;
+    const { rootPath, name, id, storageParentDir, targetMode, targets } = workspace!;
     if (rootPath) {
       if (!isAbsolute(rootPath)) throw invalidArgument('Workspace root must be absolute.');
-      if (!(await stat(rootPath).catch(() => undefined))?.isDirectory()) throw failedPrecondition('Workspace directory must exist.');
+      const source = targetMode === 'in-place' && targets?.length === 1
+        ? await realpath(targets[0].sourcePath).catch(() => undefined) : undefined;
+      const direct = source && await realpath(rootPath).catch(() => undefined) === source;
+      const managed = storageParentDir !== undefined || Boolean(targets?.length && !direct);
+      if (managed && await exists(rootPath)) throw alreadyExists('托管工作区需要使用尚未创建的目录。');
+      if (!managed && !(await stat(rootPath).catch(() => undefined))?.isDirectory()) throw failedPrecondition('Workspace directory must exist.');
       const paths = workspacePaths(rootPath);
       if (await exists(paths.workspace) || await exists(paths.group)) throw alreadyExists('Directory already contains a workspace or project group.');
       proposedWorkspace = { ...workspace!, id: id ?? workspaceIdFrom(name, rootPath) };
-    } else {
-      const plan = await planNewWorkspace(store.home, name, id);
+    } else if (needsPlannedWorkspaceRoot(workspace!)) {
+      const plan = await planNewWorkspace(store.home, name, id, storageParentDir);
       plannedRootPath = plan.plannedRootPath;
       proposedWorkspace = { ...workspace!, id: plan.id };
     }
@@ -171,7 +176,7 @@ export async function applySetupApproval(deps: SecretaryToolsDeps, approval: Sec
     const create = (target: typeof workspace) => chat.store.create({ workspaceId: existingId, workspace: target,
       group: { ...group, secretaryId: item.id } });
     const { workspaceId } = workspace && !workspace.rootPath && plannedRootPath
-      ? await withPlannedWorkspaceRoot(chat.store.home, plannedRootPath, rootPath => create({ ...workspace, rootPath }))
+      ? await create({ ...workspace, ...await approvedWorkspaceLocation(chat.store.home, plannedRootPath, workspace.storageParentDir) })
       : await create(workspace);
     const result: SetupResult = { workspaceId, createdGroup: true, startedMembers: [], failedStarts: [] };
     const chartSaved = await deps.onGroupCreated?.(workspaceId, orgChart);

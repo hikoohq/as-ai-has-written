@@ -63,6 +63,7 @@ import {
   type HarnessSessionEventPayload,
   type InFlightTurnBuffer,
   type MemberContextResponse,
+  type MemberQueuedMessage,
 } from "./live-context.js";
 import {
   formatDocTime,
@@ -130,7 +131,7 @@ export interface MemberContextPanelProps {
     commandMode?: PrivateCommandMode,
   ) => Promise<{
     sent: boolean;
-    mode?: "steer" | "send";
+    mode?: "steer" | "send" | "queued";
     sessionId?: string;
     messageId?: string;
     commandResult?: PrivateCommandResult;
@@ -194,6 +195,7 @@ export function MemberContextPanel({
   }>({ items: [], consumedIds: new Set() });
   const optimisticMessages = optimisticState.items;
   const [directFailures, setDirectFailures] = useState<DirectFailureRecord[]>([]);
+  const [queuedMessages, setQueuedMessages] = useState<MemberQueuedMessage[]>([]);
   const [truncated, setTruncated] = useState(false);
   const [oldestId, setOldestId] = useState<string | undefined>(undefined);
   const [liveTurn, setLiveTurn] = useState<SessionLiveTurn | null>(null);
@@ -408,6 +410,7 @@ export function MemberContextPanel({
           : mergeDirectFailures(directFailuresRef.current, incomingFailures);
         directFailuresRef.current = nextFailures;
         setDirectFailures(nextFailures);
+        setQueuedMessages(isHistorical ? [] : (res.queuedMessages ?? []));
         if (resetMessages) {
           setOptimisticState({ items: [], consumedIds: new Set() });
         } else {
@@ -420,7 +423,7 @@ export function MemberContextPanel({
               const failedReason = opt.failedReason ?? matchedFailure?.error;
               const failedOutcome = opt.failedOutcome ?? matchedFailure?.outcome;
               if (failedReason) return [{ ...opt, failedReason, ...(failedOutcome ? { failedOutcome } : {}) }];
-              if (opt.messageId && merged.messages.some((m) => m.id === opt.messageId)) {
+              if (opt.messageId && merged.messages.some((m) => m.role === "user" && m.id === opt.messageId)) {
                 nextConsumed.add(opt.messageId);
                 return [];
               }
@@ -726,14 +729,17 @@ export function MemberContextPanel({
       saveDirectDraft(sentWsId, sentMemberId, "");
     }
     const localId = `local-direct-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const liveCreatedMs = liveTurnBuf.current?.createdAt ? Date.parse(liveTurnBuf.current.createdAt) : Number.NaN;
+    const optimisticMs = Number.isFinite(liveCreatedMs) ? Math.max(Date.now(), liveCreatedMs + 1) : Date.now();
     const optimistic: OptimisticDirectMessage = {
       localId,
       text,
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(optimisticMs).toISOString(),
       baselineIds: new Set(messagesRef.current.map((m) => m.id)),
     };
     setOptimisticState((prev) => ({ ...prev, items: [...prev.items, optimistic] }));
     scrollAnchorRef.current?.scrollToBottom({ behavior: "auto" });
+    requestAnimationFrame(() => scrollAnchorRef.current?.scrollToBottom({ behavior: "auto" }));
     try {
       const res = await onDirectSend(sentMemberId, text);
       if (!mountedRef.current) return;
@@ -761,7 +767,13 @@ export function MemberContextPanel({
       onStatus(
         res.mode === "steer"
           ? `已向「${displayName}」实时插话。`
-          : `已派发给「${displayName}」（未写入群聊，回复将实时呈现）。`,
+          : res.mode === "queued"
+            ? t(
+                "written.member.directQueued",
+                "已排队，当前回合结束后将自动发送给「{name}」（未写入群聊）。",
+                { name: displayName },
+              )
+            : `已派发给「${displayName}」（未写入群聊，回复将实时呈现）。`,
       );
       if (viewModeRef.current === "history") {
         setViewMode("live");
@@ -1123,12 +1135,14 @@ export function MemberContextPanel({
       })()
     : null;
   const mergedMessages = useMemo(() => {
-    const base = liveTurn && !isViewingPredecessor && activeViewMode === "live"
-      ? messages.filter((m) => m.id !== liveTurn.messageId)
-      : messages;
-    if (!optimisticMessages.length) return base;
+    const base =
+      liveTurn && !isViewingPredecessor && activeViewMode === "live"
+        ? messages.filter((m) => !(m.role === "assistant" && m.id === liveTurn.messageId))
+        : messages;
+    const seenUserIds = new Set(base.filter((m) => m.role === "user").map((m) => m.id));
     const optBubbles: HarnessMessage[] = optimisticMessages.map((opt) => {
       const pres = opt.failedReason ? resolveDirectFailurePresentation(opt.failedOutcome) : null;
+      if (opt.messageId) seenUserIds.add(opt.messageId);
       return {
         id: opt.messageId ?? opt.localId,
         role: "user",
@@ -1141,8 +1155,31 @@ export function MemberContextPanel({
           : [{ type: "text", text: opt.text }],
       };
     });
-    return [...base, ...optBubbles];
-  }, [messages, optimisticMessages, liveTurn, isViewingPredecessor, activeViewMode]);
+    const liveCreatedMs =
+      liveTurn && !isViewingPredecessor && activeViewMode === "live" && liveTurn.createdAt
+        ? Date.parse(liveTurn.createdAt)
+        : Number.NaN;
+    const queuedBubbles: HarnessMessage[] = !isViewingPredecessor && activeViewMode === "live"
+      ? queuedMessages
+          .filter((q) => !seenUserIds.has(q.messageId))
+          .map((q, idx) => {
+            const parsedMs = Date.parse(q.createdAt);
+            const safeMs = Number.isFinite(liveCreatedMs)
+              ? Math.max(Number.isFinite(parsedMs) ? parsedMs : liveCreatedMs, liveCreatedMs + 1 + idx)
+              : Number.isFinite(parsedMs)
+                ? parsedMs
+                : Date.now() + idx;
+            return {
+              id: q.messageId,
+              role: "user",
+              createdAt: new Date(safeMs).toISOString(),
+              parts: [{ type: "text", text: q.text }],
+            };
+          })
+      : [];
+    if (!optBubbles.length && !queuedBubbles.length) return base;
+    return [...base, ...queuedBubbles, ...optBubbles];
+  }, [messages, optimisticMessages, queuedMessages, liveTurn, isViewingPredecessor, activeViewMode]);
 
   const itemKeys = useMemo(() => mergedMessages.map((m) => m.id), [mergedMessages]);
   const activeLiveTurn = !isViewingPredecessor && activeViewMode === "live" ? liveTurn : null;

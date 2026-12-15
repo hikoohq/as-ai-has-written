@@ -168,7 +168,7 @@ async function relayFixture(t: TestContext, libraryInstalled = true) {
   const get = () => rpc<RelayThreadDetailResponse>('relay.get', key);
   const called = (method: string) => calls.filter(call => call.method === method).map(call => call.p);
   const send = (text: string, identityRef = a as CoreIdentityRef, attachments?: ChatImageAttachment[]) =>
-    rpc('relay.send', { ...key, text, identityRef, attachments });
+    rpc<{ accepted: boolean; turnId: string; queued?: true }>('relay.send', { ...key, text, identityRef, attachments });
   const idle = async () => {
     await until(async () => (await get()).meta.status === 'idle');
     return get();
@@ -185,6 +185,35 @@ async function relayFixture(t: TestContext, libraryInstalled = true) {
     sent: () => String(called('harness.send').filter(p => !isSummary(p)).at(-1)?.text),
   };
 }
+
+test('relay detail reads independent session metadata concurrently and tolerates unavailable adapters', async t => {
+  const f = await relayFixture(t);
+  await f.turn('hello');
+  const identity = deferred<Document>();
+  let statusRequested = false, adaptersRequested = false, requestedPrompts: unknown;
+  f.intercept((method, input) => {
+    if (method === 'identities.list') {
+      requestedPrompts = input.includeSystemPrompt;
+      return identity.promise;
+    }
+    if (method === 'harness.status') statusRequested = true;
+    if (method === 'harness.listAdapters') {
+      adaptersRequested = true;
+      throw new Error('Adapter service offline');
+    }
+  });
+  const pending = f.get();
+  try {
+    await until(() => statusRequested && adaptersRequested);
+  } finally {
+    identity.resolve({ identities: [{ ref: a, name: 'First', targetId: 'first-cli' }], issues: [] });
+  }
+  const detail = await pending;
+  assert.notEqual(requestedPrompts, true);
+  assert.equal(detail.nativeCommands, undefined);
+  assert.ok(detail.events.some(event => event.type === 'user' && event.text === 'hello'));
+  assert.ok(detail.events.some(event => event.type === 'assistant' && event.text === 'reply'));
+});
 
 test('relay opens native sessions, reuses warm identities and rebuilds when resume is unavailable', async t => {
   const f = await relayFixture(t);
@@ -203,14 +232,13 @@ test('relay opens native sessions, reuses warm identities and rebuilds when resu
   assert.ok(firstUser.type === 'user' && firstUser.xAttachmentOnly && firstUser.attachments?.[0].id === image.id);
   await assert.rejects(f.send('/compact', a, [image]), { details: { code: 'COMMAND_HAS_ATTACHMENTS' } });
   const first = (await f.get()).meta.participantSessions['identity:first'];
-  assert.equal((f.called('sessions.open')[0].extra as Document).systemPrompt, firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE);
-  assert.ok(f.called('identities.list').every(row => row.includeSystemPrompt === true));
   assert.equal((await f.turn('continue')).syncMode, 'reuse');
   assert.equal(f.sent(), 'continue');
   assert.equal((await f.turn('switch', b)).syncMode, 'full');
   const firstOpen = f.called('sessions.open')[0];
   assert.deepEqual(firstOpen.hostMcp, [{ name: 'hikoo-relay' }]);
   assert.equal((firstOpen.extra as Document).systemPrompt, firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE);
+  assert.equal((f.called('sessions.open')[1].extra as Document).systemPrompt, secondPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE);
   const builtin = await f.rpc<BuiltinMcpListResult>('hostMcp.builtin.list');
   assert.deepEqual(new Set(builtin.items.map(({ name, scope }) => `${name}:${scope}`)),
     new Set(['hikoo-group-chat:member', 'hikoo-secretary:secretary', 'hikoo-relay:relay']));
@@ -247,6 +275,180 @@ test('relay opens native sessions, reuses warm identities and rebuilds when resu
   }
   await f.dispose();
   assert.equal(f.live.size, 0);
+});
+
+test('relay persists the live anchor when the ledger advances before completion', async t => {
+  const f = await relayFixture(t), started = deferred<Document>(), finish = deferred<Document>();
+  t.after(() => finish.resolve({ accepted: true, complete: true, text: 'Answer' }));
+  f.intercept((method, params) => {
+    if (method === 'harness.send') { started.resolve(params); return finish.promise; }
+  });
+  await f.send('Trigger');
+  const { sessionId, messageId } = await started.promise;
+  assert.ok(typeof sessionId === 'string' && typeof messageId === 'string');
+  f.emit(sessionId, { type: 'turn-started', messageId });
+  f.emit(sessionId, { type: 'text-delta', messageId, delta: 'Streaming' });
+  const later = await f.append({ type: 'error', message: 'Later relay event' });
+  const { events, liveTurn } = await f.get();
+  const trigger = events.find(row => row.type === 'user' && row.messageId === messageId)!;
+  assert.ok(later.seq > trigger.seq);
+  assert.deepEqual([liveTurn?.anchorSeq, liveTurn?.anchorMessageId, liveTurn?.parts[0]],
+    [trigger.seq, messageId, { type: 'text', text: 'Streaming' }]);
+  finish.resolve({ accepted: true, complete: true, text: 'Answer' });
+  const { events: completed, meta } = await f.idle();
+  const answer = completed.at(-1);
+  assert.ok(answer?.type === 'assistant');
+  assert.equal(answer.anchorSeq, liveTurn?.anchorSeq);
+  assert.ok(answer.seq > later.seq);
+  assert.equal(meta.participantSessions['identity:first'].lastSyncedSeq, answer.seq);
+  await f.reload();
+  assert.deepEqual((await f.get()).events.at(-1), answer);
+});
+
+test('relay queues two interjections while a turn streams and synchronizes each identity in order', async t => {
+  const f = await relayFixture(t), started = deferred<Document>(), finish = deferred<Document>();
+  const askA = 'Initial request only', askB = 'Queued second instruction', askC = 'Queued third instruction';
+  const answerA = 'First finished reply', answerB = 'Second finished reply', answerC = 'Third finished reply';
+  t.after(() => finish.resolve({ accepted: true, complete: true, text: answerA }));
+  f.intercept((method, input) => {
+    if (method !== 'harness.send') return;
+    if (input.text === askA) {
+      started.resolve(input);
+      return finish.promise;
+    }
+    return { accepted: true, complete: true, nativeSessionId: 'native', text: String(input.text).endsWith(askB) ? answerB : answerC };
+  });
+  const first = await f.send(askA);
+  const { sessionId, messageId } = await started.promise;
+  assert.ok(typeof sessionId === 'string' && typeof messageId === 'string');
+  f.emit(sessionId, { type: 'turn-started', messageId });
+  f.emit(sessionId, { type: 'text-delta', messageId, delta: 'Streaming A' });
+  const second = await f.send(askB, b);
+  const third = await f.send(askC);
+  assert.ok(second.queued && third.queued);
+  await assert.rejects(f.send('/handoff'), { code: 'BUSY' });
+  const during = await f.get();
+  assert.equal(during.meta.activeTurnId, first.turnId);
+  assert.deepEqual(during.meta.currentIdentityRef, a);
+  assert.deepEqual(during.events.map(row => row.type === 'user' && row.text), [askA, askB, askC]);
+  assert.equal(during.liveTurn?.anchorSeq, during.events[0].seq);
+  assert.deepEqual(f.called('harness.send').map(q => q.text), [askA]);
+  finish.resolve({ accepted: true, complete: true, nativeSessionId: 'native', text: answerA });
+
+  const detail = await f.idle();
+  const turns = f.called('harness.send').map(q => String(q.text));
+  assert.equal(turns.length, 3);
+  assert.match(turns[1], /First finished reply/u);
+  assert.equal(turns[1].split(askB).length, 2);
+  assert.equal(turns[1].includes(askC), false);
+  assert.match(turns[2], /Queued second instruction[\s\S]*Second finished reply/u);
+  assert.equal(turns[2].split(askC).length, 2);
+  const users = detail.events.filter(row => row.type === 'user');
+  const answers = detail.events.filter(row => row.type === 'assistant');
+  assert.deepEqual(answers.map(row => [row.text, row.anchorSeq]), [
+    [answerA, users[0].seq], [answerB, users[1].seq], [answerC, users[2].seq],
+  ]);
+  assert.deepEqual(detail.events.filter(row => row.type === 'handoff').map(row => row.anchorSeq), [users[1].seq, users[2].seq]);
+  assert.ok(detail.events.every((row, i) => i === 0 || row.seq > detail.events[i - 1].seq));
+  await f.reload();
+  assert.deepEqual((await f.get()).events, detail.events);
+});
+
+test('relay resumes a waiting interjection from the ledger after reloading', async t => {
+  const f = await relayFixture(t), first = deferred<Document>(), started = deferred();
+  t.after(() => first.resolve({ accepted: false, complete: true }));
+  f.intercept((method, params) => {
+    if (method === 'harness.send' && params.text === 'Hold A') {
+      started.resolve();
+      return first.promise;
+    }
+  });
+  await f.send('Hold A');
+  await started.promise;
+  assert.ok((await f.send('Pending B')).queued);
+  await f.reload();
+  const resumed = await f.idle();
+  const queued = resumed.events.find(row => row.type === 'user' && row.text === 'Pending B');
+  const answer = resumed.events.at(-1);
+  assert.ok(queued?.type === 'user' && answer?.type === 'assistant' && answer.anchorSeq === queued.seq);
+  assert.equal(f.called('harness.send').filter(call => call.messageId === queued.messageId).length, 1);
+});
+
+test('confirmed archive closes the active relay before stopping services and keeps the ledger readable', async t => {
+  const f = await relayFixture(t), started = deferred<Document>(), finish = deferred<Document>();
+  t.after(() => finish.resolve({ accepted: false, complete: true }));
+  const archive = (stopActive?: boolean) => f.rpc('workspaces.setArchived', { workspaceId: f.key.workspaceId, archived: true, stopActive });
+  f.intercept((method, params) => {
+    if (method === 'harness.send') { started.resolve(params); return finish.promise; }
+    if (method === 'harness.closeSession') {
+      f.live.delete(String(params.sessionId));
+      finish.resolve({ accepted: false, complete: true });
+      return { closed: true };
+    }
+    if (method === 'workspace.services.stop') {
+      assert.equal(f.live.size, 0);
+      return readWorkspaceFile(f.root).then(workspace => { assert.notEqual(workspace?.archived, true); return {}; });
+    }
+  });
+  await f.send('Keep this request');
+  const { sessionId } = await started.promise;
+  assert.ok((await f.send('Cancel this queued message')).queued);
+  await assert.rejects(archive(), error => isVortexError(error) && error.details?.code === 'RELAY_ACTIVE');
+  await archive(true);
+  assert.deepEqual(f.called('harness.closeSession'), [{ sessionId }]);
+  assert.equal((await readWorkspaceFile(f.root))?.archived, true);
+  const after = await f.get();
+  assert.equal(after.meta.status, 'idle');
+  assert.ok(after.events.some(row => row.type === 'user' && row.text === 'Keep this request'));
+  const queued = after.events.find(row => row.type === 'user' && row.text === 'Cancel this queued message');
+  assert.ok(queued && after.events.some(row => row.type === 'error' && row.cancelledUserSeq === queued.seq));
+  assert.deepEqual(f.called('harness.send').map(call => call.text), ['Keep this request']);
+  await assert.rejects(f.send('Cannot restart while archived'), /恢复已归档/);
+});
+
+test('ordinary archive releases an idle relay before stopping workspace services', async t => {
+  const f = await relayFixture(t);
+  await f.turn('First turn');
+  await f.turn('Switch identity', b);
+  assert.equal(f.live.size, 1);
+  f.intercept(method => {
+    if (method === 'workspace.services.stop') {
+      assert.equal(f.live.size, 0);
+      return readWorkspaceFile(f.root).then(workspace => { assert.notEqual(workspace?.archived, true); return {}; });
+    }
+  });
+  await f.rpc('workspaces.setArchived', { workspaceId: f.key.workspaceId, archived: true });
+  assert.equal((await readWorkspaceFile(f.root))?.archived, true);
+  assert.ok((await f.get()).events.some(row => row.type === 'assistant'));
+});
+
+test('confirmed archive closes a relay session that finishes opening while the workspace is stopping', async t => {
+  const f = await relayFixture(t), opening = deferred(), release = deferred<Document>();
+  const sessionId = 'late-relay';
+  const open = () => { f.live.add(sessionId); release.resolve({ id: sessionId, recordId: 'late-record', targetId: 'first-cli' }); };
+  t.after(() => release.resolve({ id: sessionId, recordId: 'late-record', targetId: 'first-cli' }));
+  f.intercept(method => {
+    if (method === 'sessions.open') { opening.resolve(); return release.promise; }
+    if (method === 'workspace.services.stop') {
+      assert.deepEqual(f.called('harness.closeSession'), [{ sessionId }]);
+      assert.equal(f.live.has(sessionId), false);
+      return {};
+    }
+  });
+  await f.send('Start session');
+  await opening.promise;
+  const archive = f.rpc('workspaces.setArchived', { workspaceId: f.key.workspaceId, archived: true, stopActive: true });
+  const verifyArchive = assert.doesNotReject(archive);
+  await until(async () => {
+    try { await f.send('Intervening request'); }
+    catch (error) { return isVortexError(error) && error.code === 'BUSY'; }
+    return false;
+  });
+  assert.deepEqual(f.called('workspace.services.stop'), []);
+  open();
+  await verifyArchive;
+  assert.deepEqual(f.called('harness.send'), []);
+  assert.equal((await readWorkspaceFile(f.root))?.archived, true);
 });
 
 test('relay routes pending questions to its own UI and releases them before stopping the engine', { timeout: 5_000 }, async t => {
@@ -859,9 +1061,11 @@ test('legacy ledgers retain worktrees until ownership and removal can be verifie
     role: 'Reader', mode: 'worktree', repoId: 'app', status: 'completed', summary: 'history only' });
   await writeFile(f.paths.meta, JSON.stringify({ ...(await f.get()).meta, subagentPolicy: oldMeta.subagentPolicy }));
   await writeFile(f.paths.subagents, JSON.stringify(ledger));
-  await f.rpc('workspaces.setArchived', { workspaceId: f.key.workspaceId, archived: true });
+  const archive = () => f.rpc('workspaces.setArchived', { workspaceId: f.key.workspaceId, archived: true });
+  await assert.rejects(archive(), error => isVortexError(error) && error.details?.code === 'RELAY_ACTIVE');
   await f.reload();
   const legacy = await f.get();
+  await archive();
   assert.equal(Object.hasOwn(legacy.meta, 'subagentPolicy'), false);
   assert.equal(JSON.parse(await readFile(f.paths.meta, 'utf8')).subagentPolicy.enabled, true);
   assert.deepEqual(legacy.subagents.map(run => run.id), ['good', 'retry', 'no-repo', 'forged', 'orphan']);

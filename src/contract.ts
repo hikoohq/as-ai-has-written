@@ -1,5 +1,5 @@
 import { CHANNEL_ATTACHMENT_KINDS, CHANNEL_BRIDGE_CAPABILITY, invalidArgument, isValidHikooId, MARKET_RESOURCE_KINDS,
-  OFFICIAL_MARKET_CATEGORIES, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR,
+  MAX_WORKSPACE_CLONED_PATHS, OFFICIAL_MARKET_CATEGORIES, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR,
   type MarketProvenance, type PluginManifest, type RuntimeUsageTotals, type UnifiedUsageRowSource } from '@hikoo-core/ai-law-contracts';
 import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { optionalSingleLine, progressPatchSchema, progressToolSchema, singleLine } from './progress.js';
@@ -11,6 +11,7 @@ import { SECRETARY_MENTION_PREFIX } from './rules.js';
 import { SECRETARY_PERMISSION_DOMAINS } from './secretary-permissions.js';
 export type { SecretaryMediaAttachment } from './secretary-store.js';
 export type { AskUserAnswerEntry, AskUserPendingItem, AskUserQuestion, AskUserScope } from './ask-user.js';
+export type { WorkspaceCleanupSummary, WorkspaceInspectTargetsResult, WorkspaceOwnership, WorkspaceTargetMode } from '@hikoo-core/ai-law-contracts';
 
 export const PLUGIN_ID = 'hikoo.as-ai-has-written';
 export const PLUGIN_NAME = '如AI所书 · As AI Has Written';
@@ -122,9 +123,19 @@ export const teamPlanMemberSchema = z.strictObject({
   })).optional(),
 }).refine(({ identity, harness }) => (identity !== undefined) !== (harness !== undefined), 'Choose one identity or harness.');
 export type TeamPlanMemberSpec = z.output<typeof teamPlanMemberSchema>;
+const workspaceTargetModeSchema = z.enum(['isolated-copy', 'in-place']);
+export const workspaceInspectTargetsSchema = z.strictObject({
+  paths: z.array(z.string()).max(MAX_WORKSPACE_CLONED_PATHS), mode: workspaceTargetModeSchema.optional(),
+});
+export const workspaceTargetFields = z.object({
+  targets: z.array(z.strictObject({ sourcePath: nonEmptyStringSchema, targetName: hikooIdSchema.optional() })).max(MAX_WORKSPACE_CLONED_PATHS).optional(),
+  targetMode: workspaceTargetModeSchema.optional(),
+  storageParentDir: nonEmptyStringSchema.optional(),
+});
 export const setupWorkspaceSchema = z.strictObject({
   id: hikooIdSchema.optional(), name: nonEmptyStringSchema, rootPath: nonEmptyStringSchema.optional(),
   repos: z.array(z.strictObject({ id: hikooIdSchema, path: nonEmptyStringSchema, defaultBranch: nonEmptyStringSchema.optional() })).optional(),
+  tags: z.array(z.string()).max(32).optional(), ...workspaceTargetFields.shape,
 });
 export const setupGroupSchema = z.strictObject({
   name: nonEmptyStringSchema, rules: z.string(), leadMemberId: hikooIdSchema, sharedTools: z.array(selectionSchema).optional(),

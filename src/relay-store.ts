@@ -65,6 +65,14 @@ function isCompletedRelayTurn(event: RelayEventInput) {
     (event.type === 'subagent-done' && (event.status === 'completed' || event.status === 'failed'));
 }
 
+function updateQueuedUsers(meta: RelayThreadMeta, event: RelayEvent) {
+  if (event.type === 'user' && event.queued) (meta.queuedUserSeqs ??= []).push(event.seq);
+  if (event.type === 'error' && event.cancelledUserSeq !== undefined) {
+    meta.queuedUserSeqs = meta.queuedUserSeqs?.filter(seq => seq !== event.cancelledUserSeq);
+    if (!meta.queuedUserSeqs?.length) delete meta.queuedUserSeqs;
+  }
+}
+
 export class RelayStore {
   private readonly queues = new Map<string, { queue: SerialQueue; waiting: number }>();
   private readonly reconciledRoots = new Map<string, Promise<void>>();
@@ -104,9 +112,11 @@ export class RelayStore {
     if (meta.lastCompletedSeq === 0) delete meta.lastCompletedSeq;
     await withJsonlFile(paths.events, async (handle, { size }) => {
       let readCompletion = false;
+      const unapplied: RelayEvent[] = [];
       for await (const event of newestRelayEvents(handle, size)) {
         meta.lastSeq = Math.max(meta.lastSeq, event.seq);
         if (event.seq <= savedSeq && (!legacy || readCompletion)) break;
+        if (event.seq > savedSeq) unapplied.push(event);
         if (event.type === 'handoff' && typeof event.summary === 'string' && event.summary.trim()) {
           const throughSeq = event.throughSeq ?? event.seq;
           if (Number.isSafeInteger(throughSeq) && throughSeq <= event.seq && throughSeq > (meta.checkpoint?.throughSeq ?? 0)) {
@@ -119,6 +129,7 @@ export class RelayStore {
           readCompletion = true;
         }
       }
+      for (const event of unapplied.reverse()) updateQueuedUsers(meta, event);
     });
     const items = Array.isArray(ledger) ? ledger : (ledger as { items?: unknown } | null | undefined)?.items;
     const state: RelayThreadState = { paths, meta, subagents: [], ...(ledger !== undefined && !Array.isArray(items) && { unreadableSubagents: true }) };
@@ -159,6 +170,15 @@ export class RelayStore {
     }) ?? [];
   }
 
+  async eventAt({ events }: Paths, seq: number) {
+    return withJsonlFile(events, async (handle, info) => {
+      for await (const row of newestRelayEvents(handle, info.size)) {
+        if (row.seq === seq) return row;
+        if (row.seq < seq) break;
+      }
+    });
+  }
+
   saveMeta({ paths, meta }: RelayThreadState) {
     // Zero marks an inspected history with no completion, on disk only.
     return writeJsonAtomic(paths.meta, { ...meta, lastCompletedSeq: meta.lastCompletedSeq ?? 0 }, { mode: 0o600 });
@@ -181,11 +201,15 @@ export class RelayStore {
     } finally { await file.close(); }
     state.meta.lastSeq = row.seq;
     state.meta.updatedAt = row.ts;
+    updateQueuedUsers(state.meta, row);
     if (isCompletedRelayTurn(row)) {
       state.meta.lastCompletedSeq = row.seq;
       state.meta.lastCompletedAt = row.ts;
     }
-    await this.saveMeta(state);
+    // A queued user or cancellation is already durable in the ledger. load() replays it if the index write fails.
+    const saved = this.saveMeta(state);
+    await (row.type === 'user' && row.queued || row.type === 'error' && row.cancelledUserSeq !== undefined
+      ? saved.catch(() => undefined) : saved);
     return row;
   }
 

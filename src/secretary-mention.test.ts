@@ -53,6 +53,7 @@ async function deliverPrimaryKickoff(f: Awaited<ReturnType<typeof fixture>>) {
   await f.rpc('members.start', { workspaceId, memberId: 'lead' });
   const note = await f.tool<Receipt>(recordId, 'propose_group_message', { workspaceId, text: 'Kickoff' });
   await until(async () => (await f.eventsFor(note.messageId)).deliveries.some(row => row.to === 'lead' && row.status === 'delivered'));
+  await until(async () => (await readCursors(f.root)).lead >= note.seq);
   return note;
 }
 

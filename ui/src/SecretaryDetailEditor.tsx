@@ -194,6 +194,7 @@ export function useSecretaryDetailLoader(params: {
 
   const loadDetailRef = useRef(loadDetail);
   loadDetailRef.current = loadDetail;
+  const lastRefreshSignal = useRef(refreshSignal);
 
   useEffect(() => {
     deletedReportedRef.current = null;
@@ -202,7 +203,9 @@ export function useSecretaryDetailLoader(params: {
   }, [secretaryId, bridge]);
 
   useEffect(() => {
-    if (refreshSignal > 0) void loadDetailRef.current();
+    if (lastRefreshSignal.current === refreshSignal) return;
+    lastRefreshSignal.current = refreshSignal;
+    void loadDetailRef.current();
   }, [refreshSignal]);
 
   return { loading, loadError, loadDetail };

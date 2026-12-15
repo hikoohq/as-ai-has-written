@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { internalError, notFound, timeoutError, unavailable, type HarnessNativeCommand, type HarnessSessionStatus } from '@hikoo-core/ai-law-contracts';
-import { appendEvent, readGroup, readResource, workspacePaths, writeGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { appendEvent, createWorkspace, readGroup, readResource, workspacePaths, writeGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { ChannelBridge } from './channel-bridge.js';
 import { PLUGIN_ID } from './contract.js';
@@ -179,7 +179,16 @@ test('governed workspace creation approves the displayed directory and rejects a
 
   assert.equal((await approve(library)).status, 'approved');
   assert.deepEqual(f.called('secretary.delegate').at(-1), { target: 'plugin', pluginId: 'hikoo.library-of-ai',
-    method: 'workspaces.create', params: { name: 'Library workspace', id: 'library-workspace', rootPath: planned(library) } });
+    method: 'workspaces.create', params: { name: 'Library workspace', id: 'library-workspace', rootPath: planned(library), storageParentDir: base } });
+
+  const storageParentDir = join(dirname(base), 'custom'), targets = [{ sourcePath: join(dirname(base), 'repo') }];
+  const structured = await propose('workspaces.create', { name: 'Isolated workspace', targets, targetMode: 'isolated-copy', storageParentDir });
+  assert.equal(planned(structured), join(storageParentDir, 'isolated-workspace'));
+  await assert.rejects(stat(storageParentDir), { code: 'ENOENT' });
+  assert.equal((await approve(structured)).status, 'approved');
+  assert.deepEqual(f.called('secretary.delegate').at(-1)?.params, {
+    name: 'Isolated workspace', id: 'isolated-workspace', rootPath: planned(structured), storageParentDir, targets, targetMode: 'isolated-copy',
+  });
 });
 
 async function writerSummary(f: Awaited<ReturnType<typeof fixture>>) {
@@ -213,25 +222,80 @@ test('secretary catalog progresses on a formal reply and a failed turn', async t
   assert.deepEqual([afterFailure.lastCompletedSeq, afterFailure.lastCompletedAt], [failure.seq, failure.ts]);
 });
 
+test('secretary persists the live anchor through interjection, completion and reload', async t => {
+  const f = await fixture(t, { writer: {} });
+  const started = deferred<Document>(), finish = deferred<Document>();
+  const call = Members.prototype.call;
+  let once = true;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method !== 'harness.send' || !once) return call.call(this, method, params);
+    once = false;
+    started.resolve(params!);
+    return finish.promise;
+  });
+  t.after(() => finish.resolve({ accepted: true, complete: true, text: 'Answer' }));
+  const first = await f.secretary<{ messageId: string }>('writer', 'chat.send', { text: 'First question' });
+  const { sessionId, messageId } = await started.promise;
+  assert.ok(typeof sessionId === 'string' && typeof messageId === 'string');
+  f.emit(sessionId, { type: 'turn-started', messageId });
+  f.emit(sessionId, { type: 'reasoning-delta', messageId, delta: 'Thinking' });
+  await f.secretary('writer', 'chat.send', { text: 'Interjection' });
+
+  const { chat, liveTurn } = await f.state('writer');
+  const trigger = chat.find(row => row.id === first.messageId)!;
+  const interjection = chat.find(row => row.text === 'Interjection')!;
+  assert.ok(interjection.seq > trigger.seq);
+  assert.deepEqual([liveTurn?.anchorSeq, liveTurn?.anchorMessageId, liveTurn?.parts[0]],
+    [trigger.seq, trigger.id, { type: 'reasoning', text: 'Thinking' }]);
+  finish.resolve({ accepted: true, complete: true, text: 'Answer' });
+  const answer = async () => (await f.state('writer')).chat.find(row => row.replyToMessageId === trigger.id && row.text === 'Answer');
+  await until(async () => Boolean(await answer()));
+  const persisted = (await answer())!;
+  assert.equal(persisted.anchorSeq, liveTurn?.anchorSeq);
+  assert.ok(persisted.seq > interjection.seq);
+  await f.reload();
+  assert.deepEqual(await answer(), persisted);
+});
+
 test('own UI workspace proxies pin Library and return only the cleanup summary fields', async t => {
   const base = await mkdtemp(join(tmpdir(), 'workspace-proxies-'));
   const calls: Array<{ method: string; params: Document; pluginId?: string }> = [];
-  const summary = { workspaceId: 'project', totalBytes: 40, totalBytesPartial: false,
-    recommendedReclaimBytes: 10, groupCompleted: true, archived: true };
-  const host = fixtureHost((method, params, capability, pluginId) => {
+  const summary = { workspaceId: 'project', totalBytes: 40, totalBytesPartial: false, ownership: 'managed',
+    recommendedReclaimBytes: 10, hikooManagedReclaimBytes: 10, groupCompleted: true, archived: true };
+  const inspection = { normalizedTargets: [], warnings: ['duplicate'], errors: [] };
+  const host = fixtureHost(async (method, params, capability, pluginId) => {
     if (capability !== 'workspaces') return [];
     calls.push({ method, params, pluginId });
-    return method === 'workspaces.cleanup.inspect' ? { ...summary, categories: [] } : params;
+    if (method === 'workspaces.cleanup.inspect') return { ...summary, categories: [] };
+    if (method === 'workspaces.inspectTargets') return inspection;
+    if (method === 'workspaces.create') {
+      const id = String(params.id), rootPath = join(base, id);
+      await mkdir(rootPath);
+      return { ...await createWorkspace(base, { id, rootPath, name: String(params.name), repos: [], ownership: 'managed' }), rootPath };
+    }
+    return params;
   });
   const { rpc } = await fixturePlugin(t, fixtureContext(base, host));
   const params = { workspaceId: 'project', paths: ['draft.md'], confirmDirtyGit: true, confirmToken: 'current' };
   await assert.rejects(rpc('workspaceFiles.trash', params, { callerKind: 'plugin', callerId: 'example.other' }), forbidden);
   assert.equal(calls.length, 0);
   assert.deepEqual(await rpc('workspaceFiles.trash', params), params);
+  const targetInput = { paths: [join(base, 'project')], mode: 'in-place' };
+  assert.deepEqual(await rpc('workspaces.inspectTargets', targetInput), inspection);
+  assert.deepEqual(calls.at(-1)?.params, targetInput);
   assert.deepEqual(await rpc('workspaceFiles.cleanupSummary', { workspaceId: 'project' }), summary);
   assert.deepEqual(calls.map(call => [call.method, call.pluginId]), [
-    ['workspaces.files.trash', 'hikoo.library-of-ai'], ['workspaces.cleanup.inspect', 'hikoo.library-of-ai'],
+    ['workspaces.files.trash', 'hikoo.library-of-ai'], ['workspaces.inspectTargets', 'hikoo.library-of-ai'],
+    ['workspaces.cleanup.inspect', 'hikoo.library-of-ai'],
   ]);
+  const workspace = { name: 'Target project', targets: [{ sourcePath: join(base, 'target'), targetName: 'target' }],
+    targetMode: 'isolated-copy', storageParentDir: join(base, 'managed') };
+  await rpc('workspaces.quickCreate', { ...workspace, id: 'quick' });
+  const { workspaceId } = await rpc<{ workspaceId: string }>('groups.create', { workspace: { ...workspace, id: 'group' }, group });
+  assert.ok(await readGroup(join(base, workspaceId)));
+  for (const [call, id] of calls.slice(-2).map((call, index) => [call, ['quick', 'group'][index]] as const)) {
+    assert.deepEqual(call, { method: 'workspaces.create', pluginId: 'hikoo.library-of-ai', params: { ...workspace, id, repos: [] } });
+  }
 });
 
 test('secretary catalog ignores user messages, silent patrols and system notices', async t => {

@@ -49,6 +49,7 @@ import {
   type UnifiedQuotaSnapshot,
   type VendorRouteRule,
   type WorkspaceHistorianConfig,
+  type WorkspaceOwnership,
 } from "@hikoo-core/ai-law-contracts";
 import type { GroupEvent as ScrollGroupEvent, Selection as ToolSelection } from "@hikoo-core/ai-scroll-spec";
 import type { SessionLiveTurn, StatusTone } from "@hikoo-core/ai-weaver-ui/react";
@@ -386,6 +387,7 @@ export type RelayThreadSummary = RawRelayThreadSummary & {
   lastCompletedAt?: string;
 };
 export type SecretaryMessage = RawSecretaryMessage & {
+  anchorSeq?: number;
   attachments?: ChatAttachmentItem[];
   mediaAttachments?: SecretaryMediaAttachment[];
   xAttachmentOnly?: boolean;
@@ -499,6 +501,8 @@ export interface WorkspaceCleanupSummary {
   totalBytes: number;
   totalBytesPartial?: boolean;
   recommendedReclaimBytes: number;
+  ownership?: WorkspaceOwnership | "unknown";
+  hikooManagedReclaimBytes?: number;
   groupCompleted: boolean;
   archived: boolean;
 }

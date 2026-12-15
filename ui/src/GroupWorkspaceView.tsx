@@ -59,9 +59,9 @@ import { appendDraftQuote, type DraftQuoteItem } from "./quote-helpers.js";
 import type { ParsedSlashCommand } from "./slash-commands.js";
 import { TaskAssignDrawer } from "./TaskAssignDrawer.js";
 import {
-  formatByteSize,
   groupCoSecretaryIds,
   groupLifecycle,
+  groupListKey,
   Icon,
   memberDisplayName,
   resolveMemberAvatar,
@@ -79,10 +79,10 @@ import {
   type SecretarySummary,
   type StandardIdentityItem,
   type StartConfirmRequest,
-  type WorkspaceCleanupSummary,
   type WorkspaceFilesSignal,
 } from "./types.js";
 import { useWorkspaceData } from "./useWorkspaceData.js";
+import type { ChatPreviews } from "./chat-previews.js";
 
 const SIDEBAR_WIDTH_NORMAL_KEY = "written.sidebar-width.normal";
 const SIDEBAR_WIDTH_READING_KEY = "written.sidebar-width.reading";
@@ -112,6 +112,7 @@ function writeStoredSidebarWidth(key: string, value: number | null): void {
 }
 
 export interface GroupWorkspaceViewProps {
+  previews: ChatPreviews;
   summary: GroupSummary;
   archived?: boolean;
   groups: GroupSummary[];
@@ -142,8 +143,9 @@ export interface GroupWorkspaceViewProps {
 }
 
 export function GroupWorkspaceView({
+  previews,
   summary,
-  archived = false,
+  archived: _archived = false,
   groups,
   secretaries,
   forwardTargets,
@@ -196,8 +198,6 @@ export function GroupWorkspaceView({
     }
     proceed();
   }, []);
-  const [cleanupSummary, setCleanupSummary] = useState<WorkspaceCleanupSummary | null>(null);
-  const [dismissedCleanupBannerWs, setDismissedCleanupBannerWs] = useState<string | null>(null);
   const [localFileTarget, setLocalFileTarget] = useState<{ file: FileLinkTarget; seq: number } | null>(null);
   const [previewNavRequest, setPreviewNavRequest] = useState<PreviewNavigationRequest | null>(null);
   const previewNavSeqRef = useRef(0);
@@ -234,6 +234,14 @@ export function GroupWorkspaceView({
     onNotice: setDetailNotice,
   });
 
+  const preview = data.chat || data.chatError ? null : previews.group(summary);
+  const timelineChat = data.chat ?? preview;
+  const chatReady = Boolean(data.chat);
+  useEffect(() => {
+    if (data.chatError) previews.forget(groupListKey(workspaceId));
+    else if (data.chat) previews.saveGroup({ workspaceId, rootPath: summary.rootPath }, data.chat);
+  }, [previews, workspaceId, summary.rootPath, data.chat, data.chatError]);
+
   useEffect(() => {
     if (data.group) onGroupMembersLoaded?.(workspaceId, data.memberNames);
   }, [workspaceId, data.group, data.memberNames, onGroupMembersLoaded]);
@@ -267,7 +275,6 @@ export function GroupWorkspaceView({
     setLocalFileTarget(null);
     setPreviewNavRequest(null);
     setFilesReading(false);
-    setCleanupSummary(null);
   }, [workspaceId]);
 
   useEffect(() => {
@@ -309,12 +316,17 @@ export function GroupWorkspaceView({
   }, [bridge]);
 
   useEffect(() => {
-    if (!visible || !workspaceId) return;
-    void fetchUsageBadge(workspaceId);
+    if (!visible || !workspaceId || !chatReady) return;
+    // The badge aggregates usage across all sources. Skip it on transient selections.
+    const seq = usageBadgeSeqRef.current;
+    const timer = window.setTimeout(() => {
+      if (seq === usageBadgeSeqRef.current) void fetchUsageBadge(workspaceId);
+    }, 350);
     return () => {
+      window.clearTimeout(timer);
       usageBadgeSeqRef.current += 1;
     };
-  }, [workspaceId, visible, fetchUsageBadge]);
+  }, [workspaceId, visible, chatReady, fetchUsageBadge]);
 
   const handleUsageSummaryLoaded = useCallback(
     (res: GroupUsageResponse) => {
@@ -716,31 +728,6 @@ export function GroupWorkspaceView({
   const handleNoopExitSteer = useCallback(() => undefined, []);
 
   const lifecycle = groupLifecycle(data.group ?? summary);
-  const isCompletedOrArchived = Boolean(
-    archived || lifecycle === "completed" || data.progress?.status === "completed",
-  );
-  const filesSignalForWorkspace =
-    filesSignal && (!filesSignal.workspaceId || filesSignal.workspaceId === workspaceId)
-      ? filesSignal.seq
-      : 0;
-  useEffect(() => {
-    if (!bridge || !isCompletedOrArchived || dismissedCleanupBannerWs === workspaceId) {
-      if (!isCompletedOrArchived) setCleanupSummary(null);
-      return;
-    }
-    let cancelled = false;
-    void bridge
-      .invoke<WorkspaceCleanupSummary>("workspaceFiles.cleanupSummary", { workspaceId })
-      .then((res) => {
-        if (!cancelled) setCleanupSummary(res);
-      })
-      .catch(() => {
-        if (!cancelled) setCleanupSummary(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [bridge, dismissedCleanupBannerWs, isCompletedOrArchived, workspaceId, groupChangedSignal, filesSignalForWorkspace]);
 
   const groupTitle = data.group?.name ?? summary.name;
   const assignedSecId = data.group?.secretaryId ?? summary.secretaryId;
@@ -1252,124 +1239,102 @@ export function GroupWorkspaceView({
             onOpenDoc={openDoc}
             closeOnOpenDoc={isCompactTier}
           />
-          {isCompletedOrArchived &&
-            cleanupSummary &&
-            dismissedCleanupBannerWs !== workspaceId &&
-            (cleanupSummary.recommendedReclaimBytes > 0 || cleanupSummary.totalBytes > 0) && (() => {
-              const totalText = formatByteSize(cleanupSummary.totalBytes, cleanupSummary.totalBytesPartial);
-              const reclaimText = formatByteSize(cleanupSummary.recommendedReclaimBytes);
-              const summaryText =
-                cleanupSummary.recommendedReclaimBytes > 0
-                  ? t("written.cleanupBanner.withReclaim", "该项目文件夹占用 {total}（可回收 {reclaim}）", {
-                      total: totalText,
-                      reclaim: reclaimText,
-                    })
-                  : t("written.cleanupBanner.totalOnly", "该项目文件夹占用 {total}", { total: totalText });
-              return (
-                <div className="written-cleanup-banner" role="region" data-cleanup-banner="">
-                  <span className="written-cleanup-banner-text">
-                    <Icon name="folder" className="icon written-cleanup-banner-icon" />
-                    <span>{summaryText}</span>
-                  </span>
-                  <span className="written-cleanup-banner-actions">
-                    <Button
-                      size="small"
-                      variant="quiet"
-                      onClick={() => onOpenWorkspace(workspaceId, "cleanup")}
-                    >
-                      {t("written.cleanupBanner.action", "前往清理 ↗")}
-                    </Button>
-                    <button
-                      type="button"
-                      className="written-cleanup-banner-dismiss"
-                      title={t("written.cleanupBanner.dismiss", "收起提示")}
-                      aria-label={t("written.cleanupBanner.dismiss", "收起提示")}
-                      onClick={() => setDismissedCleanupBannerWs(workspaceId)}
-                    >
-                      <Icon name="close" />
-                    </button>
-                  </span>
-                </div>
-              );
-            })()}
-          {data.group ? (
-            <>
-              <GroupFallbackBanner
-                members={data.group.members}
-                statuses={data.statuses}
-                identities={identities}
-                groupActive={lifecycle === "active"}
-                onApplyFallback={data.applyMemberFallback}
-                onRestoreFallback={data.restoreMemberFallback}
-                onEditMemberIdentity={handleEditMemberIdentity}
-              />
-              <ChatTimeline
-                workspaceId={workspaceId}
-                group={data.group}
-                chat={data.chat}
-                statuses={data.statuses}
-                hideSystemNotices={hideSystemNotices}
-                onShowSystemNotices={() => setHideSystemNotices(false)}
-                memberAvatars={memberAvatars}
-                secretaryAvatars={secretaryAvatars}
-                secretaryNames={secretaryNames}
-                knownDocNames={data.knownDocNames}
-                forwardTargets={forwardTargets}
-                scrollSignal={data.scrollSignal}
-                visible={visible}
-                shortcutsActive={
-                  visible &&
-                  !contextMember &&
-                  !restartTarget &&
-                  !progressDrawerOpen &&
-                  !assignDrawerOpen &&
-                  !usageDrawerOpen &&
-                  !servicesDrawerOpen &&
-                  !startConfirm
-                }
-                loadingOlder={data.loadingOlderChat}
-                onLoadOlder={data.loadOlderChat}
-                onOpenDoc={openDoc}
-                onFileLink={handleOpenFileLink}
-                onExternalLink={handleOpenExternalLink}
-                onOpenMemberContext={setContextMemberId}
-                onStartMember={data.startMember}
-                onApplyFallback={data.applyMemberFallback}
-                onEditMemberIdentity={handleEditMemberIdentity}
-                onQuote={handleAddQuote}
-                onReplyMessage={handleReplyMessage}
-                onResend={data.resendMessage}
-                onForwarded={handleForwarded}
-                onStatus={onStatus}
-              />
-              <Composer
-                workspaceId={workspaceId}
-                members={data.group.members}
-                leadMemberId={data.group.leadMemberId}
-                steps={data.progress?.steps ?? []}
-                otherProjects={otherProjects}
-                steerTarget={null}
-                replyTarget={replyTarget}
-                quotes={quoteQueue}
-                focusQuoteId={focusQuoteId}
-                onUpdateQuoteNote={handleUpdateQuoteNote}
-                onRemoveQuote={handleRemoveQuote}
-                onClearQuotes={handleClearQuotes}
-                onQuoteFocusHandled={handleQuoteFocusHandled}
-                onExitSteer={handleNoopExitSteer}
-                onCancelReply={handleCancelReply}
-                onCheckSteerAlive={data.checkSteerAlive}
-                onSend={handleSendChat}
-                onSteer={steerChat}
-                onSlashCommand={handleSlashCommand}
-                onStatus={onStatus}
-                attachFilesRef={attachComposerFilesRef}
-              />
-            </>
+          {data.group && (
+            <GroupFallbackBanner
+              members={data.group.members}
+              statuses={data.statuses}
+              identities={identities}
+              groupActive={lifecycle === "active"}
+              onApplyFallback={data.applyMemberFallback}
+              onRestoreFallback={data.restoreMemberFallback}
+              onEditMemberIdentity={handleEditMemberIdentity}
+            />
+          )}
+          {timelineChat ? (
+            <ChatTimeline
+              workspaceId={workspaceId}
+              group={timelineChat.group}
+              chat={timelineChat}
+              previewing={Boolean(preview)}
+              statuses={data.statuses}
+              hideSystemNotices={hideSystemNotices}
+              onShowSystemNotices={() => setHideSystemNotices(false)}
+              memberAvatars={memberAvatars}
+              secretaryAvatars={secretaryAvatars}
+              secretaryNames={secretaryNames}
+              knownDocNames={data.knownDocNames}
+              forwardTargets={forwardTargets}
+              scrollSignal={data.scrollSignal}
+              visible={visible}
+              shortcutsActive={
+                visible &&
+                !contextMember &&
+                !restartTarget &&
+                !progressDrawerOpen &&
+                !assignDrawerOpen &&
+                !usageDrawerOpen &&
+                !servicesDrawerOpen &&
+                !startConfirm
+              }
+              loadingOlder={data.loadingOlderChat}
+              onLoadOlder={data.loadOlderChat}
+              onOpenDoc={openDoc}
+              onFileLink={handleOpenFileLink}
+              onExternalLink={handleOpenExternalLink}
+              onOpenMemberContext={setContextMemberId}
+              onStartMember={data.startMember}
+              onApplyFallback={data.applyMemberFallback}
+              onEditMemberIdentity={handleEditMemberIdentity}
+              onQuote={handleAddQuote}
+              onReplyMessage={handleReplyMessage}
+              onResend={data.resendMessage}
+              onForwarded={handleForwarded}
+              onStatus={onStatus}
+            />
           ) : (
             <div className="written-empty-center">
-              <EmptyState center title="正在加载项目组…" text={summary.name} />
+              <EmptyState
+                center
+                title={
+                  data.chatError
+                    ? t("written.chat.loadFailed", "未能加载群聊消息")
+                    : t("written.chat.loadingGroup", "正在加载项目组…")
+                }
+                text={data.chatError ?? summary.name}
+                actions={
+                  data.chatError ? (
+                    <Button size="small" busy={data.refreshing} onClick={() => void data.refreshAll()}>
+                      {t("written.action.retry", "重试")}
+                    </Button>
+                  ) : undefined
+                }
+              />
             </div>
+          )}
+          {data.group && (
+            <Composer
+              workspaceId={workspaceId}
+              members={data.group.members}
+              leadMemberId={data.group.leadMemberId}
+              steps={data.progress?.steps ?? []}
+              otherProjects={otherProjects}
+              steerTarget={null}
+              replyTarget={replyTarget}
+              quotes={quoteQueue}
+              focusQuoteId={focusQuoteId}
+              onUpdateQuoteNote={handleUpdateQuoteNote}
+              onRemoveQuote={handleRemoveQuote}
+              onClearQuotes={handleClearQuotes}
+              onQuoteFocusHandled={handleQuoteFocusHandled}
+              onExitSteer={handleNoopExitSteer}
+              onCancelReply={handleCancelReply}
+              onCheckSteerAlive={data.checkSteerAlive}
+              onSend={handleSendChat}
+              onSteer={steerChat}
+              onSlashCommand={handleSlashCommand}
+              onStatus={onStatus}
+              attachFilesRef={attachComposerFilesRef}
+            />
           )}
         </div>
 

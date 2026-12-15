@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   Button,
   MarkdownContent,
@@ -16,6 +16,7 @@ import { ScopedAttachmentGallery, ScopedImageLightbox } from "./ChatAttachmentTr
 import type { AttachmentScope } from "./attachment-cache.js";
 import { t } from "./i18n.js";
 import { MessageActionsBar } from "./MessageActionsBar.js";
+import { resolveSequencedLiveTurnIndex, sortSequencedChatByAnchor } from "./live-turn-anchor.js";
 import { formatLocalizedQuotaAlertBody } from "./QuotaAlertPill.js";
 import {
   clearTransientQuoteHighlight,
@@ -795,7 +796,11 @@ export function SecretaryChatList({
   onStatus,
 }: SecretaryChatListProps) {
   const locale = useUiLocale();
-  const renderItems = useMemo(() => groupChatItems(messages), [messages]);
+  const orderedMessages = useMemo(
+    () => sortSequencedChatByAnchor(messages, (m) => m.role === "secretary"),
+    [messages],
+  );
+  const renderItems = useMemo(() => groupChatItems(orderedMessages), [orderedMessages]);
   const [quoteFlashedId, setQuoteFlashedId] = useState<string | null>(null);
   const [openActionsMsgId, setOpenActionsMsgId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ images: readonly ChatAttachmentItem[]; index: number } | null>(null);
@@ -867,6 +872,49 @@ export function SecretaryChatList({
   const effectiveLiveTurn: SessionLiveTurn | null =
     liveTurn ?? (activeBusy ? { messageId: "pending", role: "assistant", parts: [], status: "running" } : null);
 
+  const liveInsertIndex = useMemo(
+    () =>
+      resolveSequencedLiveTurnIndex(renderItems, effectiveLiveTurn, (item) =>
+        item.type === "patrol-run"
+          ? {
+              maxSeq: item.latest.seq,
+              ids: [...item.older.map((m) => m.id), item.latest.id],
+            }
+          : {
+              maxSeq: item.msg.seq,
+              anchorSeq: item.msg.role === "secretary" ? item.msg.anchorSeq : undefined,
+              ids: [item.msg.id],
+            },
+      ),
+    [renderItems, effectiveLiveTurn],
+  );
+
+  const liveTurnHost = effectiveLiveTurn ? (
+    <div
+      key="live-turn"
+      className="written-sec-stream-host"
+      id="secretary-stream-box"
+      data-live-turn-anchored="true"
+    >
+      <SessionTranscriptView
+        key={`sec-live:${secretaryId}`}
+        mode="chat"
+        messages={[]}
+        liveTurn={effectiveLiveTurn}
+        liveAvatar={
+          <AvatarBadge
+            src={secretaryAvatar}
+            name={secretaryName}
+            size="m"
+            tone="gold"
+            className="spt-avatar"
+          />
+        }
+        roleLabels={{ assistant: secretaryName }}
+      />
+    </div>
+  ) : null;
+
   return (
     <>
       <div className="cs-stage">
@@ -885,7 +933,7 @@ export function SecretaryChatList({
         )}
 
         <TranscriptStream id="secretary-messages" ariaLabel="秘书私聊消息" className="written-transcript">
-          {renderItems.length === 0 ? (
+          {renderItems.length === 0 && !liveTurnHost ? (
             hideSystemNotices && hiddenSystemCount > 0 ? (
               <div className="written-sys-hidden-empty" data-system-notices-empty="">
                 <span>
@@ -905,41 +953,45 @@ export function SecretaryChatList({
               </p>
             )
           ) : (
-            renderItems.map((item) => {
-              if (item.type === "patrol-run") {
-                return (
+            (() => {
+              const rows: ReactNode[] = renderItems.map((item) =>
+                item.type === "patrol-run" ? (
                   <PatrolRunBlock
                     key={item.key}
                     day={item.day}
                     older={item.older}
                     latest={item.latest}
                   />
-                );
-              }
-              return (
-                <SecretaryMessageRow
-                  key={item.key}
-                  msg={item.msg}
-                  attachmentScope={attachmentScope}
-                  day={item.day}
-                  secretaryName={secretaryName}
-                  secretaryAvatar={secretaryAvatar}
-                  quoteFlashed={quoteFlashedId === item.msg.id}
-                  actionsOpen={openActionsMsgId === item.msg.id}
-                  canReply={canSend}
-                  forwardTargets={forwardTargets}
-                  onOpenWorkspace={onOpenWorkspace}
-                  onFileLink={onFileLink}
-                  onExternalLink={onExternalLink}
-                  onQuote={onQuote}
-                  onJumpToQuote={jumpToQuote}
-                  onForwardOpenChange={handleForwardOpenChange}
-                  onForwarded={onForwarded}
-                  onStatus={onStatus}
-                  onOpenLightbox={handleOpenLightbox}
-                />
+                ) : (
+                  <SecretaryMessageRow
+                    key={item.key}
+                    msg={item.msg}
+                    attachmentScope={attachmentScope}
+                    day={item.day}
+                    secretaryName={secretaryName}
+                    secretaryAvatar={secretaryAvatar}
+                    quoteFlashed={quoteFlashedId === item.msg.id}
+                    actionsOpen={openActionsMsgId === item.msg.id}
+                    canReply={canSend}
+                    forwardTargets={forwardTargets}
+                    onOpenWorkspace={onOpenWorkspace}
+                    onFileLink={onFileLink}
+                    onExternalLink={onExternalLink}
+                    onQuote={onQuote}
+                    onJumpToQuote={jumpToQuote}
+                    onForwardOpenChange={handleForwardOpenChange}
+                    onForwarded={onForwarded}
+                    onStatus={onStatus}
+                    onOpenLightbox={handleOpenLightbox}
+                  />
+                ),
               );
-            })
+              if (liveTurnHost) {
+                const insertAt = Math.max(0, Math.min(liveInsertIndex, rows.length));
+                rows.splice(insertAt, 0, liveTurnHost);
+              }
+              return rows;
+            })()
           )}
         </TranscriptStream>
 
@@ -955,27 +1007,6 @@ export function SecretaryChatList({
 
         {tuiHistory && tuiHistory.messages.length > 0 && (
           <TuiHistoryCard history={tuiHistory} assistantLabel={secretaryName} />
-        )}
-
-        {effectiveLiveTurn && (
-          <div className="written-sec-stream-host" id="secretary-stream-box">
-            <SessionTranscriptView
-              key={`sec-live:${secretaryId}`}
-              mode="chat"
-              messages={[]}
-              liveTurn={effectiveLiveTurn}
-              liveAvatar={
-                <AvatarBadge
-                  src={secretaryAvatar}
-                  name={secretaryName}
-                  size="m"
-                  tone="gold"
-                  className="spt-avatar"
-                />
-              }
-              roleLabels={{ assistant: secretaryName }}
-            />
-          </div>
         )}
         </div>
         {restoringAnchor && (

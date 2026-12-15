@@ -60,6 +60,7 @@ import {
   type IdleAlertItem,
   type MainSectionNavPayload,
   type MemberStatusItem,
+  type WorkspaceCleanupSummary,
 } from "./types.js";
 
 const INNER_LAYER_SELECTOR =
@@ -605,22 +606,28 @@ export function GroupsConfigPage({
       nextLifecycle === "completed" &&
       catalog.workspaces.some((w) => w.id === workspaceId)
     ) {
-      toast.push({
-        tone: "info",
-        text: t("written.artifacts.reclaimToastText", "项目组「{name}」已归档或完结，可按需安全回收中间产物。", {
-          name: group.name,
-        }),
-        durationMs: 6500,
-        action: {
-          label: t("written.artifacts.reclaimHint", "前往结项清理 ↗"),
-          onClick: () =>
-            onNavigateSection({
-              pageId: "plugin-hikoo-library-of-ai",
-              workspaceId,
-              tab: "cleanup",
+      void bridge
+        .invoke<WorkspaceCleanupSummary>("workspaceFiles.cleanupSummary", { workspaceId })
+        .then((summary) => {
+          if (!summary || (summary.hikooManagedReclaimBytes ?? 0) <= 0) return;
+          toast.push({
+            tone: "info",
+            text: t("written.artifacts.reclaimToastText", "项目组「{name}」已完结，可按需安全回收托管中间产物。", {
+              name: group.name,
             }),
-        },
-      });
+            durationMs: 6500,
+            action: {
+              label: t("written.artifacts.reclaimHint", "前往结项清理 ↗"),
+              onClick: () =>
+                onNavigateSection({
+                  pageId: "plugin-hikoo-library-of-ai",
+                  workspaceId,
+                  tab: "cleanup",
+                }),
+            },
+          });
+        })
+        .catch(() => undefined);
     }
   };
 

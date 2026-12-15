@@ -330,6 +330,10 @@ export class SecretarySlot {
     } };
   }
 
+  liveTurnSnapshot(sessionId?: string) {
+    return this.liveTurns.snapshot(sessionId, this.turns.runningAnchor(sessionId)).liveTurn;
+  }
+
   scheduleStatusRefresh() {
     const active = this.active, epoch = this.sessionEpoch;
     const now = Date.now();

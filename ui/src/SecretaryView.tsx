@@ -45,15 +45,13 @@ import { SecretaryApprovals } from "./SecretaryApprovals.js";
 import { SecretaryChatList } from "./SecretaryChatList.js";
 import { SecretaryManagedGroupsBar } from "./SecretaryManagedGroupsBar.js";
 import { partitionManagedGroups } from "./secretary-managed-groups.js";
+import { createChatRefreshRunner } from "./chat-refresh.js";
 import {
-  createSecretaryRefreshRunner,
   resolveBindingQuotaScope,
   shouldRefreshSecretaryForQuotaEvent,
   type SecretaryQuotaChangedPayload,
-  type SecretaryRefreshRunner,
 } from "./secretary-refresh.js";
 import {
-  clearSecretarySnapshots,
   evictSecretarySnapshot,
   MAX_ANCHOR_BACKFILL_PAGES,
   mergeIncomingSecretaryChat,
@@ -173,8 +171,7 @@ export function SecretaryView({
   const lastRefreshSignalRef = useRef(refreshSignal);
   const loadSeqRef = useRef(0);
   const taskOverviewSeqRef = useRef(0);
-  const refreshRunnerRef = useRef<SecretaryRefreshRunner | null>(null);
-  if (!refreshRunnerRef.current) refreshRunnerRef.current = createSecretaryRefreshRunner();
+  const refreshRunner = useMemo(createChatRefreshRunner, []);
   const identitiesRef = useRef(identities);
   identitiesRef.current = identities;
   const notFoundReportedRef = useRef<string | null>(null);
@@ -284,7 +281,7 @@ export function SecretaryView({
       loadSeqRef.current++;
       taskOverviewSeqRef.current++;
       backfillTokenRef.current++;
-      refreshRunnerRef.current?.cancel();
+      refreshRunner.cancel();
       liveTurnBuf.cancel();
       const curId = secretaryIdRef.current;
       if (
@@ -303,7 +300,7 @@ export function SecretaryView({
         });
       }
     };
-  }, [liveTurnBuf]);
+  }, [liveTurnBuf, refreshRunner]);
 
   useEffect(() => {
     taskOverviewSeqRef.current++;
@@ -321,7 +318,7 @@ export function SecretaryView({
       deletedRef.current = true;
       loadSeqRef.current += 1;
       backfillTokenRef.current += 1;
-      refreshRunnerRef.current?.cancel();
+      refreshRunner.cancel();
       liveTurnBuf.cancel();
       evictSecretarySnapshot(secretaryId);
       loadedSecretaryIdRef.current = null;
@@ -347,7 +344,7 @@ export function SecretaryView({
         void onRefreshList();
       }
     },
-    [secretaryId, liveTurnBuf, onSessionDeleted, onRefreshList],
+    [secretaryId, liveTurnBuf, refreshRunner, onSessionDeleted, onRefreshList],
   );
 
   const previewWorkspaceId = useMemo(
@@ -587,9 +584,9 @@ export function SecretaryView({
   const refresh = useCallback(
     (opts: { silent?: boolean } = {}) => {
       if (!bridge) return Promise.resolve();
-      return refreshRunnerRef.current!.run(secretaryId, opts, runRefreshPass);
+      return refreshRunner.run(secretaryId, opts, runRefreshPass);
     },
-    [bridge, secretaryId, runRefreshPass],
+    [bridge, secretaryId, refreshRunner, runRefreshPass],
   );
 
   const managedGroups = useMemo(
@@ -715,15 +712,17 @@ export function SecretaryView({
     }
     const dirty = hiddenDirtyRef.current;
     const needState = signalBumped || dirty.state;
-    const needTasks = signalBumped || dirty.tasks;
+    const needTasks = dirty.tasks;
     dirty.state = false;
     dirty.tasks = false;
     if (needState) void refresh({ silent: true });
     if (needTasks) void loadTaskOverview();
   }, [visible, refreshSignal, refresh, loadTaskOverview]);
 
-  useUiEvent<{ progressChanged?: boolean; groupChanged?: boolean }>("hikoo.as-ai-has-written.changed", (payload) => {
+  useUiEvent<{ workspaceId?: string; progressChanged?: boolean; groupChanged?: boolean }>("hikoo.as-ai-has-written.changed", (payload) => {
     if (payload?.progressChanged || payload?.groupChanged) {
+      // Newly assigned groups are picked up by the managedWorkspaceIdsKey effect.
+      if (payload.workspaceId && !managedWorkspaceIdsRef.current?.includes(payload.workspaceId)) return;
       if (visibleRef.current) void loadTaskOverview();
       else hiddenDirtyRef.current.tasks = true;
     }
@@ -823,19 +822,13 @@ export function SecretaryView({
     disconnectedRef.current = true;
     loadSeqRef.current += 1;
     backfillTokenRef.current += 1;
-    refreshRunnerRef.current?.cancel();
-    clearSecretarySnapshots();
+    refreshRunner.cancel();
   });
 
   useUiEvent("throne.reconnected", () => {
     disconnectedRef.current = false;
-    if (visibleRef.current) {
-      void refresh({ silent: true });
-      void loadTaskOverview();
-    } else {
-      hiddenDirtyRef.current.state = true;
-      hiddenDirtyRef.current.tasks = true;
-    }
+    // App also sends a refresh signal on reconnect.
+    hiddenDirtyRef.current.tasks = true;
   });
 
   const syncBoth = () => Promise.all([refresh({ silent: true }), onRefreshList()]);
@@ -1000,6 +993,9 @@ export function SecretaryView({
       }
       scrollAnchor.scrollToBottom({ behavior: "auto" });
       await syncBoth();
+      if (mountedRef.current && secretaryIdRef.current === sentSecId) {
+        requestAnimationFrame(() => scrollAnchor.scrollToBottom({ behavior: "auto" }));
+      }
       return true;
     } catch (err) {
       if (prevDraft && !readSecretaryDraft(sentSecId)) {

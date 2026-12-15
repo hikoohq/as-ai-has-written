@@ -642,10 +642,13 @@ export function GroupEditorForm({
     async (input: WorkspaceQuickCreateInput): Promise<WorkspaceOption> => {
       if (!bridge) throw new Error("暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。");
       const explicitRoot = input.rootPath?.trim();
+      const storageParentDir = input.storageParentDir?.trim();
       const created = await bridge.invoke<WorkspaceItem>("workspaces.quickCreate", {
         name: input.name,
         ...(explicitRoot ? { rootPath: explicitRoot } : {}),
         ...(input.id ? { id: input.id } : {}),
+        ...(input.targets?.length ? { targets: input.targets, ...(input.targetMode ? { targetMode: input.targetMode } : {}) } : {}),
+        ...(storageParentDir ? { storageParentDir } : {}),
         ...(input.tags?.length ? { tags: input.tags } : {}),
       });
       setLocalCreatedWorkspaces((prev) => [created, ...prev.filter((w) => w.id !== created.id)]);

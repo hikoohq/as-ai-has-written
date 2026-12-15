@@ -70,4 +70,6 @@ export const PLUGIN_ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   { code: 'WORKSPACE_ACTIVE_SESSIONS', ref: 'AW-1661', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'WORKSPACE_BOUND_TO_GROUP', ref: 'AW-1673', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'WORKSPACE_HAS_RELAY_THREADS', ref: 'AW-1687', categories: ['FAILED_PRECONDITION'], retryable: false },
+  { code: 'WORKSPACE_ROOT_OVERLAP', ref: 'AW-1702', categories: ['FAILED_PRECONDITION'], retryable: false },
+  { code: 'WORKSPACE_TARGETS_UNAVAILABLE', ref: 'AW-1691', categories: ['FAILED_PRECONDITION'], retryable: false },
 ];

@@ -25,6 +25,7 @@ export interface RelayParticipantSession {
   targetId: string;
   sessionId?: string;
   lastSyncedSeq: number;
+  lastSyncedUserSeq?: number;
   lastContextPercent?: number;
   appliedOverride?: RelayIdentityOverride;
   resumeBlocked?: true;
@@ -50,6 +51,7 @@ export interface RelayThreadMeta {
   title: string;
   status: 'idle' | 'active' | 'archived';
   activeTurnId?: string;
+  queuedUserSeqs?: number[];
   lastSeq: number;
   lastCompletedSeq?: number;
   lastCompletedAt?: string;
@@ -75,16 +77,18 @@ export type RelaySubagentStatus = 'queued' | 'running' | 'completed' | 'stopped'
 type RelaySubagentMode = 'readonly' | 'worktree';
 export interface RelayEventTool { callId?: string; name: string; title?: string; status?: string; input?: string; output?: string }
 type RelayEventData =
-  | { type: 'user'; text: string; targetIdentityRef?: CoreIdentityRef; quotes?: MessageQuote[]; xQuoteOnly?: true;
-      attachments?: ChatImageAttachment[]; xAttachmentOnly?: true }
+  | { type: 'user'; text: string; messageId?: string; targetIdentityRef?: CoreIdentityRef; quotes?: MessageQuote[]; xQuoteOnly?: true;
+      attachments?: ChatImageAttachment[]; xAttachmentOnly?: true;
+      queued?: { override?: RelayIdentityOverride; literalText?: true } }
   | { type: 'assistant'; identityRef: CoreIdentityRef; displayName: string; targetId?: string; model?: string; text: string;
-      thinking?: string; tools?: RelayEventTool[]; changedFiles?: string[]; syncMode: RelaySyncMode; syncedDeltaCount?: number; asyncReplyId?: string }
+      thinking?: string; tools?: RelayEventTool[]; changedFiles?: string[]; syncMode: RelaySyncMode; syncedDeltaCount?: number;
+      asyncReplyId?: string; anchorSeq?: number }
   | { type: 'handoff'; source?: RelayCheckpointSource; throughSeq?: number; summary?: string; focus?: string;
       fromIdentityRef?: CoreIdentityRef; fromDisplayName?: string; toIdentityRef?: CoreIdentityRef; toDisplayName?: string;
-      syncMode?: RelaySyncMode; syncedDeltaCount?: number; note?: string }
+      syncMode?: RelaySyncMode; syncedDeltaCount?: number; note?: string; anchorSeq?: number }
   | { type: 'subagent-start' | 'subagent-done'; subagentId: string; role: string; identityRef: CoreIdentityRef; displayName: string;
       mode: RelaySubagentMode; repoId?: string; branch?: string; status: RelaySubagentStatus; summary?: string; changedFiles?: string[]; error?: string }
-  | { type: 'error'; message: string; code?: string; identityRef?: CoreIdentityRef };
+  | { type: 'error'; message: string; code?: string; identityRef?: CoreIdentityRef; cancelledUserSeq?: number };
 export type RelayEvent = RelayEventData & { seq: number; ts: string };
 export interface RelaySubagentRun {
   id: string;

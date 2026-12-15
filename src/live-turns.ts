@@ -7,6 +7,8 @@ export interface LiveTurnSnapshot {
   role?: 'assistant' | 'system';
   modelId?: string;
   createdAt?: string;
+  anchorSeq?: number;
+  anchorMessageId?: string;
   parts: HarnessMessagePart[];
   status?: 'running' | 'error';
   error?: string;
@@ -34,7 +36,7 @@ type SessionContext = { liveTurn?: LiveTurnSnapshot; recentNotices?: ContextNoti
 const maxTextBytes = 256 * 1024;
 
 function startTurn(messageId: string): LiveTurnSnapshot {
-  return { messageId, role: 'assistant', createdAt: new Date().toISOString(), parts: [], status: 'running' };
+  return { messageId, anchorMessageId: messageId, role: 'assistant', createdAt: new Date().toISOString(), parts: [], status: 'running' };
 }
 
 function liveTurnFor(entry: SessionContext, messageId: string): LiveTurnSnapshot {
@@ -116,7 +118,7 @@ export class LiveTurnTracker {
     const entry = this.sessions.get(sessionId) ?? {};
     switch (event.type) {
       case 'turn-started':
-        entry.liveTurn = startTurn(event.messageId);
+        liveTurnFor(entry, event.messageId);
         break;
       case 'text-delta':
       case 'reasoning-delta': {
@@ -151,11 +153,11 @@ export class LiveTurnTracker {
         break;
       }
       case 'turn-completed':
-        delete entry.liveTurn;
+        if (entry.liveTurn?.messageId === event.result.messageId) delete entry.liveTurn;
         if (!event.result.complete && event.result.error) appendNotice(entry, 'error', event.result.error);
         break;
       case 'turn-failed':
-        delete entry.liveTurn;
+        if (entry.liveTurn?.messageId === event.messageId) delete entry.liveTurn;
         appendNotice(entry, 'error', event.error);
         break;
       case 'session-closed':
@@ -167,12 +169,13 @@ export class LiveTurnTracker {
     else this.sessions.delete(sessionId);
   }
 
-  snapshot(sessionId?: string): SessionContext {
+  snapshot(sessionId?: string, anchor?: { messageId: string; seq: number }): SessionContext {
     const entry = sessionId ? this.sessions.get(sessionId) : undefined;
     if (!sessionId || !entry) return {};
     this.touch(sessionId, entry);
+    const live = entry.liveTurn;
     return {
-      ...(entry.liveTurn ? { liveTurn: { ...entry.liveTurn, parts: [...entry.liveTurn.parts] } } : {}),
+      ...(live && { liveTurn: { ...live, parts: [...live.parts], ...(anchor?.messageId === live.messageId && { anchorSeq: anchor.seq }) } }),
       ...(entry.recentNotices ? { recentNotices: [...entry.recentNotices] } : {}),
     };
   }

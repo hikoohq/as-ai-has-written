@@ -23,6 +23,7 @@ import { ScopedAttachmentGallery, ScopedImageLightbox } from "./ChatAttachmentTr
 import type { AttachmentScope } from "./attachment-cache.js";
 import type { ForwardTargets } from "./ForwardPopover.js";
 import { MessageActionsBar } from "./MessageActionsBar.js";
+import { composeGroupMessageMarkdown } from "./live-turn-anchor.js";
 import {
   clearTransientQuoteHighlight,
   findMessageElement,
@@ -445,6 +446,11 @@ const ChatMessageRow = memo(function ChatMessageRow({
     [isSystem, msg.parts?.length, msg.text, msg.mentions, msg.xSecretaryMentions],
   );
 
+  const rawMarkdownText = useMemo(
+    () => composeGroupMessageMarkdown(msg, memberNames),
+    [msg, memberNames],
+  );
+
   const renderedBody = useMemo(() => {
     if (msg.parts?.length) {
       return (
@@ -630,11 +636,11 @@ const ChatMessageRow = memo(function ChatMessageRow({
               author,
               originLabel: groupName,
               seq: msg.seq,
-              text: msg.text,
+              text: rawMarkdownText,
               quotes: msg.quotes,
               quoteOnly: msg.xQuoteOnly,
             }}
-            rawText={msg.text}
+            rawText={rawMarkdownText}
             forwardTargets={forwardTargets}
             onReply={() =>
               onReplyMessage
@@ -822,6 +828,7 @@ export interface ChatTimelineProps {
   workspaceId: string;
   group: Group;
   chat: ChatListResponse | null;
+  previewing?: boolean;
   statuses?: ReadonlyMap<string, MemberStatusItem>;
   hideSystemNotices?: boolean;
   onShowSystemNotices?: () => void;
@@ -853,6 +860,7 @@ export function ChatTimeline({
   workspaceId,
   group,
   chat,
+  previewing = false,
   statuses,
   hideSystemNotices = false,
   onShowSystemNotices,
@@ -1068,7 +1076,7 @@ export function ChatTimeline({
     hasMoreOlder: Boolean(chat?.hasMore),
     liveSignal: `${rowItems.length}:${lastMsg?.id ?? ""}:${lastMsg?.text.length ?? 0}:${unreportedTurns.length}:${unreportedTurns.at(-1)?.id ?? ""}`,
     visible,
-    active: shortcutsActive && !resendTarget,
+    active: !previewing && shortcutsActive && !resendTarget,
     modalScope: "background",
   });
 
@@ -1223,7 +1231,7 @@ export function ChatTimeline({
   );
 
   return (
-    <div className="cs-stage">
+    <div className="cs-stage" inert={previewing} aria-busy={previewing || undefined}>
       <div
         ref={scrollRef}
         className="written-messages-scroll paper-scroll-body"

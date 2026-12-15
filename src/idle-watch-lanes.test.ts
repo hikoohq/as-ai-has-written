@@ -1,0 +1,157 @@
+import { strict as assert } from 'node:assert';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { CORE_QUOTA_CHANGED_EVENT } from '@hikoo-core/ai-law-contracts';
+import { type Document } from '@hikoo-core/ai-scroll-spec';
+import { Chat } from './chat.js';
+import type { IdleWatcher } from './idle-watch.js';
+import { IDLE_REMINDER_CANCELLED, idleWatchNotice, isValidRoot, pair } from './rules.js';
+import { appendTeamSummary } from './secretary-h5.js';
+import { group, groupFixture, stamp, until } from '../testing/groups.js';
+
+const lane = (id: string) => ({ id, name: id + ' lane', memberIds: [id] });
+const scanLanes = (watch: IdleWatcher, { workspaceId, members }: Awaited<ReturnType<typeof groupFixture>>) =>
+  watch['check'](workspaceId, async () => ({ sessions: await members.listSessions(), versions: members.captureVersions() }));
+test('lanes isolate activity, skip stopped members, batch L1 and cover the whole-team L2', async t => {
+  const f = await groupFixture(t, { ...group, members: [...group.members, { ...group.members[0], id: 'off' }],
+    idleWatch: { mode: 'lanes', leadMinutes: 1, escalateMinutes: 2, lanes: ['lead', 'worker', 'reader', 'off'].map(lane) } });
+  f.states.set('lead', 'idle'); f.states.set('worker', 'idle'); f.states.set('reader', 'running');
+  const call = f.store.host.callCapability.bind(f.store.host), batches: number[] = [];
+  t.mock.method(f.store.host, 'callCapability', async (capability: string, method: string, params: Document) => {
+    if (method === 'harness.send') batches.push(f.delivery.activeReminderDelivery.get(f.members.key(f.workspaceId, 'lead'))?.size ?? 0);
+    return call(capability, method, params);
+  });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const watch = f.watch();
+  const notices = async () => (await f.snapshot()).events.flatMap(event => idleWatchNotice(event) ?? []);
+  await scanLanes(watch, f); now += 30_000;
+  await watch.notifyActivity(f.workspaceId, undefined, ['worker']); await scanLanes(watch, f);
+  now += 30_001; await scanLanes(watch, f);
+  assert.deepEqual((await notices()).map(n => n.level === 1 && n.laneId), ['lead']);
+  f.states.set('reader', 'idle');
+  await watch.notifyActivity(f.workspaceId, undefined, ['lead']); await scanLanes(watch, f);
+  now += 60_001; await scanLanes(watch, f); await until(() => batches.includes(3));
+  now += 60_001; await scanLanes(watch, f);
+  assert.deepEqual((await notices()).map(n => n.level === 1 ? n.laneId : n.level), ['lead', 'lead', 'worker', 'reader', 2]);
+});
+test('warm scans only read new work and repeat reminders once the last round has left the queue', async t => {
+  const f = await groupFixture(t, { ...group, idleWatch: { mode: 'lanes', lanes: ['lead', 'worker'].map(lane) } });
+  const project = await f.store.project(f.workspaceId), inspect = f.store.inspectEvents.bind(f.store); let reads = 0;
+  t.mock.method(f.store, 'inspectEvents', ((p, read) => inspect(p, (log, load) => read(log, row => { reads++; return load(row); }))) satisfies typeof inspect);
+  f.states.set('lead', 'idle'); f.states.set('worker', 'idle'); const watch = f.watch();
+  const lanes = async () => JSON.parse(await readFile(join(f.root, '.hikoo', 'messages', 'idle-watch.json'), 'utf8'))?.lanes;
+  const send = (id: string) => f.store.appendEvent(project, { type: 'message', from: 'user', text: id, mentions: ['worker'], rootUserMessageId: id }, id);
+  await until(() => lanes().then(Boolean, () => false)); const before = await lanes(); await send('warm'); await scanLanes(watch, f);
+  const warm = await lanes(); reads = 0; await scanLanes(watch, f); assert.equal(reads, 0);
+  await send('new'); await scanLanes(watch, f); const after = await lanes();
+  assert.deepEqual([reads, after.lead.cycleId, after.worker.cycleId === warm.worker.cycleId], [1, before.lead.cycleId, false]);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() }); f.states.set('lead', 'running');
+  const advance = async () => { t.mock.timers.tick(120_001); await scanLanes(watch, f); };
+  const first = after.worker.cycleId + '-lead', second = first + '-2';
+  await advance(); await advance();
+  assert.deepEqual([(await lanes()).worker.reminderCount, (await f.receipts()).get(pair(first, 'lead'))?.status], [1, 'queued']);
+  const receipt = { type: 'delivery' as const, messageId: first, to: 'lead', auto: false };
+  await f.store.appendEvent(project, { ...receipt, status: 'unverified', reason: 'SENDING' });
+  await advance(); assert.equal((await lanes()).worker.reminderCount, 1);
+  await f.store.appendEvent(project, { ...receipt, status: 'delivered' });
+  await f.chat.tool('configure_group', { idleWatch: { laneRepeatMinutes: 0 } }, f.caller('lead'));
+  await advance(); assert.equal((await lanes()).worker.reminderCount, 1);
+  await f.store.updateGroup(f.workspaceId, current => ({ ...current, idleWatch: { ...current.idleWatch, laneRepeatMinutes: undefined } }));
+  await advance(); const { reminderCount, lastRemindedAt } = (await lanes()).worker;
+  assert.deepEqual([reminderCount, lastRemindedAt], [2, Date.now()]);
+  await watch.notifyActivity(f.workspaceId, undefined, ['worker']);
+  const cancelled = (await f.receipts()).get(pair(second, 'lead'));
+  assert.deepEqual([cancelled?.status, cancelled?.reason, (await lanes())?.worker], ['failed', IDLE_REMINDER_CANCELLED, undefined]);
+});
+
+test('a queued message to a stopped lead does not enqueue a reminder to that lead', async t => {
+  for (const secretaryId of [undefined, 'chief']) {
+    const f = await groupFixture(t, { ...group, secretaryId });
+    f.states.set('worker', 'idle');
+    const project = await f.store.project(f.workspaceId);
+    await f.store.appendEvent(project, { type: 'message', from: 'user', text: 'Request', mentions: [], rootUserMessageId: 'request' }, 'request');
+    await f.chat.tool('send_message', { text: 'Please review', handledMessageId: 'request', mentions: ['lead'] }, f.caller('worker'));
+    const dispatched: unknown[] = [];
+    const watcher = f.watch({ stalledMinutes: 0, onEscalateToSecretary: async escalation => ({ accepted: true,
+      start: () => { dispatched.push(escalation); } }) });
+    await scanLanes(watcher, f);
+    await scanLanes(watcher, f);
+    const { events } = await f.snapshot();
+    const reminders = events.filter(row => row.type === 'message' && row.from === 'system');
+    assert.deepEqual(reminders.map(row => row.type === 'message' && row.mentions), secretaryId ? [] : [[]]);
+    assert.equal(dispatched.length, secretaryId ? 1 : 0);
+    assert.equal(events.filter(row => row.type === 'delivery' && row.status === 'queued' && row.to === 'lead').length, 1);
+  }
+});
+
+test('a quota-blocked lane remains quiet while a healthy lane can remind', async t => {
+  const f = await groupFixture(t, { ...group, idleWatch: { mode: 'lanes', leadMinutes: 1, escalateMinutes: 4,
+    lanes: ['worker', 'reader'].map(lane) } }, { worker: 'budget' });
+  for (const memberId of ['lead', 'worker', 'reader']) f.states.set(memberId, 'idle');
+  f.emit(CORE_QUOTA_CHANGED_EVENT, { scope: 'gateway', scopeId: 'budget', snapshot: {
+    scope: 'gateway', scopeId: 'budget', state: 'exhausted', source: 'adapter-query', checkedAt: stamp,
+  } });
+  const { messageId } = await f.send({ text: 'Pending on quota', mentions: ['worker'] });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const watcher = f.watch();
+  await scanLanes(watcher, f);
+  now += 61_000;
+  await scanLanes(watcher, f);
+  const { events } = await f.snapshot();
+  assert.deepEqual(events.flatMap(row => {
+    const notice = idleWatchNotice(row);
+    return notice?.level === 1 ? [notice.laneId] : [];
+  }), ['reader']);
+  assert.equal((await f.receipts()).get(pair(messageId, 'worker'))?.status, 'queued');
+});
+test('a lead reporting to a secretary after an L1 reminder clears the idle cycle', async t => {
+  const f = await groupFixture(t, { ...group, secretaryId: 'primary',
+    idleWatch: { mode: 'lanes', leadMinutes: 1, escalateMinutes: 3, lanes: [lane('lead')] } });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  f.states.set('lead', 'idle');
+  const watch = f.watch(), chat = new Chat(f.store, f.delivery, f.chat.pluginId, watch);
+  const lanes = async () => JSON.parse(await readFile(join(f.root, '.hikoo', 'messages', 'idle-watch.json'), 'utf8'))?.lanes;
+  await scanLanes(watch, f);
+  now += 60_001;
+  await scanLanes(watch, f);
+  const reminder = (await f.snapshot()).events.find(event => idleWatchNotice(event)?.level === 1);
+  assert.ok(reminder);
+  await f.deliveredPrompt(reminder.id, 'lead');
+  await chat.tool('ack_message', { messageId: reminder.id }, f.caller('lead'));
+  assert.ok((await lanes()).lead);
+  await chat.tool('send_message', { text: 'Milestone reached', handledMessageId: reminder.id, mentions: ['secretary'] }, f.caller('lead'));
+  assert.equal((await lanes())?.lead, undefined);
+});
+test('only Lead can configure lanes, removal prunes them, and team decisions wake Lead', async t => {
+  const f = await groupFixture(t, { ...group, idleWatch: { enabled: false, leadMinutes: 3, escalateMinutes: 8 } });
+  const configure = (tool: string, args: Document, who = 'lead') => f.chat.tool(tool, args, f.caller(who));
+  const set = (args: Document, who?: string) => configure('set_idle_watch_lanes', args, who);
+  await assert.rejects(set({ lanes: [] }, 'worker'), { code: 'FORBIDDEN' });
+  for (const lanes of [[lane('missing')], [lane('worker'), lane('worker')]]) await assert.rejects(set({ lanes }), { code: 'INVALID_ARGUMENT' });
+  await set({ mode: 'lanes', lanes: [{ ...lane('worker'), memberIds: ['worker', 'worker'] }] });
+  await f.chat.tool('stop_member', { memberId: 'worker', remove: true }, f.caller('lead'));
+  const result = await f.chat.tool('list_members', {}, f.caller('lead')) as { idleWatch: Document };
+  assert.deepEqual(result.idleWatch, { enabled: false, mode: 'lanes', leadMinutes: 3, escalateMinutes: 8, lanes: [{ ...lane('worker'), memberIds: [] }] });
+  assert.deepEqual(await set({ lanes: [] }), { idleWatch: { enabled: false, mode: 'lanes', leadMinutes: 3, escalateMinutes: 8 } });
+  await assert.rejects(configure('configure_group', { workspaceId: 'elsewhere' }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(configure('configure_group', { name: 'Other' }, 'reader'), { code: 'FORBIDDEN' });
+  const nextPatrol = { memberId: 'reader', intervalMinutes: 5 };
+  await configure('configure_group', { patrol: nextPatrol }); await configure('configure_member', { memberId: 'reader', role: 'Review', disabled: true });
+  const { patrol, members } = (await f.snapshot()).group; assert.deepEqual([patrol, members.find(m => m.id === 'reader')?.role], [nextPatrol, 'Review']);
+  await f.store.updateGroup(f.workspaceId, current => ({ ...current, leadFullControl: false }));
+  for (const [tool, option] of [['configure_member', 'remove'], ['start_member', 'enable'], ['stop_member', 'disable'], ['stop_member', 'remove']])
+    await assert.rejects(configure(tool, { memberId: 'reader', [option]: true }), { details: { code: 'LEAD_FULL_CONTROL_DISABLED' } });
+  f.states.set('lead', 'idle'); const idleWatch = f.watch();
+  const approval = { id: 'plan', kind: 'team-plan' as const, status: 'approved' as const, workspaceId: f.workspaceId,
+    groupName: group.name, createdAt: stamp, result: { addedMembers: ['reader'] } };
+  await appendTeamSummary({ ...f, idleWatch }, approval);
+  const message = (await f.snapshot()).events.find(event => event.type === 'message')!; assert.ok(isValidRoot(message, message.id));
+  await until(async () => (await f.receipts()).get(pair(message.id, 'lead'))?.status === 'delivered');
+  await f.chat.tool('send_message', { text: '安排后续工作' }, f.caller('lead'));
+  await f.store.updateGroup(f.workspaceId, current => ({ ...current, lifecycle: 'paused' }));
+  await appendTeamSummary({ ...f, idleWatch }, { ...approval, status: 'rejected' }); assert.equal((await f.receipts()).size, 1);
+});

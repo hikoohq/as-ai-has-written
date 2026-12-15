@@ -1,0 +1,601 @@
+import * as assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { memberDisplayName, secretaryDisplayName, type IdentityOption, type StandardIdentityItem } from "./types.js";
+import {
+  appendFallbackIdentity,
+  collectChatFallbackAlerts,
+  DEFAULT_FALLBACK_MAX_WAIT_HOURS,
+  DEFAULT_FALLBACK_MODE,
+  fallbackOriginDisplayLabel,
+  findMemberIndexByKeyOrId,
+  formatFallbackHoursCompact,
+  formatFallbackWaitHours,
+  getFallbackActionGuard,
+  isActiveFallbackCandidate,
+  MAX_FALLBACK_IDENTITIES,
+  memberDraftContentSignature,
+  moveFallbackIdentity,
+  normalizeFallbackIdentities,
+  parseGroupFallbackInput,
+  reconcileMemberModalEdit,
+  removeFallbackIdentity,
+  resolveFallbackDraftValues,
+  resolvePrimaryIdentityId,
+  validateMemberFallbackIdentities,
+  type FallbackStatusSnapshot,
+  type ReconcileMemberDraftLike,
+} from "./member-fallback.js";
+
+describe("group fallback policy parsing (#1 UI)", () => {
+  it("resolves default values and accepts 0, integers, decimals, and large finite hours", () => {
+    assert.deepEqual(resolveFallbackDraftValues(undefined), {
+      maxWaitHours: String(DEFAULT_FALLBACK_MAX_WAIT_HOURS),
+      mode: DEFAULT_FALLBACK_MODE,
+    });
+    assert.deepEqual(resolveFallbackDraftValues({ maxWaitHours: 0, mode: "auto" }), {
+      maxWaitHours: "0",
+      mode: "auto",
+    });
+
+    assert.deepEqual(parseGroupFallbackInput("", "prompt"), {
+      ok: true,
+      config: { maxWaitHours: 10, mode: "prompt" },
+    });
+    assert.deepEqual(parseGroupFallbackInput("0", "auto"), {
+      ok: true,
+      config: { maxWaitHours: 0, mode: "auto" },
+    });
+    assert.deepEqual(parseGroupFallbackInput("1.5", "prompt"), {
+      ok: true,
+      config: { maxWaitHours: 1.5, mode: "prompt" },
+    });
+    assert.deepEqual(parseGroupFallbackInput("240", "auto"), {
+      ok: true,
+      config: { maxWaitHours: 240, mode: "auto" },
+    });
+  });
+
+  it("rejects negative, NaN, and non-finite maxWaitHours", () => {
+    assert.deepEqual(parseGroupFallbackInput("-1", "prompt"), {
+      ok: false,
+      code: "INVALID_MAX_WAIT_HOURS",
+    });
+    assert.deepEqual(parseGroupFallbackInput("abc", "auto"), {
+      ok: false,
+      code: "INVALID_MAX_WAIT_HOURS",
+    });
+    assert.deepEqual(parseGroupFallbackInput("Infinity", "prompt"), {
+      ok: false,
+      code: "INVALID_MAX_WAIT_HOURS",
+    });
+  });
+});
+
+describe("seat fallback identity chain helpers (#1 UI)", () => {
+  it("resolves primary identity from fallbackOrigin while on fallback duty, or from identityRef otherwise", () => {
+    assert.equal(resolvePrimaryIdentityId({ identityRef: "identity:claude-a" }), "claude-a");
+    assert.equal(resolvePrimaryIdentityId({ identityRef: "harness:codex" }), undefined);
+    assert.equal(
+      resolvePrimaryIdentityId({
+        identityRef: "identity:backup-b",
+        fallbackOrigin: { identity: "claude-a" },
+      }),
+      "claude-a",
+    );
+    assert.equal(
+      resolvePrimaryIdentityId({
+        identityRef: "identity:backup-b",
+        fallbackOrigin: { harness: "codex" },
+      }),
+      undefined,
+    );
+  });
+
+  it("deduplicates, excludes primary identity, caps at 8, and supports reorder + remove", () => {
+    const normalized = normalizeFallbackIdentities(
+      ["id-a", "id-b", "id-a", "id-self", " ", "id-c"],
+      "id-self",
+    );
+    assert.deepEqual(normalized, ["id-a", "id-b", "id-c"]);
+
+    const appended = appendFallbackIdentity(normalized, "id-d", "id-self");
+    assert.deepEqual(appended, ["id-a", "id-b", "id-c", "id-d"]);
+    assert.deepEqual(appendFallbackIdentity(appended, "id-self", "id-self"), appended);
+    assert.deepEqual(appendFallbackIdentity(appended, "id-b", "id-self"), appended);
+
+    // Move up / down and boundary no-op
+    assert.deepEqual(moveFallbackIdentity(appended, 2, -1), ["id-a", "id-c", "id-b", "id-d"]);
+    assert.deepEqual(moveFallbackIdentity(appended, 0, -1), appended);
+    assert.deepEqual(moveFallbackIdentity(appended, 3, 1), appended);
+    assert.deepEqual(removeFallbackIdentity(appended, 1), ["id-a", "id-c", "id-d"]);
+
+    // Cap at MAX_FALLBACK_IDENTITIES (8)
+    const many = Array.from({ length: 12 }, (_, i) => `id-${i}`);
+    assert.equal(normalizeFallbackIdentities(many).length, MAX_FALLBACK_IDENTITIES);
+    assert.equal(appendFallbackIdentity(many.slice(0, 8), "id-extra").length, MAX_FALLBACK_IDENTITIES);
+  });
+
+  it("allows pending not-yet-installed fallback IDs while enforcing format, self-exclusion, and cap", () => {
+    const known = new Set(["id-a", "id-b", "id-c"]);
+    assert.deepEqual(validateMemberFallbackIdentities(["id-b", "id-c"], "id-a", known), {
+      ok: true,
+      ids: ["id-b", "id-c"],
+    });
+    assert.deepEqual(validateMemberFallbackIdentities(["id-b", "id-a"], "id-a", known), {
+      ok: false,
+      code: "FALLBACK_SELF_IDENTITY",
+      identityId: "id-a",
+    });
+    // Missing/pending valid hikooId is allowed so users can keep full template chains without blocking save
+    assert.deepEqual(validateMemberFallbackIdentities(["id-b", "id-pending"], "id-a", known), {
+      ok: true,
+      ids: ["id-b", "id-pending"],
+    });
+    // Malformed IDs are still rejected
+    assert.deepEqual(validateMemberFallbackIdentities(["../bad-id"], "id-a", known), {
+      ok: false,
+      code: "FALLBACK_INVALID_ID",
+      identityId: "../bad-id",
+    });
+  });
+});
+
+describe("fallback wait formatting & group chat alert collection (#1 UI)", () => {
+  it("formats wait hours and thresholds cleanly without near-threshold contradictions", () => {
+    assert.equal(formatFallbackHoursCompact(0), "0h");
+    assert.equal(formatFallbackHoursCompact(10), "10h");
+    assert.equal(formatFallbackHoursCompact(0.25), "0.25h");
+    assert.equal(formatFallbackHoursCompact(1.25), "1.25h");
+
+    assert.equal(formatFallbackWaitHours(null, "zh-CN"), "长期受限");
+    assert.equal(formatFallbackWaitHours(null, "en"), "long-term limit");
+    assert.equal(formatFallbackWaitHours(0.5, "zh-CN"), "约 30 分钟");
+    assert.equal(formatFallbackWaitHours(0.5, "en"), "~30m");
+    assert.equal(formatFallbackWaitHours(18, "zh-CN"), "约 18h");
+    assert.equal(formatFallbackWaitHours(18, "en"), "~18h");
+
+    // Near-threshold exceeds: must never round down to the same value as threshold
+    assert.equal(
+      formatFallbackWaitHours(10.01, "zh-CN", { thresholdHours: 10, exceedsThreshold: true }),
+      "约 10h 1m",
+    );
+    assert.equal(
+      formatFallbackWaitHours(10.01, "en", { thresholdHours: 10, exceedsThreshold: true }),
+      "~10h 1m",
+    );
+    assert.equal(
+      formatFallbackWaitHours(10.04, "zh-CN", { thresholdHours: 10, exceedsThreshold: true }),
+      "约 10h 3m",
+    );
+    assert.equal(
+      formatFallbackWaitHours(10.0001, "zh-CN", { thresholdHours: 10, exceedsThreshold: true }),
+      "约 10h 1m",
+    );
+    assert.equal(
+      formatFallbackWaitHours(1.501, "zh-CN", { thresholdHours: 1.5, exceedsThreshold: true }),
+      "约 1h 31m",
+    );
+    assert.equal(
+      formatFallbackWaitHours(0.501, "zh-CN", { thresholdHours: 0.5, exceedsThreshold: true }),
+      "约 31 分钟",
+    );
+    assert.equal(
+      formatFallbackWaitHours(0.501, "en", { thresholdHours: 0.5, exceedsThreshold: true }),
+      "~31m",
+    );
+    assert.equal(
+      formatFallbackWaitHours(0.26, "zh-CN", { thresholdHours: 0.25, exceedsThreshold: true }),
+      "约 16 分钟",
+    );
+    assert.equal(
+      formatFallbackWaitHours(0.005, "zh-CN", { thresholdHours: 0, exceedsThreshold: true }),
+      "不足 1 分钟",
+    );
+    assert.equal(
+      formatFallbackWaitHours(0.002, "en", { thresholdHours: 0.001, exceedsThreshold: true }),
+      "> 0.001h",
+    );
+
+    // Near-threshold within: stays clearly below threshold when strictly less
+    assert.equal(
+      formatFallbackWaitHours(9.98, "zh-CN", { thresholdHours: 10, exceedsThreshold: false }),
+      "约 9h 58m",
+    );
+    assert.equal(
+      formatFallbackWaitHours(10, "zh-CN", { thresholdHours: 10, exceedsThreshold: false }),
+      "约 10h",
+    );
+  });
+
+  it("identifies active fallback candidate row and enforces action guards for busy members or inactive groups", () => {
+    assert.equal(
+      isActiveFallbackCandidate("backup-1", {
+        identityRef: "identity:backup-1",
+        fallbackOrigin: { identity: "main-1" },
+      }),
+      true,
+    );
+    assert.equal(
+      isActiveFallbackCandidate("backup-2", {
+        identityRef: "identity:backup-1",
+        fallbackOrigin: { identity: "main-1" },
+      }),
+      false,
+    );
+    assert.equal(isActiveFallbackCandidate("main-1", { identityRef: "identity:main-1" }), false);
+    assert.equal(
+      isActiveFallbackCandidate("codex", {
+        identityRef: "harness:codex",
+        fallbackOrigin: { identity: "main-1" },
+      }),
+      false,
+    );
+
+    assert.deepEqual(getFallbackActionGuard({ groupActive: true, memberBusy: false }), {
+      disabled: false,
+      reason: null,
+    });
+    assert.deepEqual(getFallbackActionGuard({ groupActive: true, memberBusy: true }), {
+      disabled: true,
+      reason: "member_busy",
+    });
+    assert.deepEqual(getFallbackActionGuard({ groupActive: false, memberBusy: false }), {
+      disabled: true,
+      reason: "group_inactive",
+    });
+    assert.deepEqual(getFallbackActionGuard({ groupActive: false, memberBusy: true }), {
+      disabled: true,
+      reason: "group_inactive",
+    });
+  });
+
+  it("orders decision cards before origin-recovered prompts and skips disabled members", () => {
+    const recoveredStatus: FallbackStatusSnapshot = {
+      active: true,
+      origin: { identity: "orig-1" },
+      originLabel: "Claude 主力",
+      originRecovered: true,
+    };
+    const decisionStatus: FallbackStatusSnapshot = {
+      active: false,
+      decision: {
+        decision: "fallback",
+        reason: "threshold_exceeded",
+        mode: "prompt",
+        maxWaitHours: 10,
+        waitHours: 18,
+        resetsAt: "2026-12-07T12:00:00.000Z",
+        recommendedFallback: "backup-1",
+      },
+      recommendedLabel: "Codex 备选",
+    };
+
+    const members = [
+      { id: "m-rec", name: "小恢", disabled: false },
+      { id: "m-disabled", name: "已停用", disabled: true },
+      { id: "m-exh", name: "小耗", overrideName: "主力开发", disabled: false },
+    ];
+    const statuses = new Map([
+      ["m-rec", { status: { state: "running" }, fallback: recoveredStatus }],
+      ["m-disabled", { status: { state: "stopped" }, fallback: decisionStatus }],
+      ["m-exh", { status: { state: "idle" }, fallback: decisionStatus }],
+    ]);
+
+    const alerts = collectChatFallbackAlerts(members, statuses);
+    assert.equal(alerts.length, 2);
+    assert.equal(alerts[0].memberId, "m-exh");
+    assert.equal(alerts[0].memberName, "主力开发");
+    assert.equal(alerts[0].kind, "decision");
+    assert.equal(alerts[0].memberBusy, false);
+
+    assert.equal(alerts[1].memberId, "m-rec");
+    assert.equal(alerts[1].kind, "recovered");
+    assert.equal(alerts[1].memberBusy, true);
+    assert.equal(fallbackOriginDisplayLabel(recoveredStatus), "Claude 主力");
+  });
+
+  it("emits both decision and origin-recovered prompts when active fallback exhausts after origin recovers", () => {
+    const dualStatus: FallbackStatusSnapshot = {
+      active: true,
+      origin: { identity: "orig-a" },
+      originLabel: "主力 A",
+      originRecovered: true,
+      decision: {
+        decision: "none_available",
+        reason: "all_candidates_unavailable",
+        mode: "prompt",
+        maxWaitHours: 10,
+        waitHours: null,
+        resetsAt: null,
+      },
+    };
+    const alerts = collectChatFallbackAlerts(
+      [{ id: "dev1", name: "小开", disabled: false }],
+      new Map([["dev1", { status: { state: "idle" }, fallback: dualStatus }]]),
+    );
+    assert.deepEqual(
+      alerts.map((a) => [a.memberId, a.kind]),
+      [
+        ["dev1", "decision"],
+        ["dev1", "recovered"],
+      ],
+    );
+  });
+});
+
+function sampleDraft(overrides: Partial<ReconcileMemberDraftLike> = {}): ReconcileMemberDraftLike {
+  return {
+    key: "member-1",
+    id: "dev1",
+    name: "Claude 主力",
+    overrideName: "",
+    overrideAvatar: "",
+    identityRef: "identity:id-a",
+    fallbackIdentities: ["id-b"],
+    role: "前端开发",
+    instructions: "",
+    tools: [],
+    cwd: "",
+    disabled: false,
+    ...overrides,
+  };
+}
+
+describe("member modal edit reconciliation across regenerated keys & concurrent fallback (#1 UI)", () => {
+  it("matches by stable member id when draft keys regenerate and merges background auto-fallback without losing edits", () => {
+    const initial = sampleDraft({ key: "member-1", id: "dev1" });
+    const other = sampleDraft({ key: "member-2", id: "qa1", name: "QA" });
+
+    // Background auto-fallback switched id-a -> id-b, regenerated keys, and preserved seat display name via overrideName
+    const liveAfterFallback = sampleDraft({
+      key: "member-9",
+      id: "dev1",
+      name: "Claude 主力",
+      overrideName: "Claude 主力",
+      identityRef: "identity:id-b",
+      fallbackOrigin: { identity: "id-a" },
+      fallbackIdentities: ["id-b"],
+      role: "前端开发",
+    });
+
+    // User edited role and fallback chain while modal stayed open
+    const userDraft: ReconcileMemberDraftLike = {
+      ...initial,
+      role: "前端总控",
+      fallbackIdentities: ["id-b", "id-c"],
+    };
+
+    assert.equal(findMemberIndexByKeyOrId([liveAfterFallback, other], initial.key, initial.id), 0);
+
+    const res = reconcileMemberModalEdit([liveAfterFallback, other], initial, userDraft);
+    assert.equal(res.status, "ok");
+    if (res.status !== "ok") return;
+    assert.equal(res.matchedKey, "member-9");
+    assert.equal(res.merged.key, "member-9");
+    assert.equal(res.merged.role, "前端总控");
+    assert.deepEqual(res.merged.fallbackIdentities, ["id-b", "id-c"]);
+    assert.equal(res.merged.identityRef, "identity:id-b");
+    assert.deepEqual(res.merged.fallbackOrigin, { identity: "id-a" });
+    assert.equal(res.merged.overrideName, "Claude 主力");
+
+    // User also explicitly renaming overrideName during background identity swap should not false-conflict
+    const renameDraft: ReconcileMemberDraftLike = { ...userDraft, overrideName: "前端主程" };
+    const renameRes = reconcileMemberModalEdit([liveAfterFallback, other], initial, renameDraft);
+    assert.equal(renameRes.status, "ok");
+    if (renameRes.status !== "ok") return;
+    assert.equal(renameRes.merged.overrideName, "前端主程");
+    assert.equal(renameRes.merged.identityRef, "identity:id-b");
+    assert.deepEqual(renameRes.merged.fallbackOrigin, { identity: "id-a" });
+  });
+
+  it("flags conflicting edits on the same field, preserves draft, and allows confirmed overwrite without leaking stale fallbackOrigin", () => {
+    const initial = sampleDraft({ key: "member-1", id: "dev1", identityRef: "identity:id-a" });
+    const liveAfterFallback = sampleDraft({
+      key: "member-11",
+      id: "dev1",
+      identityRef: "identity:id-b",
+      fallbackOrigin: { identity: "id-a" },
+      cwd: "packages/web",
+    });
+    const userDraft: ReconcileMemberDraftLike = {
+      ...initial,
+      identityRef: "identity:id-c",
+      fallbackOrigin: undefined,
+      role: "架构师",
+    };
+
+    const firstAttempt = reconcileMemberModalEdit([liveAfterFallback], initial, userDraft);
+    assert.equal(firstAttempt.status, "conflict");
+    if (firstAttempt.status !== "conflict") return;
+    assert.deepEqual(firstAttempt.conflictingFields, ["identityRef"]);
+    assert.equal(memberDraftContentSignature(firstAttempt.live), memberDraftContentSignature(liveAfterFallback));
+
+    // Explicit second-click confirmation keeps user's new identity & clears stale fallbackOrigin while keeping untouched server cwd
+    const confirmed = reconcileMemberModalEdit([liveAfterFallback], initial, userDraft, {
+      forceOverwriteConflicts: true,
+    });
+    assert.equal(confirmed.status, "ok");
+    if (confirmed.status !== "ok") return;
+    assert.equal(confirmed.merged.key, "member-11");
+    assert.equal(confirmed.merged.identityRef, "identity:id-c");
+    assert.equal(confirmed.merged.fallbackOrigin, undefined);
+    assert.equal(confirmed.merged.role, "架构师");
+    assert.equal(confirmed.merged.cwd, "packages/web");
+  });
+
+  it("blocks same-binding primary promotion while seat is actively on fallback for that identity (even with forceOverwriteConflicts)", () => {
+    const initial = sampleDraft({
+      key: "member-1",
+      id: "dev1",
+      identityRef: "identity:id-a",
+      fallbackIdentities: ["id-b", "id-c"],
+    });
+    const liveAfterFallback = sampleDraft({
+      key: "member-12",
+      id: "dev1",
+      identityRef: "identity:id-b",
+      fallbackOrigin: { identity: "id-a" },
+      fallbackIdentities: ["id-b", "id-c"],
+    });
+    const userPickedSameFallbackAsPrimary: ReconcileMemberDraftLike = {
+      ...initial,
+      identityRef: "identity:id-b",
+      fallbackOrigin: undefined,
+      fallbackIdentities: ["id-c"],
+    };
+
+    const first = reconcileMemberModalEdit([liveAfterFallback], initial, userPickedSameFallbackAsPrimary);
+    assert.deepEqual(first, { status: "fallback-same-binding", live: liveAfterFallback });
+
+    const forced = reconcileMemberModalEdit([liveAfterFallback], initial, userPickedSameFallbackAsPrimary, {
+      forceOverwriteConflicts: true,
+    });
+    assert.deepEqual(forced, { status: "fallback-same-binding", live: liveAfterFallback });
+
+    // Also blocks when modal opened during active fallback and user toggled away & back to clear fallbackOrigin
+    const toggledBack: ReconcileMemberDraftLike = {
+      ...liveAfterFallback,
+      fallbackOrigin: undefined,
+      fallbackIdentities: ["id-c"],
+    };
+    assert.deepEqual(reconcileMemberModalEdit([liveAfterFallback], liveAfterFallback, toggledBack), {
+      status: "fallback-same-binding",
+      live: liveAfterFallback,
+    });
+  });
+
+  it("reports missing when the member was removed externally while modal was open", () => {
+    const initial = sampleDraft({ key: "member-1", id: "dev1" });
+    const other = sampleDraft({ key: "member-2", id: "qa1" });
+    const res = reconcileMemberModalEdit([other], initial, { ...initial, role: "新职责" });
+    assert.deepEqual(res, { status: "missing" });
+  });
+
+  it("rejects dispatch-only fallback identities for secretaries while allowing interactive named identities", () => {
+    const known = new Set(["sec-main", "sec-backup", "desktop-dispatch"]);
+    const dispatchOnly = new Set(["desktop-dispatch"]);
+    assert.deepEqual(
+      validateMemberFallbackIdentities(["sec-backup"], "sec-main", known, dispatchOnly),
+      { ok: true, ids: ["sec-backup"] },
+    );
+    assert.deepEqual(
+      validateMemberFallbackIdentities(["sec-backup", "desktop-dispatch"], "sec-main", known, dispatchOnly),
+      { ok: false, code: "FALLBACK_DISPATCH_ONLY", identityId: "desktop-dispatch" },
+    );
+  });
+
+  it("expands {identity} placeholders dynamically for bound identities and follows fallback swaps", () => {
+    const identities: IdentityOption[] = [
+      { name: "大圣女", ref: { identity: "id-saint" }, issues: [] },
+      { name: "猫猫", ref: { identity: "id-neko" }, issues: [] },
+      { name: "大肥鱼", ref: { identity: "id-whale" }, issues: [] },
+      { name: "Codex 原生", default: true, ref: { harness: "codex" }, issues: [] },
+    ];
+
+    assert.equal(
+      memberDisplayName({ id: "arch", name: "架构", overrideName: "架构{identity}", identity: "id-saint" }, identities),
+      "架构大圣女",
+    );
+    // After fallback swap id-saint -> id-neko -> id-whale, display name updates automatically without rewriting overrideName
+    assert.equal(
+      memberDisplayName({ id: "arch", name: "架构", overrideName: "架构{identity}", identity: "id-neko" }, identities),
+      "架构猫猫",
+    );
+    assert.equal(
+      memberDisplayName({ id: "judge-a", name: "裁判 A", overrideName: "常识裁判{identity} A", identity: "id-whale" }, identities),
+      "常识裁判大肥鱼 A",
+    );
+    // Direct string identityName & harness binding & special '$' / recursive safety
+    assert.equal(
+      memberDisplayName({ id: "arch", name: "架构{identity}" }, "大圣女"),
+      "架构大圣女",
+    );
+    assert.equal(
+      memberDisplayName({ id: "arch", name: "架构{identity}", harness: "codex" }, identities),
+      "架构Codex 原生",
+    );
+    assert.equal(
+      memberDisplayName({ id: "arch", name: "架构{identity}" }, "$&{identity}猫猫"),
+      "架构$&猫猫",
+    );
+  });
+
+  it("strips {identity} cleanly when identity is missing/pending or omitted and leaves static names untouched", () => {
+    const identities: IdentityOption[] = [
+      { name: "猫猫", ref: { identity: "id-neko" }, issues: [] },
+    ];
+
+    // Missing/pending identity strips placeholder & collapses whitespace; never leaks raw {identity}
+    assert.equal(
+      memberDisplayName({ id: "arch", name: "架构", overrideName: "架构{identity}", identity: "missing-id" }, identities),
+      "架构",
+    );
+    assert.equal(
+      memberDisplayName({ id: "judge-a", name: "裁判", overrideName: "常识裁判{identity} A", identity: "missing-id" }, identities),
+      "常识裁判 A",
+    );
+    // Single-arg compatibility safely strips {identity}
+    assert.equal(
+      memberDisplayName({ id: "judge-a", name: "裁判", overrideName: "Lead {identity} A" }),
+      "Lead A",
+    );
+    // Pure placeholder falls back to identity -> harness -> id
+    assert.equal(
+      memberDisplayName({ id: "seat-1", name: "{identity}", identity: "missing-id" }, identities),
+      "missing-id",
+    );
+    assert.equal(
+      memberDisplayName({ id: "seat-1", name: "{identity}", harness: "codex" }, []),
+      "codex",
+    );
+    assert.equal(
+      memberDisplayName({ id: "seat-1", name: "{identity}" }),
+      "seat-1",
+    );
+    // Static names without {identity} stay 100% unchanged
+    assert.equal(
+      memberDisplayName({ id: "dev", name: "方向负责猫猫", overrideName: "方向负责猫猫", identity: "id-neko" }, identities),
+      "方向负责猫猫",
+    );
+  });
+
+  it("uses dynamic {identity} display names in collectChatFallbackAlerts", () => {
+    const identities: IdentityOption[] = [
+      { name: "大肥鱼", ref: { identity: "id-whale" }, issues: [] },
+    ];
+    const alerts = collectChatFallbackAlerts(
+      [{ id: "arch", name: "架构", overrideName: "架构{identity}", identity: "id-whale", disabled: false }],
+      new Map([
+        [
+          "arch",
+          {
+            status: { state: "idle" },
+            fallback: {
+              active: true,
+              origin: { identity: "id-saint" },
+              originLabel: "大圣女",
+              originRecovered: true,
+            },
+          },
+        ],
+      ]),
+      identities,
+    );
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0]!.memberName, "架构大肥鱼");
+  });
+
+  it("expands {identity} placeholder in secretaryDisplayName and gracefully strips when missing", () => {
+    const identities: StandardIdentityItem[] = [
+      { id: "identity:neko", name: "猫猫", ref: { identity: "neko" }, issues: [] },
+      { id: "identity:saintess", name: "大圣女", ref: { identity: "saintess" }, issues: [] },
+      { id: "harness:codex", name: "Codex 原生", ref: { harness: "codex" }, issues: [] },
+    ];
+    assert.equal(secretaryDisplayName({ id: "neko-sec", name: "秘书{identity}", identity: "neko" }, identities), "秘书猫猫");
+    assert.equal(secretaryDisplayName({ id: "neko-sec", name: "秘书{identity}", identity: "saintess" }, identities), "秘书大圣女");
+    assert.equal(secretaryDisplayName({ id: "neko-sec", name: "秘书{identity}", harness: "codex" }, identities), "秘书Codex 原生");
+    assert.equal(secretaryDisplayName({ id: "neko-sec", name: "秘书{identity}", identity: "missing" }, identities), "秘书");
+    assert.equal(secretaryDisplayName({ id: "neko-sec", name: "{identity}", identity: "missing" }, identities), "missing");
+    assert.equal(secretaryDisplayName({ id: "chief", name: "管理秘书", identity: "neko" }, identities), "管理秘书");
+  });
+});

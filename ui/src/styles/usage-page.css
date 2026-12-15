@@ -1,0 +1,63 @@
+/* As AI Has Written · Global Usage Ledger Page (semantic --sp-* tokens, explicit transitions only, 1280/860/390px) */
+
+.written-usage-page {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: clamp(12px, 1.8vw, 20px) clamp(12px, 2.2vw, 24px) 28px;
+  box-sizing: border-box;
+}
+
+.written-usage-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 1280px;
+  margin: 0 auto;
+  min-width: 0;
+}
+
+.written-usage-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-width: 0;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--sp-line);
+}
+
+.written-usage-header-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.written-usage-title {
+  margin: 0;
+  font-family: var(--sp-font-display, var(--sp-font-body));
+  font-size: var(--sp-text-title-m, 19px);
+  font-weight: 600;
+  color: var(--sp-ink);
+  line-height: 1.3;
+}
+
+.written-usage-subtitle {
+  margin: 0;
+  font-size: var(--sp-text-data-small);
+  color: var(--sp-ink-3);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 639px) {
+  .written-usage-page {
+    padding: 10px 8px 20px;
+  }
+
+  .written-usage-header {
+    padding-bottom: 8px;
+  }
+}

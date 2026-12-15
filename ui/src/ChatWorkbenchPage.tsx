@@ -1,0 +1,892 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import {
+  Button,
+  ConfirmDialog,
+  EmptyState,
+  ListDetailLayout,
+  formatVortexError,
+  usePaperToast,
+  useUiBridge,
+  useUiLocale,
+  useViewportTier,
+  type ListDetailMode,
+} from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
+import { buildArchiveCompletedPlan, buildUndoArchivedCompletedItems } from "./group-runtime-status.js";
+import { SessionListPane } from "./GroupListPane.js";
+import { GroupWorkspaceView } from "./GroupWorkspaceView.js";
+import { RelayCreateDrawer } from "./RelayCreateDrawer.js";
+import { RelayWorkspaceView } from "./RelayWorkspaceView.js";
+import { SecretaryView } from "./SecretaryView.js";
+import { pruneSecretarySnapshots, syncSecretarySnapshotBridge } from "./secretary-snapshot.js";
+import { RelayRenameDialog } from "./SidebarMenu.js";
+import { TaskAssignDrawer } from "./TaskAssignDrawer.js";
+import { useWrittenIdentityContext } from "./v21-widgets.js";
+import { formatWrittenError } from "./written-errors.js";
+import {
+  groupListKey,
+  Icon,
+  isGroupArchived,
+  parseRelaySelection,
+  relayListKey,
+  relaySelection,
+  secretaryListKey,
+  secretarySelection,
+  selectedSecretaryId as parseSecretaryId,
+  type ArchiveCompletedResponse,
+  type CatalogResponse,
+  type GroupDetailResponse,
+  type GroupMember,
+  type GroupSummary,
+  type MainSectionNavPayload,
+  type MemberStatusItem,
+  type RelayThreadSummary,
+  type SeatResumeRequest,
+  type SecretaryHandoffRequest,
+  type SecretarySummary,
+  type StandardIdentityItem,
+  type TaskAssignResult,
+  type WorkspaceFilesSignal,
+} from "./types.js";
+
+export interface ChatWorkbenchPageProps {
+  catalog: CatalogResponse;
+  loaded: boolean;
+  selectedId: string | null;
+  onSelectId: (id: string | null, opts?: { openDetail?: boolean }) => void;
+  standardIdentities: StandardIdentityItem[];
+  chatSignal: number;
+  groupChangedSignal: number;
+  docsSignal: number;
+  filesSignal?: WorkspaceFilesSignal;
+  progressSignal: number;
+  statusSignal: number;
+  secretarySignal: number;
+  relaySignal: number;
+  relayCreateRequest?: { workspaceId?: string; seq: number } | null;
+  seatResumeRequest?: SeatResumeRequest | null;
+  onSeatResumeHandled?: (seq: number) => void;
+  secretaryHandoffRequest?: SecretaryHandoffRequest | null;
+  onSecretaryHandoffHandled?: (seq: number) => void;
+  visible: boolean;
+  sectionEpoch: number;
+  chatRevealSeq?: number;
+  unreadKeys?: ReadonlySet<string>;
+  onDetailVisibleChange?: (detailVisible: boolean) => void;
+  onSessionAtBottomChange?: (sessionKey: string, atBottom: boolean) => void;
+  onSessionDeleted?: (sessionKey: string) => void;
+  onNavigateSection: (payload: MainSectionNavPayload) => void;
+  onRefreshCatalog: () => Promise<void>;
+  onGroupMembersLoaded?: (workspaceId: string, names: ReadonlyMap<string, string>) => void;
+  onStatus: (text: string, error?: boolean) => void;
+  onClearStatusIf?: (expectedText: string) => void;
+}
+
+interface AssignTaskTarget {
+  workspaceId: string;
+  groupName: string;
+  members: GroupMember[];
+  leadMemberId: string;
+  statuses: Map<string, MemberStatusItem>;
+}
+
+export function ChatWorkbenchPage({
+  catalog,
+  loaded,
+  selectedId,
+  onSelectId,
+  standardIdentities,
+  chatSignal,
+  groupChangedSignal,
+  docsSignal,
+  filesSignal,
+  progressSignal,
+  statusSignal,
+  secretarySignal,
+  relaySignal,
+  relayCreateRequest,
+  seatResumeRequest,
+  onSeatResumeHandled,
+  secretaryHandoffRequest,
+  onSecretaryHandoffHandled,
+  visible,
+  sectionEpoch,
+  chatRevealSeq = 0,
+  unreadKeys,
+  onDetailVisibleChange,
+  onSessionAtBottomChange,
+  onSessionDeleted,
+  onNavigateSection,
+  onRefreshCatalog,
+  onGroupMembersLoaded,
+  onStatus,
+  onClearStatusIf,
+}: ChatWorkbenchPageProps) {
+  useUiLocale();
+  const bridge = useUiBridge();
+  const toast = usePaperToast();
+  const tier = useViewportTier();
+  const { openScanHarness } = useWrittenIdentityContext();
+  const hasAnyIdentity = catalog.identities.length > 0;
+  const [search, setSearch] = useState("");
+  const [desktopMode, setDesktopMode] = useState<ListDetailMode>("split");
+  const [mobileView, setMobileView] = useState<"list" | "detail">("list");
+  const [localRevealSeq, setLocalRevealSeq] = useState(0);
+  const [createRelayOpen, setCreateRelayOpen] = useState(false);
+  const [createRelayWsId, setCreateRelayWsId] = useState<string | undefined>(undefined);
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [archivingCompleted, setArchivingCompleted] = useState(false);
+  const [assignTarget, setAssignTarget] = useState<AssignTaskTarget | null>(null);
+  const [renameTarget, setRenameTarget] = useState<RelayThreadSummary | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<RelayThreadSummary | null>(null);
+  const [deletingRelay, setDeletingRelay] = useState(false);
+  const [deleteRelayError, setDeleteRelayError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!relayCreateRequest?.seq) return;
+    setCreateRelayWsId(relayCreateRequest.workspaceId);
+    setCreateRelayOpen(true);
+  }, [relayCreateRequest]);
+
+  useEffect(() => {
+    syncSecretarySnapshotBridge(bridge);
+  }, [bridge]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    pruneSecretarySnapshots(new Set((catalog.secretaries ?? []).map((s) => s.id)));
+  }, [loaded, catalog.secretaries]);
+
+  useEffect(() => {
+    setAssignTarget(null);
+    setRenameTarget(null);
+    setDeleteTarget(null);
+    setDeleteRelayError(null);
+  }, [sectionEpoch]);
+
+  const secretaries = catalog.secretaries ?? [];
+  const relayThreads = catalog.relayThreads ?? [];
+  const forwardTargets = useMemo(
+    () => ({ groups: catalog.groups, secretaries, relayThreads }),
+    [catalog.groups, secretaries, relayThreads],
+  );
+  const activeSecretaryId = parseSecretaryId(selectedId);
+  const activeRelay = parseRelaySelection(selectedId);
+  const selectedSecretary = useMemo<SecretarySummary | null>(
+    () => (activeSecretaryId ? (secretaries.find((s) => s.id === activeSecretaryId) ?? null) : null),
+    [secretaries, activeSecretaryId],
+  );
+
+  const selectedGroup = useMemo<GroupSummary | null>(
+    () =>
+      selectedId && !activeSecretaryId && !activeRelay
+        ? (catalog.groups.find((g) => g.workspaceId === selectedId) ?? null)
+        : null,
+    [catalog.groups, selectedId, activeSecretaryId, activeRelay],
+  );
+
+  const activeListCount = useMemo(() => {
+    const archived = new Set(catalog.listPrefs?.archived ?? []);
+    let count = 0;
+    for (const g of catalog.groups) {
+      if (!archived.has(groupListKey(g.workspaceId))) count++;
+    }
+    for (const s of secretaries) {
+      if (!archived.has(secretaryListKey(s.id))) count++;
+    }
+    for (const t of relayThreads) {
+      if (!archived.has(relayListKey(t.workspaceId, t.id))) count++;
+    }
+    return count;
+  }, [catalog.groups, secretaries, relayThreads, catalog.listPrefs?.archived]);
+
+  const runKeyAction = useCallback(
+    async (key: string, work: () => Promise<void>) => {
+      setBusyKeys((prev) => {
+        if (prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+      try {
+        await work();
+      } catch (err) {
+        onStatus(formatVortexError(err), true);
+      } finally {
+        setBusyKeys((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    },
+    [onStatus],
+  );
+
+  const openWorkspace = useCallback(
+    (workspaceId: string) => {
+      setMobileView("detail");
+      onSelectId(workspaceId, { openDetail: true });
+    },
+    [onSelectId],
+  );
+
+  const openWorkspaceWithReveal = useCallback(
+    (workspaceId: string) => {
+      setLocalRevealSeq((n) => n + 1);
+      openWorkspace(workspaceId);
+    },
+    [openWorkspace],
+  );
+
+  const openSecretary = useCallback(
+    (secId: string) => {
+      setMobileView("detail");
+      onSelectId(secretarySelection(secId), { openDetail: true });
+    },
+    [onSelectId],
+  );
+
+  const openSecretaryWithReveal = useCallback(
+    (secId: string) => {
+      setLocalRevealSeq((n) => n + 1);
+      openSecretary(secId);
+    },
+    [openSecretary],
+  );
+
+  const openRelay = useCallback(
+    (workspaceId: string, threadId: string) => {
+      setMobileView("detail");
+      onSelectId(relaySelection(workspaceId, threadId), { openDetail: true });
+    },
+    [onSelectId],
+  );
+
+  const openRelayWithReveal = useCallback(
+    (workspaceId: string, threadId: string) => {
+      setLocalRevealSeq((n) => n + 1);
+      openRelay(workspaceId, threadId);
+    },
+    [openRelay],
+  );
+
+  const openCreateRelay = useCallback((workspaceId?: string) => {
+    setCreateRelayWsId(workspaceId);
+    setCreateRelayOpen(true);
+  }, []);
+
+  const openCreateSecretary = useCallback(() => {
+    onNavigateSection({ pageId: "written-secretary", section: "secretary", action: "new-secretary" });
+  }, [onNavigateSection]);
+
+  const openCreateGroup = useCallback(() => {
+    onNavigateSection({ pageId: "written-groups", section: "groups", action: "new-group" });
+  }, [onNavigateSection]);
+
+  const handleTogglePin = useCallback(
+    (key: string, nextPinned: boolean) => {
+      if (!bridge) return;
+      void runKeyAction(key, async () => {
+        await bridge.invoke("listPrefs.set", { key, pinned: nextPinned });
+        await onRefreshCatalog();
+        onStatus(nextPinned ? "已置顶至列表顶部。" : "已取消置顶。");
+      });
+    },
+    [bridge, runKeyAction, onRefreshCatalog, onStatus],
+  );
+
+  const promptArtifactsCleanup = useCallback(
+    (workspaceId: string, groupName: string) => {
+      if (!catalog.workspaces.some((w) => w.id === workspaceId)) return;
+      toast.push({
+        tone: "info",
+        text: t("written.artifacts.reclaimToastText", "项目组「{name}」已归档或完结，可按需安全回收中间产物。", {
+          name: groupName,
+        }),
+        durationMs: 6500,
+        action: {
+          label: t("written.artifacts.reclaimHint", "前往结项清理 ↗"),
+          onClick: () =>
+            onNavigateSection({
+              pageId: "plugin-hikoo-library-of-ai",
+              workspaceId,
+              tab: "cleanup",
+            }),
+        },
+      });
+    },
+    [catalog.workspaces, onNavigateSection, toast],
+  );
+
+  const handleToggleArchive = useCallback(
+    (key: string, nextArchived: boolean) => {
+      if (!bridge) return;
+      void runKeyAction(key, async () => {
+        await bridge.invoke("listPrefs.set", { key, archived: nextArchived });
+        await onRefreshCatalog();
+        onStatus(
+          nextArchived
+            ? "已归档，可在底部「已归档」展开查看或恢复。"
+            : "已取消归档并恢复至主列表。",
+        );
+        if (nextArchived && key.startsWith("group:")) {
+          const wsId = key.slice("group:".length);
+          const group = catalog.groups.find((g) => g.workspaceId === wsId);
+          if (group) promptArtifactsCleanup(wsId, group.name);
+        }
+      });
+    },
+    [bridge, catalog.groups, runKeyAction, onRefreshCatalog, onStatus, promptArtifactsCleanup],
+  );
+
+  const handleArchiveCompleted = useCallback(() => {
+    if (!bridge || archivingCompleted) return;
+    if (buildArchiveCompletedPlan(catalog.groups, catalog.listPrefs).count === 0) return;
+    setArchivingCompleted(true);
+    void (async () => {
+      try {
+        const res = await bridge.invoke<ArchiveCompletedResponse>("listPrefs.archiveCompleted", {});
+        await onRefreshCatalog();
+        const archived = Array.isArray(res?.archived) ? res.archived : [];
+        if (archived.length === 0) {
+          onStatus(t("written.groups.archiveCompletedNone", "当前没有待归档的已完成项目组。"));
+          return;
+        }
+        const undoItems = buildUndoArchivedCompletedItems(archived);
+        const doneText = t("written.groups.archiveCompletedDone", "已归档 {count} 个已完成项目组", {
+          count: archived.length,
+        });
+        onStatus(`${doneText}。`);
+        toast.push({
+          tone: "ok",
+          text: doneText,
+          durationMs: 6500,
+          action: {
+            label: t("written.groups.archiveCompletedUndo", "撤销"),
+            onClick: () => {
+              void (async () => {
+                try {
+                  await bridge.invoke("listPrefs.setMany", { items: undoItems });
+                  await onRefreshCatalog();
+                  onStatus(
+                    t("written.groups.archiveCompletedUndone", "已撤销归档，恢复 {count} 个已完成项目组。", {
+                      count: archived.length,
+                    }),
+                  );
+                } catch (err) {
+                  onStatus(formatVortexError(err), true);
+                }
+              })();
+            },
+          },
+        });
+      } catch (err) {
+        onStatus(formatVortexError(err), true);
+      } finally {
+        setArchivingCompleted(false);
+      }
+    })();
+  }, [archivingCompleted, bridge, catalog.groups, catalog.listPrefs, onRefreshCatalog, onStatus, toast]);
+
+  const handleGroupLifecycle = useCallback(
+    (group: GroupSummary, lifecycle: "active" | "paused" | "completed") => {
+      if (!bridge) return;
+      const key = groupListKey(group.workspaceId);
+      void runKeyAction(key, async () => {
+        await bridge.invoke("groups.setLifecycle", {
+          workspaceId: group.workspaceId,
+          lifecycle,
+        });
+        await onRefreshCatalog();
+        const verb =
+          lifecycle === "paused"
+            ? "已暂停项目组"
+            : lifecycle === "completed"
+              ? "已标记完成"
+              : "已恢复项目组";
+        onStatus(`${verb}「${group.name}」。`);
+        if (lifecycle === "completed") {
+          promptArtifactsCleanup(group.workspaceId, group.name);
+        }
+      });
+    },
+    [bridge, runKeyAction, onRefreshCatalog, onStatus, promptArtifactsCleanup],
+  );
+
+  const handleGroupStopAll = useCallback(
+    (group: GroupSummary) => {
+      if (!bridge) return;
+      const key = groupListKey(group.workspaceId);
+      void runKeyAction(key, async () => {
+        const res = await bridge.invoke<{
+          workspaceId: string;
+          stopped: string[];
+          failed: { memberId: string; memberName?: string; message: string }[];
+        }>("members.stopAll", { workspaceId: group.workspaceId });
+        await onRefreshCatalog();
+        if (res.failed.length > 0) {
+          const first = res.failed[0];
+          const firstName = first.memberName?.trim() || first.memberId;
+          const firstReason = first.message?.trim() || "停用未能完成";
+          const more = res.failed.length > 1 ? ` 等 ${res.failed.length} 人` : "";
+          onStatus(
+            `部分成员未能停用（${firstName}：${firstReason}${more}）。请打开对应成员面板查看状态后单独重试。`,
+            true,
+          );
+        } else if (res.stopped.length > 0) {
+          onStatus(`已停用「${group.name}」全部 ${res.stopped.length} 位在线成员以省额度。`);
+        } else {
+          onStatus(`「${group.name}」当前没有在线成员。`);
+        }
+      });
+    },
+    [bridge, runKeyAction, onRefreshCatalog, onStatus],
+  );
+
+  const handleGroupAssignTask = useCallback(
+    (group: GroupSummary) => {
+      if (!bridge) return;
+      const key = groupListKey(group.workspaceId);
+      void runKeyAction(key, async () => {
+        const [detail, statusRows] = await Promise.all([
+          bridge.invoke<GroupDetailResponse>("groups.get", {
+            workspaceId: group.workspaceId,
+            includeWorktrees: false,
+          }),
+          bridge.invoke<MemberStatusItem[]>("members.status", {
+            workspaceId: group.workspaceId,
+          }),
+        ]);
+        setAssignTarget({
+          workspaceId: group.workspaceId,
+          groupName: detail.group.name || group.name,
+          members: detail.group.members,
+          leadMemberId: detail.group.leadMemberId,
+          statuses: new Map(statusRows.map((row) => [row.memberId, row])),
+        });
+      });
+    },
+    [bridge, runKeyAction],
+  );
+
+  const handleSubmitAssignTask = useCallback(
+    async (input: {
+      title: string;
+      owner: string;
+      note?: string;
+      status: "queued" | "in_progress";
+      notify: boolean;
+    }) => {
+      if (!bridge || !assignTarget) return;
+      const res = await bridge.invoke<TaskAssignResult>("tasks.assign", {
+        workspaceId: assignTarget.workspaceId,
+        ...input,
+      });
+      await onRefreshCatalog();
+      onStatus(
+        res.needsStart
+          ? `已向「${assignTarget.groupName}」交办任务「${input.title}」（承接成员未启动，可进入该组启动）。`
+          : `已向「${assignTarget.groupName}」交办任务「${input.title}」。`,
+      );
+    },
+    [bridge, assignTarget, onRefreshCatalog, onStatus],
+  );
+
+  const handleSecretaryQuickAction = useCallback(
+    (sec: SecretarySummary) => {
+      if (!sec.configured) {
+        onNavigateSection({ section: "secretary", secretaryId: sec.id });
+        return;
+      }
+      if (!bridge) return;
+      const key = secretaryListKey(sec.id);
+      const isLive =
+        sec.enabled &&
+        (sec.state === "running" || sec.state === "starting" || sec.state === "idle");
+      void runKeyAction(key, async () => {
+        if (!sec.enabled) {
+          await bridge.invoke("secretary.configure", { secretaryId: sec.id, enabled: true });
+          await onRefreshCatalog();
+          onStatus(`已启用秘书「${sec.name}」。`);
+        } else if (isLive || sec.busy) {
+          await bridge.invoke("secretary.session.stop", { secretaryId: sec.id });
+          await onRefreshCatalog();
+          onStatus(`已停用秘书「${sec.name}」会话。`);
+        } else {
+          await bridge.invoke("secretary.session.start", { secretaryId: sec.id });
+          await onRefreshCatalog();
+          onStatus(`已启动秘书「${sec.name}」。`);
+        }
+      });
+    },
+    [bridge, onNavigateSection, runKeyAction, onRefreshCatalog, onStatus],
+  );
+
+  const handleRelayStop = useCallback(
+    (thread: RelayThreadSummary) => {
+      if (!bridge) return;
+      const key = relayListKey(thread.workspaceId, thread.id);
+      void runKeyAction(key, async () => {
+        const res = await bridge.invoke<{ stopped?: boolean }>("relay.stop", {
+          workspaceId: thread.workspaceId,
+          threadId: thread.id,
+        });
+        await onRefreshCatalog();
+        onStatus(
+          res?.stopped === false
+            ? t("written.relay.stop.noRunningTurn", "「{title}」当前没有运行中的回合。", { title: thread.title })
+            : t("written.relay.stop.requestedTitle", "已请求停止接力线程「{title}」。", { title: thread.title }),
+        );
+      });
+    },
+    [bridge, runKeyAction, onRefreshCatalog, onStatus],
+  );
+
+  const handleRelayRenameSubmit = useCallback(
+    async (nextTitle: string) => {
+      if (!bridge || !renameTarget) return;
+      await bridge.invoke("relay.updatePolicy", {
+        workspaceId: renameTarget.workspaceId,
+        threadId: renameTarget.id,
+        title: nextTitle,
+      });
+      await onRefreshCatalog();
+      onStatus(t("written.relay.rename.success", "已将接力线程重命名为「{title}」。", { title: nextTitle }));
+    },
+    [bridge, renameTarget, onRefreshCatalog, onStatus],
+  );
+
+  const handleRelayDeleteConfirm = useCallback(async () => {
+    if (!bridge || !deleteTarget || deletingRelay) return;
+    setDeletingRelay(true);
+    setDeleteRelayError(null);
+    try {
+      await bridge.invoke("relay.delete", {
+        workspaceId: deleteTarget.workspaceId,
+        threadId: deleteTarget.id,
+      });
+      onSessionDeleted?.(relayListKey(deleteTarget.workspaceId, deleteTarget.id));
+      if (selectedId === relaySelection(deleteTarget.workspaceId, deleteTarget.id)) {
+        onSelectId(null);
+      }
+      const deletedTitle = deleteTarget.title;
+      setDeleteTarget(null);
+      setDeleteRelayError(null);
+      await onRefreshCatalog();
+      onStatus(t("written.relay.delete.successTitle", "已删除接力线程「{title}」。", { title: deletedTitle }));
+    } catch (err) {
+      const msg = formatWrittenError(err);
+      setDeleteRelayError(msg);
+      onStatus(msg, true);
+      await onRefreshCatalog().catch(() => undefined);
+    } finally {
+      setDeletingRelay(false);
+    }
+  }, [bridge, deleteTarget, deletingRelay, selectedId, onSelectId, onRefreshCatalog, onStatus, onSessionDeleted]);
+
+  const detailVisible = tier !== "mobile" || mobileView === "detail";
+  useLayoutEffect(() => {
+    onDetailVisibleChange?.(detailVisible);
+  }, [detailVisible, onDetailVisibleChange]);
+
+  const mobileBack =
+    tier === "mobile"
+      ? () => {
+          onDetailVisibleChange?.(false);
+          setMobileView("list");
+        }
+      : undefined;
+  const effectiveDesktopMode: ListDetailMode = desktopMode === "list" ? "split" : desktopMode;
+  const listVisible =
+    visible && (tier === "mobile" ? mobileView === "list" : effectiveDesktopMode !== "detail");
+  const sidebarRevealSeq = chatRevealSeq + localRevealSeq;
+
+  return (
+    <div className="sp-instrument written-instrument written-chat-workbench" id="written">
+      <ListDetailLayout
+        workbench
+        persistKey="hikoo.split.chat"
+        listTitle={t("written.sidebar.title", "对话会话")}
+        listCount={activeListCount}
+        searchValue={search}
+        onSearchChange={setSearch}
+        searchPlaceholder={t("written.sidebar.searchPh", "搜索项目组、秘书、接力线程…")}
+        mode={effectiveDesktopMode}
+        onModeChange={(next) => setDesktopMode(next === "list" ? "split" : next)}
+        snapDistance={0}
+        mobileView={mobileView}
+        listActions={
+          <Button
+            size="small"
+            variant="quiet"
+            onClick={() => onNavigateSection({ pageId: "written-groups", section: "groups" })}
+            title={t("written.sidebar.manageGroupsTip", "前往「项目组」管理与新建项目组")}
+          >
+            <Icon name="settings" />
+            <span>{t("written.sidebar.groupSettings", "项目组配置")}</span>
+          </Button>
+        }
+        list={
+          <SessionListPane
+            groups={catalog.groups}
+            secretaries={secretaries}
+            relayThreads={relayThreads}
+            identities={standardIdentities}
+            idleAlerts={catalog.idleAlerts ?? []}
+            listPrefs={catalog.listPrefs}
+            selectedId={selectedId}
+            search={search}
+            visible={visible}
+            listVisible={listVisible}
+            revealSeq={sidebarRevealSeq}
+            busyKeys={busyKeys}
+            unreadKeys={unreadKeys}
+            onSelectGroup={openWorkspace}
+            onSelectSecretary={openSecretary}
+            onSelectRelay={openRelay}
+            onManageSecretaries={() => onNavigateSection({ pageId: "written-secretary", section: "secretary" })}
+            onCreateSecretary={openCreateSecretary}
+            onCreateGroup={openCreateGroup}
+            onOpenSecretaryConfig={(id) => onNavigateSection({ pageId: "written-secretary", section: "secretary", secretaryId: id })}
+            onOpenGroupConfig={(wsId) => onNavigateSection({ pageId: "written-groups", section: "groups", workspaceId: wsId })}
+            onCreateRelay={openCreateRelay}
+            onTogglePin={handleTogglePin}
+            onToggleArchive={handleToggleArchive}
+            archivingCompleted={archivingCompleted}
+            onArchiveCompleted={handleArchiveCompleted}
+            onGroupLifecycle={handleGroupLifecycle}
+            onGroupStopAll={handleGroupStopAll}
+            onGroupAssignTask={handleGroupAssignTask}
+            onSecretaryQuickAction={handleSecretaryQuickAction}
+            onRelayStop={handleRelayStop}
+            onRelayRename={(thread) => setRenameTarget(thread)}
+            onRelayDelete={(thread) => {
+              setDeleteRelayError(null);
+              setDeleteTarget(thread);
+            }}
+          />
+        }
+        detail={
+          activeRelay ? (
+            <RelayWorkspaceView
+              key={`${activeRelay.workspaceId}:${activeRelay.threadId}`}
+              workspaceId={activeRelay.workspaceId}
+              threadId={activeRelay.threadId}
+              identities={standardIdentities}
+              adapterCapabilities={catalog.adapterCapabilities}
+              forwardTargets={forwardTargets}
+              refreshSignal={relaySignal}
+              filesSignal={filesSignal}
+              visible={visible}
+              onBack={mobileBack}
+              onOpenWorkspace={(wsId, tab) =>
+                onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, ...(tab ? { tab } : {}) })
+              }
+              onRefreshCatalog={onRefreshCatalog}
+              onDeleted={() => onSelectId(null)}
+              onStatus={onStatus}
+              onAtBottomChange={onSessionAtBottomChange}
+            />
+          ) : selectedSecretary ? (
+            <SecretaryView
+              key={selectedSecretary.id}
+              secretaryId={selectedSecretary.id}
+              groups={catalog.groups}
+              identities={standardIdentities}
+              forwardTargets={forwardTargets}
+              refreshSignal={secretarySignal}
+              visible={visible}
+              handoffRequest={secretaryHandoffRequest}
+              onHandoffHandled={onSecretaryHandoffHandled}
+              onBack={mobileBack}
+              onRefreshList={onRefreshCatalog}
+              onOpenWorkspace={openWorkspaceWithReveal}
+              onOpenSecretaryConfig={(id) => onNavigateSection({ section: "secretary", secretaryId: id })}
+              onStatus={onStatus}
+              onAtBottomChange={onSessionAtBottomChange}
+              onSessionDeleted={onSessionDeleted}
+            />
+          ) : selectedGroup ? (
+            <GroupWorkspaceView
+              key={selectedGroup.workspaceId}
+              summary={selectedGroup}
+              archived={isGroupArchived(selectedGroup, catalog.listPrefs)}
+              groups={catalog.groups}
+              secretaries={secretaries}
+              forwardTargets={forwardTargets}
+              identities={catalog.identities}
+              standardIdentities={standardIdentities}
+              catalogIssues={catalog.issues}
+              chatSignal={chatSignal}
+              groupChangedSignal={groupChangedSignal}
+              docsSignal={docsSignal}
+              filesSignal={filesSignal}
+              progressSignal={progressSignal}
+              statusSignal={statusSignal}
+              seatResumeRequest={seatResumeRequest}
+              onSeatResumeHandled={onSeatResumeHandled}
+              sectionEpoch={sectionEpoch}
+              visible={visible}
+              onBack={mobileBack}
+              onOpenSecretary={openSecretaryWithReveal}
+              onOpenGroupConfig={(wsId) => onNavigateSection({ section: "groups", workspaceId: wsId })}
+              onOpenWorkspace={(wsId, tab) =>
+                onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, ...(tab ? { tab } : {}) })
+              }
+              onNavigateSection={onNavigateSection}
+              onRefreshCatalog={onRefreshCatalog}
+              onGroupMembersLoaded={onGroupMembersLoaded}
+              onStatus={onStatus}
+              onClearStatusIf={onClearStatusIf}
+            />
+          ) : (
+            <div className="written-empty-center">
+              <EmptyState
+                center
+                title={
+                  !loaded
+                    ? t("written.chat.empty.loadingTitle", "正在加载对话会话…")
+                    : hasAnyIdentity
+                      ? t("written.chat.empty.title", "选择一个秘书、接力线程或项目组开始对话")
+                      : t("written.chat.empty.noEngineTitle", "先连上一个 AI 工具就能开聊")
+                }
+                text={
+                  !loaded
+                    ? t("written.chat.empty.loadingText", "正在连接 Hikoo 宿主并读取会话列表。")
+                    : hasAnyIdentity
+                      ? t(
+                          "written.chat.empty.text",
+                          "在左侧选择秘书私聊、多身份接力或项目组群聊，也可新建接力、套用团队模板或新建秘书。",
+                        )
+                      : t(
+                          "written.chat.empty.noEngineText",
+                          "还没有连上 AI 工具。点下方按钮扫描电脑上已装的 AI 工具并确认信任，就能创建项目组、秘书或接力对话。",
+                        )
+                }
+                actions={
+                  loaded ? (
+                    hasAnyIdentity ? (
+                      <>
+                        <Button variant="primary" onClick={() => openCreateRelay()}>
+                          <Icon name="plus" />
+                          <span>{t("written.chat.empty.newRelay", "新建多身份接力")}</span>
+                        </Button>
+                        <Button onClick={openCreateGroup}>
+                          <Icon name="plus" />
+                          <span>{t("written.groups.new", "新建项目组")}</span>
+                        </Button>
+                        <Button onClick={openCreateSecretary}>
+                          <Icon name="plus" />
+                          <span>{t("written.sec.new", "新建秘书")}</span>
+                        </Button>
+                        <Button onClick={() => onNavigateSection({ pageId: "written-templates", section: "templates", tab: "market" })}>
+                          <Icon name="globe" />
+                          <span>{t("written.chat.empty.browseTemplates", "逛项目组模板")}</span>
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button variant="primary" onClick={() => openScanHarness(() => false)}>
+                          <Icon name="search" />
+                          <span>{t("written.empty.scanEngine", "扫描本机 AI 工具")}</span>
+                        </Button>
+                        <Button onClick={() => onNavigateSection({ section: "templates", tab: "market" })}>
+                          <Icon name="globe" />
+                          <span>{t("written.chat.empty.browseTemplates", "逛项目组模板")}</span>
+                        </Button>
+                      </>
+                    )
+                  ) : undefined
+                }
+              />
+            </div>
+          )
+        }
+      />
+
+      <RelayCreateDrawer
+        open={createRelayOpen}
+        defaultWorkspaceId={createRelayWsId}
+        workspaces={catalog.workspaces}
+        identities={standardIdentities}
+        onClose={() => setCreateRelayOpen(false)}
+        onRefreshCatalog={onRefreshCatalog}
+        onCreated={(meta) => {
+          openRelayWithReveal(meta.workspaceId, meta.id);
+          void onRefreshCatalog();
+          onStatus(t("written.relay.create.success", "已新建多身份接力线程「{title}」。", { title: meta.title }));
+        }}
+      />
+
+      <TaskAssignDrawer
+        open={Boolean(assignTarget)}
+        members={assignTarget?.members ?? []}
+        leadMemberId={assignTarget?.leadMemberId ?? ""}
+        statuses={assignTarget?.statuses ?? new Map()}
+        onClose={() => setAssignTarget(null)}
+        onSubmit={handleSubmitAssignTask}
+      />
+
+      <RelayRenameDialog
+        open={Boolean(renameTarget)}
+        initialTitle={renameTarget?.title ?? ""}
+        onClose={() => setRenameTarget(null)}
+        onSubmit={handleRelayRenameSubmit}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title={t("written.relay.delete.dialogTitle", "删除接力线程")}
+        text={
+          deleteTarget ? (
+            <>
+              <span>
+                {t(
+                  "written.relay.delete.confirmText",
+                  "将移除「{title}」在工作区 .hikoo/relay/ 下的对话账本（不会改动原 Git 仓库）；历史残余工作树将自动安全清理。",
+                  { title: deleteTarget.title },
+                )}
+              </span>
+              {deleteRelayError && (
+                <span className="relay-delete-error sp-selectable" role="alert">
+                  {deleteRelayError}
+                  <button
+                    type="button"
+                    className="relay-delete-library-link"
+                    onClick={() => {
+                      const wsId = deleteTarget.workspaceId;
+                      setDeleteTarget(null);
+                      setDeleteRelayError(null);
+                      onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, tab: "branches" });
+                    }}
+                  >
+                    {t("written.relay.subagent.viewInLibrary", "前往友AI之馆查看")}
+                  </button>
+                </span>
+              )}
+            </>
+          ) : (
+            ""
+          )
+        }
+        confirmLabel={
+          deletingRelay
+            ? t("written.relay.delete.deletingBtn", "正在清理并删除…")
+            : t("written.relay.delete.confirmBtn", "确认删除")
+        }
+        cancelLabel={t("written.action.cancel", "取消")}
+        danger
+        busy={deletingRelay}
+        onCancel={() => {
+          if (!deletingRelay) {
+            setDeleteTarget(null);
+            setDeleteRelayError(null);
+          }
+        }}
+        onConfirm={() => void handleRelayDeleteConfirm()}
+      />
+    </div>
+  );
+}

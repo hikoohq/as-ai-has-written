@@ -1,0 +1,1366 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { isEvaluationFeatureEnabled } from "@hikoo-core/ai-law-contracts";
+import {
+  MarketPanel,
+  AvatarBadge,
+  buildOriginFilterField,
+  Button,
+  ConfirmDialog,
+  DualTagStrip,
+  EmptyState,
+  EMPTY_FILTER_STATE,
+  FilterBar,
+  ListDetailLayout,
+  openMarketPublishOverlay,
+  originBadgeLabel,
+  PaperDraftCard,
+  PaperTabs,
+  useCardDensity,
+  usePaperToast,
+  useSurfaceScopeActive,
+  useUiBridge,
+  useUiEvent,
+  useUiLocale,
+  useViewportTier,
+  WorkbenchList,
+  formatVortexError,
+  type FilterField,
+  type FilterSortOption,
+  type FilterState,
+  type ListDetailMode,
+  type PaperTabItem,
+  type WorkbenchCardProps,
+} from "@hikoo-core/ai-weaver-ui/react";
+import { defaultSecretaryFirstTask } from "./composer-drafts.js";
+import { ExternalChannelsTab } from "./ExternalChannelsTab.js";
+import { t } from "./i18n.js";
+import { approvalModeBadge } from "./SecretaryApprovalModeField.js";
+import {
+  SecretaryCreatePane,
+  type SecretaryConfigPayload,
+  type SecretaryCreateDraftPreview,
+} from "./SecretaryCreatePane.js";
+import { SecretaryDetailEditor } from "./SecretaryDetailEditor.js";
+import { reconcileSecretaryPageSelection } from "./secretary-convergence.js";
+import {
+  affectedChannelAccountsForSecretary,
+  buildSecretaryDeleteDialogCopy,
+  formatSecretaryDeletedStatus,
+  resolveDeleteTakeoverSecretary,
+  type SecretaryDeleteResponse,
+} from "./secretary-delete.js";
+import {
+  isDispatchOnlyIdentity,
+  pickPreferredInteractiveIdentity,
+  toInteractiveIdentityOptions,
+  useWrittenIdentityContext,
+} from "./v21-widgets.js";
+import {
+  decodeSecretaryIdentityKey,
+  encodeSecretaryIdentityKey,
+  flattenChannelAccounts,
+  Icon,
+  labelForSecretaryState,
+  resolveSecretaryAvatar,
+  secretaryDisplayName,
+  secretaryListKey,
+  toneForSecretaryState,
+  type CatalogResponse,
+  type ChannelAccountItem,
+  type ChannelListResponse,
+  type ChannelPluginGroup,
+  type MainSectionNavPayload,
+  type NetworkRoutingConfig,
+  type OnboardingCreateSecretaryRequest,
+  type SecretaryConfig,
+  type SecretarySummary,
+  type StandardIdentityItem,
+} from "./types.js";
+
+interface FlipRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+interface FlipGhostState {
+  name: string;
+  avatar: string;
+  identityName: string;
+  from: FlipRect;
+  to: FlipRect;
+}
+
+interface PendingFlipState {
+  id: string;
+  name: string;
+  avatar: string;
+  identityName: string;
+  from: FlipRect;
+}
+
+function isReducedMotionActive(): boolean {
+  if (typeof window === "undefined") return false;
+  if (document.documentElement.getAttribute("data-sp-reduced-motion") === "true") return true;
+  return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+}
+
+export interface SecretaryPageProps {
+  catalog: CatalogResponse;
+  loaded?: boolean;
+  catalogSuccessSeq?: number;
+  standardIdentities: StandardIdentityItem[];
+  initialSecretaryId?: string | null;
+  initialSecretarySeq?: number;
+  initialTab?: string | null;
+  initialTabSeq?: number;
+  onboardingCreateRequest?: OnboardingCreateSecretaryRequest | null;
+  onOnboardingCreateHandled?: (seq: number) => void;
+  secretarySignal: number;
+  sectionEpoch: number;
+  active: boolean;
+  onNavigateSection: (payload: MainSectionNavPayload) => void;
+  onRefreshCatalog: () => Promise<void>;
+  onSessionDeleted?: (sessionKey: string) => void;
+  onStatus: (text: string, error?: boolean) => void;
+}
+
+export function SecretaryPage({
+  catalog,
+  loaded = true,
+  catalogSuccessSeq,
+  standardIdentities,
+  initialSecretaryId,
+  initialSecretarySeq = 0,
+  initialTab,
+  initialTabSeq = 0,
+  onboardingCreateRequest = null,
+  onOnboardingCreateHandled,
+  secretarySignal,
+  sectionEpoch,
+  active,
+  onNavigateSection,
+  onRefreshCatalog,
+  onSessionDeleted,
+  onStatus,
+}: SecretaryPageProps) {
+  const bridge = useUiBridge();
+  const locale = useUiLocale();
+  const tier = useViewportTier();
+  const toast = usePaperToast();
+
+  const [activeTab, setActiveTab] = useState(() =>
+    initialTab === "channels" || initialTab === "market" || initialTab === "cloudstone"
+      ? (initialTab === "cloudstone" ? "market" : initialTab)
+      : "mine",
+  );
+  useEffect(() => {
+    if (initialTabSeq <= 0) return;
+    if (initialTab === "cloudstone" || initialTab === "market") {
+      setActiveTab("market");
+    } else if (initialTab === "mine" || initialTab === "channels") {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab, initialTabSeq]);
+  const [mode, setMode] = useState<ListDetailMode>("split");
+  const [mobileView, setMobileView] = useState<"list" | "detail">("list");
+  const [selectedSecId, setSelectedSecId] = useState<string | null>(
+    initialSecretaryId ?? catalog.secretaries?.[0]?.id ?? null,
+  );
+  const [filter, setFilter] = useState<FilterState>(() => ({ ...EMPTY_FILTER_STATE, sort: "name" }));
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createExiting, setCreateExiting] = useState(false);
+  const [createPreferredHarness, setCreatePreferredHarness] = useState<{
+    seq: number;
+    harnessId?: string;
+    requiredCatalogSeq: number;
+  } | null>(null);
+  const handledOnboardingCreateSeqRef = useRef(0);
+  const [createDraftPreview, setCreateDraftPreview] = useState<SecretaryCreateDraftPreview>({
+    name: "新建秘书",
+    avatar: "",
+    identityName: "未选身份",
+  });
+  const [justCreatedId, setJustCreatedId] = useState<string | null>(null);
+  const [flipGhost, setFlipGhost] = useState<FlipGhostState | null>(null);
+  const [discardConfirm, setDiscardConfirm] = useState<{
+    title: string;
+    text: string;
+    confirmLabel: string;
+    action: () => void;
+  } | null>(null);
+  const [chiefTarget, setChiefTarget] = useState<SecretarySummary | null>(null);
+  const [chiefBusy, setChiefBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<SecretarySummary | null>(null);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const deleteDialogOpenRef = useRef(false);
+  deleteDialogOpenRef.current = deleteDialogOpen;
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
+  const listWrapRef = useRef<HTMLDivElement | null>(null);
+  const flipGhostRef = useRef<HTMLDivElement | null>(null);
+  const pendingFlipRef = useRef<PendingFlipState | null>(null);
+  const createSeqRef = useRef(0);
+  const createOpenRef = useRef(false);
+  createOpenRef.current = createOpen;
+  const exitTimerRef = useRef<number | null>(null);
+  const justCreatedTimerRef = useRef<number | null>(null);
+  const createDirtyRef = useRef(false);
+  const handleCreateDirtyChange = useCallback((dirty: boolean) => {
+    createDirtyRef.current = dirty;
+  }, []);
+
+  const [channelGroups, setChannelGroups] = useState<ChannelPluginGroup[]>([]);
+  const [channelsLoaded, setChannelsLoaded] = useState(false);
+  const [networkRouting, setNetworkRouting] = useState<NetworkRoutingConfig | undefined>(undefined);
+  const [channelsLoading, setChannelsLoading] = useState(false);
+  const [focusChannel, setFocusChannel] = useState<{ key: string; seq: number } | null>(null);
+  const [detailReloadTick, setDetailReloadTick] = useState(0);
+  const editorDirtyRef = useRef<{ dirty: boolean; labels: string[] }>({ dirty: false, labels: [] });
+  const channelDirtyRef = useRef<{ dirty: boolean; labels: string[] }>({ dirty: false, labels: [] });
+  const [editorDirty, setEditorDirty] = useState(false);
+  const handleEditorDirtyChange = useCallback((dirty: boolean, labels: string[]) => {
+    editorDirtyRef.current = { dirty, labels };
+    setEditorDirty(dirty);
+  }, []);
+  const handleChannelDirtyChange = useCallback((dirty: boolean, labels: string[]) => {
+    channelDirtyRef.current = { dirty, labels };
+  }, []);
+
+  const channelsSeqRef = useRef(0);
+  const channelsLoadedRef = useRef(false);
+  const channelsDirtyRef = useRef(false);
+  const channelsEventVersionRef = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const scopeActive = useSurfaceScopeActive();
+  useEffect(() => {
+    if (!scopeActive) setFlipGhost(null);
+  }, [scopeActive]);
+  const focusChannelSeqRef = useRef(0);
+  const consumedInitialSecRef = useRef<string | null>(null);
+
+  const secretaries = catalog.secretaries ?? [];
+  const currentChief = useMemo(() => secretaries.find((s) => s.isChief) ?? null, [secretaries]);
+  const totalAccounts = useMemo(() => flattenChannelAccounts(channelGroups).length, [channelGroups]);
+  const view: ListDetailMode = tier === "mobile" ? mobileView : mode;
+  const { density, setDensity } = useCardDensity(view);
+
+  const loadChannels = useCallback(async (expectedPluginId?: string) => {
+    if (!bridge) {
+      if (expectedPluginId) throw new Error("未连接到宿主。");
+      return;
+    }
+    const seq = ++channelsSeqRef.current;
+    const startVersion = channelsEventVersionRef.current;
+    setChannelsLoading(true);
+    try {
+      const res = await bridge.invoke<ChannelListResponse | { channels?: unknown[]; networkRouting?: NetworkRoutingConfig }>("channels.list", {});
+      const raw = Array.isArray(res?.channels) ? res.channels : [];
+      const normalized: ChannelPluginGroup[] = raw.map((item) => {
+        const obj = item as ChannelPluginGroup | ChannelAccountItem;
+        if ("accounts" in obj && Array.isArray(obj.accounts)) return obj;
+        const legacy = obj as ChannelAccountItem;
+        return {
+          pluginId: legacy.pluginId,
+          displayName: legacy.displayName ?? legacy.pluginId,
+          accounts: [{ ...legacy, accountId: legacy.accountId || "default" }],
+        };
+      });
+      if (expectedPluginId && !normalized.some(group => group.pluginId === expectedPluginId))
+        throw new Error("本机渠道列表中未找到 " + expectedPluginId);
+      if (seq !== channelsSeqRef.current) return;
+      setChannelGroups(normalized);
+      setNetworkRouting(res && "networkRouting" in res ? res.networkRouting : undefined);
+      channelsLoadedRef.current = true;
+      setChannelsLoaded(true);
+      if (channelsEventVersionRef.current === startVersion) {
+        channelsDirtyRef.current = false;
+      } else {
+        channelsDirtyRef.current = true;
+        if (activeRef.current) void loadChannels();
+      }
+    } catch (error) {
+      if (expectedPluginId) throw error;
+      if (seq === channelsSeqRef.current) {
+        channelsDirtyRef.current = true;
+        if (!channelsLoadedRef.current) setChannelGroups([]);
+      }
+    } finally {
+      if (seq === channelsSeqRef.current) setChannelsLoading(false);
+    }
+  }, [bridge]);
+
+  useEffect(() => {
+    if (!active) return;
+    if (!channelsLoadedRef.current || channelsDirtyRef.current) void loadChannels();
+  }, [active, loadChannels]);
+
+  useUiEvent("hikoo.as-ai-has-written.channels.changed", () => {
+    channelsEventVersionRef.current += 1;
+    channelsDirtyRef.current = true;
+    if (activeRef.current) void loadChannels();
+  });
+
+  useUiEvent("throne.reconnected", () => {
+    channelsEventVersionRef.current += 1;
+    channelsDirtyRef.current = true;
+    if (activeRef.current) void loadChannels();
+  });
+
+  useEffect(() => {
+    if (exitTimerRef.current !== null) {
+      window.clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = null;
+      createSeqRef.current += 1;
+      pendingFlipRef.current = null;
+      setCreateOpen(false);
+      setCreateExiting(false);
+      setCreatePreferredHarness(null);
+      createDirtyRef.current = false;
+    }
+    setDiscardConfirm(null);
+    setFlipGhost(null);
+    deleteDialogOpenRef.current = false;
+    setDeleteDialogOpen(false);
+    setDeleteTarget(null);
+  }, [sectionEpoch]);
+
+  useEffect(
+    () => () => {
+      createSeqRef.current += 1;
+      pendingFlipRef.current = null;
+      if (exitTimerRef.current !== null) window.clearTimeout(exitTimerRef.current);
+      if (justCreatedTimerRef.current !== null) window.clearTimeout(justCreatedTimerRef.current);
+    },
+    [],
+  );
+
+  useLayoutEffect(() => {
+    if (!flipGhost) return;
+    const el = flipGhostRef.current?.firstElementChild as HTMLElement | null;
+    if (!el || typeof el.animate !== "function") {
+      setFlipGhost(null);
+      return;
+    }
+    const dx = flipGhost.to.left - flipGhost.from.left;
+    const dy = flipGhost.to.top - flipGhost.from.top;
+    const sx = Math.max(0.25, flipGhost.to.width / Math.max(1, flipGhost.from.width));
+    const sy = Math.max(0.4, flipGhost.to.height / Math.max(1, flipGhost.from.height));
+    const anim = el.animate(
+      [
+        { transform: "translate3d(0, 0, 0) scale(1, 1)", opacity: 0.96 },
+        { transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`, opacity: 0.14 },
+      ],
+      {
+        duration: 300,
+        easing: "cubic-bezier(0.23, 1, 0.32, 1)",
+        fill: "forwards",
+      },
+    );
+    let cancelled = false;
+    void anim.finished.catch(() => undefined).finally(() => {
+      if (!cancelled) setFlipGhost(null);
+    });
+    return () => {
+      cancelled = true;
+      anim.cancel();
+      setFlipGhost(null);
+    };
+  }, [flipGhost]);
+
+  useEffect(() => {
+    if (!initialSecretaryId) return;
+    const token = `${initialSecretarySeq}:${initialSecretaryId}`;
+    if (consumedInitialSecRef.current === token) return;
+    if (secretaries.some((s) => s.id === initialSecretaryId)) {
+      consumedInitialSecRef.current = token;
+      createSeqRef.current += 1;
+      pendingFlipRef.current = null;
+      setCreateOpen(false);
+      setCreateExiting(false);
+      setActiveTab("mine");
+      setSelectedSecId(initialSecretaryId);
+      setMobileView("detail");
+    }
+  }, [initialSecretaryId, initialSecretarySeq, secretaries]);
+
+  useEffect(() => {
+    setSelectedSecId((prev) => reconcileSecretaryPageSelection(prev, secretaries));
+    const existingIds = new Set(secretaries.map((s) => s.id));
+    setChiefTarget((prev) => (prev && existingIds.has(prev.id) ? prev : null));
+    setDeleteTarget((prev) => {
+      if (!prev) return null;
+      if (!deleteDialogOpenRef.current) return prev;
+      const latest = secretaries.find((s) => s.id === prev.id);
+      if (!latest || (latest.isChief && secretaries.length > 1)) {
+        deleteDialogOpenRef.current = false;
+        setDeleteDialogOpen(false);
+        return prev;
+      }
+      return latest;
+    });
+    if (secretaries.length === 0 && !createOpenRef.current) {
+      setMobileView("list");
+      setDiscardConfirm(null);
+    }
+  }, [secretaries]);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([onRefreshCatalog(), loadChannels()]);
+  }, [onRefreshCatalog, loadChannels]);
+
+  const handleEditorDeleted = useCallback(
+    (deletedId: string) => {
+      onSessionDeleted?.(secretaryListKey(deletedId));
+      setSelectedSecId((prev) => (prev === deletedId ? null : prev));
+      void refreshAll();
+    },
+    [onSessionDeleted, refreshAll],
+  );
+
+  const closeCreatePane = useCallback((after?: () => void) => {
+    createSeqRef.current += 1;
+    pendingFlipRef.current = null;
+    if (exitTimerRef.current !== null) {
+      window.clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = null;
+    }
+    const finish = () => {
+      setCreateOpen(false);
+      setCreateExiting(false);
+      setCreatePreferredHarness(null);
+      createDirtyRef.current = false;
+      after?.();
+    };
+    if (isReducedMotionActive()) {
+      finish();
+      return;
+    }
+    setCreateExiting(true);
+    exitTimerRef.current = window.setTimeout(() => {
+      exitTimerRef.current = null;
+      finish();
+    }, 150);
+  }, []);
+
+  const guardUnsavedThen = useCallback(
+    (action: () => void) => {
+      if (createOpen && createDirtyRef.current) {
+        setDiscardConfirm({
+          title: "放弃新建秘书草稿？",
+          text: "当前新建表单中已有未保存内容，离开将放弃草稿，确定继续吗？",
+          confirmLabel: "放弃并离开",
+          action,
+        });
+        return;
+      }
+      if (!createOpen && editorDirtyRef.current.dirty) {
+        const areaText = editorDirtyRef.current.labels.length
+          ? `（${editorDirtyRef.current.labels.join("、")}）`
+          : "";
+        setDiscardConfirm({
+          title: "放弃未保存修改？",
+          text: `当前秘书存在未保存改动${areaText}，切换将放弃草稿，确定继续吗？`,
+          confirmLabel: "放弃并切换",
+          action,
+        });
+        return;
+      }
+      action();
+    },
+    [createOpen],
+  );
+
+  const openCreatePane = useCallback(() => {
+    if (createOpen && !createExiting) {
+      if (mode === "list") setMode("split");
+      setMobileView("detail");
+      return;
+    }
+    guardUnsavedThen(() => {
+      if (exitTimerRef.current !== null) {
+        window.clearTimeout(exitTimerRef.current);
+        exitTimerRef.current = null;
+      }
+      createSeqRef.current += 1;
+      pendingFlipRef.current = null;
+      setJustCreatedId(null);
+      setCreatePreferredHarness(null);
+      setCreateExiting(false);
+      setCreateOpen(true);
+      if (mode === "list") setMode("split");
+      setMobileView("detail");
+    });
+  }, [createOpen, createExiting, mode, guardUnsavedThen]);
+
+  useEffect(() => {
+    if (!onboardingCreateRequest || onboardingCreateRequest.seq <= handledOnboardingCreateSeqRef.current) return;
+    handledOnboardingCreateSeqRef.current = onboardingCreateRequest.seq;
+    onOnboardingCreateHandled?.(onboardingCreateRequest.seq);
+    const effectiveSeq = catalogSuccessSeq ?? (loaded ? 1 : 0);
+    const harnessReadyInCatalog = onboardingCreateRequest.selectedHarnessId
+      ? catalog.identities.some(
+          (item) => item.ref.harness === onboardingCreateRequest.selectedHarnessId && !item.ref.identity,
+        )
+      : catalog.identities.length > 0;
+    const requiredCatalogSeq =
+      effectiveSeq <= 0 ? 1 : harnessReadyInCatalog ? effectiveSeq : effectiveSeq + 1;
+    setActiveTab("mine");
+    if (createOpen && !createExiting) {
+      if (!createDirtyRef.current) {
+        setCreatePreferredHarness({
+          seq: onboardingCreateRequest.seq,
+          harnessId: onboardingCreateRequest.selectedHarnessId,
+          requiredCatalogSeq,
+        });
+      }
+      if (mode === "list") setMode("split");
+      setMobileView("detail");
+      return;
+    }
+    guardUnsavedThen(() => {
+      if (exitTimerRef.current !== null) {
+        window.clearTimeout(exitTimerRef.current);
+        exitTimerRef.current = null;
+      }
+      createSeqRef.current += 1;
+      pendingFlipRef.current = null;
+      setJustCreatedId(null);
+      setCreatePreferredHarness({
+        seq: onboardingCreateRequest.seq,
+        harnessId: onboardingCreateRequest.selectedHarnessId,
+        requiredCatalogSeq,
+      });
+      setCreateExiting(false);
+      setCreateOpen(true);
+      if (mode === "list") setMode("split");
+      setMobileView("detail");
+    });
+  }, [
+    onboardingCreateRequest,
+    onOnboardingCreateHandled,
+    catalog.identities,
+    catalogSuccessSeq,
+    loaded,
+    createOpen,
+    createExiting,
+    mode,
+    guardUnsavedThen,
+  ]);
+
+  const handleOnboardingSecretaryNotice = useCallback(
+    (text: string) => {
+      toast.push({ tone: "info", text });
+    },
+    [toast],
+  );
+
+  const requestCancelCreate = useCallback(() => {
+    if (!createOpen || createExiting) return;
+    guardUnsavedThen(() => {
+      closeCreatePane(() => {
+        if (tier === "mobile") setMobileView("list");
+      });
+    });
+  }, [createOpen, createExiting, guardUnsavedThen, closeCreatePane, tier]);
+
+  const handleCreateSecretary = async (payload: SecretaryConfigPayload, sourceRect: DOMRect | null) => {
+    if (!bridge) throw new Error("未连接到宿主。");
+    const seq = createSeqRef.current;
+    const identityLabel = createDraftPreview.identityName;
+    const created = await bridge.invoke<{ config: SecretaryConfig }>("secretary.create", { ...payload });
+    const createdName = secretaryDisplayName(created.config, standardIdentities, created.config.id);
+    const stillActive = () => createSeqRef.current === seq && createOpenRef.current;
+    if (!stillActive()) {
+      await refreshAll();
+      onStatus(`已新建秘书「${createdName}」。`);
+      return;
+    }
+    await refreshAll();
+    if (!stillActive()) {
+      onStatus(`已新建秘书「${createdName}」。`);
+      return;
+    }
+    if (!isReducedMotionActive() && sourceRect && sourceRect.width > 0) {
+      pendingFlipRef.current = {
+        id: created.config.id,
+        name: secretaryDisplayName(created.config, standardIdentities, payload.name || created.config.id),
+        avatar: resolveSecretaryAvatar(created.config, standardIdentities) ?? "",
+        identityName: identityLabel,
+        from: {
+          left: sourceRect.left,
+          top: sourceRect.top,
+          width: sourceRect.width,
+          height: Math.min(sourceRect.height, 84),
+        },
+      };
+    }
+    if (filter.query.trim() || Object.keys(filter.values).length > 0) {
+      setFilter((prev) => ({ query: "", values: {}, sort: prev.sort }));
+    }
+    createDirtyRef.current = false;
+    setCreateExiting(false);
+    setCreateOpen(false);
+    setSelectedSecId(created.config.id);
+    setJustCreatedId(created.config.id);
+    if (justCreatedTimerRef.current !== null) window.clearTimeout(justCreatedTimerRef.current);
+    justCreatedTimerRef.current = window.setTimeout(() => {
+      justCreatedTimerRef.current = null;
+      if (pendingFlipRef.current?.id === created.config.id) pendingFlipRef.current = null;
+      setJustCreatedId(null);
+    }, 550);
+    if (mode === "list") setMode("split");
+    setMobileView("detail");
+    onStatus(t("written.sec.createdStatus", "已新建秘书「{name}」。", { name: createdName }));
+    toast.push({
+      tone: "ok",
+      title: t("written.sec.createdToastTitle", "秘书已创建"),
+      text: t("written.sec.createdToastText", "「{name}」已创建，现可去私聊或继续编辑人格、记忆与关联配置", {
+        name: createdName,
+      }),
+      durationMs: 5500,
+      action: {
+        label: t("written.sec.openChat", "去私聊"),
+        onClick: () =>
+          onNavigateSection({ pageId: "written-chat", section: "chat", secretaryId: created.config.id }),
+      },
+    });
+  };
+
+  const { quotaMap, adapterCapabilities, openScanHarness } = useWrittenIdentityContext();
+  const { options: richIdentityOptions } = useMemo(
+    () => toInteractiveIdentityOptions(standardIdentities, quotaMap, adapterCapabilities),
+    [standardIdentities, quotaMap, adapterCapabilities],
+  );
+
+  const { filterFields, userTagSuggestions } = useMemo(() => {
+    const tagSet = new Set<string>();
+    let localOriginCount = 0;
+    let marketOriginCount = 0;
+    for (const sec of secretaries) {
+      for (const t of sec.userTags ?? []) if (t.trim()) tagSet.add(t.trim());
+      if (sec.fromMarket || sec.market) marketOriginCount += 1;
+      else localOriginCount += 1;
+    }
+    const tags = [...tagSet].sort((a, b) => a.localeCompare(b, "zh-CN"));
+    const originField = buildOriginFilterField(localOriginCount, marketOriginCount);
+    const fields: FilterField[] = [
+      ...(originField ? [originField] : []),
+      {
+        id: "status",
+        label: t("written.filter.status", "状态"),
+        quick: true,
+        options: [
+          { value: "enabled", label: t("written.filter.enabled", "已启用") },
+          { value: "disabled", label: t("written.filter.disabled", "已停用") },
+        ],
+      },
+      {
+        id: "channels",
+        label: t("written.sec.tabChannels", "外部渠道"),
+        options: [
+          { value: "bound", label: t("written.filter.channelBound", "已挂渠道") },
+          { value: "unbound", label: t("written.filter.channelUnbound", "未挂渠道") },
+        ],
+      },
+    ];
+    if (tags.length > 0) {
+      fields.push({
+        id: "userTag",
+        label: t("written.filter.userTags", "我的标签"),
+        options: tags.map((value) => ({ value, label: value })),
+      });
+    }
+    return { filterFields: fields, userTagSuggestions: tags };
+  }, [secretaries, locale]);
+
+  const sortOptions = useMemo<FilterSortOption[]>(
+    () => [
+      { value: "name", label: "按名称" },
+      { value: "groups", label: "按负责组数" },
+      { value: "channels", label: "按渠道数" },
+    ],
+    [],
+  );
+
+  const filteredSecretaries = useMemo(() => {
+    const q = filter.query.trim().toLowerCase();
+    const originFilter = filter.values.origin ?? [];
+    const statusFilter = filter.values.status ?? [];
+    const chanFilter = filter.values.channels ?? [];
+    const tagFilter = filter.values.userTag ?? [];
+
+    const matched = secretaries.filter((sec) => {
+      const isMarket = Boolean(sec.fromMarket || sec.market);
+      if (originFilter.length > 0 && !originFilter.includes(isMarket ? "market" : "local")) return false;
+      if (statusFilter.length > 0) {
+        const key = sec.enabled ? "enabled" : "disabled";
+        if (!statusFilter.includes(key)) return false;
+      }
+      const chCount = sec.channelCount ?? 0;
+      if (chanFilter.length > 0) {
+        const key = chCount > 0 ? "bound" : "unbound";
+        if (!chanFilter.includes(key)) return false;
+      }
+      if (tagFilter.length > 0 && !tagFilter.some((t) => (sec.userTags ?? []).includes(t))) return false;
+      if (!q) return true;
+      return [
+        secretaryDisplayName(sec, standardIdentities),
+        sec.name,
+        sec.id,
+        sec.identity ?? "",
+        sec.harness ?? "",
+        sec.bio ?? "",
+        ...(sec.marketCategories ?? []),
+        ...(sec.userTags ?? []),
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(q);
+    });
+
+    return [...matched].sort((a, b) => {
+      if (filter.sort === "groups") return b.groupCount - a.groupCount || a.name.localeCompare(b.name);
+      if (filter.sort === "channels") return (b.channelCount ?? 0) - (a.channelCount ?? 0) || a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name);
+    });
+  }, [secretaries, filter]);
+
+  const secretaryNames = useMemo(() => new Map(secretaries.map((s) => [s.id, s.name])), [secretaries]);
+  const deleteTargetTakeover = useMemo(
+    () => (deleteTarget ? resolveDeleteTakeoverSecretary(secretaries, deleteTarget.id) : null),
+    [deleteTarget, secretaries],
+  );
+  const deleteDialogCopy = useMemo(() => {
+    if (!deleteTarget) return null;
+    const affected = affectedChannelAccountsForSecretary(channelGroups, deleteTarget.id);
+    const channelsIncomplete = !channelsLoaded || channelGroups.some((g) => Boolean(g.error));
+    return buildSecretaryDeleteDialogCopy({
+      secretaryName: deleteTarget.name?.trim() || deleteTarget.id,
+      affectedAccounts: affected,
+      fallbackChannelCount: channelsIncomplete ? deleteTarget.channelCount : undefined,
+      takeoverSecretary: deleteTargetTakeover,
+    });
+  }, [deleteTarget, channelGroups, channelsLoaded, deleteTargetTakeover, locale]);
+
+  const renderSecretaryCard = (sec: SecretarySummary): WorkbenchCardProps => {
+    const displayName = secretaryDisplayName(sec, standardIdentities);
+    const tone = sec.enabled ? toneForSecretaryState(sec.state, sec.busy) : "idle";
+    const statusText = !sec.configured
+      ? "待选身份"
+      : !sec.enabled
+        ? "已停用"
+        : labelForSecretaryState(sec.state, sec.busy);
+
+    const modeBadge = approvalModeBadge(sec);
+    const patrolBadge = sec.patrolIntervalMinutes && sec.patrolIntervalMinutes > 0 ? `巡检 ${sec.patrolIntervalMinutes}m` : null;
+    const hasUserTags = (sec.userTags?.length ?? 0) > 0;
+    const isMarket = Boolean(sec.fromMarket || sec.market);
+    const chiefBadge = t("written.sec.chief.badge", "秘书长");
+    const badge = originBadgeLabel({ fromMarket: isMarket, prefix: sec.isChief ? chiefBadge : undefined });
+    const fallbackTag = sec.fallbackStatus?.active
+      ? sec.fallbackStatus.originRecovered
+        ? t("written.fallback.sec.cardRecoveredTag", "原身份已恢复")
+        : t("written.fallback.badge.active", "顶班中")
+      : null;
+    const runtimeTags = [
+      ...(fallbackTag ? [fallbackTag] : []),
+      ...(sec.hasSoul ? ["SOUL"] : []),
+      ...(sec.hasMemory ? ["记忆"] : []),
+      ...(modeBadge ? [modeBadge] : []),
+      ...(patrolBadge ? [patrolBadge] : []),
+    ];
+
+    return {
+      title: displayName,
+      leading: (
+        <AvatarBadge
+          src={resolveSecretaryAvatar(sec, standardIdentities)}
+          name={displayName}
+          tone="gold"
+        />
+      ),
+      meta: `${sec.identity || (sec.harness ? `${sec.harness}（默认）` : "未选身份")}${fallbackTag ? ` · ${fallbackTag}` : ""} · ${sec.groupCount} 组 · ${sec.channelCount ?? 0} 账号${modeBadge ? ` · ${modeBadge}` : ""}${patrolBadge ? ` · ${patrolBadge}` : ""}`,
+      badge,
+      status: { tone, label: statusText },
+      summary: sec.bio || "个人 AI 秘书 · 支持独立 Soul 人格、个人记忆与多外部渠道账号分身",
+      tags: hasUserTags ? undefined : runtimeTags,
+      footer: hasUserTags ? (
+        <DualTagStrip userTags={sec.userTags} max={5} />
+      ) : undefined,
+      metrics: [
+        { label: "负责项目组", value: `${sec.groupCount} 个` },
+        { label: "挂载渠道账号", value: `${sec.channelCount ?? 0} 个` },
+        ...(sec.pendingApprovals > 0 ? [{ label: "待批复", value: `${sec.pendingApprovals} 项` }] : []),
+      ],
+    };
+  };
+
+
+  const effectiveSelectedSecId = useMemo(() => {
+    if (selectedSecId && filteredSecretaries.some((s) => s.id === selectedSecId)) return selectedSecId;
+    if (selectedSecId && editorDirty && secretaries.some((s) => s.id === selectedSecId)) return selectedSecId;
+    return reconcileSecretaryPageSelection(null, filteredSecretaries);
+  }, [filteredSecretaries, selectedSecId, editorDirty, secretaries]);
+
+  useLayoutEffect(() => {
+    const pending = pendingFlipRef.current;
+    if (!pending || createOpen) return;
+    if (selectedSecId !== pending.id) {
+      pendingFlipRef.current = null;
+      return;
+    }
+    if (!filteredSecretaries.some((s) => s.id === pending.id)) return;
+    pendingFlipRef.current = null;
+    if (isReducedMotionActive()) return;
+    const wrap = listWrapRef.current;
+    if (!wrap) return;
+    const cells = wrap.querySelectorAll<HTMLElement>(".paper-cardlist-cell[data-card-key]");
+    let cardEl: HTMLElement | null = null;
+    for (const cell of cells) {
+      if (cell.dataset.cardKey === pending.id) {
+        cardEl = cell;
+        break;
+      }
+    }
+    if (!cardEl) return;
+    const panel = wrap.closest<HTMLElement>(".sld-list-panel") ?? wrap;
+    if (panel.getAttribute("aria-hidden") === "true") return;
+    const panelRect = panel.getBoundingClientRect();
+    const targetRect = cardEl.getBoundingClientRect();
+    const visibleInList =
+      targetRect.width > 0 &&
+      targetRect.height > 0 &&
+      panelRect.width > 0 &&
+      panelRect.height > 0 &&
+      targetRect.bottom > panelRect.top &&
+      targetRect.top < panelRect.bottom &&
+      targetRect.right > panelRect.left &&
+      targetRect.left < panelRect.right;
+    if (!visibleInList) return;
+    setFlipGhost({
+      name: pending.name,
+      avatar: pending.avatar,
+      identityName: pending.identityName,
+      from: pending.from,
+      to: {
+        left: targetRect.left,
+        top: targetRect.top,
+        width: targetRect.width,
+        height: targetRect.height,
+      },
+    });
+  }, [createOpen, selectedSecId, filteredSecretaries]);
+
+  const mobileBack = tier === "mobile" ? () => setMobileView("list") : undefined;
+
+  const mySecretariesContent = (
+    <div className="sp-instrument written-instrument" id="written-secretaries">
+      <ListDetailLayout
+        workbench
+        persistKey="hikoo.split.secretary"
+        listTitle={t("written.sec.tabMine", "我的秘书")}
+        listCount={secretaries.length}
+        splitShare={tier === "tablet" ? 42 : 30}
+        mode={mode}
+        onModeChange={setMode}
+        mobileView={mobileView}
+        detailSwapKey={createOpen ? "create" : effectiveSelectedSecId ?? "empty"}
+        listActions={
+          <Button size="small" variant="primary" onClick={openCreatePane}>
+            <Icon name="plus" />
+            <span>{t("written.sec.new", "新建秘书")}</span>
+          </Button>
+        }
+        listToolbar={
+          <FilterBar
+            state={filter}
+            onChange={setFilter}
+            fields={filterFields}
+            sorts={sortOptions}
+            searchPlaceholder={t("written.sec.searchPh", "搜索秘书或标签…")}
+            resultCount={filteredSecretaries.length}
+            density={density}
+            onDensityChange={setDensity}
+          />
+        }
+        list={
+          <div ref={listWrapRef} className="wsc-list-wrap">
+            <WorkbenchList
+              items={filteredSecretaries}
+              getKey={(sec) => sec.id}
+              card={renderSecretaryCard}
+              selectedKey={createOpen ? null : effectiveSelectedSecId}
+              density={density}
+              justCreatedKey={justCreatedId}
+              draft={
+                createOpen ? (
+                  <PaperDraftCard
+                    title={createDraftPreview.name}
+                    meta={`新建秘书 · ${createDraftPreview.identityName}`}
+                    leading={
+                      <AvatarBadge
+                        src={createDraftPreview.avatar || undefined}
+                        name={createDraftPreview.name}
+                        tone="gold"
+                      />
+                    }
+                    exiting={createExiting}
+                  />
+                ) : undefined
+              }
+              onOpen={(sec) => {
+                if (createOpen) {
+                  guardUnsavedThen(() => {
+                    closeCreatePane(() => {
+                      setJustCreatedId(null);
+                      setSelectedSecId(sec.id);
+                      if (mode === "list") setMode("split");
+                      setMobileView("detail");
+                    });
+                  });
+                  return;
+                }
+                if (sec.id === effectiveSelectedSecId) {
+                  if (mode === "list") setMode("split");
+                  setMobileView("detail");
+                  return;
+                }
+                guardUnsavedThen(() => {
+                  setJustCreatedId(null);
+                  setSelectedSecId(sec.id);
+                  if (mode === "list") setMode("split");
+                  setMobileView("detail");
+                });
+              }}
+              empty={
+                createOpen ? <span hidden /> : (
+                  <EmptyState
+                    inline
+                    title={secretaries.length ? "没有匹配的秘书" : "还没有配置秘书"}
+                    text={secretaries.length ? "调整筛选条件或关键词试试。" : "点「新建秘书」，打造专属人格与手机渠道分身。"}
+                  />
+                )
+              }
+            />
+          </div>
+        }
+        detail={
+          createOpen ? (
+            <SecretaryCreatePane
+              identities={standardIdentities}
+              willBeChief={secretaries.length === 0}
+              catalogLoaded={loaded}
+              catalogSuccessSeq={catalogSuccessSeq}
+              preferredHarnessRequest={createPreferredHarness}
+              onOnboardingNotice={handleOnboardingSecretaryNotice}
+              active={active && activeTab === "mine"}
+              exiting={createExiting}
+              onBack={tier === "mobile" ? requestCancelCreate : undefined}
+              onCancel={requestCancelCreate}
+              onPreviewChange={setCreateDraftPreview}
+              onDirtyChange={handleCreateDirtyChange}
+              onCreate={handleCreateSecretary}
+            />
+          ) : effectiveSelectedSecId ? (
+            <SecretaryDetailEditor
+              key={`${effectiveSelectedSecId}:${detailReloadTick}`}
+              secretaryId={effectiveSelectedSecId}
+              groups={catalog.groups}
+              secretaries={secretaries}
+              identities={standardIdentities}
+              channelGroups={channelGroups}
+              refreshSignal={secretarySignal + detailReloadTick}
+              justCreated={effectiveSelectedSecId === justCreatedId}
+              userTagSuggestions={userTagSuggestions}
+              onBack={mobileBack}
+              onRefreshAll={refreshAll}
+              onOpenChannelTab={(focusKey) => {
+                if (focusKey) setFocusChannel({ key: focusKey, seq: ++focusChannelSeqRef.current });
+                setActiveTab("channels");
+              }}
+              onOpenEvaluate={
+                isEvaluationFeatureEnabled()
+                  ? (id) => {
+                      if (!isEvaluationFeatureEnabled() || !bridge) return;
+                      void bridge
+                        .invoke("shell.overlay.setEvaluation", {
+                          open: true,
+                          request: {
+                            action: "secretary",
+                            itemId: id,
+                            returnPageId: "written-secretary",
+                          },
+                        })
+                        .catch(() => undefined);
+                    }
+                  : undefined
+              }
+              onOpenPublish={(detail) => {
+                void openMarketPublishOverlay(bridge, {
+                  mode: "secretary_template",
+                  localId: detail.config.id,
+                  allowedTypes: ["secretary_template"],
+                  returnPageId: "written-secretary",
+                  onFallback: () => {
+                    const msg = t("written.market.publishOverlayUnavailable", "官方市场插件未启用，无法打开发布窗口。");
+                    onStatus(msg, true);
+                    toast.push({ tone: "warn", text: msg });
+                  },
+                });
+              }}
+              onDirtyChange={handleEditorDirtyChange}
+              onNavigateSection={onNavigateSection}
+              onDeleted={handleEditorDeleted}
+              onStatus={onStatus}
+            />
+          ) : (
+            <div className="written-empty-center">
+              <EmptyState
+                center
+                title={
+                  richIdentityOptions.length > 0
+                    ? t("written.sec.empty.title", "个人秘书与外部渠道")
+                    : t("written.sec.empty.noEngineTitle", "先连上一个能聊天的 AI 工具")
+                }
+                text={
+                  richIdentityOptions.length > 0
+                    ? t(
+                        "written.sec.empty.text",
+                        "支持多位独立人格与长期记忆的个人秘书，可按需接入多款外部聊天渠道并统筹负责项目组。",
+                      )
+                    : t(
+                        "written.sec.empty.noEngineText",
+                        "还没有能用来和秘书聊天的 AI 工具。先扫描电脑上已装的 AI 工具并确认信任，就能创建私人秘书。",
+                      )
+                }
+                actions={
+                  richIdentityOptions.length > 0 ? (
+                    <>
+                      <Button variant="primary" onClick={openCreatePane}>
+                        <Icon name="plus" />
+                        <span>{t("written.sec.new", "新建秘书")}</span>
+                      </Button>
+                      <Button onClick={() => setActiveTab("market")}>
+                        <Icon name="globe" />
+                        <span>{t("written.sec.empty.browseMarket", "逛秘书模板")}</span>
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <Button variant="primary" onClick={() => openScanHarness(() => false)}>
+                        <Icon name="search" />
+                        <span>{t("written.empty.scanEngine", "扫描本机 AI 工具")}</span>
+                      </Button>
+                      <Button onClick={openCreatePane}>
+                        <Icon name="plus" />
+                        <span>{t("written.sec.new", "新建秘书")}</span>
+                      </Button>
+                      <Button onClick={() => setActiveTab("market")}>
+                        <Icon name="globe" />
+                        <span>{t("written.sec.empty.browseMarket", "逛秘书模板")}</span>
+                      </Button>
+                    </>
+                  )
+                }
+              />
+            </div>
+          )
+        }
+      />
+
+      <ConfirmDialog
+        open={Boolean(chiefTarget)}
+        title={t("written.sec.chief.confirmTitle", "将「{name}」设为唯一秘书长？", {
+          name: chiefTarget?.name ?? "",
+        })}
+        text={
+          currentChief && chiefTarget && currentChief.id !== chiefTarget.id
+            ? t(
+                "written.sec.chief.confirmText",
+                "全应用仅设 1 位秘书长。移交后，「{name}」将拥有本应用全部管理权限（含全部 6 个权限域、管理其他秘书与自管理）；原秘书长「{prev}」将立即降级为普通秘书（仅管理自身与名下项目组），其队列中未执行的全局待审提案将同步失效。",
+                { name: chiefTarget.name, prev: currentChief.name },
+              )
+            : t(
+                "written.sec.chief.confirmTextNoPrev",
+                "移交后，「{name}」将作为唯一秘书长拥有本应用全部管理权限（含全部 6 个权限域、管理其他秘书与自管理），其余秘书仅限管理自身设定与名下项目组。",
+                { name: chiefTarget?.name ?? "" },
+              )
+        }
+        confirmLabel={t("written.sec.chief.confirmOk", "确认移交秘书长")}
+        cancelLabel={t("written.action.cancel", "取消")}
+        busy={chiefBusy}
+        onConfirm={() => {
+          if (!bridge || !chiefTarget || chiefBusy) return;
+          const target = chiefTarget;
+          setChiefBusy(true);
+          void bridge
+            .invoke("secretary.setChief", { secretaryId: target.id })
+            .then(async () => {
+              setChiefTarget(null);
+              await refreshAll();
+              setDetailReloadTick((n) => n + 1);
+              onStatus(t("written.sec.chief.promoted", "已将「{name}」设为唯一秘书长。", { name: target.name }));
+            })
+            .catch((err) => {
+              onStatus(formatVortexError(err), true);
+            })
+            .finally(() => {
+              setChiefBusy(false);
+            });
+        }}
+        onCancel={() => {
+          if (!chiefBusy) setChiefTarget(null);
+        }}
+      />
+
+      <ConfirmDialog
+        open={deleteDialogOpen && Boolean(deleteTarget)}
+        danger
+        busy={deleteBusy}
+        title={deleteDialogCopy?.title}
+        text={deleteDialogCopy?.text}
+        confirmLabel={deleteDialogCopy?.confirmLabel}
+        cancelLabel={deleteDialogCopy?.cancelLabel}
+        onCancel={() => {
+          if (deleteBusy) return;
+          deleteDialogOpenRef.current = false;
+          setDeleteDialogOpen(false);
+        }}
+        onExited={() => {
+          if (!deleteDialogOpenRef.current) setDeleteTarget(null);
+        }}
+        onConfirm={async () => {
+          if (!bridge || !deleteTarget || deleteBusy) return;
+          const target = deleteTarget;
+          const targetName = target.name?.trim() || target.id;
+          const fallbackTakeover = deleteTargetTakeover
+            ? deleteTargetTakeover.name?.trim() || deleteTargetTakeover.id
+            : null;
+          setDeleteBusy(true);
+          try {
+            const res = await bridge.invoke<SecretaryDeleteResponse>("secretary.delete", {
+              secretaryId: target.id,
+            });
+            deleteDialogOpenRef.current = false;
+            setDeleteDialogOpen(false);
+            onSessionDeleted?.(secretaryListKey(target.id));
+            const settled = await Promise.allSettled([onRefreshCatalog(), loadChannels()]);
+            const refreshFailed = settled.some((entry) => entry.status === "rejected");
+            const statusText = formatSecretaryDeletedStatus(
+              targetName,
+              res?.unboundChannels,
+              fallbackTakeover,
+              { refreshFailed, secretaryNames },
+            );
+            onStatus(statusText, refreshFailed);
+            toast.push({ tone: refreshFailed ? "warn" : "ok", text: statusText });
+          } catch (err) {
+            deleteDialogOpenRef.current = false;
+            setDeleteDialogOpen(false);
+            const msg = formatVortexError(err);
+            onStatus(msg, true);
+            toast.push({ tone: "error", text: msg });
+          } finally {
+            setDeleteBusy(false);
+          }
+        }}
+      />
+
+      {scopeActive &&
+        flipGhost &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div ref={flipGhostRef} style={{ display: "contents" }}>
+            <PaperDraftCard
+              ghost
+              title={flipGhost.name}
+              meta={flipGhost.identityName}
+              leading={
+                <AvatarBadge
+                  src={flipGhost.avatar || undefined}
+                  name={flipGhost.name}
+                  tone="gold"
+                />
+              }
+              style={{
+                left: `${flipGhost.from.left}px`,
+                top: `${flipGhost.from.top}px`,
+                width: `${flipGhost.from.width}px`,
+                height: `${flipGhost.from.height}px`,
+              }}
+            />
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
+
+
+  const unifiedMarketContent = (
+    <MarketPanel
+      bookmark="secretary"
+      active={active && activeTab === "market"}
+      onInstalled={async ({ target }) => {
+        if (target.type === "channel") {
+          if (!target.pluginRelease) throw new Error("渠道回执缺少插件信息。");
+          await loadChannels(target.pluginRelease.pluginId);
+          try {
+            await onRefreshCatalog();
+          } catch {
+            onStatus("渠道已安装，但全局目录刷新失败，请稍后手动刷新。", true);
+          }
+          return;
+        }
+        if (!bridge) throw new Error("未连接到宿主。");
+        const ids = target.targets.filter((row) => row.kind === "secretary").map((row) => row.id);
+        if (!ids.length) throw new Error("采用回执缺少本机秘书 ID。");
+        const { secretaries: listed } = await bridge.invoke<CatalogResponse>("groups.list", {});
+        const missing = ids.find((id) => !listed?.some((row) => row.id === id));
+        if (missing) throw new Error("本机秘书列表中未找到 " + missing);
+        try {
+          await onRefreshCatalog();
+        } catch {
+          onStatus("秘书已安装，但全局目录刷新失败，请稍后手动刷新。", true);
+        }
+      }}
+      renderPostInstallActions={(pkg) => {
+        if (pkg.type === "channel") {
+          return (
+            <Button size="small" variant="primary" onClick={() => setActiveTab("channels")}>
+              前往外部渠道配置
+            </Button>
+          );
+        }
+        const secTargets = pkg.targets.filter((row) => row.kind === "secretary");
+        return secTargets.map((row) => (
+          <Button
+            key={`handoff-${row.id}`}
+            size="small"
+            variant="primary"
+            onClick={() =>
+              onNavigateSection({
+                pageId: "written-chat",
+                section: "chat",
+                secretaryId: row.id,
+                action: "enable-and-chat",
+                firstTask: defaultSecretaryFirstTask(pkg.name),
+              })
+            }
+          >
+            去启用并发送首条任务
+          </Button>
+        ));
+      }}
+      onViewLocal={(target) => {
+        if (target.kind === "secretary") {
+          setSelectedSecId(target.id);
+          setActiveTab("mine");
+          if (mode === "list") setMode("split");
+          setMobileView("detail");
+        }
+      }}
+      onUninstallLocal={async (target) => {
+        if (!bridge || target.kind !== "secretary") return;
+        const summary = secretaries.find((s) => s.id === target.id);
+        const targetName = summary?.name?.trim() || target.id;
+        const takeover = resolveDeleteTakeoverSecretary(secretaries, target.id);
+        const fallbackTakeover = takeover ? takeover.name?.trim() || takeover.id : null;
+        const res = await bridge.invoke<SecretaryDeleteResponse>("secretary.delete", { secretaryId: target.id });
+        onSessionDeleted?.(secretaryListKey(target.id));
+        const settled = await Promise.allSettled([onRefreshCatalog(), loadChannels()]);
+        const failed = settled.some((entry) => entry.status === "rejected");
+        const statusText = formatSecretaryDeletedStatus(
+          targetName,
+          res?.unboundChannels,
+          fallbackTakeover,
+          { action: "uninstall", refreshFailed: failed, secretaryNames },
+        );
+        onStatus(statusText, failed);
+        toast.push({ tone: failed ? "warn" : "ok", text: statusText });
+      }}
+    />
+  );
+
+  const tabs: PaperTabItem[] = [
+    { id: "mine", label: t("written.sec.tabMine", "我的秘书"), content: mySecretariesContent },
+    {
+      id: "channels",
+      label: `${t("written.sec.tabChannels", "外部渠道")}${totalAccounts ? ` (${totalAccounts})` : channelGroups.length ? ` (${channelGroups.length})` : ""}`,
+      content: (
+        <ExternalChannelsTab
+          channelGroups={channelGroups}
+          networkRouting={networkRouting}
+          loading={channelsLoading}
+          secretaries={secretaries}
+          active={active && activeTab === "channels"}
+          focusChannelKey={focusChannel?.key ?? null}
+          focusChannelSeq={focusChannel?.seq ?? 0}
+          onDirtyChange={handleChannelDirtyChange}
+          onRefresh={loadChannels}
+          onStatus={onStatus}
+        />
+      ),
+    },
+    { id: "market", label: t("written.sec.tabMarket", "市场"), content: unifiedMarketContent },
+  ];
+
+  return (
+    <>
+      <PaperTabs
+        className="written-page-tabs"
+        surface="embedded"
+        tabs={tabs}
+        activeId={activeTab}
+        onChange={(next) => {
+          if (next === activeTab) return;
+          if (activeTab === "mine") {
+            guardUnsavedThen(() => {
+              if (createOpen) {
+                createSeqRef.current += 1;
+                pendingFlipRef.current = null;
+                setCreateOpen(false);
+                setCreateExiting(false);
+                createDirtyRef.current = false;
+              }
+              setActiveTab(next);
+            });
+            return;
+          }
+          if (activeTab === "channels" && channelDirtyRef.current.dirty) {
+            const areaText = channelDirtyRef.current.labels.length
+              ? `（${channelDirtyRef.current.labels.join("、")}）`
+              : "";
+            setDiscardConfirm({
+              title: "放弃未保存修改？",
+              text: `当前外部渠道账号存在未保存改动${areaText}，切换页签将放弃草稿，确定继续吗？`,
+              confirmLabel: "放弃并切换",
+              action: () => setActiveTab(next),
+            });
+            return;
+          }
+          setActiveTab(next);
+        }}
+        ariaLabel={t("written.sec.navAria", "秘书与外部渠道分区")}
+      />
+
+      <ConfirmDialog
+        open={Boolean(discardConfirm)}
+        title={discardConfirm?.title}
+        text={discardConfirm?.text}
+        confirmLabel={discardConfirm?.confirmLabel}
+        cancelLabel="继续编辑"
+        danger
+        onConfirm={() => {
+          const next = discardConfirm?.action;
+          setDiscardConfirm(null);
+          next?.();
+        }}
+        onCancel={() => setDiscardConfirm(null)}
+      />
+    </>
+  );
+}

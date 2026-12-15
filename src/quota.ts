@@ -1,0 +1,431 @@
+import { isDeepStrictEqual } from 'node:util';
+import {
+  classifyQuotaState, CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, isValidQuotaBucket, isValidHikooId,
+  normalizeModelFamilyBucket, primaryQuotaWindowKey, quotaScopeKey,
+  type GatewayQuotaSnapshot, type HarnessAccountsChangedEvent, type HarnessCapabilities, type PluginHostBridge, type QuotaAlertLevel, type QuotaChangedEvent,
+  type QuotaGetResult, type QuotaListResult, type QuotaScopeRef, type QuotaState, type QuotaWindow, type UnifiedQuotaSnapshot,
+} from '@hikoo-core/ai-law-contracts';
+import { resolveIdentity, resolveSessionRoute, type Catalog, type GroupMember, type SessionRoute } from '@hikoo-core/ai-scroll-spec';
+import type { PluginEventBus } from '@hikoo-core/ai-tide-core/plugin';
+
+const GATEWAY_CAPABILITY = 'gateway';
+const GATEWAY_PLUGIN_ID = 'hikoo.gate-of-ai';
+const QUOTA_STATES: QuotaState[] = ['ok', 'low', 'exhausted', 'unknown', 'unsupported'];
+export const isBlockingExhaustion = (snapshot?: UnifiedQuotaSnapshot, now = Date.now()): boolean => snapshot?.state === 'exhausted'
+  && !snapshot.stale && !snapshot.errorKind
+  && (snapshot.source !== 'runtime-error' || Date.parse(snapshot.resetsAt ?? '') > now)
+  && (snapshot.source !== 'response-header'
+    || (typeof snapshot.remaining === 'number' && Number.isFinite(snapshot.remaining) && snapshot.remaining <= 0));
+const scopeKey = quotaScopeKey;
+const snapshotScope = ({ scope, scopeId, bucket }: Pick<UnifiedQuotaSnapshot, 'scope' | 'scopeId' | 'bucket'>): QuotaScopeRef =>
+  ({ scope, id: scopeId, ...(bucket && { bucket }) });
+export const quotaAlertCooldownMs = 60 * 60_000;
+const NON_URGENT_COOLDOWN_MS = 5 * 60_000;
+
+function remainingPercent({ usedPercent, remaining, limit }: Pick<QuotaWindow, 'usedPercent' | 'remaining' | 'limit'>) {
+  if (typeof remaining === 'number' && Number.isFinite(remaining) && typeof limit === 'number' && limit > 0 && Number.isFinite(limit))
+    return Math.min(100, Math.max(0, remaining / limit * 100));
+  if (typeof usedPercent === 'number' && Number.isFinite(usedPercent)) return Math.min(100, Math.max(0, 100 - usedPercent));
+}
+
+export function quotaWarning(snapshot: UnifiedQuotaSnapshot | undefined, active: boolean, now = Date.now()) {
+  if (!snapshot || snapshot.stale || snapshot.errorKind || snapshot.state === 'unsupported') return;
+  const windows = snapshot.windows?.filter(window => !window.resetsAt || Date.parse(window.resetsAt) > now);
+  const primaryKey = primaryQuotaWindowKey({ windows });
+  const primary = windows?.find(window => window.key === primaryKey);
+  const windowPercent = primary && remainingPercent(primary);
+  const balancePercent = remainingPercent(snapshot);
+  const useBalance = balancePercent !== undefined && (windowPercent === undefined || balancePercent < windowPercent);
+  const percent = useBalance ? balancePercent : windowPercent;
+  const resetsAt = (useBalance ? undefined : primary?.resetsAt) ?? snapshot.resetsAt;
+  const exhausted = snapshot.state === 'exhausted' && (!resetsAt || Date.parse(resetsAt) > now);
+  if (!exhausted && (percent === undefined ? snapshot.state !== 'low' : percent > 20)) return;
+  return {
+    state: exhausted ? 'exhausted' as const : 'low' as const,
+    ...(snapshot.bucket && { bucket: snapshot.bucket }),
+    priority: exhausted || (active && percent !== undefined && percent <= 10) ? 'high' as const : 'summary' as const,
+    windowKey: useBalance ? 'balance' : primaryKey,
+    ...(percent !== undefined && { remainingPercent: percent }),
+    ...(resetsAt && Date.parse(resetsAt) > now && { resetsAt }),
+    ...(snapshot.burnRate?.projectedExhaustedAt && Date.parse(snapshot.burnRate.projectedExhaustedAt) > now &&
+      { predictedExhaustionAt: snapshot.burnRate.projectedExhaustedAt }),
+  };
+}
+
+type QuotaAlertCycle = Pick<UnifiedQuotaSnapshot, 'scope' | 'scopeId' | 'bucket' | 'resetsAt'> & {
+  level: QuotaAlertLevel;
+  windowKey?: string;
+};
+
+export function isSameQuotaAlertCycle(a: QuotaAlertCycle, b: QuotaAlertCycle) {
+  return a.scope === b.scope && a.scopeId === b.scopeId && a.bucket === b.bucket && a.level === b.level &&
+    (a.windowKey || 'balance') === (b.windowKey || 'balance') &&
+    (a.resetsAt && b.resetsAt ? Math.abs(Date.parse(a.resetsAt) - Date.parse(b.resetsAt)) <= 5 * 60_000 : !a.resetsAt && !b.resetsAt);
+}
+
+type QuotaAdapter = { targetId: string; capabilities?: Pick<HarnessCapabilities, 'quotaBuckets'> };
+export function bucketedTargetsFromAdapters(adapters: readonly QuotaAdapter[]): ReadonlySet<string> {
+  return new Set(adapters.filter(adapter => adapter.capabilities?.quotaBuckets === 'model-family').map(adapter => adapter.targetId));
+}
+
+const bucketLabels = new Map([
+  ['gemini', 'Gemini'], ['claude', 'Claude'], ['openai', 'OpenAI'], ['deepseek', 'DeepSeek'], ['other', '其他'],
+]);
+export function quotaBucketLabel(bucket: string) { return bucketLabels.get(bucket) ?? bucket; }
+
+type SessionQuota = {
+  quotaScope?: QuotaScopeRef; gatewayId?: string; targetId?: string; servedModel?: string;
+  status?: { metrics?: { model?: string } };
+};
+export function liveQuotaScope(session?: SessionQuota, bucketedTargets?: ReadonlySet<string>, configuredModel?: string): QuotaScopeRef | undefined {
+  const scope = session?.quotaScope ?? (session?.gatewayId ? { scope: 'gateway', id: session.gatewayId } as const : undefined);
+  if (scope?.scope !== 'harness') return scope;
+  const { bucket: plannedBucket, ...shared } = scope;
+  const bucket = session?.targetId && bucketedTargets?.has(session.targetId)
+    ? normalizeModelFamilyBucket(session.servedModel ?? session.status?.metrics?.model) ?? plannedBucket
+      ?? normalizeModelFamilyBucket(configuredModel) : undefined;
+  return bucket ? { ...shared, bucket } : shared;
+}
+
+export function quotaScopeForRoute(route: SessionRoute | null, harnessId?: string, bucket?: string): QuotaScopeRef | undefined {
+  if (route?.mode === 'gateway') return { scope: 'gateway', id: route.gatewayId };
+  if (route?.mode === 'account') return { scope: 'account', id: route.accountId };
+  if (route?.mode === 'native' && harnessId) return { scope: 'harness', id: harnessId, ...(bucket && { bucket }) };
+}
+
+export function quotaScopeOf(ref: { identity?: string; harness?: string }, catalog: Catalog, session?: SessionQuota,
+  bucketedTargets?: ReadonlySet<string>): QuotaScopeRef | undefined {
+  const live = session?.quotaScope ?? liveQuotaScope(session);
+  if (live && live.scope !== 'harness') return live;
+  const identityRef = ref.identity ? { identity: ref.identity } : ref.harness ? { harness: ref.harness } : undefined;
+  const resolved = identityRef && resolveIdentity(catalog.resources, identityRef, {}, true);
+  const quotaScope = live ?? quotaScopeForRoute(resolveSessionRoute(resolved?.identity), resolved?.harness?.id ?? ref.harness);
+  return liveQuotaScope({ ...session, quotaScope, targetId: session?.targetId ?? resolved?.harness?.targetId },
+    bucketedTargets, resolved?.identity?.model);
+}
+
+export function gatewayIdOf(member: GroupMember, catalog: Catalog, session?: SessionQuota): string | undefined {
+  const scope = session ? liveQuotaScope(session) : quotaScopeOf(member, catalog);
+  return scope?.scope === 'gateway' ? scope.id : undefined;
+}
+
+type GatewayQuotaReport = Omit<GatewayQuotaSnapshot, 'state'> & { state: QuotaState | 'rate_limited' };
+const gatewaySnapshot = (snapshot: GatewayQuotaReport): GatewayQuotaSnapshot & UnifiedQuotaSnapshot =>
+  ({ ...snapshot, state: snapshot.state === 'rate_limited' ? 'unknown' : snapshot.state,
+    scope: 'gateway', scopeId: snapshot.gatewayId });
+const validSnapshot = (snapshot: UnifiedQuotaSnapshot | undefined): snapshot is UnifiedQuotaSnapshot =>
+  Boolean(snapshot && isValidHikooId(snapshot.scopeId) && QUOTA_STATES.includes(snapshot.state) && typeof snapshot.checkedAt === 'string'
+    && (snapshot.bucket === undefined || isValidQuotaBucket(snapshot.bucket)));
+
+export type QuotaAlertMeta = { level: QuotaAlertLevel; windowKey: string; resetsAt?: string; clearedAtMs?: number };
+type QuotaAlertHandler = (snapshot: UnifiedQuotaSnapshot, alert: QuotaAlertMeta) => Promise<boolean>;
+type SnapshotGroup = 'gateway' | 'core';
+const snapshotGroup = (snapshot: UnifiedQuotaSnapshot): SnapshotGroup => snapshot.scope === 'gateway' ? 'gateway' : 'core';
+
+export class GatewayQuota {
+  private readonly snapshots = new Map<string, UnifiedQuotaSnapshot>();
+  private readonly alertedCycles = new Set<QuotaAlertCycle & { expiresAt: number }>();
+  private readonly clearedAt = new Map<string, number>();
+  private readonly resetTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly idVersions = new Map<string, number>();
+  private readonly fullVersions: Record<SnapshotGroup, number> = { gateway: 0, core: 0 };
+  private modelFamilyTargets: ReadonlySet<string> = new Set();
+  private adaptersVersion = 0;
+  private seq = 0;
+  private clearedGatewayVersion = 0;
+  private activeCount = 0;
+  private disposed = false;
+  private onQuotaAlert?: QuotaAlertHandler;
+  private onChanged?: () => void;
+  private readonly unsubscribe: (() => void)[];
+
+  constructor(private readonly host: PluginHostBridge, private readonly events: PluginEventBus, private readonly resumeDeliveries: () => void) {
+    const isGateway = (payload: unknown) => (payload as { pluginId?: string } | null)?.pluginId === GATEWAY_PLUGIN_ID;
+    this.unsubscribe = [
+      events.onTopic(`${GATEWAY_PLUGIN_ID}.quota.changed`, payload => {
+        const { gatewayId, snapshot } = (payload as { gatewayId?: string; snapshot?: GatewayQuotaReport } | null) ?? {};
+        if (!isValidHikooId(gatewayId) || snapshot?.gatewayId !== gatewayId
+          || (snapshot.source !== 'adapter-query' && snapshot.source !== 'runtime-error' && snapshot.source !== 'response-header')) return;
+        const unified = gatewaySnapshot(snapshot);
+        if (!validSnapshot(unified)) return;
+        this.activeCount = Math.max(this.activeCount, 1);
+        this.consume(unified, { gatewayId });
+      }),
+      events.onTopic(CORE_QUOTA_CHANGED_EVENT, payload => {
+        const { scope, scopeId, bucket, snapshot } = (payload as Partial<QuotaChangedEvent> | null) ?? {};
+        if ((scope === 'gateway' || scope === 'account' || scope === 'harness')
+          && validSnapshot(snapshot) && snapshot.scope === scope && snapshot.scopeId === scopeId && snapshot.bucket === bucket) this.consume(snapshot);
+      }),
+      events.onTopic('opendata.changed', payload => {
+        const kind = (payload as { kind?: string } | null)?.kind;
+        if (kind === 'gateway') void this.syncGateways();
+        if (kind === 'harness' || kind === 'account') void this.syncCore();
+        if (kind === 'identity') {
+          this.changed({ identityChanged: true });
+          this.resumeDeliveries();
+        }
+      }),
+      events.onTopic(HARNESS_ACCOUNTS_CHANGED_EVENT, payload => {
+        const event = payload as HarnessAccountsChangedEvent | undefined;
+        if (event?.action === 'removed' || event?.action === 'auth-changed') void this.syncCore();
+      }),
+      events.onTopic('throne.reconnected', () => { void this.syncAll(); }),
+      events.onTopic('throne.registry.changed', () => { void this.syncAll(); }),
+      events.onTopic('throne.plugin.updated', payload => { if (isGateway(payload)) void this.syncGateways(); }),
+      events.onTopic('throne.plugin.started', payload => {
+        if (!isGateway(payload)) return;
+        this.activeCount++;
+        void this.syncGateways();
+      }),
+      events.onTopic('throne.plugin.stopped', payload => {
+        if (!isGateway(payload)) return;
+        this.activeCount = Math.max(0, this.activeCount - 1);
+        if (this.activeCount) void this.syncGateways();
+        else this.clearGateways();
+      }),
+      events.onTopic('throne.worker.exited', payload => { if (isGateway(payload)) this.clearGateways(); }),
+    ];
+  }
+
+  setAlertHandler(handler: QuotaAlertHandler) { this.onQuotaAlert = handler; }
+  setChangeHandler(handler: () => void) { this.onChanged = handler; }
+  bucketedTargets(): ReadonlySet<string> { return this.modelFamilyTargets; }
+
+  private changed(payload: unknown) {
+    this.events.emit('quota.changed', payload);
+    this.onChanged?.();
+  }
+
+  getScope(scope?: QuotaScopeRef) {
+    const snapshot = scope && this.snapshots.get(scopeKey(scope)), now = Date.now();
+    if (snapshot?.source !== 'runtime-error' || snapshot.state !== 'exhausted' || Date.parse(snapshot.resetsAt ?? '') > now) return snapshot;
+    const { windows, resetsAt, message, remaining, ...rest } = snapshot;
+    const active = windows?.filter(window => Date.parse(window.resetsAt ?? '') > now);
+    const balance = remaining === 0 ? undefined : remaining;
+    const state = active?.length || balance !== undefined ? classifyQuotaState({ remaining: balance, limit: rest.limit, windows: active }) : 'ok';
+    const reset = active?.flatMap(window => window.resetsAt ?? []).sort()[0];
+    return { ...rest, state, ...(active?.length && { windows: active }),
+      ...(reset && { resetsAt: reset }), ...(balance !== undefined && { remaining: balance }) };
+  }
+
+  isScopeExhausted(scope?: QuotaScopeRef) { return isBlockingExhaustion(this.getScope(scope)); }
+
+  get(gatewayId?: string): GatewayQuotaSnapshot | undefined {
+    const snapshot = this.getScope(gatewayId ? { scope: 'gateway', id: gatewayId } : undefined);
+    if (snapshot && snapshot.source !== 'harness-event') return { ...snapshot, scope: 'gateway', gatewayId: snapshot.scopeId, source: snapshot.source };
+  }
+
+  isExhausted(gatewayId?: string) { return this.isScopeExhausted(gatewayId ? { scope: 'gateway', id: gatewayId } : undefined); }
+
+  private clearAlerts(id: string) {
+    for (const cycle of this.alertedCycles) if (scopeKey(snapshotScope(cycle)) === id) this.alertedCycles.delete(cycle);
+  }
+
+  private scheduleReset(key: string, scope?: QuotaScopeRef, readAt = -Infinity) {
+    clearTimeout(this.resetTimers.get(key));
+    this.resetTimers.delete(key);
+    const snapshot = this.getScope(scope);
+    if (!snapshot || !isBlockingExhaustion(snapshot)) return;
+    const windowResets = snapshot.windows?.filter(window => classifyQuotaState({ windows: [window] }) === 'exhausted')
+      .map(window => window.resetsAt) ?? [];
+    const targetMs = Math.min(...[...windowResets, snapshot.resetsAt]
+      .map(reset => Date.parse(reset ?? '')).filter(time => time > readAt));
+    if (!Number.isFinite(targetMs)) return;
+    const delay = Math.min(2_147_483_647, Math.max(0, targetMs - Date.now()) + 50);
+    const timer = setTimeout(() => {
+      this.resetTimers.delete(key);
+      const now = Date.now();
+      // Preserve the next window's check even if this read fails.
+      this.scheduleReset(key, scope, now);
+      if (now >= targetMs) {
+        this.changed({ scope: snapshot.scope, scopeId: snapshot.scopeId, ...(snapshot.bucket && { bucket: snapshot.bucket }) });
+        if (snapshot.source === 'runtime-error' && !this.isScopeExhausted(scope)) this.resumeDeliveries();
+        void (snapshot.scope === 'gateway' ? this.syncGateways() : this.syncCore());
+      }
+    }, delay);
+    timer.unref?.();
+    this.resetTimers.set(key, timer);
+  }
+
+  private setSnapshot(key: string, snapshot?: UnifiedQuotaSnapshot, readAt?: number) {
+    const recovered = (this.resetTimers.has(key) || isBlockingExhaustion(this.snapshots.get(key))) && !isBlockingExhaustion(snapshot);
+    const percents = snapshot ? [remainingPercent(snapshot), ...(snapshot.windows ?? []).map(remainingPercent)]
+      .filter((value): value is number => value !== undefined) : [];
+    if (!snapshot || (!snapshot.stale && !snapshot.errorKind && snapshot.state === 'ok' && percents.every(value => value > 30))) {
+      this.clearAlerts(key);
+      this.clearedAt.set(key, Date.now());
+    }
+    if (snapshot) this.snapshots.set(key, snapshot);
+    else this.snapshots.delete(key);
+    this.scheduleReset(key, snapshot && snapshotScope(snapshot), readAt);
+    return recovered;
+  }
+
+  private update(snapshot: UnifiedQuotaSnapshot) {
+    const key = scopeKey(snapshotScope(snapshot));
+    this.idVersions.set(key, ++this.seq);
+    return this.setSnapshot(key, snapshot);
+  }
+
+  private consume(snapshot: UnifiedQuotaSnapshot, legacy?: { gatewayId: string }) {
+    const recovered = this.update(snapshot);
+    this.changed({ scope: snapshot.scope, scopeId: snapshot.scopeId, ...(snapshot.bucket && { bucket: snapshot.bucket }), ...legacy });
+    void this.alert(snapshot);
+    if (recovered) this.resumeDeliveries();
+  }
+
+  private async alert(snapshot: UnifiedQuotaSnapshot) {
+    const handler = this.onQuotaAlert;
+    const now = Date.now();
+    const warning = quotaWarning(snapshot, true, now);
+    if (!handler || warning?.priority !== 'high') return;
+    const { state: level, windowKey, resetsAt } = warning;
+    const resetTime = resetsAt ? Date.parse(resetsAt) : NaN;
+    const expiresAt = Number.isFinite(resetTime) ? resetTime : now + quotaAlertCooldownMs;
+    if (expiresAt <= now) return;
+    const { scope, scopeId, bucket } = snapshot;
+    const entry = { scope, scopeId, bucket, windowKey, resetsAt, level, expiresAt };
+    for (const cycle of this.alertedCycles) {
+      if (cycle.expiresAt <= now) this.alertedCycles.delete(cycle);
+      else if (isSameQuotaAlertCycle(cycle, entry)) return;
+    }
+    this.alertedCycles.add(entry);
+    try {
+      const handled = await handler(snapshot, { level, windowKey, resetsAt, clearedAtMs: this.clearedAt.get(scopeKey(snapshotScope(snapshot))) });
+      if (!handled) entry.expiresAt = Math.min(entry.expiresAt, Date.now() + NON_URGENT_COOLDOWN_MS);
+    } catch {
+      this.alertedCycles.delete(entry);
+    }
+  }
+
+  private hasProvider() {
+    return this.host.listCapabilityProviders(GATEWAY_CAPABILITY).some(p => p.pluginId === GATEWAY_PLUGIN_ID);
+  }
+
+  private async query(input: { refresh: boolean; ids?: string[] }) {
+    const clearedVersion = this.clearedGatewayVersion;
+    const result = await this.host.callCapability<{ snapshots: GatewayQuotaReport[] }>(
+      GATEWAY_CAPABILITY, 'gateways.quota.get', input, { pluginId: GATEWAY_PLUGIN_ID },
+    );
+    if (clearedVersion === this.clearedGatewayVersion) this.activeCount = Math.max(this.activeCount, 1);
+    return result;
+  }
+
+  private merge(group: SnapshotGroup, version: number, snapshots: UnifiedQuotaSnapshot[], readAt: number) {
+    if (this.disposed || this.fullVersions[group] > version) return;
+    const incoming = new Map(snapshots.filter(validSnapshot).map(snapshot => [scopeKey(snapshotScope(snapshot)), snapshot]));
+    const previous = [...this.snapshots].filter(([, snapshot]) => snapshotGroup(snapshot) === group).map(([key]) => key);
+    let changed = false, recovered = false;
+    for (const key of new Set([...previous, ...incoming.keys()])) {
+      if ((this.idVersions.get(key) ?? 0) > version) continue;
+      const snapshot = incoming.get(key);
+      if (!isDeepStrictEqual(this.snapshots.get(key), snapshot)) changed = true;
+      if (this.setSnapshot(key, snapshot, readAt)) recovered = true;
+      if (!snapshot) this.idVersions.delete(key);
+    }
+    this.fullVersions[group] = version;
+    if (changed) this.changed({ full: true });
+    if (recovered) this.resumeDeliveries();
+  }
+
+  private async syncGateways() {
+    const version = ++this.seq, clearedVersion = this.clearedGatewayVersion, readAt = Date.now();
+    const result = this.hasProvider() ? await this.query({ refresh: false }).catch(() => undefined) : { snapshots: [] };
+    if (Array.isArray(result?.snapshots) && clearedVersion === this.clearedGatewayVersion)
+      this.merge('gateway', version, result.snapshots.map(gatewaySnapshot), readAt);
+  }
+
+  private async syncCore() {
+    const version = ++this.seq, readAt = Date.now();
+    const [result, adapters] = await Promise.all([
+      this.host.callCapability<QuotaListResult>('hikoo.core', 'quota.list', {}).catch(() => undefined),
+      this.host.callCapability<QuotaAdapter[]>('harness.runtime', 'harness.listAdapters', {}).catch(() => undefined),
+    ]);
+    if (!this.disposed && Array.isArray(adapters) && version > this.adaptersVersion) {
+      this.modelFamilyTargets = bucketedTargetsFromAdapters(adapters);
+      this.adaptersVersion = version;
+    }
+    if (Array.isArray(result?.items))
+      this.merge('core', version, result.items.filter(snapshot => snapshot?.scope === 'account' || snapshot?.scope === 'harness'), readAt);
+  }
+
+  async syncAll() { await Promise.all([this.syncGateways(), this.syncCore()]); }
+
+  async refreshIds(rawIds: string[]) {
+    const ids = [...new Set(rawIds.filter(isValidHikooId))].slice(0, 200);
+    if (!ids.length || !this.hasProvider()) return { snapshots: [] };
+    const clearedVersion = this.clearedGatewayVersion;
+    const { snapshots: reports } = await this.query({ ids, refresh: true });
+    if (this.disposed || clearedVersion !== this.clearedGatewayVersion) return { snapshots: [] };
+    const snapshots = reports.map(gatewaySnapshot);
+    let recovered = false;
+    for (const snapshot of snapshots) if (this.update(snapshot)) recovered = true;
+    this.changed({ ids });
+    if (recovered) this.resumeDeliveries();
+    return { snapshots };
+  }
+
+  async refreshScopes(rawScopes: readonly QuotaScopeRef[]): Promise<{ snapshots: UnifiedQuotaSnapshot[] }> {
+    const gatewayIds: string[] = [];
+    const coreScopes = new Map<string, QuotaScopeRef>();
+    for (const scope of rawScopes) {
+      if (!isValidHikooId(scope.id) || (scope.bucket !== undefined && !isValidQuotaBucket(scope.bucket))) continue;
+      if (scope.scope === 'gateway') gatewayIds.push(scope.id);
+      else if (scope.scope === 'account' || scope.scope === 'harness') {
+        const key = scopeKey(scope);
+        if (!coreScopes.has(key) && coreScopes.size < 200) coreScopes.set(key, scope);
+      }
+    }
+    const [gatewayResult, coreResults] = await Promise.all([
+      gatewayIds.length ? this.refreshIds(gatewayIds) : Promise.resolve({ snapshots: [] }),
+      Promise.all([...coreScopes.values()].map(scope =>
+        this.host.callCapability<QuotaGetResult>('hikoo.core', 'quota.refresh', {
+          scope: scope.scope, scopeId: scope.id, ...(scope.bucket && { bucket: scope.bucket }),
+        }).catch(() => undefined),
+      )),
+    ]);
+    const coreSnapshots = coreResults
+      .map(row => row?.snapshot)
+      .filter((snapshot): snapshot is UnifiedQuotaSnapshot =>
+        validSnapshot(snapshot ?? undefined) && (snapshot!.scope === 'account' || snapshot!.scope === 'harness'));
+    if (!this.disposed && coreSnapshots.length) {
+      let recovered = false;
+      let changed = false;
+      for (const snapshot of coreSnapshots) {
+        const existing = this.snapshots.get(scopeKey(snapshotScope(snapshot)));
+        const prevMs = existing ? Date.parse(existing.checkedAt) : NaN;
+        const nextMs = Date.parse(snapshot.checkedAt);
+        if (Number.isFinite(prevMs) && (!Number.isFinite(nextMs) || nextMs < prevMs)) continue;
+        if (!isDeepStrictEqual(existing, snapshot)) changed = true;
+        if (this.update(snapshot)) recovered = true;
+      }
+      if (changed) this.changed({ scopes: coreSnapshots.map(snapshotScope) });
+      if (recovered) this.resumeDeliveries();
+    }
+    return { snapshots: [...gatewayResult.snapshots, ...coreSnapshots] };
+  }
+
+  private clearGateways() {
+    this.clearedGatewayVersion = ++this.seq;
+    this.activeCount = 0;
+    let recovered = false;
+    for (const [key, snapshot] of this.snapshots) {
+      if (snapshot.scope !== 'gateway') continue;
+      if (this.setSnapshot(key)) recovered = true;
+      this.idVersions.delete(key);
+    }
+    this.changed({ cleared: true });
+    if (recovered) this.resumeDeliveries();
+  }
+
+  dispose() {
+    this.disposed = true;
+    for (const off of this.unsubscribe) off();
+    for (const timer of this.resetTimers.values()) clearTimeout(timer);
+    this.resetTimers.clear();
+    this.snapshots.clear();
+    this.idVersions.clear();
+    this.alertedCycles.clear();
+    this.clearedAt.clear();
+  }
+}

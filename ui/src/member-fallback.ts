@@ -1,0 +1,569 @@
+import { isValidHikooId } from "@hikoo-core/ai-law-contracts";
+import { memberDisplayName, type IdentityOption } from "./types.js";
+
+export const DEFAULT_FALLBACK_MAX_WAIT_HOURS = 10;
+export const DEFAULT_FALLBACK_MODE = "prompt" as const;
+export const MAX_FALLBACK_IDENTITIES = 8;
+
+export type FallbackMode = "prompt" | "auto";
+
+export interface FallbackPolicyConfig {
+  maxWaitHours?: number;
+  mode?: FallbackMode;
+}
+
+export type FallbackOriginRef =
+  | { identity: string; harness?: never }
+  | { harness: string; identity?: never };
+
+export interface FallbackDecisionSnapshot {
+  decision: "wait" | "fallback" | "none_available";
+  reason:
+    | "within_threshold"
+    | "threshold_exceeded"
+    | "no_candidates_configured"
+    | "all_candidates_unavailable";
+  mode: FallbackMode;
+  maxWaitHours: number;
+  waitHours: number | null;
+  resetsAt: string | null;
+  recommendedFallback?: string;
+}
+
+export interface FallbackStatusSnapshot {
+  active: boolean;
+  origin?: FallbackOriginRef;
+  originLabel?: string;
+  originRecovered?: boolean;
+  decision?: FallbackDecisionSnapshot;
+  recommendedLabel?: string;
+}
+
+export type FallbackPolicyParseResult =
+  | { ok: true; config: { maxWaitHours: number; mode: FallbackMode } }
+  | { ok: false; code: "INVALID_MAX_WAIT_HOURS" };
+
+export function resolveFallbackDraftValues(config?: FallbackPolicyConfig | null): {
+  maxWaitHours: string;
+  mode: FallbackMode;
+} {
+  const hours =
+    typeof config?.maxWaitHours === "number" && Number.isFinite(config.maxWaitHours) && config.maxWaitHours >= 0
+      ? config.maxWaitHours
+      : DEFAULT_FALLBACK_MAX_WAIT_HOURS;
+  const mode: FallbackMode = config?.mode === "auto" ? "auto" : DEFAULT_FALLBACK_MODE;
+  return { maxWaitHours: String(hours), mode };
+}
+
+/**
+ * Parses group fallback policy form inputs.
+ * Allows any finite non-negative number >= 0 (including 0 and decimals); blank falls back to default 10h.
+ */
+export function parseGroupFallbackInput(
+  maxWaitHoursRaw: string,
+  mode: FallbackMode,
+): FallbackPolicyParseResult {
+  const trimmed = maxWaitHoursRaw.trim();
+  const normalizedMode: FallbackMode = mode === "auto" ? "auto" : "prompt";
+  if (trimmed === "") {
+    return {
+      ok: true,
+      config: { maxWaitHours: DEFAULT_FALLBACK_MAX_WAIT_HOURS, mode: normalizedMode },
+    };
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) {
+    return { ok: false, code: "INVALID_MAX_WAIT_HOURS" };
+  }
+  return {
+    ok: true,
+    config: { maxWaitHours: num, mode: normalizedMode },
+  };
+}
+
+/**
+ * Resolves the seat's primary identity ID used for self-exclusion in fallbackIdentities:
+ * while a seat is temporarily running on a fallback identity, `fallbackOrigin` is its true primary.
+ */
+export function resolvePrimaryIdentityId(seat: {
+  identityRef?: string;
+  identity?: string;
+  fallbackOrigin?: FallbackOriginRef;
+}): string | undefined {
+  if (seat.fallbackOrigin) {
+    return seat.fallbackOrigin.identity?.trim() || undefined;
+  }
+  if (seat.identity?.trim()) return seat.identity.trim();
+  const ref = seat.identityRef?.trim() ?? "";
+  if (ref.startsWith("identity:")) return ref.slice("identity:".length).trim() || undefined;
+  return undefined;
+}
+
+export function normalizeFallbackIdentities(
+  ids: readonly string[] | undefined,
+  primaryIdentityId?: string,
+): string[] {
+  if (!Array.isArray(ids) || ids.length === 0) return [];
+  const primary = primaryIdentityId?.trim() ?? "";
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ids) {
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (!id || id === primary || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= MAX_FALLBACK_IDENTITIES) break;
+  }
+  return out;
+}
+
+export function appendFallbackIdentity(
+  list: readonly string[],
+  candidateId: string,
+  primaryIdentityId?: string,
+): string[] {
+  const clean = candidateId.trim();
+  const base = normalizeFallbackIdentities(list, primaryIdentityId);
+  if (!clean || clean === primaryIdentityId?.trim() || base.includes(clean)) return base;
+  if (base.length >= MAX_FALLBACK_IDENTITIES) return base;
+  return [...base, clean];
+}
+
+export function moveFallbackIdentity(
+  list: readonly string[],
+  index: number,
+  delta: -1 | 1,
+): string[] {
+  const nextIndex = index + delta;
+  if (index < 0 || index >= list.length || nextIndex < 0 || nextIndex >= list.length) {
+    return [...list];
+  }
+  const copy = [...list];
+  const [moved] = copy.splice(index, 1);
+  copy.splice(nextIndex, 0, moved);
+  return copy;
+}
+
+export function removeFallbackIdentity(list: readonly string[], index: number): string[] {
+  if (index < 0 || index >= list.length) return [...list];
+  return list.filter((_, i) => i !== index);
+}
+
+export type FallbackChainValidationResult =
+  | { ok: true; ids: string[] }
+  | {
+      ok: false;
+      code:
+        | "FALLBACK_SELF_IDENTITY"
+        | "FALLBACK_INVALID_ID"
+        | "FALLBACK_LIMIT_EXCEEDED"
+        | "FALLBACK_DISPATCH_ONLY";
+      identityId?: string;
+    };
+
+/**
+ * Validates seat fallback identities:
+ * - Allows preserving not-yet-installed fallback IDs (pending until user installs them;
+ *   runtime `decideFallback` safely skips `{ exists: false }`).
+ * - Still enforces valid hikooId format, self-exclusion, deduplication, <= 8 cap,
+ *   and secretary `dispatchOnly` rejection for locally-installed incompatible identities.
+ */
+export function validateMemberFallbackIdentities(
+  ids: readonly string[] | undefined,
+  primaryIdentityId: string | undefined,
+  _knownIdentityIds?: ReadonlySet<string>,
+  disallowedIdentityIds?: ReadonlySet<string>,
+): FallbackChainValidationResult {
+  if (!Array.isArray(ids) || ids.length === 0) return { ok: true, ids: [] };
+  const primary = primaryIdentityId?.trim() ?? "";
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+
+  for (const raw of ids) {
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (!id) continue;
+    if (!isValidHikooId(id)) {
+      return { ok: false, code: "FALLBACK_INVALID_ID", identityId: id };
+    }
+    if (primary && id === primary) {
+      return { ok: false, code: "FALLBACK_SELF_IDENTITY", identityId: id };
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (disallowedIdentityIds?.has(id)) {
+      return { ok: false, code: "FALLBACK_DISPATCH_ONLY", identityId: id };
+    }
+    normalized.push(id);
+    if (normalized.length > MAX_FALLBACK_IDENTITIES) {
+      return { ok: false, code: "FALLBACK_LIMIT_EXCEEDED" };
+    }
+  }
+  return { ok: true, ids: normalized };
+}
+
+export function formatFallbackHoursCompact(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return "0h";
+  const rounded = Math.round(hours * 100) / 100;
+  if (rounded <= 0) return `${Number(hours.toPrecision(2))}h`;
+  return `${rounded}h`;
+}
+
+export interface FallbackWaitFormatOptions {
+  thresholdHours?: number;
+  exceedsThreshold?: boolean;
+}
+
+function formatHoursAndMinutes(totalMinutes: number, locale: "zh-CN" | "en"): string {
+  const safeMins = Math.max(1, totalMinutes);
+  if (safeMins < 60) {
+    return locale === "en" ? `~${safeMins}m` : `约 ${safeMins} 分钟`;
+  }
+  const hours = Math.floor(safeMins / 60);
+  const mins = safeMins % 60;
+  if (mins === 0) {
+    return locale === "en" ? `~${hours}h` : `约 ${hours}h`;
+  }
+  return locale === "en" ? `~${hours}h ${mins}m` : `约 ${hours}h ${mins}m`;
+}
+
+export function formatFallbackWaitHours(
+  waitHours: number | null,
+  locale: "zh-CN" | "en" = "zh-CN",
+  options?: FallbackWaitFormatOptions,
+): string {
+  if (waitHours === null || !Number.isFinite(waitHours)) {
+    return locale === "en" ? "long-term limit" : "长期受限";
+  }
+  const hasThreshold =
+    options?.thresholdHours !== undefined && Number.isFinite(options.thresholdHours) && options.thresholdHours >= 0;
+  const thresholdHours = hasThreshold ? options!.thresholdHours! : 0;
+  const thresholdText = hasThreshold ? formatFallbackHoursCompact(thresholdHours) : "";
+  const effectiveThreshold = hasThreshold ? Math.max(thresholdHours, Number.parseFloat(thresholdText) || 0) : 0;
+  const exceeds = Boolean(hasThreshold && options?.exceedsThreshold);
+
+  if (waitHours < 1 / 60) {
+    if (exceeds && effectiveThreshold > 0) return `> ${thresholdText}`;
+    return locale === "en" ? "< 1m" : "不足 1 分钟";
+  }
+  if (waitHours < 1) {
+    const mins = Math.max(1, Math.min(59, Math.round(waitHours * 60)));
+    if (exceeds && mins / 60 <= effectiveThreshold) {
+      const ceilMins = Math.ceil(waitHours * 60);
+      if (ceilMins / 60 > effectiveThreshold) {
+        return formatHoursAndMinutes(ceilMins, locale);
+      }
+      return `> ${thresholdText}`;
+    }
+    return locale === "en" ? `~${mins}m` : `约 ${mins} 分钟`;
+  }
+
+  const rounded1 = Math.round(waitHours * 10) / 10;
+  if (exceeds) {
+    if (rounded1 > effectiveThreshold) {
+      const compact = `${Number.isInteger(rounded1) ? rounded1 : rounded1.toFixed(1)}h`;
+      return locale === "en" ? `~${compact}` : `约 ${compact}`;
+    }
+    const ceilMins = Math.ceil(waitHours * 60);
+    if (ceilMins / 60 > effectiveThreshold) {
+      return formatHoursAndMinutes(ceilMins, locale);
+    }
+    return `> ${thresholdText}`;
+  }
+
+  if (hasThreshold && !options?.exceedsThreshold && waitHours < thresholdHours && rounded1 >= thresholdHours) {
+    const floorMins = Math.floor(waitHours * 60);
+    if (floorMins > 0 && floorMins / 60 < thresholdHours) {
+      return formatHoursAndMinutes(floorMins, locale);
+    }
+  }
+  const compact = `${Number.isInteger(rounded1) ? rounded1 : rounded1.toFixed(1)}h`;
+  return locale === "en" ? `~${compact}` : `约 ${compact}`;
+}
+
+export function isActiveFallbackCandidate(
+  candidateId: string,
+  seat: { identityRef?: string; fallbackOrigin?: FallbackOriginRef },
+): boolean {
+  if (!seat.fallbackOrigin) return false;
+  const ref = seat.identityRef?.trim() ?? "";
+  if (!ref.startsWith("identity:")) return false;
+  const currentId = ref.slice("identity:".length).trim();
+  return Boolean(currentId && candidateId.trim() === currentId);
+}
+
+export interface FallbackActionGuardResult {
+  disabled: boolean;
+  reason: "group_inactive" | "member_busy" | null;
+}
+
+export function getFallbackActionGuard(opts: {
+  groupActive: boolean;
+  memberBusy: boolean;
+}): FallbackActionGuardResult {
+  if (!opts.groupActive) return { disabled: true, reason: "group_inactive" };
+  if (opts.memberBusy) return { disabled: true, reason: "member_busy" };
+  return { disabled: false, reason: null };
+}
+
+export interface ReconcileMemberDraftLike {
+  key: string;
+  id: string;
+  name: string;
+  overrideName?: string;
+  overrideAvatar?: string;
+  identityRef: string;
+  fallbackIdentities: string[];
+  fallbackOrigin?: FallbackOriginRef;
+  role: string;
+  instructions: string;
+  tools: readonly unknown[];
+  cwd: string;
+  disabled?: boolean;
+}
+
+function sameOriginRef(a?: FallbackOriginRef, b?: FallbackOriginRef): boolean {
+  return (a?.identity ?? "") === (b?.identity ?? "") && (a?.harness ?? "") === (b?.harness ?? "");
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameTools(a: readonly unknown[], b: readonly unknown[]): boolean {
+  if (a.length !== b.length) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function findMemberIndexByKeyOrId<T extends { key: string; id: string }>(
+  members: readonly T[],
+  key: string,
+  stableId: string,
+): number {
+  const byKey = members.findIndex((m) => m.key === key);
+  if (byKey >= 0) return byKey;
+  const trimmedId = stableId.trim();
+  if (!trimmedId) return -1;
+  return members.findIndex((m) => m.id.trim() === trimmedId);
+}
+
+export function memberDraftContentSignature(member: ReconcileMemberDraftLike): string {
+  return JSON.stringify({
+    id: member.id,
+    name: member.name,
+    overrideName: member.overrideName ?? "",
+    overrideAvatar: member.overrideAvatar ?? "",
+    identityRef: member.identityRef,
+    fallbackIdentities: member.fallbackIdentities,
+    fallbackOrigin: member.fallbackOrigin ?? null,
+    role: member.role,
+    instructions: member.instructions,
+    tools: member.tools,
+    cwd: member.cwd,
+    disabled: Boolean(member.disabled),
+  });
+}
+
+export type MemberModalReconcileResult<T extends ReconcileMemberDraftLike> =
+  | { status: "missing" }
+  | { status: "fallback-same-binding"; live: T }
+  | { status: "conflict"; live: T; conflictingFields: string[] }
+  | { status: "ok"; nextMembers: T[]; merged: T; matchedKey: string };
+
+/**
+ * Reconciles a member-edit modal draft against the latest `members` list.
+ * Matches by transient `key` first and falls back to the stable original `initial.id`
+ * (preventing silent edit loss when background updates regenerate draft keys).
+ * Cleanly merges non-overlapping server updates (e.g. automatic fallback updating
+ * `identityRef` + `fallbackOrigin` while the user edits other fields) and flags
+ * conflicting field edits unless `forceOverwriteConflicts` is explicitly confirmed.
+ */
+export function reconcileMemberModalEdit<T extends ReconcileMemberDraftLike>(
+  members: readonly T[],
+  initial: T,
+  draft: T,
+  options?: { forceOverwriteConflicts?: boolean },
+): MemberModalReconcileResult<T> {
+  const idx = findMemberIndexByKeyOrId(members, initial.key, initial.id);
+  if (idx < 0) return { status: "missing" };
+
+  const live = members[idx];
+  const force = options?.forceOverwriteConflicts === true;
+  const conflictingFields: string[] = [];
+
+  const userIdentityChanged =
+    draft.identityRef !== initial.identityRef || !sameOriginRef(draft.fallbackOrigin, initial.fallbackOrigin);
+  // Backend groups.update preserves old.fallbackOrigin whenever binding matches live (sameBinding),
+  // so selecting the currently active fallback identity cannot clear fallbackOrigin via modal save.
+  if (
+    userIdentityChanged &&
+    draft.identityRef === live.identityRef &&
+    Boolean(live.fallbackOrigin) &&
+    !draft.fallbackOrigin
+  ) {
+    return { status: "fallback-same-binding", live };
+  }
+  const serverIdentityChanged =
+    live.identityRef !== initial.identityRef || !sameOriginRef(live.fallbackOrigin, initial.fallbackOrigin);
+
+  let nextIdentityRef = live.identityRef;
+  let nextFallbackOrigin = live.fallbackOrigin ? { ...live.fallbackOrigin } : undefined;
+  if (userIdentityChanged && serverIdentityChanged) {
+    const sameTarget =
+      draft.identityRef === live.identityRef && sameOriginRef(draft.fallbackOrigin, live.fallbackOrigin);
+    if (!sameTarget) conflictingFields.push("identityRef");
+    if (sameTarget || force) {
+      nextIdentityRef = draft.identityRef;
+      nextFallbackOrigin = draft.fallbackOrigin ? { ...draft.fallbackOrigin } : undefined;
+    }
+  } else if (userIdentityChanged) {
+    nextIdentityRef = draft.identityRef;
+    nextFallbackOrigin = draft.fallbackOrigin ? { ...draft.fallbackOrigin } : undefined;
+  }
+
+  const pickField = <V>(
+    field: string,
+    initVal: V,
+    draftVal: V,
+    liveVal: V,
+    isEq: (a: V, b: V) => boolean,
+    ignoreServerChange = false,
+  ): V => {
+    const uChanged = !isEq(draftVal, initVal);
+    const sChanged = !ignoreServerChange && !isEq(liveVal, initVal);
+    if (uChanged && sChanged && !isEq(draftVal, liveVal)) {
+      conflictingFields.push(field);
+      return force ? draftVal : liveVal;
+    }
+    if (uChanged) return draftVal;
+    return liveVal;
+  };
+
+  const strEq = (a: string, b: string) => a === b;
+  const boolEq = (a: boolean, b: boolean) => a === b;
+  const syntheticOverrideFromSwap =
+    serverIdentityChanged && !(initial.overrideName ?? "") && (live.overrideName ?? "") === initial.name;
+
+  const merged = {
+    ...live,
+    key: live.key,
+    id: pickField("id", initial.id, draft.id, live.id, strEq),
+    name: pickField("name", initial.name, draft.name, live.name, strEq),
+    overrideName: pickField(
+      "overrideName",
+      initial.overrideName ?? "",
+      draft.overrideName ?? "",
+      live.overrideName ?? "",
+      strEq,
+      syntheticOverrideFromSwap,
+    ),
+    overrideAvatar: pickField(
+      "overrideAvatar",
+      initial.overrideAvatar ?? "",
+      draft.overrideAvatar ?? "",
+      live.overrideAvatar ?? "",
+      strEq,
+    ),
+    identityRef: nextIdentityRef,
+    fallbackIdentities: [
+      ...pickField(
+        "fallbackIdentities",
+        initial.fallbackIdentities,
+        draft.fallbackIdentities,
+        live.fallbackIdentities,
+        sameStringArray,
+      ),
+    ],
+    role: pickField("role", initial.role, draft.role, live.role, strEq),
+    instructions: pickField("instructions", initial.instructions, draft.instructions, live.instructions, strEq),
+    tools: [...pickField("tools", initial.tools, draft.tools, live.tools, sameTools)],
+    cwd: pickField("cwd", initial.cwd, draft.cwd, live.cwd, strEq),
+    disabled: pickField("disabled", Boolean(initial.disabled), Boolean(draft.disabled), Boolean(live.disabled), boolEq),
+  } as T;
+
+  if (nextFallbackOrigin) {
+    merged.fallbackOrigin = nextFallbackOrigin;
+  } else {
+    delete merged.fallbackOrigin;
+  }
+
+  if (conflictingFields.length > 0 && !force) {
+    return { status: "conflict", live, conflictingFields };
+  }
+
+  return {
+    status: "ok",
+    nextMembers: members.map((m, i) => (i === idx ? merged : m)),
+    merged,
+    matchedKey: live.key,
+  };
+}
+
+export interface ChatFallbackAlertItem {
+  memberId: string;
+  memberName: string;
+  kind: "decision" | "recovered";
+  status: FallbackStatusSnapshot;
+  memberBusy: boolean;
+}
+
+export function fallbackOriginDisplayLabel(status?: FallbackStatusSnapshot): string {
+  if (!status) return "";
+  if (status.originLabel?.trim()) return status.originLabel.trim();
+  if (!status.origin) return "";
+  return status.origin.identity || status.origin.harness || "";
+}
+
+/**
+ * Collects active (non-disabled) group members that require an inline group-chat
+ * quota exhaustion decision card or a lightweight origin-recovered restore prompt.
+ */
+export function collectChatFallbackAlerts(
+  members: readonly {
+    id: string;
+    name: string;
+    overrideName?: string;
+    identity?: string;
+    harness?: string;
+    disabled?: boolean;
+  }[],
+  statuses: ReadonlyMap<string, { status: { state: string }; fallback?: FallbackStatusSnapshot }>,
+  identities?: readonly IdentityOption[],
+): ChatFallbackAlertItem[] {
+  const decisionAlerts: ChatFallbackAlertItem[] = [];
+  const recoveredAlerts: ChatFallbackAlertItem[] = [];
+
+  for (const member of members) {
+    if (member.disabled === true) continue;
+    const live = statuses.get(member.id);
+    const fb = live?.fallback;
+    if (!fb) continue;
+    const memberName = memberDisplayName(member, identities) || member.id;
+    const state = live?.status.state ?? "stopped";
+    const memberBusy = state === "running" || state === "starting";
+
+    if (fb.decision) {
+      decisionAlerts.push({
+        memberId: member.id,
+        memberName,
+        kind: "decision",
+        status: fb,
+        memberBusy,
+      });
+    }
+    if (fb.active && fb.originRecovered) {
+      recoveredAlerts.push({
+        memberId: member.id,
+        memberName,
+        kind: "recovered",
+        status: fb,
+        memberBusy,
+      });
+    }
+  }
+
+  return [...decisionAlerts, ...recoveredAlerts];
+}

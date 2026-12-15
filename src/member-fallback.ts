@@ -1,0 +1,175 @@
+import { failedPrecondition, isVortexError, notFound, type CoreIdentityRef } from '@hikoo-core/ai-law-contracts';
+import { readCatalog } from '@hikoo-core/ai-scroll-spec';
+import type { KeyedSerialQueue } from '@hikoo-core/ai-tide-core';
+import type { DeliveryQueue } from './delivery.js';
+import { fallbackWaitNotice, memberFallbackStatus, unavailableFallbackBindings } from './fallback.js';
+import { bucketedTargetsFromAdapters, quotaBucketLabel, type GatewayQuota } from './quota.js';
+import { memberDisplayName, memberRef, resolveMemberIdentityName } from './rules.js';
+import type { ProjectGroup, ProjectGroupMember } from './store.js';
+
+type Target = { workspaceId: string; memberId: string; identityId?: string };
+export type FallbackTrigger = 'start' | 'queued';
+type Change = { kind: 'switch' | 'stop' | 'notice'; member: ProjectGroupMember; message: string; startIfStopped?: boolean };
+
+export class MemberFallback {
+  private scanning?: Promise<void>;
+  private scanAgain = false;
+  private closed = false;
+
+  constructor(private readonly delivery: DeliveryQueue, private readonly quota: GatewayQuota, private readonly queue: KeyedSerialQueue) {}
+
+  close() { this.closed = true; }
+
+  private log(error: unknown, workspaceId?: string) {
+    this.delivery.logger.error('Could not update a project member identity fallback.', { workspaceId, message: String(error) });
+  }
+
+  quotaChanged() {
+    this.scanAgain = true;
+    if (this.scanning || this.closed) return;
+    this.scanning = this.scanWorkspaces().catch(error => this.log(error)).finally(() => {
+      this.scanning = undefined;
+      if (this.scanAgain && !this.closed) this.quotaChanged();
+    });
+  }
+
+  private async scanWorkspaces() {
+    const { store } = this.delivery;
+    while (this.scanAgain && !this.closed) {
+      this.scanAgain = false;
+      const { resources } = await readCatalog(store.home, ['workspace']);
+      for (const { id } of resources) {
+        if (this.closed) return;
+        await this.reconcile(id);
+      }
+    }
+  }
+
+  private async context() {
+    const { store, members } = this.delivery;
+    const [catalog, adapters, unavailable] = await Promise.all([
+      readCatalog(store.home), members.adapters(), unavailableFallbackBindings(store.host),
+    ]);
+    return { catalog, adapterTargets: new Set(adapters.map(adapter => adapter.targetId)), unavailable,
+      bucketedTargets: bucketedTargetsFromAdapters(adapters) };
+  }
+
+  reconcile(workspaceId: string, memberId?: string, trigger?: FallbackTrigger) {
+    return this.queue.run('group-settings:' + workspaceId, async () => {
+      const { store } = this.delivery;
+      if (this.closed || store.isDeleting(workspaceId)) return;
+      const project = await store.workspaceGroup(workspaceId);
+      if (!project || (project.group.lifecycle ?? 'active') !== 'active') return;
+      const targets = project.group.members.filter(member => !member.disabled && (!memberId || member.id === memberId)
+        && (member.fallbackIdentities?.length || member.fallbackOrigin));
+      if (!targets.length) return;
+      const context = await this.context();
+      let stopped = false;
+      for (const member of targets) {
+        if (this.closed) return;
+        const result = await this.change({ workspaceId, memberId: member.id }, 'auto', context, undefined, trigger).catch(error => {
+          if (!isVortexError(error) || error.code !== 'BUSY') this.log(error, workspaceId);
+        });
+        if (result?.kind === 'stop') stopped = true;
+      }
+      return stopped;
+    }).catch(error => this.log(error, workspaceId));
+  }
+
+  act(input: Target, action: 'apply' | 'restore', authorize?: (group: ProjectGroup) => void | Promise<void>) {
+    return this.queue.run('group-settings:' + input.workspaceId, async () => {
+      const result = await this.change(input, action, await this.context(), authorize);
+      return result && { memberId: input.memberId, member: result.member };
+    });
+  }
+
+  private async change({ workspaceId, memberId, identityId }: Target, action: 'apply' | 'restore' | 'auto',
+    { catalog, adapterTargets, unavailable, bucketedTargets }: Awaited<ReturnType<MemberFallback['context']>>,
+    authorize?: (group: ProjectGroup) => void | Promise<void>, trigger?: FallbackTrigger) {
+    const { store, members } = this.delivery;
+    let change: Change | undefined;
+    let alreadyStopped = false;
+    let sessionId: string | undefined;
+    const saved = await store.updateGroup(workspaceId, group => ({
+      ...group, members: group.members.map(member => member.id === memberId ? change!.member : member),
+    }), undefined, {
+      fallbackTransitionMemberId: memberId,
+      when: async project => {
+        const { group } = project;
+        await authorize?.(group);
+        const member = group.members.find(row => row.id === memberId);
+        if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+        if (member.disabled || (group.lifecycle ?? 'active') !== 'active') {
+          if (action === 'auto') return false;
+          throw failedPrecondition('请先启用成员并恢复项目组。', { code: 'FALLBACK_MEMBER_INACTIVE', memberId });
+        }
+        const [state] = await members.liveStatuses(project, [member]);
+        const session = state.session ?? (members.isChanging(workspaceId, memberId)
+          ? await members.find(workspaceId, memberId, undefined, project.root) : undefined);
+        sessionId = session?.id;
+        const status = memberFallbackStatus(group, member, catalog, adapterTargets, unavailable, this.quota, state.session, bucketedTargets);
+        const name = memberDisplayName(member, resolveMemberIdentityName(member, catalog.resources));
+        if (action === 'restore') {
+          if (!status?.origin || !status.originRecovered)
+            throw failedPrecondition('原身份尚未恢复可用。', { code: 'FALLBACK_ORIGIN_UNAVAILABLE', memberId });
+          change = { kind: 'switch', member: withBinding(member, status.origin),
+            startIfStopped: member.fallbackRun?.stopped, message: `${name} 已切回原身份 ${status.originLabel}。` };
+          return true;
+        }
+        const decision = status?.decision;
+        const bucket = status?.currentBucket;
+        if (action === 'apply' && (decision?.decision !== 'fallback' || (identityId && identityId !== decision.recommendedFallback))) {
+          throw failedPrecondition('额度或备选身份状态已变化，请刷新后重试。', { code: 'FALLBACK_RECOMMENDATION_CHANGED', memberId });
+        }
+        const startStopped = trigger === 'start' || (trigger === 'queued' && member.fallbackRun?.stopped === true);
+        const auto = decision?.mode === 'auto' && Boolean(member.fallbackIdentities?.length || member.fallbackOrigin) &&
+          (sessionId || state.status.state === 'error' || startStopped);
+        if (decision?.decision === 'fallback' && (action === 'apply' || auto)) {
+          const { recommendedFallback: identity } = decision;
+          const origin = member.fallbackOrigin ?? memberRef(member);
+          change = { kind: 'switch', startIfStopped: true, member: {
+            ...withBinding(member, { identity }), fallbackOrigin: origin,
+            fallbackRun: { tried: [...(member.fallbackRun?.tried ?? []), identity],
+              ...(member.fallbackRun?.recoveryNotified && { recoveryNotified: true }) },
+          }, message: `${name} ${fallbackWaitNotice(decision, bucket)}，已切换至备选身份 ${status?.recommendedLabel ?? identity} 续跑。` };
+        } else if (decision?.decision === 'none_available' && auto) {
+          if (member.fallbackRun?.stopped && !sessionId) { alreadyStopped = true; return false; }
+          const quota = bucket ? `${quotaBucketLabel(bucket)} 模型额度` : '额度';
+          change = { kind: 'stop', member: { ...member, fallbackRun: { ...member.fallbackRun, tried: [], stopped: true } },
+            message: `${name} ${quota}耗尽，暂无可用备选身份，已暂停运行。待额度恢复后可继续处理排队消息。` };
+        } else if (startStopped && member.fallbackRun?.stopped && !decision && group.fallback?.mode === 'auto') {
+          change = { kind: 'switch', startIfStopped: true, member: {
+            ...member, fallbackRun: { ...member.fallbackRun, stopped: undefined },
+          }, message: `${name} 当前身份额度已恢复，继续处理排队消息。` };
+        } else if (status?.originRecovered && !member.fallbackRun?.recoveryNotified) {
+          change = { kind: 'notice', member: { ...member, fallbackRun: { tried: [], ...member.fallbackRun, recoveryNotified: true } },
+            message: `${name} 的原身份 ${status.originLabel} 已恢复，可切回原身份。` };
+        }
+        return Boolean(change);
+      },
+      stageBindings: async (project, group) => {
+        if (change!.kind === 'notice') return () => undefined;
+        const { rollback } = await members.stageBindingChanges(project, group, catalog, { memberId, sessionId });
+        return rollback;
+      },
+    });
+    if (!change) return alreadyStopped ? { kind: 'stop' as const } : undefined;
+    if (change.kind === 'switch') {
+      await members.rebind(workspaceId, memberId, { startIfStopped: change.startIfStopped });
+      this.delivery.kick(workspaceId, memberId);
+    } else if (change.kind === 'stop') {
+      await this.delivery.stop({ workspaceId, memberId }, { quotaFallback: true });
+    }
+    if (!this.closed && !store.isDeleting(workspaceId)) {
+      await store.queue.run(workspaceId, async () => {
+        const project = await store.workspaceGroup(workspaceId);
+        if (project) await store.appendSystemNotice(project, change!.message);
+      });
+    }
+    return { kind: change.kind, member: saved.group.members.find(row => row.id === memberId) };
+  }
+}
+
+function withBinding(member: ProjectGroupMember, ref: CoreIdentityRef): ProjectGroupMember {
+  return { ...member, identity: ref.identity, harness: ref.harness, fallbackOrigin: undefined, fallbackRun: undefined };
+}

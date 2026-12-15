@@ -1,0 +1,552 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  Button,
+  ConfigSectionCard,
+  DetailBar,
+  EmptyState,
+  Field,
+  ListDetailLayout,
+  Notice,
+  PaperSegmented,
+  SaveBoundaryPill,
+  Select,
+  StatusBadge,
+  formatVortexError,
+  usePaperToast,
+  useUiBridge,
+  useUiLocale,
+  useViewportTier,
+  type ListDetailMode,
+  type PaperSegmentedOption,
+  type SelectOptionItem,
+  type StatusTone,
+} from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
+import {
+  formatCompactRelativeTime,
+  type HistorianConfigStateResponse,
+  type HistorianJobSnapshot,
+  type HistorianJobState,
+  type HistorianJobSummary,
+  type HistorianSourceKind,
+  type KnowledgeEntryDetail,
+  type KnowledgeTier,
+  type KnowledgeWriteMode,
+} from "./types.js";
+
+function jobStateMeta(state: HistorianJobState): { label: string; tone: StatusTone } {
+  if (state === "running") return { label: t("written.historian.jobState.running", "提炼中"), tone: "working" };
+  if (state === "ready") return { label: t("written.historian.jobState.ready", "草稿待审"), tone: "ok" };
+  if (state === "failed") return { label: t("written.historian.jobState.failed", "失败"), tone: "error" };
+  return { label: t("written.historian.jobState.cancelled", "已取消"), tone: "idle" };
+}
+
+function sourceKindLabel(kind?: HistorianSourceKind): string {
+  if (kind === "echoes") return t("written.historian.sourceKind.echoes", "回响会话");
+  if (kind === "workspace") return t("written.historian.sourceKind.workspace", "项目组");
+  return t("written.historian.sourceKind.manual", "手动提炼");
+}
+
+function tierLabel(tier?: KnowledgeTier): string {
+  if (tier === "workspace") return t("written.historian.tier.workspace", "工作区纪要 (L3)");
+  if (tier === "repo") return t("written.historian.tier.repo", "仓库知识 (L2)");
+  return t("written.historian.tier.global", "全局知识库 (L1)");
+}
+
+interface TargetOption {
+  key: string;
+  tier: KnowledgeTier;
+  workspaceId?: string;
+  repoId?: string;
+  label: string;
+  pathPrefix: string;
+}
+
+export interface HistorianJobsTabProps {
+  jobs: readonly HistorianJobSummary[];
+  workspaceNames: Readonly<Record<string, string>>;
+  config: HistorianConfigStateResponse | null;
+  focusJobId?: string | null;
+  focusSeq?: number;
+  liveJobEvent?: Omit<HistorianJobSnapshot, "draft"> | null;
+  onRefreshJobs: () => void;
+  onOpenDistillDrawer: () => void;
+  onDraftSaved: (saved: KnowledgeEntryDetail) => void;
+  onStatus: (text: string, error?: boolean) => void;
+}
+
+export function HistorianJobsTab({
+  jobs,
+  workspaceNames,
+  config,
+  focusJobId,
+  focusSeq = 0,
+  liveJobEvent,
+  onRefreshJobs,
+  onOpenDistillDrawer,
+  onDraftSaved,
+  onStatus,
+}: HistorianJobsTabProps) {
+  const bridge = useUiBridge();
+  const toast = usePaperToast();
+  const locale = useUiLocale();
+  const tier = useViewportTier();
+  const fieldId = useId();
+
+  const [selectedJobId, setSelectedJobId] = useState<string>("");
+  const selectedJobIdRef = useRef(selectedJobId);
+  selectedJobIdRef.current = selectedJobId;
+  const snapshotSeqRef = useRef(0);
+  const [snapshot, setSnapshot] = useState<HistorianJobSnapshot | null>(null);
+  const [loadingSnapshot, setLoadingSnapshot] = useState(false);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [desktopMode, setDesktopMode] = useState<ListDetailMode>("split");
+  const [mobileView, setMobileView] = useState<"list" | "detail">("list");
+
+  const [targetKey, setTargetKey] = useState("global::");
+  const [relativePath, setRelativePath] = useState("");
+  const [writeMode, setWriteMode] = useState<KnowledgeWriteMode>("create");
+  const [draftContent, setDraftContent] = useState("");
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const loadSnapshot = useCallback(
+    async (jobId: string) => {
+      if (!bridge || !jobId) return;
+      const seq = ++snapshotSeqRef.current;
+      setLoadingSnapshot(true);
+      setSaveError(null);
+      try {
+        const next = await bridge.invoke<HistorianJobSnapshot>("historian.jobs.get", { jobId });
+        if (seq !== snapshotSeqRef.current || selectedJobIdRef.current !== jobId) return;
+        setSnapshot(next);
+        const wsId = next.workspaceId ?? "";
+        const repoId = next.repoId ?? "";
+        const initTier = next.targetTier ?? "global";
+        setTargetKey(`${initTier}:${initTier === "global" ? "" : wsId}:${initTier === "repo" ? repoId : ""}`);
+        if (next.draft) {
+          setRelativePath(next.draft.suggestedFileName || "historian.md");
+          setDraftContent(next.draft.markdown);
+        }
+      } catch (err) {
+        if (seq === snapshotSeqRef.current && selectedJobIdRef.current === jobId) {
+          onStatus(formatVortexError(err), true);
+        }
+      } finally {
+        if (seq === snapshotSeqRef.current) setLoadingSnapshot(false);
+      }
+    },
+    [bridge, onStatus],
+  );
+
+  useEffect(() => {
+    if (!focusSeq || !focusJobId) return;
+    selectedJobIdRef.current = focusJobId;
+    setSelectedJobId(focusJobId);
+    if (tier === "mobile") setMobileView("detail");
+    void loadSnapshot(focusJobId);
+  }, [focusJobId, focusSeq, loadSnapshot, tier]);
+
+  useEffect(() => {
+    if (!selectedJobId && !selectedJobIdRef.current && !(focusSeq && focusJobId) && jobs.length > 0) {
+      selectedJobIdRef.current = jobs[0].jobId;
+      setSelectedJobId(jobs[0].jobId);
+      void loadSnapshot(jobs[0].jobId);
+    }
+  }, [focusJobId, focusSeq, jobs, loadSnapshot, selectedJobId]);
+
+  useEffect(() => {
+    if (!liveJobEvent || !selectedJobId || liveJobEvent.jobId !== selectedJobId) return;
+    if (liveJobEvent.state === "ready") {
+      void loadSnapshot(selectedJobId);
+    } else {
+      setSnapshot((prev) => (prev && prev.jobId === liveJobEvent.jobId ? { ...prev, ...liveJobEvent } : { ...liveJobEvent }));
+    }
+  }, [liveJobEvent, loadSnapshot, selectedJobId]);
+
+  const targetOptions = useMemo<TargetOption[]>(() => {
+    const out: TargetOption[] = [
+      {
+        key: "global::",
+        tier: "global",
+        label: t("written.historian.tier.global", "全局知识库 (L1)"),
+        pathPrefix: "~/.hikoo/knowledge",
+      },
+    ];
+    for (const ws of config?.workspaces ?? []) {
+      if (ws.rootMissing) continue;
+      out.push({
+        key: `workspace:${ws.workspaceId}:`,
+        tier: "workspace",
+        workspaceId: ws.workspaceId,
+        label: `${t("written.historian.tier.workspace", "工作区纪要 (L3)")} · ${ws.name}`,
+        pathPrefix: `${ws.name}/.hikoo/chronicle`,
+      });
+      const customRel = ws.effective.config.repoDocsRelPath?.trim();
+      for (const repo of ws.repos) {
+        out.push({
+          key: `repo:${ws.workspaceId}:${repo.id}`,
+          tier: "repo",
+          workspaceId: ws.workspaceId,
+          repoId: repo.id,
+          label: `${t("written.historian.tier.repo", "仓库知识 (L2)")} · ${ws.name}/${repo.id}`,
+          pathPrefix: customRel ? `${repo.id}/${customRel}` : `${ws.name}/.hikoo/repo-knowledge/${repo.id}`,
+        });
+      }
+    }
+    return out;
+  }, [config?.workspaces, locale]);
+
+  const targetSelectOptions = useMemo<SelectOptionItem[]>(
+    () =>
+      targetOptions.map((opt) => ({
+        value: opt.key,
+        label: opt.label,
+        description: opt.pathPrefix,
+      })),
+    [targetOptions],
+  );
+
+  const selectedTarget = useMemo(
+    () => targetOptions.find((opt) => opt.key === targetKey) ?? null,
+    [targetKey, targetOptions],
+  );
+  const snapshotMatchesSelection = Boolean(snapshot && snapshot.jobId === selectedJobId);
+  const targetInvalid = Boolean(snapshotMatchesSelection && snapshot?.state === "ready" && snapshot.draft && !selectedTarget);
+  const canSaveDraft = Boolean(
+    snapshotMatchesSelection &&
+      !loadingSnapshot &&
+      snapshot?.state === "ready" &&
+      snapshot.draft &&
+      selectedTarget &&
+      relativePath.trim(),
+  );
+
+  const writeModeOptions = useMemo<PaperSegmentedOption<KnowledgeWriteMode>[]>(
+    () => [
+      { value: "create", label: t("written.historian.writeMode.create", "新建（防覆盖）") },
+      { value: "overwrite", label: t("written.historian.writeMode.overwrite", "覆盖已有") },
+      { value: "append", label: t("written.historian.writeMode.append", "追加末尾") },
+    ],
+    [locale],
+  );
+
+  const handleSelectJob = useCallback(
+    (jobId: string) => {
+      selectedJobIdRef.current = jobId;
+      setSelectedJobId(jobId);
+      if (tier === "mobile") setMobileView("detail");
+      void loadSnapshot(jobId);
+    },
+    [loadSnapshot, tier],
+  );
+
+  const handleCancelJob = useCallback(
+    async (jobId: string) => {
+      if (!bridge || cancellingId) return;
+      setCancellingId(jobId);
+      try {
+        const res = await bridge.invoke<HistorianJobSnapshot>("historian.jobs.cancel", { jobId });
+        if (selectedJobIdRef.current === jobId) setSnapshot(res);
+        onStatus(t("written.historian.cancelledJob", "已取消提炼任务。"));
+        onRefreshJobs();
+      } catch (err) {
+        onStatus(formatVortexError(err), true);
+      } finally {
+        setCancellingId(null);
+      }
+    },
+    [bridge, cancellingId, onRefreshJobs, onStatus],
+  );
+
+  const handleSaveDraft = useCallback(async () => {
+    if (!bridge || !snapshot || !selectedTarget || savingDraft || snapshot.jobId !== selectedJobIdRef.current) return;
+    const rawPath = relativePath.trim();
+    if (!rawPath) return;
+    const finalPath = /\.md$/i.test(rawPath) ? rawPath : `${rawPath}.md`;
+    setSavingDraft(true);
+    setSaveError(null);
+    try {
+      const saved = await bridge.invoke<KnowledgeEntryDetail>("historian.jobs.saveDraft", {
+        jobId: snapshot.jobId,
+        tier: selectedTarget.tier,
+        ...(selectedTarget.workspaceId ? { workspaceId: selectedTarget.workspaceId } : {}),
+        ...(selectedTarget.repoId ? { repoId: selectedTarget.repoId } : {}),
+        relativePath: finalPath,
+        content: draftContent,
+        mode: writeMode,
+      });
+      toast.push({
+        tone: "ok",
+        title: t("written.historian.savedDraftToast", "草稿已入库"),
+        text: saved.relativePath,
+        sound: "stamp",
+        action: {
+          label: t("written.historian.openInKnowledge", "去知识库查看 →"),
+          onClick: () => onDraftSaved(saved),
+        },
+      });
+      onStatus(`${t("written.historian.savedDraftToast", "草稿已入库")}：${saved.relativePath}`);
+    } catch (err) {
+      const msg = formatVortexError(err);
+      setSaveError(msg);
+      onStatus(msg, true);
+    } finally {
+      setSavingDraft(false);
+    }
+  }, [bridge, draftContent, onDraftSaved, onStatus, relativePath, savingDraft, selectedTarget, snapshot, toast, writeMode]);
+
+  const listPane =
+    jobs.length === 0 ? (
+      <div className="written-empty-center">
+        <EmptyState
+          inline
+          title={t("written.historian.jobsEmptyTitle", "暂无提炼任务")}
+          text={t("written.historian.jobsEmptyText", "来自「AI的回响」多选提炼、项目组结项归档与手动发起的提炼任务都会统一排队显示在此。")}
+          actions={
+            <Button size="small" variant="primary" onClick={onOpenDistillDrawer}>
+              {t("written.historian.distillAction", "+ 发起提炼")}
+            </Button>
+          }
+        />
+      </div>
+    ) : (
+      <div className="written-historian-list" role="listbox" aria-label={t("written.historian.jobsListAria", "忆庭提炼任务列表")}>
+        {jobs.map((job) => {
+          const active = job.jobId === selectedJobId;
+          const st = jobStateMeta(job.state);
+          const title = job.draftTitle || job.topic || `${sourceKindLabel(job.sourceKind)} · ${tierLabel(job.targetTier)}`;
+          const wsName = job.workspaceId ? workspaceNames[job.workspaceId] || job.workspaceId : "";
+          return (
+            <button
+              key={job.jobId}
+              type="button"
+              role="option"
+              aria-selected={active}
+              className={`written-historian-list-row${active ? " is-selected" : ""}`}
+              onClick={() => handleSelectJob(job.jobId)}
+            >
+              <div className="written-historian-row-top">
+                <span className="written-historian-row-title">{title}</span>
+                <StatusBadge tone={st.tone}>{st.label}</StatusBadge>
+              </div>
+              <div className="written-historian-row-badges">
+                <span className="sp-tag sp-tag--category">{sourceKindLabel(job.sourceKind)}</span>
+                {wsName && <span className="written-historian-row-sub">{wsName}</span>}
+                <span className="written-historian-row-sub">{formatCompactRelativeTime(job.startedAt)}</span>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    );
+
+  const activeState = snapshot ? jobStateMeta(snapshot.state) : null;
+
+  const detailPane = !snapshot || !snapshotMatchesSelection ? (
+    <div className="written-empty-center">
+      <EmptyState
+        center
+        title={
+          loadingSnapshot
+            ? t("written.action.refresh", "刷新")
+            : t("written.historian.jobsSelectTitle", "选择一条任务查看进度或审阅草稿")
+        }
+        text={t("written.historian.jobsSelectText", "进行中的任务支持实时进度查看与取消；就绪草稿可编辑 Markdown 并确认落盘层级与文件名。")}
+        actions={
+          <Button size="small" variant="primary" onClick={onOpenDistillDrawer}>
+            {t("written.historian.distillAction", "+ 发起提炼")}
+          </Button>
+        }
+      />
+    </div>
+  ) : (
+    <>
+      <DetailBar
+        className="written-detail-bar"
+        title={snapshot.draft?.title || snapshot.topic || `${sourceKindLabel(snapshot.sourceKind)} · ${tierLabel(snapshot.targetTier)}`}
+        subtitle={snapshot.workspaceId ? workspaceNames[snapshot.workspaceId] || snapshot.workspaceId : snapshot.jobId}
+        onBack={tier === "mobile" ? () => setMobileView("list") : undefined}
+        backLabel={t("written.historian.jobsListTitle", "提炼任务")}
+        meta={activeState ? <StatusBadge tone={activeState.tone}>{activeState.label}</StatusBadge> : undefined}
+        actions={
+          snapshot.state === "running" ? (
+            <Button
+              size="small"
+              variant="danger"
+              busy={cancellingId === snapshot.jobId}
+              onClick={() => void handleCancelJob(snapshot.jobId)}
+            >
+              {t("written.historian.cancelJob", "取消任务")}
+            </Button>
+          ) : snapshot.state === "ready" && snapshot.draft ? (
+            <Button
+              size="small"
+              variant="primary"
+              busy={savingDraft}
+              disabled={!canSaveDraft}
+              onClick={() => void handleSaveDraft()}
+            >
+              {t("written.historian.saveDraft", "保存入库")}
+            </Button>
+          ) : undefined
+        }
+      />
+      <div className="written-historian-detail-scroll">
+        <div className="written-historian-job-meta">
+          <span className="sp-tag sp-tag--category" title={sourceKindLabel(snapshot.sourceKind)}>
+            {sourceKindLabel(snapshot.sourceKind)}
+          </span>
+          <span className="sp-tag sp-tag--category" title={tierLabel(snapshot.targetTier)}>
+            {tierLabel(snapshot.targetTier)}
+          </span>
+          {snapshot.workspaceId && (
+            <span
+              className="sp-tag sp-tag--category"
+              title={workspaceNames[snapshot.workspaceId] || snapshot.workspaceId}
+            >
+              {workspaceNames[snapshot.workspaceId] || snapshot.workspaceId}
+            </span>
+          )}
+          {snapshot.repoId && (
+            <span className="sp-tag sp-tag--category" title={snapshot.repoId}>
+              {snapshot.repoId}
+            </span>
+          )}
+        </div>
+
+        {snapshot.state === "running" && (
+          <div className="sp-historian-progress" role="status">
+            <div className="sp-historian-progress-text">
+              <StatusBadge tone="working">{t("written.historian.jobState.running", "提炼中")}</StatusBadge>
+              <span>
+                {snapshot.progress
+                  ? `${snapshot.progress.phase === "extracting" ? t("written.historian.phase.extracting", "提取证据") : t("written.historian.phase.synthesizing", "汇总草稿")} (${snapshot.progress.batchIndex}/${snapshot.progress.batchCount})`
+                  : t("written.historian.jobState.running", "提炼中")}
+              </span>
+            </div>
+            <Button
+              size="small"
+              variant="quiet"
+              busy={cancellingId === snapshot.jobId}
+              onClick={() => void handleCancelJob(snapshot.jobId)}
+            >
+              {t("written.historian.cancelJob", "取消任务")}
+            </Button>
+          </div>
+        )}
+
+        {snapshot.state === "failed" && (
+          <Notice tone="error" text={snapshot.error || t("written.historian.jobState.failed", "失败")} />
+        )}
+
+        {snapshot.state === "cancelled" && (
+          <Notice tone="info" text={t("written.historian.cancelledJob", "已取消提炼任务。")} />
+        )}
+
+        {snapshot.state === "ready" && snapshot.draft && (
+          <>
+            {saveError && <Notice tone="error" text={saveError} />}
+
+            <ConfigSectionCard
+              title={t("written.historian.draftTargetCard", "落盘层级与文件名")}
+              subtitle={t("written.historian.draftTargetSub", "确认目标知识层、相对路径（.md）与写入模式，保存前不会修改磁盘文件。")}
+              badge={<SaveBoundaryPill state="pending" />}
+            >
+              {targetInvalid && (
+                <Notice
+                  tone="warn"
+                  text={t("written.historian.targetInvalid", "原目标工作区或仓库已失效，请在下方重新选择落盘层级后再保存入库。")}
+                />
+              )}
+              <div className="written-historian-field-grid">
+                <Field label={t("written.historian.drawerTier", "预期落盘层级")}>
+                  <Select
+                    ariaLabel={t("written.historian.drawerTier", "预期落盘层级")}
+                    options={targetSelectOptions}
+                    value={selectedTarget ? selectedTarget.key : ""}
+                    placeholder={t("written.historian.targetSelectPh", "请选择落盘层级…")}
+                    onChange={setTargetKey}
+                  />
+                </Field>
+                <Field
+                  label="Markdown (.md)"
+                  htmlFor={`${fieldId}-path`}
+                  hint={selectedTarget ? `${selectedTarget.pathPrefix}/${relativePath.trim() || "..."}` : undefined}
+                >
+                  <input
+                    id={`${fieldId}-path`}
+                    className="sp-input sp-input--mono"
+                    value={relativePath}
+                    onChange={(e) => setRelativePath(e.target.value)}
+                  />
+                </Field>
+              </div>
+              <PaperSegmented
+                fullWidth
+                size="small"
+                overflow="wrap"
+                ariaLabel={t("written.historian.draftTargetCard", "落盘层级与文件名")}
+                options={writeModeOptions}
+                value={writeMode}
+                onChange={setWriteMode}
+              />
+            </ConfigSectionCard>
+
+            <ConfigSectionCard
+              title={t("written.historian.draftBodyCard", "草稿审阅与微调")}
+              subtitle={t("written.historian.draftBodySub", "可直接编辑 Markdown 正文与 frontmatter，再点击「保存入库」落盘。")}
+              footActions={
+                <Button
+                  size="small"
+                  variant="primary"
+                  busy={savingDraft}
+                  disabled={!canSaveDraft}
+                  onClick={() => void handleSaveDraft()}
+                >
+                  {t("written.historian.saveDraft", "保存入库")}
+                </Button>
+              }
+            >
+              <textarea
+                className="sp-textarea written-historian-draft-editor"
+                rows={16}
+                value={draftContent}
+                onChange={(e) => setDraftContent(e.target.value)}
+              />
+            </ConfigSectionCard>
+          </>
+        )}
+      </div>
+    </>
+  );
+
+  return (
+    <div className="written-historian-tab-body">
+      <ListDetailLayout
+        className="written-historian-instrument"
+        persistKey="written.historian.jobs"
+        listTitle={t("written.historian.jobsListTitle", "提炼任务")}
+        listCount={jobs.length}
+        resizable
+        splitShare={tier === "tablet" ? 40 : 32}
+        mode={desktopMode}
+        onModeChange={setDesktopMode}
+        mobileView={mobileView}
+        listActions={
+          <>
+            <Button size="small" variant="primary" onClick={onOpenDistillDrawer}>
+              {t("written.historian.distillAction", "+ 发起提炼")}
+            </Button>
+            <Button size="small" variant="quiet" onClick={onRefreshJobs}>
+              {t("written.action.refresh", "刷新")}
+            </Button>
+          </>
+        }
+        list={listPane}
+        detailSwapKey={selectedJobId || "empty"}
+        detail={detailPane}
+      />
+    </div>
+  );
+}

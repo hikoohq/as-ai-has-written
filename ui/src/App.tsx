@@ -1,0 +1,1814 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ConfirmDialog,
+  GuideTriggerButton,
+  HostMcpReloadBanner,
+  ProgressiveGuidePanel,
+  StatusBar,
+  SurfaceScopeProvider,
+  usePaperToast,
+  useProgressiveGuideState,
+  useUiBridge,
+  useUiEvent,
+  useUiLocale,
+  formatVortexError,
+  type GuideStep,
+} from "@hikoo-core/ai-weaver-ui/react";
+import {
+  CORE_QUOTA_CHANGED_EVENT,
+  isHistorianFeatureEnabled,
+  isValidHikooId,
+  type GatewayQuotaSnapshot,
+  type QuotaChangedEvent,
+  type QuotaListResult,
+  type ShellBookmarkPageId,
+} from "@hikoo-core/ai-law-contracts";
+import { t } from "./i18n.js";
+import { ChatWorkbenchPage } from "./ChatWorkbenchPage.js";
+import {
+  createCompletionUnreadTracker,
+  type CompletionUnreadSnapshot,
+  type CompletionUnreadTracker,
+} from "./completion-unread.js";
+import { compareGroupsByRuntime } from "./group-runtime-status.js";
+import { GroupsConfigPage } from "./GroupsConfigPage.js";
+import { HistorianPage, type HistorianFocusRequest } from "./HistorianPage.js";
+import { IdleAlertsBar } from "./IdleAlertsBar.js";
+import {
+  applySessionEventMetrics,
+  consumePendingSessionMetrics,
+  isLifecycleSessionEvent,
+  recordPendingSessionMetrics,
+  type DirectFailedEventPayload,
+  type HarnessSessionEventPayload,
+  type PendingSessionMetrics,
+} from "./live-context.js";
+import {
+  consumeOnboardingIntentDedupe,
+  isWrittenOneShotNavAction,
+  resolveBrowseTemplatesTarget,
+  stripOnboardingParamsFromHash,
+  type OnboardingIntentDedupeRecord,
+} from "./onboarding-nav.js";
+import { SecretaryPage } from "./SecretaryPage.js";
+import {
+  pickFallbackSecretaryId,
+  reconcileChatSecretarySelection,
+  resolveRemovedSecretaryIds,
+} from "./secretary-convergence.js";
+import { clearStatusIfMatching, type StatusBarSnapshot } from "./seat-resume-notice.js";
+import { msUntilNextMinute } from "./system-notice-pref.js";
+import { TemplatesPage } from "./TemplatesPage.js";
+import {
+  parseUsageRangeFromAction,
+  resolveNextUsageFocus,
+  UsageOverviewPage,
+  type UsageFocusRequest,
+  type UsageJumpDedupe,
+} from "./UsageOverviewPage.js";
+import {
+  formatTime,
+  isGroupArchived,
+  parseNavFromHash,
+  parseRelaySelection,
+  parseSectionFromHash,
+  relayListKey,
+  relaySelection,
+  secretaryListKey,
+  secretarySelection,
+  selectedSecretaryId as parseSecretaryId,
+  type CatalogResponse,
+  type GroupCreatePrefillRequest,
+  type HistorianJobSnapshot,
+  type IdleAlertItem,
+  type MainAppSection,
+  type MainSectionNavPayload,
+  type OnboardingBrowseTemplatesRequest,
+  type OnboardingCreateSecretaryRequest,
+  type SeatResumeRequest,
+  type SecretaryHandoffRequest,
+  type TemplateHandoffRequest,
+  type WorkspaceFilesSignal,
+  type WrittenChangedPayload,
+} from "./types.js";
+import { prefillChatDraft, prefillSecretaryDraft, readChatDraft } from "./composer-drafts.js";
+import { readChatScrollAnchor } from "./useChatScrollAnchor.js";
+import { useRestoreInputFocus } from "./useRestoreInputFocus.js";
+import {
+  mergeQuotaSnapshot,
+  mergeQuotaSnapshots,
+  QuickDeriveIdentityDialog,
+  WrittenIdentityContext,
+  type DerivedIdentityResult,
+  type QuotaSnapshotMap,
+  type ScanHarnessTrustedHandler,
+} from "./v21-widgets.js";
+import { formatDirectFailureToast } from "./written-errors.js";
+
+const CATALOG_OPENDATA_KINDS = new Set([
+  "workspace",
+  "identity",
+  "harness",
+  "combination",
+  "skill",
+  "mcp",
+  "gateway",
+  "user-tags",
+]);
+
+function stripResumeSeatFromHash(): void {
+  const raw = window.location.hash;
+  if (!raw) return;
+  const qIdx = raw.indexOf("?");
+  const prefix = qIdx >= 0 ? raw.slice(0, qIdx) : "";
+  const query = qIdx >= 0 ? raw.slice(qIdx + 1) : raw.replace(/^#/, "");
+  if (!query.includes("=")) return;
+  const params = new URLSearchParams(query);
+  if (params.get("tab") !== "resume-seat" && !params.has("intentId")) return;
+  const memberId = params.get("itemId");
+  params.delete("tab");
+  params.delete("itemId");
+  params.delete("intentId");
+  if (memberId && !params.has("memberId")) params.set("memberId", memberId);
+  if (!params.get("section")) params.set("section", "chat");
+  const nextQuery = params.toString();
+  const nextHash = prefix ? (nextQuery ? `${prefix}?${nextQuery}` : prefix) : nextQuery ? `#${nextQuery}` : "";
+  if (nextHash !== raw) {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+  }
+}
+
+function stripOnboardingHashParams(): void {
+  const raw = window.location.hash;
+  if (!raw) return;
+  const nextHash = stripOnboardingParamsFromHash(raw);
+  if (nextHash !== raw) {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+  }
+}
+
+function useLiveMinuteClock(active: boolean): Date {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    if (!active) return;
+    let timer: number | null = null;
+    const schedule = () => {
+      const current = Date.now();
+      setNow(new Date(current));
+      timer = window.setTimeout(schedule, msUntilNextMinute(current));
+    };
+    const onVis = () => {
+      if (timer !== null) { window.clearTimeout(timer); timer = null; }
+      if (document.visibilityState === "visible") schedule();
+    };
+    if (document.visibilityState === "visible") schedule();
+    document.addEventListener("visibilitychange", onVis);
+    return () => { if (timer !== null) window.clearTimeout(timer); document.removeEventListener("visibilitychange", onVis); };
+  }, [active]);
+  return now;
+}
+
+export function App() {
+  const historianEnabled = isHistorianFeatureEnabled();
+  const bridge = useUiBridge();
+  const locale = useUiLocale();
+  const toast = usePaperToast();
+  useRestoreInputFocus();
+
+  const [activeSection, setActiveSection] = useState<MainAppSection>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    if (initialNav.tab === "resume-seat" && initialNav.workspaceId && initialNav.itemId) return "chat";
+    if (initialNav.action === "new-secretary") return "secretary";
+    if (initialNav.action === "new-group") return "groups";
+    if (initialNav.action === "browse-templates") return "templates";
+    return parseSectionFromHash(window.location.hash);
+  });
+  const [mountedSections, setMountedSections] = useState<ReadonlySet<MainAppSection>>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    const initialSec: MainAppSection =
+      initialNav.tab === "resume-seat" && initialNav.workspaceId && initialNav.itemId
+        ? "chat"
+        : initialNav.action === "new-secretary"
+          ? "secretary"
+          : initialNav.action === "new-group"
+            ? "groups"
+            : initialNav.action === "browse-templates"
+              ? "templates"
+              : parseSectionFromHash(window.location.hash);
+    return new Set([initialSec]);
+  });
+  const [viewVisible, setViewVisible] = useState(true);
+  const [chatDetailVisible, setChatDetailVisible] = useState(true);
+  const [documentHidden, setDocumentHidden] = useState<boolean>(() =>
+    typeof document !== "undefined" ? Boolean(document.hidden) : false,
+  );
+  const liveNow = useLiveMinuteClock(viewVisible);
+  const [sectionEpoch, setSectionEpoch] = useState(0);
+  const [focusWorkspace, setFocusWorkspace] = useState<{ id: string; tab?: string; memberId?: string; seq: number } | null>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    return initialNav.section === "groups" && initialNav.workspaceId
+      ? { id: initialNav.workspaceId, tab: initialNav.tab, memberId: initialNav.memberId, seq: 1 }
+      : null;
+  });
+  const [focusSecretary, setFocusSecretary] = useState<{ id: string; seq: number } | null>(null);
+  const [focusSecretaryTab, setFocusSecretaryTab] = useState<{ tab: string; seq: number } | null>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    return initialNav.section === "secretary" && initialNav.tab ? { tab: initialNav.tab, seq: 1 } : null;
+  });
+  const [focusTemplatesTab, setFocusTemplatesTab] = useState<{ tab: string; seq: number } | null>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    if (initialNav.action === "browse-templates") {
+      const target = resolveBrowseTemplatesTarget(initialNav.tab);
+      return { tab: target.source === "cloudstone" ? "cloudstone" : "market", seq: 1 };
+    }
+    return initialNav.section === "templates" && initialNav.tab ? { tab: initialNav.tab, seq: 1 } : null;
+  });
+  const [focusHistorian, setFocusHistorian] = useState<HistorianFocusRequest | null>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    if (initialNav.section === "historian" && (initialNav.tab || initialNav.workspaceId || initialNav.itemId)) {
+      return {
+        tab: initialNav.tab,
+        workspaceId: initialNav.workspaceId,
+        itemId: initialNav.itemId,
+        seq: 1,
+      };
+    }
+    return null;
+  });
+  const [focusUsage, setFocusUsage] = useState<UsageFocusRequest | null>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    const range = parseUsageRangeFromAction(initialNav.action);
+    if (initialNav.section === "usage" && (initialNav.workspaceId || range)) {
+      return {
+        ...(initialNav.workspaceId ? { workspaceId: initialNav.workspaceId } : {}),
+        ...(range ? { range } : {}),
+        seq: 1,
+      };
+    }
+    return null;
+  });
+  const lastUsageJumpRef = useRef<UsageJumpDedupe | null>(null);
+  const [relayCreateRequest, setRelayCreateRequest] = useState<{ workspaceId?: string; seq: number } | null>(null);
+  const [secretaryHandoffRequest, setSecretaryHandoffRequest] = useState<SecretaryHandoffRequest | null>(null);
+  const [templateHandoffRequest, setTemplateHandoffRequest] = useState<TemplateHandoffRequest | null>(null);
+  const [groupCreatePrefill, setGroupCreatePrefill] = useState<GroupCreatePrefillRequest | null>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    if (initialNav.action !== "new-group") return null;
+    return {
+      seq: 1,
+      ...(initialNav.firstTask ? { firstTask: initialNav.firstTask } : {}),
+      ...(initialNav.cwd ? { rootPath: initialNav.cwd } : {}),
+    };
+  });
+  const [onboardingCreateSecretary, setOnboardingCreateSecretary] = useState<OnboardingCreateSecretaryRequest | null>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    if (initialNav.action !== "new-secretary") return null;
+    return {
+      seq: 1,
+      ...(initialNav.selectedHarnessId ? { selectedHarnessId: initialNav.selectedHarnessId } : {}),
+    };
+  });
+  const [onboardingBrowseTemplates, setOnboardingBrowseTemplates] = useState<OnboardingBrowseTemplatesRequest | null>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    if (initialNav.action !== "browse-templates") return null;
+    const target = resolveBrowseTemplatesTarget(initialNav.tab);
+    return {
+      seq: 1,
+      tab: target.source === "cloudstone" ? "cloudstone" : "market",
+      ...(initialNav.selectedHarnessId ? { selectedHarnessId: initialNav.selectedHarnessId } : {}),
+    };
+  });
+  const lastOnboardingIntentRef = useRef<OnboardingIntentDedupeRecord | null>(
+    (() => {
+      const initialNav = parseNavFromHash(window.location.hash);
+      return isWrittenOneShotNavAction(initialNav.action)
+        ? consumeOnboardingIntentDedupe(null, initialNav).record
+        : null;
+    })(),
+  );
+  const [seatResumeRequest, setSeatResumeRequest] = useState<SeatResumeRequest | null>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    if (initialNav.tab === "resume-seat" && initialNav.workspaceId && initialNav.itemId) {
+      return {
+        workspaceId: initialNav.workspaceId,
+        memberId: initialNav.itemId,
+        ...(initialNav.intentId ? { recordId: initialNav.intentId } : {}),
+        seq: 1,
+      };
+    }
+    if ((initialNav.section ?? "chat") === "chat" && initialNav.workspaceId && initialNav.memberId) {
+      return {
+        workspaceId: initialNav.workspaceId,
+        memberId: initialNav.memberId,
+        seq: 1,
+      };
+    }
+    return null;
+  });
+  const lastSeatResumeRef = useRef<{ key: string; at: number } | null>(
+    (() => {
+      const initialNav = parseNavFromHash(window.location.hash);
+      if (initialNav.tab === "resume-seat" && initialNav.workspaceId && initialNav.itemId && initialNav.intentId) {
+        return {
+          key: `${initialNav.workspaceId}:${initialNav.itemId}:${initialNav.intentId}`,
+          at: Date.now(),
+        };
+      }
+      return null;
+    })(),
+  );
+  const navSeqRef = useRef(1);
+
+  const [catalog, setCatalog] = useState<CatalogResponse>({
+    groups: [],
+    workspaces: [],
+    identities: [],
+    issues: [],
+    idleAlerts: [],
+    secretaries: [],
+    relayThreads: [],
+  });
+  const [loaded, setLoaded] = useState(false);
+  const [catalogSuccessSeq, setCatalogSuccessSeq] = useState(0);
+  const [chatSelectedId, setChatSelectedId] = useState<string | null>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    if (initialNav.tab === "resume-seat" && initialNav.workspaceId && initialNav.itemId) {
+      return initialNav.workspaceId;
+    }
+    const sec = initialNav.section ?? "chat";
+    if (sec !== "chat") return null;
+    if (initialNav.tab === "relay") {
+      if (initialNav.workspaceId && initialNav.itemId) {
+        return relaySelection(initialNav.workspaceId, initialNav.itemId);
+      }
+      return null;
+    }
+    if (initialNav.secretaryId) return secretarySelection(initialNav.secretaryId);
+    if (initialNav.workspaceId) return initialNav.workspaceId;
+    return null;
+  });
+  const pendingRelayNavRef = useRef<{ workspaceId?: string; itemId?: string } | null>(
+    (() => {
+      const initialNav = parseNavFromHash(window.location.hash);
+      if ((initialNav.section ?? "chat") === "chat" && initialNav.tab === "relay" && !(initialNav.workspaceId && initialNav.itemId)) {
+        return { workspaceId: initialNav.workspaceId, itemId: initialNav.itemId };
+      }
+      return null;
+    })(),
+  );
+  const [statusMessage, setStatusMessage] = useState("");
+  const [statusError, setStatusError] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const [quotaMap, setQuotaMap] = useState<QuotaSnapshotMap>(() => new Map());
+  const [deriveModal, setDeriveModal] = useState<{ open: boolean; onPicked: ((c: DerivedIdentityResult) => void) | null }>({ open: false, onPicked: null });
+  const [deriveRefresh, setDeriveRefresh] = useState<{ seq: number; preferredHarnessId: string | null }>({
+    seq: 0,
+    preferredHarnessId: null,
+  });
+  const deriveRefreshSeqRef = useRef(0);
+  const pendingScanRef = useRef<{
+    returnPageId: ShellBookmarkPageId;
+    onTrusted: ScanHarnessTrustedHandler;
+  } | null>(null);
+
+  const [chatSignal, setChatSignal] = useState(0);
+  const [chatRevealSeq, setChatRevealSeq] = useState(0);
+  const [groupChangedSignal, setGroupChangedSignal] = useState(0);
+  const [groupsConfigSignal, setGroupsConfigSignal] = useState(0);
+  const [docsSignal, setDocsSignal] = useState(0);
+  const [filesSignal, setFilesSignal] = useState<WorkspaceFilesSignal>({ seq: 0 });
+  const [progressSignal, setProgressSignal] = useState(0);
+  const [statusSignal, setStatusSignal] = useState(0);
+  const [secretarySignal, setSecretarySignal] = useState(0);
+  const [relaySignal, setRelaySignal] = useState(0);
+  const [historianSignal, setHistorianSignal] = useState(0);
+  const [historianJobsSignal, setHistorianJobsSignal] = useState(0);
+  const [knowledgeSignal, setKnowledgeSignal] = useState(0);
+  const [liveDistillJob, setLiveDistillJob] = useState<Omit<HistorianJobSnapshot, "draft"> | null>(null);
+
+  const activeSectionRef = useRef<MainAppSection>(activeSection);
+  activeSectionRef.current = activeSection;
+  const viewVisibleRef = useRef(viewVisible);
+  const chatDetailVisibleRef = useRef(chatDetailVisible);
+  chatDetailVisibleRef.current = chatDetailVisible;
+  const chatSelectedIdRef = useRef<string | null>(chatSelectedId);
+  chatSelectedIdRef.current = chatSelectedId;
+  const catalogRef = useRef<CatalogResponse>(catalog);
+  catalogRef.current = catalog;
+  const loadedRef = useRef(loaded);
+  loadedRef.current = loaded;
+  const refreshCatalogRef = useRef<(() => Promise<CatalogResponse | null>) | null>(null);
+  const catalogInFlightRef = useRef<Promise<CatalogResponse | null> | null>(null);
+  const catalogTrailingRef = useRef({ pending: false, selectFirst: false });
+  const statusTimerRef = useRef<number | null>(null);
+  const catalogTimerRef = useRef<number | null>(null);
+  const latestActivityRef = useRef(new Map<string, { at: string; ts: number }>());
+  const secMetricsPatchVerRef = useRef(new Map<string, number>());
+  const pendingSecMetricsRef = useRef(new Map<string, PendingSessionMetrics>());
+  const catalogFailedRef = useRef(false);
+  const hiddenDirtyRef = useRef({
+    catalog: false,
+    chat: false,
+    group: false,
+    groupsConfig: false,
+    docs: false,
+    files: false,
+    filesWorkspaceId: undefined as string | undefined,
+    progress: false,
+    status: false,
+    secretary: false,
+    relay: false,
+    historian: false,
+    historianJobs: false,
+    knowledge: false,
+  });
+
+  const statusRef = useRef<StatusBarSnapshot>({ text: "", error: false });
+  const setUnreadSnapshotRef = useRef<((next: CompletionUnreadSnapshot) => void) | null>(null);
+  const unreadTrackerRef = useRef<CompletionUnreadTracker | null>(null);
+  if (!unreadTrackerRef.current) {
+    unreadTrackerRef.current = createCompletionUnreadTracker({
+      initialContext: {
+        viewVisible,
+        activeSection,
+        selectedId: chatSelectedId,
+        documentHidden,
+        detailVisible: chatDetailVisible,
+      },
+      onChange: (next) => setUnreadSnapshotRef.current?.(next),
+    });
+  }
+  const [unreadSnapshot, setUnreadSnapshot] = useState<CompletionUnreadSnapshot>(() =>
+    unreadTrackerRef.current!.getSnapshot(),
+  );
+  setUnreadSnapshotRef.current = setUnreadSnapshot;
+
+  const handleChatDetailVisibleChange = useCallback((nextVisible: boolean) => {
+    chatDetailVisibleRef.current = nextVisible;
+    setChatDetailVisible(nextVisible);
+    unreadTrackerRef.current?.setViewContext({ detailVisible: nextVisible });
+  }, []);
+
+  const handleUserSelectChatId = useCallback((nextId: string | null, opts?: { openDetail?: boolean; reveal?: boolean }) => {
+    setChatSelectedId(nextId);
+    if (opts?.reveal) setChatRevealSeq((n) => n + 1);
+    const nextDetailVisible = opts?.openDetail ? true : chatDetailVisibleRef.current;
+    if (opts?.openDetail) {
+      chatDetailVisibleRef.current = true;
+      setChatDetailVisible(true);
+    }
+    unreadTrackerRef.current?.selectSession(nextId, {
+      viewVisible: viewVisibleRef.current,
+      activeSection: activeSectionRef.current,
+      detailVisible: nextDetailVisible,
+      documentHidden: typeof document !== "undefined" ? Boolean(document.hidden) : false,
+    });
+  }, []);
+
+  const handleSessionDeleted = useCallback((sessionKey: string) => {
+    unreadTrackerRef.current?.forgetSession(sessionKey);
+  }, []);
+  const setStatus = useCallback((text: string, error = false) => {
+    const normalized = text.replace(
+      /Resolve identity issues before continuing\.?/g,
+      "请先处理身份配置异常后再继续。",
+    );
+    statusRef.current = { text: normalized, error };
+    setStatusMessage(normalized);
+    setStatusError(error);
+  }, []);
+
+  const clearStatusIf = useCallback((expectedText: string) => {
+    const next = clearStatusIfMatching(statusRef.current, expectedText);
+    if (next === statusRef.current) return;
+    statusRef.current = next;
+    setStatusMessage(next.text);
+    setStatusError(next.error);
+  }, []);
+
+  const applySectionNav = useCallback((payload: MainSectionNavPayload) => {
+    const pageSection =
+      payload.pageId === "written-chat" ||
+      payload.pageId === "written-secretary" ||
+      payload.pageId === "written-groups" ||
+      payload.pageId === "written-templates" ||
+      payload.pageId === "written-historian" ||
+      payload.pageId === "written-usage"
+        ? (payload.pageId.slice("written-".length) as MainAppSection)
+        : undefined;
+    if (payload.action === "scan-complete" && payload.selectedHarnessId) {
+      const targetSection = payload.section ?? pageSection ?? activeSectionRef.current;
+      if (targetSection !== activeSectionRef.current) {
+        activeSectionRef.current = targetSection;
+        setActiveSection(targetSection);
+      }
+      const pending = pendingScanRef.current;
+      if (pending && payload.returnPageId && pending.returnPageId !== payload.returnPageId) {
+        void refreshCatalogRef.current?.();
+        return;
+      }
+      const selectedHarnessId = payload.selectedHarnessId;
+      void (async () => {
+        const latest = (await refreshCatalogRef.current?.()) ?? null;
+        if (!pending || pendingScanRef.current !== pending) return;
+        pendingScanRef.current = null;
+        if (!latest || !latest.identities.some((item) => item.ref.harness === selectedHarnessId && !item.ref.identity)) {
+          const msg = t(
+            "written.scan.refreshFailed",
+            "未能刷新最新引擎目录，你的草稿已保留，请稍后刷新重试或手动选择该引擎。",
+          );
+          setStatus(msg, true);
+          toast.push({ tone: "error", text: msg });
+          return;
+        }
+        const accepted = pending.onTrusted(selectedHarnessId, latest);
+        if (accepted !== false) {
+          const msg = t("written.scan.autoSelectedToast", "已完成本机 AI 引擎登记与信任签认，已自动为你选中。");
+          setStatus(msg);
+          toast.push({ tone: "ok", text: msg });
+        }
+      })();
+      return;
+    }
+    const isResumeSeat = payload.tab === "resume-seat" && Boolean(payload.workspaceId && payload.itemId);
+    const oneShotAction = isWrittenOneShotNavAction(payload.action) ? payload.action : undefined;
+    const actionSection: MainAppSection | undefined =
+      oneShotAction === "new-secretary"
+        ? "secretary"
+        : oneShotAction === "new-group"
+          ? "groups"
+          : oneShotAction === "browse-templates"
+            ? "templates"
+            : undefined;
+    const nextSection: MainAppSection = isResumeSeat
+      ? "chat"
+      : (payload.section ?? pageSection ?? actionSection ?? activeSectionRef.current);
+    if (oneShotAction) {
+      stripOnboardingHashParams();
+      const dedupe = consumeOnboardingIntentDedupe(lastOnboardingIntentRef.current, payload);
+      lastOnboardingIntentRef.current = dedupe.record;
+      if (!dedupe.accepted) return;
+      if (nextSection !== activeSectionRef.current) {
+        activeSectionRef.current = nextSection;
+        setActiveSection(nextSection);
+        setSectionEpoch((n) => n + 1);
+      }
+      const validHarnessId = isValidHikooId(payload.selectedHarnessId) ? payload.selectedHarnessId : undefined;
+      if (oneShotAction === "new-secretary") {
+        setFocusSecretary(null);
+        setOnboardingCreateSecretary({
+          seq: ++navSeqRef.current,
+          ...(validHarnessId ? { selectedHarnessId: validHarnessId } : {}),
+        });
+        void refreshCatalogRef.current?.();
+      } else if (oneShotAction === "new-group") {
+        setFocusWorkspace(null);
+        setGroupCreatePrefill({
+          seq: ++navSeqRef.current,
+          ...(payload.firstTask ? { firstTask: payload.firstTask } : {}),
+          ...(payload.cwd ? { rootPath: payload.cwd } : {}),
+        });
+        void refreshCatalogRef.current?.();
+      } else if (oneShotAction === "browse-templates") {
+        const target = resolveBrowseTemplatesTarget(payload.tab);
+        setOnboardingBrowseTemplates({
+          seq: ++navSeqRef.current,
+          tab: target.source === "cloudstone" ? "cloudstone" : "market",
+          ...(validHarnessId ? { selectedHarnessId: validHarnessId } : {}),
+        });
+        void refreshCatalogRef.current?.();
+      }
+      return;
+    }
+    if (nextSection !== activeSectionRef.current) {
+      lastOnboardingIntentRef.current = null;
+      const returningToChat = nextSection === "chat" && activeSectionRef.current !== "chat";
+      activeSectionRef.current = nextSection;
+      setActiveSection(nextSection);
+      setSectionEpoch((n) => n + 1);
+      if (returningToChat && catalogInFlightRef.current !== null) {
+        void refreshCatalogRef.current?.();
+      }
+    }
+    if (isResumeSeat && payload.workspaceId && payload.itemId) {
+      setChatSelectedId(payload.workspaceId);
+      setChatRevealSeq((n) => n + 1);
+      stripResumeSeatFromHash();
+      if (payload.intentId) {
+        const key = `${payload.workspaceId}:${payload.itemId}:${payload.intentId}`;
+        const now = Date.now();
+        const prev = lastSeatResumeRef.current;
+        if (!prev || prev.key !== key || now - prev.at > 1500) {
+          lastSeatResumeRef.current = { key, at: now };
+          setSeatResumeRequest({
+            workspaceId: payload.workspaceId,
+            memberId: payload.itemId,
+            recordId: payload.intentId,
+            seq: ++navSeqRef.current,
+          });
+        }
+      } else {
+        setSeatResumeRequest({
+          workspaceId: payload.workspaceId,
+          memberId: payload.itemId,
+          seq: ++navSeqRef.current,
+        });
+      }
+      void refreshCatalogRef.current?.();
+      return;
+    }
+    if (nextSection === "chat") {
+      if (payload.tab === "relay") {
+        if (payload.workspaceId && payload.itemId) {
+          pendingRelayNavRef.current = null;
+          setChatSelectedId(relaySelection(payload.workspaceId, payload.itemId));
+          setChatRevealSeq((n) => n + 1);
+          setRelaySignal((n) => n + 1);
+          void refreshCatalogRef.current?.();
+        } else {
+          const threads = catalogRef.current.relayThreads ?? [];
+          const matched = payload.workspaceId
+            ? threads.find((t) => t.workspaceId === payload.workspaceId)
+            : threads[0];
+          if (matched) {
+            pendingRelayNavRef.current = null;
+            setChatSelectedId(relaySelection(matched.workspaceId, matched.id));
+            setChatRevealSeq((n) => n + 1);
+            setRelaySignal((n) => n + 1);
+          } else if (loadedRef.current) {
+            pendingRelayNavRef.current = null;
+            setRelayCreateRequest({ workspaceId: payload.workspaceId, seq: ++navSeqRef.current });
+          } else {
+            pendingRelayNavRef.current = { workspaceId: payload.workspaceId, itemId: payload.itemId };
+          }
+        }
+      } else if (payload.secretaryId) {
+        setChatSelectedId(secretarySelection(payload.secretaryId));
+        setChatRevealSeq((n) => n + 1);
+        if (payload.firstTask) {
+          prefillSecretaryDraft(payload.secretaryId, payload.firstTask);
+        }
+        if (payload.action === "enable-and-chat" || payload.firstTask) {
+          setSecretaryHandoffRequest({
+            secretaryId: payload.secretaryId,
+            autoEnable: payload.action === "enable-and-chat",
+            ...(payload.firstTask ? { firstTask: payload.firstTask } : {}),
+            seq: ++navSeqRef.current,
+          });
+          void refreshCatalogRef.current?.();
+        }
+      } else if (payload.workspaceId) {
+        setChatSelectedId(payload.workspaceId);
+        setChatRevealSeq((n) => n + 1);
+        if (payload.firstTask) {
+          prefillChatDraft(payload.workspaceId, payload.firstTask);
+        }
+        if (payload.memberId) {
+          setSeatResumeRequest({
+            workspaceId: payload.workspaceId,
+            memberId: payload.memberId,
+            seq: ++navSeqRef.current,
+          });
+        }
+      }
+    } else if (nextSection === "secretary") {
+      if (payload.secretaryId) setFocusSecretary({ id: payload.secretaryId, seq: ++navSeqRef.current });
+      if (payload.tab) setFocusSecretaryTab({ tab: payload.tab, seq: ++navSeqRef.current });
+    } else if (nextSection === "groups") {
+      if (payload.workspaceId) {
+        const memberId = payload.memberId ?? (payload.tab === "members" ? payload.itemId : undefined);
+        setFocusWorkspace((prev) =>
+          !payload.memberId && prev && prev.id === payload.workspaceId && prev.tab === payload.tab && prev.memberId === memberId
+            ? prev
+            : { id: payload.workspaceId!, tab: payload.tab, memberId, seq: ++navSeqRef.current },
+        );
+      }
+    } else if (nextSection === "templates") {
+      if (payload.tab) setFocusTemplatesTab({ tab: payload.tab, seq: ++navSeqRef.current });
+      if (payload.itemId) {
+        setTemplateHandoffRequest({
+          templateId: payload.itemId,
+          instantiate: payload.action === "instantiate-template",
+          ...(payload.firstTask ? { firstTask: payload.firstTask } : {}),
+          seq: ++navSeqRef.current,
+        });
+      }
+    } else if (nextSection === "historian") {
+      if (payload.tab || payload.workspaceId || payload.itemId) {
+        setFocusHistorian({
+          tab: payload.tab,
+          workspaceId: payload.workspaceId,
+          itemId: payload.itemId,
+          seq: ++navSeqRef.current,
+        });
+      }
+    } else if (nextSection === "usage") {
+      const resolved = resolveNextUsageFocus(
+        payload,
+        lastUsageJumpRef.current,
+        Date.now(),
+        () => ++navSeqRef.current,
+      );
+      lastUsageJumpRef.current = resolved.dedupe;
+      if (resolved.focus) setFocusUsage(resolved.focus);
+    }
+  }, []);
+
+  useEffect(() => {
+    stripResumeSeatFromHash();
+    stripOnboardingHashParams();
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => {
+      const parsed = parseNavFromHash(window.location.hash);
+      const nextSec = parsed.section ?? parseSectionFromHash(window.location.hash);
+      if (
+        nextSec !== activeSectionRef.current ||
+        parsed.tab ||
+        parsed.workspaceId ||
+        parsed.secretaryId ||
+        parsed.itemId ||
+        parsed.memberId ||
+        parsed.intentId ||
+        parsed.action ||
+        parsed.selectedHarnessId
+      ) {
+        applySectionNav({ ...parsed, section: nextSec });
+      }
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, [applySectionNav]);
+
+  const navigateSection = useCallback(
+    (payload: MainSectionNavPayload) => {
+      if (payload.section) applySectionNav(payload);
+      if (!bridge) return;
+      void bridge
+        .invoke("shell.navigate", {
+          ...(payload.pageId ? { pageId: payload.pageId } : {}),
+          ...(payload.section ? { section: payload.section } : {}),
+          ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
+          ...(payload.secretaryId ? { secretaryId: payload.secretaryId } : {}),
+          ...(payload.tab ? { tab: payload.tab } : {}),
+          ...(payload.itemId ? { itemId: payload.itemId } : payload.memberId ? { itemId: payload.memberId } : {}),
+          ...(payload.action ? { action: payload.action } : {}),
+          ...(payload.returnPageId ? { returnPageId: payload.returnPageId } : {}),
+          ...(payload.selectedHarnessId ? { selectedHarnessId: payload.selectedHarnessId } : {}),
+          ...(payload.cwd ? { cwd: payload.cwd } : {}),
+          ...(payload.firstTask ? { firstTask: payload.firstTask } : {}),
+        })
+        .catch(() => undefined);
+    },
+    [bridge, applySectionNav],
+  );
+
+  const refreshCatalog = useCallback(
+    async (opts: { selectFirst?: boolean } = {}): Promise<CatalogResponse | null> => {
+      if (!bridge) return null;
+      if (catalogTimerRef.current !== null) {
+        window.clearTimeout(catalogTimerRef.current);
+        catalogTimerRef.current = null;
+      }
+      if (catalogInFlightRef.current) {
+        catalogTrailingRef.current.pending = true;
+        if (opts.selectFirst) catalogTrailingRef.current.selectFirst = true;
+        let latest = await catalogInFlightRef.current;
+        if (catalogInFlightRef.current) latest = await catalogInFlightRef.current;
+        return latest;
+      }
+      let selectFirst = Boolean(opts.selectFirst);
+      const task = (async (): Promise<CatalogResponse | null> => {
+        let latestResult: CatalogResponse | null = null;
+        for (;;) {
+          try {
+            const secMetricsVerBefore = new Map(secMetricsPatchVerRef.current);
+            pendingSecMetricsRef.current.clear();
+            const next = await bridge.invoke<CatalogResponse>("groups.list", {});
+            bridge.invoke<QuotaListResult>("quota.list", {}).then((res) => {
+              if (!res?.items?.length) return;
+              setQuotaMap((prev) => res.items.reduce((acc, s) => mergeQuotaSnapshot(acc, s.scope, s.scopeId, s), prev));
+            }).catch(() => {});
+            catalogFailedRef.current = false;
+            const secs = next.secretaries ?? [];
+            const relays = next.relayThreads ?? [];
+            const latest = latestActivityRef.current;
+            const activeIds = new Set(next.groups.map((g) => g.workspaceId));
+            for (const id of latest.keys()) if (!activeIds.has(id)) latest.delete(id);
+            const groups = next.groups.map((g) => {
+              const newer = latest.get(g.workspaceId);
+              if (!newer) return g;
+              const respTs = Date.parse(g.lastActivityAt ?? "");
+              if (!Number.isFinite(respTs) || newer.ts > respTs) return { ...g, lastActivityAt: newer.at };
+              latest.delete(g.workspaceId);
+              return g;
+            });
+            const pendingAppliedIds = new Set<string>();
+            const resolvedSecs = secs.map((sec) => {
+              const pending = consumePendingSessionMetrics(pendingSecMetricsRef.current, sec.sessionId, sec.metrics);
+              if (!pending.applied) return sec;
+              pendingAppliedIds.add(sec.id);
+              secMetricsPatchVerRef.current.set(sec.id, (secMetricsPatchVerRef.current.get(sec.id) ?? 0) + 1);
+              return pending.metrics ? { ...sec, metrics: pending.metrics } : { ...sec, metrics: undefined };
+            });
+            pendingSecMetricsRef.current.clear();
+            const prevSecs = new Map((catalogRef.current.secretaries ?? []).map((s) => [s.id, s]));
+            const mergedSecs = resolvedSecs.map((sec) => {
+              if (pendingAppliedIds.has(sec.id)) return sec;
+              if (secMetricsPatchVerRef.current.get(sec.id) === secMetricsVerBefore.get(sec.id)) return sec;
+              const prior = prevSecs.get(sec.id);
+              if (!prior?.sessionId || prior.sessionId !== sec.sessionId) return sec;
+              return prior.metrics ? { ...sec, metrics: prior.metrics } : { ...sec, metrics: undefined };
+            });
+            const nextCatalog: CatalogResponse = { ...next, groups, secretaries: mergedSecs, relayThreads: relays };
+            catalogRef.current = nextCatalog;
+            latestResult = nextCatalog;
+            setCatalog(nextCatalog);
+            setLoaded(true);
+            setCatalogSuccessSeq((n) => n + 1);
+            setLastUpdated(new Date());
+            unreadTrackerRef.current?.syncCatalog(
+              { groups, secretaries: resolvedSecs, relayThreads: relays, issues: next.issues },
+              { loaded: true },
+            );
+            if (loadedRef.current && prevSecs.size > 0 && resolvedSecs.length === 0) {
+              for (const removedId of resolveRemovedSecretaryIds(prevSecs.keys(), resolvedSecs)) {
+                unreadTrackerRef.current?.forgetSession(secretaryListKey(removedId));
+              }
+            }
+            const pendingRelay = pendingRelayNavRef.current;
+            let handledRelayNav = false;
+            if (pendingRelay) {
+              pendingRelayNavRef.current = null;
+              const matched = pendingRelay.workspaceId
+                ? relays.find((t) => t.workspaceId === pendingRelay.workspaceId)
+                : relays[0];
+              if (matched) {
+                setChatSelectedId(relaySelection(matched.workspaceId, matched.id));
+                setChatRevealSeq((n) => n + 1);
+                handledRelayNav = true;
+              } else {
+                setRelayCreateRequest({ workspaceId: pendingRelay.workspaceId, seq: ++navSeqRef.current });
+              }
+            }
+            if (!handledRelayNav) {
+              const archivedKeys = new Set(next.listPrefs?.archived ?? []);
+              const alertByWorkspace = new Map<string, IdleAlertItem>();
+              for (const alert of next.idleAlerts ?? []) {
+                if (!alertByWorkspace.has(alert.workspaceId)) alertByWorkspace.set(alert.workspaceId, alert);
+              }
+              const sortedGroups = [...groups].sort((a, b) => compareGroupsByRuntime(a, b, alertByWorkspace));
+              const firstActiveGroup = sortedGroups.find((g) => !isGroupArchived(g, next.listPrefs));
+              const firstActiveRelay = relays.find((t) => !archivedKeys.has(relayListKey(t.workspaceId, t.id)));
+              const fallbackSecId = pickFallbackSecretaryId(secs, archivedKeys);
+              const firstActiveSecId =
+                secs.find((s) => s.isChief && !archivedKeys.has(secretaryListKey(s.id)))?.id ??
+                secs.find((s) => !archivedKeys.has(secretaryListKey(s.id)))?.id ??
+                null;
+              const pickFallback = () =>
+                firstActiveGroup?.workspaceId ??
+                (firstActiveRelay ? relaySelection(firstActiveRelay.workspaceId, firstActiveRelay.id) : null) ??
+                (firstActiveSecId ? secretarySelection(firstActiveSecId) : null) ??
+                sortedGroups[0]?.workspaceId ??
+                (relays[0] ? relaySelection(relays[0].workspaceId, relays[0].id) : null) ??
+                (fallbackSecId ? secretarySelection(fallbackSecId) : null);
+
+              setChatSelectedId((prev) => {
+                const prevRelay = parseRelaySelection(prev);
+                if (prevRelay) {
+                  if (relays.some((t) => t.workspaceId === prevRelay.workspaceId && t.id === prevRelay.threadId)) {
+                    return prev;
+                  }
+                  if (firstActiveRelay) return relaySelection(firstActiveRelay.workspaceId, firstActiveRelay.id);
+                  return pickFallback();
+                }
+                const prevSecId = parseSecretaryId(prev);
+                if (prevSecId) {
+                  return reconcileChatSecretarySelection(prev, secs, archivedKeys, pickFallback);
+                }
+                if (prev && next.groups.some((g) => g.workspaceId === prev)) return prev;
+                if (selectFirst && firstActiveGroup) return firstActiveGroup.workspaceId;
+                return pickFallback();
+              });
+            }
+          } catch (err) {
+            latestResult = null;
+            catalogFailedRef.current = true;
+            hiddenDirtyRef.current.catalog = true;
+            setLoaded(true);
+            setStatus(formatVortexError(err), true);
+            catalogTrailingRef.current.pending = false;
+            catalogTrailingRef.current.selectFirst = false;
+            break;
+          }
+          if (!catalogTrailingRef.current.pending) break;
+          selectFirst = catalogTrailingRef.current.selectFirst;
+          catalogTrailingRef.current.pending = false;
+          catalogTrailingRef.current.selectFirst = false;
+          if (!viewVisibleRef.current) {
+            hiddenDirtyRef.current.catalog = true;
+            break;
+          }
+        }
+        return latestResult;
+      })();
+      catalogInFlightRef.current = task;
+      try {
+        return await task;
+      } finally {
+        if (catalogInFlightRef.current === task) catalogInFlightRef.current = null;
+      }
+    },
+    [bridge, setStatus],
+  );
+  refreshCatalogRef.current = () => refreshCatalog();
+  const refreshCatalogVoid = useCallback(async () => {
+    await refreshCatalog();
+  }, [refreshCatalog]);
+
+  const scheduleCatalogRefresh = useCallback(() => {
+    if (!viewVisibleRef.current) {
+      hiddenDirtyRef.current.catalog = true;
+      return;
+    }
+    if (catalogTimerRef.current !== null) return;
+    catalogTimerRef.current = window.setTimeout(() => {
+      catalogTimerRef.current = null;
+      if (!viewVisibleRef.current) {
+        hiddenDirtyRef.current.catalog = true;
+        return;
+      }
+      void refreshCatalog();
+    }, 400);
+  }, [refreshCatalog]);
+
+  const setVisibleState = useCallback(
+    (next: boolean) => {
+      const wasHidden = !viewVisibleRef.current;
+      viewVisibleRef.current = next;
+      setViewVisible(next);
+      if (!next) {
+        if (catalogTimerRef.current !== null) {
+          window.clearTimeout(catalogTimerRef.current);
+          catalogTimerRef.current = null;
+          hiddenDirtyRef.current.catalog = true;
+        }
+        if (statusTimerRef.current !== null) {
+          window.clearTimeout(statusTimerRef.current);
+          statusTimerRef.current = null;
+          hiddenDirtyRef.current.status = true;
+        }
+        return;
+      }
+      if (!wasHidden) return;
+      const dirty = hiddenDirtyRef.current;
+      const snapshot = { ...dirty };
+      dirty.catalog = false;
+      dirty.chat = false;
+      dirty.group = false;
+      dirty.groupsConfig = false;
+      dirty.docs = false;
+      dirty.files = false;
+      dirty.filesWorkspaceId = undefined;
+      dirty.progress = false;
+      dirty.status = false;
+      dirty.secretary = false;
+      dirty.relay = false;
+      dirty.historian = false;
+      dirty.historianJobs = false;
+      dirty.knowledge = false;
+      void refreshCatalog();
+      if (snapshot.secretary) setSecretarySignal((n) => n + 1);
+      if (snapshot.relay) setRelaySignal((n) => n + 1);
+      if (historianEnabled) {
+        if (snapshot.historian) setHistorianSignal((n) => n + 1);
+        if (snapshot.historianJobs) setHistorianJobsSignal((n) => n + 1);
+        if (snapshot.knowledge) setKnowledgeSignal((n) => n + 1);
+      }
+      if (snapshot.groupsConfig) setGroupsConfigSignal((n) => n + 1);
+      if (snapshot.docs) setDocsSignal((n) => n + 1);
+      if (snapshot.files) {
+        setFilesSignal((prev) => ({ seq: prev.seq + 1, workspaceId: snapshot.filesWorkspaceId }));
+      }
+      if (snapshot.progress) setProgressSignal((n) => n + 1);
+      if (snapshot.group) setGroupChangedSignal((n) => n + 1);
+      else if (snapshot.chat) setChatSignal((n) => n + 1);
+      if (snapshot.status && !snapshot.group) setStatusSignal((n) => n + 1);
+    },
+    [refreshCatalog],
+  );
+
+  useUiEvent<MainSectionNavPayload>("shell.section", (payload) => {
+    if (!payload?.section) return;
+    setVisibleState(true);
+    applySectionNav(payload);
+  });
+
+  useUiEvent<MainSectionNavPayload>("shell.focus", (payload) => {
+    if (!payload) return;
+    setVisibleState(true);
+    applySectionNav(payload);
+  });
+
+  useUiEvent<{ visible?: boolean }>("shell.visibility", (payload) => {
+    setVisibleState(payload?.visible !== false);
+  });
+
+  useEffect(() => {
+    setMountedSections((prev) => (prev.has(activeSection) ? prev : new Set(prev).add(activeSection)));
+  }, [activeSection]);
+
+  useEffect(() => {
+    void refreshCatalog({ selectFirst: true });
+  }, [refreshCatalog]);
+
+  useEffect(() => {
+    return () => {
+      if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
+      if (catalogTimerRef.current !== null) window.clearTimeout(catalogTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      const hidden = Boolean(document.hidden);
+      setDocumentHidden(hidden);
+      if (!hidden && catalogInFlightRef.current !== null) {
+        void refreshCatalogRef.current?.();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
+    unreadTrackerRef.current?.setViewContext({
+      viewVisible,
+      activeSection,
+      selectedId: chatSelectedId,
+      detailVisible: chatDetailVisible,
+      documentHidden,
+    });
+  }, [viewVisible, activeSection, chatSelectedId, chatDetailVisible, documentHidden]);
+
+  useUiEvent<WrittenChangedPayload>("hikoo.as-ai-has-written.changed", (payload) => {
+    const data = payload ?? {};
+    const current = chatSelectedIdRef.current;
+    const activeSecId = parseSecretaryId(current);
+    const activeRelaySel = parseRelaySelection(current);
+    const visible = viewVisibleRef.current;
+    const dirty = hiddenDirtyRef.current;
+    if (data.filesChanged) {
+      if (visible) {
+        setFilesSignal((prev) => ({ seq: prev.seq + 1, workspaceId: data.workspaceId }));
+      } else {
+        dirty.files = true;
+        dirty.filesWorkspaceId =
+          dirty.filesWorkspaceId && dirty.filesWorkspaceId !== data.workspaceId
+            ? undefined
+            : data.workspaceId;
+      }
+      if (
+        !data.groupChanged &&
+        !data.chatChanged &&
+        !data.docsChanged &&
+        !data.progressChanged &&
+        !data.secretaryChanged &&
+        !data.relayChanged &&
+        !data.listPrefsChanged &&
+        !data.historianChanged &&
+        !data.knowledgeChanged &&
+        !data.distillJob &&
+        !data.orgChartChanged &&
+        data.idleAlert === undefined
+      ) {
+        return;
+      }
+    }
+    if (data.historianChanged || data.knowledgeChanged || data.distillJob) {
+      if (historianEnabled) {
+        if (data.distillJob) setLiveDistillJob(data.distillJob);
+        if (visible) {
+          if (data.historianChanged) setHistorianSignal((n) => n + 1);
+          if (data.distillJob) setHistorianJobsSignal((n) => n + 1);
+          if (data.knowledgeChanged) setKnowledgeSignal((n) => n + 1);
+        } else {
+          if (data.historianChanged) dirty.historian = true;
+          if (data.distillJob) dirty.historianJobs = true;
+          if (data.knowledgeChanged) dirty.knowledge = true;
+        }
+      }
+      if (!data.groupChanged && !data.secretaryChanged && !data.relayChanged && !data.docsChanged && !data.progressChanged) {
+        return;
+      }
+    }
+    if (data.orgChartChanged && !data.groupChanged && !data.secretaryChanged && !data.relayChanged && !data.docsChanged && !data.progressChanged) {
+      return;
+    }
+    if (data.listPrefsChanged) {
+      if (visible) scheduleCatalogRefresh();
+      else dirty.catalog = true;
+      if (!data.groupChanged && !data.secretaryChanged && !data.relayChanged && !data.docsChanged && !data.progressChanged && !data.workspaceId) return;
+    }
+    if (data.relayChanged) {
+      if (visible) {
+        setRelaySignal((n) => n + 1);
+        scheduleCatalogRefresh();
+      } else {
+        dirty.relay = true;
+        dirty.catalog = true;
+      }
+      if (!data.groupChanged && !data.secretaryChanged && !data.docsChanged && !data.progressChanged) return;
+    }
+    if (data.secretaryChanged) {
+      if (visible) {
+        setSecretarySignal((n) => n + 1);
+        setGroupsConfigSignal((n) => n + 1);
+        scheduleCatalogRefresh();
+      } else {
+        dirty.secretary = true;
+        dirty.groupsConfig = true;
+        dirty.catalog = true;
+      }
+      if (!data.workspaceId) return;
+    }
+    if (data.idleAlert !== undefined || data.progressChanged) {
+      if (visible) scheduleCatalogRefresh();
+      else dirty.catalog = true;
+    }
+    if (!data.workspaceId) {
+      if (visible) {
+        scheduleCatalogRefresh();
+        setGroupsConfigSignal((n) => n + 1);
+        if (current && !activeSecId && !activeRelaySel) setChatSignal((n) => n + 1);
+      } else {
+        dirty.catalog = true;
+        dirty.groupsConfig = true;
+        if (current && !activeSecId && !activeRelaySel) dirty.chat = true;
+      }
+      return;
+    }
+    if (data.groupChanged) {
+      if (visible) {
+        setSecretarySignal((n) => n + 1);
+        setGroupsConfigSignal((n) => n + 1);
+        scheduleCatalogRefresh();
+      } else {
+        dirty.secretary = true;
+        dirty.groupsConfig = true;
+        dirty.catalog = true;
+      }
+    } else if (data.chatChanged) {
+      const nextActivityAt = data.lastActivityAt;
+      const nextTs = nextActivityAt ? Date.parse(nextActivityAt) : Number.NaN;
+      if (nextActivityAt && Number.isFinite(nextTs)) {
+        const wsId = data.workspaceId;
+        const known = latestActivityRef.current.get(wsId);
+        if (!known || nextTs > known.ts) latestActivityRef.current.set(wsId, { at: nextActivityAt, ts: nextTs });
+        setCatalog((prev) => {
+          const idx = prev.groups.findIndex((g) => g.workspaceId === wsId);
+          if (idx < 0) return prev;
+          const prevTs = Date.parse(prev.groups[idx].lastActivityAt ?? "");
+          if (Number.isFinite(prevTs) && nextTs <= prevTs) return prev;
+          const groups = prev.groups.slice();
+          groups[idx] = { ...groups[idx], lastActivityAt: nextActivityAt };
+          return { ...prev, groups };
+        });
+      }
+      if (catalogFailedRef.current && !catalogInFlightRef.current && catalogTimerRef.current === null) {
+        if (visible) scheduleCatalogRefresh();
+        else dirty.catalog = true;
+      }
+    } else if (!data.docsChanged) {
+      if (visible) scheduleCatalogRefresh();
+      else dirty.catalog = true;
+    }
+    if (data.workspaceId === current) {
+      const memberStatusChanged = !data.groupChanged && !data.chatChanged && !data.docsChanged && !data.progressChanged && data.idleAlert === undefined;
+      if (visible) {
+        if (data.docsChanged) setDocsSignal((n) => n + 1);
+        if (data.progressChanged) setProgressSignal((n) => n + 1);
+        if (memberStatusChanged) setStatusSignal((n) => n + 1);
+        if (data.groupChanged) {
+          setGroupChangedSignal((n) => n + 1);
+        } else if (!data.docsChanged && !data.progressChanged) {
+          setChatSignal((n) => n + 1);
+        }
+      } else {
+        if (data.docsChanged) dirty.docs = true;
+        if (data.progressChanged) dirty.progress = true;
+        if (memberStatusChanged) dirty.status = true;
+        if (data.groupChanged) dirty.group = true;
+        else if (!data.docsChanged && !data.progressChanged) dirty.chat = true;
+      }
+    }
+  });
+
+  useUiEvent<HarnessSessionEventPayload>("harness.session.event", (payload) => {
+    const sid = payload?.sessionId;
+    const ev = payload?.event;
+    if (
+      sid &&
+      ev &&
+      (ev.type === "metrics" ||
+        ev.type === "turn-completed" ||
+        ev.type === "turn-failed" ||
+        ev.type === "session-closed")
+    ) {
+      const known = catalogRef.current.secretaries?.some((s) => s.sessionId === sid);
+      if (!known && catalogInFlightRef.current) {
+        recordPendingSessionMetrics(pendingSecMetricsRef.current, sid, ev);
+      } else {
+        setCatalog((prev) => {
+          const list = prev.secretaries;
+          if (!list?.length) return prev;
+          const idx = list.findIndex((s) => s.sessionId === sid);
+          if (idx < 0) return prev;
+          const current = list[idx];
+          const { changed, metrics } = applySessionEventMetrics(current.metrics, ev);
+          if (!changed) return prev;
+          secMetricsPatchVerRef.current.set(current.id, (secMetricsPatchVerRef.current.get(current.id) ?? 0) + 1);
+          const secretaries = list.slice();
+          secretaries[idx] = metrics ? { ...current, metrics } : { ...current, metrics: undefined };
+          return { ...prev, secretaries };
+        });
+      }
+    }
+    if (!isLifecycleSessionEvent(ev?.type)) return;
+    if (viewVisibleRef.current) {
+      scheduleCatalogRefresh();
+    } else {
+      hiddenDirtyRef.current.catalog = true;
+    }
+    const current = chatSelectedIdRef.current;
+    if (activeSectionRef.current === "chat" && current && !parseSecretaryId(current) && !parseRelaySelection(current)) {
+      if (!viewVisibleRef.current) {
+        hiddenDirtyRef.current.status = true;
+        return;
+      }
+      if (statusTimerRef.current !== null) return;
+      statusTimerRef.current = window.setTimeout(() => {
+        statusTimerRef.current = null;
+        if (!viewVisibleRef.current) {
+          hiddenDirtyRef.current.status = true;
+          return;
+        }
+        setStatusSignal((n) => n + 1);
+      }, 250);
+    }
+  });
+
+  useUiEvent<{ kind?: string }>("opendata.changed", (payload) => {
+    if (payload?.kind && !CATALOG_OPENDATA_KINDS.has(payload.kind)) return;
+    if (viewVisibleRef.current) {
+      scheduleCatalogRefresh();
+    } else {
+      hiddenDirtyRef.current.catalog = true;
+    }
+  });
+
+  useUiEvent("throne.reconnected", () => {
+    const hasActiveWorkspace = Boolean(
+      chatSelectedIdRef.current && !parseSecretaryId(chatSelectedIdRef.current) && !parseRelaySelection(chatSelectedIdRef.current),
+    );
+    if (!viewVisibleRef.current) {
+      const dirty = hiddenDirtyRef.current;
+      dirty.catalog = true;
+      dirty.secretary = true;
+      dirty.relay = true;
+      if (historianEnabled) {
+        dirty.historian = true;
+        dirty.historianJobs = true;
+        dirty.knowledge = true;
+      }
+      dirty.groupsConfig = true;
+      if (hasActiveWorkspace) {
+        dirty.group = true;
+        dirty.docs = true;
+        dirty.progress = true;
+        dirty.status = true;
+      }
+      return;
+    }
+    void refreshCatalog();
+    setSecretarySignal((n) => n + 1);
+    setRelaySignal((n) => n + 1);
+    if (historianEnabled) {
+      setHistorianSignal((n) => n + 1);
+      setHistorianJobsSignal((n) => n + 1);
+      setKnowledgeSignal((n) => n + 1);
+    }
+    setGroupsConfigSignal((n) => n + 1);
+    if (hasActiveWorkspace) {
+      setGroupChangedSignal((n) => n + 1);
+      setDocsSignal((n) => n + 1);
+      setProgressSignal((n) => n + 1);
+    }
+  });
+
+  useUiEvent("hikoo.as-ai-has-written.quota.changed", () => {
+    if (
+      activeSectionRef.current === "chat" &&
+      chatSelectedIdRef.current &&
+      !parseSecretaryId(chatSelectedIdRef.current) &&
+      !parseRelaySelection(chatSelectedIdRef.current)
+    ) {
+      if (!viewVisibleRef.current) {
+        hiddenDirtyRef.current.status = true;
+        return;
+      }
+      setStatusSignal((n) => n + 1);
+    }
+  });
+
+  useUiEvent<Partial<QuotaChangedEvent>>(CORE_QUOTA_CHANGED_EVENT, (payload) => {
+    setQuotaMap((prev) => mergeQuotaSnapshot(prev, payload?.scope, payload?.scopeId, payload?.snapshot));
+  });
+
+  useUiEvent<{ gatewayId?: string; snapshot?: GatewayQuotaSnapshot }>("hikoo.gate-of-ai.quota.changed", (payload) => {
+    setQuotaMap((prev) => mergeQuotaSnapshot(prev, "gateway", payload?.gatewayId, payload?.snapshot));
+  });
+
+  const memberNamesByWorkspaceRef = useRef<Map<string, ReadonlyMap<string, string>>>(new Map());
+  const handleGroupMembersLoaded = useCallback((workspaceId: string, names: ReadonlyMap<string, string>) => {
+    memberNamesByWorkspaceRef.current.set(workspaceId, new Map(names));
+  }, []);
+
+  useUiEvent<DirectFailedEventPayload>("hikoo.as-ai-has-written.direct.failed", (payload) => {
+    const toast = formatDirectFailureToast(payload, (wsId, memberId) => {
+      if (wsId) return memberNamesByWorkspaceRef.current.get(wsId)?.get(memberId);
+      for (const names of memberNamesByWorkspaceRef.current.values()) {
+        const hit = names.get(memberId);
+        if (hit) return hit;
+      }
+      return undefined;
+    });
+    if (toast) setStatus(toast, true);
+  });
+
+  const secretaries = catalog.secretaries ?? [];
+  const relayThreads = catalog.relayThreads ?? [];
+
+  const standardIdentities = useMemo(
+    () =>
+      catalog.identities
+        .filter((i) => typeof i.ref.identity === "string" || typeof i.ref.harness === "string")
+        .map((i) => ({
+          id: i.ref.identity ? `identity:${i.ref.identity}` : `harness:${i.ref.harness!}`,
+          ref: i.ref,
+          default: i.default,
+          name: i.name,
+          avatar: i.avatar,
+          description: i.description,
+          accountId: i.accountId,
+          tags: i.tags,
+          userTags: i.userTags,
+          fromMarket: i.fromMarket,
+          marketCategories: i.marketCategories,
+          targetId: i.targetId,
+          harnessId: i.harnessId,
+          model: i.model,
+          contextWindowTokens: i.contextWindowTokens,
+          gateway: i.gateway,
+          gatewayName: i.gatewayName,
+          reasoningEffort: i.reasoningEffort,
+          systemPrompt: i.systemPrompt,
+          tools: i.tools,
+          resolvedTools: i.resolvedTools,
+          issues: i.issues,
+        })),
+    [catalog.identities],
+  );
+
+  const handleDismissAlert = useCallback(
+    async (workspaceId: string, escalatedId: string) => {
+      if (!bridge) return;
+      try {
+        await bridge.invoke("idle.dismiss", { workspaceId, escalatedId });
+        await refreshCatalog();
+      } catch (err) {
+        setStatus(formatVortexError(err), true);
+      }
+    },
+    [bridge, refreshCatalog, setStatus],
+  );
+
+  const writtenEmpty = loaded && catalog.groups.length === 0 && secretaries.length === 0 && relayThreads.length === 0;
+  const guide = useProgressiveGuideState("hikoo.guide.written", writtenEmpty);
+  const hasChannel = secretaries.some((s) => (s.channelCount ?? 0) > 0);
+
+  const [handoffDraftConfirm, setHandoffDraftConfirm] = useState<{
+    workspaceId: string;
+    groupName: string;
+    task: string;
+    onCommitted?: () => void;
+  } | null>(null);
+
+  const handoffTaskToExistingGroup = useCallback(
+    (workspaceId: string, sourceTask: string, onCommitted?: () => void) => {
+      const task = sourceTask.trim();
+      if (!task) {
+        onCommitted?.();
+        navigateSection({ pageId: "written-chat", section: "chat", workspaceId });
+        return;
+      }
+      if (readChatDraft(workspaceId).text.trim()) {
+        const groupName =
+          catalogRef.current.groups.find((g) => g.workspaceId === workspaceId)?.name || workspaceId;
+        setHandoffDraftConfirm({ workspaceId, groupName, task, onCommitted });
+        return;
+      }
+      prefillChatDraft(workspaceId, task, { clearMentions: true });
+      onCommitted?.();
+      navigateSection({ pageId: "written-chat", section: "chat", workspaceId });
+      setStatus(t("written.sec.handoff.groupPrefilled", "已带入原任务到项目组草稿，按回车即可发送。"));
+    },
+    [navigateSection, setStatus],
+  );
+
+  const openQuickDerive = useCallback((onPicked: (created: DerivedIdentityResult) => void) => setDeriveModal({ open: true, onPicked }), []);
+  const openScanHarness = useCallback(
+    (onTrusted: ScanHarnessTrustedHandler) => {
+      const returnPageId = `written-${activeSectionRef.current}` as ShellBookmarkPageId;
+      pendingScanRef.current = { returnPageId, onTrusted };
+      if (!bridge) {
+        setStatus(t("written.scan.standaloneHint", "请在主窗口或「命途」中扫描并信任本机 AI 引擎后返回刷新。"), true);
+        return;
+      }
+      void bridge
+        .invoke("shell.navigate", {
+          pageId: "plugin-hikoo-path-of-ai",
+          action: "scan",
+          returnPageId,
+        })
+        .catch(() => {
+          setStatus(t("written.scan.standaloneHint", "请在主窗口或「命途」中扫描并信任本机 AI 引擎后返回刷新。"), true);
+        });
+    },
+    [bridge, setStatus],
+  );
+
+  const guideSteps = useMemo<GuideStep[]>(
+    () => [
+      {
+        id: "engine",
+        title: t("written.guide.s.engineTitle", "先连上一个 AI 工具"),
+        detail: t(
+          "written.guide.s.engineDetail",
+          "项目组、秘书和接力都靠你电脑上的 AI 工具（比如 Claude Code、Codex）来干活，先扫描并确认信任一个。",
+        ),
+        status: catalog.identities.length > 0 ? "ready" : "pending",
+        actionLabel: t("written.guide.s.engineAction", "扫描本机 AI 工具"),
+        onAction: () => openScanHarness(() => false),
+      },
+      {
+        id: "group",
+        title: t("written.guide.s.groupTitle", "建项目组，或套用团队模板"),
+        detail: t(
+          "written.guide.s.groupDetail",
+          "选一个代码文件夹，让几个 AI 分工写代码；也可以直接套用现成的团队模板。",
+        ),
+        status: catalog.groups.length > 0 ? "ready" : "pending",
+        actionLabel: t("written.guide.s.groupAction", "逛项目组模板"),
+        onAction: () => navigateSection({ pageId: "written-templates", section: "templates", tab: "market" }),
+      },
+      {
+        id: "secretary",
+        title: t("written.guide.s.secretaryTitle", "建一个私人秘书"),
+        detail: t(
+          "written.guide.s.secretaryDetail",
+          "选一个 AI 工具、起个名字就能聊；以后还能在「外部渠道」里接上手机聊天软件。",
+        ),
+        status: secretaries.length > 0 || hasChannel ? "ready" : "pending",
+        actionLabel: t("written.guide.s.secretaryAction", "新建个人秘书"),
+        onAction: () => navigateSection({ pageId: "written-secretary", section: "secretary", action: "new-secretary" }),
+      },
+      {
+        id: "relay",
+        title: t("written.guide.s.relayTitle", "让几个 AI 轮流接手一段对话"),
+        detail: t(
+          "written.guide.s.relayDetail",
+          "在同一个对话里随时换另一个 AI 继续，前面的内容会自动带上。",
+        ),
+        status: relayThreads.length > 0 ? "ready" : "pending",
+        actionLabel: t("written.guide.s.relayAction", "发起接力对话"),
+        onAction: () => {
+          navigateSection({ pageId: "written-chat", section: "chat" });
+          setRelayCreateRequest({ seq: ++navSeqRef.current });
+        },
+      },
+    ],
+    [catalog.groups.length, catalog.identities.length, hasChannel, locale, navigateSection, openScanHarness, relayThreads.length, secretaries.length],
+  );
+  const handleQuickDeriveCreated = useCallback((created: DerivedIdentityResult) => {
+    setCatalog((prev) =>
+      prev.identities.some((item) => item.ref.identity === created.id)
+        ? prev
+        : { ...prev, identities: [...prev.identities, { ...created, ref: { identity: created.id }, issues: [] }] },
+    );
+    deriveModal.onPicked?.(created);
+  }, [deriveModal]);
+  const applyQuotaSnapshots = useCallback(
+    (snapshots: readonly (import("@hikoo-core/ai-law-contracts").UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[]) => {
+      setQuotaMap((prev) => mergeQuotaSnapshots(prev, snapshots));
+    },
+    [],
+  );
+  const identityCtxValue = useMemo(
+    () => ({
+      quotaMap,
+      adapterCapabilities: catalog.adapterCapabilities,
+      identities: catalog.identities,
+      openQuickDerive,
+      openScanHarness,
+      mergeQuotaSnapshots: applyQuotaSnapshots,
+    }),
+    [quotaMap, catalog.adapterCapabilities, catalog.identities, openQuickDerive, openScanHarness, applyQuotaSnapshots],
+  );
+
+  return (
+    <WrittenIdentityContext.Provider value={identityCtxValue}>
+    <main
+      className="written-root"
+      id="written-page"
+      data-section={activeSection}
+      data-unread-count={unreadSnapshot.totalUnreadCount || undefined}
+      data-dialog-inert-root=""
+    >
+      <section className="paper-tabpanel written-panel" id="panel">
+        <div className="written-panel-body">
+              {(activeSection === "chat" || activeSection === "secretary" || activeSection === "groups") && (
+                <HostMcpReloadBanner className="written-host-mcp-banner" />
+              )}
+              {guide.open && (
+                <ProgressiveGuidePanel
+                  storageKey="hikoo.guide.written"
+                  title={t("written.guide.title", "如AI所书 · 速查指引")}
+                  subtitle={t(
+                    "written.guide.sub",
+                    "按要做的事选：项目组让几个 AI 合作写代码，秘书帮你统筹和答疑，接力让不同 AI 轮流接手同一段对话。",
+                  )}
+                  open={guide.open}
+                  onOpenChange={guide.setOpen}
+                  compact
+                  hideCollapsedBar
+                  questions={[]}
+                  steps={guideSteps}
+                />
+              )}
+              {activeSection === "chat" && (
+                <SurfaceScopeProvider active={activeSection === "chat" && viewVisible}>
+                  <IdleAlertsBar
+                    alerts={catalog.idleAlerts ?? []}
+                    onOpenSecretary={(secId) => {
+                      const targetId =
+                        secId && secretaries.some((s) => s.id === secId)
+                          ? secId
+                          : pickFallbackSecretaryId(secretaries);
+                      if (targetId) handleUserSelectChatId(secretarySelection(targetId), { reveal: true });
+                      else navigateSection({ section: "secretary" });
+                    }}
+                    onOpenWorkspace={(wsId) => handleUserSelectChatId(wsId, { reveal: true })}
+                    onDismiss={handleDismissAlert}
+                  />
+                  <ChatWorkbenchPage
+                    catalog={catalog}
+                    loaded={loaded}
+                    selectedId={chatSelectedId}
+                    onSelectId={handleUserSelectChatId}
+                    standardIdentities={standardIdentities}
+                    chatSignal={chatSignal}
+                    chatRevealSeq={chatRevealSeq}
+                    groupChangedSignal={groupChangedSignal}
+                    docsSignal={docsSignal}
+                    filesSignal={filesSignal}
+                    progressSignal={progressSignal}
+                    statusSignal={statusSignal}
+                    secretarySignal={secretarySignal}
+                    relaySignal={relaySignal}
+                    relayCreateRequest={relayCreateRequest}
+                    seatResumeRequest={seatResumeRequest}
+                    onSeatResumeHandled={(seq) => {
+                      stripResumeSeatFromHash();
+                      setSeatResumeRequest((prev) => (prev?.seq === seq ? null : prev));
+                    }}
+                    secretaryHandoffRequest={secretaryHandoffRequest}
+                    onSecretaryHandoffHandled={(seq) => {
+                      setSecretaryHandoffRequest((prev) => (prev?.seq === seq ? null : prev));
+                    }}
+                    visible={viewVisible}
+                    sectionEpoch={sectionEpoch}
+                    unreadKeys={unreadSnapshot.unreadKeys}
+                    onDetailVisibleChange={handleChatDetailVisibleChange}
+                    onSessionDeleted={handleSessionDeleted}
+                    onNavigateSection={navigateSection}
+                    onRefreshCatalog={refreshCatalogVoid}
+                    onGroupMembersLoaded={handleGroupMembersLoaded}
+                    onStatus={setStatus}
+                    onClearStatusIf={clearStatusIf}
+                  />
+                </SurfaceScopeProvider>
+              )}
+
+              {(activeSection === "secretary" || mountedSections.has("secretary")) && (
+                <div
+                  className="written-section-host"
+                  hidden={activeSection !== "secretary"}
+                  inert={activeSection !== "secretary" || undefined}
+                >
+                  <SurfaceScopeProvider active={activeSection === "secretary" && viewVisible}>
+                    <SecretaryPage
+                      catalog={catalog}
+                      loaded={loaded}
+                      catalogSuccessSeq={catalogSuccessSeq}
+                      standardIdentities={standardIdentities}
+                      initialSecretaryId={focusSecretary?.id ?? null}
+                      initialSecretarySeq={focusSecretary?.seq ?? 0}
+                      initialTab={focusSecretaryTab?.tab ?? null}
+                      initialTabSeq={focusSecretaryTab?.seq ?? 0}
+                      onboardingCreateRequest={onboardingCreateSecretary}
+                      onOnboardingCreateHandled={(seq) => {
+                        setOnboardingCreateSecretary((prev) => (prev?.seq === seq ? null : prev));
+                      }}
+                      secretarySignal={secretarySignal}
+                      sectionEpoch={sectionEpoch}
+                      active={activeSection === "secretary" && viewVisible}
+                      onNavigateSection={navigateSection}
+                      onRefreshCatalog={refreshCatalogVoid}
+                      onSessionDeleted={handleSessionDeleted}
+                      onStatus={setStatus}
+                    />
+                  </SurfaceScopeProvider>
+                </div>
+              )}
+
+              {(activeSection === "groups" || mountedSections.has("groups")) && (
+                <div
+                  className="written-section-host"
+                  hidden={activeSection !== "groups"}
+                  inert={activeSection !== "groups" || undefined}
+                >
+                  <SurfaceScopeProvider active={activeSection === "groups" && viewVisible}>
+                    <GroupsConfigPage
+                      catalog={catalog}
+                      loaded={loaded}
+                      initialWorkspaceId={focusWorkspace?.id ?? null}
+                      initialWorkspaceSeq={focusWorkspace?.seq ?? 0}
+                      initialTab={focusWorkspace?.tab ?? null}
+                      initialMemberId={focusWorkspace?.memberId ?? null}
+                      createPrefill={groupCreatePrefill}
+                      onCreatePrefillHandled={(seq) => {
+                        setGroupCreatePrefill((prev) => (prev?.seq === seq ? null : prev));
+                      }}
+                      active={activeSection === "groups" && viewVisible}
+                      groupsConfigSignal={groupsConfigSignal}
+                      sectionEpoch={sectionEpoch}
+                      onNavigateSection={navigateSection}
+                      onHandoffToGroup={handoffTaskToExistingGroup}
+                      onRefreshCatalog={refreshCatalogVoid}
+                      onStatus={setStatus}
+                    />
+                  </SurfaceScopeProvider>
+                </div>
+              )}
+
+              {(activeSection === "templates" || mountedSections.has("templates")) && (
+                <div
+                  className="written-section-host"
+                  hidden={activeSection !== "templates"}
+                  inert={activeSection !== "templates" || undefined}
+                >
+                  <SurfaceScopeProvider active={activeSection === "templates" && viewVisible}>
+                    <TemplatesPage
+                      catalog={catalog}
+                      initialTab={focusTemplatesTab?.tab}
+                      initialTabSeq={focusTemplatesTab?.seq ?? 0}
+                      handoffRequest={templateHandoffRequest}
+                      onHandoffHandled={(seq) => {
+                        setTemplateHandoffRequest((prev) => (prev?.seq === seq ? null : prev));
+                      }}
+                      onboardingBrowseRequest={onboardingBrowseTemplates}
+                      onOnboardingBrowseHandled={(seq) => {
+                        setOnboardingBrowseTemplates((prev) => (prev?.seq === seq ? null : prev));
+                      }}
+                      sectionEpoch={sectionEpoch}
+                      active={activeSection === "templates" && viewVisible}
+                      onNavigateSection={navigateSection}
+                      onRefreshCatalog={refreshCatalogVoid}
+                      onStatus={setStatus}
+                    />
+                  </SurfaceScopeProvider>
+                </div>
+              )}
+
+              {(activeSection === "historian" || mountedSections.has("historian")) && (
+                <div
+                  className="written-section-host"
+                  hidden={activeSection !== "historian"}
+                  inert={activeSection !== "historian" || undefined}
+                >
+                  <SurfaceScopeProvider active={activeSection === "historian" && viewVisible}>
+                    <HistorianPage
+                      active={activeSection === "historian" && viewVisible}
+                      historianSignal={historianSignal}
+                      jobsSignal={historianJobsSignal}
+                      knowledgeSignal={knowledgeSignal}
+                      liveJobEvent={liveDistillJob}
+                      focusRequest={focusHistorian}
+                      onStatus={setStatus}
+                    />
+                  </SurfaceScopeProvider>
+                </div>
+              )}
+
+              {(activeSection === "usage" || mountedSections.has("usage")) && (
+                <div
+                  className="written-section-host"
+                  hidden={activeSection !== "usage"}
+                  inert={activeSection !== "usage" || undefined}
+                >
+                  <SurfaceScopeProvider active={activeSection === "usage" && viewVisible}>
+                    <UsageOverviewPage
+                      active={activeSection === "usage" && viewVisible}
+                      focusRequest={focusUsage}
+                      onStatus={setStatus}
+                    />
+                  </SurfaceScopeProvider>
+                </div>
+              )}
+            </div>
+
+            <div className="written-statusbar-wrap" id="statusbar">
+              <StatusBar
+                start={
+                  <span>
+                    {t("written.statusbar.summary", "{groups} 个项目组 · {secretaries} 位秘书", {
+                      groups: catalog.groups.length,
+                      secretaries: secretaries.length,
+                    })}
+                    {relayThreads.length > 0
+                      ? t("written.statusbar.relays", " · {relays} 个接力线程", { relays: relayThreads.length })
+                      : ""}
+                  </span>
+                }
+                end={
+                  <span className="written-statusbar-end">
+                    {statusMessage ? (
+                      <span
+                        className="written-statusbar-msg"
+                        style={statusError ? { color: "var(--sp-tone-error)" } : undefined}
+                        role={statusError ? "alert" : "status"}
+                        title={statusMessage}
+                      >
+                        {statusMessage}
+                      </span>
+                    ) : null}
+                    <GuideTriggerButton open={guide.open} onToggle={guide.toggle} attention={guide.needsAttention} />
+                  </span>
+                }
+                clock={liveNow}
+                clockLabel={lastUpdated ? `当前时间 · 目录最近同步 ${formatTime(lastUpdated.toISOString())}` : "当前时间"}
+              />
+            </div>
+      </section>
+      <QuickDeriveIdentityDialog
+        open={deriveModal.open}
+        onClose={() => setDeriveModal((prev) => ({ ...prev, open: false }))}
+        onCreated={handleQuickDeriveCreated}
+        onRefreshCatalog={refreshCatalogVoid}
+        onScanHarness={() =>
+          openScanHarness((harnessId) => {
+            setDeriveRefresh({ seq: ++deriveRefreshSeqRef.current, preferredHarnessId: harnessId });
+          })
+        }
+        catalogRefreshSeq={deriveRefresh.seq}
+        preferredHarnessId={deriveRefresh.preferredHarnessId}
+      />
+      <ConfirmDialog
+        open={Boolean(handoffDraftConfirm)}
+        title={t("written.sec.handoff.replaceDraftTitle", "目标项目组已有未发送草稿")}
+        text={t(
+          "written.sec.handoff.replaceDraftText",
+          "「{name}」输入框中已有未发送草稿。替换转入将清空原草稿与 @ 提及并填入本次任务；取消则保留原草稿。",
+          { name: handoffDraftConfirm?.groupName ?? "" },
+        )}
+        confirmLabel={t("written.sec.handoff.replaceDraftConfirm", "替换原草稿转入")}
+        cancelLabel={t("written.sec.handoff.replaceDraftCancel", "取消保留原稿")}
+        onCancel={() => setHandoffDraftConfirm(null)}
+        onConfirm={() => {
+          const pending = handoffDraftConfirm;
+          setHandoffDraftConfirm(null);
+          if (!pending) return;
+          prefillChatDraft(pending.workspaceId, pending.task, { clearMentions: true });
+          pending.onCommitted?.();
+          navigateSection({ pageId: "written-chat", section: "chat", workspaceId: pending.workspaceId });
+          setStatus(t("written.sec.handoff.groupPrefilled", "已带入原任务到项目组草稿，按回车即可发送。"));
+        }}
+      />
+    </main>
+    </WrittenIdentityContext.Provider>
+  );
+}

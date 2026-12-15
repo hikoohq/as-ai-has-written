@@ -1,0 +1,1818 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { i18n } from "@hikoo-core/ai-weaver-ui";
+import {
+  ActionMenu, Button, ConfirmDialog, DetailBar, EmptyState, Notice, Select, StatusBadge,
+  supportsTuiResume, useUiBridge, useUiEvent, useUiPreferences, formatVortexError,
+  type ActionMenuItem, type FileLinkTarget, type SessionLiveTurn,
+} from "@hikoo-core/ai-weaver-ui/react";
+import { EmbeddedTerminalView } from "@hikoo-core/ai-weaver-ui/terminal";
+import {
+  readQuoteDraft,
+  readSecretaryDraft,
+  saveQuoteDraft,
+  saveSecretaryDraft,
+  subscribeDraftPrefill,
+} from "./composer-drafts.js";
+import { t } from "./i18n.js";
+import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
+import { fallbackOriginDisplayLabel } from "./member-fallback.js";
+import { secretaryActionTitle } from "./secretary-action-titles.js";
+import type { ForwardTargets } from "./ForwardPopover.js";
+import {
+  applyLiveTurnEvent, applySessionEventMetrics, consumePendingSessionMetrics, createInFlightTurnBuffer,
+  createLiveTurnScheduler, isLifecycleSessionEvent, mergeSequencedPages, reconcileLiveTurnSnapshot,
+  recordInFlightTurnEvent, recordPendingSessionMetrics,
+  type HarnessSessionEventPayload, type InFlightTurnBuffer, type PendingSessionMetrics,
+} from "./live-context.js";
+import { MemberTelemetryChip } from "./MemberTelemetryChip.js";
+import { buildScopedPreviewId } from "./preview-helpers.js";
+import { QuotaAlertPill, buildSecretaryQuotaRefreshCall } from "./QuotaAlertPill.js";
+import { RightPreviewPane, type RightPreviewTarget } from "./RightPreviewPane.js";
+import {
+  appendDraftQuote,
+  hasAnyQuoteNote,
+  toPayloadQuotes,
+  type DraftQuoteItem,
+} from "./quote-helpers.js";
+import {
+  APPROVAL_MODE_MAP,
+  APPROVAL_MODE_SELECT_OPTIONS,
+  isWideningApprovalMode,
+  resolveSecretaryApprovalMode,
+  SecretaryAutoAllConfirmDialog,
+} from "./SecretaryApprovalModeField.js";
+import { SecretaryApprovals } from "./SecretaryApprovals.js";
+import { SecretaryChatList } from "./SecretaryChatList.js";
+import { SecretaryManagedGroupsBar } from "./SecretaryManagedGroupsBar.js";
+import { partitionManagedGroups } from "./secretary-managed-groups.js";
+import {
+  createSecretaryRefreshRunner,
+  resolveBindingQuotaScope,
+  shouldRefreshSecretaryForQuotaEvent,
+  type SecretaryQuotaChangedPayload,
+  type SecretaryRefreshRunner,
+} from "./secretary-refresh.js";
+import {
+  clearSecretarySnapshots,
+  evictSecretarySnapshot,
+  MAX_ANCHOR_BACKFILL_PAGES,
+  mergeIncomingSecretaryChat,
+  readSecretarySnapshot,
+  SECRETARY_PAGE_LIMIT,
+  writeSecretarySnapshot,
+  type SecretaryViewSnapshot,
+} from "./secretary-snapshot.js";
+import { isSecretarySystemNotice } from "./system-notice-pref.js";
+import { useHideSystemNotices } from "./SystemNoticeToggle.js";
+import {
+  isPrivateCommandError,
+  patchDynamicCommands,
+  type PrivateSlashAlternativeHandlers,
+} from "./usePrivateSlash.js";
+import { readChatScrollAnchor, useChatScrollAnchor } from "./useChatScrollAnchor.js";
+import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
+import { isLoginRequiredError, isSecretaryNotFoundError } from "./written-errors.js";
+import {
+  Icon, labelForSecretaryState, resolveSecretaryAvatar, resolveSecretaryIdentity, resolveTuiCapabilities, secretaryDisplayName, secretaryListKey, shortNativeId, toneForSecretaryState,
+  type ChatAttachmentItem, type GroupSummary, type HarnessNativeCommand, type HarnessSessionMetrics, type PrivateCommandMode, type PrivateCommandResult,
+  type SecretaryApproval, type SecretaryApprovalMode, type SecretaryChatPageResponse, type SecretaryHandoffRequest,
+  type SecretaryMessage, type SecretaryRotateResponse, type SecretaryStateResponse, type StandardIdentityItem,
+  type TaskOverviewGroup, type TaskOverviewResponse,
+} from "./types.js";
+
+const PAGE_LIMIT = SECRETARY_PAGE_LIMIT;
+
+function nextFrame(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => resolve());
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
+export interface SecretaryViewProps {
+  secretaryId: string;
+  groups: GroupSummary[];
+  identities: StandardIdentityItem[];
+  forwardTargets?: ForwardTargets;
+  refreshSignal: number;
+  visible?: boolean;
+  handoffRequest?: SecretaryHandoffRequest | null;
+  onHandoffHandled?: (seq: number) => void;
+  onBack?: () => void;
+  onRefreshList: () => Promise<void>;
+  onOpenWorkspace: (workspaceId: string) => void;
+  onOpenSecretaryConfig: (secretaryId: string) => void;
+  onStatus: (text: string, error?: boolean) => void;
+  onAtBottomChange?: (sessionKey: string, atBottom: boolean) => void;
+  onSessionDeleted?: (sessionKey: string) => void;
+}
+
+export function SecretaryView({
+  secretaryId, groups, identities, forwardTargets, refreshSignal, visible = true,
+  handoffRequest, onHandoffHandled,
+  onBack, onRefreshList, onOpenWorkspace, onOpenSecretaryConfig, onStatus, onAtBottomChange, onSessionDeleted,
+}: SecretaryViewProps) {
+  const bridge = useUiBridge();
+
+  const initialSnapshotRef = useRef<SecretaryViewSnapshot | null | undefined>(undefined);
+  if (initialSnapshotRef.current === undefined) {
+    initialSnapshotRef.current = readSecretarySnapshot(secretaryId);
+  }
+  const initialSnapshot = initialSnapshotRef.current;
+
+  const { adapterCapabilities } = useWrittenIdentityContext();
+  const [state, setState] = useState<SecretaryStateResponse | null>(() => initialSnapshot?.state ?? null);
+  const [loadedSecretaryId, setLoadedSecretaryId] = useState<string | null>(() =>
+    initialSnapshot ? secretaryId : null,
+  );
+  const [hasFreshState, setHasFreshState] = useState(false);
+  const [chatMessages, setChatMessages] = useState<SecretaryMessage[]>(
+    () => initialSnapshot?.state.chat ?? [],
+  );
+  const [hasMore, setHasMore] = useState<boolean>(() => initialSnapshot?.hasMore ?? false);
+  const [oldestSeq, setOldestSeq] = useState<number | null>(() => initialSnapshot?.oldestSeq ?? null);
+  const [restoringAnchor, setRestoringAnchor] = useState<boolean>(() => {
+    const saved = readChatScrollAnchor(`secretary:${secretaryId}`);
+    if (!saved || saved.atBottom || !saved.anchorId) return false;
+    return !initialSnapshot?.state.chat.some((m) => m.id === saved.anchorId);
+  });
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loginRequired, setLoginRequired] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [confirmAutoAll, setConfirmAutoAll] = useState(false);
+  const [confirmInterruptTui, setConfirmInterruptTui] = useState(false);
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const { preferences, setPreferences } = useUiPreferences();
+  const [draft, setDraft] = useState(() => readSecretaryDraft(secretaryId));
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const secretaryIdRef = useRef(secretaryId);
+  secretaryIdRef.current = secretaryId;
+  const [quoteQueue, setQuoteQueue] = useState<DraftQuoteItem[]>(() => readQuoteDraft(`secretary:${secretaryId}`));
+  const [focusQuoteId, setFocusQuoteId] = useState<string | null>(null);
+  const quoteQueueRef = useRef(quoteQueue);
+  quoteQueueRef.current = quoteQueue;
+  const [liveTurn, setLiveTurn] = useState<SessionLiveTurn | null>(null);
+  const [taskOverview, setTaskOverview] = useState<TaskOverviewGroup[]>([]);
+  const [hideSystemNotices, setHideSystemNotices] = useHideSystemNotices();
+  const [rightPreview, setRightPreview] = useState<RightPreviewTarget | null>(null);
+  const rightPreviewSeqRef = useRef(0);
+  const previewSplitRef = useRef<HTMLDivElement | null>(null);
+
+  const mountedRef = useRef(true);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const hiddenDirtyRef = useRef({ state: false, tasks: false });
+  const lastRefreshSignalRef = useRef(refreshSignal);
+  const loadSeqRef = useRef(0);
+  const taskOverviewSeqRef = useRef(0);
+  const refreshRunnerRef = useRef<SecretaryRefreshRunner | null>(null);
+  if (!refreshRunnerRef.current) refreshRunnerRef.current = createSecretaryRefreshRunner();
+  const identitiesRef = useRef(identities);
+  identitiesRef.current = identities;
+  const notFoundReportedRef = useRef<string | null>(null);
+  const stateRef = useRef<SecretaryStateResponse | null>(state);
+  const loadedSecretaryIdRef = useRef<string | null>(loadedSecretaryId);
+  const chatMessagesRef = useRef<SecretaryMessage[]>(chatMessages);
+  const hasMoreRef = useRef<boolean>(hasMore);
+  const restoringAnchorRef = useRef<boolean>(restoringAnchor);
+  const pendingScrollToBottomRef = useRef(false);
+  const deletedRef = useRef(false);
+  const disconnectedRef = useRef(false);
+  const didInitialBackfillRef = useRef(false);
+  const userCancelledBackfillRef = useRef(false);
+  const backfillTokenRef = useRef(0);
+  const liveTurnBuf = useMemo(() => createLiveTurnScheduler(setLiveTurn), []);
+  const inFlightRef = useRef<InFlightTurnBuffer | null>(null);
+  const metricsPatchVerRef = useRef(0);
+  const latestMetricsPatchRef = useRef<{ sessionId: string; metrics: HarnessSessionMetrics | undefined } | null>(null);
+  const commandsPatchVerRef = useRef(0);
+  const latestCommandsPatchRef = useRef<{ sessionId: string; commands: readonly HarnessNativeCommand[] } | null>(null);
+  const pendingMetricsRef = useRef(new Map<string, PendingSessionMetrics>());
+  const oldestSeqRef = useRef<number | null>(oldestSeq);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  stateRef.current = state;
+  chatMessagesRef.current = chatMessages;
+  hasMoreRef.current = hasMore;
+  restoringAnchorRef.current = restoringAnchor;
+  oldestSeqRef.current = oldestSeq;
+
+  const cancelAnchorBackfill = useCallback(() => {
+    userCancelledBackfillRef.current = true;
+    backfillTokenRef.current += 1;
+    if (restoringAnchorRef.current) {
+      restoringAnchorRef.current = false;
+      setRestoringAnchor(false);
+    }
+  }, []);
+
+  const visibleChatMessages = useMemo(
+    () => (hideSystemNotices ? chatMessages.filter((m) => !isSecretarySystemNotice(m)) : chatMessages),
+    [chatMessages, hideSystemNotices],
+  );
+  const hiddenSystemCount = hideSystemNotices ? chatMessages.length - visibleChatMessages.length : 0;
+  const allMessageKeys = useMemo(() => chatMessages.map((m) => m.id), [chatMessages]);
+  const messageKeys = useMemo(() => visibleChatMessages.map((m) => m.id), [visibleChatMessages]);
+  const lastMsg = visibleChatMessages[visibleChatMessages.length - 1];
+  const livePartsSig = liveTurn
+    ? `${liveTurn.messageId}:${liveTurn.status}:${liveTurn.parts.length}:${liveTurn.parts.reduce((sum, part) => sum + ("text" in part && typeof part.text === "string" ? part.text.length : 1), 0)}`
+    : "";
+  const liveSignal = `${lastMsg?.id ?? ""}:${lastMsg?.text.length ?? 0}:${livePartsSig}:${Boolean(state?.session.busy) || sending}`;
+  const scrollSessionKey = `secretary:${secretaryId}`;
+  const handleAtBottomChange = useCallback(
+    (atBottom: boolean) => {
+      onAtBottomChange?.(scrollSessionKey, atBottom);
+    },
+    [onAtBottomChange, scrollSessionKey],
+  );
+  const scrollAnchor = useChatScrollAnchor({
+    sessionKey: scrollSessionKey,
+    scrollRef,
+    itemKeys: messageKeys,
+    allItemKeys: allMessageKeys,
+    ready: Boolean(state) && loadedSecretaryId === secretaryId && !state?.session.tui && !restoringAnchor,
+    hasMoreOlder: hasMore,
+    liveSignal,
+    visible,
+    active: visible && !confirmAutoAll && !confirmInterruptTui && !confirmRotate && !confirmReset,
+    modalScope: "background",
+    onAtBottomChange: handleAtBottomChange,
+  });
+
+  useLayoutEffect(() => {
+    if (!restoringAnchor && pendingScrollToBottomRef.current) {
+      pendingScrollToBottomRef.current = false;
+      scrollAnchor.scrollToBottom({ behavior: "auto" });
+    }
+  }, [restoringAnchor, scrollAnchor]);
+
+  // Any bidirectional user scroll/touch/key input during anchor restore immediately yields control.
+  const hasChatContainer = Boolean(state) && !state?.session.tui;
+  useEffect(() => {
+    if (!restoringAnchor || !hasChatContainer) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const onUserIntent = () => cancelAnchorBackfill();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "PageUp" || e.key === "PageDown" || e.key === "Home" || e.key === "End" || e.key === " ") {
+        cancelAnchorBackfill();
+      }
+    };
+    el.addEventListener("wheel", onUserIntent, { passive: true });
+    el.addEventListener("touchstart", onUserIntent, { passive: true });
+    el.addEventListener("pointerdown", onUserIntent, { passive: true });
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      el.removeEventListener("wheel", onUserIntent);
+      el.removeEventListener("touchstart", onUserIntent);
+      el.removeEventListener("pointerdown", onUserIntent);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [restoringAnchor, hasChatContainer, cancelAnchorBackfill]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current++;
+      taskOverviewSeqRef.current++;
+      backfillTokenRef.current++;
+      refreshRunnerRef.current?.cancel();
+      liveTurnBuf.cancel();
+      const curId = secretaryIdRef.current;
+      if (
+        !deletedRef.current &&
+        !disconnectedRef.current &&
+        loadedSecretaryIdRef.current === curId &&
+        stateRef.current
+      ) {
+        const savedAnchor = readChatScrollAnchor(`secretary:${curId}`);
+        writeSecretarySnapshot(curId, {
+          state: stateRef.current,
+          chatMessages: chatMessagesRef.current,
+          hasMore: hasMoreRef.current,
+          oldestSeq: oldestSeqRef.current,
+          anchorId: savedAnchor && !savedAnchor.atBottom ? savedAnchor.anchorId : undefined,
+        });
+      }
+    };
+  }, [liveTurnBuf]);
+
+  useEffect(() => {
+    taskOverviewSeqRef.current++;
+    setRightPreview(null);
+    notFoundReportedRef.current = null;
+    deletedRef.current = false;
+    return () => {
+      backfillTokenRef.current++;
+      liveTurnBuf.cancel();
+    };
+  }, [secretaryId, liveTurnBuf]);
+
+  const handleSecretaryDeleted = useCallback(
+    (notifyList = true) => {
+      deletedRef.current = true;
+      loadSeqRef.current += 1;
+      backfillTokenRef.current += 1;
+      refreshRunnerRef.current?.cancel();
+      liveTurnBuf.cancel();
+      evictSecretarySnapshot(secretaryId);
+      loadedSecretaryIdRef.current = null;
+      stateRef.current = null;
+      chatMessagesRef.current = [];
+      hasMoreRef.current = false;
+      oldestSeqRef.current = null;
+      restoringAnchorRef.current = false;
+      setLoadedSecretaryId(null);
+      setState(null);
+      setChatMessages([]);
+      setHasMore(false);
+      setOldestSeq(null);
+      setRestoringAnchor(false);
+      setConfirmAutoAll(false);
+      setConfirmInterruptTui(false);
+      setConfirmRotate(false);
+      setConfirmReset(false);
+      setLoadError(null);
+      if (notifyList && notFoundReportedRef.current !== secretaryId) {
+        notFoundReportedRef.current = secretaryId;
+        onSessionDeleted?.(secretaryListKey(secretaryId));
+        void onRefreshList();
+      }
+    },
+    [secretaryId, liveTurnBuf, onSessionDeleted, onRefreshList],
+  );
+
+  const previewWorkspaceId = useMemo(
+    () => buildScopedPreviewId("sec", secretaryId),
+    [secretaryId],
+  );
+  const handleOpenFileLink = useCallback((file: FileLinkTarget) => {
+    rightPreviewSeqRef.current += 1;
+    setRightPreview({ kind: "file", file, seq: rightPreviewSeqRef.current });
+  }, []);
+  const handleOpenExternalLink = useCallback((url: string) => {
+    rightPreviewSeqRef.current += 1;
+    setRightPreview({ kind: "web", url, seq: rightPreviewSeqRef.current });
+  }, []);
+  const handleCloseRightPreview = useCallback(() => setRightPreview(null), []);
+
+  const secretaryName = state ? secretaryDisplayName(state.config, identities) : "秘书";
+  const identityLabel = (cfg: { identity?: string; harness?: string }) => {
+    const key = cfg.identity ? `identity:${cfg.identity}` : cfg.harness ? `harness:${cfg.harness}` : "";
+    if (!key) return "未绑定身份";
+    const found = identities.find((i) => i.id === key);
+    const rawId = cfg.identity || cfg.harness || "";
+    if (found) return `${found.name} (${rawId})`;
+    return cfg.identity ? cfg.identity : `${cfg.harness}（默认）`;
+  };
+
+  const clearLiveTurn = useCallback(() => {
+    liveTurnBuf.flush(null);
+  }, [liveTurnBuf]);
+
+  const runRefreshPass = useCallback(
+    async (opts: { silent: boolean }): Promise<{ sawTerminal?: boolean }> => {
+      if (!bridge) return {};
+      const seq = ++loadSeqRef.current;
+      const metricsVerBefore = metricsPatchVerRef.current;
+      const commandsVerBefore = commandsPatchVerRef.current;
+      pendingMetricsRef.current.clear();
+      const tracker = createInFlightTurnBuffer(!liveTurnBuf.current);
+      inFlightRef.current = tracker;
+      try {
+        const next = await bridge.invoke<SecretaryStateResponse>("secretary.get", { secretaryId, limit: PAGE_LIMIT });
+        if (!mountedRef.current || seq !== loadSeqRef.current) return {};
+        inFlightRef.current = null;
+        deletedRef.current = false;
+        notFoundReportedRef.current = null;
+        initialSnapshotRef.current = null;
+        const prevState = stateRef.current;
+        const prevSessionId = prevState?.session.sessionId;
+        const pending = consumePendingSessionMetrics(
+          pendingMetricsRef.current,
+          next.session.sessionId,
+          next.session.metrics,
+        );
+        pendingMetricsRef.current.clear();
+        let nextState: SecretaryStateResponse = pending.applied
+          ? {
+              ...next,
+              session: pending.metrics
+                ? { ...next.session, metrics: pending.metrics }
+                : { ...next.session, metrics: undefined },
+            }
+          : next;
+        if (pending.applied) metricsPatchVerRef.current += 1;
+
+        const nextSid = nextState.session.sessionId;
+        if (
+          !pending.applied &&
+          nextSid &&
+          metricsPatchVerRef.current !== metricsVerBefore &&
+          latestMetricsPatchRef.current?.sessionId === nextSid
+        ) {
+          const patchedMetrics = latestMetricsPatchRef.current.metrics;
+          nextState = {
+            ...nextState,
+            session: patchedMetrics
+              ? { ...nextState.session, metrics: patchedMetrics }
+              : { ...nextState.session, metrics: undefined },
+          };
+        }
+        if (
+          nextSid &&
+          nextState.nativeCommands &&
+          commandsPatchVerRef.current !== commandsVerBefore &&
+          latestCommandsPatchRef.current?.sessionId === nextSid
+        ) {
+          nextState = {
+            ...nextState,
+            nativeCommands: patchDynamicCommands(nextState.nativeCommands, latestCommandsPatchRef.current.commands),
+          };
+        }
+
+        const isSameLoadedSecretary = loadedSecretaryIdRef.current === secretaryId;
+        const nextChatResult = mergeIncomingSecretaryChat({
+          prevMessages: isSameLoadedSecretary ? chatMessagesRef.current : [],
+          prevHasMore: hasMoreRef.current,
+          prevOldestSeq: oldestSeqRef.current,
+          incomingMessages: next.chat,
+          incomingHasMore: next.hasMore,
+          incomingOldestSeq: next.oldestSeq,
+          preserveLoadedOlder: isSameLoadedSecretary,
+        });
+
+        loadedSecretaryIdRef.current = secretaryId;
+        stateRef.current = nextState;
+        chatMessagesRef.current = nextChatResult.messages;
+        hasMoreRef.current = nextChatResult.hasMore;
+        oldestSeqRef.current = nextChatResult.oldestSeq;
+
+        setLoadedSecretaryId(secretaryId);
+        setHasFreshState(true);
+        setState(nextState);
+        setLoadError(null);
+        if (next.session.state === "idle" || next.session.state === "running") setLoginRequired(false);
+        const sessionChanged = Boolean(prevSessionId && prevSessionId !== next.session.sessionId);
+        const baseLiveTurn = next.liveTurn ?? (!sessionChanged && next.session.busy ? liveTurnBuf.current ?? undefined : undefined);
+        const reconciled = reconcileLiveTurnSnapshot(baseLiveTurn, sessionChanged ? null : liveTurnBuf.current, tracker);
+        liveTurnBuf.flush(reconciled);
+        setChatMessages(nextChatResult.messages);
+        setHasMore(nextChatResult.hasMore);
+        setOldestSeq(nextChatResult.oldestSeq);
+
+        const savedAnchor = readChatScrollAnchor(`secretary:${secretaryId}`);
+        writeSecretarySnapshot(secretaryId, {
+          state: nextState,
+          chatMessages: nextChatResult.messages,
+          hasMore: nextChatResult.hasMore,
+          oldestSeq: nextChatResult.oldestSeq,
+          anchorId: savedAnchor && !savedAnchor.atBottom ? savedAnchor.anchorId : undefined,
+        });
+
+        if (!didInitialBackfillRef.current) {
+          didInitialBackfillRef.current = true;
+          const saved = readChatScrollAnchor(`secretary:${secretaryId}`);
+          const targetAnchorId =
+            !userCancelledBackfillRef.current && saved && !saved.atBottom && saved.anchorId
+              ? saved.anchorId
+              : null;
+          if (
+            targetAnchorId &&
+            !nextChatResult.messages.some((m) => m.id === targetAnchorId) &&
+            nextChatResult.hasMore &&
+            nextChatResult.oldestSeq !== null &&
+            visibleRef.current
+          ) {
+            const token = ++backfillTokenRef.current;
+            void (async () => {
+              let curHasMore = nextChatResult.hasMore;
+              let curOldestSeq: number | null = nextChatResult.oldestSeq;
+              let pages = 0;
+              try {
+                while (pages < MAX_ANCHOR_BACKFILL_PAGES && curHasMore && curOldestSeq !== null) {
+                  if (pages > 0) await nextFrame();
+                  if (!mountedRef.current || deletedRef.current || !visibleRef.current || backfillTokenRef.current !== token) {
+                    return;
+                  }
+                  const expectedOldestSeq = curOldestSeq;
+                  let page: SecretaryChatPageResponse;
+                  try {
+                    page = await bridge.invoke<SecretaryChatPageResponse>("secretary.get", {
+                      secretaryId,
+                      beforeSeq: expectedOldestSeq,
+                      limit: PAGE_LIMIT,
+                    });
+                  } catch (err) {
+                    if (mountedRef.current && backfillTokenRef.current === token && isSecretaryNotFoundError(err)) {
+                      handleSecretaryDeleted(true);
+                    }
+                    return;
+                  }
+                  if (
+                    !mountedRef.current ||
+                    deletedRef.current ||
+                    !visibleRef.current ||
+                    backfillTokenRef.current !== token ||
+                    oldestSeqRef.current !== expectedOldestSeq
+                  ) {
+                    return;
+                  }
+                  if (page.chat.length === 0) {
+                    hasMoreRef.current = false;
+                    setHasMore(false);
+                    return;
+                  }
+                  if (page.chat[page.chat.length - 1].seq >= expectedOldestSeq) {
+                    return;
+                  }
+                  pages += 1;
+                  const hitTarget = page.chat.some((m) => m.id === targetAnchorId);
+                  const merged = mergeSequencedPages(page.chat, chatMessagesRef.current);
+                  chatMessagesRef.current = merged;
+                  hasMoreRef.current = page.hasMore;
+                  oldestSeqRef.current = page.oldestSeq;
+                  setChatMessages(merged);
+                  setHasMore(page.hasMore);
+                  setOldestSeq(page.oldestSeq);
+                  if (hitTarget) return;
+                  curHasMore = page.hasMore;
+                  curOldestSeq = page.oldestSeq;
+                  if (curOldestSeq === null || curOldestSeq >= expectedOldestSeq) return;
+                }
+              } finally {
+                if (mountedRef.current && backfillTokenRef.current === token && restoringAnchorRef.current) {
+                  restoringAnchorRef.current = false;
+                  setRestoringAnchor(false);
+                }
+              }
+            })();
+          } else if (restoringAnchorRef.current) {
+            restoringAnchorRef.current = false;
+            setRestoringAnchor(false);
+          }
+        }
+        return { sawTerminal: tracker.sawTerminal };
+      } catch (err) {
+        if (mountedRef.current && seq === loadSeqRef.current) {
+          inFlightRef.current = null;
+          if (isSecretaryNotFoundError(err)) {
+            handleSecretaryDeleted(true);
+            return {};
+          }
+          if (restoringAnchorRef.current) {
+            restoringAnchorRef.current = false;
+            setRestoringAnchor(false);
+          }
+          if (!opts.silent) {
+            const msg = formatVortexError(err);
+            setLoadError(msg);
+            onStatus(msg, true);
+          }
+        }
+        return {};
+      }
+    },
+    [bridge, secretaryId, liveTurnBuf, onStatus, handleSecretaryDeleted],
+  );
+
+  const refresh = useCallback(
+    (opts: { silent?: boolean } = {}) => {
+      if (!bridge) return Promise.resolve();
+      return refreshRunnerRef.current!.run(secretaryId, opts, runRefreshPass);
+    },
+    [bridge, secretaryId, runRefreshPass],
+  );
+
+  const managedGroups = useMemo(
+    () =>
+      partitionManagedGroups(
+        groups,
+        secretaryId,
+        state?.managedGroupIds,
+        state?.coManagedGroupIds,
+      ),
+    [groups, secretaryId, state?.managedGroupIds, state?.coManagedGroupIds],
+  );
+
+  const isCurrentSecretaryLoaded = Boolean(state) && loadedSecretaryId === secretaryId;
+  const managedWorkspaceIds = useMemo(
+    () => (isCurrentSecretaryLoaded ? [...managedGroups.allManagedGroupIds].sort() : null),
+    [isCurrentSecretaryLoaded, managedGroups.allManagedGroupIds],
+  );
+  const managedWorkspaceIdsKey = managedWorkspaceIds ? managedWorkspaceIds.join("\0") : null;
+  const managedWorkspaceIdsRef = useRef<string[] | null>(null);
+  managedWorkspaceIdsRef.current = managedWorkspaceIds;
+
+  const loadTaskOverview = useCallback(async () => {
+    if (!bridge) return;
+    const workspaceIds = managedWorkspaceIdsRef.current;
+    if (workspaceIds === null) return;
+    const seq = ++taskOverviewSeqRef.current;
+    if (workspaceIds.length === 0) {
+      setTaskOverview([]);
+      return;
+    }
+    try {
+      const res = await bridge.invoke<TaskOverviewResponse>("tasks.overview", { workspaceIds });
+      if (mountedRef.current && seq === taskOverviewSeqRef.current) {
+        setTaskOverview(Array.isArray(res?.groups) ? res.groups : []);
+      }
+    } catch {
+      // Non-critical reference picker data.
+    }
+  }, [bridge]);
+
+  useEffect(() => {
+    const savedDraft = readSecretaryDraft(secretaryId);
+    draftRef.current = savedDraft;
+    setDraft(savedDraft);
+    const savedQuotes = readQuoteDraft(`secretary:${secretaryId}`);
+    quoteQueueRef.current = savedQuotes;
+    setQuoteQueue(savedQuotes);
+    setFocusQuoteId(null);
+    const unsubPrefill = subscribeDraftPrefill((notice) => {
+      if (notice.key !== `secretary:${secretaryId}`) return;
+      draftRef.current = notice.text;
+      setDraft(notice.text);
+    });
+    return () => {
+      unsubPrefill();
+    };
+  }, [secretaryId]);
+
+  const prefilledHandoffSeqRef = useRef(0);
+  const handledHandoffSeqRef = useRef(0);
+  useEffect(() => {
+    if (!handoffRequest || handoffRequest.secretaryId !== secretaryId) return;
+    if (handoffRequest.seq <= handledHandoffSeqRef.current) return;
+    if (handoffRequest.firstTask && handoffRequest.seq > prefilledHandoffSeqRef.current) {
+      prefilledHandoffSeqRef.current = handoffRequest.seq;
+      draftRef.current = handoffRequest.firstTask;
+      setDraft(handoffRequest.firstTask);
+      saveSecretaryDraft(secretaryId, handoffRequest.firstTask);
+    }
+    if (!state || loadedSecretaryId !== secretaryId || !hasFreshState) return;
+    handledHandoffSeqRef.current = handoffRequest.seq;
+    onHandoffHandled?.(handoffRequest.seq);
+    if (!handoffRequest.autoEnable || state.config.enabled) {
+      if (handoffRequest.firstTask) {
+        onStatus(`已切换到「${secretaryName}」并填入首条任务，按回车即可发送。`);
+      }
+      return;
+    }
+    if (!(state.config.identity || state.config.harness)) {
+      onStatus(`已填入首条任务；请先为「${secretaryName}」绑定身份后再启用。`, true);
+      return;
+    }
+    if (!bridge) return;
+    void (async () => {
+      setBusyAction("enable");
+      try {
+        await bridge.invoke("secretary.configure", { secretaryId, enabled: true });
+        await Promise.all([refresh({ silent: true }), onRefreshList()]);
+        if (mountedRef.current) {
+          onStatus(`已自动启用「${secretaryName}」并填入首条任务，按回车即可发送。`);
+        }
+      } catch (err) {
+        if (mountedRef.current) onStatus(formatVortexError(err), true);
+      } finally {
+        if (mountedRef.current) setBusyAction(null);
+      }
+    })();
+  }, [handoffRequest, secretaryId, state, loadedSecretaryId, hasFreshState, bridge, secretaryName, onHandoffHandled, onRefreshList, onStatus, refresh]);
+
+  useEffect(() => {
+    const silent = loadedSecretaryIdRef.current === secretaryId;
+    void refresh({ silent });
+  }, [refresh, secretaryId]);
+  useEffect(() => {
+    if (managedWorkspaceIdsKey === null) return;
+    void loadTaskOverview();
+  }, [loadTaskOverview, secretaryId, managedWorkspaceIdsKey]);
+  useEffect(() => {
+    const signalBumped = refreshSignal !== lastRefreshSignalRef.current;
+    if (signalBumped) lastRefreshSignalRef.current = refreshSignal;
+    if (!visible) {
+      backfillTokenRef.current += 1;
+      if (restoringAnchorRef.current) {
+        didInitialBackfillRef.current = false;
+        hiddenDirtyRef.current.state = true;
+      }
+      if (signalBumped) {
+        hiddenDirtyRef.current.state = true;
+        hiddenDirtyRef.current.tasks = true;
+      }
+      return;
+    }
+    const dirty = hiddenDirtyRef.current;
+    const needState = signalBumped || dirty.state;
+    const needTasks = signalBumped || dirty.tasks;
+    dirty.state = false;
+    dirty.tasks = false;
+    if (needState) void refresh({ silent: true });
+    if (needTasks) void loadTaskOverview();
+  }, [visible, refreshSignal, refresh, loadTaskOverview]);
+
+  useUiEvent<{ progressChanged?: boolean; groupChanged?: boolean }>("hikoo.as-ai-has-written.changed", (payload) => {
+    if (payload?.progressChanged || payload?.groupChanged) {
+      if (visibleRef.current) void loadTaskOverview();
+      else hiddenDirtyRef.current.tasks = true;
+    }
+  });
+
+  useUiEvent<SecretaryQuotaChangedPayload>("hikoo.as-ai-has-written.quota.changed", (payload) => {
+    if (
+      !shouldRefreshSecretaryForQuotaEvent(
+        payload,
+        stateRef.current,
+        loadedSecretaryIdRef.current,
+        secretaryIdRef.current,
+        identitiesRef.current,
+      )
+    ) {
+      return;
+    }
+    if (visibleRef.current) void refresh({ silent: true });
+    else hiddenDirtyRef.current.state = true;
+  });
+
+  const managedTaskOverview = useMemo(() => {
+    if (managedGroups.allManagedGroupIds.size === 0) return [];
+    return taskOverview.filter((g) => managedGroups.allManagedGroupIds.has(g.workspaceId));
+  }, [managedGroups.allManagedGroupIds, taskOverview]);
+
+  useUiEvent<HarnessSessionEventPayload>("harness.session.event", (payload) => {
+    const sid = payload?.sessionId;
+    const ev = payload?.event;
+    if (!sid || !ev) return;
+    const activeSessionId = stateRef.current?.session.sessionId;
+    const isMetricEvent =
+      ev.type === "metrics" ||
+      ev.type === "async-reply" ||
+      ev.type === "turn-completed" ||
+      ev.type === "turn-failed" ||
+      ev.type === "session-closed";
+    if (!activeSessionId || sid !== activeSessionId) {
+      if (inFlightRef.current) {
+        if (isMetricEvent) recordPendingSessionMetrics(pendingMetricsRef.current, sid, ev);
+      } else if (isMetricEvent) {
+        setState((prev) => {
+          if (!prev || prev.session.sessionId !== sid) return prev;
+          const { changed, metrics } = applySessionEventMetrics(prev.session.metrics, ev);
+          if (!changed) return prev;
+          metricsPatchVerRef.current += 1;
+          return {
+            ...prev,
+            session: metrics ? { ...prev.session, metrics } : { ...prev.session, metrics: undefined },
+          };
+        });
+      }
+      return;
+    }
+    if (isMetricEvent) {
+      const baseMetrics =
+        latestMetricsPatchRef.current?.sessionId === activeSessionId
+          ? latestMetricsPatchRef.current.metrics
+          : stateRef.current?.session.metrics;
+      const syncRes = applySessionEventMetrics(baseMetrics, ev);
+      if (syncRes.changed) {
+        metricsPatchVerRef.current += 1;
+        latestMetricsPatchRef.current = { sessionId: activeSessionId, metrics: syncRes.metrics };
+      }
+      setState((prev) => {
+        if (!prev || prev.session.sessionId !== activeSessionId) return prev;
+        const { changed, metrics } = applySessionEventMetrics(prev.session.metrics, ev);
+        if (!changed) return prev;
+        return {
+          ...prev,
+          session: metrics ? { ...prev.session, metrics } : { ...prev.session, metrics: undefined },
+        };
+      });
+      if (ev.type === "metrics" || ev.type === "async-reply") return;
+    }
+    if (ev.type === "commands") {
+      commandsPatchVerRef.current += 1;
+      latestCommandsPatchRef.current = { sessionId: activeSessionId, commands: ev.commands };
+      setState((prev) => {
+        if (!prev || prev.session.sessionId !== activeSessionId || !prev.nativeCommands) return prev;
+        return { ...prev, nativeCommands: patchDynamicCommands(prev.nativeCommands, ev.commands) };
+      });
+      return;
+    }
+    const inFlight = inFlightRef.current;
+    if (inFlight) recordInFlightTurnEvent(inFlight, ev);
+    const applied = applyLiveTurnEvent(liveTurnBuf.current, ev);
+    if (isLifecycleSessionEvent(ev.type) || applied.terminal) {
+      liveTurnBuf.flush(applied.liveTurn);
+    } else {
+      liveTurnBuf.schedule(applied.liveTurn);
+    }
+    if (applied.terminal && !inFlight) void refresh({ silent: true });
+  });
+
+  useUiEvent("throne.disconnected", () => {
+    disconnectedRef.current = true;
+    loadSeqRef.current += 1;
+    backfillTokenRef.current += 1;
+    refreshRunnerRef.current?.cancel();
+    clearSecretarySnapshots();
+  });
+
+  useUiEvent("throne.reconnected", () => {
+    disconnectedRef.current = false;
+    if (visibleRef.current) {
+      void refresh({ silent: true });
+      void loadTaskOverview();
+    } else {
+      hiddenDirtyRef.current.state = true;
+      hiddenDirtyRef.current.tasks = true;
+    }
+  });
+
+  const syncBoth = () => Promise.all([refresh({ silent: true }), onRefreshList()]);
+
+  const handleChatScroll = () => {
+    scrollAnchor.handleScroll();
+    if (!scrollAnchor.isProgrammaticScroll()) {
+      cancelAnchorBackfill();
+    }
+  };
+
+  const handleScrollToBottom = () => {
+    if (restoringAnchorRef.current) {
+      pendingScrollToBottomRef.current = true;
+      cancelAnchorBackfill();
+      return;
+    }
+    cancelAnchorBackfill();
+    scrollAnchor.scrollToBottom({ behavior: "smooth" });
+  };
+
+  const handleForwarded = useCallback(() => {
+    void onRefreshList();
+  }, [onRefreshList]);
+
+  const beforePrepend = scrollAnchor.beforePrepend;
+  const handleLoadOlder = useCallback(async () => {
+    const curOldestSeq = oldestSeqRef.current;
+    if (!bridge || !hasMoreRef.current || curOldestSeq === null || loadingMore) return;
+    cancelAnchorBackfill();
+    const targetSecretaryId = secretaryIdRef.current;
+    const expectedOldestSeq = curOldestSeq;
+    setLoadingMore(true);
+    try {
+      const page = await bridge.invoke<SecretaryChatPageResponse>("secretary.get", {
+        secretaryId: targetSecretaryId, beforeSeq: expectedOldestSeq, limit: PAGE_LIMIT,
+      });
+      if (
+        !mountedRef.current ||
+        deletedRef.current ||
+        secretaryIdRef.current !== targetSecretaryId ||
+        oldestSeqRef.current !== expectedOldestSeq
+      ) {
+        return;
+      }
+      if (page.chat.length === 0) {
+        hasMoreRef.current = false;
+        setHasMore(false);
+        return;
+      }
+      if (page.chat[page.chat.length - 1].seq >= expectedOldestSeq) return;
+      beforePrepend();
+      const merged = mergeSequencedPages(page.chat, chatMessagesRef.current);
+      chatMessagesRef.current = merged;
+      hasMoreRef.current = page.hasMore;
+      oldestSeqRef.current = page.oldestSeq;
+      setChatMessages(merged);
+      setHasMore(page.hasMore);
+      setOldestSeq(page.oldestSeq);
+    } catch (err) {
+      if (mountedRef.current && secretaryIdRef.current === targetSecretaryId) {
+        if (isSecretaryNotFoundError(err)) {
+          handleSecretaryDeleted(true);
+          return;
+        }
+        onStatus(formatVortexError(err), true);
+      }
+    } finally {
+      if (mountedRef.current) setLoadingMore(false);
+    }
+  }, [bridge, loadingMore, cancelAnchorBackfill, beforePrepend, handleSecretaryDeleted, onStatus]);
+
+  const updateQuoteQueue = useCallback((updater: (prev: DraftQuoteItem[]) => DraftQuoteItem[]) => {
+    const key = `secretary:${secretaryIdRef.current}`;
+    const next = updater(quoteQueueRef.current);
+    quoteQueueRef.current = next;
+    saveQuoteDraft(key, next);
+    setQuoteQueue(next);
+  }, []);
+
+  const handleAddQuote = useCallback(
+    (incoming: Omit<DraftQuoteItem, "localId">, focusNote: boolean) => {
+      const res = appendDraftQuote(quoteQueueRef.current, incoming);
+      if (res.capped) {
+        onStatus("单次最多引用 20 段内容。", true);
+        return;
+      }
+      quoteQueueRef.current = res.list;
+      saveQuoteDraft(`secretary:${secretaryIdRef.current}`, res.list);
+      setQuoteQueue(res.list);
+      if (focusNote && res.targetId) setFocusQuoteId(res.targetId);
+    },
+    [onStatus],
+  );
+
+  const handleUpdateQuoteNote = useCallback((localId: string, note: string) => {
+    updateQuoteQueue((prev) => prev.map((item) => (item.localId === localId ? { ...item, note } : item)));
+  }, [updateQuoteQueue]);
+
+  const handleRemoveQuote = useCallback((localId: string) => {
+    updateQuoteQueue((prev) => prev.filter((item) => item.localId !== localId));
+  }, [updateQuoteQueue]);
+
+  const handleClearQuotes = useCallback(() => {
+    updateQuoteQueue(() => []);
+    setFocusQuoteId(null);
+  }, [updateQuoteQueue]);
+
+  const handleSend = async (
+    attachments?: ChatAttachmentItem[],
+    commandMode?: PrivateCommandMode,
+    overrideText?: string,
+  ): Promise<boolean> => {
+    if (!bridge || !state || sending) return false;
+    const text = overrideText ?? draftRef.current;
+    const isSlashExec = overrideText !== undefined && commandMode !== "text";
+    const activeItems = isSlashExec ? [] : quoteQueueRef.current;
+    const activeQuotes = activeItems.length > 0 ? toPayloadQuotes(activeItems) : undefined;
+    const canSendQuoteOnly = Boolean(activeQuotes && hasAnyQuoteNote(activeQuotes));
+    const hasAttachments = !isSlashExec && Boolean(attachments?.length);
+    if (!text.trim() && !canSendQuoteOnly && !hasAttachments) {
+      onStatus(activeQuotes ? "请填写批注或输入补充内容。" : "请先输入想对秘书说的内容。");
+      return false;
+    }
+    const sentSecId = secretaryId;
+    if (restoringAnchorRef.current) pendingScrollToBottomRef.current = true;
+    cancelAnchorBackfill();
+    const sentQuoteKey = `secretary:${sentSecId}`;
+    const prevDraft = draftRef.current;
+    const prevQuotes = activeItems.length > 0 ? [...activeItems] : null;
+
+    // Synchronously clear draft & quotes on submit so subsequent typing forms the next message cleanly.
+    draftRef.current = "";
+    setDraft("");
+    saveSecretaryDraft(sentSecId, "");
+    if (prevQuotes) {
+      quoteQueueRef.current = [];
+      saveQuoteDraft(sentQuoteKey, []);
+      setQuoteQueue([]);
+      setFocusQuoteId(null);
+    }
+
+    setSending(true);
+    try {
+      const res = await bridge.invoke<{ commandResult?: PrivateCommandResult }>("secretary.chat.send", {
+        secretaryId: sentSecId,
+        ...(text.trim() ? { text } : {}),
+        ...(activeQuotes ? { quotes: activeQuotes } : {}),
+        ...(hasAttachments ? { attachments } : {}),
+        ...(commandMode ? { commandMode } : {}),
+      });
+      if (!mountedRef.current) return true;
+      setLoginRequired(false);
+      if (res?.commandResult) {
+        const cr = res.commandResult;
+        onStatus(
+          cr.notice ||
+            (cr.kind === "handoff"
+              ? "已完成秘书会话无损换代。"
+              : `已执行 ${cr.command.startsWith("/") ? cr.command : `/${cr.command}`}。`),
+        );
+      }
+      scrollAnchor.scrollToBottom({ behavior: "auto" });
+      await syncBoth();
+      return true;
+    } catch (err) {
+      if (prevDraft && !readSecretaryDraft(sentSecId)) {
+        saveSecretaryDraft(sentSecId, prevDraft);
+        if (mountedRef.current && secretaryIdRef.current === sentSecId && !draftRef.current) {
+          draftRef.current = prevDraft;
+          setDraft(prevDraft);
+        }
+      }
+      if (prevQuotes && readQuoteDraft(sentQuoteKey).length === 0) {
+        saveQuoteDraft(sentQuoteKey, prevQuotes);
+        if (mountedRef.current && secretaryIdRef.current === sentSecId && quoteQueueRef.current.length === 0) {
+          quoteQueueRef.current = prevQuotes;
+          setQuoteQueue(prevQuotes);
+        }
+      }
+      if (!mountedRef.current) return false;
+      if (isPrivateCommandError(err)) throw err;
+      const msg = formatVortexError(err);
+      if (isLoginRequiredError(err)) setLoginRequired(true);
+      onStatus(msg, true);
+      return false;
+    } finally {
+      if (mountedRef.current) setSending(false);
+    }
+  };
+
+  const handleOpenDesktop = useCallback(async () => {
+    if (!bridge) return;
+    const res = await bridge.invoke<{ opened?: boolean; directoryApplied?: boolean }>("secretary.openDesktop", { secretaryId });
+    onStatus(
+      res?.directoryApplied === false
+        ? "已打开秘书原生桌面端主窗口（该桌面端暂不支持直接定位工作区目录）。"
+        : "已在原生桌面端窗口打开秘书工作区。",
+    );
+  }, [bridge, secretaryId, onStatus]);
+
+  const handleApplyFallback = async (identityId?: string) => {
+    if (!bridge) return;
+    try {
+      await bridge.invoke("secretary.fallback.apply", {
+        secretaryId,
+        ...(identityId ? { identityId } : {}),
+      });
+      clearLiveTurn();
+      await syncBoth();
+      if (mountedRef.current) {
+        onStatus(
+          t("written.fallback.toast.applied", "已将「{name}」切换至备选身份续跑。", {
+            name: secretaryName,
+          }),
+        );
+      }
+    } catch (err) {
+      if (mountedRef.current) onStatus(formatVortexError(err), true);
+    }
+  };
+
+  const handleRestoreFallback = async () => {
+    if (!bridge) return;
+    try {
+      await bridge.invoke("secretary.fallback.restore", { secretaryId });
+      clearLiveTurn();
+      await syncBoth();
+      if (mountedRef.current) {
+        onStatus(
+          t("written.fallback.toast.restored", "已将「{name}」切回原身份。", {
+            name: secretaryName,
+          }),
+        );
+      }
+    } catch (err) {
+      if (mountedRef.current) onStatus(formatVortexError(err), true);
+    }
+  };
+
+  const runHeaderAction = async (action: string) => {
+    if (!bridge || busyAction) return;
+    if (action === "enable" && !(state?.config.identity || state?.config.harness)) { onOpenSecretaryConfig(secretaryId); return; }
+    setBusyAction(action);
+    try {
+      if (action === "refresh") {
+        await Promise.all([refresh({ silent: false }), onRefreshList()]); onStatus("已刷新秘书状态。");
+      } else if (action === "enable") {
+        await bridge.invoke("secretary.configure", { secretaryId, enabled: true }); await syncBoth(); onStatus(`${secretaryName}已启用。`);
+      } else if (action === "start") {
+        await bridge.invoke("secretary.session.start", { secretaryId }); setLoginRequired(false); await syncBoth(); onStatus(`${secretaryName}已启动。`);
+      } else if (action === "stop") {
+        await bridge.invoke("secretary.session.stop", { secretaryId }); clearLiveTurn(); await syncBoth(); onStatus(`${secretaryName}已停止。`);
+      } else if (action === "interrupt") {
+        await bridge.invoke("secretary.session.interrupt", { secretaryId }); onStatus("已请求中断当前回合。");
+      } else if (action === "rotate") {
+        if (restoringAnchorRef.current) pendingScrollToBottomRef.current = true;
+        cancelAnchorBackfill();
+        const res = await bridge.invoke<SecretaryRotateResponse>("secretary.session.rotate", { secretaryId });
+        setConfirmRotate(false);
+        clearLiveTurn();
+        scrollAnchor.scrollToBottom({ behavior: "auto" });
+        await syncBoth();
+        onStatus(
+          res?.nativeArchived
+            ? t("written.sec.rotate.doneArchived", "已完成「{name}」无损换代，已注入三层上下文并归档旧原生会话。", { name: secretaryName })
+            : t("written.sec.rotate.done", "已完成「{name}」无损换代，已注入摘要、近期原文与项目组快照。", { name: secretaryName }),
+        );
+      } else if (action === "reset" || action === "detach") {
+        if (restoringAnchorRef.current) pendingScrollToBottomRef.current = true;
+        cancelAnchorBackfill();
+        await bridge.invoke(action === "detach" ? "secretary.session.detach" : "secretary.session.reset", { secretaryId });
+        setConfirmReset(false);
+        clearLiveTurn();
+        scrollAnchor.scrollToBottom({ behavior: "auto" });
+        await syncBoth();
+        onStatus(action === "detach" ? "已解绑原生会话并开启新对话（原原生历史未受影响）。" : "已清空重开新的秘书对话。");
+      } else if (action === "open-terminal") {
+        await bridge.invoke("secretary.openTerminal", { secretaryId }); onStatus("已为秘书身份打开 CLI 登录终端。");
+      } else if (action === "enter-tui" || action === "enter-tui-force") {
+        try {
+          await bridge.invoke("secretary.enterTui", {
+            secretaryId,
+            ...(action === "enter-tui-force" ? { interruptIfRunning: true } : {}),
+          });
+          setConfirmInterruptTui(false);
+          await syncBoth();
+          onStatus(`已切入「${secretaryName}」原生 TUI 人工接管，退出后自动恢复后台托管。`);
+        } catch (err) {
+          const code = (err as { details?: { code?: string } } | null)?.details?.code;
+          if (action === "enter-tui" && code === "MEMBER_TURN_RUNNING") {
+            setConfirmInterruptTui(true);
+            return;
+          }
+          throw err;
+        }
+      } else if (action === "exit-tui") {
+        await bridge.invoke("secretary.exitTui", { secretaryId });
+        await syncBoth();
+        onStatus(`已结束「${secretaryName}」TUI 接管并交回后台托管。`);
+      } else if (action === "refresh-quota") {
+        const curState = stateRef.current;
+        const scope = curState?.quotaScope
+          ? { scope: curState.quotaScope.scope, id: curState.quotaScope.id }
+          : curState?.quota
+            ? { scope: curState.quota.scope, id: curState.quota.scopeId }
+            : resolveBindingQuotaScope(curState?.config, identities);
+        if (scope) {
+          const req = buildSecretaryQuotaRefreshCall(scope);
+          await bridge.invoke(req.method, req.params);
+          await refresh({ silent: true });
+          onStatus("已刷新秘书额度。");
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = formatVortexError(err);
+      if (isLoginRequiredError(err)) setLoginRequired(true);
+      onStatus(msg, true);
+    } finally {
+      if (mountedRef.current) setBusyAction(null);
+    }
+  };
+
+  const handleApprove = async (item: SecretaryApproval, editedText?: string) => {
+    if (!bridge) throw new Error("暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。");
+    const params: Record<string, unknown> = editedText !== undefined ? { secretaryId, id: item.id, text: editedText } : { secretaryId, id: item.id };
+    let selfDeleted = false;
+    try {
+      const { approval: approved } = await bridge.invoke<{ approval: SecretaryApproval }>("secretary.approvals.approve", params);
+      if (approved.status === "failed") {
+        const rawErr = approved.result?.error?.trim() ?? "";
+        const errMsg = !rawErr
+          ? t("written.sec.approval.failedFallback", "审批已通过，但未能执行，请检查配置后重新发起。")
+          : /^[A-Z][A-Z0-9_]+$/.test(rawErr)
+            ? `审批已通过，但未能执行：${formatVortexError({ code: rawErr })}。请根据提示排查后重新发起。`
+            : rawErr;
+        onStatus(errMsg, true);
+        throw new Error(errMsg);
+      } else if (approved.kind === "create-group") {
+        const wsId = approved.result?.workspaceId || approved.workspaceId;
+        const failedCount = approved.result?.failedStarts?.length ?? 0;
+        onStatus(
+          failedCount > 0
+            ? `已创建项目组「${approved.groupName}」（${wsId}），但有 ${failedCount} 位成员启动失败。`
+            : `已创建项目组「${approved.groupName}」（${wsId}），可在下方回执一键前往。`,
+          failedCount > 0,
+        );
+      } else if (approved.kind === "team-plan") {
+        const added = approved.result?.addedMembers?.length ?? 0;
+        const failed = approved.result?.failedMembers?.length ?? 0;
+        const failedStarts = approved.result?.failedStarts?.length ?? 0;
+        const issues = [failed > 0 ? `${failed} 人入组失败` : "", failedStarts > 0 ? `${failedStarts} 人启动失败` : ""].filter(Boolean);
+        onStatus(
+          issues.length > 0
+            ? `已批准「${approved.groupName}」组队方案：成功入组 ${added} 人（${issues.join("，")}）。`
+            : `已批准「${approved.groupName}」组队方案，成功入组 ${added} 人。`,
+          issues.length > 0,
+        );
+      } else if (approved.kind === "progress-update") {
+        onStatus(approved.clearProgress ? `已清空「${approved.groupName}」实时进展。` : `已更新「${approved.groupName}」实时进展。`);
+      } else if (approved.kind === "governed-action") {
+        const actionText =
+          secretaryActionTitle(approved.governedAction?.action, approved.summaryText) ||
+          t("written.sec.approval.governedBadge", "受控动作");
+        const rawData =
+          approved.result?.data && typeof approved.result.data === "object"
+            ? (approved.result.data as Record<string, unknown>)
+            : null;
+        if (rawData?.selfDeleted === true) {
+          selfDeleted = true;
+          handleSecretaryDeleted(false);
+          onSessionDeleted?.(secretaryListKey(secretaryId));
+          onStatus(t("written.sec.approval.selfDeletedDone", "已批准并执行「删除秘书」，该秘书已移除。"));
+        } else {
+          let detailText = "";
+          if (rawData && Array.isArray(rawData.models)) {
+            const isEn = i18n.get() === "en";
+            const names = rawData.models
+              .slice(0, 3)
+              .map((m) => (m && typeof m === "object" ? (m as { name?: unknown; id?: unknown }).name ?? (m as { id?: unknown }).id : undefined))
+              .filter((n): n is string => typeof n === "string" && n.trim().length > 0);
+            const namesPart = names.length ? (isEn ? ` (${names.join(", ")})` : `（${names.join("、")}）`) : "";
+            detailText = t("written.sec.approval.governedModels", "{count} 个模型{names}", {
+              count: rawData.models.length,
+              names: namesPart,
+            });
+          } else if (rawData?.ok === true && typeof rawData.latencyMs === "number") {
+            detailText = t("written.sec.approval.governedLatency", "网关已连通（{ms} ms）", { ms: rawData.latencyMs });
+          } else if (i18n.get() !== "en" && approved.result?.summary && approved.result.summary !== "操作完成。") {
+            detailText = approved.result.summary;
+          }
+          onStatus(
+            detailText
+              ? t("written.sec.approval.governedDoneDetail", "已批准并执行「{action}」：{detail}", {
+                  action: actionText,
+                  detail: detailText,
+                })
+              : t("written.sec.approval.governedDone", "已批准并执行「{action}」。", { action: actionText }),
+          );
+        }
+      } else {
+        onStatus(`已发到「${approved.groupName}」${approved.result?.seq ? `（#${approved.result.seq}）` : ""}，待投递。`);
+      }
+    } finally {
+      if (selfDeleted) {
+        await onRefreshList().catch(() => undefined);
+      } else {
+        await syncBoth().catch(() => undefined);
+        void loadTaskOverview();
+      }
+    }
+  };
+
+  const handleReject = async (item: SecretaryApproval) => {
+    if (!bridge) return;
+    await bridge.invoke("secretary.approvals.reject", { secretaryId, id: item.id });
+    onStatus(t("written.sec.approval.rejected", "已拒绝该条秘书提案。"));
+    await syncBoth();
+  };
+
+  const commitApprovalMode = async (next: SecretaryApprovalMode) => {
+    if (!bridge || !state || approvalBusy) return;
+    const prev = resolveSecretaryApprovalMode(state.config);
+    if (next === prev) return;
+    setApprovalBusy(true);
+    try {
+      await bridge.invoke("secretary.configure", {
+        secretaryId,
+        approvalMode: next,
+        autonomousGroupControl: next === "auto-all",
+      });
+      await syncBoth();
+      if (!mountedRef.current) return;
+      const modeLabel = APPROVAL_MODE_MAP[next].label;
+      const hasPending = state.approvals.some((a) => a.status === "pending");
+      onStatus(
+        isWideningApprovalMode(prev, next) && hasPending
+          ? `已切换为「${modeLabel}」（仅对后续新提案生效，待审批队列中历史草稿仍需手动确认）。`
+          : isWideningApprovalMode(prev, next)
+            ? `已切换为「${modeLabel}」（仅对后续新提案生效）。`
+            : `已切换为「${modeLabel}」。`,
+      );
+    } catch (err) {
+      if (mountedRef.current) onStatus(formatVortexError(err), true);
+    } finally {
+      if (mountedRef.current) setApprovalBusy(false);
+    }
+  };
+
+  const handleRequestApprovalMode = (rawNext: string) => {
+    if (!state || approvalBusy) return;
+    if (rawNext !== "manual" && rawNext !== "auto-routine" && rawNext !== "auto-all") return;
+    const current = resolveSecretaryApprovalMode(state.config);
+    if (rawNext === current) return;
+    if (rawNext === "auto-all") {
+      setConfirmAutoAll(true);
+      return;
+    }
+    void commitApprovalMode(rawNext);
+  };
+
+  if (!state) {
+    return (
+      <div className="written-empty-center">
+        <EmptyState center title={loadError ? "未能加载秘书" : "正在加载秘书…"} text={loadError ?? "正在读取私聊记录与负责项目组。"}
+          actions={loadError ? <Button size="small" variant="primary" onClick={() => void refresh({ silent: false })}>重试</Button> : undefined}
+        />
+      </div>
+    );
+  }
+
+  const { config, session } = state;
+  const approvalMode = resolveSecretaryApprovalMode(config);
+  const secretaryAvatar = resolveSecretaryAvatar(config, identities);
+  const running = ["idle", "running", "starting", "unknown"].includes(session.state);
+  const tone = config.enabled ? toneForSecretaryState(session.state, session.busy) : "idle";
+  const label = config.enabled ? labelForSecretaryState(session.state, session.busy) : "未启用";
+  const showInterrupt = config.enabled && session.busy && session.capabilities?.interrupt === true;
+  const tuiStatus = session.tui;
+  const needsLogin = loginRequired || Boolean(session.warnings?.some((w) => w.code === "LOGIN_REQUIRED"));
+  const hasConflict = Boolean(session.warnings?.some((w) => w.code === "HOST_MCP_NAME_CONFLICT"));
+  const hasSessionError = config.enabled && session.state === "error" && Boolean(session.reason);
+  const fallbackStatus = state.fallbackStatus;
+  const fallbackOriginLabel = fallbackOriginDisplayLabel(fallbackStatus);
+
+  const matchedIdentity = resolveSecretaryIdentity(config, identities);
+  const secretaryTargetId = session.targetId ?? state.nativeCommands?.targetId ?? matchedIdentity?.targetId;
+  const resolveSecretaryQuotaScope = (): { scope: "gateway" | "account" | "harness"; id: string } | null => {
+    if (state.quotaScope) return { scope: state.quotaScope.scope, id: state.quotaScope.id };
+    if (state.quota) return { scope: state.quota.scope, id: state.quota.scopeId };
+    return resolveBindingQuotaScope(config, identities);
+  };
+  const canRefreshSecretaryQuota = Boolean(
+    resolveSecretaryQuotaScope() && state.quota?.state !== "unsupported",
+  );
+  const secretaryTuiCaps = resolveTuiCapabilities(
+    secretaryTargetId,
+    adapterCapabilities,
+    state.nativeCommands,
+  );
+  const canEnterTui = Boolean(
+    config.enabled && (config.identity || config.harness) && !tuiStatus && supportsTuiResume(secretaryTuiCaps),
+  );
+  const hasRotatableSession = Boolean(config.sessionRecordId || session.recordId);
+  const hasPendingApprovals = state.approvals.some((a) => a.status === "pending");
+  const rotateDisabledReason = !config.enabled
+    ? t("written.sec.rotate.disabledUnenabled", "请先启用秘书后再无损换代")
+    : tuiStatus
+      ? t("written.sec.rotate.disabledTui", "原生 TUI 接管期间暂不可换代")
+      : session.busy || sending
+        ? t("written.sec.rotate.disabledBusy", "请等待当前回合完成后再换代")
+        : hasPendingApprovals
+          ? t("written.sec.rotate.disabledPendingApprovals", "请先处理待审批提案后再无损换代")
+          : !hasRotatableSession
+            ? t("written.sec.rotate.disabledNoSession", "尚无可换代的会话记录，请先启动或发起对话")
+            : "";
+  const canRotate = !rotateDisabledReason && busyAction === null;
+  const resetActionKey = config.nativeSessionId ? "detach" : "reset";
+  const slashAlternativeActions: PrivateSlashAlternativeHandlers = {
+    ...(canEnterTui ? { tui: () => void runHeaderAction("enter-tui") } : {}),
+    ...(config.enabled && running ? { stop: () => void runHeaderAction("stop") } : {}),
+    config: () => onOpenSecretaryConfig(secretaryId),
+  };
+
+  const approvalModeMenuItems: ActionMenuItem[] = (["manual", "auto-routine", "auto-all"] as const).map(
+    (modeValue, index) => ({
+      id: `approval-${modeValue}`,
+      label: `${t("written.sec.more.approvalPrefix", "审批：")}${t(
+        `written.sec.approvalMode.${modeValue}.short`,
+        modeValue === "manual" ? "手动审批" : modeValue === "auto-routine" ? "常规自动通过" : "全部自动通过",
+      )}`,
+      checked: approvalMode === modeValue,
+      disabled: approvalBusy,
+      separatorBefore: index === 0,
+      onSelect: () => handleRequestApprovalMode(modeValue),
+    }),
+  );
+
+  const moreMenuItems: ActionMenuItem[] = [
+    {
+      id: "rotate",
+      label: busyAction === "rotate" ? t("written.sec.rotate.busy", "正在换代…") : t("written.sec.rotate.btn", "无损换代"),
+      description: rotateDisabledReason || t("written.sec.rotate.menuHint", "交接摘要、近轮原文与项目组快照"),
+      icon: <Icon name="refresh" />,
+      disabled: !canRotate,
+      hidden: !config.enabled,
+      onSelect: () => setConfirmRotate(true),
+    },
+    {
+      id: "config",
+      label: t("written.sec.more.config", "秘书配置"),
+      icon: <Icon name="settings" />,
+      onSelect: () => onOpenSecretaryConfig(secretaryId),
+    },
+    {
+      id: "enter-tui",
+      label: t("written.sec.more.tui", "原生 TUI"),
+      icon: <Icon name="terminal" />,
+      disabled: busyAction !== null,
+      hidden: !canEnterTui,
+      onSelect: () => void runHeaderAction("enter-tui"),
+    },
+    {
+      id: "toggle-sys",
+      label: hideSystemNotices
+        ? `${t("written.sec.more.showSys", "显示系统提示")}${hiddenSystemCount ? ` (${hiddenSystemCount})` : ""}`
+        : t("written.sec.more.hideSys", "隐藏系统提示"),
+      onSelect: () => setHideSystemNotices((prev) => !prev),
+    },
+    {
+      id: "toggle-layout",
+      label:
+        preferences.transcriptLayout === "editorial"
+          ? t("written.sec.more.layoutBubble", "切换为气泡排版")
+          : t("written.sec.more.layoutEditorial", "切换为 AI 对话流排版"),
+      onSelect: () =>
+        void setPreferences({
+          transcriptLayout: preferences.transcriptLayout === "editorial" ? "bubble" : "editorial",
+        }),
+    },
+    ...approvalModeMenuItems,
+    {
+      id: "refresh-quota",
+      label:
+        busyAction === "refresh-quota"
+          ? t("written.sec.more.refreshingQuota", "正在刷新额度…")
+          : t("written.sec.more.refreshQuota", "刷新额度"),
+      icon: <Icon name="refresh" />,
+      disabled: busyAction !== null,
+      hidden: !canRefreshSecretaryQuota,
+      separatorBefore: true,
+      onSelect: () => void runHeaderAction("refresh-quota"),
+    },
+    {
+      id: "refresh",
+      label: t("written.action.refresh", "刷新"),
+      icon: <Icon name="refresh" />,
+      disabled: busyAction !== null,
+      separatorBefore: !canRefreshSecretaryQuota,
+      onSelect: () => void runHeaderAction("refresh"),
+    },
+    {
+      id: "reset",
+      label: config.nativeSessionId
+        ? t("written.sec.reset.detachMenuLabel", "解绑并清空重开")
+        : t("written.sec.reset.menuLabel", "清空重开"),
+      icon: <Icon name="trash" />,
+      danger: true,
+      disabled: busyAction !== null,
+      hidden: !config.enabled,
+      separatorBefore: true,
+      onSelect: () => setConfirmReset(true),
+    },
+  ];
+
+  return (
+    <>
+      <DetailBar
+        className="written-detail-bar written-sec-detail-bar"
+        onBack={onBack}
+        backLabel={t("written.action.back", "返回")}
+        leading={<AvatarBadge src={secretaryAvatar} name={secretaryName} tone="gold" />}
+        title={secretaryName}
+        subtitle={
+          [
+            identityLabel(config),
+            config.nativeSessionId ? `原生 ${shortNativeId(config.nativeSessionId)}` : "",
+          ].filter(Boolean).join(" · ")
+        }
+        actions={
+          tuiStatus ? (
+            <Button
+              size="small"
+              variant="primary"
+              busy={busyAction === "exit-tui"}
+              disabled={busyAction !== null}
+              onClick={() => void runHeaderAction("exit-tui")}
+            >
+              {busyAction === "exit-tui"
+                ? t("written.tui.exiting", "正在退出 TUI…")
+                : t("written.tui.returnToChat", "返回对话视图（退出 TUI）")}
+            </Button>
+          ) : (
+            <>
+              {showInterrupt && (
+                <Button size="small" variant="danger" busy={busyAction === "interrupt"} onClick={() => void runHeaderAction("interrupt")}>
+                  {t("written.action.interrupt", "中断")}
+                </Button>
+              )}
+              <Button
+                size="small"
+                variant={config.enabled ? "quiet" : "primary"}
+                busy={busyAction === (config.enabled ? (running ? "stop" : "start") : "enable")}
+                onClick={() => void runHeaderAction(config.enabled ? (running ? "stop" : "start") : "enable")}
+              >
+                {config.enabled
+                  ? running
+                    ? t("written.action.stop", "停止")
+                    : t("written.action.start", "启动")
+                  : t("written.action.enable", "启用")}
+              </Button>
+              <Button
+                size="small"
+                variant="quiet"
+                className="written-sec-config-btn"
+                onClick={() => onOpenSecretaryConfig(secretaryId)}
+              >
+                <Icon name="settings" />
+                <span>{t("written.action.config", "配置")}</span>
+              </Button>
+              <ActionMenu
+                ariaLabel={t("written.sec.moreActions", "更多秘书操作")}
+                items={moreMenuItems}
+              />
+            </>
+          )
+        }
+        meta={
+          tuiStatus ? (
+            <>
+              <span className="written-tui-pill">
+                <span className="written-tui-dot" aria-hidden="true" />
+                TUI 接管中
+              </span>
+              {(session.metrics || state.quota) && (
+                <MemberTelemetryChip metrics={session.metrics} quota={state.quota} variant="header" />
+              )}
+            </>
+          ) : (
+            <>
+              <StatusBadge tone={tone}>{label}</StatusBadge>
+              {fallbackStatus?.active && (
+                <span
+                  className={`written-ctx-fallback-pill${fallbackStatus.originRecovered ? " is-recovered" : ""}`}
+                  title={
+                    fallbackOriginLabel
+                      ? t("written.fallback.badge.activeTip", "当前由原身份「{origin}」降级顶班中", {
+                          origin: fallbackOriginLabel,
+                        })
+                      : t("written.fallback.badge.activeTipPlain", "当前处于备选身份顶班状态")
+                  }
+                >
+                  {fallbackOriginLabel
+                    ? t("written.fallback.badge.activeWithOrigin", "顶班中 · 原：{origin}", {
+                        origin: fallbackOriginLabel,
+                      })
+                    : t("written.fallback.badge.active", "顶班中")}
+                </span>
+              )}
+              <QuotaAlertPill quota={state.quota} />
+              {(session.metrics || state.quota) && (
+                <MemberTelemetryChip
+                  metrics={session.metrics}
+                  quota={state.quota}
+                  variant="header"
+                  hideInlineAlertQuota
+                />
+              )}
+              <Select
+                size="small"
+                align="end"
+                ariaLabel={t("written.sec.approvalMode.aria", "秘书审批模式")}
+                className={`written-sec-approval-select is-${approvalMode}`}
+                options={APPROVAL_MODE_SELECT_OPTIONS.map((opt) => ({
+                  ...opt,
+                  label: t(`written.sec.approvalMode.${opt.value}.short`, opt.label),
+                }))}
+                value={approvalMode}
+                disabled={approvalBusy}
+                onChange={handleRequestApprovalMode}
+              />
+            </>
+          )
+        }
+      />
+
+      {!tuiStatus && (
+        <SecretaryFallbackBanner
+          variant="chat"
+          secretaryName={secretaryName}
+          enabled={Boolean(config.enabled)}
+          busy={Boolean(session.busy) || sending || busyAction !== null}
+          tuiActive={Boolean(tuiStatus)}
+          fallbackStatus={fallbackStatus}
+          onApplyFallback={handleApplyFallback}
+          onRestoreFallback={handleRestoreFallback}
+          onEditIdentity={() => onOpenSecretaryConfig(secretaryId)}
+        />
+      )}
+
+      {!tuiStatus && (!config.enabled || hasConflict || needsLogin || hasSessionError) && (
+        <div className="written-notices">
+          {!config.enabled && (
+            <Notice
+              tone="info"
+              text={
+                config.identity || config.harness
+                  ? "该秘书当前已停用；历史记录与项目组绑定已保留，可随时重新启用。"
+                  : "该秘书尚未绑定身份，请前往「秘书」书签选定默认或自定义身份并启用。"
+              }
+              actions={
+                <Button
+                  size="small"
+                  variant="primary"
+                  onClick={() => (config.identity || config.harness ? void runHeaderAction("enable") : onOpenSecretaryConfig(secretaryId))}
+                >
+                  {config.identity || config.harness ? "重新启用" : "前往配置"}
+                </Button>
+              }
+            />
+          )}
+          {hasConflict && (
+            <Notice tone="warn" text="当前身份包含名为 hikoo-secretary 的自定义 MCP，底座保留了您的配置，未注入内置秘书工具；空闲自动跟进将直接转交您处理。" />
+          )}
+          {hasSessionError && (
+            <Notice
+              tone="error"
+              title="秘书会话异常"
+              text={session.reason!}
+              actions={<Button size="small" variant="quiet" onClick={() => onOpenSecretaryConfig(secretaryId)}>前往配置</Button>}
+            />
+          )}
+          {needsLogin && (
+            <Notice
+              tone="warn"
+              title="需要先完成 CLI 登录"
+              text="当前秘书绑定的原生订阅身份尚未登录，请先在终端完成登录后重试。"
+              actions={
+                <Button size="small" variant="primary" busy={busyAction === "open-terminal"} onClick={() => void runHeaderAction("open-terminal")}>
+                  <Icon name="terminal" /><span>打开登录终端</span>
+                </Button>
+              }
+            />
+          )}
+        </div>
+      )}
+
+      {!tuiStatus && managedGroups.totalCount > 0 && (
+        <SecretaryManagedGroupsBar
+          secretaryId={secretaryId}
+          partitioned={managedGroups}
+          onOpenWorkspace={onOpenWorkspace}
+          onOpenSecretaryConfig={onOpenSecretaryConfig}
+        />
+      )}
+
+      <div className="written-sec-shell">
+        {tuiStatus ? (
+          <div className="written-inline-tui-host">
+            {tuiStatus.terminalId ? (
+              <EmbeddedTerminalView
+                terminalId={tuiStatus.terminalId}
+                title={`${secretaryName} · 原生 TUI`}
+                subtitle={tuiStatus.mode === "attach" ? "活连接附着" : "无损会话接管"}
+                visible={visible}
+                onExit={() => void syncBoth()}
+                onError={(msg) => onStatus(msg, true)}
+              />
+            ) : (
+              <div className="written-empty-center">
+                <EmptyState center title="正在切入原生 TUI…" text="正在准备秘书隔离终端会话。" />
+              </div>
+            )}
+          </div>
+        ) : (
+          <div ref={previewSplitRef} className="written-preview-split">
+            <div className="written-preview-split-main">
+              <SecretaryApprovals
+                secretaryId={secretaryId}
+                approvals={state.approvals}
+                approvalMode={approvalMode}
+                approvalBusy={approvalBusy}
+                onQuickChangeApprovalMode={handleRequestApprovalMode}
+                onOpenConfig={() => onOpenSecretaryConfig(secretaryId)}
+                onApprove={handleApprove}
+                onReject={handleReject}
+                onOpenWorkspace={onOpenWorkspace}
+              />
+              <SecretaryChatList
+                scrollRef={scrollRef}
+                secretaryId={secretaryId}
+                secretaryName={secretaryName}
+                secretaryAvatar={secretaryAvatar}
+                messages={visibleChatMessages}
+                hideSystemNotices={hideSystemNotices}
+                hiddenSystemCount={hiddenSystemCount}
+                onShowSystemNotices={() => setHideSystemNotices(false)}
+                hasMore={hasMore}
+                loadingMore={loadingMore}
+                activeBusy={Boolean(session.busy) || sending}
+                liveTurn={liveTurn}
+                tuiHistory={state.tuiHistory}
+                nativeCommands={state.nativeCommands}
+                canSend={Boolean(config.enabled && (config.identity || config.harness))}
+                sending={sending}
+                draft={draft}
+                quotes={quoteQueue}
+                focusQuoteId={focusQuoteId}
+                forwardTargets={forwardTargets}
+                managedOverview={managedTaskOverview}
+                onRefreshOverview={() => void loadTaskOverview()}
+                onScroll={handleChatScroll}
+                restoringAnchor={restoringAnchor}
+                showScrollButton={scrollAnchor.showButton || restoringAnchor}
+                unreadCount={scrollAnchor.unreadCount}
+                onScrollToBottom={handleScrollToBottom}
+                onLoadOlder={handleLoadOlder}
+                onOpenWorkspace={onOpenWorkspace}
+                onFileLink={handleOpenFileLink}
+                onExternalLink={handleOpenExternalLink}
+                onDraftChange={(v) => {
+                  draftRef.current = v;
+                  setDraft(v);
+                  saveSecretaryDraft(secretaryId, v);
+                }}
+                onQuote={handleAddQuote}
+                onUpdateQuoteNote={handleUpdateQuoteNote}
+                onRemoveQuote={handleRemoveQuote}
+                onClearQuotes={handleClearQuotes}
+                onQuoteFocusHandled={() => setFocusQuoteId(null)}
+                onForwarded={handleForwarded}
+                onOpenDesktop={handleOpenDesktop}
+                alternativeActions={slashAlternativeActions}
+                onSend={(attachments, commandMode, overrideText) => handleSend(attachments, commandMode, overrideText)}
+                onStatus={onStatus}
+              />
+            </div>
+            <RightPreviewPane
+              target={rightPreview}
+              previewWorkspaceId={previewWorkspaceId}
+              active={visible && !tuiStatus}
+              containerRef={previewSplitRef}
+              onOpenFile={handleOpenFileLink}
+              onOpenWeb={handleOpenExternalLink}
+              onClose={handleCloseRightPreview}
+              onStatus={onStatus}
+            />
+          </div>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={confirmRotate}
+        title={t("written.sec.rotate.confirmTitle", "无损换代「{name}」会话？", { name: secretaryName })}
+        text={t(
+          "written.sec.rotate.confirmText",
+          "将开启全新底层会话，并自动注入三层上下文（结构化摘要、最近 8–10 轮对话原文、在管项目组实时快照）。旧会话保留且可按需回查，聊天记录不会清空。",
+        )}
+        confirmLabel={
+          busyAction === "rotate"
+            ? t("written.sec.rotate.busy", "正在换代…")
+            : t("written.sec.rotate.confirmBtn", "开始无损换代")
+        }
+        cancelLabel="取消"
+        busy={busyAction === "rotate"}
+        onCancel={() => {
+          if (busyAction !== "rotate") setConfirmRotate(false);
+        }}
+        onConfirm={() => void runHeaderAction("rotate")}
+      />
+
+      <ConfirmDialog
+        open={confirmReset}
+        danger
+        title={
+          config.nativeSessionId
+            ? t("written.sec.reset.detachConfirmTitle", "解绑并清空重开「{name}」？", { name: secretaryName })
+            : t("written.sec.reset.confirmTitle", "清空重开「{name}」对话？", { name: secretaryName })
+        }
+        text={
+          config.nativeSessionId
+            ? t(
+                "written.sec.reset.detachConfirmText",
+                "将解绑当前外部原生会话并开启空白新会话，不交接旧上下文（原原生历史不受影响）；如需保留进展请改用「无损换代」。",
+              )
+            : t(
+                "written.sec.reset.confirmText",
+                "将彻底重置并开启空白新会话，不交接旧上下文；如需保留当前进展与近期对话，请改用「无损换代」。",
+              )
+        }
+        confirmLabel={
+          config.nativeSessionId
+            ? t("written.sec.reset.detachConfirmBtn", "解绑并清空重开")
+            : t("written.sec.reset.confirmBtn", "确认清空重开")
+        }
+        cancelLabel="取消"
+        busy={busyAction === resetActionKey}
+        onCancel={() => {
+          if (busyAction !== resetActionKey) setConfirmReset(false);
+        }}
+        onConfirm={() => void runHeaderAction(resetActionKey)}
+      />
+
+      <ConfirmDialog
+        open={confirmInterruptTui}
+        title={`中断「${secretaryName}」当前回合并切入原生 TUI？`}
+        text="秘书正在执行后台回合。中断后即可在内嵌终端中接管原会话，退出 TUI 后自动恢复后台托管。"
+        confirmLabel="中断并切入 TUI"
+        cancelLabel="取消"
+        busy={busyAction === "enter-tui-force"}
+        onCancel={() => {
+          if (busyAction !== "enter-tui-force") setConfirmInterruptTui(false);
+        }}
+        onConfirm={() => void runHeaderAction("enter-tui-force")}
+      />
+
+      <SecretaryAutoAllConfirmDialog
+        open={confirmAutoAll}
+        busy={approvalBusy}
+        isChief={Boolean(state.isChief)}
+        onConfirm={() => {
+          setConfirmAutoAll(false);
+          void commitApprovalMode("auto-all");
+        }}
+        onCancel={() => setConfirmAutoAll(false)}
+      />
+    </>
+  );
+}

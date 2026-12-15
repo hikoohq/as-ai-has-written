@@ -1,0 +1,262 @@
+import { strict as assert } from 'node:assert';
+import { mkdir, mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { CORE_QUOTA_CHANGED_EVENT, quotaScopeKey, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { createWorkspace, readEvents, readGroup, workspacePaths, writeGroup, writeResource } from '@hikoo-core/ai-scroll-spec';
+import type { MemberFallbackStatus } from './fallback.js';
+import type { Secretary } from './secretary.js';
+import { deliveries, pair, type Message } from './rules.js';
+import type { ProjectGroup } from './store.js';
+import { fixtureContext, fixtureHost, fixturePlugin, group, stamp, until } from '../testing/groups.js';
+
+async function fixture(t: TestContext, mode: 'auto' | 'prompt', memberIds = ['worker'], modelFamilies = false) {
+  const base = await mkdtemp(join(tmpdir(), 'fallback-')), home = join(base, 'home'), root = join(base, 'project');
+  await mkdir(root);
+  const workspaceId = 'fallback-group';
+  await createWorkspace(home, { id: workspaceId, name: 'Fallback', rootPath: root, repos: [] });
+  const familyHarness = 'family-native', familyTarget = 'fixture-desktop';
+  const identities = [
+    { id: 'original', name: '猫猫', model: 'gemini-4-neon-xhigh' },
+    { id: 'backup', name: '大圣女（AG）', model: 'claude-opus-5-5-high' },
+    { id: 'other', name: '大肥鱼', model: 'whale-max' },
+  ];
+  const target = (harness: string) => harness === familyHarness ? familyTarget : 'test-cli';
+  if (modelFamilies) await writeResource(home, 'harness', familyHarness, { id: familyHarness, targetId: familyTarget, entryPath: process.execPath });
+  for (const { id, name, model } of identities) {
+    const harness = modelFamilies && id !== 'other' ? familyHarness : id;
+    if (harness === id) await writeResource(home, 'harness', id, { specVersion: '1', id, targetId: 'test-cli', entryPath: process.execPath });
+    await writeResource(home, 'identity', id, { name: modelFamilies ? name : id, harness, ...(modelFamilies && { model }) });
+  }
+  const configured: ProjectGroup = { ...group, fallback: { mode, maxWaitHours: 10 },
+    members: [group.members[0], ...memberIds.map(id => modelFamilies && id === 'reader'
+      ? { id, name: '同引擎 Claude 成员', role: '', identity: 'backup' }
+      : { id, name: modelFamilies ? '猫猫' : id, role: '', identity: 'original', fallbackIdentities: ['backup', 'other'] })] };
+  await writeGroup(root, configured);
+  const snapshots = new Map<string, UnifiedQuotaSnapshot>(), errors = new Map<string, CoreIdentityIssue['code']>();
+  type Live = { id: string; memberId: string; recordId: string; targetId: string; nativeSessionId: string; status: HarnessSessionStatus; warnings: [] };
+  const live = new Map<string, Live>(), listeners = new Map<string, Set<(payload: unknown) => void>>();
+  const opened: { id: string; identity: string; memberId: string; prompt: string }[] = [];
+  const closed: string[] = [], sent: string[] = [];
+  let failNextOpen = false, failNextClose = false;
+  const host = fixtureHost(async (method, params) => {
+    if (method === 'quota.list') return { items: [...snapshots.values()] };
+    if (method === 'quota.refresh') return { snapshot: snapshots.get(quotaScopeKey({
+      scope: 'harness', id: String(params.scopeId), bucket: params.bucket as string | undefined,
+    })) ?? null };
+    if (method === 'identities.list') return { identities: identities.map(({ id }) => ({
+      ref: { identity: id }, issues: errors.has(id) ? [{ code: errors.get(id), severity: 'error', details: {} }] : [],
+    })), issues: [] };
+    if (method === 'harness.listAdapters') return [{ targetId: 'test-cli' },
+      ...(modelFamilies ? [{ targetId: familyTarget, capabilities: { quotaBuckets: 'model-family' } }] : [])];
+    if (method === 'harness.listSessions' || method === 'sessions.activeInWorkspace') return [...live.values()];
+    if (method === 'harness.closeSession') {
+      if (failNextClose) { failNextClose = false; throw Error('Temporary close failure'); }
+      const id = String(params.sessionId); closed.push(id); return live.delete(id);
+    }
+    if (method === 'sessions.openMember') {
+      if (failNextOpen) { failNextOpen = false; throw Error('Temporary adapter startup failure'); }
+      const { memberId } = params as { memberId: string };
+      const identity = (await readGroup(root))!.members.find(member => member.id === memberId)!.identity!;
+      const id = 'session-' + (opened.length + 1);
+      const harness = modelFamilies && identity !== 'other' ? familyHarness : identity;
+      const row: Live = { id, memberId, recordId: id, nativeSessionId: id, targetId: target(harness),
+        status: { state: 'idle', nativeSessionId: id }, warnings: [] };
+      opened.push({ id, memberId, identity, prompt: (params.extra as { systemPrompt: string }).systemPrompt });
+      live.set(id, row);
+      return row;
+    }
+    if (method === 'harness.send') { sent.push(String(params.sessionId)); return { accepted: true, complete: true }; }
+    return [];
+  }, { onEvent(topic, listener) {
+    const handlers = listeners.get(topic) ?? new Set();
+    handlers.add(listener);
+    listeners.set(topic, handlers);
+    return () => { handlers.delete(listener); };
+  } });
+  const { rpc } = await fixturePlugin(t, fixtureContext(home, host, base));
+  const input = (memberId = 'worker') => ({ workspaceId, memberId });
+  const quota = (scopeId: string, state: UnifiedQuotaSnapshot['state'], resetsAt?: string, bucket?: string) => {
+    const scope = 'harness' as const;
+    const snapshot: UnifiedQuotaSnapshot = { scope, scopeId, bucket, state, resetsAt,
+      source: bucket ? 'runtime-error' : 'harness-event', checkedAt: bucket ? new Date().toISOString() : stamp };
+    snapshots.set(quotaScopeKey({ scope, id: scopeId, bucket }), snapshot);
+    listeners.get(CORE_QUOTA_CHANGED_EVENT)?.forEach(handler => handler({ scope, scopeId, bucket, snapshot }));
+  };
+  const status = async (memberId = 'worker') => (await rpc<{ memberId: string; status: HarnessSessionStatus; fallback?: MemberFallbackStatus }[]>(
+    'members.status', { workspaceId })).find(row => row.memberId === memberId)!;
+  const send = async (memberId = 'worker') => (await rpc<{ messageId: string }>(
+    'chat.send', { workspaceId, text: 'Continue the queued task', mentions: [memberId] })).messageId;
+  const events = async () => (await rpc<{ events: Message[] }>('chat.list', { workspaceId })).events;
+  return { root, configured, host, rpc, input, quota, status, opened, closed, sent, live, errors, send, events,
+    failOpen: () => { failNextOpen = true; }, failClose: () => { failNextClose = true; } };
+}
+
+test('a create-429 queues the original message and delivers it after automatic Claude fallback', async t => {
+  const f = await fixture(t, 'auto', ['worker'], true);
+  const { id: original } = await f.rpc<{ id: string }>('members.start', f.input());
+  const call = f.host.callCapability;
+  const firstAttempt = t.mock.fn(() => {
+    f.quota('family-native', 'exhausted', new Date(Date.now() + 12 * 3_600_000).toISOString(), 'gemini');
+    throw unavailable('CreateConversation rejected', { status: 429, code: 'NOT_SENT' });
+  });
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'harness.send' && params?.sessionId === original) return firstAttempt();
+    return call(...args);
+  });
+  const messageId = await f.send();
+  const events = () => readEvents(workspacePaths(f.root).events);
+  await until(async () => deliveries(await events()).get(pair(messageId, 'worker'))?.status === 'delivered');
+  const receipts = (await events()).filter(row => row.type === 'delivery' && row.messageId === messageId && row.to === 'worker');
+  const attempted = receipts.findIndex(row => row.status === 'unverified');
+  assert.ok(attempted >= 0 && receipts.slice(attempted + 1, -1).some(row => row.status === 'queued'));
+  assert.ok(receipts.every(row => row.status !== 'failed'));
+  assert.equal(firstAttempt.mock.callCount(), 1);
+  const backup = f.opened.find(row => row.identity === 'backup');
+  assert.ok(backup);
+  assert.deepEqual(f.sent, [backup.id]);
+});
+
+test('Gemini exhaustion switches to Claude on the same harness, then to the shared fallback and recovers Gemini independently', async t => {
+  const f = await fixture(t, 'auto', ['worker', 'reader'], true);
+  await f.rpc('secretary.create', { id: 'quota-observer', identity: 'other', enabled: true });
+  await f.rpc('members.start', f.input());
+  const reader = await f.rpc<{ id: string }>('members.start', f.input('reader'));
+  const reset = new Date(Date.now() + 12 * 3_600_000).toISOString();
+  const state = () => f.rpc<Awaited<ReturnType<Secretary['get']>>>('secretary.get', { secretaryId: 'quota-observer' });
+  const notices = async () => (await f.events()).filter(event => event.from === 'system').map(event => event.text);
+  f.quota('family-native', 'ok', undefined, 'claude');
+  f.quota('family-native', 'exhausted', reset, 'gemini');
+  await until(() => f.opened.some(row => row.memberId === 'worker' && row.identity === 'backup'));
+  await until(async () => (await notices()).some(text => text.includes('Gemini 模型额度耗尽') && text.includes('大圣女（AG）')));
+  await until(async () => (await state()).chat.some(row => row.quotaAlert?.bucket === 'gemini'));
+  const geminiAlert = (await state()).chat.find(row => row.quotaAlert?.bucket === 'gemini')!;
+  assert.match(geminiAlert.text, /本机 Harness「[^」]+」的 Gemini 模型额度已耗尽/);
+  assert.ok(!geminiAlert.quotaAlert?.affectedNames?.includes('同引擎 Claude 成员'));
+  assert.ok(f.live.has(reader.id));
+  const refreshed = await f.rpc<{ snapshots: UnifiedQuotaSnapshot[] }>('members.quota.refresh', f.input());
+  assert.deepEqual(refreshed.snapshots.map(row => row.bucket).sort(), ['claude', 'gemini']);
+
+  f.quota('family-native', 'exhausted', reset, 'claude');
+  await until(async () => (await notices()).some(text => text.includes('Claude 模型额度耗尽') && text.includes('大肥鱼')));
+  await until(async () => (await state()).chat.some(row => row.quotaAlert?.bucket === 'claude'));
+  assert.deepEqual(f.opened.filter(row => row.memberId === 'worker').map(row => row.identity), ['original', 'backup', 'other']);
+  assert.equal((await f.status()).fallback?.originRecovered, false);
+  f.quota('family-native', 'ok', undefined, 'gemini');
+  await until(async () => (await f.status()).fallback?.originRecovered === true);
+  await until(async () => (await notices()).some(text => text.includes('原身份 猫猫 已恢复')));
+  const stillExhausted = await f.rpc<{ snapshots: UnifiedQuotaSnapshot[] }>('members.quota.refresh', f.input('reader'));
+  assert.deepEqual(stillExhausted.snapshots.map(row => [row.bucket, row.state]), [['claude', 'exhausted']]);
+});
+
+test('known exhaustion is acted on at start and delivery without waiting for a new quota event', async t => {
+  const f = await fixture(t, 'auto', ['worker', 'reader']);
+  f.quota('original', 'exhausted');
+  f.quota('backup', 'exhausted');
+  await f.rpc('members.start', f.input());
+  assert.deepEqual(f.opened.map(row => row.identity), ['other']);
+  await writeGroup(f.root, { ...f.configured, fallback: { mode: 'prompt' },
+    members: (await readGroup(f.root))!.members });
+  const original = await f.rpc<{ id: string }>('members.start', f.input('reader'));
+  await writeGroup(f.root, { ...f.configured, members: (await readGroup(f.root))!.members });
+  const messageId = await f.send('reader');
+  await until(async () => deliveries(await f.events()).get(pair(messageId, 'reader'))?.status === 'delivered');
+  assert.deepEqual(f.closed, [original.id]);
+  assert.deepEqual(f.sent, [f.opened.at(-1)!.id]);
+  assert.match(f.opened.at(-1)!.prompt, /Continue the queued task/);
+  f.quota('backup', 'ok');
+  f.quota('other', 'exhausted');
+  f.quota('other', 'exhausted');
+  await until(async () => (await f.events()).filter(event => event.from === 'system' && event.text.includes('已切换至备选身份 backup')).length === 2);
+  assert.deepEqual(f.opened.filter(row => row.identity === 'backup').map(row => row.memberId).sort(), ['reader', 'worker']);
+  assert.deepEqual(f.sent, [f.opened[2].id]);
+});
+
+test('policy-stopped seats resume queued work after quota recovers and a manual stop cancels that resume', async t => {
+  const f = await fixture(t, 'auto', ['worker', 'reader']);
+  for (const id of ['backup', 'other']) f.quota(id, 'exhausted');
+  await f.rpc('members.start', f.input());
+  await f.rpc('members.start', f.input('reader'));
+  f.quota('original', 'exhausted');
+  await until(() => f.live.size === 0);
+  const messageId = await f.send();
+  const stoppedId = await f.send('reader');
+  await f.rpc('members.stop', f.input('reader'));
+  f.quota('backup', 'ok');
+  await until(async () => deliveries(await f.events()).get(pair(messageId, 'worker'))?.status === 'delivered');
+  assert.deepEqual(f.opened.filter(row => row.identity === 'backup').map(row => row.memberId), ['worker']);
+  assert.equal(deliveries(await f.events()).get(pair(stoppedId, 'reader'))?.status, 'queued');
+});
+
+test('a previously used backup can resume queued work after policy stoppage and quota recovery', async t => {
+  const f = await fixture(t, 'auto');
+  await f.rpc('members.start', f.input());
+  f.quota('original', 'exhausted');
+  await until(() => f.opened.at(-1)?.identity === 'backup');
+  f.quota('backup', 'exhausted');
+  await until(() => f.opened.at(-1)?.identity === 'other');
+  f.quota('other', 'exhausted');
+  await until(() => f.live.size === 0);
+  const messageId = await f.send();
+  f.quota('backup', 'ok');
+  await until(async () => {
+    const events = await f.events();
+    return deliveries(events).get(pair(messageId, 'worker'))?.status === 'delivered'
+      && events.filter(event => event.from === 'system' && event.text.includes('已切换至备选身份 backup')).length === 2;
+  });
+  assert.deepEqual(f.opened.map(row => row.identity), ['original', 'backup', 'other', 'backup']);
+  assert.deepEqual(f.sent, [f.opened.at(-1)!.id]);
+});
+
+test('skips invalid accounts and permits recovery after a failed startup, with a busy return guard', async t => {
+  const f = await fixture(t, 'prompt');
+  f.errors.set('backup', 'ACCOUNT_NOT_FOUND');
+  f.quota('original', 'exhausted');
+  const original = await f.rpc<{ id: string }>('members.start', f.input());
+  const recommended = (await f.status()).fallback?.decision;
+  assert.equal(recommended?.decision === 'fallback' && recommended.recommendedFallback, 'other');
+  f.failOpen();
+  await assert.rejects(f.rpc('members.fallback.apply', f.input()), /Temporary adapter startup failure/);
+  assert.deepEqual(f.closed, [original.id]);
+  assert.deepEqual((await f.status()).fallback?.origin, { identity: 'original' });
+  const backup = await f.rpc<{ id: string }>('members.start', f.input());
+  f.errors.set('original', 'ACCOUNT_TARGET_MISMATCH');
+  f.quota('original', 'ok');
+  assert.equal((await f.status()).fallback?.originRecovered, false);
+  await assert.rejects(f.rpc('members.fallback.restore', f.input()), { details: { code: 'FALLBACK_ORIGIN_UNAVAILABLE', memberId: 'worker' } });
+  f.errors.delete('original');
+  assert.equal((await f.status()).fallback?.originRecovered, true);
+  const running = f.live.get(backup.id)!;
+  running.status = { ...running.status, state: 'running' };
+  await assert.rejects(f.rpc('members.fallback.restore', f.input()), { code: 'BUSY', details: { code: 'MEMBER_TURN_BUSY', memberId: 'worker' } });
+  running.status = { ...running.status, state: 'idle' };
+  await f.rpc('members.fallback.restore', f.input());
+  assert.equal(f.opened.at(-1)!.identity, 'original');
+  assert.equal((await f.status()).fallback, undefined);
+});
+
+test('a failed close can be retried through start or restore after the owned old turn finishes', async t => {
+  const f = await fixture(t, 'prompt');
+  f.quota('original', 'exhausted');
+  const { id: original } = await f.rpc<{ id: string }>('members.start', f.input());
+  f.failClose();
+  await assert.rejects(f.rpc('members.fallback.apply', f.input()), /Temporary close failure/);
+  f.quota('original', 'ok');
+  const live = f.live.get(original)!;
+  live.status = { ...live.status, state: 'running' };
+  const busy = { code: 'BUSY', details: { code: 'MEMBER_TURN_BUSY', memberId: 'worker' } };
+  await assert.rejects(f.rpc('members.fallback.restore', f.input()), busy);
+  await assert.rejects(f.rpc('members.start', f.input()), busy);
+  assert.deepEqual(f.closed, []);
+  live.status = { ...live.status, state: 'idle' };
+  await f.rpc('members.fallback.restore', f.input());
+  assert.equal(f.opened.length, 1);
+  f.quota('original', 'exhausted');
+  f.failClose();
+  await assert.rejects(f.rpc('members.fallback.apply', f.input()), /Temporary close failure/);
+  await f.rpc('members.start', f.input());
+  assert.deepEqual(f.closed, [original]);
+  assert.equal(f.opened.at(-1)!.identity, 'backup');
+});

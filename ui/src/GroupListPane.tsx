@@ -1,0 +1,1654 @@
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Button, EmptyState, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
+import { buildArchiveCompletedPlan, deriveGroupRuntimeStatus, getGroupActivityTs } from "./group-runtime-status.js";
+import { MemberTelemetryChip } from "./MemberTelemetryChip.js";
+import {
+  compareSidebarEntries,
+  describeCollapsedWorkspaceStatus,
+  formatRelayRowSummary,
+  groupRelayEntriesByWorkspace,
+  isRelayWorkspaceExpanded,
+  readCollapsedRelayWorkspaces,
+  toggleRelayWorkspaceCollapse,
+  writeCollapsedRelayWorkspaces,
+  type RelayWorkspaceCollapseOverride,
+  type SessionVisualState,
+} from "./relay-workspace-tree.js";
+import {
+  DEFAULT_SIDEBAR_OPEN_SECTIONS,
+  findSelectedSidebarSection,
+  isSidebarSectionExpanded,
+  prefersReducedMotion,
+  reconcileSectionCollapseOverride,
+  toggleSidebarSectionCollapse,
+  type SidebarOpenSections,
+  type SidebarSectionCollapseOverride,
+  type SidebarSectionId,
+} from "./sidebar-section-state.js";
+import { SidebarFloatingMenu, type SidebarMenuAction } from "./SidebarMenu.js";
+import { AvatarBadge } from "./v21-widgets.js";
+import {
+  encodeSecretaryIdentityKey,
+  formatCompactRelativeTime,
+  formatRunDuration,
+  groupCoSecretaryIds,
+  groupLifecycle,
+  groupListKey,
+  Icon,
+  isGroupArchived,
+  labelForSecretaryState,
+  relayListKey,
+  relaySelection,
+  resolveSecretaryAvatar,
+  secretaryDisplayName,
+  secretaryListKey,
+  secretarySelection,
+  type GroupSummary,
+  type HarnessSessionMetrics,
+  type IdleAlertItem,
+  type ListPrefs,
+  type RelayThreadSummary,
+  type SecretarySummary,
+  type StandardIdentityItem,
+} from "./types.js";
+
+export type { SessionVisualState };
+
+const STATE_LABELS: Record<SessionVisualState, string> = {
+  attention: "需关注",
+  working: "运行中",
+  standby: "待命",
+  paused: "已暂停",
+  completed: "已完成",
+  disabled: "未启用",
+};
+
+interface SidebarEntry {
+  key: string;
+  kind: "group" | "secretary" | "relay";
+  selectionId: string;
+  state: SessionVisualState;
+  stateLabel?: string;
+  alertKind?: "error" | "warn";
+  alertBadge?: string;
+  title: string;
+  avatar?: string;
+  summary: string;
+  summaryTone?: "error" | "warn";
+  metrics?: HarnessSessionMetrics;
+  activeSince?: string;
+  lastActivityAt?: string;
+  sortTs: number;
+  progress?: {
+    done: number;
+    total: number;
+    ratio: number;
+    tone: "working" | "ok" | "error";
+    metaText: string;
+  };
+  pinned: boolean;
+  archived: boolean;
+  quickAction?: { icon: string; label: string; onClick: () => void };
+  menuActions: SidebarMenuAction[];
+  onSelect: () => void;
+  dataWsId?: string;
+  dataSecId?: string;
+  dataRelayId?: string;
+  workspaceId?: string;
+  workspaceName?: string;
+}
+
+type RelaySidebarEntry = SidebarEntry & {
+  workspaceId: string;
+  workspaceName: string;
+};
+
+export interface SessionListPaneProps {
+  groups: readonly GroupSummary[];
+  secretaries: readonly SecretarySummary[];
+  relayThreads: readonly RelayThreadSummary[];
+  identities: readonly StandardIdentityItem[];
+  idleAlerts: readonly IdleAlertItem[];
+  listPrefs?: ListPrefs;
+  selectedId: string | null;
+  search: string;
+  visible: boolean;
+  listVisible?: boolean;
+  revealSeq?: number;
+  busyKeys: ReadonlySet<string>;
+  unreadKeys?: ReadonlySet<string>;
+  onSelectGroup: (workspaceId: string) => void;
+  onSelectSecretary: (secretaryId: string) => void;
+  onSelectRelay: (workspaceId: string, threadId: string) => void;
+  onManageSecretaries: () => void;
+  onCreateSecretary: () => void;
+  onCreateGroup: () => void;
+  onOpenSecretaryConfig: (secretaryId: string) => void;
+  onOpenGroupConfig: (workspaceId: string) => void;
+  onCreateRelay: (workspaceId?: string) => void;
+  onTogglePin: (key: string, nextPinned: boolean) => void;
+  onToggleArchive: (key: string, nextArchived: boolean) => void;
+  archivingCompleted?: boolean;
+  onArchiveCompleted?: () => void;
+  onGroupLifecycle: (group: GroupSummary, lifecycle: "active" | "paused" | "completed") => void;
+  onGroupStopAll: (group: GroupSummary) => void;
+  onGroupAssignTask: (group: GroupSummary) => void;
+  onSecretaryQuickAction: (sec: SecretarySummary) => void;
+  onRelayStop: (thread: RelayThreadSummary) => void;
+  onRelayRename: (thread: RelayThreadSummary) => void;
+  onRelayDelete: (thread: RelayThreadSummary) => void;
+}
+
+function parseTs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function AccordionChevron() {
+  return (
+    <span className="wsl-section-chevron" aria-hidden="true">
+      <svg viewBox="0 0 16 16">
+        <path d="M4 6L8 10L12 6" />
+      </svg>
+    </span>
+  );
+}
+
+function WorkspaceTreeChevron() {
+  return (
+    <span className="wsl-ws-chevron" aria-hidden="true">
+      <svg viewBox="0 0 16 16">
+        <path d="M6 4.5L10 8L6 11.5" />
+      </svg>
+    </span>
+  );
+}
+
+function WorkspaceFolderIcon() {
+  return (
+    <span className="wsl-ws-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24">
+        <path d="M4.8 5.5h5l2 2h7.4a1.8 1.8 0 0 1 1.8 1.8v7.9a1.8 1.8 0 0 1-1.8 1.8H4.8A1.8 1.8 0 0 1 3 17.2V7.3a1.8 1.8 0 0 1 1.8-1.8Z" />
+      </svg>
+    </span>
+  );
+}
+
+function CollapsibleSection({
+  sectionId,
+  open,
+  hasSelected = false,
+  onToggle,
+  title,
+  count,
+  extraClass = "",
+  pinGlyph = false,
+  action,
+  ariaLabel,
+  children,
+}: {
+  sectionId: SidebarSectionId;
+  open: boolean;
+  hasSelected?: boolean;
+  onToggle: () => void;
+  title: string;
+  count: number;
+  extraClass?: string;
+  pinGlyph?: boolean;
+  action?: ReactNode;
+  ariaLabel: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      className={`wsl-section${extraClass ? ` ${extraClass}` : ""}`}
+      data-section={sectionId}
+      data-open={open ? "true" : "false"}
+      data-has-selected={hasSelected ? "true" : undefined}
+      aria-label={ariaLabel}
+    >
+      <div className="wsl-section-head">
+        <button
+          type="button"
+          className="wsl-section-toggle"
+          aria-expanded={open}
+          onClick={onToggle}
+        >
+          <AccordionChevron />
+          {pinGlyph && <Icon name="pin" className="icon wsl-section-pin-glyph" />}
+          <span className="wsl-section-label" title={title}>{title}</span>
+          <span className="wsl-section-count">{count}</span>
+        </button>
+        {action && <div className="wsl-section-action">{action}</div>}
+      </div>
+      <div className="wsl-section-body" inert={!open}>
+        <div className="wsl-section-inner">
+          <div className="wsl-section-list" role="list" aria-label={ariaLabel}>
+            {children}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+const SessionRow = memo(function SessionRow({
+  entry,
+  selected,
+  busy,
+  unread,
+  menuOpen,
+  showKindGlyph,
+  nested = false,
+  nowMs,
+  onOpenMenu,
+}: {
+  entry: SidebarEntry;
+  selected: boolean;
+  busy: boolean;
+  unread: boolean;
+  menuOpen: boolean;
+  showKindGlyph: boolean;
+  nested?: boolean;
+  nowMs: number;
+  onOpenMenu: (entry: SidebarEntry, anchor: HTMLElement) => void;
+}) {
+  const timeText =
+    entry.state === "working" && entry.activeSince
+      ? formatRunDuration(entry.activeSince, nowMs)
+      : formatCompactRelativeTime(entry.lastActivityAt, nowMs);
+  const workingTime = entry.state === "working" && Boolean(entry.activeSince && timeText);
+  const showUnreadDot = unread && entry.kind !== "group";
+  const unreadLabel = showUnreadDot
+    ? t("written.sidebar.unreadCompleted", "有新完成的回复")
+    : undefined;
+
+  const badgeTone = entry.summaryTone ?? entry.alertKind;
+  const stateLabel = entry.stateLabel ?? STATE_LABELS[entry.state];
+  const alertBadgeNode = entry.alertBadge && badgeTone && (
+    <span className="wsl-alert-badge" data-tone={badgeTone}>
+      {entry.alertBadge}
+    </span>
+  );
+
+  return (
+    <div
+      className={nested ? "wsl-row wsl-row--nested" : "wsl-row"}
+      role="listitem"
+      data-state={entry.state}
+      data-alert-kind={entry.alertKind}
+      data-selected={selected ? "true" : undefined}
+      data-unread={showUnreadDot ? "true" : undefined}
+      data-archived={entry.archived ? "true" : undefined}
+      data-menu-open={menuOpen ? "true" : undefined}
+      data-kind={entry.kind}
+      data-ws-id={entry.dataWsId}
+      data-sec-id={entry.dataSecId}
+      data-relay-id={entry.dataRelayId}
+    >
+      <button
+        type="button"
+        className="wsl-row-main"
+        aria-current={selected ? "true" : undefined}
+        onClick={entry.onSelect}
+      >
+        {entry.kind === "secretary" || entry.kind === "group" ? (
+          <span className="wsl-media-row">
+            <span className="wsl-avatar-wrap">
+              <AvatarBadge
+                src={entry.avatar}
+                name={entry.title}
+                size={34}
+                tone={entry.kind === "secretary" ? "gold" : "seal"}
+              />
+              <span
+                className="wsl-dot wsl-dot--corner"
+                data-state={entry.state}
+                data-alert-kind={entry.alertKind}
+                title={stateLabel}
+                aria-label={stateLabel}
+              >
+                {entry.state === "completed" ? (
+                  <Icon name="check" className="icon wsl-dot-check" />
+                ) : (
+                  <span className="wsl-dot-core" aria-hidden="true" />
+                )}
+              </span>
+            </span>
+            <span className="wsl-media-body">
+              <span className="wsl-line1">
+                <span className="wsl-title" title={entry.title}>
+                  {entry.title}
+                </span>
+                {entry.pinned && (
+                  <span className="wsl-pin-badge" title="已置顶" aria-label="已置顶">
+                    <Icon name="pin" />
+                  </span>
+                )}
+                {showUnreadDot && (
+                  <span
+                    className="wsl-unread-dot"
+                    role="img"
+                    title={unreadLabel}
+                    aria-label={unreadLabel}
+                  />
+                )}
+                {timeText && (
+                  <span className={`wsl-time-slot${workingTime ? " is-working" : ""}`}>
+                    {timeText}
+                  </span>
+                )}
+              </span>
+              <span className="wsl-line2" data-tone={entry.summaryTone}>
+                {alertBadgeNode}
+                <span className="wsl-summary" title={entry.summary}>
+                  {entry.summary}
+                </span>
+              </span>
+              {entry.kind === "secretary" && (
+                <MemberTelemetryChip metrics={entry.metrics} variant="compact" />
+              )}
+              {entry.progress && (
+                <span className="wsl-line3">
+                  <span
+                    className="wsl-progress-track"
+                    role="progressbar"
+                    aria-label={`进展 ${entry.progress.metaText}`}
+                    aria-valuenow={entry.progress.done}
+                    aria-valuemin={0}
+                    aria-valuemax={entry.progress.total}
+                  >
+                    <span
+                      className="wsl-progress-fill"
+                      data-tone={entry.progress.tone}
+                      style={{ transform: `scaleX(${entry.progress.ratio})` }}
+                    />
+                  </span>
+                  <span className="wsl-progress-meta">{entry.progress.metaText}</span>
+                </span>
+              )}
+            </span>
+          </span>
+        ) : (
+          <>
+            <span className="wsl-line1">
+              <span
+                className="wsl-dot"
+                data-state={entry.state}
+                data-alert-kind={entry.alertKind}
+                title={stateLabel}
+                aria-label={stateLabel}
+              >
+                {entry.state === "completed" ? (
+                  <Icon name="check" className="icon wsl-dot-check" />
+                ) : (
+                  <span className="wsl-dot-core" aria-hidden="true" />
+                )}
+              </span>
+              {showKindGlyph && entry.kind === "relay" && (
+                <Icon name="branch" className="icon wsl-kind-glyph" />
+              )}
+              <span className="wsl-title" title={entry.title}>
+                {entry.title}
+              </span>
+              {entry.pinned && (
+                <span className="wsl-pin-badge" title="已置顶" aria-label="已置顶">
+                  <Icon name="pin" />
+                </span>
+              )}
+              {showUnreadDot && (
+                <span
+                  className="wsl-unread-dot"
+                  role="img"
+                  title={unreadLabel}
+                  aria-label={unreadLabel}
+                />
+              )}
+              {timeText && (
+                <span className={`wsl-time-slot${workingTime ? " is-working" : ""}`}>
+                  {timeText}
+                </span>
+              )}
+            </span>
+
+            <span className="wsl-line2" data-tone={entry.summaryTone}>
+              {alertBadgeNode}
+              <span className="wsl-summary" title={entry.summary}>
+                {entry.summary}
+              </span>
+            </span>
+          </>
+        )}
+      </button>
+
+      <div className="wsl-actions">
+        {entry.quickAction && (
+          <button
+            type="button"
+            className="wsl-icon-btn"
+            disabled={busy}
+            title={entry.quickAction.label}
+            aria-label={entry.quickAction.label}
+            onClick={(event) => {
+              event.stopPropagation();
+              entry.quickAction?.onClick();
+            }}
+          >
+            <Icon name={entry.quickAction.icon} />
+          </button>
+        )}
+        <button
+          type="button"
+          className="wsl-icon-btn"
+          disabled={busy}
+          title="更多操作"
+          aria-label={`更多操作：${entry.title}`}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          onClick={(event) => {
+            event.stopPropagation();
+            onOpenMenu(entry, event.currentTarget);
+          }}
+        >
+          <Icon name="more" />
+        </button>
+      </div>
+    </div>
+  );
+});
+
+export function SessionListPane({
+  groups,
+  secretaries,
+  relayThreads,
+  identities,
+  idleAlerts,
+  listPrefs,
+  selectedId,
+  search,
+  visible,
+  listVisible,
+  revealSeq = 0,
+  busyKeys,
+  unreadKeys,
+  onSelectGroup,
+  onSelectSecretary,
+  onSelectRelay,
+  onManageSecretaries,
+  onCreateSecretary,
+  onCreateGroup,
+  onOpenSecretaryConfig,
+  onOpenGroupConfig,
+  onCreateRelay,
+  onTogglePin,
+  onToggleArchive,
+  archivingCompleted = false,
+  onArchiveCompleted,
+  onGroupLifecycle,
+  onGroupStopAll,
+  onGroupAssignTask,
+  onSecretaryQuickAction,
+  onRelayStop,
+  onRelayRename,
+  onRelayDelete,
+}: SessionListPaneProps) {
+  useUiLocale();
+  const wsPanelIdPrefix = useId();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [openSections, setOpenSections] = useState<SidebarOpenSections>(() => ({
+    ...DEFAULT_SIDEBAR_OPEN_SECTIONS,
+  }));
+  const [manualSectionCollapse, setManualSectionCollapse] =
+    useState<SidebarSectionCollapseOverride | null>(null);
+  const [collapsedRelayWorkspaces, setCollapsedRelayWorkspaces] = useState<ReadonlySet<string>>(() =>
+    readCollapsedRelayWorkspaces(),
+  );
+  const [manualRelayCollapse, setManualRelayCollapse] =
+    useState<RelayWorkspaceCollapseOverride | null>(null);
+  const [menuState, setMenuState] = useState<{ key: string; anchorEl: HTMLElement } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    setManualRelayCollapse((prev) =>
+      prev && (prev.selectionId !== selectedId || (prev.revealSeq ?? 0) !== revealSeq)
+        ? null
+        : prev,
+    );
+  }, [selectedId, revealSeq]);
+
+  const pinnedSet = useMemo(() => new Set(listPrefs?.pinned ?? []), [listPrefs?.pinned]);
+  const archivedSet = useMemo(() => new Set(listPrefs?.archived ?? []), [listPrefs?.archived]);
+  const secretaryNames = useMemo(
+    () => new Map(secretaries.map((s) => [s.id, secretaryDisplayName(s, identities)])),
+    [secretaries, identities],
+  );
+  const identityNames = useMemo(
+    () => new Map(identities.map((i) => [i.id, i.name])),
+    [identities],
+  );
+  const alertByWorkspace = useMemo(() => {
+    const map = new Map<string, IdleAlertItem>();
+    for (const alert of idleAlerts) {
+      if (!map.has(alert.workspaceId)) map.set(alert.workspaceId, alert);
+    }
+    return map;
+  }, [idleAlerts]);
+
+  const activeGroupsBySecretary = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const g of groups) {
+      if (groupLifecycle(g) !== "active") continue;
+      const secIds = new Set<string>();
+      if (g.secretaryId) secIds.add(g.secretaryId);
+      for (const coId of groupCoSecretaryIds(g)) secIds.add(coId);
+      for (const id of secIds) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return counts;
+  }, [groups]);
+
+  const query = search.trim().toLowerCase();
+  const hasQuery = query.length > 0;
+
+  const allEntries = useMemo<SidebarEntry[]>(() => {
+    const list: SidebarEntry[] = [];
+
+    for (const sec of secretaries) {
+      const key = secretaryListKey(sec.id);
+      const archived = archivedSet.has(key);
+      const pinned = !archived && pinnedSet.has(key);
+      const pending = sec.pendingApprovals ?? 0;
+      const isLive = sec.enabled && (sec.state === "running" || sec.state === "starting" || sec.state === "idle");
+      const isWorking = sec.enabled && (sec.busy || sec.state === "running" || sec.state === "starting");
+      const isError = sec.enabled && (sec.state === "error" || sec.state === "exited" || sec.state === "unknown");
+      const activeGroupCount = activeGroupsBySecretary.get(sec.id) ?? 0;
+
+      let state: SessionVisualState;
+      let stateLabel: string | undefined;
+      let alertKind: "error" | "warn" | undefined;
+      if (pending > 0 || isError) {
+        state = "attention";
+        alertKind = isError ? "error" : "warn";
+      } else if (isWorking) {
+        state = "working";
+      } else if (!sec.configured || !sec.enabled || sec.state === "disabled") {
+        state = "disabled";
+        stateLabel = "未启用";
+      } else if (sec.state === "stopped") {
+        state = "disabled";
+        stateLabel = "已启用 · 未启动";
+      } else {
+        state = "standby";
+      }
+
+      let summary: string;
+      let summaryTone: "error" | "warn" | undefined;
+      let alertBadge: string | undefined;
+      if (pending > 0) {
+        alertBadge = "待处理";
+        summary = `${pending} 项待审批`;
+        summaryTone = "warn";
+      } else if (isError) {
+        alertBadge = "异常";
+        summary = sec.state === "exited" ? "会话已退出" : sec.state === "unknown" ? "状态待确认" : "会话异常";
+        summaryTone = "error";
+      } else if (!sec.configured) {
+        summary = "待选身份";
+      } else if (!sec.enabled) {
+        summary = "已停用";
+      } else if (isWorking) {
+        summary = activeGroupCount > 0 ? `处理中 · 跟进 ${activeGroupCount} 个活跃组` : "处理中";
+      } else if (activeGroupCount > 0) {
+        summary = `${labelForSecretaryState(sec.state, false)} · 跟进 ${activeGroupCount} 个活跃组`;
+      } else if (sec.groupCount > 0) {
+        summary = `${labelForSecretaryState(sec.state, false)} · ${sec.groupCount} 组`;
+      } else {
+        summary = labelForSecretaryState(sec.state, false);
+      }
+
+      if (hasQuery) {
+        const hay = [secretaryDisplayName(sec, identities), sec.name, sec.bio ?? "", alertBadge ?? "", summary].join(" ").toLowerCase();
+        if (!hay.includes(query)) continue;
+      }
+
+      const secActionLabel = !sec.configured
+        ? "配置身份"
+        : !sec.enabled
+          ? "启用秘书"
+          : isLive || sec.busy
+            ? "停用会话"
+            : "启动秘书";
+      const secActionIcon = !sec.configured
+        ? "settings"
+        : !sec.enabled
+          ? "play"
+          : isLive || sec.busy
+            ? "stop"
+            : "play";
+
+      const quickAction = archived
+        ? { icon: "unarchive", label: "取消归档", onClick: () => onToggleArchive(key, false) }
+        : { icon: secActionIcon, label: secActionLabel, onClick: () => onSecretaryQuickAction(sec) };
+
+      const menuActions: SidebarMenuAction[] = [
+        {
+          id: "pin",
+          label: pinned ? "取消置顶" : "置顶",
+          icon: "pin",
+          onSelect: () => onTogglePin(key, !pinned),
+        },
+        {
+          id: "sec-toggle",
+          label: secActionLabel,
+          icon: secActionIcon,
+          onSelect: () => onSecretaryQuickAction(sec),
+        },
+        {
+          id: "archive",
+          label: archived ? "取消归档" : "归档",
+          icon: archived ? "unarchive" : "archive",
+          dividerBefore: true,
+          onSelect: () => onToggleArchive(key, !archived),
+        },
+        {
+          id: "config",
+          label: "秘书配置",
+          icon: "settings",
+          onSelect: () => onOpenSecretaryConfig(sec.id),
+        },
+      ];
+
+      list.push({
+        key,
+        kind: "secretary",
+        selectionId: secretarySelection(sec.id),
+        state,
+        stateLabel,
+        alertKind,
+        alertBadge,
+        title: secretaryDisplayName(sec, identities, "未命名秘书"),
+        avatar: resolveSecretaryAvatar(sec, identities),
+        summary,
+        summaryTone,
+        metrics: sec.metrics,
+        activeSince: sec.activeSince,
+        lastActivityAt: sec.lastActivityAt,
+        sortTs: Math.max(parseTs(sec.lastActivityAt), parseTs(sec.activeSince)),
+        pinned,
+        archived,
+        quickAction,
+        menuActions,
+        onSelect: () => onSelectSecretary(sec.id),
+        dataSecId: sec.id,
+      });
+    }
+
+    for (const thread of relayThreads) {
+      const key = relayListKey(thread.workspaceId, thread.id);
+      const archived = archivedSet.has(key);
+      const pinned = !archived && pinnedSet.has(key);
+      const isWorking =
+        thread.status === "active" ||
+        Boolean(thread.activeTurnId);
+      const canStopMainTurn =
+        thread.stoppable ?? (thread.status === "active" || Boolean(thread.activeTurnId));
+      const state: SessionVisualState = isWorking ? "working" : "standby";
+      const currentKey = encodeSecretaryIdentityKey(thread.currentIdentityRef);
+      const identityLabel = currentKey
+        ? (identityNames.get(currentKey) ?? currentKey.replace(/^(identity|harness):/, ""))
+        : "";
+      const workspaceName = thread.workspaceName?.trim() || t("written.relay.defaultWorkspace", "工作区");
+      const summary = formatRelayRowSummary({
+        identityLabel,
+        workspaceName,
+        includeWorkspaceName: pinned || archived,
+      });
+      const title = thread.title?.trim() || "未命名接力";
+
+      if (hasQuery) {
+        const hay = [title, thread.workspaceName ?? "", identityLabel, summary].join(" ").toLowerCase();
+        if (!hay.includes(query)) continue;
+      }
+
+      const quickAction = archived
+        ? { icon: "unarchive", label: "取消归档", onClick: () => onToggleArchive(key, false) }
+        : canStopMainTurn
+          ? { icon: "stop", label: "停止当前回合", onClick: () => onRelayStop(thread) }
+          : undefined;
+
+      const menuActions: SidebarMenuAction[] = [
+        {
+          id: "pin",
+          label: pinned ? "取消置顶" : "置顶",
+          icon: "pin",
+          onSelect: () => onTogglePin(key, !pinned),
+        },
+        {
+          id: "rename",
+          label: "重命名",
+          icon: "edit",
+          onSelect: () => onRelayRename(thread),
+        },
+        {
+          id: "archive",
+          label: archived ? "取消归档" : "归档",
+          icon: archived ? "unarchive" : "archive",
+          dividerBefore: true,
+          onSelect: () => onToggleArchive(key, !archived),
+        },
+        {
+          id: "delete",
+          label: "删除",
+          icon: "trash",
+          danger: true,
+          disabled: isWorking,
+          onSelect: () => onRelayDelete(thread),
+        },
+      ];
+
+      list.push({
+        key,
+        kind: "relay",
+        selectionId: relaySelection(thread.workspaceId, thread.id),
+        state,
+        title,
+        summary,
+        activeSince: thread.activeSince,
+        lastActivityAt: thread.updatedAt,
+        sortTs: Math.max(parseTs(thread.updatedAt), parseTs(thread.activeSince)),
+        pinned,
+        archived,
+        quickAction,
+        menuActions,
+        onSelect: () => onSelectRelay(thread.workspaceId, thread.id),
+        workspaceId: thread.workspaceId,
+        workspaceName,
+        dataRelayId: `${thread.workspaceId}:${thread.id}`,
+      });
+    }
+
+    for (const group of groups) {
+      const key = groupListKey(group.workspaceId);
+      const archived = isGroupArchived(group, listPrefs);
+      const pinned = !archived && pinnedSet.has(key);
+      const lifecycle = groupLifecycle(group);
+      const alert = alertByWorkspace.get(group.workspaceId);
+      const runtime = deriveGroupRuntimeStatus(group, alert);
+      const running = runtime.runningCount;
+      const online = runtime.onlineCount;
+      const errors = runtime.errorCount;
+      const blockedCount = runtime.blockedCount;
+      const isProgressBlocked = runtime.isProgressBlocked;
+      const secName = group.secretaryId ? (secretaryNames.get(group.secretaryId) ?? "") : "";
+      const state: SessionVisualState = runtime.visualState;
+      const alertKind = runtime.alertKind;
+
+      let summary: string;
+      let summaryTone: "error" | "warn" | undefined;
+      let alertBadge: string | undefined;
+      if (state === "attention") {
+        if (blockedCount > 0 || isProgressBlocked) {
+          alertBadge = "阻塞";
+          summary = group.progress?.blockedTitle || `${blockedCount || 1} 项步骤受阻`;
+          summaryTone = "error";
+        } else if (errors > 0) {
+          alertBadge = "异常";
+          summary = `${errors} 位成员异常或断连`;
+          summaryTone = "error";
+        } else {
+          alertBadge = "待处理";
+          summary = alert?.blockedSummary || alert?.summary || "空闲提醒 · 待决策";
+          summaryTone = "warn";
+        }
+      } else if (lifecycle === "completed") {
+        summary = group.progress?.total ? `已完成 · 共 ${group.progress.total} 步` : "已完成";
+      } else if (group.progress?.activeStepTitle) {
+        summary = group.progress.activeStepTitle;
+      } else if (lifecycle === "paused") {
+        summary = secName ? `已暂停 · 秘书 ${secName}` : "已暂停";
+      } else if (running > 0) {
+        summary = `${running} 位成员运行中`;
+      } else if (group.members === 0) {
+        summary = "暂无可用成员";
+      } else if (secName) {
+        summary = `秘书 ${secName} · ${group.members} 人`;
+      } else {
+        summary = `${group.members} 位成员待命`;
+      }
+
+      const title = group.name?.trim() || "未命名项目组";
+
+      if (hasQuery) {
+        const hay = [
+          title,
+          group.workspaceId,
+          group.rootPath,
+          secName,
+          alertBadge ?? "",
+          summary,
+          group.progress?.activeStepTitle ?? "",
+          group.progress?.blockedTitle ?? "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(query)) continue;
+      }
+
+      let progressView: SidebarEntry["progress"];
+      if (group.progress && group.progress.total > 0) {
+        const total = group.progress.total;
+        const done = Math.max(0, Math.min(total, group.progress.done));
+        const ratio = Math.max(0, Math.min(1, done / total));
+        const tone: "working" | "ok" | "error" =
+          blockedCount > 0 || isProgressBlocked
+            ? "error"
+            : lifecycle === "completed" || done >= total
+              ? "ok"
+              : "working";
+        const runPart = running > 0 ? ` · ${running}/${Math.max(group.members, running)} 在跑` : "";
+        progressView = {
+          done,
+          total,
+          ratio,
+          tone,
+          metaText: `${done}/${total} 步${runPart}`,
+        };
+      }
+
+      const hasLiveMembers = running > 0 || online > 0;
+      let quickAction: SidebarEntry["quickAction"];
+      if (archived) {
+        quickAction = {
+          icon: "unarchive",
+          label: "取消归档",
+          onClick: () => onToggleArchive(key, false),
+        };
+      } else if (hasLiveMembers) {
+        quickAction = {
+          icon: "stop",
+          label: "全员停用省额度",
+          onClick: () => onGroupStopAll(group),
+        };
+      } else if (lifecycle === "paused") {
+        quickAction = {
+          icon: "play",
+          label: "恢复进行",
+          onClick: () => onGroupLifecycle(group, "active"),
+        };
+      } else if (lifecycle === "completed") {
+        quickAction = {
+          icon: "archive",
+          label: "归档",
+          onClick: () => onToggleArchive(key, true),
+        };
+      }
+
+      const menuActions: SidebarMenuAction[] = [
+        {
+          id: "pin",
+          label: pinned ? "取消置顶" : "置顶",
+          icon: "pin",
+          onSelect: () => onTogglePin(key, !pinned),
+        },
+        {
+          id: "assign",
+          label: "交办任务",
+          icon: "plus",
+          onSelect: () => onGroupAssignTask(group),
+        },
+        {
+          id: "lifecycle",
+          label: lifecycle === "active" ? "暂停" : "恢复进行",
+          icon: lifecycle === "active" ? "pause" : "play",
+          onSelect: () => onGroupLifecycle(group, lifecycle === "active" ? "paused" : "active"),
+        },
+        ...(lifecycle !== "completed"
+          ? [
+              {
+                id: "complete",
+                label: "标记完成",
+                icon: "check",
+                onSelect: () => onGroupLifecycle(group, "completed"),
+              },
+            ]
+          : []),
+        {
+          id: "stop-all",
+          label: hasLiveMembers ? "全员停用" : "全员停用（无在线）",
+          icon: "stop",
+          disabled: !hasLiveMembers,
+          onSelect: () => onGroupStopAll(group),
+        },
+        {
+          id: "archive",
+          label: archived ? "取消归档" : "归档",
+          icon: archived ? "unarchive" : "archive",
+          dividerBefore: true,
+          onSelect: () => onToggleArchive(key, !archived),
+        },
+        {
+          id: "config",
+          label: "项目组配置",
+          icon: "settings",
+          onSelect: () => onOpenGroupConfig(group.workspaceId),
+        },
+      ];
+
+      list.push({
+        key,
+        kind: "group",
+        selectionId: group.workspaceId,
+        state,
+        alertKind,
+        alertBadge,
+        title,
+        avatar: group.avatar,
+        summary,
+        summaryTone,
+        activeSince: group.activeSince,
+        lastActivityAt: group.lastActivityAt ?? group.progress?.updatedAt,
+        sortTs: getGroupActivityTs(group),
+        progress: progressView,
+        pinned,
+        archived,
+        quickAction,
+        menuActions,
+        onSelect: () => onSelectGroup(group.workspaceId),
+        dataWsId: group.workspaceId,
+      });
+    }
+
+    return list;
+  }, [
+    secretaries,
+    relayThreads,
+    groups,
+    identities,
+    listPrefs,
+    pinnedSet,
+    archivedSet,
+    secretaryNames,
+    identityNames,
+    alertByWorkspace,
+    activeGroupsBySecretary,
+    hasQuery,
+    query,
+    onSelectGroup,
+    onSelectSecretary,
+    onSelectRelay,
+    onOpenSecretaryConfig,
+    onOpenGroupConfig,
+    onTogglePin,
+    onToggleArchive,
+    onGroupLifecycle,
+    onGroupStopAll,
+    onGroupAssignTask,
+    onSecretaryQuickAction,
+    onRelayStop,
+    onRelayRename,
+    onRelayDelete,
+  ]);
+
+  const hasEntries = visible && allEntries.length > 0;
+
+  useEffect(() => {
+    if (visible) setNowMs(Date.now());
+  }, [visible, groups, secretaries, relayThreads]);
+
+  useEffect(() => {
+    if (!hasEntries) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, [hasEntries]);
+
+  const entryByKey = useMemo(() => new Map(allEntries.map((e) => [e.key, e])), [allEntries]);
+
+  useEffect(() => {
+    if (menuState && !entryByKey.has(menuState.key)) {
+      setMenuState(null);
+    }
+  }, [menuState, entryByKey]);
+
+  const { pinnedItems, archivedItems, secretaryItems, relayItems, groupItems } = useMemo(() => {
+    const pinned: SidebarEntry[] = [];
+    const archived: SidebarEntry[] = [];
+    const sec: SidebarEntry[] = [];
+    const rel: RelaySidebarEntry[] = [];
+    const grp: SidebarEntry[] = [];
+    for (const entry of allEntries) {
+      if (entry.archived) archived.push(entry);
+      else if (entry.pinned) pinned.push(entry);
+      else if (entry.kind === "secretary") sec.push(entry);
+      else if (entry.kind === "relay") {
+        rel.push({
+          ...entry,
+          workspaceId: entry.workspaceId ?? "",
+          workspaceName: entry.workspaceName ?? "工作区",
+        });
+      } else grp.push(entry);
+    }
+    pinned.sort(compareSidebarEntries);
+    archived.sort(compareSidebarEntries);
+    sec.sort(compareSidebarEntries);
+    rel.sort(compareSidebarEntries);
+    grp.sort(compareSidebarEntries);
+    return {
+      pinnedItems: pinned,
+      archivedItems: archived,
+      secretaryItems: sec,
+      relayItems: rel,
+      groupItems: grp,
+    };
+  }, [allEntries]);
+
+  const relayWorkspaceGroups = useMemo(
+    () => groupRelayEntriesByWorkspace(relayItems),
+    [relayItems],
+  );
+
+  const unarchivedCompletedCount = useMemo(
+    () => buildArchiveCompletedPlan(groups, listPrefs).count,
+    [groups, listPrefs],
+  );
+
+  const selectedSection = useMemo(
+    () =>
+      findSelectedSidebarSection(selectedId, {
+        pinned: pinnedItems,
+        secretary: secretaryItems,
+        relay: relayItems,
+        group: groupItems,
+        archived: archivedItems,
+      }),
+    [selectedId, pinnedItems, secretaryItems, relayItems, groupItems, archivedItems],
+  );
+
+  useEffect(() => {
+    setManualSectionCollapse((prev) =>
+      reconcileSectionCollapseOverride(prev, selectedId, selectedSection, revealSeq),
+    );
+  }, [selectedId, selectedSection, revealSeq]);
+
+  const sectionOpen = useMemo<SidebarOpenSections>(
+    () => ({
+      pinned: isSidebarSectionExpanded({
+        section: "pinned",
+        openSections,
+        hasQuery,
+        hasSelectedEntry: selectedSection === "pinned",
+        selectedId,
+        revealSeq,
+        manualCollapseOverride: manualSectionCollapse,
+      }),
+      secretary: isSidebarSectionExpanded({
+        section: "secretary",
+        openSections,
+        hasQuery,
+        hasSelectedEntry: selectedSection === "secretary",
+        selectedId,
+        revealSeq,
+        manualCollapseOverride: manualSectionCollapse,
+      }),
+      relay: isSidebarSectionExpanded({
+        section: "relay",
+        openSections,
+        hasQuery,
+        hasSelectedEntry: selectedSection === "relay",
+        selectedId,
+        revealSeq,
+        manualCollapseOverride: manualSectionCollapse,
+      }),
+      group: isSidebarSectionExpanded({
+        section: "group",
+        openSections,
+        hasQuery,
+        hasSelectedEntry: selectedSection === "group",
+        selectedId,
+        revealSeq,
+        manualCollapseOverride: manualSectionCollapse,
+      }),
+      archived: isSidebarSectionExpanded({
+        section: "archived",
+        openSections,
+        hasQuery,
+        hasSelectedEntry: selectedSection === "archived",
+        selectedId,
+        revealSeq,
+        manualCollapseOverride: manualSectionCollapse,
+      }),
+    }),
+    [openSections, hasQuery, selectedSection, selectedId, revealSeq, manualSectionCollapse],
+  );
+
+  const selectedRelayWorkspaceId = useMemo(() => {
+    if (selectedSection !== "relay" || !selectedId) return null;
+    const hit = relayWorkspaceGroups.find((g) => g.entries.some((e) => e.selectionId === selectedId));
+    return hit ? hit.workspaceId : null;
+  }, [selectedSection, selectedId, relayWorkspaceGroups]);
+
+  const selectedRelayWorkspaceExpanded =
+    selectedRelayWorkspaceId === null
+      ? true
+      : isRelayWorkspaceExpanded({
+          workspaceId: selectedRelayWorkspaceId,
+          collapsedIds: collapsedRelayWorkspaces,
+          hasQuery,
+          hasSelectedEntry: true,
+          selectedId,
+          revealSeq,
+          manualCollapseOverride: manualRelayCollapse,
+        });
+
+  const selectedSectionExpanded =
+    selectedSection !== null &&
+    sectionOpen[selectedSection] &&
+    (selectedSection !== "relay" || selectedRelayWorkspaceExpanded);
+
+  const effectiveListVisible = listVisible ?? visible;
+  const revealTargetKey =
+    selectedId && selectedSection ? `${selectedId}::${selectedSection}::${revealSeq}` : null;
+  const lastScrolledKeyRef = useRef<string | null>(null);
+  const prevRenderedOpenRef = useRef<Partial<Record<SidebarSectionId, boolean>>>({});
+  const prevRelayWsOpenRef = useRef<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!revealTargetKey || !effectiveListVisible || !selectedSectionExpanded) return;
+    if (lastScrolledKeyRef.current === revealTargetKey) return;
+    lastScrolledKeyRef.current = revealTargetKey;
+
+    const prevSectionOpen = selectedSection ? prevRenderedOpenRef.current[selectedSection] : undefined;
+    const prevRelayWsOpen =
+      selectedRelayWorkspaceId !== null ? prevRelayWsOpenRef.current[selectedRelayWorkspaceId] : undefined;
+    const justExpanded =
+      prevSectionOpen === false || (selectedSection === "relay" && prevRelayWsOpen === false);
+    const reduced = prefersReducedMotion();
+
+    const scrollSelectedRow = () => {
+      const root = rootRef.current;
+      if (!root) return;
+      const row = root.querySelector<HTMLElement>('.wsl-row[data-selected="true"]');
+      if (row && typeof row.scrollIntoView === "function") {
+        row.scrollIntoView({
+          block: "nearest",
+          inline: "nearest",
+          behavior: reduced ? "auto" : "smooth",
+        });
+      }
+    };
+
+    let rafId = 0;
+    let timerId: number | null = null;
+    const listeners: Array<{ el: HTMLElement; fn: (e: TransitionEvent) => void }> = [];
+
+    const cleanupDeferred = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      for (const { el, fn } of listeners) {
+        el.removeEventListener("transitionend", fn);
+      }
+      listeners.length = 0;
+    };
+
+    rafId = window.requestAnimationFrame(() => {
+      rafId = 0;
+      scrollSelectedRow();
+      if (!justExpanded || reduced) return;
+
+      const root = rootRef.current;
+      const row = root?.querySelector<HTMLElement>('.wsl-row[data-selected="true"]') ?? null;
+      const settle = () => {
+        cleanupDeferred();
+        scrollSelectedRow();
+      };
+      const bodies = [
+        row?.closest<HTMLElement>(".wsl-section-body") ?? null,
+        row?.closest<HTMLElement>(".wsl-ws-body") ?? null,
+      ].filter((el): el is HTMLElement => el !== null);
+
+      for (const body of bodies) {
+        const onEnd = (e: TransitionEvent) => {
+          if (e.target === body && e.propertyName === "grid-template-rows") {
+            settle();
+          }
+        };
+        body.addEventListener("transitionend", onEnd);
+        listeners.push({ el: body, fn: onEnd });
+      }
+      timerId = window.setTimeout(settle, 240);
+    });
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      cleanupDeferred();
+    };
+  }, [
+    revealTargetKey,
+    effectiveListVisible,
+    selectedSection,
+    selectedSectionExpanded,
+    selectedRelayWorkspaceId,
+  ]);
+
+  useEffect(() => {
+    const nextRenderedOpen: Partial<Record<SidebarSectionId, boolean>> = {};
+    if (pinnedItems.length > 0) nextRenderedOpen.pinned = sectionOpen.pinned;
+    if (!hasQuery || secretaryItems.length > 0) nextRenderedOpen.secretary = sectionOpen.secretary;
+    if (!hasQuery || groupItems.length > 0) nextRenderedOpen.group = sectionOpen.group;
+    if (!hasQuery || relayItems.length > 0) nextRenderedOpen.relay = sectionOpen.relay;
+    if (archivedItems.length > 0) nextRenderedOpen.archived = sectionOpen.archived;
+    prevRenderedOpenRef.current = nextRenderedOpen;
+
+    const nextRelayWsOpen: Record<string, boolean> = {};
+    for (const group of relayWorkspaceGroups) {
+      const hasSel = selectedId !== null && group.entries.some((e) => e.selectionId === selectedId);
+      nextRelayWsOpen[group.workspaceId] = isRelayWorkspaceExpanded({
+        workspaceId: group.workspaceId,
+        collapsedIds: collapsedRelayWorkspaces,
+        hasQuery,
+        hasSelectedEntry: hasSel,
+        selectedId,
+        revealSeq,
+        manualCollapseOverride: manualRelayCollapse,
+      });
+    }
+    prevRelayWsOpenRef.current = nextRelayWsOpen;
+  }, [
+    sectionOpen,
+    pinnedItems.length,
+    secretaryItems.length,
+    relayItems.length,
+    groupItems.length,
+    archivedItems.length,
+    relayWorkspaceGroups,
+    collapsedRelayWorkspaces,
+    manualRelayCollapse,
+    hasQuery,
+    selectedId,
+    revealSeq,
+  ]);
+
+  const toggleSection = useCallback(
+    (section: SidebarSectionId) => {
+      if (hasQuery) return;
+      const result = toggleSidebarSectionCollapse({
+        section,
+        currentlyExpanded: sectionOpen[section],
+        openSections,
+        hasSelectedEntry: selectedSection === section,
+        selectedId,
+        revealSeq,
+        manualCollapseOverride: manualSectionCollapse,
+      });
+      setOpenSections(result.openSections);
+      setManualSectionCollapse(result.manualCollapseOverride);
+    },
+    [hasQuery, sectionOpen, openSections, selectedSection, selectedId, revealSeq, manualSectionCollapse],
+  );
+
+  const handleToggleRelayWorkspace = useCallback(
+    (workspaceId: string, currentlyExpanded: boolean, hasSelectedEntry: boolean) => {
+      if (hasQuery) return;
+      const result = toggleRelayWorkspaceCollapse({
+        workspaceId,
+        currentlyExpanded,
+        collapsedIds: collapsedRelayWorkspaces,
+        hasSelectedEntry,
+        selectedId,
+        revealSeq,
+      });
+      setCollapsedRelayWorkspaces(result.collapsedIds);
+      setManualRelayCollapse(result.manualCollapseOverride);
+      writeCollapsedRelayWorkspaces(result.collapsedIds);
+    },
+    [hasQuery, collapsedRelayWorkspaces, selectedId, revealSeq],
+  );
+
+  const handleOpenMenu = useCallback((entry: SidebarEntry, anchorEl: HTMLElement) => {
+    setMenuState((prev) => (prev?.key === entry.key ? null : { key: entry.key, anchorEl }));
+  }, []);
+
+  const activeMenuEntry = menuState ? (entryByKey.get(menuState.key) ?? null) : null;
+
+  const renderRow = (entry: SidebarEntry, showKindGlyph = false, nested = false) => (
+    <SessionRow
+      key={entry.key}
+      entry={entry}
+      selected={selectedId === entry.selectionId}
+      busy={busyKeys.has(entry.key)}
+      unread={entry.kind !== "group" && Boolean(unreadKeys?.has(entry.key))}
+      menuOpen={menuState?.key === entry.key}
+      showKindGlyph={showKindGlyph}
+      nested={nested}
+      nowMs={nowMs}
+      onOpenMenu={handleOpenMenu}
+    />
+  );
+
+  if (hasQuery && allEntries.length === 0) {
+    return (
+      <div className="wsl-root">
+        <EmptyState
+          inline
+          title={t("written.sidebar.noMatchTitle", "没有匹配的会话")}
+          text={t("written.sidebar.noMatchText", "换个关键词试试，或清空搜索条件。")}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="wsl-root" ref={rootRef}>
+      {pinnedItems.length > 0 && (
+        <CollapsibleSection
+          sectionId="pinned"
+          open={sectionOpen.pinned}
+          hasSelected={selectedSection === "pinned"}
+          onToggle={() => toggleSection("pinned")}
+          title={t("written.sidebar.sectionPinned", "置顶")}
+          count={pinnedItems.length}
+          extraClass="wsl-section--pinned"
+          pinGlyph
+          ariaLabel={t("written.sidebar.sectionPinnedAria", "置顶会话")}
+        >
+          {pinnedItems.map((entry) => renderRow(entry, true))}
+        </CollapsibleSection>
+      )}
+
+      {(!hasQuery || secretaryItems.length > 0) && (
+        <CollapsibleSection
+          sectionId="secretary"
+          open={sectionOpen.secretary}
+          hasSelected={selectedSection === "secretary"}
+          onToggle={() => toggleSection("secretary")}
+          title={t("written.sidebar.sectionSecretary", "秘书")}
+          count={secretaryItems.length}
+          ariaLabel={t("written.sidebar.sectionSecretaryAria", "秘书列表")}
+          action={
+            <>
+              <Button
+                size="small"
+                variant="quiet"
+                className="wsl-section-secondary-btn wsl-section-manage-btn"
+                data-wsl-action="manage-secretaries"
+                title={t("written.sidebar.manageSecretariesTip", "管理秘书配置与渠道")}
+                aria-label={t("written.sidebar.manageSecretariesTip", "管理秘书配置与渠道")}
+                onClick={onManageSecretaries}
+              >
+                <Icon name="settings" />
+                <span className="wsl-section-manage-label">{t("written.sidebar.manage", "管理")}</span>
+              </Button>
+              <Button
+                size="small"
+                variant="quiet"
+                className="wsl-section-add-btn"
+                data-wsl-action="new-secretary"
+                title={t("written.sec.new", "新建秘书")}
+                aria-label={t("written.sec.new", "新建秘书")}
+                onClick={onCreateSecretary}
+              >
+                <Icon name="plus" />
+                <span>{t("written.sidebar.newShort", "新建")}</span>
+              </Button>
+            </>
+          }
+        >
+          {secretaries.length === 0 ? (
+            <button
+              type="button"
+              className="wsl-cta-row"
+              data-wsl-cta="new-secretary"
+              onClick={onCreateSecretary}
+            >
+              <Icon name="plus" />
+              <span className="wsl-cta-copy">{t("written.sidebar.ctaNewSecretary", "新建首位秘书")}</span>
+            </button>
+          ) : secretaryItems.length === 0 ? (
+            <p className="wsl-empty-hint">
+              {t("written.sidebar.allSecretariesMoved", "全部秘书已在置顶或已归档中")}
+            </p>
+          ) : (
+            secretaryItems.map((entry) => renderRow(entry))
+          )}
+        </CollapsibleSection>
+      )}
+
+      {(!hasQuery || groupItems.length > 0) && (
+        <CollapsibleSection
+          sectionId="group"
+          open={sectionOpen.group}
+          hasSelected={selectedSection === "group"}
+          onToggle={() => toggleSection("group")}
+          title={t("written.sidebar.sectionGroups", "项目组")}
+          count={groupItems.length}
+          ariaLabel={t("written.sidebar.sectionGroupsAria", "项目组列表")}
+          action={
+            <>
+              {unarchivedCompletedCount > 0 && onArchiveCompleted && (
+                <Button
+                  size="small"
+                  variant="quiet"
+                  className="wsl-section-secondary-btn wsl-archive-completed-btn"
+                  data-wsl-action="archive-completed"
+                  busy={archivingCompleted}
+                  title={t(
+                    "written.groups.archiveCompletedTip",
+                    "将 {count} 个已完成项目组收纳到侧栏「已归档」，不删除配置、对话或工作区文件",
+                    { count: unarchivedCompletedCount },
+                  )}
+                  aria-label={t("written.groups.archiveCompletedBtn", "归档已完成 ({count})", {
+                    count: unarchivedCompletedCount,
+                  })}
+                  onClick={onArchiveCompleted}
+                >
+                  <Icon name="archive" />
+                  <span className="wsl-archive-completed-full">
+                    {t("written.groups.archiveCompletedBtn", "归档已完成 ({count})", {
+                      count: unarchivedCompletedCount,
+                    })}
+                  </span>
+                  <span className="wsl-archive-completed-compact" aria-hidden="true">
+                    {unarchivedCompletedCount}
+                  </span>
+                </Button>
+              )}
+              <Button
+                size="small"
+                variant="quiet"
+                className="wsl-section-add-btn"
+                data-wsl-action="new-group"
+                title={t("written.groups.new", "新建项目组")}
+                aria-label={t("written.groups.new", "新建项目组")}
+                onClick={onCreateGroup}
+              >
+                <Icon name="plus" />
+                <span>{t("written.sidebar.newShort", "新建")}</span>
+              </Button>
+            </>
+          }
+        >
+          {groups.length === 0 ? (
+            <button
+              type="button"
+              className="wsl-cta-row"
+              data-wsl-cta="new-group"
+              onClick={onCreateGroup}
+            >
+              <Icon name="plus" />
+              <span className="wsl-cta-copy">{t("written.groups.new", "新建项目组")}</span>
+            </button>
+          ) : groupItems.length === 0 ? (
+            <p className="wsl-empty-hint">
+              {t("written.sidebar.allGroupsMoved", "全部项目组已在置顶或已归档中")}
+            </p>
+          ) : (
+            groupItems.map((entry) => renderRow(entry))
+          )}
+        </CollapsibleSection>
+      )}
+
+      {(!hasQuery || relayItems.length > 0) && (
+        <CollapsibleSection
+          sectionId="relay"
+          open={sectionOpen.relay}
+          hasSelected={selectedSection === "relay"}
+          onToggle={() => toggleSection("relay")}
+          title={t("written.sidebar.sectionRelay", "多身份工作台")}
+          count={relayItems.length}
+          ariaLabel={t("written.sidebar.sectionRelayAria", "多身份接力线程列表")}
+          action={
+            <Button
+              size="small"
+              variant="quiet"
+              className="wsl-section-add-btn"
+              data-wsl-action="new-relay"
+              title={t("written.relay.create.title", "新建多身份接力线程")}
+              aria-label={t("written.relay.create.title", "新建多身份接力线程")}
+              onClick={() => onCreateRelay()}
+            >
+              <Icon name="plus" />
+              <span>{t("written.sidebar.newShort", "新建")}</span>
+            </Button>
+          }
+        >
+          {relayThreads.length === 0 ? (
+            <button
+              type="button"
+              className="wsl-cta-row"
+              data-wsl-cta="new-relay"
+              onClick={() => onCreateRelay()}
+            >
+              <Icon name="plus" />
+              <span className="wsl-cta-copy">{t("written.relay.create.title", "新建多身份接力线程")}</span>
+            </button>
+          ) : relayItems.length === 0 ? (
+            <p className="wsl-empty-hint">
+              {t("written.sidebar.allRelaysMoved", "全部接力线程已在置顶或已归档中")}
+            </p>
+          ) : (
+            relayWorkspaceGroups.map((group, groupIndex) => {
+              const hasSelectedEntry =
+                selectedId !== null && group.entries.some((entry) => entry.selectionId === selectedId);
+              const isExpanded = isRelayWorkspaceExpanded({
+                workspaceId: group.workspaceId,
+                collapsedIds: collapsedRelayWorkspaces,
+                hasQuery,
+                hasSelectedEntry,
+                selectedId,
+                revealSeq,
+                manualCollapseOverride: manualRelayCollapse,
+              });
+              const collapsedStatusLabel = !isExpanded
+                ? describeCollapsedWorkspaceStatus(group)
+                : "";
+              const panelId = `${wsPanelIdPrefix}-ws-${groupIndex}`;
+
+              return (
+                <div
+                  key={group.workspaceId || "__default__"}
+                  className="wsl-ws-group"
+                  role="listitem"
+                  data-open={isExpanded ? "true" : "false"}
+                  data-ws-id={group.workspaceId}
+                  data-status={group.statusState ?? undefined}
+                  data-alert-kind={group.alertKind}
+                  data-has-selected={hasSelectedEntry ? "true" : undefined}
+                >
+                  <div className="wsl-ws-head">
+                    <button
+                      type="button"
+                      className="wsl-ws-toggle"
+                      aria-expanded={isExpanded}
+                      aria-controls={panelId}
+                      onClick={() =>
+                        handleToggleRelayWorkspace(group.workspaceId, isExpanded, hasSelectedEntry)
+                      }
+                    >
+                      <WorkspaceTreeChevron />
+                      <WorkspaceFolderIcon />
+                      <span className="wsl-ws-name" title={group.workspaceName}>
+                        {group.workspaceName}
+                      </span>
+                      {!isExpanded && group.statusState && (
+                        <span
+                          className="wsl-dot wsl-ws-dot"
+                          data-state={group.statusState}
+                          data-alert-kind={group.alertKind}
+                          title={collapsedStatusLabel}
+                          aria-label={collapsedStatusLabel}
+                        >
+                          <span className="wsl-dot-core" aria-hidden="true" />
+                        </span>
+                      )}
+                      <span
+                        className="wsl-ws-count"
+                        aria-label={t("written.sidebar.workspaceRelayCount", "{count} 个接力线程", {
+                          count: group.entries.length,
+                        })}
+                      >
+                        {group.entries.length}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="wsl-icon-btn wsl-ws-add-btn"
+                      title={t("written.sidebar.newRelayInWorkspace", "在「{name}」新建接力线程", {
+                        name: group.workspaceName,
+                      })}
+                      aria-label={t("written.sidebar.newRelayInWorkspace", "在「{name}」新建接力线程", {
+                        name: group.workspaceName,
+                      })}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onCreateRelay(group.workspaceId || undefined);
+                      }}
+                    >
+                      <Icon name="plus" />
+                    </button>
+                  </div>
+                  <div id={panelId} className="wsl-ws-body" inert={!isExpanded}>
+                    <div className="wsl-ws-inner">
+                      <div
+                        className="wsl-ws-children"
+                        role="list"
+                        aria-label={`${group.workspaceName} ${t("written.sidebar.sectionRelay", "多身份工作台")}`}
+                      >
+                        {group.entries.map((entry) => renderRow(entry, false, true))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </CollapsibleSection>
+      )}
+
+      {archivedItems.length > 0 && (
+        <CollapsibleSection
+          sectionId="archived"
+          open={sectionOpen.archived}
+          hasSelected={selectedSection === "archived"}
+          onToggle={() => toggleSection("archived")}
+          title={t("written.sidebar.sectionArchived", "已归档")}
+          count={archivedItems.length}
+          extraClass="wsl-section--archived"
+          ariaLabel={t("written.sidebar.sectionArchivedAria", "已归档会话")}
+        >
+          {archivedItems.map((entry) => renderRow(entry, true))}
+        </CollapsibleSection>
+      )}
+
+      <SidebarFloatingMenu
+        open={Boolean(menuState && activeMenuEntry)}
+        anchorEl={menuState?.anchorEl ?? null}
+        ariaLabel={activeMenuEntry ? `${activeMenuEntry.title} 更多操作` : "更多操作"}
+        actions={activeMenuEntry?.menuActions ?? []}
+        onClose={() => setMenuState(null)}
+      />
+    </div>
+  );
+}

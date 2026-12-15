@@ -1,0 +1,302 @@
+import type { UnreportedTurnNotice } from "../../src/live-turns.js";
+
+export const HIDDEN_DELIVERY_REASONS = new Set(["IDLE_REMINDER_CANCELLED", "空闲周期已结束，提醒取消。"]);
+export const NON_RETRYABLE_DELIVERY_REASONS = new Set([...HIDDEN_DELIVERY_REASONS, "MEMBER_DISABLED", "STEER_TURN_ENDED", "STEER_UNSUPPORTED"]);
+export const isUncertainDelivery = (del: { xTurnId?: string; reason?: string }): boolean =>
+  Boolean(del.xTurnId) || Boolean(del.reason?.endsWith(": 无法确认送达")) || del.reason === "Turn interrupted.";
+export const deliveryResendButtonLabel = (uncertain: boolean): string => (uncertain ? "核实后重发…" : "重新发送…");
+
+export type DeliveryBadgeTone = "ok" | "waiting" | "working" | "error";
+
+export function resolveDeliveryStatusInfo(
+  delivery: { status: string; reason?: string; to: string; xTurnId?: string },
+  memberName: string,
+  sendingSet: ReadonlySet<string>,
+  steeringSet: ReadonlySet<string>,
+): { tone: DeliveryBadgeTone; label: string; canResend: boolean } {
+  if (delivery.status === "delivered") {
+    if (delivery.reason === "STEER_INJECTED") return { tone: "ok", label: `${memberName} 实时引导已注入`, canResend: false };
+    if (delivery.reason === "STEER_QUEUED") return { tone: "ok", label: `${memberName} 实时引导已排队`, canResend: false };
+    return { tone: "ok", label: `${memberName} 已送达`, canResend: false };
+  }
+  if (delivery.status === "queued") {
+    return { tone: "waiting", label: `${memberName} 排队中`, canResend: false };
+  }
+  if (delivery.status === "unverified") {
+    const active =
+      (delivery.reason === "SENDING" && sendingSet.has(delivery.to)) ||
+      (delivery.reason === "STEER_SENDING" && steeringSet.has(delivery.to));
+    if (active) {
+      return {
+        tone: "working",
+        label: delivery.reason === "STEER_SENDING" ? `${memberName} 实时引导中…` : `${memberName} 发送中…`,
+        canResend: false,
+      };
+    }
+    return { tone: "waiting", label: `${memberName} 待核实`, canResend: true };
+  }
+  if (delivery.status === "failed" && isUncertainDelivery(delivery)) {
+    return { tone: "waiting", label: `${memberName} 待核实`, canResend: false };
+  }
+  return { tone: "error", label: `${memberName} 未送达`, canResend: false };
+}
+
+export function isDeliveryRetryable(
+  delivery: { status: string; reason?: string },
+  messageKind?: string,
+): boolean {
+  return (
+    delivery.status === "failed" &&
+    messageKind !== "steer" &&
+    (!delivery.reason || !NON_RETRYABLE_DELIVERY_REASONS.has(delivery.reason))
+  );
+}
+
+export function canConfirmResendDelivery(
+  delivery: { status: string; reason?: string; xTurnId?: string },
+  messageKind: string | undefined,
+  infoCanResend: boolean,
+): boolean {
+  if (infoCanResend) return true;
+  const uncertain = delivery.status === "unverified" || (delivery.status === "failed" && isUncertainDelivery(delivery));
+  return isDeliveryRetryable(delivery, messageKind) && uncertain;
+}
+
+const DELIVERY_REASON_LABELS: Readonly<Record<string, string>> = {
+  STEER_TURN_ENDED: "目标成员当前回合已结束，未能实时引导",
+  STEER_UNVERIFIED: "实时引导回执未确认，请先确认成员是否已收到，再决定是否核实后重发",
+  STEER_BRIDGE_UNCONFIRMED: "实时引导通道未确认送达，请先核实成员是否收到",
+  STEER_UNSUPPORTED: "该成员当前使用的工具暂不支持实时引导",
+  STEER_STATE_UNKNOWN: "无法确认成员当前运行状态",
+  TIMEOUT: "等待回执超时，无法确认是否已送达，请先核实成员会话后再决定是否重发",
+  DELIVERY_UNVERIFIED: "无法确认是否已送达，请先核实成员会话后再决定是否重发",
+  MEMBER_DISABLED: "该成员已停用，未执行投递",
+  QUOTA_EXHAUSTED: "该成员当前额度已耗尽，请更换身份或等待额度恢复",
+  LOGIN_REQUIRED: "该成员尚未完成登录认证，请先前往「命途」完成登录",
+  CONNECTION_REFUSED: "本机服务未响应，未能建立连接，请检查对应应用状态后重试",
+  ECONNREFUSED: "本机服务未响应，未能建立连接，请检查对应应用状态后重试",
+  UNAVAILABLE: "对应服务暂不可用，请检查成员状态后重试",
+  INTERNAL: "投递过程中出现未知异常，请检查成员状态后重试",
+};
+
+const DELIVERY_CODE_RE = /^[A-Z][A-Z0-9_]{2,}$/;
+const DELIVERY_CJK_RE = /[\u4e00-\u9fff]/;
+
+export function formatFriendlyDeliveryReason(reason: string, uncertain = false): string {
+  const trimmed = reason.trim();
+  if (!trimmed) return "";
+  if (Object.hasOwn(DELIVERY_REASON_LABELS, trimmed)) return DELIVERY_REASON_LABELS[trimmed];
+  if (trimmed === "Turn interrupted.") {
+    return "成员当前回合已中断，无法确认是否已完整处理，请先核实成员会话";
+  }
+  const unconfirmedSuffix = ": 无法确认送达";
+  if (trimmed.endsWith(unconfirmedSuffix)) {
+    const prefix = trimmed.slice(0, -unconfirmedSuffix.length).trim();
+    if (prefix === "STEER_BRIDGE_UNCONFIRMED") return DELIVERY_REASON_LABELS.STEER_BRIDGE_UNCONFIRMED;
+    if (prefix === "TIMEOUT") return DELIVERY_REASON_LABELS.TIMEOUT;
+    return DELIVERY_REASON_LABELS.DELIVERY_UNVERIFIED;
+  }
+  if (uncertain && (DELIVERY_CODE_RE.test(trimmed) || !DELIVERY_CJK_RE.test(trimmed))) {
+    return DELIVERY_REASON_LABELS.DELIVERY_UNVERIFIED;
+  }
+  return trimmed;
+}
+export const msUntilNextMinute = (nowMs = Date.now()): number => 60_000 - (nowMs % 60_000) + 50;
+export const reconcileSavedDraft = <T>(current: T, submittedBase: T, saved: T, isEqual: (a: T, b: T) => boolean): T => (isEqual(current, submittedBase) ? saved : current);
+
+export function authorSnapshotEngineTag(author: string, snapshot?: { targetId?: string }): string | null {
+  const target = snapshot?.targetId?.trim();
+  if (!target) return null;
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return norm(target) && norm(author).includes(norm(target)) ? null : target;
+}
+
+export function messageSenderKey(msg: { from: string; xSecretary?: { id?: string; name?: string }; xAuthorSnapshot?: { name?: string; targetId?: string } }): string {
+  if (msg.from === "secretary") return `secretary:${msg.xSecretary?.id ?? msg.xSecretary?.name ?? "sec"}`;
+  if (msg.from === "user" || msg.from === "system") return msg.from;
+  return `${msg.from}:${msg.xAuthorSnapshot?.name ?? ""}:${msg.xAuthorSnapshot?.targetId ?? ""}`;
+}
+
+export const HIDE_SYSTEM_NOTICES_STORAGE_KEY = "written.hide-system-notices";
+
+type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+type Listener = (hidden: boolean) => void;
+
+const listeners = new Set<Listener>();
+let storageBound = false;
+
+function defaultStorage(): StorageLike | null {
+  try {
+    return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readHideSystemNotices(storage: Pick<Storage, "getItem"> | null = defaultStorage()): boolean {
+  if (!storage) return false;
+  try {
+    const raw = storage.getItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY);
+    return raw === "1" || raw === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function writeHideSystemNotices(hidden: boolean, storage: StorageLike | null = defaultStorage()): void {
+  if (!storage) return;
+  try {
+    if (hidden) storage.setItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY, "1");
+    else storage.removeItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY);
+  } catch {
+    // Ignore storage quota / security errors.
+  }
+}
+
+function emitHideSystemNotices(hidden: boolean): void {
+  for (const listener of listeners) {
+    try {
+      listener(hidden);
+    } catch {
+      // Isolate listener errors.
+    }
+  }
+}
+
+function ensureStorageListener(): void {
+  if (storageBound || typeof window === "undefined") return;
+  storageBound = true;
+  window.addEventListener("storage", (event) => {
+    if (event.key !== HIDE_SYSTEM_NOTICES_STORAGE_KEY && event.key !== null) return;
+    emitHideSystemNotices(readHideSystemNotices());
+  });
+}
+
+export function setHideSystemNotices(hidden: boolean): void {
+  writeHideSystemNotices(hidden);
+  emitHideSystemNotices(hidden);
+}
+
+export function subscribeHideSystemNotices(listener: Listener): () => void {
+  ensureStorageListener();
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export const LEGACY_PATROL_JSON_RE = /^定时巡检[：:]\s*(\[[\s\S]*)$/;
+
+const HIDEABLE_SECRETARY_SYSTEM_KINDS = new Set<string>([
+  "patrol",
+  "quota-alert",
+  "channel-delivery-failed",
+  "action-result",
+]);
+
+/**
+ * Strict noise whitelist for secretary private chat:
+ * ONLY `role === "system"` notices whose `kind` is an explicit low-signal system event
+ * (`patrol`, `quota-alert`, `channel-delivery-failed`, `action-result`, or legacy patrol JSON)
+ * may be hidden.
+ * Real `group-reply` messages, `escalation`, `team-plan`, unknown kinds, user messages,
+ * real secretary replies, approvals, live turns, and TUI history are NEVER hidden.
+ */
+export function isSecretarySystemNotice(msg: { role: string; kind?: string; text?: string }): boolean {
+  if (msg.role !== "system") return false;
+  if (typeof msg.kind === "string" && msg.kind.length > 0) {
+    return HIDEABLE_SECRETARY_SYSTEM_KINDS.has(msg.kind);
+  }
+  return typeof msg.text === "string" && LEGACY_PATROL_JSON_RE.test(msg.text.trim());
+}
+
+/**
+ * Strict single-condition predicate for project group chat:
+ * ONLY `from === "system"` messages may be hidden (including IdleWatch notices).
+ * User, secretary, and member messages are NEVER matched.
+ */
+export function isGroupSystemNotice(msg: { from: string }): boolean {
+  return msg.from === "system";
+}
+
+/**
+ * Maps a saved scroll anchor ID to itself when visible, or to the nearest adjacent
+ * visible key (preferring the next visible item below, falling back to previous)
+ * when the original anchor was hidden by a view filter.
+ */
+export function resolveVisibleAnchorId(
+  anchorId: string | undefined,
+  itemKeys: readonly string[],
+  allItemKeys?: readonly string[],
+): string | undefined {
+  if (!anchorId || itemKeys.length === 0) return undefined;
+  if (itemKeys.includes(anchorId)) return anchorId;
+  if (!allItemKeys || allItemKeys.length === 0) return undefined;
+  const allIdx = allItemKeys.lastIndexOf(anchorId);
+  if (allIdx < 0) return undefined;
+  const visibleSet = new Set(itemKeys);
+  for (let i = allIdx + 1; i < allItemKeys.length; i++) {
+    if (visibleSet.has(allItemKeys[i])) return allItemKeys[i];
+  }
+  for (let i = allIdx - 1; i >= 0; i--) {
+    if (visibleSet.has(allItemKeys[i])) return allItemKeys[i];
+  }
+  return undefined;
+}
+
+/**
+ * Computes unread visible items after `lastSeenKey`. When `lastSeenKey` was hidden
+ * by a view filter but still exists in `allItemKeys`, counts only visible items
+ * strictly after it (preventing phantom 99+ unread bursts on filtered tails).
+ */
+export function computeTailUnread(
+  itemKeys: readonly string[],
+  lastSeenKey: string | undefined,
+  hasMoreOlder = false,
+  allItemKeys?: readonly string[],
+): number {
+  if (!lastSeenKey || itemKeys.length === 0) return 0;
+  const idx = itemKeys.lastIndexOf(lastSeenKey);
+  if (idx >= 0) return Math.max(0, itemKeys.length - 1 - idx);
+  if (allItemKeys && allItemKeys.length > 0) {
+    const allIdx = allItemKeys.lastIndexOf(lastSeenKey);
+    if (allIdx >= 0) {
+      const visibleSet = new Set(itemKeys);
+      let unread = 0;
+      for (let i = allIdx + 1; i < allItemKeys.length; i++) {
+        if (visibleSet.has(allItemKeys[i])) unread += 1;
+      }
+      return unread;
+    }
+  }
+  return hasMoreOlder ? Math.max(itemKeys.length, 100) : 0;
+}
+
+export function sameUnreportedTurns(a?: readonly UnreportedTurnNotice[], b?: readonly UnreportedTurnNotice[]): boolean {
+  const la = a ?? [], lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  return la.every((x, i) => {
+    const y = lb[i];
+    return x.id === y.id && x.afterSeq === y.afterSeq && x.ts === y.ts &&
+      x.memberId === y.memberId && x.memberName === y.memberName && x.preview === y.preview && x.text === y.text;
+  });
+}
+
+export function bucketUnreportedTurns<T extends UnreportedTurnNotice>(
+  rowSeqs: readonly number[], turns: readonly T[], canLoadOlder: boolean, windowFloorSeq?: number,
+): { leading: T[]; afterRow: Map<number, T[]> } {
+  const leading: T[] = [], afterRow = new Map<number, T[]>();
+  if (!turns.length) return { leading, afterRow };
+  if (!rowSeqs.length) {
+    return { leading: canLoadOlder && windowFloorSeq !== undefined ? turns.filter((t) => t.afterSeq >= windowFloorSeq) : [...turns], afterRow };
+  }
+  const firstSeq = rowSeqs[0], floorSeq = windowFloorSeq ?? firstSeq;
+  for (const turn of turns) {
+    if (turn.afterSeq < firstSeq) { if (!canLoadOlder || turn.afterSeq >= floorSeq) leading.push(turn); continue; }
+    let idx = 0;
+    for (let i = rowSeqs.length - 1; i >= 0; i--) if (rowSeqs[i] <= turn.afterSeq) { idx = i; break; }
+    const bucket = afterRow.get(idx);
+    if (bucket) bucket.push(turn); else afterRow.set(idx, [turn]);
+  }
+  return { leading, afterRow };
+}

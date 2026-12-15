@@ -1,0 +1,581 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Button, StatusBadge, dialogStack, useUiLocale, useUiPreferences, type StatusTone } from "@hikoo-core/ai-weaver-ui/react";
+import { hasAnyQuoteNote, type DraftQuoteItem } from "./quote-helpers.js";
+import { QuoteQueueTray } from "./QuoteQueueTray.js";
+import { ComposerExpandButton } from "./ComposerExpandButton.js";
+import { AttachImageButton, ChatAttachmentTray } from "./ChatAttachmentTray.js";
+import { useChatAttachments } from "./useChatAttachments.js";
+import { t } from "./i18n.js";
+import { SlashCommandMenu } from "./SlashCommandMenu.js";
+import {
+  PrivateSlashFeedback,
+  usePrivateSlash,
+  type PrivateSlashAlternativeHandlers,
+} from "./usePrivateSlash.js";
+import {
+  Icon,
+  isSendShortcutTriggered,
+  sendShortcutHintPair,
+  sendShortcutLabel,
+  type ChatAttachmentItem,
+  type PrivateCommandMode,
+  type PrivateNativeCommandsSnapshot,
+  type ProgressStatus,
+  type ProgressStepStatus,
+  type TaskOverviewGroup,
+} from "./types.js";
+
+const GROUP_STATUS_META: Record<ProgressStatus, { label: string; tone: StatusTone }> = {
+  in_progress: { label: "进行中", tone: "working" },
+  waiting: { label: "等待中", tone: "waiting" },
+  blocked: { label: "阻塞", tone: "error" },
+  paused: { label: "已暂停", tone: "idle" },
+  completed: { label: "已完成", tone: "ok" },
+};
+
+const STEP_STATUS_SHORT: Record<ProgressStepStatus, string> = {
+  done: "已完成",
+  in_progress: "进行中",
+  queued: "排队中",
+  blocked: "阻塞",
+};
+
+export interface SecretaryComposerProps {
+  secretaryId: string;
+  canSend: boolean;
+  busy?: boolean;
+  sending: boolean;
+  draft: string;
+  nativeCommands?: PrivateNativeCommandsSnapshot;
+  quotes?: readonly DraftQuoteItem[];
+  focusQuoteId?: string | null;
+  managedOverview: readonly TaskOverviewGroup[];
+  onRefreshOverview: () => void;
+  onOpenWorkspace: (workspaceId: string) => void;
+  onDraftChange: (value: string) => void;
+  onUpdateQuoteNote?: (localId: string, note: string) => void;
+  onRemoveQuote?: (localId: string) => void;
+  onClearQuotes?: () => void;
+  onQuoteFocusHandled?: () => void;
+  onOpenDesktop?: () => Promise<void>;
+  alternativeActions?: PrivateSlashAlternativeHandlers;
+  onSend: (
+    attachments?: ChatAttachmentItem[],
+    commandMode?: PrivateCommandMode,
+    overrideText?: string,
+  ) => Promise<boolean> | boolean | void;
+  onStatus: (text: string, error?: boolean) => void;
+}
+
+export function SecretaryComposer({
+  secretaryId,
+  canSend,
+  busy = false,
+  sending,
+  draft,
+  nativeCommands,
+  quotes = [],
+  focusQuoteId = null,
+  managedOverview,
+  onRefreshOverview,
+  onOpenWorkspace,
+  onDraftChange,
+  onUpdateQuoteNote,
+  onRemoveQuote,
+  onClearQuotes,
+  onQuoteFocusHandled,
+  onOpenDesktop,
+  alternativeActions,
+  onSend,
+  onStatus,
+}: SecretaryComposerProps) {
+  useUiLocale();
+  const { preferences } = useUiPreferences();
+  const sendShortcut = preferences.sendShortcut ?? "enter";
+  const sendKeyLabel = sendShortcutLabel(sendShortcut);
+  const sendHintPair = sendShortcutHintPair(sendShortcut);
+  const [refOpen, setRefOpen] = useState(false);
+  const [refQuery, setRefQuery] = useState("");
+  const [statusQuery, setStatusQuery] = useState<string | null>(null);
+  const [composerExpanded, setComposerExpanded] = useState(false);
+  const attachScope = useMemo(() => ({ scope: "secretary" as const, secretaryId }), [secretaryId]);
+  const attachments = useChatAttachments({
+    scope: attachScope,
+    disabled: !canSend || sending,
+    onStatus,
+  });
+
+  const pickerRef = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  const sendPlainWithAttachments = async (commandMode?: PrivateCommandMode, overrideText?: string) => {
+    if (!canSend || sending) return;
+    if (attachments.hasPending) {
+      onStatus(t("written.attach.waitUpload", "图片正在处理或上传，请稍候再发送。"));
+      return;
+    }
+    if (attachments.hasErrors) {
+      onStatus(t("written.attach.fixFailed", "存在上传失败的图片，请先重试或移除后再发送。"), true);
+      return;
+    }
+    const activeAttachments = attachments.readyAttachments.length > 0 ? attachments.readyAttachments : undefined;
+    const detached = activeAttachments ? attachments.detachForSubmit() : null;
+    try {
+      const ok = await onSend(activeAttachments, commandMode, overrideText);
+      if (detached) {
+        if (ok === false) attachments.restoreSubmitIfEmpty(detached);
+        else attachments.commitSubmit(detached);
+      }
+    } catch (err) {
+      if (detached) attachments.restoreSubmitIfEmpty(detached);
+      throw err;
+    }
+  };
+
+  const slash = usePrivateSlash({
+    scope: "secretary",
+    scopeKey: secretaryId,
+    draft,
+    snapshot: nativeCommands,
+    busy: busy || sending,
+    hasQuotesOrAttachments: quotes.length > 0 || attachments.items.length > 0,
+    onDraftChange,
+    textareaRef,
+    onExecuteLocalStatus: (query) => {
+      setStatusQuery(query);
+      onRefreshOverview();
+      onDraftChange("");
+      onStatus(query ? `已速览「${query}」相关所管项目组进展。` : "已本地展开所管项目组进展速览。");
+    },
+    onExecuteCommand: async (rawText, mode) => {
+      if (!canSend || sending) return;
+      if (mode === "text") {
+        await sendPlainWithAttachments("text", rawText);
+        return;
+      }
+      await onSend(undefined, mode, rawText);
+    },
+    onOpenDesktop,
+    alternativeActions,
+    onStatus,
+  });
+
+  useEffect(() => {
+    setRefOpen(false);
+    setRefQuery("");
+    setStatusQuery(null);
+    setComposerExpanded(false);
+  }, [secretaryId]);
+
+  const prevQuoteCountRef = useRef(quotes.length);
+  useEffect(() => {
+    if (quotes.length > prevQuoteCountRef.current && !focusQuoteId && canSend) {
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+    prevQuoteCountRef.current = quotes.length;
+  }, [quotes.length, focusQuoteId, canSend]);
+
+  useEffect(() => {
+    if (!refOpen) {
+      setRefQuery("");
+      return;
+    }
+    const unregOverlay = dialogStack.registerOverlay();
+    const onPointer = (event: MouseEvent) => {
+      if (pickerRef.current && !pickerRef.current.contains(event.target as Node)) setRefOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setRefOpen(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      unregOverlay();
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [refOpen]);
+
+  const q = refQuery.trim().toLowerCase();
+
+  const filteredProjects = useMemo(() => {
+    if (!q) return managedOverview;
+    return managedOverview.filter(
+      (g) => g.groupName.toLowerCase().includes(q) || g.workspaceId.toLowerCase().includes(q),
+    );
+  }, [managedOverview, q]);
+
+  const filteredTasks = useMemo(() => {
+    const rows: { group: TaskOverviewGroup; step: TaskOverviewGroup["steps"][number] }[] = [];
+    for (const group of managedOverview) {
+      for (const step of group.steps) {
+        if (
+          !q
+          || group.groupName.toLowerCase().includes(q)
+          || step.id.toLowerCase().includes(q)
+          || step.title.toLowerCase().includes(q)
+          || (step.owner && step.owner.toLowerCase().includes(q))
+        ) {
+          rows.push({ group, step });
+        }
+      }
+    }
+    return rows;
+  }, [managedOverview, q]);
+
+  const filteredMembers = useMemo(() => {
+    const rows: { workspaceId: string; groupName: string; id: string; name: string }[] = [];
+    for (const group of managedOverview) {
+      for (const member of group.members ?? []) {
+        if (
+          !q
+          || group.groupName.toLowerCase().includes(q)
+          || member.id.toLowerCase().includes(q)
+          || member.name.toLowerCase().includes(q)
+        ) {
+          rows.push({ workspaceId: group.workspaceId, groupName: group.groupName, id: member.id, name: member.name });
+        }
+      }
+    }
+    return rows;
+  }, [managedOverview, q]);
+
+  const insertReference = (refText: string) => {
+    const el = textareaRef.current;
+    const current = draftRef.current;
+    const start = el?.selectionStart ?? current.length;
+    const end = el?.selectionEnd ?? current.length;
+    const replaceTriggerAt = start > 0 && current[start - 1] === "@" && (start === 1 || /\s/.test(current[start - 2] ?? ""));
+    const head = replaceTriggerAt ? current.slice(0, start - 1) : current.slice(0, start);
+    const tail = current.slice(end);
+    const spacerBefore = head.length > 0 && !/\s$/.test(head) ? " " : "";
+    const spacerAfter = tail.length > 0 && !/^\s/.test(tail) ? " " : " ";
+    const inserted = `${spacerBefore}${refText}${spacerAfter}`;
+    const next = `${head}${inserted}${tail}`;
+    const caret = head.length + inserted.length;
+    onDraftChange(next);
+    setRefOpen(false);
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(caret, caret);
+      }
+    });
+  };
+
+  const handleSubmit = async () => {
+    if (await slash.interceptSubmit()) return;
+    await sendPlainWithAttachments();
+  };
+
+  const statusGroups = useMemo(() => {
+    if (statusQuery === null) return [];
+    const filter = statusQuery.trim().toLowerCase();
+    if (!filter) return managedOverview;
+    const [, groupName, stepId] = /^「([^」]+)」(?:#([^（(]+)(?:[（(].*)?)?$/.exec(statusQuery) ?? [];
+    return managedOverview
+      .map((g) => {
+        if (groupName) {
+          if (g.groupName !== groupName) return null;
+          const steps = stepId ? g.steps.filter((s) => s.id === stepId.trim()) : g.steps;
+          return !stepId || steps.length ? { ...g, steps } : null;
+        }
+        const groupMatches = g.groupName.toLowerCase().includes(filter) || g.workspaceId.toLowerCase().includes(filter);
+        const steps = groupMatches
+          ? g.steps
+          : g.steps.filter(
+              (s) =>
+                s.id.toLowerCase().includes(filter)
+                || s.title.toLowerCase().includes(filter)
+                || (s.owner && s.owner.toLowerCase().includes(filter)),
+            );
+        return groupMatches || steps.length > 0 ? { ...g, steps } : null;
+      })
+      .filter((g): g is TaskOverviewGroup => Boolean(g));
+  }, [statusQuery, managedOverview]);
+
+  const isSlashDraft = slash.isSlashDraft;
+
+  return (
+    <>
+      {statusQuery !== null && (
+        <div className="written-sec-status-card" role="region" aria-label="所管项目组进展速览">
+          <div className="written-sec-status-head">
+            <span className="written-sec-status-title">
+              所管项目组进展速览{statusQuery ? ` · 筛选「${statusQuery}」` : ""}（纯本地查看，未发消息）
+            </span>
+            <Button size="small" variant="quiet" onClick={() => setStatusQuery(null)}>关闭</Button>
+          </div>
+          {statusGroups.length === 0 ? (
+            <p className="written-sec-status-empty">
+              {managedOverview.length === 0 ? "该秘书暂未绑定任何项目组。" : "没有匹配的项目组或任务。"}
+            </p>
+          ) : (
+            <div className="written-sec-status-list">
+              {statusGroups.map((group) => {
+                const meta = group.status ? GROUP_STATUS_META[group.status] : null;
+                return (
+                  <div key={group.workspaceId} className="written-sec-status-group">
+                    <div className="written-sec-status-group-head">
+                      <span className="written-sec-status-group-name">{group.groupName}</span>
+                      {meta ? <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge> : <span className="written-sec-status-none">无进展记录</span>}
+                      <Button size="small" variant="quiet" onClick={() => onOpenWorkspace(group.workspaceId)}>前往</Button>
+                    </div>
+                    {group.steps.length > 0 && (
+                      <ul className="written-sec-status-steps">
+                        {group.steps.map((step) => (
+                          <li key={step.id}>
+                            <span className="written-progress-step-id">#{step.id}</span>
+                            <span>{step.title}</span>
+                            <span className="written-mention-option-meta">
+                              {STEP_STATUS_SHORT[step.status]}
+                              {step.owner ? ` · ${step.owner}` : ""}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="written-composer-wrap">
+        <div
+          className={`written-composer-box${attachments.isDragging ? " is-dragging" : ""}`}
+          {...attachments.dragProps}
+        >
+          {managedOverview.length > 0 && (
+            <div className="written-composer-top">
+              <span className="written-composer-at" aria-hidden="true">@</span>
+              <div className="written-mention-host written-mention-picker" ref={pickerRef}>
+                <button
+                  type="button"
+                  className="written-mention-trigger"
+                  aria-expanded={refOpen}
+                  aria-label="引用所管项目、任务或成员"
+                  onClick={() => {
+                    const opening = !refOpen;
+                    setRefOpen(opening);
+                    if (opening) {
+                      onRefreshOverview();
+                      requestAnimationFrame(() => searchRef.current?.focus());
+                    }
+                  }}
+                >
+                  <span className="written-mention-placeholder">输入 @ 或点此引用所管项目 / 任务 / 成员；输入 /status 速览进展</span>
+                </button>
+                {refOpen && (
+                  <div className="written-mention-popover" role="dialog" aria-label="引用所管项目、任务或成员">
+                    <input
+                      ref={searchRef}
+                      className="sp-input"
+                      value={refQuery}
+                      placeholder="筛选所管项目、任务或成员…"
+                      onChange={(e) => setRefQuery(e.target.value)}
+                    />
+                    <div className="written-mention-list">
+                      {filteredProjects.length > 0 && (
+                        <>
+                          <div className="written-mention-section">所管项目</div>
+                          {filteredProjects.map((g) => (
+                            <button
+                              key={`sec-p:${g.workspaceId}`}
+                              type="button"
+                              className="written-mention-option"
+                              onClick={() => insertReference(`「${g.groupName}」`)}
+                            >
+                              <span className="written-mention-ref-title">{g.groupName}</span>
+                              <span className="written-mention-option-meta">{g.workspaceId}</span>
+                            </button>
+                          ))}
+                        </>
+                      )}
+
+                      {filteredTasks.length > 0 && (
+                        <>
+                          <div className="written-mention-section">所管任务</div>
+                          {filteredTasks.map(({ group, step }) => (
+                            <button
+                              key={`sec-t:${group.workspaceId}:${step.id}`}
+                              type="button"
+                              className="written-mention-option"
+                              onClick={() => insertReference(`「${group.groupName}」#${step.id}（${step.title}）`)}
+                            >
+                              <span className="written-mention-ref-badge">#{step.id}</span>
+                              <span className="written-mention-ref-title">{step.title}</span>
+                              <span className="written-mention-option-meta">
+                                {group.groupName} · {STEP_STATUS_SHORT[step.status]}
+                              </span>
+                            </button>
+                          ))}
+                        </>
+                      )}
+
+                      {filteredMembers.length > 0 && (
+                        <>
+                          <div className="written-mention-section">所管成员</div>
+                          {filteredMembers.map((m) => (
+                            <button
+                              key={`sec-m:${m.workspaceId}:${m.id}`}
+                              type="button"
+                              className="written-mention-option"
+                              onClick={() => insertReference(`@${m.name}（${m.groupName}）`)}
+                            >
+                              <span className="written-mention-ref-title">{m.name}</span>
+                              <span className="written-mention-option-meta">{m.groupName} · {m.id}</span>
+                            </button>
+                          ))}
+                        </>
+                      )}
+
+                      {filteredProjects.length === 0 && filteredTasks.length === 0 && filteredMembers.length === 0 && (
+                        <div className="written-mention-empty">无匹配项</div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {slash.hasMenu && (
+            <SlashCommandMenu
+              sections={slash.sections}
+              activeIndex={slash.activeIndex}
+              onHover={slash.setActiveIndex}
+              onSelect={slash.applyMenuItem}
+            />
+          )}
+
+          {quotes.length > 0 && onUpdateQuoteNote && onRemoveQuote && onClearQuotes && (
+            <QuoteQueueTray
+              items={quotes}
+              focusQuoteId={focusQuoteId}
+              disabled={!canSend || sending}
+              distillContext={{
+                sourceKind: "secretary-chat",
+                sourceTitle: `秘书 ${secretaryId}`,
+                subjectType: "secretary",
+                subjectId: secretaryId,
+              }}
+              onUpdateNote={onUpdateQuoteNote}
+              onRemove={onRemoveQuote}
+              onClearAll={onClearQuotes}
+              onSubmitShortcut={handleSubmit}
+              onFocusHandled={onQuoteFocusHandled}
+            />
+          )}
+
+          <ChatAttachmentTray
+            items={attachments.items}
+            maxCount={attachments.maxCount}
+            disabled={!canSend || sending}
+            isDragging={attachments.isDragging}
+            fileInputRef={attachments.fileInputRef}
+            onFileInputChange={attachments.handleFileInputChange}
+            onRetry={attachments.retryItem}
+            onRemove={attachments.removeItem}
+          />
+
+          <textarea
+            ref={textareaRef}
+            className={`written-composer-input${composerExpanded ? " is-expanded" : ""}`}
+            id="secretary-composer"
+            rows={4}
+            disabled={!canSend}
+            value={draft}
+            placeholder={
+              quotes.length > 0
+                ? hasAnyQuoteNote(quotes)
+                  ? t(
+                      "written.composer.placeholderQuoteNotes",
+                      "整体补充说明（选填，不填将直接发出以上批注；{key} 发送）",
+                      { key: sendKeyLabel },
+                    )
+                  : t(
+                      "written.composer.placeholderQuoteReply",
+                      "输入回复内容或上方填单条批注…（{key} 发送）",
+                      { key: sendKeyLabel },
+                    )
+                : t(
+                    "written.sec.composer.placeholder",
+                    "和秘书私聊，输入 @ 引用项目/任务/成员，或输入 / 使用指令与引擎原生能力…（{key} 发送）",
+                    { key: sendKeyLabel },
+                  )
+            }
+            onChange={(e) => {
+              onDraftChange(e.target.value);
+              slash.notifyDraftChanged();
+            }}
+            onPaste={attachments.handlePaste}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (slash.handleKeyDown(e)) return;
+              if (isSendShortcutTriggered(e, sendShortcut)) {
+                e.preventDefault();
+                void handleSubmit();
+                return;
+              }
+              if (managedOverview.length > 0 && e.key === "@" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                const pos = e.currentTarget.selectionStart ?? 0;
+                if (pos === 0 || /\s/.test(e.currentTarget.value[pos - 1] ?? "")) {
+                  onRefreshOverview();
+                  setRefOpen(true);
+                }
+              }
+            }}
+          />
+
+          <PrivateSlashFeedback controller={slash} />
+
+          <div className="written-composer-foot">
+            <div className="written-composer-foot-start">
+              <AttachImageButton
+                count={attachments.items.length}
+                maxCount={attachments.maxCount}
+                disabled={!attachments.canAddMore}
+                onClick={attachments.openPicker}
+              />
+              <span className="written-composer-hint">
+                {isSlashDraft
+                  ? t("written.slash.execHint", "{key} 执行斜杠命令", { key: sendKeyLabel })
+                  : t("written.sec.composer.hint", "{shortcut} · 会话未启动时自动拉起", {
+                      shortcut: sendHintPair,
+                    })}
+              </span>
+            </div>
+            <div className="written-composer-foot-end">
+              <ComposerExpandButton
+                expanded={composerExpanded}
+                controlsId="secretary-composer"
+                onToggle={() => setComposerExpanded((prev) => !prev)}
+              />
+              <Button
+                size="small"
+                variant="primary"
+                id="btn-sec-send"
+                disabled={!canSend || sending}
+                busy={sending}
+                onClick={() => void handleSubmit()}
+              >
+                <Icon name="send" />
+                <span>
+                  {isSlashDraft
+                    ? t("written.slash.execBtn", "执行")
+                    : t("written.composer.btnSend", "发送")}
+                </span>
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}

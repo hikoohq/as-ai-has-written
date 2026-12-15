@@ -1,0 +1,225 @@
+/* #14 Chat scroll position anchor stage & floating scroll-to-bottom capsule.
+   All selectors are scoped under `.cs-*` and use only --sp-* design tokens. */
+
+.cs-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.cs-stage > .paper-scroll-body {
+  overflow-anchor: none;
+}
+
+.cs-fab-wrap {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 5;
+  max-width: calc(100% - 32px);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(8px) scale(0.96);
+  transform-origin: bottom right;
+  transition:
+    opacity 140ms ease-in,
+    transform 140ms ease-in;
+  will-change: opacity, transform;
+}
+
+.cs-fab-wrap.is-visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cs-fab-wrap .sp-tooltip-anchor {
+  display: inline-flex;
+  max-width: 100%;
+  pointer-events: none;
+}
+
+.cs-fab-wrap.is-visible .sp-tooltip-anchor {
+  pointer-events: auto;
+}
+
+.cs-fab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 34px;
+  height: 34px;
+  max-width: 100%;
+  padding: 0;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 999px;
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  font-family: var(--sp-font-body);
+  font-size: var(--sp-text-data);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow:
+    0 4px 14px rgba(47, 41, 35, 0.14),
+    0 1px 2px rgba(47, 41, 35, 0.08);
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    transform 100ms ease-out;
+}
+
+.cs-fab.has-unread {
+  padding: 0 13px 0 10px;
+  border-color: var(--sp-line-gold);
+}
+
+.cs-fab:active {
+  transform: scale(0.97);
+}
+
+.cs-fab:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+.cs-fab-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  color: var(--sp-ink-2);
+}
+
+.cs-fab.has-unread .cs-fab-icon {
+  color: var(--sp-action);
+}
+
+.cs-fab-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.cs-fab-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--sp-ink);
+}
+
+.cs-fab-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  color: var(--sp-action);
+}
+
+/* Pointer hover gating */
+@media (hover: hover) and (pointer: fine) {
+  .cs-fab:hover {
+    background: var(--sp-raised-hover);
+    border-color: var(--sp-line-hover);
+  }
+
+  .cs-fab:hover .cs-fab-icon {
+    color: var(--sp-ink);
+  }
+
+  .cs-fab.has-unread:hover {
+    border-color: var(--sp-gold);
+  }
+
+  .cs-fab.has-unread:hover .cs-fab-icon {
+    color: var(--sp-action);
+  }
+}
+
+/* Night theme contrast & elevation tuning (WCAG AA >= 4.5:1) */
+:root[data-sp-theme="night"] .cs-fab {
+  background: var(--sp-paper-raised);
+  border-color: var(--sp-line-hover);
+  color: var(--sp-ink);
+  box-shadow:
+    0 6px 18px rgba(0, 3, 16, 0.48),
+    0 1px 2px rgba(0, 3, 16, 0.36);
+}
+
+:root[data-sp-theme="night"] .cs-fab.has-unread {
+  border-color: var(--sp-line-gold);
+}
+
+:root[data-sp-theme="night"] .cs-fab-icon {
+  color: var(--sp-ink-2);
+}
+
+:root[data-sp-theme="night"] .cs-fab.has-unread .cs-fab-icon,
+:root[data-sp-theme="night"] .cs-fab-count {
+  color: var(--sp-action);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root[data-sp-theme="night"] .cs-fab:hover {
+    background: var(--sp-raised-hover);
+    border-color: var(--sp-focus);
+  }
+}
+
+/* Compact / narrow pane (e.g. 360px) */
+@media (max-width: 480px) {
+  .cs-fab-wrap {
+    right: 12px;
+    bottom: 12px;
+    max-width: calc(100% - 24px);
+  }
+
+  .cs-fab {
+    min-width: 32px;
+    height: 32px;
+    font-size: var(--sp-text-data-small);
+  }
+
+  .cs-fab.has-unread {
+    padding: 0 11px 0 9px;
+  }
+}
+
+/* Dual reduced-motion gates */
+@media (prefers-reduced-motion: reduce) {
+  .cs-fab-wrap,
+  .cs-fab-wrap.is-visible,
+  .cs-fab {
+    transition-duration: 0.01ms !important;
+  }
+
+  .cs-fab-wrap,
+  .cs-fab-wrap.is-visible,
+  .cs-fab:active {
+    transform: none !important;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .cs-fab-wrap,
+:root[data-sp-reduced-motion="true"] .cs-fab-wrap.is-visible,
+:root[data-sp-reduced-motion="true"] .cs-fab {
+  transition-duration: 0.01ms !important;
+}
+
+:root[data-sp-reduced-motion="true"] .cs-fab-wrap,
+:root[data-sp-reduced-motion="true"] .cs-fab-wrap.is-visible,
+:root[data-sp-reduced-motion="true"] .cs-fab:active {
+  transform: none !important;
+}

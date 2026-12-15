@@ -1,0 +1,1500 @@
+import { strict as assert } from 'node:assert';
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { internalError, notFound, timeoutError, unavailable, type HarnessNativeCommand, type HarnessSessionStatus } from '@hikoo-core/ai-law-contracts';
+import { appendEvent, readGroup, readResource, workspacePaths, writeGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { writeJsonAtomic } from '@hikoo-core/ai-tide-core';
+import { ChannelBridge } from './channel-bridge.js';
+import { PLUGIN_ID } from './contract.js';
+import { Members } from './members.js';
+import { createAsAiHasWrittenPlugin } from './plugin.js';
+import { OrgChartService, orgChartPath } from './org-chart.js';
+import { readProgress, writeProgressPatch } from './progress.js';
+import { GatewayQuota, quotaBucketLabel } from './quota.js';
+import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, pair, SECRETARY_DISPATCH_ONLY_RULE, type Message } from './rules.js';
+import { SecretarySlot } from './secretary-session.js';
+import { secretaryDisplayName, SecretaryItemStore, SecretaryStore, type PersistedTurn, type SecretaryChatEntry, type SecretarySummary } from './secretary-store.js';
+import { SecretaryTurns } from './secretary-turns.js';
+import { Secretary, type SecretaryApproval } from './secretary.js';
+import { GroupStore, type ProjectGroup } from './store.js';
+import { deferred, fixtureContext, fixtureHost, fixturePlugin, groupCaller, logger,
+  secretaryFixture as fixture, secretaryGroup as group, secretaryIdle as idle, until } from '../testing/groups.js';
+
+const forbidden = { code: 'FORBIDDEN' };
+
+test('secretary approvals claim the planned workspace and apply template governance and initial task authorship', async t => {
+  const f = await fixture(t, { chief: { name: 'Planner', permissions: { workspaceAndRepos: true } } });
+  const secretaryId = 'chief';
+  const home = dirname(f.dir), base = join(await realpath(dirname(f.root)), 'managed');
+  await writeJsonAtomic(join(home, 'desktop', 'ui-preferences.json'), { defaultWorkspacesDir: base });
+  const patrol = { enabled: true, memberId: 'lead', intervalMinutes: 17 };
+  const idleWatch = { enabled: true, leadMinutes: 10, escalateMinutes: 20 };
+  const orgChart = { summary: 'Template chart', top: { leadId: 'lead', staffIds: [] }, roles: [], squads: [], nodes: {}, relations: [] };
+  const { id: templateId } = await f.rpc<{ id: string }>('templates.save', {
+    id: 'governed', group: { ...group, leadDispatchOnly: true, patrol, idleWatch, orgChart },
+  });
+  const recordId = (await f.start(secretaryId)).session.recordId!;
+  const setup = await f.tool<{ defaultWorkspacesDir: string }>(recordId, 'list_setup_resources');
+  assert.equal(setup.defaultWorkspacesDir, base);
+  const propose = (name: string, overrides?: Document) => f.tool<{ approval: SecretaryApproval }>(recordId, 'propose_create_group', {
+    workspace: { name }, templateId, startMode: 'none', initialTask: { title: 'Review' }, ...(overrides && { group: overrides }),
+  }).then(({ approval }) => approval);
+  const approve = (id: string) => f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id });
+
+  const inherited = await propose('New workspace');
+  const root = join(base, 'new-workspace');
+  assert.equal(inherited.createGroup?.plannedRootPath, root);
+  assert.equal(inherited.createGroup?.workspace?.rootPath, undefined);
+  await assert.rejects(stat(base), { code: 'ENOENT' });
+  const { approval } = await approve(inherited.id);
+  assert.equal(approval.status, 'approved');
+  const workspace = await readResource(home, 'workspace', approval.result!.workspaceId!);
+  assert.equal(workspace.kind === 'workspace' && workspace.rootPath, root);
+  const saved = await readGroup(root) as ProjectGroup;
+  assert.deepEqual([saved.leadDispatchOnly, saved.patrol, saved.idleWatch], [true, patrol, idleWatch]);
+  assert.equal(JSON.parse(await readFile(orgChartPath(root), 'utf8')).summary, orgChart.summary);
+  const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId: workspace.id });
+  const initialTask = events.find((event): event is Message => event.type === 'message' && Boolean(event.xTask));
+  assert.deepEqual([initialTask?.from, initialTask?.xSecretary, initialTask?.xTask?.stepId],
+    ['secretary', { id: secretaryId, name: 'Planner' }, approval.result?.initialTaskId]);
+  assert.equal((await readProgress(root)).progress?.updatedBy, 'secretary');
+
+  const cleared = await propose('Reset governance', { leadDispatchOnly: false, patrol: null, idleWatch: null, orgChart: null });
+  assert.equal((await approve(cleared.id)).approval.status, 'approved');
+  const clearedRoot = cleared.createGroup!.plannedRootPath!;
+  const clearedGroup = await readGroup(clearedRoot) as ProjectGroup;
+  assert.deepEqual([clearedGroup.leadDispatchOnly, clearedGroup.patrol, clearedGroup.idleWatch], [undefined, undefined, undefined]);
+  await assert.rejects(stat(orgChartPath(clearedRoot)), { code: 'ENOENT' });
+
+  t.mock.method(OrgChartService.prototype, 'seedFromTemplate', async () => false);
+  const partial = await propose('Chart write failure');
+  const failed = (await approve(partial.id)).approval;
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.result?.createdGroup, true);
+  assert.match(failed.result?.error ?? '', /组织架构落盘失败/);
+  assert.ok(await readGroup(partial.createGroup!.plannedRootPath!));
+
+  const direct = await f.rpc<{ workspaceId: string }>('groups.create', { workspace: { name: 'Direct project' }, group });
+  const registered = await readResource(home, 'workspace', direct.workspaceId);
+  assert.equal(registered.kind === 'workspace' && registered.rootPath, join(base, 'direct-project'));
+  assert.equal(Object.hasOwn(f.called('workspaces.create').at(-1)!, 'rootPath'), false);
+});
+
+test('secretary task and steer actions add an authenticated author while manual RPCs use the user', async t => {
+  const f = await fixture(t, { chief: { name: 'Planner', approvalMode: 'auto-all' } });
+  const workspaceId = 'main', memberId = 'lead';
+  await f.rpc('groups.update', { workspaceId, group: { ...group, members: [...group.members,
+    { id: 'review', name: 'Reviewer', role: 'Review', harness: 'test-cli' }] } });
+  const recordId = (await f.start('chief')).session.recordId!;
+  const invoke = async <T>(action: string, params: Document) => {
+    const reply = await f.tool<{ applied: boolean; result: T }>(recordId, 'invoke_hikoo_action', { action, params });
+    assert.equal(reply.applied, true);
+    return reply.result;
+  };
+  type Assigned = { progress: { updatedBy: string }; step: { id: string } };
+  const manual = await f.rpc<Assigned>('tasks.assign', { workspaceId, owner: memberId, title: 'Manual task' });
+  assert.equal(manual.progress.updatedBy, 'user');
+  const assigned = await invoke<Assigned>('tasks.assign', { workspaceId, owner: memberId, title: 'Secretary task' });
+  const reassigned = await invoke<Assigned>('tasks.reassign', { workspaceId, stepId: assigned.step.id, owner: 'review' });
+  const status = await invoke<Assigned>('tasks.setStatus', { workspaceId, stepId: assigned.step.id, status: 'done' });
+  assert.deepEqual([assigned, reassigned, status].map(row => row.progress.updatedBy), ['secretary', 'secretary', 'secretary']);
+  assert.equal((await readProgress(f.root)).progress?.updatedBy, 'secretary');
+
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method === 'harness.listAdapters') return Promise.resolve([{ targetId: 'test-cli', capabilities: { steer: true } }]);
+    if (method === 'harness.steer') return Promise.resolve({ accepted: true, outcome: 'sent' });
+    return call.call(this, method, params);
+  });
+  const { id } = await f.rpc<{ id: string }>('members.start', { workspaceId, memberId });
+  f.live.get(id)!.listedStatus = { state: 'running', nativeSessionId: 'thread' };
+  type Steered = { messageId: string };
+  const userSteer = await f.rpc<Steered>('chat.steer', { workspaceId, memberId, text: 'Manual steering' });
+  const secretarySteer = await invoke<Steered>('chat.steer', { workspaceId, memberId, text: 'Secretary steering' });
+  const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId });
+  const messages = events.filter((event): event is Message => event.type === 'message');
+  const who = (message: Message) => [message.from, message.xSecretary];
+  const planner = ['secretary', { id: 'chief', name: 'Planner' }];
+  assert.deepEqual(who(messages.find(row => row.xTask?.stepId === manual.step.id)!), ['user', undefined]);
+  const taskNotices = messages.filter(row => row.xTask?.stepId === assigned.step.id);
+  assert.deepEqual(taskNotices.map(who), [planner, planner]);
+  assert.deepEqual(taskNotices[1].cc, [memberId]);
+  assert.deepEqual([userSteer, secretarySteer].map(({ messageId }) => {
+    const row = messages.find(message => message.id === messageId)!;
+    return [row.kind, who(row)];
+  }), [['steer', ['user', undefined]], ['steer', planner]]);
+});
+
+test('governed workspace creation approves the displayed directory and rejects an occupied or changed target', async t => {
+  const f = await fixture(t, { chief: { approvalMode: 'manual', permissions: { workspaceAndRepos: true } } });
+  const home = dirname(f.dir), base = join(await realpath(dirname(f.root)), 'approved');
+  const setDefault = (path: string) => writeJsonAtomic(join(home, 'desktop', 'ui-preferences.json'), { defaultWorkspacesDir: path });
+  await setDefault(base);
+  const recordId = (await f.start('chief')).session.recordId!;
+  const propose = (action: string, params: Document) => f.tool<{ approval: SecretaryApproval }>(recordId,
+    'invoke_hikoo_action', { action, params }).then(({ approval }) => approval);
+  const approve = (proposal: SecretaryApproval) => f.secretary<{ approval: SecretaryApproval }>('chief',
+    'approvals.approve', { id: proposal.id }).then(({ approval }) => approval);
+  const planned = (draft: SecretaryApproval) => draft.governedAction!.plannedRootPath!;
+
+  const project = await propose('groups.create', { workspace: { name: 'New Project' }, group });
+  const quick = await propose('workspaces.quickCreate', { name: 'Quick workspace' });
+  const library = await propose('workspaces.create', { name: 'Library workspace' });
+  assert.deepEqual([project, quick, library].map(planned), ['new-project', 'quick-workspace', 'library-workspace'].map(name => join(base, name)));
+  await assert.rejects(stat(base), { code: 'ENOENT' });
+
+  assert.equal((await approve(project)).status, 'approved');
+  const registered = await readResource(home, 'workspace', 'new-project');
+  assert.equal(registered.kind === 'workspace' && registered.rootPath, planned(project));
+  assert.ok(await readGroup(planned(project)));
+
+  const renamed = join(dirname(base), 'changed-default');
+  await setDefault(renamed);
+  const refused = await approve(quick);
+  assert.equal(refused.status, 'failed');
+  assert.match(refused.result?.error ?? '', /重新发起提案/);
+  await assert.rejects(stat(planned(quick)), { code: 'ENOENT' });
+  await assert.rejects(stat(renamed), { code: 'ENOENT' });
+
+  await setDefault(base);
+  const { specVersion: _specVersion, ...setupGroup } = group;
+  const occupied = await f.tool<{ approval: SecretaryApproval }>(recordId, 'propose_create_group', {
+    workspace: { name: 'Occupied' }, group: setupGroup, startMode: 'none',
+  }).then(({ approval }) => approval);
+  const occupiedPath = occupied.createGroup!.plannedRootPath!;
+  await mkdir(occupiedPath);
+  const failed = await approve(occupied);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.result?.error ?? '', /重新发起提案/);
+  assert.equal((await stat(occupiedPath)).isDirectory(), true);
+  assert.equal(await readGroup(occupiedPath), undefined);
+
+  const badRepo = await propose('workspaces.quickCreate', { name: 'Missing repo',
+    repos: [{ id: 'missing', path: join(base, 'missing-repository') }] });
+  assert.equal((await approve(badRepo)).status, 'failed');
+  await assert.rejects(stat(planned(badRepo)), { code: 'ENOENT' });
+
+  assert.equal((await approve(library)).status, 'approved');
+  assert.deepEqual(f.called('secretary.delegate').at(-1), { target: 'plugin', pluginId: 'hikoo.library-of-ai',
+    method: 'workspaces.create', params: { name: 'Library workspace', id: 'library-workspace', rootPath: planned(library) } });
+});
+
+async function writerSummary(f: Awaited<ReturnType<typeof fixture>>) {
+  const { secretaries } = await f.rpc<{ secretaries: SecretarySummary[] }>('groups.list');
+  const writer = secretaries.find(row => row.id === 'writer');
+  assert.ok(writer);
+  return writer;
+}
+
+test('secretary catalog progresses on a formal reply and a failed turn', async t => {
+  const f = await fixture(t, { writer: {} }), call = Members.prototype.call;
+  let fail = false;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method !== 'harness.send') return call.call(this, method, params);
+    if (fail) return Promise.reject(timeoutError('Fixture timeout'));
+    return Promise.resolve({ accepted: true, complete: true, text: 'A completed reply' });
+  });
+  await f.secretary('writer', 'chat.send', { text: 'First question' });
+  await until(async () => Boolean((await f.state('writer')).chat.some(row => row.role === 'secretary')));
+  const reply = (await f.state('writer')).chat.at(-1)!;
+  const afterReply = await writerSummary(f);
+  assert.deepEqual([afterReply.lastCompletedSeq, afterReply.lastCompletedAt], [reply.seq, reply.ts]);
+
+  fail = true;
+  await f.secretary('writer', 'chat.send', { text: 'Second question' });
+  await until(async () => Boolean((await f.state('writer')).chat.some(row => row.kind === 'turn-failed')));
+  const failure = (await f.state('writer')).chat.at(-1)!;
+  const afterFailure = await writerSummary(f);
+  assert.equal(failure.role, 'system');
+  assert.ok(failure.seq > reply.seq);
+  assert.deepEqual([afterFailure.lastCompletedSeq, afterFailure.lastCompletedAt], [failure.seq, failure.ts]);
+});
+
+test('own UI workspace proxies pin Library and return only the cleanup summary fields', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'workspace-proxies-'));
+  const calls: Array<{ method: string; params: Document; pluginId?: string }> = [];
+  const summary = { workspaceId: 'project', totalBytes: 40, totalBytesPartial: false,
+    recommendedReclaimBytes: 10, groupCompleted: true, archived: true };
+  const host = fixtureHost((method, params, capability, pluginId) => {
+    if (capability !== 'workspaces') return [];
+    calls.push({ method, params, pluginId });
+    return method === 'workspaces.cleanup.inspect' ? { ...summary, categories: [] } : params;
+  });
+  const { rpc } = await fixturePlugin(t, fixtureContext(base, host));
+  const params = { workspaceId: 'project', paths: ['draft.md'], confirmDirtyGit: true, confirmToken: 'current' };
+  await assert.rejects(rpc('workspaceFiles.trash', params, { callerKind: 'plugin', callerId: 'example.other' }), forbidden);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await rpc('workspaceFiles.trash', params), params);
+  assert.deepEqual(await rpc('workspaceFiles.cleanupSummary', { workspaceId: 'project' }), summary);
+  assert.deepEqual(calls.map(call => [call.method, call.pluginId]), [
+    ['workspaces.files.trash', 'hikoo.library-of-ai'], ['workspaces.cleanup.inspect', 'hikoo.library-of-ai'],
+  ]);
+});
+
+test('secretary catalog ignores user messages, silent patrols and system notices', async t => {
+  const f = await fixture(t, { writer: {} });
+  const item = new SecretaryItemStore(new SecretaryStore(dirname(f.dir)), 'writer', logger);
+  const append = (entry: SecretaryChatEntry) => item.withWriteLock(() => item.appendChat(entry));
+  await append({ role: 'user', text: 'A question' });
+  const before = await writerSummary(f);
+  assert.equal(Object.hasOwn(before, 'lastCompletedSeq'), false);
+  assert.equal(Object.hasOwn(before, 'lastCompletedAt'), false);
+
+  const reply = await append({ role: 'secretary', kind: 'chat', text: 'A reply' });
+  const notes: SecretaryChatEntry['kind'][] = [
+    'patrol', 'quota-alert', 'action-result', 'escalation', 'group-reply', 'team-plan', 'recovery', 'channel-delivery-failed', undefined,
+  ];
+  for (const kind of notes) await append({ role: 'system', kind, text: 'A system notice' });
+  await append({ role: 'user', text: 'Question still pending' });
+  const after = await writerSummary(f);
+  assert.deepEqual([after.lastCompletedSeq, after.lastCompletedAt], [reply.seq, reply.ts]);
+});
+
+test('secretary chat pages skip the unfinished final JSONL row', async t => {
+  const f = await fixture(t, { writer: {} });
+  const item = new SecretaryItemStore(new SecretaryStore(dirname(f.dir)), 'writer', logger);
+  const [older, latest] = await item.withWriteLock(async () => [
+    await item.appendChat({ role: 'user', text: 'First complete row' }),
+    await item.appendChat({ role: 'secretary', text: 'Complete row with quoted "seq": 999' }),
+  ]);
+  await appendFile(join(item.dir, 'chat.jsonl'), '{"seq":3,"text":"Still writing');
+  assert.deepEqual(await item.readChatPage(1, Infinity), { chat: [latest], hasMore: true });
+  assert.deepEqual(await item.readChatPage(1, latest.seq), { chat: [older], hasMore: false });
+});
+
+test('secretary chat lookups skip an unfinished tail and stop at the matching row or time boundary', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'chat-lookups-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const item = new SecretaryItemStore(new SecretaryStore(home), 'writer', logger);
+  await mkdir(item.dir, { recursive: true });
+  const ts = '2026-12-01T00:01:00.000Z', since = Date.parse(ts);
+  const plan = { id: 'plan', seq: 2, ts, role: 'system', kind: 'team-plan', text: 'Proposal' };
+  const alert = { id: 'alert', seq: 3, ts, role: 'system', kind: 'quota-alert', text: 'Low balance',
+    quotaAlert: { scope: 'harness', scopeId: 'test-cli', level: 'low', windowKey: 'balance' } };
+  const message = { id: 'message', seq: 4, ts, role: 'user', text: 'Regular chat' };
+  await writeFile(join(item.dir, 'chat.jsonl'), [
+    '{"id":"plan","ts":"2026-12-01T00:00:00.000Z","kind":"quota-alert","text":',
+    JSON.stringify(plan), JSON.stringify(alert), JSON.stringify(message), '{"id":"plan","ts":"' + ts + '","kind":"quota-alert","text":',
+  ].join('\n'));
+
+  assert.deepEqual(await item.findChatMessage('plan'), plan);
+  assert.equal(await item.hasQuotaAlertSince(0, row => row.level === 'low'), true);
+  assert.equal(await item.hasQuotaAlertSince(since, row => row.level === 'low'), true);
+  assert.equal(await item.hasQuotaAlertSince(since, row => row.level === 'exhausted'), false);
+});
+
+test('saving legacy approvals compacts decided drafts and preserves pending drafts and caller data', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'approval-history-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const item = new SecretaryItemStore(new SecretaryStore(home), 'writer', logger);
+  const file = join(item.dir, 'approvals.json');
+  const body = 'Historical draft text. '.repeat(4_096);
+  const summary = { summary: 'Saved project', note: 'Reviewed', workspaceId: 'main', startedMembers: ['lead'] };
+  const draft = { domain: 'groupOperations', action: 'groups.create', level: 'high', hasEphemeralSecret: true } as const;
+  const decided = { id: 'decided', kind: 'governed-action', status: 'approved', createdAt: '2026-12-01T00:00:00.000Z',
+    workspaceId: 'main', groupName: 'Project', decidedAt: '2026-12-01T00:01:00.000Z' } as const;
+  const legacy: SecretaryApproval = { ...decided, text: body,
+    createGroup: { group: { ...group, rules: body }, startMode: 'none' },
+    teamPlan: { proposedBy: 'lead', proposedByName: 'Lead', members: group.members },
+    progressPatch: { summary: body }, governedAction: { ...draft, params: { rules: body }, paramsPreview: body },
+    result: { ...summary, data: { body } },
+  };
+  const pending: SecretaryApproval = { id: 'pending', kind: 'progress-update', status: 'pending', createdAt: decided.createdAt,
+    workspaceId: 'main', groupName: 'Project', progressPatch: { summary: body }, text: 'Draft explanation' };
+  const message: SecretaryApproval = { ...decided, id: 'message', kind: 'group-message', text: 'Keep the user-visible message', mentions: ['lead'] };
+  await writeJsonAtomic(file, [legacy, pending, message]);
+
+  const approvals = await item.readApprovals();
+  assert.deepEqual(approvals, [legacy, pending, message]);
+  await item.saveApprovals(approvals);
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), [{ ...decided, governedAction: draft, result: summary }, pending, message]);
+  assert.deepEqual(approvals[0], legacy);
+});
+
+test('secretary home reads the saved profile while a config write is blocked', async t => {
+  const f = await fixture(t, { writer: {} });
+  const entered = deferred(), release = deferred(), saveConfig = SecretaryStore.prototype.saveConfig;
+  t.mock.method(SecretaryStore.prototype, 'saveConfig', async function (this: SecretaryStore, ...args: Parameters<typeof saveConfig>) {
+    entered.resolve();
+    await release.promise;
+    await saveConfig.apply(this, args);
+  }, { times: 1 });
+  const writing = f.secretary('writer', 'configure', { name: 'Updated' });
+  await entered.promise;
+  let savedName: string | undefined;
+  const reading = f.state('writer').then(state => { savedName = state.config.name; });
+  try {
+    await until(() => savedName !== undefined);
+    assert.equal(savedName, 'writer');
+  } finally {
+    release.resolve();
+    await Promise.all([writing, reading]);
+  }
+  assert.equal((await f.state('writer')).config.name, 'Updated');
+});
+
+test('secretary.get keeps the full home response and reads only chat on older pages', async t => {
+  const f = await fixture(t, { writer: {} });
+  await f.bind('writer', 'main');
+  const { session } = await f.start('writer');
+  const command = { name: 'fixture-command', dispatch: 'prompt' };
+  f.emit(session.sessionId, { type: 'commands', commands: [command] });
+  const item = new SecretaryItemStore(new SecretaryStore(dirname(f.dir)), 'writer', logger);
+  const [older, newer] = await item.withWriteLock(async () => [
+    await item.appendChat({ role: 'user', text: 'Earlier message' }),
+    await item.appendChat({ role: 'user', text: 'Current message' }),
+  ]);
+  f.calls.length = 0;
+  const home = await f.state('writer');
+  assert.deepEqual([home.config.id, home.managedGroupIds, home.approvals, home.chat], ['writer', ['main'], [], [older, newer]]);
+  assert.deepEqual(home.quotaScope, { scope: 'harness', id: 'test-cli' });
+  assert.deepEqual(home.nativeCommands?.dynamicCommands, [command]);
+  assert.equal(Object.hasOwn(home.session, 'availableCommands'), false);
+  assert.equal(f.called('harness.status').length, 0);
+
+  f.calls.length = 0;
+  type Page = Awaited<ReturnType<Secretary['getPage']>>;
+  assert.deepEqual(await f.secretary<Page>('writer', 'get', { beforeSeq: newer.seq, limit: 1 }), {
+    chat: [older], hasMore: false, oldestSeq: older.seq,
+  });
+  assert.deepEqual(f.calls, []);
+  await assert.rejects(f.secretary<Page>('missing', 'get', { beforeSeq: 1 }), { details: { code: 'SECRETARY_NOT_FOUND' } });
+});
+
+test('secretary reads bypass a single background status probe and publish material changes', { timeout: 5_000 }, async t => {
+  const f = await fixture(t, { writer: {} });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { session } = await f.start('writer');
+  const slow = deferred<HarnessSessionStatus>();
+  const command: HarnessNativeCommand = { name: 'fixture-command', dispatch: 'prompt' };
+  const running: HarnessSessionStatus = { state: 'running', nativeSessionId: 'thread', availableCommands: [command],
+    metrics: { contextPercent: 32 } };
+  t.after(() => slow.resolve(running));
+  let respond = () => slow.promise;
+  const probe = t.mock.fn(() => respond()), call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    return method === 'harness.status' && params?.sessionId === session.sessionId ? probe() : call.call(this, method, params);
+  });
+  const changes = t.mock.method(GroupStore.prototype, 'changed');
+  const notifications = () => changes.mock.calls.filter(({ arguments: [, details] }) =>
+    details?.secretaryChanged && details.secretaryId === 'writer').length;
+
+  now += 3_000;
+  const [first, second, summary] = await Promise.all([f.state('writer'), f.state('writer'), writerSummary(f)]);
+  assert.deepEqual([first.session.state, second.session.state, summary.state, probe.mock.callCount()], ['idle', 'idle', 'idle', 1]);
+  const commandsAt = now;
+  f.emit(session.sessionId, { type: 'commands', commands: [command] });
+  now += 100;
+  slow.resolve({ ...running, availableCommands: [{ ...command, name: 'older-command' }] });
+  await setImmediate();
+  const current = await f.state('writer');
+  assert.deepEqual([current.session.state, current.session.metrics?.contextPercent, current.nativeCommands?.dynamicCommands,
+    notifications()], ['running', 32, [command], 2]);
+
+  now = commandsAt + 2_999;
+  await f.state('writer');
+  assert.equal(probe.mock.callCount(), 1);
+  now += 1;
+  respond = async () => ({ ...running, availableCommands: [{ ...command }] });
+  await f.state('writer');
+  assert.deepEqual([probe.mock.callCount(), notifications()], [2, 2]);
+
+  const superseded = deferred<HarnessSessionStatus>();
+  t.after(() => superseded.resolve(running));
+  now += 3_000;
+  respond = () => superseded.promise;
+  await f.state('writer');
+  f.emit(session.sessionId, { type: 'turn-failed', messageId: 'ended', error: 'Fixture turn ended' });
+  superseded.resolve(running);
+  await setImmediate();
+  assert.equal((await f.state('writer')).session.state, 'idle');
+
+  for (const error of [timeoutError('Fixture timeout'), unavailable('Fixture deadline', { code: 'DEADLINE_EXCEEDED' })]) {
+    now += 3_000;
+    respond = async () => { throw error; };
+    await f.state('writer');
+    assert.deepEqual([(await f.state('writer')).session.state, notifications()], ['idle', 2]);
+  }
+  assert.equal(probe.mock.callCount(), 5);
+
+  now += 3_000;
+  respond = async () => { throw notFound('Session removed'); };
+  await f.state('writer');
+  assert.deepEqual([(await f.state('writer')).session.state, notifications()], ['unknown', 3]);
+});
+
+test('late control status preserves newer turn and command events', { timeout: 5_000 }, async t => {
+  const f = await fixture(t, { writer: {} });
+  const { session } = await f.start('writer');
+  const waiting = deferred(), release = deferred<HarnessSessionStatus>(), call = Members.prototype.call;
+  const command: HarnessNativeCommand = { name: 'new-command', dispatch: 'prompt' };
+  const outdated: HarnessSessionStatus = { ...idle, state: 'idle', availableCommands: [{ ...command, name: 'older-command' }] };
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method !== 'harness.status') return call.call(this, method, params);
+    waiting.resolve();
+    return release.promise;
+  });
+  const configuring = f.secretary('writer', 'configure', { name: 'Updated' });
+  t.after(() => release.resolve(outdated));
+  await waiting.promise;
+  f.emit(session.sessionId, { type: 'turn-started', messageId: 'live-turn' });
+  f.emit(session.sessionId, { type: 'commands', commands: [command] });
+  release.resolve(outdated);
+  assert.equal((await configuring).session.state, 'running');
+  const latest = await f.state('writer');
+  assert.deepEqual([latest.session.state, latest.nativeCommands?.dynamicCommands], ['running', [command]]);
+});
+
+test('secretary control timeouts are reported and TUI leaves the headless session active', async t => {
+  const f = await fixture(t, { writer: {} });
+  const { session } = await f.start('writer');
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    return method === 'harness.status' ? Promise.reject(timeoutError('Fixture status timeout')) : call.call(this, method, params);
+  });
+  const { session: control } = await f.secretary('writer', 'configure', { name: 'Updated' });
+  assert.equal(control.state, 'unknown');
+  assert.ok(control.reason);
+  await assert.rejects(f.secretary('writer', 'enterTui', { interruptIfRunning: true }), {
+    code: 'FAILED_PRECONDITION', message: control.reason,
+  });
+  const { session: display } = await f.state('writer');
+  assert.deepEqual([display.sessionId, display.state, f.called('harness.closeSession')], [session.sessionId, 'idle', []]);
+});
+
+test('a delayed secretary home read cannot overwrite newer commands after the session stops', { timeout: 5_000 }, async t => {
+  const f = await fixture(t, { writer: {} });
+  const { session } = await f.start('writer');
+  const previous: HarnessNativeCommand = { name: 'old-command', dispatch: 'prompt' };
+  const current: HarnessNativeCommand = { name: 'new-command', dispatch: 'prompt' };
+  const waiting = deferred(), release = deferred(), adapters = Members.prototype.adapters;
+  t.mock.method(Members.prototype, 'adapters', async function (this: Members) {
+    waiting.resolve();
+    await release.promise;
+    return adapters.call(this);
+  }, { times: 1 });
+
+  f.emit(session.sessionId, { type: 'commands', commands: [previous] });
+  const olderRead = f.state('writer');
+  t.after(() => release.resolve());
+  await waiting.promise;
+  try {
+    f.emit(session.sessionId, { type: 'commands', commands: [current] });
+    await f.secretary('writer', 'session.stop');
+  } finally { release.resolve(); }
+  assert.deepEqual((await olderRead).nativeCommands?.dynamicCommands, [previous]);
+  const offline = (await f.state('writer')).nativeCommands;
+  assert.deepEqual([offline?.dynamicCached, offline?.dynamicCommands], [true, [current]]);
+});
+
+test('incomplete binding scans leave primary and co-managed groups visible after recovery', async t => {
+  const f = await fixture(t, { writer: {}, helper: {} });
+  await writeGroup(f.root, { ...group, secretaryId: 'writer', coSecretaryIds: ['helper'] });
+  const home = dirname(f.dir), moved = f.root + '-moved';
+  const host = fixtureHost(() => ({ identities: [], issues: [] }));
+  for (const scan of [
+    (store: GroupStore) => store.secretaryGroupBindings('writer'),
+    (store: GroupStore) => store.listGroupRows(),
+    (store: GroupStore) => store.list(),
+  ]) {
+    const store = new GroupStore(home, host);
+    await rename(f.root, moved);
+    try { await scan(store); }
+    finally { await rename(moved, f.root); }
+    assert.deepEqual((await store.secretaryGroupBindings('writer')).managedGroupIds, ['main']);
+    assert.deepEqual((await store.secretaryGroupBindings('helper')).coManagedGroupIds, ['main']);
+  }
+
+  const store = new GroupStore(home, host), registration = join(home, 'workspaces', 'main.json');
+  const valid = await readFile(registration);
+  await writeFile(registration, '{');
+  assert.ok((await store.list()).issues.some(issue => 'file' in issue && issue.file === 'main.json'));
+  await writeFile(registration, valid);
+  assert.deepEqual((await store.secretaryGroupBindings('writer')).managedGroupIds, ['main']);
+});
+
+test('groups.list prewarms secretary bindings and writes and data events invalidate cached reads', async t => {
+  const listeners = new Map<string, (payload: unknown) => void>(), plugin = createAsAiHasWrittenPlugin();
+  const f = await fixture(t, { writer: {}, helper: {} }, undefined, {
+    ...plugin,
+    activate: context => plugin.activate({ ...context, host: { ...context.host, onEvent(topic, listener) {
+      if (topic !== 'opendata.changed' && topic !== 'hikoo.library-of-ai.changed') return context.host.onEvent(topic, listener);
+      listeners.set(topic, listener);
+      return () => { listeners.delete(topic); };
+    } } }),
+  });
+  const workspaceIds = Array.from({ length: 89 }, (_, i) => 'workspace-' + String(i + 1).padStart(2, '0'));
+  await Promise.all(workspaceIds.map(id => f.workspace(id, { secretaryId: 'writer' })));
+  const primary = { ...group, secretaryId: 'writer' }, secondary = { ...group, secretaryId: 'helper', coSecretaryIds: ['writer'] };
+  await writeGroup(f.root, primary);
+  let now = Date.now(), adapterName = 'Original engine';
+  t.mock.method(Date, 'now', () => now);
+  const adapters = t.mock.method(Members.prototype, 'adapters', async () => [{ targetId: 'test-cli', displayName: adapterName }]);
+  await f.rpc('groups.list');
+  await writeGroup(f.root, secondary);
+  const adapterReads = adapters.mock.callCount();
+  const snapshot = () => f.state('writer');
+  const [warm, repeated] = await Promise.all([snapshot(), snapshot()]);
+  assert.deepEqual([warm.managedGroupIds, repeated.coManagedGroupIds, repeated.nativeCommands?.displayName, adapters.mock.callCount()],
+    [['main', ...workspaceIds], [], 'Original engine', adapterReads + 2]);
+
+  adapterName = 'Updated engine';
+  listeners.get('opendata.changed')!({ kind: 'identity' });
+  listeners.get('opendata.changed')!({ kind: 'user-tags', resourceKind: 'workspace' });
+  listeners.get('hikoo.library-of-ai.changed')!({ workspaceId: 'main', filesChanged: true });
+  const afterFiles = await snapshot();
+  assert.deepEqual([afterFiles.managedGroupIds, afterFiles.nativeCommands?.displayName],
+    [['main', ...workspaceIds], 'Updated engine']);
+  listeners.get('opendata.changed')!({ kind: 'workspace' });
+  const updated = await snapshot();
+  assert.deepEqual([updated.managedGroupIds, updated.coManagedGroupIds, updated.nativeCommands?.displayName],
+    [workspaceIds, ['main'], 'Updated engine']);
+
+  await writeGroup(f.root, primary);
+  listeners.get('hikoo.library-of-ai.changed')!({ workspaceId: 'main', workspaceChanged: true });
+  assert.deepEqual((await snapshot()).managedGroupIds, ['main', ...workspaceIds]);
+  await f.rpc('groups.update', { workspaceId: 'main', group: secondary });
+  assert.deepEqual((await snapshot()).coManagedGroupIds, ['main']);
+
+  await f.workspace('added', { secretaryId: 'writer' });
+  assert.deepEqual((await snapshot()).managedGroupIds, ['added', ...workspaceIds]);
+  await unlink(join(dirname(f.dir), 'workspaces', 'added.json'));
+  assert.deepEqual((await snapshot()).managedGroupIds, workspaceIds);
+
+  await writeGroup(f.root, primary);
+  now += 30_000;
+  assert.deepEqual((await snapshot()).managedGroupIds, ['main', ...workspaceIds]);
+});
+
+test('secretary catalog recovers the last completion from a cold legacy chat', async t => {
+  const f = await fixture(t, { writer: {} });
+  const path = join(f.dir, 'items', 'writer', 'chat.jsonl');
+  const reply = { id: 'reply', seq: 3, ts: '2026-12-01T01:00:00.000Z', role: 'secretary', text: 'Older completed reply' };
+  const rows = [reply, { id: 'user', seq: 4, ts: '2026-12-01T01:01:00.000Z', role: 'user', text: 'Still waiting' },
+    { id: 'binding', seq: 5, ts: '2026-12-01T01:02:00.000Z', role: 'system', text: 'Session binding changed' }];
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, rows.map(row => JSON.stringify(row) + '\n').join(''));
+  await f.reload();
+  const summary = await writerSummary(f);
+  assert.deepEqual([summary.lastCompletedSeq, summary.lastCompletedAt], [reply.seq, reply.ts]);
+});
+
+test('secretary refuses dispatch-only bindings and can disable existing bindings', async t => {
+  const f = await fixture(t, { legacy: {} });
+  t.mock.method(Members.prototype, 'adapters', async () => [
+    { targetId: 'test-cli', capabilities: { dispatchOnly: true } },
+  ]);
+  const denied = { code: 'NOT_SUPPORTED', details: { code: 'DISPATCH_ONLY_UNSUPPORTED', targetId: 'test-cli' } };
+  await assert.rejects(f.rpc('secretary.create', { identity: 'worker' }), denied);
+  await assert.rejects(f.secretary('legacy', 'chat.send', { text: 'blocked' }), denied);
+  await f.secretary('legacy', 'configure', { enabled: false });
+  assert.equal((await f.state('legacy')).config.enabled, false);
+  assert.equal(f.called('sessions.open').length, 0);
+});
+test('secretary native candidates paginate the saved engine and exclude another secretary’s binding', async t => {
+  const f = await fixture(t, { first: {}, second: {} });
+  await f.secretary('second', 'session.attach', { nativeSessionId: 'thread', cwd: f.root });
+  const items = ['thread', 'latest', 'older'].map(nativeSessionId => ({ nativeSessionId, targetId: 'test-cli' }));
+  const call = Members.prototype.call;
+  let available = true;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method !== 'sessions.nativeCandidates') return call.call(this, method, params);
+    assert.deepEqual(params, { harnessId: 'test-cli' });
+    return available ? Promise.resolve({ items }) : Promise.reject(new Error('Adapter offline'));
+  });
+  const list = (params = {}) => f.secretary<{ items: typeof items; nextCursor?: string; status?: string }>('first', 'nativeSessions.list', params);
+  const first = await list({ limit: 1 });
+  assert.deepEqual(first.items, [items[1]]);
+  assert.ok(first.nextCursor);
+  assert.deepEqual(await list({ limit: 1, cursor: first.nextCursor }), { items: [items[2]] });
+  await assert.rejects(list({ cwd: f.root }), { code: 'INVALID_ARGUMENT' });
+  available = false;
+  assert.deepEqual(await list(), { items: [], status: 'unavailable' });
+});
+
+test('secretary stays busy during finalization and clears busy after a failed write', async t => {
+  const f = await fixture(t, { writer: {} }), observations: boolean[] = [];
+  const busy = async () => (await f.rpc<{ secretaries: { busy: boolean }[] }>('secretary.list')).secretaries[0].busy;
+  const save = SecretaryItemStore.prototype.savePendingTurns;
+  t.mock.method(SecretaryItemStore.prototype, 'savePendingTurns', async function (this: SecretaryItemStore, turns: PersistedTurn[]) {
+    if (turns.length === 0) observations.push(await busy());
+    if (!turns.length && observations.length === 2) throw new Error('Fixture write failure');
+    return save.call(this, turns);
+  });
+  for (const [index, text] of ['successful write', 'failed write'].entries()) {
+    await f.secretary('writer', 'chat.send', { text }); await until(async () => observations.length > index && !await busy());
+  }
+  assert.deepEqual(observations, [true, true]);
+});
+
+test('secretary records and forwards delivery certainty without writing transport diagnostics', async t => {
+  const failure = t.mock.method(ChannelBridge.prototype, 'onSecretaryFailure', () => {});
+  const f = await fixture(t, { writer: {} }), call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method !== 'harness.send') return call.call(this, method, params);
+    const raw = 'fixture token at /private/path TIMEOUT UNAVAILABLE Harness';
+    if (params?.text === 'missed acknowledgement') return Promise.reject(timeoutError(raw));
+    if (params?.text === 'rejected before sending') return Promise.reject(unavailable(raw, { code: 'NOT_SENT' }));
+    if (params?.text === 'internal with delivery detail') return Promise.reject(internalError(raw, { code: 'NOT_SENT' }));
+    if (params?.text === 'desktop not connected') return Promise.reject(unavailable(
+      '未连接到 Antigravity 桌面端（可能尚未启动）。请打开 Antigravity Desktop 并确认 Hikoo 桥接已启用后重试。',
+      { code: 'NOT_SENT' },
+    ));
+    return Promise.resolve({ accepted: true, complete: true, error: raw });
+  });
+  for (const [index, [text, outcome, copy]] of [
+    ['missed acknowledgement', 'unverified', /先查看对应会话/],
+    ['rejected before sending', 'not-sent', /消息没发出/],
+    ['internal with delivery detail', 'not-sent', /消息没发出/],
+    ['desktop not connected', 'not-sent', /消息没发出.*请打开 Antigravity Desktop 并确认 Hikoo 桥接已启用/],
+    ['completed before follow-up failed', 'follow-up-failed', /已处理.*无需重发/],
+  ].entries()) {
+    await f.secretary('writer', 'chat.send', { text });
+    await until(() => failure.mock.callCount() > index);
+    assert.equal(failure.mock.calls[index].arguments[2], outcome);
+    const latest = (await f.state('writer')).chat.at(-1)?.text ?? '';
+    assert.match(latest, copy as RegExp);
+    assert.doesNotMatch(latest, /fixture token|\/private\/path|TIMEOUT|UNAVAILABLE|Harness/);
+  }
+});
+test('a secretary declining idle takeover leaves one visible notice and can take over later', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+  const prepare = t.mock.method(SecretarySlot.prototype, 'prepareEscalation');
+  const workspaceId = 'main', secretaryId = 'chief';
+  const f = await fixture(t, { [secretaryId]: { autoEscalateIdle: false, approvalMode: 'auto-all' } });
+  await f.bind(secretaryId, workspaceId);
+  const { session } = await f.start(secretaryId);
+  const { messageId } = await f.tool<{ messageId: string }>(session.recordId!, 'propose_group_message', {
+    workspaceId, text: 'Review the pending release', mentions: ['lead'],
+  });
+  const page = async () => (await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId })).events;
+  assert.equal(deliveries(await page()).get(pair(messageId, 'lead'))?.status, 'queued');
+
+  t.mock.timers.tick(180_001);
+  await until(() => prepare.mock.callCount() > 0);
+  assert.deepEqual(await prepare.mock.calls[0].result, { accepted: false });
+  await until(async () => (await page()).some(idleWatchNotice));
+  t.mock.timers.tick(15_000);
+  await until(() => prepare.mock.callCount() > 1);
+  assert.deepEqual(await prepare.mock.calls[1].result, { accepted: false });
+  assert.equal(f.called('harness.send').length, 0);
+
+  await f.secretary(secretaryId, 'configure', { autoEscalateIdle: true });
+  t.mock.timers.tick(15_000);
+  await until(async () => (await f.state(secretaryId)).chat.some(row => row.kind === 'escalation'));
+  const events = await page();
+  const notices = events.filter((row): row is Message => row.type === 'message' && row.from === 'system');
+  assert.deepEqual(notices.map(row => row.mentions), [[]]);
+  assert.match(notices[0].text, /成员投递滞留.*1 条待投递/);
+  assert.deepEqual(events.flatMap(row => row.type === 'delivery' ? [[row.messageId, row.to, row.status]] : []),
+    [[messageId, 'lead', 'queued']]);
+});
+test('secretary patrol checks only the current primary and clears its timer', async t => {
+  const original = setInterval, check = t.mock.method(Secretary.prototype, 'runPatrolCheck'), clear = t.mock.method(globalThis, 'clearInterval');
+  let tick: (() => void) | undefined, timer: NodeJS.Timeout | undefined;
+  t.mock.method(globalThis, 'setInterval', (fn: () => void, ms: number) => {
+    const handle = original(fn, ms);
+    if (ms === 60_000) { tick = fn; timer = handle; }
+    return handle;
+  });
+  const f = await fixture(t, { patroller: { patrolIntervalMinutes: 1 }, deputy: { patrolIntervalMinutes: 2 } });
+  const legacyRoot = await f.workspace('old-progress', { secretaryId: 'patroller' });
+  await f.workspace('old-lifecycle', { secretaryId: 'patroller' }); await f.rpc('groups.setLifecycle', { workspaceId: 'old-lifecycle', lifecycle: 'completed' });
+  const bind = (secretaryId: string, coSecretaryIds: string[]) => f.rpc('groups.update', { workspaceId: 'main', group: { ...group, secretaryId, coSecretaryIds } });
+  await bind('patroller', ['deputy']);
+  const progress = (workspaceId: string, data: Document) => f.rpc('progress.set', { workspaceId, progress: { title: 'Progress', ...data } });
+  for (const workspaceId of ['old-progress', 'main']) {
+    await progress(workspaceId, { status: 'completed' }); tick!();
+    assert.deepEqual([await check.mock.calls.at(-1)?.result, f.called('harness.send').length], [false, 0]);
+  }
+  const steps = Array.from({ length: 30 }, (_, i) => ({ id: `step-${i}`, title: `排队条目 ${i}`, status: 'queued', note: '长备注'.repeat(70) }));
+  await progress('main', { status: 'in_progress', summary: '汉'.repeat(35) + '\n' + '字'.repeat(200), steps });
+  await f.rpc('groups.setLifecycle', { workspaceId: 'main', lifecycle: 'active' });
+  let patrolQuestion: Document | undefined;
+  const send = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function(this: Members, method: string, params?: Document) {
+    if (method === 'harness.send' && !patrolQuestion) {
+      const { session } = await f.state('patroller');
+      patrolQuestion = await f.tool<Document>(session.recordId!, 'ask_user', {
+        questions: [{ question: 'Follow up?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      });
+    }
+    return send.call(this, method, params);
+  });
+  tick!(); assert.equal(await check.mock.calls.at(-1)?.result, true);
+  await until(async () => f.called('harness.send').length === 1 && !(await f.state('patroller')).session.busy);
+  assert.deepEqual([patrolQuestion?.status, patrolQuestion?.reason], ['unavailable', 'background_turn']);
+  assert.deepEqual(await f.rpc('askUser.list', { scope: 'secretary:patroller' }), { items: [] });
+  const prompt = String(f.called('harness.send')[0].text), row = (await f.state('patroller')).chat.find(entry => entry.kind === 'patrol');
+  assert.ok(Buffer.byteLength(prompt, 'utf8') <= 300); assert.match(prompt, /^\[巡检 mode=manual\] 深查用 read_group_context：\n- main st=in_progress seq=\d+ run=0 q=0 汉+ 字+…$/u);
+  assert.doesNotMatch(prompt, /steps|note|长备注|排队条目|old-(progress|lifecycle)/u);
+  assert.deepEqual([row?.role, row?.text], ['system', '定时巡检 · 1 个活跃组正常']); assert.ok(Array.from(row!.text).length <= 30);
+  const blocked = ['堵'.repeat(159) + '甲', '卡'.repeat(159) + '乙'];
+  await progress('main', { status: 'blocked', steps: blocked.map((title, i) => ({ id: `block-${i}`, title, status: 'blocked' })) });
+  const { id } = await f.rpc<{ id: string }>('members.start', { workspaceId: 'main', memberId: 'lead' });
+  f.live.get(id)!.status = { ...idle, state: 'error' };
+  assert.equal(quotaBucketLabel('other'), '其他');
+  const getScope = GatewayQuota.prototype.getScope;
+  t.mock.method(GatewayQuota.prototype, 'getScope', function (this: GatewayQuota, scope?: Parameters<typeof getScope>[0]) {
+    if (scope?.scope === 'harness' && scope.id === 'test-cli') return {
+      scope: 'harness', scopeId: scope.id, bucket: 'gemini', state: 'exhausted', source: 'harness-event', checkedAt: new Date().toISOString(),
+    };
+    return getScope.call(this, scope);
+  });
+  await writeFile(join(workspacePaths(legacyRoot).hikoo, 'progress.json'), '{');
+  await f.rpc('groups.setLifecycle', { workspaceId: 'old-progress', lifecycle: 'active' });
+  tick!(); assert.equal(await check.mock.calls.at(-1)?.result, true);
+  await until(() => f.called('harness.send').some(row => String(row.text).includes('st=blocked')));
+  const alert = String(f.called('harness.send').at(-1)?.text), { error } = await readProgress(legacyRoot);
+  assert.ok(blocked.every(title => alert.includes(title)) && alert.includes('lead st=error') && error && alert.includes(error));
+  assert.match(alert, /lead Gemini 额度 balance 已耗尽/);
+  const service = check.mock.calls.at(-1)!.this as Secretary;
+  assert.equal(await service.runPatrolCheck('deputy'), false);
+  await until(async () => !(await f.state('patroller')).session.busy);
+  await progress('main', { summary: 'Changed before binding check' });
+  const enqueue = SecretarySlot.prototype.enqueuePatrol;
+  t.mock.method(SecretarySlot.prototype, 'enqueuePatrol', async function (this: SecretarySlot, ...args: Parameters<typeof enqueue>) {
+    await bind('deputy', ['patroller']);
+    return enqueue.apply(this, args);
+  }, { times: 1 });
+  assert.equal(await service.runPatrolCheck('patroller'), false);
+  await f.secretary('patroller', 'configure', { patrolIntervalMinutes: null }); assert.ok(clear.mock.calls.some(row => row.arguments[0] === timer));
+});
+test('completed project closes after the last stop and leaves historical deliveries undisturbed', async t => {
+  const f = await fixture(t, { watch: { patrolIntervalMinutes: 1 } });
+  const workspaceId = 'main';
+  const groups = await f.workspace('legacy', { secretaryId: 'watch' });
+  await writeProgressPatch(groups, { title: 'Legacy completed project', status: 'completed' }, 'user');
+  await f.rpc('groups.update', { workspaceId, group: { ...group, secretaryId: 'watch',
+    members: [...group.members, { ...group.members[0], id: 'helper', name: 'Helper' }] } });
+  const check = t.mock.method(Secretary.prototype, 'runPatrolCheck');
+  const interval = setInterval;
+  let tick!: () => void;
+  t.mock.method(globalThis, 'setInterval', (fn: () => void, ms: number) => {
+    if (ms === 60_000) tick = fn;
+    return interval(fn, ms);
+  });
+  await f.secretary('watch', 'configure', { patrolIntervalMinutes: 1 });
+  const { messageId } = await f.rpc<{ messageId: string }>('chat.send', { workspaceId, text: 'Undelivered work', mentions: ['helper'] });
+  await f.rpc('members.start', { workspaceId, memberId: 'lead' });
+  const progress = { title: 'Complete project', status: 'completed' };
+  const lifecycle = async (workspaceId: string) =>
+    (await f.rpc<{ group: { lifecycle?: string } }>('groups.get', { workspaceId })).group.lifecycle;
+  await f.rpc('progress.set', { workspaceId, progress });
+  assert.notEqual(await lifecycle(workspaceId), 'completed');
+  const idleFile = join(dirname(workspacePaths(f.root).events), 'idle-watch.json');
+  await writeJsonAtomic(idleFile, { stalled: { helper: { sinceMs: 1, highestQueuedSeq: 1 } } });
+  await f.rpc('members.stopAll', { workspaceId });
+  await f.rpc('progress.set', { workspaceId, progress });
+  tick();
+  assert.equal(await check.mock.calls.at(-1)!.result, false);
+  assert.deepEqual(await Promise.all([lifecycle(workspaceId), lifecycle('legacy')]), ['completed', 'completed']);
+  const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId });
+  assert.equal(deliveries(events).get(pair(messageId, 'helper'))?.status, 'queued');
+  assert.equal(events.filter(row => row.type === 'message' && String(row.text).includes('项目组已自动收口')).length, 1);
+  assert.equal(events.some(idleWatchNotice), false);
+  assert.equal(JSON.parse(await readFile(idleFile, 'utf8')), null);
+  assert.equal(f.called('harness.send').length, 0);
+});
+test('a refused delivery stays visible without closing a completed project with an online member', async t => {
+  const check = t.mock.method(Secretary.prototype, 'runPatrolCheck'), interval = setInterval;
+  let tick!: () => void;
+  t.mock.method(globalThis, 'setInterval', (fn: () => void, ms: number) => {
+    if (ms === 60_000) tick = fn;
+    return interval(fn, ms);
+  });
+  const f = await fixture(t, { watch: { patrolIntervalMinutes: 1 } }), workspaceId = 'main';
+  await f.bind('watch', workspaceId);
+  const member = { workspaceId, memberId: 'lead' };
+  const { id: sessionId } = await f.rpc<{ id: string }>('members.start', member);
+  const failure = 'Adapter refused this delivery';
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.send' && params.sessionId === sessionId) return Promise.resolve({ accepted: false, error: failure });
+    return call.call(this, method, params);
+  });
+  const { messageId } = await f.rpc<{ messageId: string }>('chat.send', { workspaceId, text: 'Deliver this', mentions: ['lead'] });
+  const events = async () => (await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId })).events;
+  await until(async () => deliveries(await events()).get(pair(messageId, 'lead'))?.status === 'failed');
+  await f.rpc('groups.list');
+  await f.rpc('progress.set', { workspaceId, progress: { title: 'Work completed', status: 'completed' } });
+  const lifecycle = async () => (await f.rpc<{ group: { lifecycle?: string } }>('groups.get', { workspaceId })).group.lifecycle ?? 'active';
+  assert.equal(await lifecycle(), 'active');
+  assert.equal(f.live.get(sessionId)?.status.state, 'idle');
+  const [memberStatus] = await f.rpc<{ status: { state: string; reason?: string } }[]>('members.status', { workspaceId });
+  assert.equal(memberStatus.status.state, 'error');
+  assert.match(memberStatus.status.reason ?? '', /所选服务暂未接收请求/);
+
+  tick();
+  assert.equal(await check.mock.calls.at(-1)!.result, true);
+  await until(() => f.called('harness.send').some(row => String(row.text).includes('所选服务暂未接收请求')));
+  const patrol = String(f.called('harness.send').at(-1)?.text);
+  assert.ok(!patrol.includes(failure));
+  assert.match(patrol, /main st=completed/);
+  assert.doesNotMatch(patrol, /lead st=stopped/);
+  assert.equal(await lifecycle(), 'active');
+  const closeNotices = async () => (await events()).filter(row => row.type === 'message' && String(row.text).includes('项目组已自动收口'));
+  assert.equal((await closeNotices()).length, 0);
+
+  await f.rpc('members.stop', member);
+  assert.equal(await lifecycle(), 'completed');
+  assert.equal((await closeNotices()).length, 1);
+});
+test('secretary patrol cools an unchanged issue and wakes for a changed digest', async t => {
+  const interval = setInterval, check = t.mock.method(Secretary.prototype, 'runPatrolCheck');
+  let tick!: () => void, now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', (fn: () => void, ms: number) => {
+    if (ms === 60_000) tick = fn;
+    return interval(fn, ms);
+  });
+  const f = await fixture(t, { watch: { patrolIntervalMinutes: 1 } });
+  await f.bind('watch', 'main');
+  const scan = () => { tick(); return check.mock.calls.at(-1)!.result; };
+  const blocked = (summary: string) => f.rpc('progress.set', {
+    workspaceId: 'main', progress: { title: 'Project', status: 'blocked', summary },
+  });
+  const sent = (count: number) => until(async () => f.called('harness.send').length === count && !(await f.state('watch')).session.busy);
+  await blocked('First issue');
+  assert.equal(await scan(), true);
+  await sent(1);
+  now += 10 * 60_000;
+  assert.equal(await scan(), false);
+  await blocked('Changed issue');
+  assert.equal(await scan(), true);
+  await sent(2);
+  assert.match(String(f.called('harness.send').at(-1)?.text), /Changed issue/);
+  now += 59 * 60_000;
+  assert.equal(await scan(), false);
+  now += 60_000;
+  assert.equal(await scan(), true);
+  await sent(3);
+  await f.rpc('groups.setLifecycle', { workspaceId: 'main', lifecycle: 'paused' });
+  assert.equal(await scan(), false);
+  assert.equal(f.called('harness.send').length, 3);
+});
+test('manually reopened group preserves progress and stays active through secretary patrol', async t => {
+  const interval = setInterval, check = t.mock.method(Secretary.prototype, 'runPatrolCheck');
+  let tick!: () => void;
+  t.mock.method(globalThis, 'setInterval', (fn: () => void, ms: number) => {
+    if (ms === 60_000) tick = fn;
+    return interval(fn, ms);
+  });
+  const f = await fixture(t, { watch: { patrolIntervalMinutes: 1 } }), workspaceId = 'main';
+  await f.bind('watch', workspaceId);
+  const progress = { title: 'Work', summary: 'Keep this summary', status: 'completed',
+    steps: [{ id: 'done', title: 'Keep this step', note: 'Keep this note', status: 'done' }] };
+  const lifecycle = async () => (await f.rpc<{ group: { lifecycle?: string } }>('groups.get', { workspaceId })).group.lifecycle;
+  await f.rpc('progress.set', { workspaceId, progress });
+  assert.equal(await lifecycle(), 'completed');
+  await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'active' });
+  const saved = (await readProgress(f.root)).progress!;
+  assert.deepEqual({ title: saved.title, summary: saved.summary, steps: saved.steps, status: saved.status },
+    { ...progress, status: 'in_progress' });
+  tick();
+  assert.equal(await check.mock.calls.at(-1)!.result, false);
+  assert.equal(await lifecycle(), 'active');
+  const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId });
+  assert.equal(events.filter(row => row.type === 'message' && String(row.text).includes('项目组已自动收口')).length, 1);
+});
+test('a paused group stays paused when progress completes and after members stop', async t => {
+  const f = await fixture(t), workspaceId = 'main';
+  const lifecycle = async () => (await f.rpc<{ group: { lifecycle?: string } }>('groups.get', { workspaceId })).group.lifecycle;
+  await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+  await f.rpc('progress.set', { workspaceId, progress: { title: 'Completed during pause', status: 'completed' } });
+  assert.equal(await lifecycle(), 'paused');
+
+  await f.rpc('members.start', { workspaceId, memberId: 'lead' });
+  await f.rpc('members.stop', { workspaceId, memberId: 'lead' });
+  assert.equal(await lifecycle(), 'paused');
+  assert.equal((await readProgress(f.root)).progress?.status, 'completed');
+  const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId });
+  assert.equal(events.some(row => row.type === 'message' && String(row.text).includes('项目组已自动收口')), false);
+});
+test('a secretary starting during the patrol copy read leaves the patrol and cursor untouched', { timeout: 5000 }, async t => {
+  const f = await fixture(t, { watch: {} }), id = 'watch', workspaceId = 'main';
+  const configuring = t.mock.method(Secretary.prototype, 'configure');
+  await f.secretary(id, 'configure', { patrolIntervalMinutes: 1 });
+  const service = configuring.mock.calls[0].this as Secretary;
+  await f.bind(id, workspaceId);
+  await f.rpc('progress.set', { workspaceId, progress: { title: 'Needs attention', status: 'blocked' } });
+  await appendEvent(workspacePaths(f.root).events, { id: 'copy', seq: 1, ts: new Date().toISOString(), type: 'message', from: 'lead',
+    text: 'Silent group copy', mentions: [], rootUserMessageId: 'copy', xSecretaryCc: [id] });
+
+  const read = deferred<number>(), resumeRead = deferred(), opening = deferred(), resumeOpen = deferred();
+  const unreadCc = SecretaryItemStore.prototype.unreadCc, call = Members.prototype.call;
+  t.mock.method(SecretaryItemStore.prototype, 'unreadCc', async function (this: SecretaryItemStore, ...args: Parameters<typeof unreadCc>) {
+    const copies = await unreadCc.apply(this, args);
+    read.resolve(copies.length);
+    await resumeRead.promise;
+    return copies;
+  }, { times: 1 });
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'sessions.open') {
+      opening.resolve();
+      await resumeOpen.promise;
+    }
+    return call.call(this, method, params);
+  });
+  t.after(() => { resumeRead.resolve(); resumeOpen.resolve(); });
+  const patrol = service.runPatrolCheck(id);
+  let start: ReturnType<typeof f.start> | undefined;
+  try {
+    assert.equal(await read.promise, 1);
+    start = f.start(id);
+    await opening.promise;
+    resumeRead.resolve();
+    assert.equal(await patrol, false);
+    const { chat, session } = await f.state(id);
+    assert.equal(session.state, 'starting');
+    assert.equal(chat.some(row => row.kind === 'patrol'), false);
+    await assert.rejects(stat(join(f.dir, 'items', id, 'cc-cursors.json')), { code: 'ENOENT' });
+  } finally {
+    resumeRead.resolve();
+    resumeOpen.resolve();
+    await Promise.allSettled([patrol, start]);
+  }
+});
+
+for (const [name, settings] of [
+  ['the interval is paused', { patrolIntervalMinutes: 0 }],
+  ['group operations are disabled', { permissions: { groupOperations: false } }],
+] as const) {
+  test(`a queued patrol is skipped when ${name} before dispatch`, async t => {
+    const interval = setInterval, check = t.mock.method(Secretary.prototype, 'runPatrolCheck');
+    let tick!: () => void;
+    t.mock.method(globalThis, 'setInterval', (fn: () => void, ms: number) => {
+      if (ms === 60_000) tick = fn;
+      return interval(fn, ms);
+    });
+    const f = await fixture(t, { watch: { patrolIntervalMinutes: 1 } });
+    await f.bind('watch', 'main');
+    await f.rpc('progress.set', { workspaceId: 'main', progress: { title: 'Needs attention', status: 'blocked' } });
+    const opening = deferred(), release = deferred(), call = Members.prototype.call;
+    t.after(() => release.resolve());
+    t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+      if (method === 'sessions.open') {
+        opening.resolve();
+        await release.promise;
+      }
+      return call.call(this, method, params);
+    });
+    tick();
+    assert.equal(await check.mock.calls.at(-1)!.result, true);
+    await opening.promise;
+    await f.secretary('watch', 'configure', settings);
+    release.resolve();
+    await f.secretary('watch', 'chat.send', { text: 'Continue normal chat' });
+    await until(async () => !(await f.state('watch')).session.busy);
+    assert.deepEqual(f.called('harness.send').map(row => row.text), ['Continue normal chat']);
+  });
+}
+test('v1 migrates into default without altering existing groups', async t => {
+  const f = await fixture(t), file = workspacePaths(f.root).group, oldGroup = await readFile(file, 'utf8');
+  await writeJsonAtomic(join(f.dir, 'config.json'), { specVersion: '1.2', enabled: true, name: 'Legacy', identity: 'worker', autonomousGroupControl: true });
+  const row = { id: 'old', seq: 1, ts: new Date().toISOString(), role: 'user', text: 'Old chat' };
+  await writeFile(join(f.dir, 'chat.jsonl'), [row, { ...row, id: 'next', seq: 2 }].map(value => JSON.stringify(value) + '\n').join(''), { mode: 0o600 });
+  await f.reload();
+  const parse = t.mock.method(JSON, 'parse').mock, page = await f.secretary('default', 'get', { limit: 1 });
+  assert.deepEqual([page.chat[0].seq, page.hasMore, parse.calls.filter(call => call.result?.role === 'user').length], [2, true, 1]);
+  const { config, chat, soul, memory, isChief } = await f.state('default');
+  assert.deepEqual([config.name, config.approvalMode, config.autonomousGroupControl, chat[0].text, soul, memory, isChief, await readFile(file, 'utf8')],
+    ['Legacy', 'auto-all', true, 'Old chat', '', '', true, oldGroup]);
+});
+test('secretary records stay private while delegated group access follows the saved bindings', async t => {
+  const f = await fixture(t, { first: { approvalMode: 'auto-all' }, second: { approvalMode: 'auto-all' } });
+  let workspaceId = 'main';
+  const bindings = { ...group, secretaryId: 'first' };
+  const update = (group: Document) => f.rpc('groups.update', { workspaceId, group });
+  const read = async () => (await f.rpc<{ group: { secretaryId?: string; coSecretaryIds?: string[] } }>('groups.get', { workspaceId })).group;
+  await update(bindings);
+  const [one, two] = await Promise.all(['first', 'second'].map(async id => (await f.start(id)).session.recordId!));
+  await assert.rejects(f.tools('stale'), forbidden); await assert.rejects(f.tool(two, 'read_group_context', { workspaceId: 'main' }), forbidden);
+  for (const [tool, args] of [['read_member_context', { memberId: 'lead' }], ['search_member_context', { query: 'note' }]] as const) {
+    const input = { workspaceId: 'main', ...args };
+    await assert.rejects(f.tool(two, tool, input), forbidden); assert.deepEqual(await f.tool(one, tool, input), { ...input, limit: 20 });
+  }
+  await f.secretary('first', 'chat.send', { text: 'Only first' });
+  const readProfiles = () => Promise.all(['first', 'second'].map(f.state));
+  assert.deepEqual((await readProfiles()).map(({ chat }) => chat.map(({ text }) => text)), [['Only first'], []]);
+  const secondRoot = await f.workspace('other', { secretaryId: 'first' });
+  for (const [root, workspaceId] of [[f.root, 'main'], [secondRoot, 'other']]) {
+    await writeJsonAtomic(join(dirname(workspacePaths(root).events), 'idle-watch.json'), {
+      cycleId: workspaceId, idleSinceMs: 1, startSeq: 0, escalatedId: workspaceId, escalatedAt: 2,
+      leadReminderId: null, leadNotifiedAt: null, recipient: 'secretary', secretaryId: 'first', userAlertDismissedAt: null, });
+  }
+  assert.deepEqual(await f.bind('second', 'main'), { secretaryId: 'second', workspaceIds: ['main'], unbound: [], reassigned: ['main'] });
+  assert.deepEqual((await readProfiles()).map(row => row.managedGroupIds), [['other'], ['main']]);
+  workspaceId = 'other';
+  for (const change of [{ ...bindings, coSecretaryIds: ['second', 'first', 'second'] }, bindings]) await update(change);
+  assert.deepEqual((await read()).coSecretaryIds, ['second']);
+  const handoff = (record: string, workspaceId: string) => f.tool(record, 'escalate_to_user', { workspaceId, escalatedId: workspaceId, summary: 'Needs attention' });
+  await Promise.all([handoff(one, 'main'), handoff(two, 'other')].map(attempt => assert.rejects(attempt, forbidden)));
+  assert.deepEqual(await handoff(one, 'other'), { ok: true });
+  const { idleAlerts } = await f.rpc<{ idleAlerts: { workspaceId: string; secretaryId?: string; source?: string }[] }>('groups.list');
+  assert.deepEqual(idleAlerts.map(alert => [alert.workspaceId, alert.secretaryId, alert.source]).sort(),
+    [['main', 'first', 'secretary-failed'], ['other', 'first', 'secretary-escalated']]);
+  await f.tool(two, 'read_group_context', { workspaceId });
+  const revise = (record: string, group: Document) => f.tool(record, 'invoke_hikoo_action', { action: 'groups.update', params: { workspaceId, group } });
+  await assert.rejects(revise(two, { ...bindings, secretaryId: 'second' }), forbidden);
+  await assert.rejects(revise(two, { ...bindings, coSecretaryIds: [] }), forbidden);
+  await revise(two, { ...bindings, rules: 'Review together' });
+  const announce = (record: string, text: string) => f.tool<{ messageId: string }>(record, 'propose_group_message', { workspaceId, text });
+  const [primary, deputy] = await Promise.all([announce(one, 'Primary note'), announce(two, 'Deputy note')]);
+  await f.tool('lead', 'send_message', { text: 'Reply to deputy', replyTo: deputy.messageId, handledMessageId: primary.messageId }, groupCaller(workspaceId));
+  const replies = async () => (await readProfiles()).map(({ chat }) => chat.filter(row => row.kind === 'group-reply').map(row => row.text));
+  assert.deepEqual(await replies(), [[], ['Reply to deputy']]);
+  await f.secretary('second', 'configure', { enabled: false });
+  const replyToDeputy = (text: string) => f.rpc('chat.send', { workspaceId, text, replyTo: deputy.messageId });
+  await replyToDeputy('Disabled deputy');
+  await f.secretary('second', 'configure', { enabled: true });
+  await revise(one, { ...bindings, coSecretaryIds: [] });
+  await replyToDeputy('Unbound deputy');
+  assert.deepEqual(await replies(), [[], ['Reply to deputy']]);
+  await f.rpc('secretary.setChief', { secretaryId: 'second' });
+  await update({ ...group, secretaryId: 'second', coSecretaryIds: ['first'] });
+  await f.secretary('first', 'delete');
+  assert.deepEqual([(await read()).secretaryId, (await read()).coSecretaryIds], ['second', undefined]);
+});
+test('one binding update reconciles primary and deputy groups and legacy calls preserve deputies', async t => {
+  const f = await fixture(t, { first: {}, second: {} });
+  const support = await f.workspace('support', { secretaryId: 'second' });
+  await f.rpc('groups.update', { workspaceId: 'main', group: { ...group, secretaryId: 'second', coSecretaryIds: ['first'] } });
+  const set = (workspaceIds: string[], coWorkspaceIds?: string[]) => f.secretary('first', 'setGroups', { workspaceIds, coWorkspaceIds });
+  const check = async (primary: string[], deputy: string[]) => {
+    const { managedGroupIds, coManagedGroupIds } = await f.state('first');
+    const { secretaries } = await f.rpc<{ secretaries: { id: string; groupCount: number }[] }>('secretary.list');
+    assert.deepEqual([managedGroupIds, coManagedGroupIds], [primary, deputy]);
+    assert.equal(secretaries.find(row => row.id === 'first')?.groupCount, primary.length + deputy.length);
+  };
+  await set(['main', 'main'], ['main', 'support', 'support']);
+  await check(['main'], ['support']);
+  assert.equal((JSON.parse(await readFile(workspacePaths(support).group, 'utf8'))).secretaryId, 'second');
+  await f.bind('first');
+  await check([], ['support']);
+  await assert.rejects(set(['main'], ['missing']));
+  await check([], ['support']);
+  await set(['support'], ['main']);
+  await check(['support'], ['main']);
+  await set(['support'], []);
+  await check(['support'], []);
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(workspacePaths(f.root).group, 'utf8')), 'coSecretaryIds'), false);
+  await f.rpc('groups.update', { workspaceId: 'main', group: { ...group, secretaryId: 'second', coSecretaryIds: ['first'] } });
+  await f.rpc('groups.update', { workspaceId: 'main', group: { ...group, secretaryId: 'first' } });
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(workspacePaths(f.root).group, 'utf8')), 'coSecretaryIds'), false);
+  await check(['main', 'support'], []);
+});
+test('secretary Markdown is persisted and Soul changes invalidate the live session', async t => {
+  const f = await fixture(t, { profile: { soul: 'Soul', memory: 'Memory', userTags: ['focus', 'focus'] }, plain: {} });
+  const configure = (settings: Document) => f.secretary('profile', 'configure', settings);
+  const { session } = await f.start('profile'), record = session.recordId!;
+  const prompt = () => (f.called('sessions.open').at(-1)?.extra as Document).systemPrompt;
+  assert.equal(prompt(), 'Standard prompt\n\n# 秘书人格（SOUL.md）\n\nSoul\n\n# 个人长期记忆（MEMORY.md）\n\nMemory\n\n' +
+    SECRETARY_DISPATCH_ONLY_RULE + '\n\n' + INTERACTIVE_ASK_USER_RULE);
+  assert.deepEqual(await f.tool(record, 'update_memory', { content: 'Next', mode: 'append' }), { saved: true, length: 12 });
+  await assert.rejects(f.tool(record, 'update_memory', { content: '字'.repeat(21845), mode: 'append' }), { code: 'INVALID_ARGUMENT' });
+  const current = await configure({ bio: 'One line', soul: 'Soul' }), file = join(f.dir, 'items', 'profile', 'MEMORY.md');
+  assert.equal(await readFile(file, 'utf8'), 'Memory\n\nNext'); assert.deepEqual(await f.tool(record, 'read_memory'), { memory: 'Memory\n\nNext' });
+  assert.deepEqual([current.session.sessionId, current.config.bio, (await f.state('profile')).userTags], [session.sessionId, 'One line', ['focus']]);
+  const reset = await configure({ soul: 'New Soul', memory: '' }); await assert.rejects(readFile(file), { code: 'ENOENT' });
+  await assert.rejects(f.tool(record, 'read_memory'), forbidden); assert.equal(reset.config.sessionRecordId, undefined);
+  assert.notEqual((await f.start('profile')).session.sessionId, session.sessionId);
+  assert.equal(prompt(), 'Standard prompt\n\n# 秘书人格（SOUL.md）\n\nNew Soul\n\n' +
+    SECRETARY_DISPATCH_ONLY_RULE + '\n\n' + INTERACTIVE_ASK_USER_RULE);
+  await f.start('plain');
+  assert.equal(prompt(), 'Standard prompt\n\n' + SECRETARY_DISPATCH_ONLY_RULE + '\n\n' + INTERACTIVE_ASK_USER_RULE);
+});
+
+test('secretary dispatch mode replaces the session only when its effective value changes', async t => {
+  const f = await fixture(t, { profile: {} }), id = 'profile';
+  const configure = (settings: Document) => f.secretary(id, 'configure', settings);
+  const hasDispatchRule = () => String((f.called('sessions.open').at(-1)?.extra as Document).systemPrompt)
+    .includes(SECRETARY_DISPATCH_ONLY_RULE);
+  let current = await f.start(id);
+  assert.equal((await f.state(id)).config.dispatchOnly, true);
+  assert.ok(hasDispatchRule());
+  const same = await configure({ dispatchOnly: true });
+  assert.equal(same.session.sessionId, current.session.sessionId);
+  assert.equal(same.config.identityFingerprint, current.config.identityFingerprint);
+
+  for (const dispatchOnly of [false, true]) {
+    const { identityFingerprint, sessionRecordId, sessionId } = current.config;
+    const stopped = await configure({ dispatchOnly });
+    assert.equal(stopped.config.previousRecordId, sessionRecordId);
+    assert.equal(stopped.session.sessionId, undefined);
+    assert.equal(f.live.has(sessionId!), false);
+
+    await configure({ bio: 'One line' });
+    await f.reload();
+    assert.equal((await f.state(id)).config.dispatchOnly, dispatchOnly);
+    const started = await f.start(id);
+    assert.ok(started.config.identityFingerprint);
+    assert.notEqual(started.config.identityFingerprint, identityFingerprint);
+    assert.equal(hasDispatchRule(), dispatchOnly);
+    current = await f.secretary(id, 'session.rotate');
+    assert.equal(current.config.identityFingerprint, started.config.identityFingerprint);
+    assert.equal(hasDispatchRule(), dispatchOnly);
+  }
+});
+
+test('a pre-upgrade live secretary session is rebuilt with the dispatch prompt and prior conversation', async t => {
+  const f = await fixture(t, { legacy: { dispatchOnly: false } }), id = 'legacy';
+  const text = 'Remember the earlier decision';
+  await f.start(id);
+  await f.secretary(id, 'chat.send', { text });
+  await until(async () => !(await f.state(id)).session.busy);
+  const store = new SecretaryStore(dirname(f.dir));
+  const config = await store.requireConfig(id);
+  assert.ok(f.live.has(config.sessionId!));
+  delete config.dispatchOnly;
+  await store.saveConfig(config);
+  await f.reload();
+
+  const profile = await f.state(id);
+  assert.equal(profile.config.dispatchOnly, true);
+  assert.equal(profile.session.sessionId, undefined);
+  const { config: rebuilt } = await f.start(id);
+  assert.notEqual(rebuilt.sessionRecordId, config.sessionRecordId);
+  assert.equal(rebuilt.previousRecordId, config.sessionRecordId);
+  const persisted = await store.requireConfig(id);
+  assert.ok(persisted.identityFingerprint);
+  assert.notEqual(persisted.identityFingerprint, config.identityFingerprint);
+  const prompt = String((f.called('sessions.open').at(-1)?.extra as Document).systemPrompt);
+  assert.ok(prompt.includes(SECRETARY_DISPATCH_ONLY_RULE));
+  assert.ok(prompt.includes(text));
+});
+
+test('upgrading a live secretary sends each queued private message once after rebuilding', async t => {
+  const f = await fixture(t, { legacy: { dispatchOnly: false, autoStart: true } }), id = 'legacy';
+  const { session } = await f.start(id), oldSessionId = session.sessionId!;
+  const store = new SecretaryStore(dirname(f.dir)), item = new SecretaryItemStore(store, id, logger);
+  const pendingFile = join(item.dir, 'pending-turns.json');
+  const firstSend = deferred<{ accepted: true; complete: true }>(), call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params?: Document) {
+    const result = await call.call(this, method, params);
+    if (method === 'harness.send' && params?.sessionId === oldSessionId) return firstSend.promise;
+    return result;
+  });
+
+  try {
+    const sentText = 'Already sent before upgrade', queuedText = 'Queued during the old turn';
+    const send = (text: string) => f.secretary<{ messageId: string }>(id, 'chat.send', { text });
+    const sent = await send(sentText);
+    await until(() => f.called('harness.send').some(row => row.messageId === sent.messageId));
+    f.live.get(oldSessionId)!.status = { ...idle, state: 'running' };
+    const queued = await send(queuedText);
+    assert.deepEqual((await item.readPendingTurns()).map(turn => [turn.messageId, Boolean(turn.sent)]),
+      [[sent.messageId, true], [queued.messageId, false]]);
+    const config = await store.requireConfig(id);
+    delete config.dispatchOnly;
+    await store.saveConfig(config);
+    f.calls.length = 0;
+    await f.reload(true);
+
+    await until(async () => f.called('harness.send').length > 0 && !(await f.state(id)).session.busy);
+    const rebuilt = await f.state(id);
+    assert.notEqual(rebuilt.session.sessionId, oldSessionId);
+    const prompt = String((f.called('sessions.open').at(-1)?.extra as Document).systemPrompt);
+    assert.ok(prompt.includes(SECRETARY_DISPATCH_ONLY_RULE));
+    assert.ok(prompt.includes(sentText));
+    assert.ok(!prompt.includes(queuedText));
+    assert.deepEqual(f.called('harness.send').map(({ sessionId, messageId, text }) => [sessionId, messageId, text]),
+      [[rebuilt.session.sessionId, queued.messageId, queuedText]]);
+    assert.ok(rebuilt.chat.some(row => row.role === 'system' && row.text === '秘书会话已变更，待处理事项已取消。'));
+    await assert.rejects(stat(pendingFile), { code: 'ENOENT' });
+  } finally {
+    firstSend.resolve({ accepted: true, complete: true });
+  }
+});
+test('hot reload adopts an attached live session, and explicit stop, failed resume and detach preserve the binding contract', async t => {
+  const f = await fixture(t, { native: {} }), secretaryId = 'native';
+  const { config } = await f.secretary(secretaryId, 'session.attach', { nativeSessionId: 'thread', cwd: f.root });
+  Object.assign(f.live.get(config.sessionId!)!, { status: { ...idle, metrics: { tokensPerSec: 45.5, speedBasis: 'turn' } } });
+  f.calls.length = 0; await f.reload(); await f.tools(config.sessionRecordId!);
+  f.emit(config.sessionId, { type: 'turn-failed', messageId: 'failed-turn', error: 'Fixture failure' });
+  const { session: afterFailure } = await f.state(secretaryId); assert.deepEqual([afterFailure.sessionId, afterFailure.metrics], [config.sessionId, undefined]);
+  f.emit(config.sessionId, { type: 'metrics', metrics: { contextPercent: 72, tokensPerSec: 48 } });
+  const statusReads = f.called('harness.status').length;
+  const { session: stopped } = await f.secretary(secretaryId, 'session.stop');
+  assert.deepEqual([stopped.metrics?.contextPercent, stopped.metrics?.tokensPerSec, f.called('harness.status').length], [72, undefined, statusReads]);
+  assert.deepEqual([(await f.state(secretaryId)).config.sessionId, f.called('harness.closeSession').at(-1)?.sessionId], [undefined, config.sessionId]);
+  f.failResume('SESSION_ROUTE_CHANGED'); await assert.rejects(f.start(secretaryId), { details: { code: 'SESSION_ROUTE_CHANGED' } });
+  assert.deepEqual([(await f.state(secretaryId)).config.nativeSessionId, f.called('sessions.open').length], ['thread', 0]);
+  const { nativeSessionId, sessionRecordId, sessionId, cwd } = (await f.secretary(secretaryId, 'session.detach')).config;
+  assert.deepEqual([nativeSessionId, sessionRecordId, sessionId, cwd], [undefined, undefined, undefined, undefined]);
+  f.emit((await f.start(secretaryId)).session.sessionId, { type: 'metrics', metrics: { contextPercent: 50 } });
+  assert.equal((await f.secretary(secretaryId, 'session.reset')).session.metrics, undefined);
+});
+test('live secretary adoption applies buffered starts, terminal events and commands in order', async t => {
+  const f = await fixture(t, { writer: {} });
+  const { session: { sessionId, recordId } } = await f.start('writer');
+  const item = new SecretaryItemStore(new SecretaryStore(dirname(f.dir)), 'writer', logger);
+  const active = { messageId: 'ongoing', prompt: 'Resume this turn', sent: true };
+  await item.savePendingTurns([active]);
+  const adopt = SecretaryTurns.prototype.adopt;
+  const command = { name: 'adopted-command', dispatch: 'prompt' };
+  t.mock.method(SecretaryTurns.prototype, 'adopt', function (this: SecretaryTurns, ...args: Parameters<typeof adopt>) {
+    for (const event of [
+      { type: 'turn-started', messageId: 'earlier' },
+      { type: 'turn-failed', messageId: 'earlier', error: 'Earlier turn ended' },
+      { type: 'commands', commands: [command] },
+      { type: 'turn-started', messageId: active.messageId },
+    ]) f.emit(sessionId, event);
+    return adopt.apply(this, args);
+  }, { times: 1 });
+
+  await f.reload();
+  await f.tools(recordId!);
+  const snapshot = await f.state('writer');
+  assert.deepEqual([snapshot.session.state, snapshot.nativeCommands?.dynamicCommands], ['running', [command]]);
+  assert.deepEqual(await item.readPendingTurns(), [active]);
+});
+
+test('hot replacement preserves patrol scope and resumes chat and recovery once', async t => {
+  const f = await fixture(t, { watch: { autonomousGroupControl: true, autoStart: true }, recover: {} }), secretaryId = 'watch';
+  await f.workspace('other'); await f.bind(secretaryId, 'main', 'other');
+  const { session: { sessionId, recordId } } = await f.start(secretaryId); Object.assign(f.live.get(sessionId!)!, { status: { ...idle, state: 'running', metrics: { contextPercent: 52 } }, listedStatus: idle });
+  const pending = join(f.dir, 'items', secretaryId, 'pending-turns.json');
+  await writeJsonAtomic(pending, [{ messageId: 'patrol', prompt: 'Inspect', sent: true,
+    escalation: { workspaceId: 'main', groupName: 'Project', escalatedId: 'cycle', escalateMinutes: 10 } }]);
+  const adopt = SecretaryTurns.prototype.adopt;
+  t.mock.method(SecretaryTurns.prototype, 'adopt', function (this: SecretaryTurns, ...args: Parameters<typeof adopt>) {
+    f.emit(sessionId, { type: 'metrics', metrics: { contextPercent: 91 } });
+    return adopt.apply(this, args);
+  }, { times: 1 });
+  await f.secretary(secretaryId, 'chat.send', { text: 'Queued private message' }); await f.reload(true);
+  await assert.rejects(f.tool(recordId!, 'propose_create_group', { workspaceId: 'other' }), forbidden);
+  await assert.rejects(f.tool(recordId!, 'search_member_context', { workspaceId: 'other', query: 'note' }), forbidden);
+  await f.tool(recordId!, 'read_group_context', { workspaceId: 'main' }); assert.equal(f.called('harness.send').length, 0);
+  f.emit(sessionId!, { type: 'text-delta', messageId: 'patrol', delta: 'Working' });
+  const changes = t.mock.method(SecretarySlot.prototype, 'changed');
+  f.emit(sessionId, { type: 'metrics', metrics: { tokensPerSec: 41 } });
+  const latest = await f.state(secretaryId);
+  const older = await f.secretary<Awaited<ReturnType<Secretary['getPage']>>>(secretaryId, 'get', { beforeSeq: 1 });
+  assert.deepEqual([latest.liveTurn?.messageId, Object.hasOwn(older, 'liveTurn')], ['patrol', false]);
+  assert.deepEqual([latest.session.metrics?.contextPercent, latest.session.metrics?.tokensPerSec, changes.mock.callCount()], [91, 41, 0]);
+  Object.assign(f.live.get(sessionId!)!, { status: { ...idle, metrics: { tokensPerSec: 45.5, speedBasis: 'turn' } } });
+  f.emit(sessionId, { type: 'turn-failed', messageId: 'failed-turn', error: 'Fixture failure' });
+  const failed = (await f.state(secretaryId)).session.metrics;
+  const completed = { type: 'turn-completed', result: { messageId: 'patrol', nativeSessionId: 'thread', accepted: true, complete: true, text: 'Patrol reply' } };
+  for (const event of [{ type: 'metrics', metrics: { tokensPerSec: 41 } }, completed, completed]) f.emit(sessionId, event);
+  await until(async () => f.called('harness.send').length === 1 && !(await f.state(secretaryId)).session.busy);
+  assert.deepEqual([failed?.contextPercent, failed?.tokensPerSec, f.called('harness.send').map(params => params.text)], [91, undefined, ['Queued private message']]);
+  const [{ chat, session }] = await Promise.all([f.state(secretaryId), assert.rejects(stat(pending), { code: 'ENOENT' })]);
+  assert.deepEqual([chat.filter(row => row.text === 'Patrol reply').length, session.metrics?.contextPercent, session.metrics?.tokensPerSec], [1, 91, undefined]);
+  f.calls.length = 0; await f.bind('recover', 'main');
+  const record = (await f.start('recover')).session.recordId!, note = { handoffNote: 'Recover handoff', resumeWorkspaces: ['main'], restartNow: true };
+  await assert.rejects(f.tool(record, 'prepare_restart', note), { code: 'FORBIDDEN', details: { code: 'CHIEF_SECRETARY_REQUIRED', action: 'prepare_restart' } });
+  await assert.rejects(f.tool(record, 'prepare_restart', { ...note, resumeWorkspaces: ['other'], restartNow: false }),
+    { code: 'FORBIDDEN', details: { code: 'CHIEF_SECRETARY_REQUIRED', action: 'prepare_restart' } });
+  await f.secretary('recover', 'setChief');
+  const progress = { workspaceId: 'main', progress: { title: 'Planned progress', status: 'in_progress' } };
+  const member = { workspaceId: 'main', memberId: 'lead', action: 'start' };
+  const requestRestart = () => f.tool<{ requiresApproval: boolean }>(record, 'prepare_restart', note);
+  assert.deepEqual([(await requestRestart()).requiresApproval, (await f.state('recover')).approvalMode], [true, 'manual']);
+  for (const [name, args] of [['propose_group_message', { workspaceId: 'main', text: 'Draft' }], ['propose_progress_update', progress]] as const)
+    assert.equal((await f.tool<{ approval: SecretaryApproval }>(record, name, args)).approval.status, 'pending');
+  await assert.rejects(f.tool(record, 'manage_group_member', member), forbidden);
+  await f.reload(); await f.tools(record); assert.equal(f.called('harness.send').length, 0);
+  f.live.clear();
+  await f.reload(); await until(async () => (await f.state('watch')).session.state === 'idle' && f.called('harness.send').length === 1);
+  assert.match(String(f.called('harness.send')[0].text), /Recover handoff/);
+  const absentRecovery = () => assert.rejects(stat(join(f.dir, 'items', 'recover', 'recovery.json')), { code: 'ENOENT' });
+  await absentRecovery();
+  await f.reload(); await f.tools(record); assert.equal(f.called('harness.send').length, 1);
+  const approvals = () => readFile(join(f.dir, 'items', 'recover', 'approvals.json'), 'utf8'), queued = await approvals();
+  const routine = await f.secretary('recover', 'configure', { approvalMode: 'auto-routine', autonomousGroupControl: true });
+  assert.deepEqual([routine.config.approvalMode, routine.config.autonomousGroupControl], ['auto-routine', false]);
+  assert.equal((await f.tool<{ sent: boolean }>(record, 'propose_group_message', { workspaceId: 'main', text: 'Send' })).sent, true);
+  assert.equal((await f.tool<{ progress: { title: string } }>(record, 'propose_progress_update', progress)).progress.title, 'Planned progress');
+  for (const action of ['start', 'stop']) await assert.rejects(f.tool(record, 'manage_group_member', { ...member, action }), forbidden);
+  assert.deepEqual([(await requestRestart()).requiresApproval, f.called('app.restart').length, await approvals()], [true, 0, queued]);
+  const all = await f.secretary('recover', 'configure', { autonomousGroupControl: true });
+  assert.deepEqual([all.config.approvalMode, all.config.autonomousGroupControl, await approvals()], ['auto-all', true, queued]);
+  assert.deepEqual(await f.tool(record, 'prepare_restart', note), { saved: true, restarted: true }); assert.equal(f.called('app.restart').length, 1);
+  await rm(join(dirname(f.dir), 'identities', 'worker.json'));
+  assert.equal((await f.secretary('recover', 'configure', { approvalMode: 'manual' })).config.approvalMode, 'manual');
+  const { approval } = await f.tool<{ approval: SecretaryApproval }>(record, 'propose_progress_update', { ...progress, progress: { title: 'Needs approval' } });
+  assert.deepEqual([approval.status, (await readProgress(f.root)).progress?.title], ['pending', 'Planned progress']);
+  await f.secretary('recover', 'configure', { identity: 'replacement' }); await absentRecovery();
+});
+test('secretary group approvals persist inherited, overridden and cleared avatars', async t => {
+  const f = await fixture(t, { writer: { approvalMode: 'manual' } });
+  const recordId = (await f.start('writer')).session.recordId!;
+  const local = 'avatar://template.png', remote = 'https://example.invalid/team.webp', templateId = 'avatar-template';
+  await f.rpc('templates.save', { id: templateId, group: { ...group, avatar: local } });
+  const propose = (workspaceId: string, avatar?: string | null) =>
+    f.tool<{ approval: SecretaryApproval }>(recordId, 'propose_create_group', {
+      workspaceId, templateId, startMode: 'none', ...(avatar === undefined ? {} : { group: { avatar } }),
+    });
+
+  await f.workspace('invalid', { grouped: false });
+  await assert.rejects(propose('invalid', 'http://example.invalid/team.png'), { code: 'INVALID_ARGUMENT' });
+  const drafts = [];
+  for (const [workspaceId, avatar, expected] of [
+    ['inherit', undefined, local], ['replace', remote, remote], ['clear-empty', '', undefined], ['clear-null', null, undefined],
+  ] as const) {
+    await f.workspace(workspaceId, { grouped: false });
+    const { approval } = await propose(workspaceId, avatar);
+    drafts.push({ workspaceId, id: approval.id, expected });
+  }
+  await f.reload();
+  for (const { workspaceId, id, expected } of drafts) {
+    const { approval } = await f.secretary<{ approval: SecretaryApproval }>('writer', 'approvals.approve', { id });
+    assert.equal(approval.status, 'approved');
+    const { group } = await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId });
+    assert.equal(group.avatar, expected, workspaceId);
+  }
+});
+
+test('secretary group actions forward avatar writes and clears', async t => {
+  const f = await fixture(t, { writer: { approvalMode: 'auto-all' } }), workspaceId = 'action-team';
+  await f.workspace(workspaceId, { grouped: false });
+  const recordId = (await f.start('writer')).session.recordId!;
+  for (const [action, avatar] of [
+    ['groups.create', 'avatar://created.png'], ['groups.update', 'https://example.invalid/updated.webp'], ['groups.update', null],
+  ] as const) {
+    const result = await f.tool<{ applied: boolean }>(recordId, 'invoke_hikoo_action', {
+      action, params: { workspaceId, group: { ...group, avatar } },
+    });
+    assert.equal(result.applied, true);
+    const saved = await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId });
+    assert.equal(saved.group.avatar, avatar ?? undefined);
+  }
+});
+
+test('H-5 discovers setup resources and executes create and team approvals', { timeout: 5000 }, async t => {
+  const push = t.mock.method(ChannelBridge.prototype, 'onSecretaryMessage', () => {}), lastPush = () => push.mock.calls.at(-1)?.arguments[1] ?? '';
+  const f = await fixture(t, { chief: {}, h5: {} }), secretaryId = 'h5';
+  await f.workspace('free', { grouped: false });
+  const recordId = (await f.start(secretaryId)).session.recordId!, tool = <T>(name: string, args?: Document) => f.tool<T>(recordId, name, args);
+  await f.secretary(secretaryId, 'configure', { approvalMode: 'auto-routine' });
+  const fallback = { mode: 'prompt', maxWaitHours: 12 }, fallbackIdentities = ['replacement'];
+  const display = { overrideName: '架构{identity}', overrideAvatar: 'avatar://review.png',
+    fallbackIdentityHints: { replacement: { name: '备用', model: 'backup-model' } } };
+  await f.rpc('groups.update', { workspaceId: 'main', group: {
+    ...group, fallback, members: group.members.map(member => ({ ...member, fallbackIdentities, ...display })),
+  } });
+  const { id: templateId } = await f.rpc<{ id: string }>('templates.extract', {
+    workspaceId: 'main', name: 'Extracted', description: 'Portable', userTags: [' 研发 ', '研发', '审校'], });
+  const { workspaces, templates: saved, identities } = await tool<Record<'workspaces' | 'templates' | 'identities', { id: string }[]>>('list_setup_resources');
+  assert.deepEqual([workspaces, saved, identities].map(rows => rows.map(row => row.id)), [['free'], [templateId], ['worker', 'test-cli']]);
+  assert.deepEqual(f.called('identities.list').at(-1), { includeDefault: true });
+  const draftInput = { workspaceId: 'free', templateId, initialTask: { title: 'First task' }, startMode: 'none' };
+  const { approval: draft } = await tool<{ approval: SecretaryApproval }>('propose_create_group', draftInput); assert.equal(draft.status, 'pending');
+  await f.reload();
+  const pending = (await f.state(secretaryId)).approvals.find(approval => approval.id === draft.id);
+  assert.deepEqual(pending?.createGroup?.group.members[0].fallbackIdentityHints, display.fallbackIdentityHints);
+  assert.equal((await f.rpc<{ secretaries: SecretarySummary[] }>('secretary.list')).secretaries.find(row => row.id === secretaryId)?.pendingApprovals, 1);
+  await f.rpc('templates.save', { id: templateId, group: { ...group, name: 'Changed' } });
+  const { templates } = await f.rpc<{ templates: { userTags: string[]; source: string }[] }>('templates.list');
+  assert.deepEqual([templates[0].userTags, templates[0].source], [['研发', '审校'], 'local']);
+  for (const userTags of [['长'.repeat(41)], Array.from({ length: 33 }, (_, i) => String(i))])
+    await assert.rejects(f.rpc('templates.save', { group, userTags }), { code: 'INVALID_ARGUMENT' });
+  const { approval: created } = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id: draft.id });
+  assert.deepEqual([created.status, created.result?.workspaceId, created.result?.initialTaskId, created.result?.startedMembers], ['approved', 'free', 'step-1', []]);
+  const createdGroup = (await f.rpc<{ group: { name: string; fallback: unknown; members: ({ fallbackIdentities?: string[] } & typeof display)[] } }>(
+    'groups.get', { workspaceId: 'free' })).group;
+  const { overrideName, overrideAvatar, fallbackIdentityHints } = createdGroup.members[0];
+  assert.deepEqual([createdGroup.name, createdGroup.fallback, createdGroup.members[0].fallbackIdentities, { overrideName, overrideAvatar, fallbackIdentityHints }],
+    ['Extracted', fallback, fallbackIdentities, display]);
+  const propose = (workspaceId: string) => f.tool<{ approval: SecretaryApproval }>('lead', 'propose_team_plan', { reason: '补充成员',
+    members: [{ id: 'helper', name: 'Helper', harness: 'test-cli', role: 'Review', worktrees: [{ repoId: 'repo', branch: 'review' }], start: false }],
+  }, groupCaller(workspaceId));
+  await assert.rejects(propose('main'), { details: { code: 'SECRETARY_NOT_BOUND' } });
+  const { approval: { id: proposalId } } = await propose('free');
+  const decide = (id: string, approve: boolean) => tool<{ approval: SecretaryApproval }>('decide_team_proposal',
+    { workspaceId: 'free', proposalId: id, approve, note: 'Confirmed' });
+  const checkUserOnly = () => Promise.all([true, false].map(approve => assert.rejects(decide(proposalId, approve), forbidden)));
+  const proposal = (await f.state(secretaryId)).chat.find(row => row.kind === 'team-plan' && row.text.includes(proposalId)); assert.equal(proposal?.role, 'system');
+  assert.deepEqual(proposal?.teamProposal, { workspaceId: 'free', groupName: 'Extracted', proposalId, proposedByName: 'Lead', memberCount: 1, userOnly: true });
+  assert.doesNotMatch(proposal!.text, /[（(]free[)）]/u); assert.match(lastPush(), /^\[需您处理 · 待您审批\].*理由：补充成员。请在 Hikoo 中确认处理。$/u);
+  await checkUserOnly(); await f.secretary(secretaryId, 'configure', { approvalMode: 'auto-all' });
+  await checkUserOnly(); assert.equal((await f.state(secretaryId)).approvals.find(row => row.id === proposalId)?.userOnly, true);
+  const approvalsFile = join(f.dir, 'items', secretaryId, 'approvals.json');
+  const stored = JSON.parse(await readFile(approvalsFile, 'utf8')) as SecretaryApproval[];
+  await writeJsonAtomic(approvalsFile, stored.map(row => row.id === proposalId ? { ...row, userOnly: undefined } : row)); await checkUserOnly();
+  const automatic = (await propose('free')).approval; assert.match(lastPush(), /^\[抄送 · 发给秘书\] 「Extracted」收到 1 人组队方案（理由：补充成员）。秘书正在审核处理/u);
+  assert.deepEqual((await decide(automatic.id, true)).approval.result?.addedMembers, ['helper']);
+  await tool('escalate_to_user', { workspaceId: 'free', summary: '仍待确认。。' }); assert.equal(lastPush(), '[需您关注 · 超时空闲提醒] 「Extracted」：仍待确认。请在 Hikoo 中确认处理。');
+  assert.equal(f.calls.some(call => call.method === 'branches.create' || call.method === 'worktrees.create'), false);
+});
+
+test('secretary persists async-reply idempotently, forwards to channels, updates metrics, and leaves pending queue untouched', async t => {
+  const push = t.mock.method(ChannelBridge.prototype, 'onSecretaryMessage', () => {});
+  const f = await fixture(t, { writer: {} }), call = Members.prototype.call;
+  const pendingSend = deferred<{ accepted: true; complete: true; text: string }>();
+  let holdNextSend = false, sendEntered = false;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method === 'harness.send' && holdNextSend) {
+      holdNextSend = false;
+      sendEntered = true;
+      return pendingSend.promise;
+    }
+    return call.call(this, method, params);
+  });
+  const started = await f.start('writer');
+  const sessionId = started.session.sessionId!;
+  const asyncEvent = {
+    type: 'async-reply' as const,
+    replyId: 'ag-async:conv-1:100',
+    text: 'Background task conclusion',
+    servedModel: 'gemini-3',
+    metrics: { model: 'gemini-3', contextUsedTokens: 4200, contextWindowTokens: 1_000_000, contextPercent: 0 },
+  };
+  f.emit(sessionId, asyncEvent);
+  f.emit(sessionId, asyncEvent);
+  await until(async () => (await f.state('writer')).chat.some(row => row.asyncReplyId === asyncEvent.replyId));
+  const afterFirst = await f.state('writer');
+  const asyncRows = afterFirst.chat.filter(row => row.asyncReplyId === asyncEvent.replyId);
+  assert.equal(asyncRows.length, 1);
+  assert.deepEqual([asyncRows[0].role, asyncRows[0].kind, asyncRows[0].text], ['secretary', 'chat', 'Background task conclusion']);
+  assert.equal(afterFirst.session.metrics?.contextUsedTokens, 4200);
+  assert.deepEqual(push.mock.calls.map(c => c.arguments.slice(0, 3)), [['writer', 'Background task conclusion', undefined]]);
+  const summary = await writerSummary(f);
+  assert.deepEqual([summary.lastCompletedSeq, summary.lastCompletedAt], [asyncRows[0].seq, asyncRows[0].ts]);
+
+  // Reload clears in-memory dedup cache; disk check must still deduplicate the same replyId.
+  await f.reload();
+  await until(async () => (await f.state('writer')).session.sessionId === sessionId);
+  const reloadedSessionId = (await f.state('writer')).session.sessionId!;
+  assert.equal(reloadedSessionId, sessionId);
+  f.emit(reloadedSessionId, asyncEvent);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal((await f.state('writer')).chat.filter(row => row.asyncReplyId === asyncEvent.replyId).length, 1);
+  assert.equal(push.mock.callCount(), 1);
+
+  // An async-reply arriving while a regular turn is pending must not disturb pending-turns.json or the running turn.
+  holdNextSend = true;
+  const pendingFile = join(f.dir, 'items', 'writer', 'pending-turns.json');
+  await f.secretary('writer', 'chat.send', { text: 'Regular question' });
+  await until(() => sendEntered);
+  f.emit(reloadedSessionId, { type: 'async-reply', replyId: 'ag-async:conv-1:250', text: 'Second background update' });
+  await until(async () => (await f.state('writer')).chat.some(row => row.asyncReplyId === 'ag-async:conv-1:250'));
+  const pendingTurns = JSON.parse(await readFile(pendingFile, 'utf8')) as PersistedTurn[];
+  assert.equal(pendingTurns.length, 1);
+  assert.equal(pendingTurns[0].sent, true);
+  assert.equal(push.mock.callCount(), 2);
+
+  pendingSend.resolve({ accepted: true, complete: true, text: 'Regular reply' });
+  await until(async () => (await f.state('writer')).chat.some(row => row.text === 'Regular reply'));
+  await assert.rejects(stat(pendingFile), { code: 'ENOENT' });
+  assert.equal(push.mock.callCount(), 3);
+});
+
+test('secretary {identity} display name resolves dynamically in list while keeping stored template intact', async t => {
+  assert.equal(secretaryDisplayName({ id: 'neko-sec', name: '秘书{identity}', identity: 'neko' }, '猫猫'), '秘书猫猫');
+  assert.equal(secretaryDisplayName({ id: 'neko-sec', name: '秘书{identity}', identity: 'neko' }, undefined), '秘书');
+  assert.equal(secretaryDisplayName({ id: 'neko-sec', name: '{identity}', identity: 'neko' }, undefined), 'neko');
+  assert.equal(secretaryDisplayName({ id: 'chief', name: '管理秘书', identity: 'neko' }, '猫猫'), '管理秘书');
+
+  const f = await fixture(t, { writer: { name: '秘书{identity}' } });
+  const summary = await writerSummary(f);
+  assert.equal(summary.name, '秘书Worker');
+  const detail = await f.state('writer');
+  assert.equal(detail.config.name, '秘书{identity}');
+});

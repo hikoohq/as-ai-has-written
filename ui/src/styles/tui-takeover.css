@@ -1,0 +1,148 @@
+/* TUI Human Takeover UI indicators for as-ai-has-written (HEX_COUNT = 0).
+   Imported via ui/src/styles.css top @import block in Phase 2. */
+
+.written-tui-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--sp-seal) 38%, var(--sp-line));
+  border-radius: 99px;
+  background: var(--sp-seal-soft);
+  color: var(--sp-seal);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.written-tui-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sp-seal);
+}
+
+/* Full-height in-place native TUI takeover container */
+.written-inline-tui-host {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--sp-paper-raised);
+}
+
+.written-inline-tui-host > .sp-embed-term {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+}
+
+/* Collapsible supplement card displaying native TUI history on exit */
+.written-tui-history-card {
+  margin: 10px 14px 12px;
+  border: 1px solid color-mix(in srgb, var(--sp-gold) 40%, var(--sp-line));
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper-raised);
+  overflow: hidden;
+}
+
+.written-tui-history-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 12px;
+  background: var(--sp-pane-tint);
+  color: var(--sp-ink);
+  font-size: var(--sp-text-data-small);
+  cursor: pointer;
+  list-style: none;
+}
+
+.written-tui-history-summary::-webkit-details-marker {
+  display: none;
+}
+
+.written-tui-history-title {
+  font-weight: 600;
+  color: var(--sp-ink);
+}
+
+.written-tui-history-meta {
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.written-tui-history-body {
+  padding: 10px 12px;
+  border-top: 1px solid var(--sp-line);
+  max-height: 360px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Relay isolated command / handoff receipt bar (outside events.jsonl) */
+.relay-command-receipt {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 7px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--sp-gold) 42%, var(--sp-line));
+  background: var(--sp-pane-tint);
+  color: var(--sp-ink);
+  font-size: var(--sp-text-data-small);
+}
+
+.relay-command-receipt.is-error {
+  border-bottom-color: color-mix(in srgb, var(--sp-tone-error) 42%, var(--sp-line));
+  background: var(--sp-tone-error-soft);
+}
+
+.relay-command-receipt-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.relay-command-receipt-badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--sp-tag-bg);
+  color: var(--sp-tag-ink);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.relay-command-receipt.is-error .relay-command-receipt-badge {
+  background: color-mix(in srgb, var(--sp-tone-error) 18%, var(--sp-paper-raised));
+  color: var(--sp-tone-error);
+}
+
+.relay-command-receipt-cmd {
+  font-family: var(--sp-font-mono);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  color: var(--sp-ink);
+}
+
+.relay-command-receipt-text {
+  color: var(--sp-ink-2);
+  overflow-wrap: anywhere;
+}

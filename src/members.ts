@@ -1,0 +1,1328 @@
+import { randomUUID } from 'node:crypto';
+import { relative, resolve, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { busy, failedPrecondition, forbidden, HARNESS_STEER_REASONS, HOST_MCP_BY_SCOPE, invalidArgument, isValidQuotaBucket, isVortexError, notFound, notSupported, supportsTuiLaunch, supportsTuiResume, VortexError, type HarnessCapabilities, type HarnessOpenDesktopResult, type HarnessRecoverResult, type HarnessRecoveryAction, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessSteerResult, type HarnessTargetKind, type HarnessTurnEvent, type HarnessTurnResult, type PluginHostBridge, type PluginLogger, type QuotaScopeRef, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
+import { parseSessionRoute, readCatalog, readResource, readSessionIndex, resolveIdentity, resolveSessionRoute, sameSessionRoute, type Catalog, type Document, type Group, type GroupMember, type Harness, type Identity, type SessionRecord } from '@hikoo-core/ai-scroll-spec';
+import { SerialQueue } from '@hikoo-core/ai-tide-core';
+import { GroupStore, id, requireLeadFullControl, sessionRotationSettings, type Project, type ProjectGroup, type ProjectGroupMember } from './store.js';
+import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRoot, loginTerminal, memberDisplayName, memberRef, memberTools, normalizePromptForResume, resolveMemberIdentityName, ROTATION_CONTEXT_HEADER, route, teamPrompt, type Message } from './rules.js';
+import { readProgress } from './progress.js';
+import { memberFallbackStatus, unavailableFallbackBindings } from './fallback.js';
+import type { MemberRestartInput } from './contract.js';
+import { deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
+import type { LiveTurnTracker } from './live-turns.js';
+import { bucketedTargetsFromAdapters, quotaScopeForRoute, quotaScopeOf, type GatewayQuota } from './quota.js';
+import { remoteTui, TuiTakeover, waitForHeadlessIdle, type TuiTakeoverStatus } from './tui-takeover.js';
+import type { PrivateCommandMode } from './native-command-policy.js';
+import { plainCommandText, PrivateCommands, privateSendCommand } from './private-commands.js';
+import { buildRotationContext, handoffPrompt, privateHandoffSummary, type CancelHandoff } from './session-rotation.js';
+import { listWorkspaceWorktrees } from './worktree-fallback.js';
+import { WorkspaceServices } from './workspace-services.js';
+interface Opened extends SessionSummary { recordId: string; quotaScope?: QuotaScopeRef; gatewayId?: string; warnings: { code: string }[] }
+export interface SessionSummary { id: string; targetId: string; nativeSessionId: string; status: HarnessSessionStatus }
+interface AdapterSummary { targetId: string; displayName?: string; kind?: HarnessTargetKind; capabilities?: HarnessCapabilities; loginSharing?: string }
+interface MemberWorktree { repoId: string; branch: string; path: string; relativePath: string }
+type MemberWorktrees = Record<string, MemberWorktree[]>;
+interface StopOptions { disabledOrRemovedOnly?: boolean; removeBy?: string; quotaFallback?: boolean }
+type TakeoverTarget = { workspaceId: string; memberId: string; title: string; record: SessionRecord; live?: Opened; capabilities?: HarnessCapabilities };
+type TakeoverDelivery = { busy(key: string): boolean; rotating?(workspaceId: string, memberId: string): boolean;
+  fallbackBeforeStart?(workspaceId: string, memberId: string): Promise<boolean | void> | undefined; kick(workspaceId: string, memberId: string): void };
+interface SessionProblem { state: 'exited' | 'error'; reason?: string; warnings?: { code: string }[] }
+export interface DirectFailure { messageId: string; error: string; ts: string; outcome?: DeliveryOutcome }
+interface MemberLiveStatus {
+  session?: Opened;
+  warnings: Opened['warnings'];
+  status: { state: HarnessSessionStatus['state'] | 'stopped'; nativeSessionId?: string | null; reason?: string };
+}
+type MemberState = MemberLiveStatus['status']['state'];
+type GroupSessionSummary = { runningCount: number; onlineCount: number; errorCount: number; activeSince?: string };
+type MemberSessionEvent = HarnessTurnEvent | { type: 'turn-cancelled'; messageId?: string };
+const isRunning = (state?: MemberState) => state === 'starting' || state === 'running';
+export const isOnline = (state?: MemberState) => isRunning(state) || state === 'idle';
+const worktreesUnavailable = '暂时无法读取';
+const tuiUnsupported = 'This member Harness does not support TUI takeover.';
+const directFailureFallback = '成员未能接收该条直发消息。';
+const problemReason = (error: unknown) => (error instanceof Error ? error.message : String(error)).trim() || undefined;
+const problemCode = (error: unknown) => {
+  const code = (error as { details?: { code?: unknown } } | null | undefined)?.details?.code;
+  return typeof code === 'string' && code ? code : undefined;
+};
+const unrecoverableResumeCodes = new Set(['RECORD_NOT_FOUND', 'SESSION_ROUTE_CHANGED', 'LOCATION_REMOVED', 'NATIVE_MODE_CHANGED']);
+const binding = (record: SessionRecord) => record['x-vortex'] as {
+  extra?: { systemPrompt?: string }; ownerPluginId?: string; route?: unknown; resolvedTools?: unknown; cwd?: string;
+  quotaBucket?: unknown;
+} | undefined;
+const quotaBinding = (quotaScope?: QuotaScopeRef) => ({
+  quotaScope, gatewayId: quotaScope?.scope === 'gateway' ? quotaScope.id : undefined,
+});
+function recordQuotaBinding(record: SessionRecord, quotaScope?: QuotaScopeRef) {
+  const { route, quotaBucket } = binding(record) ?? {};
+  return quotaBinding(quotaScope ?? quotaScopeForRoute(parseSessionRoute(route), record.harnessId,
+    isValidQuotaBucket(quotaBucket) ? quotaBucket : undefined));
+}
+function resolvedBinding(member: GroupMember, catalog: Catalog) {
+  const { identity, harness } = resolveIdentity(catalog.resources, memberRef(member), {}, true);
+  return { identity: member.identity, harness: member.harness, harnessId: harness?.id, targetId: harness?.targetId, route: resolveSessionRoute(identity) };
+}
+type MemberBinding = ReturnType<typeof resolvedBinding>;
+function matchesBinding(record: SessionRecord, current: MemberBinding) {
+  return record.identity === current.identity && record.harness === current.harness &&
+    record.harnessId === current.harnessId && record.targetId === current.targetId &&
+    sameSessionRoute(binding(record)?.route ?? { mode: 'native' }, current.route);
+}
+const memberPrompt = (identityPrompt: string, group: Group, memberId: string, worktrees?: string, identityName?: string, sandboxEnabled = false) =>
+  [identityPrompt, teamPrompt(group, memberId, worktrees, identityName, sandboxEnabled)].filter(Boolean).join('\n\n');
+const requireMember = (group: ProjectGroup, memberId: string): ProjectGroupMember => {
+  const member = group.members.find(m => m.id === memberId);
+  if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+  return member;
+};
+const requireEnabledMember = (group: ProjectGroup, memberId: string): ProjectGroupMember => {
+  const member = requireMember(group, memberId);
+  if (member.disabled === true) {
+    throw failedPrecondition('Member is disabled. Re-enable this member before starting.', { code: 'MEMBER_DISABLED', memberId });
+  }
+  return member;
+};
+const requireLead = (group: Group, callerId: string, targetId: string) => {
+  if (callerId !== group.leadMemberId) throw forbidden('Only the group lead can manage members.');
+  if (callerId === targetId) throw invalidArgument('The group lead cannot manage its own session with this tool.');
+};
+
+export function mergeSessionMetrics(prev: HarnessSessionMetrics | undefined, patch: HarnessSessionMetrics | undefined) {
+  if (!patch) return prev;
+  const previous = patch.model && prev?.model && patch.model !== prev.model ? undefined : prev;
+  const used = patch.contextUsedTokens ?? previous?.contextUsedTokens;
+  const window = patch.contextWindowTokens ?? previous?.contextWindowTokens;
+  return {
+    model: patch.model ?? prev?.model,
+    tokensPerSec: patch.tokensPerSec ?? previous?.tokensPerSec,
+    speedBasis: patch.tokensPerSec !== undefined ? patch.speedBasis : previous?.speedBasis,
+    contextUsedTokens: used,
+    contextWindowTokens: window,
+    contextPercent: used !== undefined && window !== undefined && Number.isInteger(window) && window > 0
+      ? Math.round(Math.min(1, used / window) * 100)
+      : patch.contextPercent ?? previous?.contextPercent,
+    updatedAt: patch.updatedAt ?? prev?.updatedAt,
+  };
+}
+
+export function stripSessionSpeed(metrics: HarnessSessionMetrics | undefined): HarnessSessionMetrics | undefined {
+  if (!metrics) return;
+  const { tokensPerSec: _speed, speedBasis: _basis, ...context } = metrics;
+  if (context.contextPercent !== undefined || context.contextUsedTokens !== undefined || context.contextWindowTokens !== undefined) return context;
+}
+
+export class Members {
+  readonly privateCommands = new PrivateCommands(this);
+  private readonly sessions = new Map<string, Opened>();
+  private readonly liveBindings = new WeakMap<Opened, MemberBinding>();
+  private readonly memberMetrics = new Map<string, HarnessSessionMetrics>();
+  private readonly sessionVersions = new Map<string, number>();
+  private readonly sessionOwners = new Map<string, string>();
+  private readonly closedSessions = new Set<string>();
+  private readonly nonMemberSessions = new Set<string>();
+  private readonly problems = new Map<string, SessionProblem>();
+  private readonly deliveryErrors = new Map<string, { sessionId: string; reason: string; hard: boolean; recoverableOnMcp?: boolean; attemptId?: string }>();
+  private readonly activeSince = new Map<string, string>();
+  private readonly directFailures = new Map<string, DirectFailure[]>();
+  private readonly intentionalCloses = new Set<string>();
+  private readonly lifecycle = new Map<string, { queue: SerialQueue; pending: number }>();
+  private readonly starting = new Map<string, number>();
+  private readonly bindingChanges = new Map<string, 'changing' | 'retry'>();
+  private readonly worktrees = new Map<string, { root: string; result: Promise<MemberWorktrees | null>; expiresAt: number }>();
+  private readonly cancelHandoffs = new Map<string, Set<CancelHandoff>>();
+  private disposed = false;
+  private readonly tui: TuiTakeover<Document>;
+  private readonly takeoverTargets = new Map<string, TakeoverTarget>();
+  readonly workspaceServices: WorkspaceServices;
+  constructor(readonly store: GroupStore, readonly host: PluginHostBridge, readonly pluginId: string,
+    private readonly liveTurns?: LiveTurnTracker, private readonly quota?: GatewayQuota,
+    private readonly onDirectFailure?: (failure: DirectFailure & { workspaceId: string; memberId: string }) => void,
+    private readonly takeoverDelivery?: TakeoverDelivery, logger: Pick<PluginLogger, 'warn'> = console) {
+    this.workspaceServices = new WorkspaceServices(host, logger);
+    const remote = remoteTui(host);
+    const target = (key: string) => this.takeoverTargets.get(key)!;
+    const changed = (key: string) => this.store.changed(target(key).workspaceId);
+    this.tui = new TuiTakeover<Document>({
+      isRunning: key => this.tuiRunning(key),
+      interruptAndWait: async key => {
+        const { workspaceId, memberId, live } = target(key);
+        if (live) await this.interrupt({ workspaceId, memberId });
+        await waitForHeadlessIdle(() => this.tuiRunning(key));
+      },
+      canAttach: key => {
+        const { capabilities, live } = target(key);
+        return remote.requireTakeover(capabilities, live?.id, tuiUnsupported);
+      },
+      stopHeadless: async key => {
+        const { live } = target(key);
+        if (live) await this.closeSession(live.id);
+        this.forgetSession(key);
+      },
+      prepare: (key, attach) => {
+        const { workspaceId, memberId, title, record, live } = target(key);
+        return remote.prepare({ workspaceId, memberId, title, recordId: record.id, ...(attach && { sessionId: live?.id }) }, attach);
+      },
+      openTerminal: remote.openTerminal, closeTerminal: remote.closeTerminal,
+      resumeHeadless: async (key, mode) => {
+        const { workspaceId, memberId, record, live } = target(key);
+        const { group } = await this.store.project(workspaceId);
+        requireEnabledMember(group, memberId);
+        if (mode === 'attach' && await remote.canAttach(live?.id)) return;
+        if (mode === 'attach' && live) await this.closeSession(live.id);
+        try { this.remember(workspaceId, memberId, await this.resume(workspaceId, memberId, record)); }
+        catch (error) { this.recordError(workspaceId, memberId, error); throw error; }
+      },
+      changed,
+      drainQueue: (key, stopped) => {
+        const { workspaceId, memberId } = target(key);
+        this.takeoverTargets.delete(key);
+        this.store.changed(workspaceId);
+        if (!stopped) this.takeoverDelivery?.kick(workspaceId, memberId);
+      },
+    });
+  }
+  call<T>(method: string, params: Document = {}) { return this.host.callCapability<T>('harness.runtime', method, params); }
+  key(workspaceId: string, memberId: string) { return workspaceId + '/' + memberId; }
+  ownerOf(sessionId: string): { workspaceId: string; memberId: string } | undefined {
+    const key = this.sessionOwners.get(sessionId);
+    if (!key) return undefined;
+    const slash = key.indexOf('/');
+    return slash > 0 ? { workspaceId: key.slice(0, slash), memberId: key.slice(slash + 1) } : undefined;
+  }
+  isChanging(workspaceId: string, memberId: string) {
+    const key = this.key(workspaceId, memberId);
+    return this.lifecycle.has(key) || this.bindingChanges.has(key);
+  }
+  isStarting(workspaceId: string, memberId: string) {
+    return this.starting.has(this.key(workspaceId, memberId));
+  }
+  private beginStarting(workspaceId: string, memberId: string) {
+    const key = this.key(workspaceId, memberId);
+    const count = this.starting.get(key) ?? 0;
+    this.starting.set(key, count + 1);
+    if (!count) this.store.changed(workspaceId);
+    return () => {
+      const remaining = this.starting.get(key)! - 1;
+      if (remaining > 0) {
+        this.starting.set(key, remaining);
+      } else {
+        this.starting.delete(key);
+        this.store.changed(workspaceId);
+      }
+    };
+  }
+  currentSessionId(workspaceId: string, memberId: string, recordId?: string) {
+    const session = this.sessions.get(this.key(workspaceId, memberId));
+    if (session && !this.closedSessions.has(session.id) && (recordId === undefined || session.recordId === recordId)) return session.id;
+  }
+  isCurrentSession(workspaceId: string, memberId: string, sessionId: string, recordId?: string) {
+    return this.currentSessionId(workspaceId, memberId, recordId) === sessionId;
+  }
+  canDispatchTo(workspaceId: string, memberId: string, sessionId: string) {
+    const failure = this.deliveryErrors.get(this.key(workspaceId, memberId));
+    return !this.isChanging(workspaceId, memberId) && this.isCurrentSession(workspaceId, memberId, sessionId)
+      && !(failure?.sessionId === sessionId && failure.hard);
+  }
+  isInTui(workspaceId: string, memberId: string) { return this.tui.isInTui(this.key(workspaceId, memberId)); }
+  tuiStatus(workspaceId: string, memberId: string): TuiTakeoverStatus | undefined {
+    const key = this.key(workspaceId, memberId), status = this.tui.status(key);
+    if (status) return { ...status, recordId: this.takeoverTargets.get(key)!.record.id };
+  }
+  adapters() { return this.call<AdapterSummary[]>('harness.listAdapters'); }
+
+  async adapterCapabilities(targetId?: string) {
+    return targetId === undefined ? undefined : (await this.adapters()).find(row => row.targetId === targetId)?.capabilities;
+  }
+
+  async requireInteractiveHarness(targetId: string | undefined, adapters?: readonly AdapterSummary[]) {
+    if (!targetId) return;
+    if ((adapters ?? await this.adapters()).some(row => row.targetId === targetId && row.capabilities?.dispatchOnly === true))
+      throw notSupported('此 Harness 仅支持群聊派发，请选择可等待回复的身份。', { code: 'DISPATCH_ONLY_UNSUPPORTED', targetId });
+  }
+
+  async requireInteractiveResource(resource: Identity | Harness) {
+    const harness = resource.kind === 'harness' ? resource : await readResource(this.store.home, 'harness', resource.harness);
+    if (harness.kind === 'harness') await this.requireInteractiveHarness(harness.targetId);
+    return resource;
+  }
+  listSessions() { return this.call<SessionSummary[]>('harness.listSessions'); }
+
+  captureVersions() { return new Map(this.sessionVersions); }
+
+  private bumpVersion(key: string) {
+    this.sessionVersions.set(key, (this.sessionVersions.get(key) ?? 0) + 1);
+  }
+
+  private versionChanged(key: string, snapshot?: ReadonlyMap<string, number>) {
+    return snapshot !== undefined && this.sessionVersions.get(key) !== snapshot.get(key);
+  }
+
+  private forgetSession(key: string) {
+    this.sessions.delete(key);
+    this.deliveryErrors.delete(key);
+    this.bumpVersion(key);
+  }
+
+  private rememberClosed(sessionId: string) {
+    this.nonMemberSessions.delete(sessionId);
+    this.closedSessions.add(sessionId);
+    if (this.closedSessions.size > 512) {
+      const oldest = this.closedSessions.values().next().value;
+      if (oldest) this.closedSessions.delete(oldest);
+    }
+  }
+
+  private trackSession(key: string, opened: Opened) {
+    this.nonMemberSessions.delete(opened.id);
+    this.deliveryErrors.delete(key);
+    this.sessions.set(key, opened);
+    this.bumpVersion(key);
+    this.sessionOwners.set(opened.id, key);
+    if (this.sessionOwners.size > 512) {
+      const activeIds = new Set([...this.sessions.values()].map(session => session.id));
+      for (const sid of this.sessionOwners.keys()) {
+        if (!activeIds.has(sid)) {
+          this.sessionOwners.delete(sid);
+          break;
+        }
+      }
+    }
+  }
+
+  private markIntentionalClose(sessionId: string) {
+    this.liveTurns?.clear(sessionId);
+    this.sessionOwners.delete(sessionId);
+    this.rememberClosed(sessionId);
+    this.intentionalCloses.add(sessionId);
+    if (this.intentionalCloses.size > 256) {
+      const oldest = this.intentionalCloses.values().next().value;
+      if (oldest) this.intentionalCloses.delete(oldest);
+    }
+  }
+
+  private async closeSession(sessionId: string, rollbackHandoff = false) {
+    this.intentionalCloses.add(sessionId);
+    if (this.intentionalCloses.size > 256) {
+      const oldest = this.intentionalCloses.values().next().value;
+      if (oldest) this.intentionalCloses.delete(oldest);
+    }
+    try {
+      await this.call('harness.closeSession', { sessionId, ...(rollbackHandoff && { rollbackHandoff }) });
+    } catch (error) {
+      if (!isVortexError(error) || error.code !== 'NOT_FOUND') {
+        this.intentionalCloses.delete(sessionId);
+        throw error;
+      }
+    }
+    this.liveTurns?.clear(sessionId);
+    this.sessionOwners.delete(sessionId);
+    this.rememberClosed(sessionId);
+  }
+
+  private setGroupActivity(workspaceId: string, running: boolean) {
+    if (!running) {
+      this.activeSince.delete(workspaceId);
+      return;
+    }
+    const since = this.activeSince.get(workspaceId) ?? new Date().toISOString();
+    this.activeSince.set(workspaceId, since);
+    return since;
+  }
+
+  private reconcileGroupActivity(workspaceId: string) {
+    const prefix = workspaceId + '/';
+    this.setGroupActivity(workspaceId, [...this.sessions].some(([key, session]) =>
+      key.startsWith(prefix) && isRunning(session.status.state) && !this.closedSessions.has(session.id)));
+  }
+
+  private setMetrics(key: string, metrics: HarnessSessionMetrics | undefined) {
+    if (metrics) this.memberMetrics.set(key, metrics);
+    else this.memberMetrics.delete(key);
+  }
+
+  metricsFor(workspaceId: string, memberId: string, { online, disabled, liveMetrics, sessionId }: {
+    online: boolean; disabled: boolean; liveMetrics?: HarnessSessionMetrics; sessionId?: string;
+  }) {
+    const key = this.key(workspaceId, memberId);
+    const tracked = sessionId !== undefined && this.sessions.get(key)?.id === sessionId;
+    if (liveMetrics && tracked) this.setMetrics(key, liveMetrics);
+    const raw = liveMetrics ?? (sessionId === undefined || tracked ? this.memberMetrics.get(key) : undefined);
+    return online && !disabled ? raw : stripSessionSpeed(raw);
+  }
+
+  forgetWorkspaceMetrics(workspaceId: string) {
+    const prefix = workspaceId + '/';
+    for (const key of this.memberMetrics.keys()) if (key.startsWith(prefix)) this.memberMetrics.delete(key);
+  }
+
+  markDeliveryError(workspaceId: string, memberId: string, sessionId: string, reason: string, hard = false, recoverableOnMcp?: boolean, attemptId?: string) {
+    const key = this.key(workspaceId, memberId), current = this.sessions.get(key);
+    if (!current || current.id !== sessionId || this.closedSessions.has(sessionId)) return;
+    const previous = this.deliveryErrors.get(key);
+    if (previous?.sessionId === sessionId && previous.hard &&
+      (!hard || (!previous.recoverableOnMcp && recoverableOnMcp))) return;
+    this.deliveryErrors.set(key, { sessionId, reason, hard, recoverableOnMcp, attemptId });
+    this.problems.set(key, { state: 'error', reason });
+    this.bumpVersion(key);
+    this.reconcileGroupActivity(workspaceId);
+    this.store.changed(workspaceId);
+  }
+
+  clearSoftDeliveryError(workspaceId: string, memberId: string, sessionId: string, onMcp = false, attemptId?: string) {
+    const key = this.key(workspaceId, memberId), failure = this.deliveryErrors.get(key);
+    if (failure?.sessionId !== sessionId || !this.isCurrentSession(workspaceId, memberId, sessionId)
+      || (failure.hard && !(onMcp && failure.recoverableOnMcp))
+      || (attemptId && failure.attemptId !== attemptId)) return;
+    this.deliveryErrors.delete(key);
+    this.problems.delete(key);
+    this.bumpVersion(key);
+    this.reconcileGroupActivity(workspaceId);
+    this.store.changed(workspaceId);
+  }
+
+  private deliveryStatus(key: string, sessionId: string, status: HarnessSessionStatus): HarnessSessionStatus {
+    const failure = this.deliveryErrors.get(key);
+    return failure?.sessionId === sessionId && (failure.hard || status.state === 'idle' || status.state === 'starting')
+      ? { ...status, state: 'error', reason: failure.reason } : status;
+  }
+
+  onSessionEvent(payload: { sessionId?: string; event?: MemberSessionEvent }) {
+    const { sessionId, event } = payload;
+    if (!sessionId || !event) return;
+    const closed = event.type === 'session-closed';
+    if (closed) this.liveTurns?.excludeGroupTurn(sessionId);
+    else if (event.type === 'turn-failed' || event.type === 'turn-cancelled') this.liveTurns?.excludeGroupTurn(sessionId, event.messageId);
+    if (closed) this.rememberClosed(sessionId);
+    const intentional = closed && this.intentionalCloses.delete(sessionId);
+    const key = this.sessionOwners.get(sessionId);
+    if (closed) this.sessionOwners.delete(sessionId);
+    if (!key) return;
+    const current = this.sessions.get(key);
+    if (current && current.id !== sessionId) return;
+    if (event.type === 'commands' && current) {
+      const { workspaceId, memberId } = this.ownerOf(sessionId)!;
+      void this.store.project(workspaceId).then(({ root, group }) => {
+        const member = group.members.find(row => row.id === memberId);
+        if (!member) return;
+        this.privateCommands.remember(current.targetId, resolve(root, member.cwd ?? '.'), event.commands);
+        this.store.changed(workspaceId);
+      }).catch(() => undefined);
+    }
+    const hard = this.deliveryErrors.get(key)?.hard;
+    const recovered = (closed || (!hard && (event.type === 'turn-started' || event.type === 'turn-completed'))) && this.deliveryErrors.delete(key);
+    if (recovered) this.problems.delete(key);
+    if (event.type === 'metrics' || event.type === 'async-reply' || event.type === 'turn-completed' || event.type === 'turn-failed' || closed) {
+      const prev = this.memberMetrics.get(key) ?? current?.status.metrics;
+      const patch = event.type === 'metrics' ? event.metrics
+        : event.type === 'async-reply' ? event.metrics
+        : event.type === 'turn-completed' && !event.result.error ? event.result.metrics : undefined;
+      if (event.type === 'async-reply' && patch === undefined) return;
+      const merged = event.type === 'metrics' && event.resetContext ? patch : mergeSessionMetrics(prev, patch);
+      const metrics = event.type === 'metrics' || patch?.tokensPerSec !== undefined ? merged : stripSessionSpeed(merged);
+      this.setMetrics(key, metrics);
+      if (current && !closed) current.status = { ...current.status, metrics };
+      if (event.type === 'metrics' || event.type === 'async-reply') return;
+    }
+    const workspaceId = key.slice(0, key.indexOf('/'));
+    if (closed) {
+      this.sessions.delete(key);
+      if (!intentional) this.problems.set(key, { state: 'exited', reason: event.reason });
+    } else if (current && event.type === 'turn-started') {
+      current.status = { ...current.status, state: 'running', reason: undefined };
+      if (!hard) this.problems.delete(key);
+    } else if (current && event.type === 'turn-failed') {
+      current.status = { ...current.status, state: 'error', reason: event.error };
+    } else if (current && (event.type === 'turn-completed' || event.type === 'turn-cancelled')) {
+      current.status = { ...current.status, state: 'idle', reason: undefined };
+    } else return;
+    this.bumpVersion(key);
+    this.reconcileGroupActivity(workspaceId);
+    if (recovered || (closed && !intentional)) this.store.changed(workspaceId);
+  }
+
+  private async backfillSessions(
+    groups: readonly Pick<Project, 'workspaceId' | 'root' | 'group'>[],
+    liveSessions: readonly SessionSummary[], unaccounted: Set<string>, versionSnapshot?: ReadonlyMap<string, number>,
+  ) {
+    const candidates = liveSessions.filter(({ id }) => !this.closedSessions.has(id));
+    for (const { workspaceId, root, group } of groups) {
+      for (const { id, disabled } of group.members) {
+        if (!unaccounted.size) return;
+        const key = this.key(workspaceId, id);
+        if (disabled === true || this.sessions.has(key)) continue;
+        try {
+          const record = await this.currentRecord(root, id);
+          if (!record?.nativeSessionId) continue;
+          const matches = candidates.filter(session =>
+            session.targetId === record.targetId && session.nativeSessionId === record.nativeSessionId);
+          if (matches.length > 1) {
+            for (const match of matches) unaccounted.delete(match.id);
+            continue;
+          }
+          const [match] = matches;
+          if (!match || !unaccounted.delete(match.id) || this.sessions.has(key) || this.closedSessions.has(match.id) ||
+            this.versionChanged(key, versionSnapshot)) continue;
+          this.trackSession(key, { ...match, recordId: record.id, ...recordQuotaBinding(record), warnings: [] });
+        } catch { /* An unreadable index does not stop the remaining member lookups. */ }
+      }
+    }
+    for (const sessionId of unaccounted) {
+      if (this.closedSessions.has(sessionId) || this.sessionOwners.has(sessionId)) continue;
+      this.nonMemberSessions.add(sessionId);
+      if (this.nonMemberSessions.size > 512) {
+        const oldest = this.nonMemberSessions.values().next().value;
+        if (oldest !== undefined) this.nonMemberSessions.delete(oldest);
+      }
+    }
+  }
+
+  async summarizeGroups(
+    groups: readonly Pick<Project, 'workspaceId' | 'root' | 'group'>[],
+    liveSessions: readonly SessionSummary[] | undefined,
+    versionSnapshot?: ReadonlyMap<string, number>,
+  ) {
+    if (liveSessions?.length) {
+      const trackedIds = new Set([...this.sessions.values()].map(({ id }) => id));
+      const unaccounted = new Set(liveSessions.filter(({ id, nativeSessionId }) =>
+        nativeSessionId && !trackedIds.has(id) && !this.closedSessions.has(id) && !this.nonMemberSessions.has(id))
+        .map(({ id }) => id));
+      if (unaccounted.size) await this.backfillSessions(groups, liveSessions, unaccounted, versionSnapshot);
+    }
+    const liveById = liveSessions && new Map(liveSessions.filter(session => !this.closedSessions.has(session.id)).map(session => [session.id, session.status]));
+    const summaries = new Map<string, GroupSessionSummary>();
+    for (const { workspaceId, group } of groups) {
+      let runningCount = 0, onlineCount = 0, errorCount = 0;
+      for (const { id, disabled } of group.members) {
+        if (disabled === true) continue;
+        const key = this.key(workspaceId, id), session = this.sessions.get(key);
+        const sampled = session && (liveById === undefined || this.versionChanged(key, versionSnapshot)
+          ? session.status : liveById.get(session.id));
+        const live = session && sampled && this.deliveryStatus(key, session.id, sampled);
+        const state = live?.state ?? (this.starting.has(key) ? 'starting' : this.problems.get(key)?.state ?? (session ? 'exited' : undefined));
+        if (session && sampled) session.status = sampled;
+        if (isRunning(state)) runningCount++;
+        if (isOnline(state)) onlineCount++;
+        if (state === 'error' || state === 'exited' || state === 'unknown') errorCount++;
+      }
+      const activeSince = this.setGroupActivity(workspaceId, runningCount > 0);
+      summaries.set(workspaceId, { runningCount, onlineCount, errorCount, ...(activeSince && { activeSince }) });
+    }
+    return summaries;
+  }
+
+  async liveMemberIds(workspaceId: string, group: ProjectGroup, onFailure?: (memberId: string, error: unknown) => void) {
+    const versions = this.captureVersions();
+    const sessions = await this.listSessions();
+    const { root } = await this.store.location(workspaceId);
+    const members = await Promise.all(group.members.map(async ({ id }) => {
+      if (this.isInTui(workspaceId, id)) return id;
+      try {
+        const session = await this.findSession(workspaceId, id, sessions, root, versions);
+        if (isOnline(session?.status.state)) return id;
+      } catch (error) {
+        onFailure?.(id, error);
+      }
+    }));
+    return members.filter(id => id !== undefined);
+  }
+
+  invalidateWorktrees(workspaceId?: string) {
+    if (workspaceId === undefined) this.worktrees.clear();
+    else this.worktrees.delete(workspaceId);
+  }
+
+  loadMemberWorktrees(workspaceId: string, root: string) {
+    const cached = this.worktrees.get(workspaceId);
+    if (cached?.root === root && cached.expiresAt > performance.now()) return cached.result;
+
+    const result = this.readMemberWorktrees(workspaceId, root);
+    const entry = { root, result, expiresAt: Infinity };
+    this.worktrees.set(workspaceId, entry);
+    void result.then(() => { entry.expiresAt = performance.now() + 5_000; });
+    return result;
+  }
+
+  private async readMemberWorktrees(workspaceId: string, root: string) {
+    try {
+      const rows = await listWorkspaceWorktrees(this.host, { workspaceId, root });
+      const byMember: MemberWorktrees = Object.create(null);
+      for (const { memberId, repoId, branch, path } of rows) {
+        (byMember[memberId] ??= []).push({ repoId, branch, path, relativePath: relative(root, path).split(sep).join('/') });
+      }
+      return byMember;
+    } catch { return null; }
+  }
+
+  private async change<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const lane = this.lifecycle.get(key) ?? { queue: new SerialQueue(), pending: 0 };
+    this.lifecycle.set(key, lane);
+    lane.pending++;
+    try { return await lane.queue.run(work); }
+    finally { if (--lane.pending === 0) this.lifecycle.delete(key); }
+  }
+
+  private async currentRecord(root: string, memberId: string) {
+    const index = await readSessionIndex(root, memberId);
+    return index?.records.find(record => record.id === index.current);
+  }
+
+  async ownedRecords(root: string, memberId: string) {
+    const index = await readSessionIndex(root, memberId);
+    return { current: index?.current, records: index?.records.filter(record => binding(record)?.ownerPluginId === this.pluginId) ?? [] };
+  }
+
+  async authorBinding({ workspaceId, root }: Project, memberId: string, recordId: string) {
+    const known = this.sessions.get(this.key(workspaceId, memberId));
+    const live = known?.recordId === recordId ? this.liveBindings.get(known) : undefined;
+    const record = live ?? (await this.ownedRecords(root, memberId).catch(() => undefined))?.records.find(row => row.id === recordId);
+    if (!record) return;
+    const { identity, harnessId, targetId } = record;
+    return { identity, harnessId, targetId };
+  }
+
+  async find(workspaceId: string, memberId: string, liveSessions?: SessionSummary[], root?: string,
+    versionSnapshot?: ReadonlyMap<string, number>): Promise<Opened | undefined> {
+    const session = await this.findSession(workspaceId, memberId, liveSessions, root, versionSnapshot);
+    if (session) return { ...session, status: this.deliveryStatus(this.key(workspaceId, memberId), session.id, session.status) };
+  }
+
+  private async findSession(workspaceId: string, memberId: string, liveSessions?: SessionSummary[], root?: string,
+    versionSnapshot?: ReadonlyMap<string, number>): Promise<Opened | undefined> {
+    const key = this.key(workspaceId, memberId);
+    const sampledVersion = versionSnapshot ? versionSnapshot.get(key) : this.sessionVersions.get(key);
+    const rawSessions = liveSessions ?? await this.listSessions();
+    const known = this.sessions.get(key);
+    if (this.sessionVersions.get(key) !== sampledVersion) return known;
+    const sessions = rawSessions.filter(s => !this.closedSessions.has(s.id));
+    if (known) {
+      // The runtime ID is available before the native session is indexed.
+      const live = sessions.find(s => s.id === known.id);
+      if (live) {
+        known.status = live.status;
+        this.bumpVersion(key);
+        return { ...known, ...live };
+      }
+      this.forgetSession(key);
+      if (!this.intentionalCloses.has(known.id) && !this.closedSessions.has(known.id) && !this.problems.has(key)) {
+        this.problems.set(key, { state: 'exited', reason: '会话意外退出' });
+      }
+    }
+    if (!sessions.length) return;
+    const version = this.sessionVersions.get(key);
+    const record = await this.currentRecord(root ?? (await this.store.location(workspaceId)).root, memberId);
+    if (this.sessionVersions.get(key) !== version) return this.sessions.get(key);
+    if (!record) return;
+    const matches = sessions.filter(s => !this.closedSessions.has(s.id) && s.targetId === record.targetId && s.nativeSessionId === record.nativeSessionId);
+    if (matches.length > 1) throw failedPrecondition('Multiple sessions match this member record.');
+    if (!matches.length) return;
+    const opened = { ...matches[0], recordId: record.id, ...recordQuotaBinding(record), warnings: [] };
+    this.trackSession(key, opened); return opened;
+  }
+  async start(p: Document, { announceColdStart = false } = {}): Promise<Opened> {
+    const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.key(workspaceId, memberId);
+    const finish = announceColdStart ? this.beginStarting(workspaceId, memberId) : undefined;
+    try {
+      if (this.bindingChanges.get(key) === 'retry') await this.rebind(workspaceId, memberId, { startIfStopped: true });
+      if (await this.takeoverDelivery?.fallbackBeforeStart?.(workspaceId, memberId)) {
+        throw failedPrecondition('该成员额度已耗尽，暂无可用备选身份。', { code: 'QUOTA_EXHAUSTED', memberId });
+      }
+      return await this.change(key, () => this.ensureStarted(workspaceId, memberId, key));
+    } finally {
+      finish?.();
+    }
+  }
+
+  private async ensureStarted(workspaceId: string, memberId: string, key: string) {
+    if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
+    if (this.tui.isInTui(key)) throw busy('Member is in TUI takeover.');
+    this.store.requireGroupAvailable(workspaceId);
+    const project = await this.store.project(workspaceId), member = requireEnabledMember(project.group, memberId);
+    if (member.fallbackRun?.stopped) await this.clearQuotaStop(workspaceId, memberId);
+    const existing = await this.find(workspaceId, memberId, undefined, project.root);
+    if (existing) {
+      if (existing.status.state === 'exited' || existing.status.state === 'error') {
+        await this.closeSession(existing.id);
+        this.forgetSession(key);
+      } else {
+        this.problems.delete(key);
+        return existing;
+      }
+    }
+    const finish = this.beginStarting(workspaceId, memberId);
+    try { return await this.open(project, member); }
+    finally { finish(); }
+  }
+
+  async directSend({ workspaceId, memberId, text, commandMode }: {
+    workspaceId: string; memberId: string; text: string; commandMode?: PrivateCommandMode;
+  }) {
+    const key = this.key(workspaceId, memberId), messageId = randomUUID();
+    const command = privateSendCommand(text, commandMode);
+    if (command) {
+      if (this.isChanging(workspaceId, memberId)) throw busy('成员会话正在变更。');
+      const cancellations = command.name === 'handoff' ? new Set<CancelHandoff>() : undefined;
+      if (cancellations) this.cancelHandoffs.set(key, cancellations);
+      const requireCurrentHandoff = () => {
+        if (this.disposed || this.bindingChanges.has(key) || (cancellations && this.cancelHandoffs.get(key) !== cancellations))
+          throw failedPrecondition('成员会话已停止，交接摘要已取消。');
+      };
+      try {
+        return await this.change(key, async () => {
+          if (this.tui.isInTui(key) || this.takeoverDelivery?.busy(key) || this.takeoverDelivery?.rotating?.(workspaceId, memberId))
+            throw busy('请等待成员会话空闲后执行命令。');
+          const project = await this.store.project(workspaceId);
+          const member = requireEnabledMember(project.group, memberId);
+          const catalog = await readCatalog(this.store.home, ['identity', 'harness', 'gateway']);
+          const { identity, harness } = resolveIdentity(catalog.resources, memberRef(member));
+          const active = await this.find(workspaceId, memberId, undefined, project.root);
+          const cwd = resolve(project.root, member.cwd ?? '.');
+          const snapshot = await this.privateCommands.snapshot(active?.targetId ?? harness?.targetId, cwd, active?.status,
+            resolveSessionRoute(identity).mode === 'native');
+          const input = { mode: commandMode };
+          let policy = this.privateCommands.select(command, 'member', input, snapshot);
+          if (policy.kind === 'local' && !active) throw failedPrecondition('请先启动已有成员会话再换代。');
+          const session = active ?? await this.ensureStarted(workspaceId, memberId, key);
+          const status = await this.privateCommands.idle(session.id, session.status);
+          if (policy.kind === 'local') {
+            requireCurrentHandoff();
+            const summary = await privateHandoffSummary(this, session.id, command.args, { cancellations });
+            requireCurrentHandoff();
+            const next = await this.open(project, member, true, catalog, {
+              handoff: { previous: session, prompt: handoffPrompt(summary), requireCurrent: requireCurrentHandoff },
+            });
+            return { sent: true as const, mode: 'send' as const, sessionId: next.id, messageId,
+              commandResult: { kind: 'handoff' as const, command: '/handoff', text: summary, recordId: next.recordId,
+                previousRecordId: session.recordId, metrics: next.status.metrics } };
+          }
+          if (!active) policy = this.privateCommands.select(command, 'member', input, await this.privateCommands.withStatus(snapshot, cwd, status));
+          const commandResult = await this.privateCommands.run(session, command, policy);
+          return { sent: true as const, mode: 'send' as const, sessionId: session.id, messageId, commandResult };
+        });
+      } finally {
+        if (cancellations && this.cancelHandoffs.get(key) === cancellations) this.cancelHandoffs.delete(key);
+        this.store.changed(workspaceId);
+        this.takeoverDelivery?.kick(workspaceId, memberId);
+      }
+    }
+    if (commandMode === 'text') text = plainCommandText(text);
+    const { mode, sessionId, turn, failures } = await this.change(key, async () => {
+      if (this.takeoverDelivery?.rotating?.(workspaceId, memberId)) throw busy('Member is rotating its session.');
+      const session = await this.ensureStarted(workspaceId, memberId, key);
+      const params = { sessionId: session.id, text, messageId };
+      const steer = session.status.state === 'running' &&
+        (await this.adapters()).some(a => a.targetId === session.targetId && a.capabilities?.steer === true);
+      if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
+      if (steer) {
+        this.liveTurns?.excludeGroupTurn(session.id);
+        const receipt = await this.call<HarnessSteerResult>('harness.steer', params);
+        if (receipt.accepted) return { mode: 'steer' as const, sessionId: session.id };
+        if (receipt.outcome === 'unverified') {
+          throw failedPrecondition('Direct steer could not be confirmed.', {
+            code: receipt.reason === HARNESS_STEER_REASONS.BRIDGE_UNCONFIRMED
+              ? HARNESS_STEER_REASONS.BRIDGE_UNCONFIRMED : HARNESS_STEER_REASONS.UNVERIFIED,
+          });
+        }
+        if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
+      }
+      // Release the session lane after dispatch so arrivals can steer the in-flight turn.
+      let failures = this.directFailures.get(key);
+      if (!failures) this.directFailures.set(key, failures = []);
+      return { mode: 'send' as const, sessionId: session.id, turn: this.call<HarnessTurnResult>('harness.send', params), failures };
+    });
+    if (mode === 'send') {
+      let responded = false;
+      const reportFailure = (error: string, outcome: DeliveryOutcome) => {
+        // A late result from before a stop or rotation belongs to the discarded array.
+        if (this.directFailures.get(key) !== failures) return;
+        const failure = { messageId, error, outcome, ts: new Date().toISOString() };
+        failures.push(failure);
+        if (failures.length > 5) failures.shift();
+        this.onDirectFailure?.({ workspaceId, memberId, ...failure });
+      };
+      const confirmation = turn.then(receipt => {
+        if (!receipt.accepted) {
+          const reason = safeFailureReason({ code: receipt.error }, directFailureFallback);
+          if (!responded) throw failedPrecondition(reason);
+          reportFailure(reason, 'not-sent');
+        } else if (receipt.complete === false || receipt.error) {
+          reportFailure(deliveryInterruptedMessage, 'follow-up-failed');
+        }
+      }, error => {
+        const issue = deliveryIssue(error, true);
+        const outcome = issue.outcome === 'not-sent' ? 'not-sent' : 'unverified';
+        const reason = outcome === 'not-sent' ? issue.reason : deliveryUnverifiedMessage;
+        if (!responded) {
+          if (isVortexError(error)) throw new VortexError(error.code, reason, error.details);
+          throw failedPrecondition(reason);
+        }
+        reportFailure(reason, outcome);
+      });
+      await Promise.race([confirmation, delay(100)]);
+      responded = true;
+    }
+    return { sent: true as const, mode, sessionId, messageId };
+  }
+
+  directFailuresFor(workspaceId: string, memberId: string): readonly DirectFailure[] {
+    return this.directFailures.get(this.key(workspaceId, memberId))?.slice() ?? [];
+  }
+
+  private remember(workspaceId: string, memberId: string, opened: Opened) {
+    const key = this.key(workspaceId, memberId);
+    this.problems.delete(key);
+    this.trackSession(key, opened);
+    this.reconcileGroupActivity(workspaceId);
+    this.store.changed(workspaceId);
+    return opened;
+  }
+
+  private recordError(workspaceId: string, memberId: string, error: unknown) {
+    const key = this.key(workspaceId, memberId);
+    const reason = problemReason(error);
+    const code = problemCode(error);
+    this.bumpVersion(key);
+    this.problems.set(key, {
+      state: 'error',
+      ...(reason ? { reason } : {}),
+      ...(code === 'LOGIN_REQUIRED' ? { warnings: [{ code }] } : {}),
+    });
+    this.store.changed(workspaceId);
+  }
+
+  private async resume(workspaceId: string, memberId: string, record: SessionRecord) {
+    const opened = await this.call<Opened>('sessions.resume', { workspaceId, memberId, recordId: record.id });
+    return { ...opened, ...recordQuotaBinding(record, opened.quotaScope) };
+  }
+
+  private async resumeForStart(project: Project, memberId: string, record: SessionRecord) {
+    const { workspaceId } = project;
+    try {
+      const opened = await this.resume(workspaceId, memberId, record);
+      this.autoStartWorkspaceServices(project);
+      return opened;
+    } catch (error) {
+      const code = isVortexError(error) && problemCode(error);
+      if (!code || !unrecoverableResumeCodes.has(code)) throw error;
+      console.warn('Member session could not be restored; opening a new session.', { workspaceId, memberId, code });
+    }
+  }
+
+  private canResumeRecord(record: SessionRecord, { group, root }: Project, member: GroupMember, catalog: Catalog) {
+    const extension = binding(record);
+    if (extension?.ownerPluginId !== this.pluginId || record.identity !== member.identity || record.harness !== member.harness) return false;
+    const { identity, harness, tools } = resolveIdentity(catalog.resources, memberRef(member), { tools: memberTools(group, member) });
+    if (harness && (record.harnessId !== harness.id || record.targetId !== harness.targetId)) return false;
+    if (typeof extension.cwd === 'string' && resolve(root, member.cwd ?? '.') !== resolve(extension.cwd)) return false;
+    if (!sameSessionRoute(extension.route, resolveSessionRoute(identity))) return false;
+    const identityPrompt = identity?.systemPrompt ?? '';
+    const saved = normalizePromptForResume(extension.extra?.systemPrompt, identityPrompt, group, member.id);
+    const expected = normalizePromptForResume(memberPrompt(identityPrompt, group, member.id), identityPrompt, group, member.id);
+    if (saved !== expected) return false;
+    if (extension.resolvedTools === undefined) return !member.tools?.length;
+    const resolvedTools = tools.map(({ tool: { kind, targetId, digest } }) => ({ kind, targetId, digest })).sort((a, b) => {
+      const left = a.kind + ':' + a.targetId, right = b.kind + ':' + b.targetId;
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    return isDeepStrictEqual(extension.resolvedTools, resolvedTools);
+  }
+
+  private autoStartWorkspaceServices({ workspaceId, group }: Project) {
+    if ((group.lifecycle ?? 'active') !== 'active') return;
+    this.workspaceServices.autoStart(workspaceId, async () => {
+      const current = await this.store.workspaceGroup(workspaceId);
+      return Boolean(current && current.workspaceArchived !== true &&
+        (current.group.lifecycle ?? 'active') === 'active' && !this.store.isDeleting(workspaceId));
+    });
+  }
+
+  private async open(project: Project, member: GroupMember, newSession = false, catalog?: Catalog,
+    { handoff, includeRecentContext, predecessorRecordId }: {
+      handoff?: { previous: Pick<Opened, 'id' | 'recordId'>; prompt: string; requireCurrent(): void };
+      includeRecentContext?: boolean; predecessorRecordId?: string;
+    } = {}) {
+    const { workspaceId, group, root } = project, memberId = member.id;
+    try {
+      const existing = await this.currentRecord(root, memberId);
+      const ownedExisting = existing && binding(existing)?.ownerPluginId === this.pluginId ? existing : undefined;
+      catalog ??= await readCatalog(this.store.home);
+      if (!newSession && ownedExisting && this.canResumeRecord(ownedExisting, project, member, catalog)) {
+        const resumed = await this.resumeForStart(project, memberId, ownedExisting);
+        if (resumed) return this.remember(workspaceId, memberId, resumed);
+      }
+      if (!handoff) this.memberMetrics.delete(this.key(workspaceId, memberId));
+      const identity = catalog.resources.find((r): r is Identity => r.kind === 'identity' && r.id === member.identity);
+      const worktrees = await this.loadMemberWorktrees(workspaceId, root);
+      const mounted = worktrees?.[memberId] ?? [];
+      const mountedWorktrees = worktrees === null ? worktreesUnavailable : mounted.length ? mounted.map(w =>
+        `${w.repoId}（分支 ${JSON.stringify(w.branch)}）：${JSON.stringify(w.relativePath)}`).join('、') : undefined;
+      const identityName = resolveMemberIdentityName(member, catalog.resources);
+      let systemPrompt = memberPrompt(identity?.systemPrompt ?? '', group, memberId, mountedWorktrees, identityName,
+        process.platform === 'darwin' && project.sandboxEnabled !== false);
+      if (includeRecentContext ?? Boolean(ownedExisting && !handoff)) {
+        const [history, progress] = await Promise.all([this.store.history(project).catch(() => undefined), readProgress(root).catch(() => undefined)]);
+        const context = buildRotationContext(history?.events ?? [], progress?.progress, memberId, group.leadMemberId);
+        const predecessor = ownedExisting && `前任会话记录 ID：${ownedExisting.id}（如需回看更早上下文可调用 read_member_context）。`;
+        const body = [context, predecessor].filter(Boolean).join('\n\n');
+        if (body) systemPrompt += '\n\n' + ROTATION_CONTEXT_HEADER + '\n' + body;
+      }
+      const title = displayLine(memberDisplayName(member, identityName));
+      const predecessor = handoff ? undefined : predecessorRecordId ?? ownedExisting?.id;
+      handoff?.requireCurrent();
+      const opened = await this.call<Opened>('sessions.openMember', {
+        workspaceId, memberId, extra: { systemPrompt, title },
+        hostMcp: [{ name: HOST_MCP_BY_SCOPE.member }],
+        ...(handoff && { handoff: { previousRecordId: handoff.previous.recordId, prompt: handoff.prompt } }),
+        ...(predecessor && { predecessorRecordId: predecessor }),
+      });
+      if (handoff) {
+        try { handoff.requireCurrent(); }
+        catch (error) {
+          await this.closeSession(opened.id, true);
+          throw error;
+        }
+        this.memberMetrics.delete(this.key(workspaceId, memberId));
+      }
+      if (newSession) this.directFailures.delete(this.key(workspaceId, memberId));
+      const scope = quotaScopeOf(memberRef(member), catalog, opened, this.quota?.bucketedTargets());
+      const session = { ...opened, ...quotaBinding(opened.quotaScope ?? scope) };
+      this.liveBindings.set(session, resolvedBinding(member, catalog));
+      const remembered = this.remember(workspaceId, memberId, session);
+      if (handoff) await this.closeSession(handoff.previous.id).catch(() => undefined);
+      this.autoStartWorkspaceServices(project);
+      return remembered;
+    } catch (error) {
+      if (!handoff) this.recordError(workspaceId, memberId, error);
+      throw error;
+    }
+  }
+
+  async interrupt(p: Document, requesterId?: string) {
+    const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.key(workspaceId, memberId);
+    const { group } = await this.store.project(workspaceId), member = requireEnabledMember(group, memberId);
+    if (requesterId !== undefined) requireLead(group, requesterId, memberId);
+    const adapters = await this.adapters();
+    const requireInterrupt = async (session?: Opened) => {
+      const targetId = session?.targetId ?? resolveIdentity((await readCatalog(this.store.home, ['identity', 'harness'])).resources, memberRef(member)).harness?.targetId;
+      if (!adapters.some(adapter => adapter.targetId === targetId && adapter.capabilities?.interrupt === true))
+        throw notSupported('This member adapter does not support interrupting a turn.');
+    };
+    const cached = this.sessions.get(key);
+    let session = cached && !this.closedSessions.has(cached.id) ? cached : undefined;
+    if (session) {
+      await requireInterrupt(session);
+      try {
+        session = { ...session, status: await this.call<HarnessSessionStatus>('harness.status', { sessionId: session.id }) };
+      } catch (error) {
+        if (!isVortexError(error) || error.code !== 'NOT_FOUND') throw error;
+        if (this.sessions.get(key)?.id === session.id) this.forgetSession(key);
+        session = undefined;
+      }
+    }
+    if (!session) {
+      session = await this.find(workspaceId, memberId);
+      await requireInterrupt(session);
+    }
+    if (session?.status.state !== 'running') return { memberId, interrupted: false, state: session?.status.state ?? 'stopped' };
+    await this.call('harness.interrupt', { sessionId: session.id });
+    return { memberId, interrupted: true, sessionId: session.id };
+  }
+
+  async recover({ workspaceId, memberId, action, confirmed }: {
+    workspaceId: string; memberId: string; action: HarnessRecoveryAction; confirmed?: boolean;
+  }) {
+    requireEnabledMember((await this.store.project(workspaceId)).group, memberId);
+    return this.host.callCapability<HarnessRecoverResult>('hikoo.core', 'locations.recover', {
+      workspaceId, memberId, action, ...(confirmed === undefined ? {} : { confirmed }),
+    });
+  }
+
+  private queueHandoff(workspaceId: string, memberId: string, from: string, text: string, handled?: Message) {
+    return this.store.queue.run(workspaceId, async () => {
+      const project = await this.store.project(workspaceId);
+      if (from === 'system') return this.store.appendSystemNotice(project, text, memberId, AUTO_ROTATE_HANDOFF);
+      const snapshot = await this.store.history(project), messageId = randomUUID();
+      const message: Message = {
+        type: 'message', id: messageId, seq: 0, ts: '', from, text, mentions: [memberId],
+        rootUserMessageId: handled?.rootUserMessageId ?? messageId, ...(handled ? { handledMessageId: handled.id } : {}),
+      };
+      const { deliveries } = route(snapshot.events, snapshot.group, message);
+      const saved = await this.store.append(snapshot, message, messageId) as Message;
+      for (const delivery of deliveries) await this.store.append(snapshot, delivery);
+      return saved;
+    });
+  }
+
+  async stageBindingChanges({ workspaceId, root, group: previous }: Project, group: ProjectGroup, catalog?: Catalog,
+    target?: { memberId: string; sessionId?: string }) {
+    let bindings = catalog ? Promise.resolve(catalog) : undefined;
+    let live: Promise<SessionSummary[]> | undefined;
+    const ids = target ? [target.memberId] : await Promise.all(group.members.map(async member => {
+      const old = previous.members.find(row => row.id === member.id);
+      if (!old || member.disabled === true) return;
+      const key = this.key(workspaceId, member.id);
+      if (this.bindingChanges.has(key) || old.identity !== member.identity || old.harness !== member.harness) return member.id;
+      const known = this.sessions.get(key), sessionBinding = known && this.liveBindings.get(known);
+      if (sessionBinding) {
+        const current = resolvedBinding(member, await (bindings ??= readCatalog(this.store.home, ['identity', 'harness', 'gateway'])));
+        return isDeepStrictEqual(sessionBinding, current) ? undefined : member.id;
+      }
+      const record = await this.currentRecord(root, member.id);
+      if (record && binding(record)?.ownerPluginId === this.pluginId &&
+          !matchesBinding(record, resolvedBinding(member, await (bindings ??= readCatalog(this.store.home, ['identity', 'harness', 'gateway']))))) {
+        if (this.sessions.has(key) || this.problems.has(key) || this.tui.isInTui(key)) return member.id;
+        if ((await (live ??= this.listSessions())).some(session =>
+          session.nativeSessionId === record.nativeSessionId && session.targetId === record.targetId)) return member.id;
+      }
+    }));
+    if (target) {
+      const { memberId, sessionId } = target, key = this.key(workspaceId, memberId), session = this.sessions.get(key);
+      if (this.lifecycle.has(key) || this.isInTui(workspaceId, memberId) ||
+        this.takeoverDelivery?.rotating?.(workspaceId, memberId) || this.takeoverDelivery?.busy(key) ||
+        session?.id !== sessionId || (session && (isRunning(session.status.state) || session.status.state === 'unknown'))) {
+        throw busy('成员正在处理消息或切换会话，请稍后重试。', { code: 'MEMBER_TURN_BUSY', memberId });
+      }
+    }
+    const memberIds = ids.filter(id => id !== undefined);
+    const added = memberIds.map(id => this.key(workspaceId, id)).filter(key => !this.bindingChanges.has(key));
+    for (const key of added) this.bindingChanges.set(key, 'changing');
+    return { memberIds, rollback: () => { for (const key of added) this.bindingChanges.delete(key); } };
+  }
+
+  async rebind(workspaceId: string, memberId: string, { startIfStopped = false }: { startIfStopped?: boolean } = {}) {
+    const key = this.key(workspaceId, memberId);
+    if (this.bindingChanges.has(key) && !this.store.isDeleting(workspaceId)) this.cancelMemberHandoff(key);
+    return this.change(key, async () => {
+      const retry = this.bindingChanges.get(key) === 'retry';
+      if (!this.bindingChanges.has(key) || this.store.isDeleting(workspaceId)) return;
+      const project = await this.store.project(workspaceId);
+      const member = project.group.members.find(row => row.id === memberId);
+      if (!member || member.disabled === true) return;
+      let oldSessionClosed = false;
+      let verifiedOldSession = false;
+      try {
+        const running = await this.find(workspaceId, memberId, undefined, project.root);
+        const takeover = this.isInTui(workspaceId, memberId);
+        if (retry && (takeover || this.takeoverDelivery?.busy(key) ||
+          (running && (isRunning(running.status.state) || running.status.state === 'unknown')))) {
+          throw busy('成员正在处理消息，请稍后重试。', { code: 'MEMBER_TURN_BUSY', memberId });
+        }
+        const catalog = await readCatalog(this.store.home);
+        if (running && !takeover) {
+          const known = this.sessions.get(key), sessionBinding = known && this.liveBindings.get(known);
+          const current = resolvedBinding(member, catalog);
+          const record = sessionBinding ? undefined : await this.currentRecord(project.root, memberId);
+          if (sessionBinding ? isDeepStrictEqual(sessionBinding, current) : record?.id === running.recordId && matchesBinding(record, current)) {
+            this.bindingChanges.delete(key);
+            if (retry) this.problems.delete(key);
+            return;
+          }
+        }
+        const restart = Boolean(running || takeover || this.problems.has(key) || startIfStopped);
+        if (running) {
+          await this.requireActiveRecord(workspaceId, memberId, running.recordId);
+          verifiedOldSession = true;
+        }
+        await this.tui.onMemberStop(key);
+        if (running) await this.closeSession(running.id);
+        this.forgetSession(key);
+        oldSessionClosed = true;
+        this.problems.delete(key);
+        this.directFailures.delete(key);
+        this.memberMetrics.delete(key);
+        if (restart) {
+          const latest = await this.store.workspaceGroup(workspaceId);
+          const replacement = latest?.group.members.find(row => row.id === memberId);
+          if (latest && replacement && replacement.disabled !== true && !this.store.isDeleting(workspaceId)) {
+            await this.open(latest, replacement, true, undefined, { includeRecentContext: true });
+          }
+        }
+        this.bindingChanges.delete(key);
+        this.reconcileGroupActivity(workspaceId);
+        this.store.changed(workspaceId);
+      } catch (error) {
+        if (oldSessionClosed) this.bindingChanges.delete(key);
+        // Keep deliveries blocked while an owned old session awaits a safe retry.
+        else if (verifiedOldSession) this.bindingChanges.set(key, 'retry');
+        this.recordError(workspaceId, memberId, error);
+        throw error;
+      }
+    });
+  }
+
+  private async requireActiveRecord(workspaceId: string, memberId: string, recordId: string) {
+    const active = await this.call<{ memberId: string; recordId: string }[]>('sessions.activeInWorkspace', { workspaceId });
+    if (!active.some(session => session.memberId === memberId && session.recordId === recordId)) {
+      throw failedPrecondition('Could not verify the active session belongs to this member.');
+    }
+  }
+
+  private clearQuotaStop(workspaceId: string, memberId: string) {
+    return this.store.updateGroup(workspaceId, current => ({
+      ...current,
+      members: current.members.map(member => member.id === memberId && member.fallbackRun?.stopped
+        ? { ...member, fallbackRun: { ...member.fallbackRun, stopped: undefined } } : member),
+    }), undefined, { fallbackTransitionMemberId: memberId });
+  }
+
+  async restart(p: MemberRestartInput, requesterId?: string,
+    { source = 'user', expectedSessionId }: { source?: 'user' | 'system'; expectedSessionId?: string } = {}) {
+    const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.key(workspaceId, memberId);
+    const handoffNote = p.handoffNote?.trim();
+    if (handoffNote && Array.from(handoffNote).length > 4000) throw invalidArgument('Handoff note must be at most 4000 characters.');
+    if (handoffNote && p.newSession === false) throw invalidArgument('A handoff note requires a new session.');
+    const rotate = p.newSession === true || Boolean(handoffNote);
+    const automatic = source === 'system';
+    const load = async () => {
+      this.store.requireGroupAvailable(workspaceId);
+      const project = await this.store.project(workspaceId), member = requireEnabledMember(project.group, memberId);
+      if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
+      if (this.tui.isInTui(key)) throw busy('Member is in TUI takeover.');
+      this.store.requireGroupAvailable(workspaceId);
+      if (!automatic && requesterId !== undefined) requireLead(project.group, requesterId, memberId);
+      return { project, member };
+    };
+    if (this.cancelHandoffs.has(key)) {
+      await load();
+      this.cancelMemberHandoff(key);
+    }
+    return this.change(key, async () => {
+      const { project, member } = await load();
+      let handled: Message | undefined;
+      if (!automatic && requesterId !== undefined && handoffNote) {
+        const { events } = await this.store.history(project);
+        handled = lastHandled(events, requesterId) ?? lastValidRoot(events);
+        const rootId = handled?.rootUserMessageId;
+        if (!rootId || !events.some(event => isValidRoot(event, rootId))) {
+          throw invalidArgument('A handled message or group root is required for a handoff.');
+        }
+      }
+      const record = await this.currentRecord(project.root, memberId);
+      if (record && binding(record)?.ownerPluginId !== this.pluginId) throw forbidden('Member session record belongs to another caller.');
+      const running = await this.find(workspaceId, memberId);
+      if (automatic && (!running || (expectedSessionId !== undefined && running.id !== expectedSessionId)
+        || !sessionRotationSettings(project.group).enabled))
+        throw failedPrecondition('Member is no longer eligible for session rotation.');
+      const predecessorRecordId = rotate ? (automatic ? running?.recordId : record?.id) : undefined;
+      const previous = predecessorRecordId ? `\n（前任会话记录 recordId=${predecessorRecordId}，可用 read_member_context 回看）` : '';
+      const handoffText = handoffNote && `[换代交接] ${handoffNote}${previous}`;
+      let handoff: Message | undefined;
+      if (running) {
+        await this.requireActiveRecord(workspaceId, memberId, running.recordId);
+        if (automatic && handoffText) handoff = await this.queueHandoff(workspaceId, memberId, 'system', handoffText);
+        await this.closeSession(running.id);
+        this.forgetSession(key);
+        this.reconcileGroupActivity(workspaceId);
+        this.store.changed(workspaceId);
+      }
+      const catalog = await readCatalog(this.store.home);
+      let opened: Opened | undefined;
+      if (!rotate && record && (!running || record.id === running.recordId) && this.canResumeRecord(record, project, member, catalog)) {
+        try {
+          const session = await this.resumeForStart(project, memberId, record);
+          if (session) opened = this.remember(workspaceId, memberId, session);
+        } catch (error) { this.recordError(workspaceId, memberId, error); throw error; }
+      }
+      const resumed = Boolean(opened);
+      opened ??= await this.open(project, member, true, catalog, { includeRecentContext: !automatic, predecessorRecordId });
+      if (!automatic && handoffText) handoff = await this.queueHandoff(workspaceId, memberId, requesterId ?? 'user', handoffText, handled);
+      return { memberId, restarted: true, resumed, sessionId: opened.id, recordId: opened.recordId, status: opened.status,
+        ...(predecessorRecordId ? { predecessorRecordId } : {}), ...(handoff ? { handoffMessageId: handoff.id, handoff } : {}) };
+    });
+  }
+
+  private cancelMemberHandoff(key: string) {
+    const cancellations = this.cancelHandoffs.get(key);
+    this.cancelHandoffs.delete(key);
+    if (!cancellations) return;
+    for (const cancel of cancellations) cancel(true);
+    cancellations.clear();
+  }
+
+  async stop(p: Document, options: StopOptions = {}) {
+    const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.key(workspaceId, memberId);
+    const canStop = (group: ProjectGroup) => {
+      if (options.disabledOrRemovedOnly && group.members.some(member => member.id === memberId && member.disabled !== true)) return false;
+      if (options.removeBy !== undefined) {
+        requireLead(group, options.removeBy, memberId);
+        requireLeadFullControl(group);
+        requireMember(group, memberId);
+      }
+      return true;
+    };
+    if (this.cancelHandoffs.has(key)) {
+      if ((options.disabledOrRemovedOnly || options.removeBy !== undefined) &&
+          !canStop((await this.store.project(workspaceId)).group)) return { stopped: false };
+      this.cancelMemberHandoff(key);
+    }
+    return this.change(key, async () => {
+      const { group } = await this.store.project(workspaceId);
+      if (!canStop(group)) return { stopped: false };
+      await this.tui.onMemberStop(key);
+      const opened = await this.find(workspaceId, memberId);
+      if (opened) await this.closeSession(opened.id);
+      for (const [sid, mappedKey] of [...this.sessionOwners]) {
+        if (mappedKey === key) this.markIntentionalClose(sid);
+      }
+      this.forgetSession(key);
+      this.bindingChanges.delete(key);
+      this.problems.delete(key);
+      this.directFailures.delete(key);
+      const removed = options.removeBy !== undefined || !group.members.some(member => member.id === memberId);
+      this.setMetrics(key, removed ? undefined : stripSessionSpeed(opened?.status.metrics ?? this.memberMetrics.get(key)));
+      this.reconcileGroupActivity(workspaceId);
+      if (options.removeBy !== undefined) {
+        const requester = options.removeBy;
+        await this.store.updateGroup(workspaceId, current => {
+          requireLead(current, requester, memberId);
+          requireLeadFullControl(current);
+          return { ...current, members: current.members.filter(member => member.id !== memberId) };
+        });
+      } else if (!options.quotaFallback && group.members.some(member => member.id === memberId && member.fallbackRun?.stopped)) {
+        await this.clearQuotaStop(workspaceId, memberId);
+      }
+      this.store.changed(workspaceId);
+      return { stopped: true };
+    });
+  }
+  async openTerminal(p: Document) {
+    const workspaceId = id(p.workspaceId), memberId = id(p.memberId);
+    const snapshot = await this.store.snapshot(workspaceId), member = snapshot.group.members.find(m => m.id === memberId);
+    if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+    const targetId = resolveIdentity((await readCatalog(this.store.home)).resources, memberRef(member)).harness?.targetId;
+    const adapters = await this.adapters();
+    return this.host.callCapability('hikoo.core', 'locations.openTerminal',
+      { ...loginTerminal(workspaceId, member, adapters.find(a => a.targetId === targetId)?.loginSharing), ...(p.mode !== undefined && { mode: p.mode }) });
+  }
+
+  private async tuiRunning(key: string) {
+    const { live } = this.takeoverTargets.get(key)!;
+    if (live && !this.closedSessions.has(live.id)) {
+      const status = await this.call<HarnessSessionStatus>('harness.status', { sessionId: live.id }).catch(error => {
+        if (!isVortexError(error) || error.code !== 'NOT_FOUND') throw error;
+      });
+      if (isRunning(status?.state)) return true;
+    }
+    return this.takeoverDelivery?.busy(key) ?? false;
+  }
+
+  async enterTui({ workspaceId, memberId, recordId, interruptIfRunning }:
+    { workspaceId: string; memberId: string; recordId?: string; interruptIfRunning?: boolean }) {
+    const key = this.key(workspaceId, memberId);
+    if (this.tui.isInTui(key) || this.isChanging(workspaceId, memberId)) throw busy('Member session is changing.');
+    return this.change(key, async () => {
+      this.store.requireGroupAvailable(workspaceId);
+      const project = await this.store.project(workspaceId);
+      const member = requireEnabledMember(project.group, memberId);
+      const catalog = await readCatalog(this.store.home);
+      let live = await this.find(workspaceId, memberId, undefined, project.root);
+      let record = recordId
+        ? (await this.ownedRecords(project.root, memberId)).records.find(row => row.id === recordId)
+        : await this.currentRecord(project.root, memberId);
+      if (recordId && !record) throw notFound('Member session record not found.');
+      if (recordId && live && live.recordId !== recordId) throw busy('A different session is active in this member seat.');
+      const targetId = (recordId ? record?.targetId : live?.targetId) ?? resolveIdentity(catalog.resources, memberRef(member)).harness?.targetId;
+      let capabilities = await this.adapterCapabilities(targetId);
+      if (!supportsTuiLaunch(capabilities)) throw notSupported(tuiUnsupported);
+      if (!live && !supportsTuiResume(capabilities)) throw notSupported(tuiUnsupported, { code: 'TUI_RESUME_UNSUPPORTED' });
+      if (!recordId && !live && (!record || !this.canResumeRecord(record, project, member, catalog))) {
+        live = await this.open(project, member, false, catalog);
+        record = await this.currentRecord(project.root, memberId);
+        if (live.targetId !== targetId) capabilities = await this.adapterCapabilities(live.targetId);
+      }
+      const liveRecordId = live?.recordId;
+      if (liveRecordId && record?.id !== liveRecordId)
+        record = (await this.ownedRecords(project.root, memberId)).records.find(row => row.id === liveRecordId);
+      if (!record?.nativeSessionId) throw failedPrecondition('The member has no native session to take over.');
+      this.takeoverTargets.set(key, { workspaceId, memberId, title: memberDisplayName(member, resolveMemberIdentityName(member, catalog.resources)), record, live, capabilities });
+      return this.tui.enterTui(key, { interruptIfRunning });
+    });
+  }
+
+  async exitTui({ workspaceId, memberId }: { workspaceId: string; memberId: string }) {
+    await this.tui.exitTui(this.key(workspaceId, memberId));
+    return { exited: true };
+  }
+  onTerminalExit({ terminalId, meta: { workspaceId, memberId } }: TerminalTuiExitedEvent) {
+    if (workspaceId && memberId) return this.tui.onTerminalExit(terminalId, this.key(workspaceId, memberId));
+  }
+  async dispose() {
+    this.disposed = true;
+    for (const key of this.cancelHandoffs.keys()) this.cancelMemberHandoff(key);
+    await Promise.allSettled(this.tui.listActive().map(({ key }) => this.tui.onMemberStop(key)));
+  }
+  async openDesktop(p: Document) {
+    const workspaceId = id(p.workspaceId), memberId = id(p.memberId);
+    return this.host.callCapability<HarnessOpenDesktopResult>('hikoo.core', 'locations.openDesktop', { workspaceId, memberId });
+  }
+  async liveStatus(workspaceId: string, memberId: string, sessions?: SessionSummary[], root?: string,
+    versionSnapshot?: ReadonlyMap<string, number>): Promise<MemberLiveStatus> {
+    const key = this.key(workspaceId, memberId);
+    const session = this.bindingChanges.has(key) ? undefined : await this.findSession(workspaceId, memberId, sessions, root, versionSnapshot);
+    if (session && !this.bindingChanges.has(key) && !this.closedSessions.has(session.id)) {
+      if (isOnline(session.status.state) && this.deliveryErrors.get(key)?.sessionId !== session.id) {
+        this.problems.delete(key);
+      }
+      const { metrics: _metrics, ...status } = this.deliveryStatus(key, session.id, session.status);
+      return { session, warnings: session.warnings, status };
+    }
+    if (this.starting.has(key)) return { warnings: [], status: { state: 'starting' } };
+    const problem = this.problems.get(key);
+    return { warnings: problem?.warnings ?? [],
+      status: problem ? { state: problem.state, ...(problem.reason ? { reason: problem.reason } : {}) } : { state: 'stopped' } };
+  }
+  async liveStatuses(snapshot: Project, members = snapshot.group.members, liveSessions?: SessionSummary[],
+    versionSnapshot: ReadonlyMap<string, number> = this.captureVersions()) {
+    const sessions = liveSessions ?? await this.listSessions();
+    return Promise.all(members.map(async member => {
+      const { session, warnings, status } = await this.liveStatus(snapshot.workspaceId, member.id, sessions, snapshot.root, versionSnapshot);
+      return { memberId: member.id, session, sessionId: session?.id, recordId: session?.recordId, warnings, status };
+    }));
+  }
+  async status(p: Document) {
+    const snapshot = await this.store.project(p.workspaceId);
+    const hasFallbacks = snapshot.group.members.some(member => member.fallbackIdentities?.length || member.fallbackOrigin);
+    const [catalog, adapters, states, unavailable] = await Promise.all([
+      readCatalog(this.store.home, hasFallbacks ? ['identity', 'harness', 'gateway', 'skill', 'mcp', 'combination'] : ['identity', 'harness', 'gateway']),
+      this.adapters(),
+      this.liveStatuses(snapshot),
+      hasFallbacks ? unavailableFallbackBindings(this.host) : new Set<string>(),
+    ]);
+    const capabilitiesByTarget = new Map(adapters.map(a => [a.targetId, a.capabilities]));
+    const adapterTargets = new Set(capabilitiesByTarget.keys());
+    const bucketedTargets = bucketedTargetsFromAdapters(adapters);
+    return states.map(({ session, ...state }, index) => {
+      const member = snapshot.group.members[index];
+      const { harness, identity } = resolveIdentity(catalog.resources, memberRef(member));
+      const targetId = session?.targetId ?? harness?.targetId;
+      const scope = quotaScopeOf(memberRef(member), catalog, session, bucketedTargets);
+      const fallback = this.quota && memberFallbackStatus(snapshot.group, member, catalog, adapterTargets, unavailable, this.quota, session, bucketedTargets);
+      const capabilities = targetId === undefined ? undefined : capabilitiesByTarget.get(targetId);
+      const savedCapabilities = harness && capabilitiesByTarget.get(harness.targetId);
+      const openDesktop = savedCapabilities?.openDesktop === true && resolveSessionRoute(identity).mode === 'native';
+      const metrics = this.metricsFor(snapshot.workspaceId, member.id, {
+        online: isOnline(state.status.state), disabled: member.disabled === true, liveMetrics: session?.status.metrics,
+        sessionId: session?.id,
+      });
+      return {
+        ...state,
+        ...(metrics ? { metrics } : {}),
+        tui: this.tuiStatus(snapshot.workspaceId, member.id),
+        gatewayId: scope?.scope === 'gateway' ? scope.id : undefined,
+        quotaScope: scope,
+        quota: this.quota?.getScope(scope),
+        ...(fallback && { fallback }),
+        capabilities: {
+          steer: capabilities?.steer === true,
+          interrupt: capabilities?.interrupt === true,
+          openTui: capabilities?.openTui,
+          tuiResume: capabilities?.tuiResume,
+          openDesktop,
+          recoveryActions: (savedCapabilities?.recoveryActions ?? []).filter(action => action !== 'reopen-desktop' || openDesktop),
+        },
+      };
+    });
+  }
+}

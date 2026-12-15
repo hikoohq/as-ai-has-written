@@ -1,0 +1,111 @@
+import { useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
+import type { IdentityOption } from "./types.js";
+
+function resolveEffectiveCwd(workspaceRoot?: string, memberCwd?: string): string | null {
+  const root = workspaceRoot?.trim();
+  const rel = memberCwd?.trim();
+  if (!root && !rel) return null;
+  if (!rel || rel === ".") return root || ".";
+  if (/^([a-zA-Z]:[\\/]|\/)/.test(rel)) return rel;
+  if (!root) return rel;
+  return `${root.replace(/[\\/]+$/, "")}/${rel.replace(/^\.[\\/]/, "")}`;
+}
+
+export interface IdentityEffectiveSummaryProps {
+  identity:
+    | Pick<
+        IdentityOption,
+        | "name"
+        | "targetId"
+        | "harnessId"
+        | "model"
+        | "gateway"
+        | "gatewayName"
+        | "reasoningEffort"
+        | "systemPrompt"
+        | "resolvedTools"
+        | "issues"
+      >
+    | null
+    | undefined;
+  workspaceRoot?: string;
+  memberCwd?: string;
+  showTools?: boolean;
+}
+
+export function IdentityEffectiveSummary({
+  identity,
+  workspaceRoot,
+  memberCwd,
+  showTools = false,
+}: IdentityEffectiveSummaryProps) {
+  useUiLocale();
+  if (!identity) return null;
+
+  const harnessLabel = identity.targetId || identity.harnessId || t("written.idSummary.harnessNone", "未指定引擎");
+  const modelLabel = identity.model
+    ? identity.reasoningEffort
+      ? `${identity.model} (${identity.reasoningEffort})`
+      : identity.model
+    : t("written.idSummary.modelDefault", "跟随引擎默认");
+  const gatewayLabel = identity.gatewayName || identity.gateway || t("written.idSummary.gatewayDirect", "引擎直连");
+  const effectiveCwd = resolveEffectiveCwd(workspaceRoot, memberCwd);
+  const promptText = identity.systemPrompt?.trim() ?? "";
+  const builtInTools = showTools ? (identity.resolvedTools ?? []) : [];
+
+  return (
+    <div className="written-id-summary" aria-label={t("written.idSummary.aria", "所选身份生效属性摘要")}>
+      <div className="written-id-summary-row">
+        <span className="written-id-summary-item">
+          <span className="written-id-summary-k">{t("written.idSummary.harness", "AI 引擎")}</span>
+          <span className="written-id-summary-v">{harnessLabel}</span>
+        </span>
+        <span className="written-id-summary-item">
+          <span className="written-id-summary-k">{t("written.idSummary.model", "模型")}</span>
+          <span className="written-id-summary-v">{modelLabel}</span>
+        </span>
+        <span className="written-id-summary-item">
+          <span className="written-id-summary-k">{t("written.idSummary.gateway", "网关")}</span>
+          <span className="written-id-summary-v">{gatewayLabel}</span>
+        </span>
+      </div>
+
+      {effectiveCwd && (
+        <div className="written-id-summary-cwd" title={effectiveCwd}>
+          <span className="written-id-summary-k">{t("written.idSummary.cwd", "生效工作目录")}</span>
+          <code className="written-id-summary-path">{effectiveCwd}</code>
+        </div>
+      )}
+
+      {showTools && (
+        <div className="written-id-summary-tools">
+          <span className="written-id-summary-k">{t("written.idSummary.tools", "身份自带工具")}</span>
+          {builtInTools.length === 0 ? (
+            <span className="written-id-summary-muted">{t("written.idSummary.toolsNone", "无额外自带工具")}</span>
+          ) : (
+            <div className="written-id-summary-tool-chips">
+              {builtInTools.map((tool) => (
+                <span key={`${tool.kind}:${tool.id}`} className="written-eff-tool-chip is-identity">
+                  <span className="written-eff-tool-src">{t("written.idSummary.toolsSrc", "身份自带")}</span>
+                  <span>
+                    {tool.kind === "mcp" ? "MCP" : "Skill"} · {tool.name}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {promptText && (
+        <details className="written-id-prompt-details">
+          <summary className="written-id-prompt-toggle">
+            {t("written.idSummary.promptToggle", "查看身份系统提示词（只读 · {n} 字）", { n: promptText.length })}
+          </summary>
+          <pre className="written-id-prompt-body">{promptText}</pre>
+        </details>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,1253 @@
+import { randomUUID } from 'node:crypto';
+import { stat } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type EvaluationFeatureMode, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type QuotaScopeRef, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
+import { configDigest, object, readCatalog, resolveHikooHome, resolveWorkspaceArchived, workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
+import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
+import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
+import { groupImageScope, imageReadInput, imageUploadInput, readImage, uploadImage, type AttachmentScope } from './attachments.js';
+import { AskUserCoordinator, askUserInputs } from './ask-user.js';
+import { GROUP_TOOLS, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS } from './contract.js';
+import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
+import { createStoreQueue, GroupStore, hasGroupSecretary, id, text } from './store.js';
+import { getGroupUsage } from './group-usage.js';
+import { HistorianService, historianInputs } from './historian.js';
+import {
+  EvalScenarioDistiller,
+  evalScenarioDistillInputSchema,
+  evalScenarioRedactInputSchema,
+  evalScenarioSaveInputSchema,
+} from './eval-scenario-distill.js';
+import { OrgChartService } from './org-chart.js';
+import { extractPortableGroupTemplate, GroupTemplates, templateMetadataSchema } from './templates.js';
+import { Members, type SessionSummary } from './members.js';
+import { MemberFallback } from './member-fallback.js';
+import { DeliveryQueue } from './delivery.js';
+import { safeFailureReason } from './delivery-errors.js';
+import { Chat } from './chat.js';
+import { listDocs, readDoc } from './docs.js';
+import { localFileReadInput, readLocalFile } from './local-file.js';
+import { clearProgress, progressPatchSchema, readProgress, writeProgressPatch } from './progress.js';
+import { IdleWatcher } from './idle-watch.js';
+import { SessionAutoRotator } from './session-rotation.js';
+import { PatrolCoordinator } from './patrol.js';
+import { Secretary, secretaryMarketLocalOptions } from './secretary.js';
+import { assertActionWorkspace, assertIdleScope, assertManagedGroup, secretaryActionDenied, type SecretaryActionContext } from './secretary-actions.js';
+import { chiefSecretaryRequired } from './secretary-permissions.js';
+import { callEchoes, memberContextInputSchema, readMemberContextView } from './context.js';
+import { LiveTurnTracker } from './live-turns.js';
+import { RelayService } from './relay-runner.js';
+import { relayInputs } from './relay-types.js';
+import { ChannelBridge, channelBindingInputSchema, channelBridgeAccess, channelBridgeInboundInputSchema } from './channel-bridge.js';
+import { GatewayQuota, quotaScopeOf } from './quota.js';
+import { Tasks, taskAssignSchema, taskReassignSchema, taskSetStatusSchema, type TaskActor } from './tasks.js';
+import { memberDisplayName, memberRef, resolveMemberIdentityName } from './rules.js';
+import { ListPrefsStore, listPrefsSetInput, listPrefsSetManyInput } from './list-prefs.js';
+import {
+  secretaryAttachInputSchema, secretaryConfigureInputSchema, secretaryCreateInputSchema, secretaryDecideInputSchema, secretaryDeleteInputSchema,
+  secretaryDisplayName, secretaryGetInputSchema, secretaryRotateInputSchema, secretarySendInputSchema, secretarySetGroupsInputSchema, secretaryTargetInputSchema,
+} from './secretary-store.js';
+
+registerErrorRefs(PLUGIN_ERROR_REGISTRY);
+
+const GROUP_FORBIDDEN = 'Group controls require the host or their own window.';
+const MEMBER_FORBIDDEN = 'Member connection required.';
+const CHANNEL_FORBIDDEN = 'Channel bridge requires the host or a channel provider.';
+
+function catalogChannel(tools: unknown[]) {
+  return { tools, fingerprint: configDigest(tools), count: tools.length };
+}
+const hostMcpCatalog: HostMcpCatalog = {
+  providerPluginId: PLUGIN_ID, providerVersion: PLUGIN_MANIFEST.version,
+  channels: {
+    [HOST_MCP_BY_SCOPE.member]: catalogChannel(GROUP_TOOLS),
+    [HOST_MCP_BY_SCOPE.secretary]: catalogChannel(SECRETARY_TOOLS),
+    [HOST_MCP_BY_SCOPE.relay]: catalogChannel(RELAY_TOOLS),
+  } satisfies Record<HostMcpName, ReturnType<typeof catalogChannel>>,
+};
+
+const workspaceInput = z.object({ workspaceId: hikooIdSchema });
+const workspaceQuickCreateInput = z.strictObject({
+  id: hikooIdSchema.optional(),
+  name: nonEmptyStringSchema,
+  rootPath: z.string().optional(),
+  repos: z.array(z.strictObject({
+    id: hikooIdSchema,
+    path: nonEmptyStringSchema,
+    defaultBranch: nonEmptyStringSchema.optional(),
+  })).optional(),
+  tags: z.array(z.string()).max(32).optional(),
+});
+const workspaceSetArchivedInput = z.strictObject({
+  workspaceId: hikooIdSchema,
+  archived: z.boolean(),
+});
+const memberInput = z.object({ workspaceId: hikooIdSchema, memberId: hikooIdSchema });
+const fallbackApplyInput = memberInput.extend({ identityId: hikooIdSchema.optional() });
+const terminalMode = z.enum(['embedded', 'external']).optional();
+const interruptIfRunning = z.boolean().optional();
+const memberSetDisabledInput = z.object({ workspaceId: hikooIdSchema, memberId: hikooIdSchema, disabled: z.boolean() });
+const groupsCreateInput = z.object({
+  workspaceId: hikooIdSchema.optional(),
+  workspace: z.record(z.string(), z.unknown()).optional(),
+  group: z.unknown(),
+  orgChart: z.unknown().optional(),
+});
+const groupsUpdateInput = z.object({ workspaceId: hikooIdSchema, group: z.unknown() });
+const labelValues = z.array(z.string());
+const secretarySetUserTagsInput = secretaryTargetInputSchema.extend({ tags: labelValues });
+const templateTarget = z.object({ id: hikooIdSchema });
+const templateInput = templateMetadataSchema.pick({ description: true }).extend({
+  id: hikooIdSchema.optional(), userTags: labelValues.optional(),
+});
+const templateSaveInput = templateInput.extend({ group: z.unknown(), create: z.boolean().optional() });
+const marketAccess = { kind: 'plugin', allowPrivileges: ['market', 'evaluation'] } as const;
+const marketIdSchema = z.strictObject({ id: hikooIdSchema });
+const marketApplyAccess = { kind: 'plugin', allowPrivileges: ['market'] } as const;
+const marketApplySchema = marketIdSchema.extend({
+  expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).nullable(), document: z.record(z.string(), z.unknown()),
+});
+const marketTemplateApply = marketApplySchema.extend({ initialMemberHarnesses: z.record(hikooIdSchema, hikooIdSchema).optional() });
+const marketSecretaryApply = marketApplySchema.extend({ initialLocalOptions: secretaryMarketLocalOptions.optional() });
+const templateExtractInput = templateInput.extend({ workspaceId: hikooIdSchema, name: nonEmptyStringSchema.optional() });
+const channelInput = z.object({ pluginId: nonEmptyStringSchema, accountId: hikooIdSchema.optional() });
+const channelOwner = hikooIdSchema.nullable();
+const channelSettings = channelInput.extend({
+  label: z.string().trim().max(120).optional(), secretaryId: channelOwner.optional(), egressNodeId: hikooIdSchema.nullable().optional(),
+});
+const channelFields = z.record(z.string(), z.unknown());
+const chatListInput = workspaceInput.extend({
+  afterSeq: z.number().int().nonnegative().optional(),
+  beforeSeq: z.number().int().nonnegative().optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+});
+const chatSteerInput = z.object({
+  workspaceId: hikooIdSchema,
+  memberId: hikooIdSchema,
+  text: nonEmptyStringSchema,
+  attachments: z.never().optional(),
+});
+function imageScopeInput<T extends z.ZodRawShape>(fields: T) {
+  return z.discriminatedUnion('scope', [
+    workspaceInput.extend({ ...fields, scope: z.literal('group') }).strict(),
+    secretaryTargetInputSchema.extend({ ...fields, scope: z.literal('secretary') }).strict(),
+    relayInputs.get.pick({ workspaceId: true, threadId: true }).extend({ ...fields, scope: z.literal('relay') }).strict(),
+  ]);
+}
+const attachmentUploadInput = imageScopeInput(imageUploadInput.shape);
+const attachmentReadInput = imageScopeInput(imageReadInput.shape);
+type AttachmentTarget = z.infer<ReturnType<typeof imageScopeInput<{}>>>;
+const chatResendInput = z.object({
+  workspaceId: hikooIdSchema,
+  to: hikooIdSchema,
+  messageId: nonEmptyStringSchema,
+  confirmUncertain: z.boolean().optional(),
+});
+const docReadInput = z.object({ workspaceId: hikooIdSchema, name: nonEmptyStringSchema });
+const progressSetInput = z.strictObject({ workspaceId: hikooIdSchema, progress: progressPatchSchema });
+const taskOverviewInput = z.strictObject({ workspaceIds: z.array(hikooIdSchema).optional() });
+const idleDismissInput = z.object({ workspaceId: hikooIdSchema, escalatedId: nonEmptyStringSchema });
+const hostMcpNameSchema = z.enum(Object.values(HOST_MCP_BY_SCOPE));
+const hostMcpToolsInput = z.object({ name: hostMcpNameSchema });
+const hostMcpCallInput = z.object({
+  name: hostMcpNameSchema,
+  tool: nonEmptyStringSchema,
+  arguments: z.record(z.string(), z.unknown()),
+});
+
+function requireHostMcpScope(name: HostMcpName, c: RpcCallContext | undefined) {
+  if (!c?.member || c.callerKind !== 'member' || c.member.ownerPluginId !== PLUGIN_ID) {
+    throw forbidden(MEMBER_FORBIDDEN);
+  }
+  const { scope, hostMcpName } = c.member;
+  if (!scope || !Object.hasOwn(HOST_MCP_BY_SCOPE, scope) || HOST_MCP_BY_SCOPE[scope] !== name ||
+      (hostMcpName !== undefined && hostMcpName !== name)) throw forbidden('Host MCP scope mismatch.');
+  return c.member;
+}
+
+function normalizeGroupSecretary(group: unknown) {
+  if (group && typeof group === 'object' && 'secretaryId' in group && (group.secretaryId === '' || group.secretaryId === null)) {
+    const { secretaryId: _unset, ...rest } = group;
+    return rest;
+  }
+  return group;
+}
+
+async function groupActivity(root: string) {
+  const paths = workspacePaths(root);
+  const mtime = (file: string) => stat(file).then(value => value.mtimeMs, () => 0);
+  const [{ progress }, eventsAt, groupAt] = await Promise.all([
+    readProgress(root), mtime(paths.events), mtime(paths.group),
+  ]);
+  const latest = Math.max(eventsAt, groupAt, Date.parse(progress?.updatedAt ?? '') || 0);
+  const lastActivityAt = latest ? new Date(latest).toISOString() : undefined;
+  if (!progress) return { lastActivityAt };
+  const { status, steps, updatedAt } = progress, blocked = steps.filter(step => step.status === 'blocked');
+  const activeStepTitle = (steps.find(step => step.status === 'in_progress') ?? steps.find(step => step.status === 'queued'))?.title ?? progress.title;
+  const blockedTitle = blocked[0]?.title ?? (status === 'blocked' ? progress.summary ?? progress.title : undefined);
+  return { lastActivityAt, progress: {
+    status, done: steps.filter(step => step.status === 'done').length, total: steps.length, blockedCount: blocked.length,
+    activeStepTitle, ...(blockedTitle && { blockedTitle }), updatedAt,
+  } };
+}
+
+export const createAsAiHasWrittenPlugin = (
+  { historianMode, evaluationMode }: { historianMode?: HistorianFeatureMode; evaluationMode?: EvaluationFeatureMode } = {},
+): PluginModule => definePlugin(PLUGIN_MANIFEST, (context, kit) => {
+  let groupList: { result: ReturnType<GroupStore['list']>; expiresAt: number } | undefined;
+  const store = new GroupStore(
+    resolveHikooHome(context.homeDir),
+    context.host,
+    createStoreQueue(kit.queue),
+    payload => {
+      if (payload.groupChanged) {
+        groupList = undefined;
+        members.invalidateWorktrees(typeof payload.workspaceId === 'string' ? payload.workspaceId : undefined);
+      }
+      kit.events.emit('changed', payload);
+    },
+  );
+  const hasActiveSessions = async (workspaceId: string) => {
+    const active = await context.host.callCapability<unknown[]>('harness.runtime', 'sessions.activeInWorkspace', { workspaceId }).catch(() => []);
+    return Array.isArray(active) && active.length > 0;
+  };
+  const reclaimWorkspaceServices = (workspaceId: string) => members.workspaceServices.reclaim(workspaceId);
+  const listPrefs = new ListPrefsStore(store, context.dataDir, async (workspaceId, archived) => {
+    groupList = undefined;
+    await idleWatch.notifyActivity(workspaceId);
+    await patrol.onGroupChanged(workspaceId);
+    if (!archived) delivery.kick(workspaceId);
+  }, hasActiveSessions, reclaimWorkspaceServices);
+  store.setArchiveSyncHandler(async (workspaceId, archived) => {
+    await listPrefs.syncGroupArchived(workspaceId, archived, false);
+  });
+  const listGroups = () => {
+    if (groupList && groupList.expiresAt > performance.now()) return groupList.result;
+    const result = store.list();
+    const entry = groupList = { result, expiresAt: Infinity };
+    void result.then(() => { entry.expiresAt = performance.now() + 500; }, () => {
+      if (groupList === entry) groupList = undefined;
+    });
+    return result;
+  };
+  const setTemplateUserTags = (id: string, tags: string[]) =>
+    context.host.callCapability<string[]>('hikoo.core', 'tags.set', { kind: 'template', id, tags });
+  const removeResourceTags = (kind: 'template' | 'secretary', id: string) =>
+    context.host.callCapability('hikoo.core', 'tags.remove', { kind, id }).catch(error =>
+      context.logger.warn('Failed to clear private tags after deletion.', { kind, id, error: String(error) }));
+  const templates = new GroupTemplates(store.home, setTemplateUserTags);
+  const liveTurns = new LiveTurnTracker();
+  const askUser = new AskUserCoordinator(scope => kit.events.emit('askUser.changed', { scope }));
+  const resumeDeliveries = (recovery?: Parameters<DeliveryQueue['all']>[0]) => {
+    void delivery.all(recovery).catch(error => context.logger.error('Could not resume queued deliveries.', { message: String(error) }));
+  };
+  const quota = new GatewayQuota(context.host, kit.events, () => {
+    chat.resumeDeferredLeadStarts();
+    resumeDeliveries();
+  });
+  const members: Members = new Members(store, context.host, PLUGIN_ID, liveTurns, quota, payload => kit.events.emit('direct.failed', payload), {
+    busy: key => delivery.sending.has(key) || delivery.steering.has(key),
+    rotating: (workspaceId, memberId) => delivery.isRotating(workspaceId, memberId),
+    fallbackBeforeStart: (workspaceId, memberId) => delivery.reconcileFallback(workspaceId, memberId, 'start'),
+    kick: (workspaceId, memberId) => delivery.kick(workspaceId, memberId),
+  }, context.logger);
+  const relay = new RelayService(members, liveTurns, askUser, context.logger, ({ workspaceId, threadId }, catalogChanged) => {
+    if (catalogChanged) groupList = undefined;
+    kit.events.emit('changed', { workspaceId, threadId, relayChanged: true });
+  }, quota);
+  const historian = new HistorianService(store, context.logger, payload => kit.events.emit('changed', payload), historianMode);
+  const evalDistiller = new EvalScenarioDistiller(store.home, context.host);
+  const evaluationEnabled = isEvaluationFeatureEnabled(evaluationMode);
+  const evaluationHandler = <TInput, TResult>(handler: RpcMethodSpec<TInput, TResult>['handler']) =>
+    evaluationEnabled ? handler : () => {
+      throw failedPrecondition('评测功能即将上线，当前暂未开放。', { code: EVALUATION_COMING_SOON_CODE });
+    };
+  const refreshHistorian = (refresh: () => Promise<void>) => {
+    if (!isHistorianFeatureEnabled(historianMode)) return;
+    void kit.queue.run('historian', refresh).catch(error =>
+      context.logger.error('Could not schedule historian jobs.', { message: String(error) }));
+  };
+  kit.events.onTopic('opendata.changed', payload => {
+    groupList = undefined;
+    members.invalidateWorktrees();
+    const data = payload as { kind?: string; resourceKind?: string } | undefined;
+    const kind = data?.kind;
+    if (!kind || kind === 'workspace') store.invalidateGroupBindings();
+    if (kind === 'network-routing') kit.events.emit('channels.changed', {});
+    if (kind === 'workspace') refreshHistorian(() => historian.syncSchedules());
+    if (kind === 'user-tags' && data?.resourceKind === 'workspace') {
+      kit.events.emit('changed', { workspaceId: '', groupChanged: true });
+    }
+  });
+  kit.events.onTopic('hikoo.library-of-ai.changed', payload => {
+    groupList = undefined;
+    members.invalidateWorktrees();
+    const data = payload as { workspaceId?: string; workspaceChanged?: boolean; tagsChanged?: boolean; archived?: boolean;
+      groupSynced?: boolean; removed?: boolean; filesChanged?: boolean } | undefined;
+    if (!data?.filesChanged || data.workspaceChanged || data.tagsChanged || data.archived !== undefined || data.groupSynced || data.removed)
+      store.invalidateGroupBindings();
+    if (!data) return;
+    if (typeof data.workspaceId === 'string' && (data.archived === true || data.removed === true))
+      void reclaimWorkspaceServices(data.workspaceId);
+    if (typeof data.workspaceId === 'string' && data.removed === true) {
+      const wsId = data.workspaceId;
+      idleWatch.forget(wsId);
+      patrol.forget(wsId);
+      liveTurns.forgetGroup(wsId);
+      members.forgetWorkspaceMetrics(wsId);
+      store.changed(wsId, { groupChanged: true });
+      void listPrefs.remove('group:' + wsId).then(() => store.changed(wsId, { listPrefsChanged: true }))
+        .catch(error => context.logger.error('Could not remove workspace list preferences.', { workspaceId: wsId, message: String(error) }));
+    } else if (typeof data.workspaceId === 'string' && typeof data.archived === 'boolean' && data.groupSynced) {
+      const wsId = data.workspaceId;
+      const archived = data.archived;
+      void listPrefs.syncGroupArchived(wsId, archived, false)
+        .then(async () => {
+          await idleWatch.notifyActivity(wsId);
+          await patrol.onGroupChanged(wsId);
+          if (!archived) delivery.kick(wsId);
+          store.changed(wsId, { groupChanged: true, listPrefsChanged: true });
+        })
+        .catch(error => context.logger.error('Could not synchronize workspace archive change.', { workspaceId: wsId, message: String(error) }));
+    } else if (data.workspaceChanged || data.tagsChanged || data.filesChanged) {
+      store.changed(typeof data.workspaceId === 'string' ? data.workspaceId : '',
+        { ...((data.workspaceChanged || data.tagsChanged) && { groupChanged: true }), ...(data.filesChanged && { filesChanged: true }) });
+    }
+  });
+  const delivery: DeliveryQueue = new DeliveryQueue(store, members, context.logger, quota, {
+    onMemberStopped: workspaceId => idleWatch.finishCompletedGroup(workspaceId),
+    onFallbackCheck: (workspaceId, memberId, trigger) => fallback.reconcile(workspaceId, memberId, trigger),
+    liveTurns,
+  });
+  const fallback = new MemberFallback(delivery, quota, kit.queue);
+  const patrol = new PatrolCoordinator(store, delivery, context.logger);
+  const idleWatch = new IdleWatcher(store, delivery, context.logger, {
+    onEscalateToSecretary: info => secretary.prepareEscalation(info),
+    wasPatrolDeliveredSince: (wsId, sinceMs) => patrol.wasPatrolDeliveredSince(wsId, sinceMs),
+    onSnapshot: (snapshot, states, escalatedToL2) => patrol.onSnapshot(snapshot, states, escalatedToL2),
+    onCompleted: async workspaceId => {
+      await reclaimWorkspaceServices(workspaceId);
+      await patrol.onGroupChanged(workspaceId);
+    },
+  });
+  const sessionRotator = new SessionAutoRotator(delivery, { onRotation: (workspaceId, memberId, messages) => {
+    void idleWatch.notifyActivity(workspaceId, undefined, [memberId]);
+    for (const message of messages) void patrol.onGroupMessage(workspaceId, message).catch(error =>
+      context.logger.error('Could not update patrol after session rotation.', { workspaceId, message: String(error) }));
+  } });
+  delivery.setSessionRotator(sessionRotator);
+  const chat = new Chat(
+    store,
+    delivery,
+    PLUGIN_ID,
+    idleWatch,
+    (workspaceId, message, targetSecretaryId, via) => secretary.notifyGroupReply(workspaceId, message, targetSecretaryId, via),
+    (wsId, message) => patrol.onGroupMessage(wsId, message),
+    wsId => { void patrol.onGroupChanged(wsId); },
+    (workspaceId, leadId, input) => secretary.proposeTeamPlan(workspaceId, leadId, input),
+    group => secretary.listGroupSecretaries(group),
+    liveTurns,
+    fallback,
+  );
+  const tasks = new Tasks(chat);
+  const secretary: Secretary = new Secretary(chat, idleWatch, context.logger, liveTurns, tasks, templates, askUser,
+    (secretaryId, text, replyTo, attachments) => attachments?.length
+      ? channelBridge.sendSecretaryMessage(secretaryId, text, replyTo, attachments)
+      : channelBridge.onSecretaryMessage(secretaryId, text, replyTo),
+    (secretaryId, messageId, outcome) => channelBridge.onSecretaryFailure(secretaryId, messageId, outcome),
+    configs => channelBridge.countBindingsBySecretary(configs), id => channelBridge.hasExplicitBindingsForSecretary(id),
+    (id, configs, nextChiefId) => channelBridge.unbindSecretary(id, configs, nextChiefId), quota, historianMode);
+  const secretaryFallback = secretary.attachFallback(quota, kit.queue);
+  quota.setChangeHandler(() => { fallback.quotaChanged(); secretaryFallback.quotaChanged(); });
+  quota.setAlertHandler((snapshot, meta) => secretary.notifyQuotaAlert(snapshot, meta));
+  const orgChart = new OrgChartService(store, context.host, workspaceId => store.changed(workspaceId, { orgChartChanged: true }),
+    async id => {
+      const config = (await secretary.configs()).find(item => item.id === id && item.enabled);
+      if (config?.identity) return { identity: config.identity };
+      if (config?.harness) return { harness: config.harness };
+    });
+  const onGroupCreated = async (workspaceId: string, chart?: unknown) => {
+    const chartSaved = !chart || await orgChart.seedFromTemplate(workspaceId, chart);
+    void patrol.onGroupChanged(workspaceId);
+    return chartSaved;
+  };
+  secretary.attachGroupCreated(onGroupCreated);
+  const deleteSecretary = ({ secretaryId, handoffToSecretaryId }: z.infer<typeof secretaryDeleteInputSchema>,
+    selfDelete?: SecretaryActionContext['afterReceipt']) =>
+    secretary.delete(secretaryId, { handoffToSecretaryId, selfDelete,
+      afterDelete: async () => {
+        await removeResourceTags('secretary', secretaryId);
+        await listPrefs.remove('secretary:' + secretaryId);
+      },
+    });
+  const secretaryFallbackInput = secretaryTargetInputSchema.extend({ identityId: hikooIdSchema.optional() });
+  const channelBridge: ChannelBridge = new ChannelBridge(context, kit.events, secretary, () => store.changed('', { secretaryChanged: true }));
+  const requireSecretary = async (id: string) => {
+    if (!(await secretary.has(id))) throw notFound('秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
+  };
+  const withChannelOwner = <T>(secretaryId: string | null | undefined, run: () => Promise<T>) =>
+    secretaryId ? store.queue.run(async () => {
+      await requireSecretary(secretaryId);
+      return run();
+    }) : run();
+
+  const ownUi = <TInput, TResult>(
+    spec: { input?: z.ZodType<TInput>; handler: (input: TInput, caller: RpcCallContext | undefined) => Promise<TResult> | TResult },
+    queue?: 'templates' | 'secretary-config' | 'historian',
+  ) => rpcMethod({ access: 'ownUi', forbiddenMessage: GROUP_FORBIDDEN, ...spec,
+    handler: (input, caller) => queue ? kit.queue.run(queue, async () => spec.handler(input, caller)) : spec.handler(input, caller) });
+
+  const library = <T = unknown>(method: string, input: Record<string, unknown>) =>
+    context.host.callCapability<T>('workspaces', method, input, { pluginId: 'hikoo.library-of-ai' });
+  const workspaceFiles = (method: 'list' | 'read' | 'write' | 'trash' | 'reveal') =>
+    (input: Record<string, unknown>) => library('workspaces.files.' + method, input);
+
+  const withImageScope = <T>(p: AttachmentTarget, run: (scope: AttachmentScope) => Promise<T>) => {
+    if (p.scope === 'group') return store.queue.run(p.workspaceId, async () => run(groupImageScope((await store.project(p.workspaceId)).root)));
+    if (p.scope === 'secretary') return store.queue.run(async () => run(await secretary.attachmentScope(p.secretaryId)));
+    return relay.withAttachmentScope(p, run);
+  };
+
+  const saveTemplate = (input: z.infer<typeof templateSaveInput>, onOverwrite?: () => Error) =>
+    templates.save({ ...input, group: normalizeGroupSecretary(input.group) }, { onOverwrite });
+  const extractTemplate = async ({ workspaceId, name, ...input }: z.infer<typeof templateExtractInput>, onOverwrite?: () => Error) => {
+    const { group } = await store.project(workspaceId);
+    const chartResult = await orgChart.get(workspaceId).catch(() => undefined);
+    const curatedChart = chartResult && chartResult.chart.source !== 'auto' ? chartResult.chart : undefined;
+    return templates.save(
+      {
+        ...input,
+        group: {
+          specVersion: '1',
+          ...extractPortableGroupTemplate(group),
+          name: name ?? group.name,
+          ...(curatedChart ? { orgChart: curatedChart } : {}),
+        },
+      },
+      { onOverwrite },
+    );
+  };
+
+  const updateGroupSettings = (p: z.infer<typeof groupsUpdateInput>, actor?: SecretaryActionContext) => kit.queue.run('group-settings:' + p.workspaceId, async () => {
+    let bindingChanges: string[] = [];
+    const { idleActivity, idleActivityMembers, newlyDisabled: _newlyDisabled, ...result } = await store.updateGroup(
+      p.workspaceId,
+      current => {
+        const normalized = normalizeGroupSecretary(p.group);
+        if (!actor) return normalized;
+        const group = object(normalized, 'group');
+        const secretaryId = Object.hasOwn(object(p.group, 'group'), 'secretaryId') ? group.secretaryId : current.secretaryId;
+        if (actor.isChief) return { ...group, secretaryId };
+        const { leadFullControl, leadMemberId } = current;
+        const locked = { leadFullControl, leadMemberId };
+        if (Object.entries(locked).some(([key, value]) => group[key] !== undefined && group[key] !== value))
+          throw secretaryActionDenied('groups.update');
+        return { ...group, ...locked, secretaryId };
+      },
+      async ({ snapshot, previous, group, newlyDisabled: disabledIds }) => {
+        if (previous.secretaryId !== group.secretaryId) {
+          await secretary.groupBindingChanged(snapshot.workspaceId, previous.secretaryId);
+        }
+        for (const memberId of disabledIds) {
+          await delivery.failQueuedForMember(snapshot, memberId, 'MEMBER_DISABLED');
+        }
+      },
+      {
+        validateSecretary: requireSecretary,
+        reclaimServices: reclaimWorkspaceServices,
+        async stageBindings(project, group, catalog) {
+          const { memberIds, rollback } = await members.stageBindingChanges(project, group, catalog);
+          bindingChanges = memberIds;
+          return rollback;
+        },
+        async authorize(previous, next) {
+          if (!actor) return;
+          const { isChief } = await secretary.activeGroupActor(actor.secretaryId);
+          assertManagedGroup(actor.secretaryId, { group: previous }, isChief, 'groups.update');
+          if (!isChief && (previous.leadFullControl !== next.leadFullControl || previous.leadMemberId !== next.leadMemberId ||
+              previous.secretaryId !== next.secretaryId || (actor.secretaryId !== previous.secretaryId &&
+              !isDeepStrictEqual(previous.coSecretaryIds ?? [], next.coSecretaryIds ?? []))))
+            throw secretaryActionDenied('groups.update');
+        },
+      },
+    );
+    if (result.group.lifecycle === 'paused' || result.group.lifecycle === 'completed') {
+      await reclaimWorkspaceServices(result.workspaceId);
+    }
+    if (idleActivity) await idleWatch.notifyActivity(result.workspaceId, undefined, idleActivityMembers);
+    const stopTargets = [...new Set([
+      ...result.removed,
+      ...result.group.members.filter(m => m.disabled === true).map(m => m.id),
+    ])];
+    const stopFailures: { memberId: string; message: string }[] = [];
+    for (const memberId of stopTargets) {
+      try {
+        await delivery.stop({ workspaceId: result.workspaceId, memberId }, { disabledOrRemovedOnly: true });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        context.logger.error('Could not stop a removed or disabled member.', { memberId, message });
+        stopFailures.push({ memberId, message });
+      }
+    }
+    for (const memberId of bindingChanges) {
+      try {
+        await members.rebind(result.workspaceId, memberId);
+        delivery.kick(result.workspaceId, memberId);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        context.logger.error('Could not switch the member session binding.', { memberId, message });
+        stopFailures.push({ memberId, message });
+      }
+    }
+    void patrol.onGroupChanged(result.workspaceId);
+    void fallback.reconcile(result.workspaceId);
+    delivery.kick(result.workspaceId);
+    if (stopFailures.length > 0) {
+      throw failedPrecondition(
+        `项目组配置已保存，但未能更新以下成员会话：${stopFailures.map(f => `${f.memberId}（${f.message}）`).join('、')}。请重新保存设置后重试。`,
+        { code: 'MEMBER_STOP_FAILED', members: stopFailures },
+      );
+    }
+    return result;
+  });
+
+  const methods = kit.rpc({
+    'channelBridge.listTargets': rpcMethod({
+      capability: 'channel.bridge',
+      access: channelBridgeAccess, forbiddenMessage: CHANNEL_FORBIDDEN, handler: () => channelBridge.listTargets(),
+    }),
+    'channelBridge.inbound': rpcMethod({
+      capability: 'channel.bridge',
+      access: channelBridgeAccess, forbiddenMessage: CHANNEL_FORBIDDEN, input: channelBridgeInboundInputSchema,
+      handler: (input, caller) => channelBridge.inbound(input, caller),
+    }),
+    'channels.list': ownUi({ handler: () => channelBridge.listChannels() }),
+    'channels.get': ownUi({ input: channelInput, handler: ({ pluginId, ...params }) => channelBridge.callProvider(pluginId, 'channel.config.get', params) }),
+    'channels.save': ownUi({
+      input: channelSettings.extend({
+        enabled: z.boolean().optional(), fields: channelFields.optional(), secrets: z.record(z.string(), z.string().nullable()).optional(),
+      }),
+      handler: ({ pluginId, ...params }) => withChannelOwner(params.secretaryId, () => channelBridge.callProvider(pluginId, 'channel.config.save', params)),
+    }),
+    'channels.accounts.create': ownUi({
+      input: channelSettings.extend({ enabled: z.boolean().optional() }),
+      handler: ({ pluginId, ...params }) => withChannelOwner(params.secretaryId, () => channelBridge.callProvider(pluginId, 'channel.accounts.create', params)),
+    }),
+    'channels.accounts.delete': ownUi({
+      input: channelInput.required({ accountId: true }),
+      handler: ({ pluginId, ...params }) => channelBridge.callProvider(pluginId, 'channel.accounts.delete', params),
+    }),
+    'channels.account.bindSecretary': ownUi({
+      input: channelInput.extend({ secretaryId: channelOwner }),
+      handler: ({ pluginId, ...params }) => withChannelOwner(params.secretaryId, async () => {
+        const result = await channelBridge.callProvider(pluginId, 'channel.account.bindSecretary', params);
+        channelBridge.refresh(pluginId, params.accountId);
+        return result;
+      }),
+    }),
+    'channels.secret.reveal': ownUi({
+      input: channelInput.extend({ key: nonEmptyStringSchema }),
+      handler: ({ pluginId, ...params }) => channelBridge.callProvider(pluginId, 'channel.secret.reveal', params),
+    }),
+    'channels.auth.action': ownUi({
+      input: channelInput.extend({ action: z.enum(['startQr', 'cancelQr', 'startCode', 'logout', 'test', 'webhookSync']), params: channelFields.optional() }),
+      handler: ({ pluginId, ...params }) => channelBridge.callProvider(pluginId, 'channel.auth.action', params),
+    }),
+    'channels.pairing.manage': ownUi({
+      input: channelInput.extend({
+        action: z.enum(['start', 'addSender', 'revoke']), senderId: z.string().optional(), label: z.string().optional(), privateChatId: z.string().optional(),
+      }),
+      handler: ({ pluginId, ...params }) => channelBridge.callProvider(pluginId, 'channel.pairing.manage', params),
+    }),
+    'channels.bindings.set': ownUi({
+      input: channelInput.extend({ bindings: z.array(channelBindingInputSchema) }),
+      handler: ({ pluginId, ...params }) => channelBridge.callProvider(pluginId, 'channel.bindings.set', params),
+    }),
+    'channels.bindings.upsert': ownUi({
+      input: channelInput.extend({ binding: channelBindingInputSchema, previousExternalChatId: nonEmptyStringSchema.optional() }),
+      handler: ({ pluginId, ...params }) => channelBridge.callProvider(pluginId, 'channel.bindings.upsert', params),
+    }),
+    'channels.bindings.remove': ownUi({
+      input: channelInput.extend({ externalChatId: nonEmptyStringSchema }),
+      handler: ({ pluginId, ...params }) => channelBridge.callProvider(pluginId, 'channel.bindings.remove', params),
+    }),
+    'channels.sendTest': ownUi({
+      input: channelInput.extend({ externalChatId: nonEmptyStringSchema, text: z.string().optional() }),
+      handler: ({ pluginId, ...params }) => channelBridge.callProvider(pluginId, 'channel.sendTest', params),
+    }),
+    'groups.list': ownUi({
+      handler: async () => {
+        const { projects, groups: rows, workspaces: rawWorkspaces, ...result } = await listGroups();
+        const relayIds = rawWorkspaces.filter(ws => ws.hasRelay).map(ws => ws.id);
+        const versions = members.captureVersions();
+        const [idleAlerts, summaries, adapters, relayThreads, prefs, memberSummaries, activities] = await Promise.all([
+          idleWatch.alerts(rows), secretary.list(rows), members.adapters().catch(() => []),
+          relayIds.length ? relay.list({}, relayIds).catch(() => []) : Promise.resolve([]),
+          listPrefs.read().catch(() => ({ pinned: [], archived: [] })),
+          members.call<SessionSummary[]>('harness.listSessions').catch(() => undefined)
+            .then(sessions => members.summarizeGroups(projects, sessions, versions)),
+          Promise.all(rows.map(({ rootPath }) => groupActivity(rootPath))),
+        ]);
+        const archivedKeys = new Set(prefs.archived);
+        const workspaces = rawWorkspaces.map(ws => ({
+          ...ws,
+          archived: resolveWorkspaceArchived(
+            ws.workspaceArchived !== undefined ? { archived: ws.workspaceArchived } : undefined,
+            ws.groupLifecycle,
+            archivedKeys.has('group:' + ws.id),
+          ),
+        }));
+        const groups = rows.map((row, index) => ({ ...row, ...memberSummaries.get(row.workspaceId), ...activities[index] }));
+        const adapterCapabilities = Object.fromEntries(adapters.map(({ targetId, capabilities }) => [
+          targetId, { mcp: capabilities?.mcp === true, skills: capabilities?.skills === true, dispatchOnly: capabilities?.dispatchOnly === true,
+            openTui: capabilities?.openTui, tuiResume: capabilities?.tuiResume, openDesktop: capabilities?.openDesktop,
+            openDesktopDirectory: capabilities?.openDesktopDirectory, modelOverride: capabilities?.modelOverride,
+            reasoningEfforts: capabilities?.reasoningEfforts, contextWindowOverride: capabilities?.contextWindowOverride,
+            supportedModelProtocols: capabilities?.supportedModelProtocols },
+        ]));
+        return { ...result, workspaces, groups, idleAlerts, ...summaries, adapterCapabilities, relayThreads, listPrefs: prefs };
+      },
+    }),
+    'workspaces.quickCreate': ownUi({
+      input: workspaceQuickCreateInput,
+      handler: async p => {
+        groupList = undefined;
+        return store.quickCreateWorkspace(p);
+      },
+    }),
+    'workspaceFiles.list': ownUi({ handler: workspaceFiles('list') }),
+    'workspaceFiles.read': ownUi({ handler: workspaceFiles('read') }),
+    'workspaceFiles.write': ownUi({ handler: workspaceFiles('write') }),
+    'workspaceFiles.trash': ownUi({ handler: workspaceFiles('trash') }),
+    'workspaceFiles.reveal': ownUi({ handler: workspaceFiles('reveal') }),
+    'workspaceFiles.cleanupSummary': ownUi({
+      input: workspaceInput.strict(),
+      handler: async input => {
+        const { workspaceId, totalBytes, totalBytesPartial, recommendedReclaimBytes, groupCompleted, archived } =
+          await library<{ workspaceId: string; totalBytes: number; totalBytesPartial?: boolean; recommendedReclaimBytes: number;
+            groupCompleted: boolean; archived: boolean }>('workspaces.cleanup.inspect', input);
+        return { workspaceId, totalBytes, totalBytesPartial, recommendedReclaimBytes, groupCompleted, archived };
+      },
+    }),
+    'workspaces.setArchived': ownUi({
+      input: workspaceSetArchivedInput,
+      handler: async ({ workspaceId, archived }) => {
+        groupList = undefined;
+        const result = await store.setWorkspaceArchived(workspaceId, archived, { hasActiveSessions });
+        if (archived) await reclaimWorkspaceServices(workspaceId);
+        if (result.hasGroup) {
+          await idleWatch.notifyActivity(workspaceId);
+          await patrol.onGroupChanged(workspaceId);
+          if (!archived) delivery.kick(workspaceId);
+        }
+        return result;
+      },
+    }),
+    'groups.get': ownUi({
+      input: workspaceInput.extend({ includeWorktrees: z.boolean().default(true) }),
+      handler: async ({ workspaceId, includeWorktrees }) => {
+        const { group, root } = await store.project(workspaceId);
+        return { group, workspaceId, rootPath: root,
+          worktreesByMember: includeWorktrees ? await members.loadMemberWorktrees(workspaceId, root) : null };
+      },
+    }),
+    'groups.usage.get': ownUi({
+      input: workspaceInput.extend({ range: z.enum(['today', '7d', '30d', 'all']).default('all') }),
+      handler: ({ workspaceId, range }) => getGroupUsage(store, context.host, workspaceId, range),
+    }),
+    'groups.historian.get': ownUi({
+      input: workspaceInput,
+      handler: ({ workspaceId }) => historian.groupGet(workspaceId),
+    }),
+    'groups.historian.run': ownUi({ input: historianInputs.run, handler: p => historian.groupRun(p) }),
+    'historian.config.get': ownUi({ handler: () => historian.configGet() }),
+    'historian.config.saveGlobal': ownUi({ input: historianInputs.saveGlobal, handler: p => historian.configSaveGlobal(p) }, 'historian'),
+    'historian.config.saveWorkspace': ownUi({ input: historianInputs.saveWorkspace, handler: p => historian.configSaveWorkspace(p) }, 'historian'),
+    'historian.knowledge.list': ownUi({ input: historianInputs.listEntries, handler: p => historian.knowledgeList(p) }),
+    'historian.knowledge.read': ownUi({ input: historianInputs.readEntry, handler: p => historian.knowledgeRead(p) }),
+    'historian.knowledge.save': ownUi({ input: historianInputs.saveEntry, handler: p => historian.knowledgeSave(p) }),
+    'historian.jobs.list': ownUi({ handler: () => historian.jobsList() }),
+    'evalScenario.distill': ownUi({
+      input: evaluationEnabled ? evalScenarioDistillInputSchema : undefined,
+      handler: evaluationHandler(p => evalDistiller.distill(p)),
+    }),
+    'evalScenario.redact': ownUi({
+      input: evaluationEnabled ? evalScenarioRedactInputSchema : undefined,
+      handler: evaluationHandler(p => evalDistiller.redact(p)),
+    }),
+    'evalScenario.save': ownUi({
+      input: evaluationEnabled ? evalScenarioSaveInputSchema : undefined,
+      handler: evaluationHandler(p => evalDistiller.save(p)),
+    }),
+    'historian.jobs.get': ownUi({ input: historianInputs.job, handler: p => historian.jobsGet(p.jobId) }),
+    'historian.jobs.start': ownUi({ input: historianInputs.jobsStart, handler: p => historian.jobsStart(p) }),
+    'historian.jobs.cancel': ownUi({ input: historianInputs.job, handler: p => historian.jobsCancel(p.jobId) }),
+    'historian.jobs.saveDraft': ownUi({ input: historianInputs.saveDraft, handler: p => historian.jobsSaveDraft(p) }),
+    'historian.echoes.list': ownUi({
+      input: historianInputs.echoesList,
+      handler: p => callEchoes(context.host, 'echoes.list', p),
+    }),
+    'historian.jobs.enqueueEchoes': rpcMethod({
+      capability: 'groups',
+      access: { kind: 'plugin', allowPlugins: ['hikoo.echoes-of-ai'], allowOwnUi: true },
+      input: historianInputs.enqueueEchoes, handler: p => historian.jobsEnqueueEchoes(p),
+    }),
+    'groups.create': ownUi({
+      input: groupsCreateInput,
+      handler: async p => {
+        const created = await store.create({ ...p, group: normalizeGroupSecretary(p.group) }, requireSecretary);
+        const templateOrgChart = p.orgChart ?? (
+          p.group && typeof p.group === 'object' && !Array.isArray(p.group)
+            ? (p.group as Record<string, unknown>).orgChart
+            : undefined
+        );
+        await onGroupCreated(created.workspaceId, templateOrgChart);
+        return created;
+      },
+    }),
+    'groups.update': ownUi({ input: groupsUpdateInput, handler: p => updateGroupSettings(p) }),
+    'groups.delete': ownUi({
+      input: workspaceInput,
+      handler: async ({ workspaceId }) => {
+        const result = await store.delete(workspaceId, async memberIds => {
+          for (const memberId of memberIds) await delivery.stop({ workspaceId, memberId });
+        }, async group => {
+          await reclaimWorkspaceServices(workspaceId);
+          patrol.forget(workspaceId);
+          liveTurns.forgetGroup(workspaceId);
+          members.forgetWorkspaceMetrics(workspaceId);
+          await secretary.groupBindingChanged(workspaceId, group.secretaryId);
+          groupList = undefined;
+        });
+        await listPrefs.remove('group:' + workspaceId);
+        return result;
+      },
+    }),
+    'orgChart.get': ownUi({ input: workspaceInput, handler: ({ workspaceId }) => orgChart.get(workspaceId) }),
+    'orgChart.save': ownUi({
+      input: workspaceInput.extend({ chart: z.unknown(), baseUpdatedAt: z.string().optional() }),
+      handler: ({ workspaceId, chart, baseUpdatedAt }) => orgChart.save(workspaceId, chart, baseUpdatedAt),
+    }),
+    'orgChart.reset': ownUi({ input: workspaceInput, handler: ({ workspaceId }) => orgChart.reset(workspaceId) }),
+    'orgChart.generate': ownUi({
+      input: workspaceInput.extend({ identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional() }),
+      handler: ({ workspaceId, ...selection }) => orgChart.generate(workspaceId, selection),
+    }),
+    'templates.list': ownUi({ handler: () => templates.list() }),
+    'templates.save': ownUi({
+      input: templateSaveInput, handler: p => saveTemplate(p),
+    }, 'templates'),
+    'market.templates.export': rpcMethod({
+      capability: 'groups', access: marketAccess, input: marketIdSchema, handler: ({ id }) => templates.marketExport(id),
+    }),
+    'market.templates.apply': rpcMethod({
+      capability: 'groups', access: marketApplyAccess, input: marketTemplateApply,
+      handler: p => templates.marketApply(p),
+    }),
+    'market.secretaries.inspect': rpcMethod({ capability: 'groups', access: marketAccess, input: marketIdSchema, handler: ({ id }) => secretary.marketInspect(id) }),
+    'market.secretaries.export': rpcMethod({
+      capability: 'groups', access: marketAccess, input: marketIdSchema, handler: ({ id }) => secretary.marketExport(id),
+    }),
+    'market.secretaries.apply': rpcMethod({
+      capability: 'groups', access: marketApplyAccess, input: marketSecretaryApply,
+      handler: p => kit.queue.run('secretary-config', () => secretary.marketApply(p)),
+    }),
+    'evaluation.groups.inspect': rpcMethod({
+      capability: 'groups', access: marketAccess,
+      input: evaluationEnabled ? z.strictObject({ workspaceId: hikooIdSchema }) : undefined,
+      handler: evaluationHandler(async ({ workspaceId }) => {
+        try {
+          const { group } = await store.project(workspaceId);
+          const document = extractPortableGroupTemplate(group);
+          return { workspaceId, revision: configDigest(document), document };
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT' || (isVortexError(error) && error.code === 'NOT_FOUND')) return null;
+          throw error;
+        }
+      }),
+    }),
+    'evaluation.localSubjects.list': rpcMethod({
+      capability: 'groups', access: marketAccess,
+      handler: evaluationHandler(async () => {
+        const [secConfigs, { projects }] = await Promise.all([
+          secretary.configs(),
+          listGroups(),
+        ]);
+        const resources = secConfigs.some(cfg => cfg.name?.includes('{identity}'))
+          ? (await readCatalog(store.home, ['identity', 'harness']).catch(() => undefined))?.resources
+          : undefined;
+        return {
+          secretaries: secConfigs.map(cfg => ({
+            id: cfg.id,
+            name: cfg.name?.trim()
+              ? secretaryDisplayName(cfg, resources ? resolveMemberIdentityName(cfg, resources) : undefined)
+              : cfg.id,
+            ...(cfg.bio?.trim() ? { summary: cfg.bio.trim() } : {}),
+            enabled: cfg.enabled,
+          })),
+          groups: projects.map(({ workspaceId, group }) => ({
+            id: workspaceId,
+            name: group.name || workspaceId,
+            memberCount: group.members.filter(m => m.disabled !== true).length,
+            leadMemberId: group.leadMemberId,
+            ...(group.lifecycle ? { lifecycle: group.lifecycle } : {}),
+          })),
+        };
+      }),
+    }),
+    'templates.setUserTags': ownUi({
+      input: templateTarget.extend({ tags: labelValues }), handler: async ({ id, tags }) => {
+        await templates.get(id);
+        return setTemplateUserTags(id, tags);
+      },
+    }, 'templates'),
+    'templates.extract': ownUi({ input: templateExtractInput, handler: p => extractTemplate(p) }, 'templates'),
+    'templates.delete': ownUi({
+      input: templateTarget, handler: async ({ id }) => {
+        const result = await templates.delete(id);
+        await removeResourceTags('template', id);
+        return result;
+      },
+    }, 'templates'),
+    'chat.list': ownUi({ input: chatListInput, handler: p => chat.list(p) }),
+    'chat.send': ownUi({ handler: p => chat.send(p) }),
+    'attachments.upload': ownUi({ input: attachmentUploadInput, handler: p => {
+      const { mimeType, dataBase64, width, height, name } = p;
+      return withImageScope(p, scope => uploadImage(scope, { mimeType, dataBase64, width, height, name }));
+    } }),
+    'attachments.read': ownUi({ input: attachmentReadInput, handler: p => withImageScope(p, scope => readImage(scope, p.id)) }),
+    'chat.steer': ownUi({ input: chatSteerInput, handler: p => chat.steer(p) }),
+    'chat.resend': ownUi({ input: chatResendInput, handler: p => chat.resend(p) }),
+    'members.start': ownUi({
+      input: memberInput,
+      handler: async ({ workspaceId, memberId }) => {
+        const { group } = await store.project(workspaceId);
+        if (!group.members.some(member => member.id === memberId)) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+        await idleWatch.notifyActivity(workspaceId, undefined, [memberId]);
+        chat.cancelDeferredLeadStart(workspaceId, memberId);
+        const opened = await members.start({ workspaceId, memberId });
+        delivery.kick(workspaceId);
+        return opened;
+      },
+    }),
+    'members.stop': ownUi({
+      input: memberInput,
+      handler: async ({ workspaceId, memberId }) => {
+        chat.cancelDeferredLeadStart(workspaceId, memberId);
+        const stopped = await delivery.stop({ workspaceId, memberId });
+        await idleWatch.notifyActivity(workspaceId, undefined, [memberId]);
+        return stopped;
+      },
+    }),
+    'members.setDisabled': ownUi({
+      input: memberSetDisabledInput,
+      handler: ({ workspaceId, memberId, disabled }) => chat.setMemberDisabled(workspaceId, memberId, disabled),
+    }),
+    'members.interrupt': ownUi({ input: memberInput, handler: p => members.interrupt(p) }),
+    'members.recover': ownUi({
+      input: memberInput.extend({ action: z.enum(['reload-mcp', 'reopen-desktop']), confirmed: z.boolean().optional() }),
+      handler: p => members.recover(p),
+    }),
+    'members.restart': ownUi({ input: memberRestartSchema.extend(workspaceInput.shape), handler: p => chat.restart(p) }),
+    'members.status': ownUi({ input: workspaceInput, handler: p => members.status(p) }),
+    'members.fallback.apply': ownUi({ input: fallbackApplyInput, handler: p => fallback.act(p, 'apply') }),
+    'members.fallback.restore': ownUi({ input: memberInput, handler: p => fallback.act(p, 'restore') }),
+    'members.quota.refresh': ownUi({
+      input: workspaceInput.extend({ memberId: hikooIdSchema.optional() }),
+      handler: async ({ workspaceId, memberId }) => {
+        const [project, catalog] = await Promise.all([store.project(workspaceId), readCatalog(store.home, ['identity', 'harness'])]);
+        const targets = project.group.members.filter(member => memberId === undefined ? member.disabled !== true : member.id === memberId);
+        if (memberId !== undefined && !targets.length) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+        const states = await members.liveStatuses(project, targets);
+        const bucketedTargets = quota.bucketedTargets();
+        const scopes = targets.flatMap((member, index) => [
+          quotaScopeOf(memberRef(member), catalog, states[index].session, bucketedTargets),
+          member.fallbackOrigin ? quotaScopeOf(member.fallbackOrigin, catalog, undefined, bucketedTargets) : undefined,
+        ])
+          .filter((scope): scope is QuotaScopeRef => scope !== undefined);
+        return quota.refreshScopes(scopes);
+      },
+    }),
+    'members.context': ownUi({ input: memberContextInputSchema, handler: p => readMemberContextView({ store, members, liveTurns }, p) }),
+    'members.directSend': ownUi({ input: memberInput.extend({ text: nonEmptyStringSchema, commandMode: z.enum(['confirm', 'text']).optional() }),
+      handler: p => members.directSend(p) }),
+    'members.openTerminal': ownUi({ input: memberInput.extend({ mode: terminalMode }), handler: p => members.openTerminal(p) }),
+    'members.enterTui': ownUi({ input: memberInput.extend({ recordId: nonEmptyStringSchema.optional(), interruptIfRunning }), handler: p => members.enterTui(p) }),
+    'members.exitTui': ownUi({ input: memberInput, handler: p => members.exitTui(p) }),
+    'members.openDesktop': ownUi({ input: memberInput, handler: p => members.openDesktop(p) }),
+    'docs.list': ownUi({ input: workspaceInput, handler: async ({ workspaceId }) => { const { root, group } = await store.project(workspaceId); return listDocs(root, group); } }),
+    'docs.read': ownUi({ input: docReadInput, handler: async ({ workspaceId, name }) => { const { root, group } = await store.project(workspaceId); return readDoc(root, group, name); } }),
+    'localFile.read': ownUi({ input: localFileReadInput, handler: ({ path }) => readLocalFile(path) }),
+    'progress.get': ownUi({ input: workspaceInput, handler: async ({ workspaceId }) => { const { root } = await store.project(workspaceId); return readProgress(root); } }),
+    'progress.set': ownUi({
+      input: progressSetInput,
+      handler: async ({ workspaceId, progress }) => {
+        const saved = await store.queue.run(workspaceId, async () => {
+          const { root } = await store.project(workspaceId);
+          return writeProgressPatch(root, progress, 'user');
+        });
+        if (saved.status === 'completed') await idleWatch.finishCompletedGroup(workspaceId);
+        await idleWatch.notifyActivity(workspaceId);
+        store.changed(workspaceId, { progressChanged: true });
+        return { progress: saved };
+      },
+    }),
+    'progress.clear': ownUi({
+      input: workspaceInput,
+      handler: async ({ workspaceId }) => {
+        const { cleared } = await store.queue.run(workspaceId, async () => {
+          const { root } = await store.project(workspaceId);
+          return clearProgress(root);
+        });
+        if (cleared) {
+          await idleWatch.notifyActivity(workspaceId);
+          store.changed(workspaceId, { progressChanged: true });
+        }
+        return { cleared };
+      },
+    }),
+    'tasks.assign': ownUi({ input: taskAssignSchema, handler: p => tasks.assign(p) }),
+    'tasks.reassign': ownUi({ input: taskReassignSchema, handler: p => tasks.reassign(p) }),
+    'tasks.setStatus': ownUi({ input: taskSetStatusSchema, handler: p => tasks.setStatus(p) }),
+    'tasks.overview': ownUi({ input: taskOverviewInput, handler: ({ workspaceIds }) => tasks.overview(workspaceIds) }),
+    'idle.dismiss': ownUi({ input: idleDismissInput, handler: p => idleWatch.dismiss(p) }),
+    'secretary.list': ownUi({ handler: () => secretary.list() }),
+    'secretary.get': ownUi({
+      input: secretaryGetInputSchema,
+      handler: p => p.beforeSeq === undefined ? secretary.get(p.secretaryId, p.limit) : secretary.getPage(p.secretaryId, p.limit, p.beforeSeq),
+    }),
+    'secretary.create': ownUi({ input: secretaryCreateInputSchema, handler: p => secretary.create(p) }, 'secretary-config'),
+    'secretary.configure': ownUi({ input: secretaryConfigureInputSchema, handler: ({ secretaryId, ...settings }) => secretary.configure(secretaryId, settings) }, 'secretary-config'),
+    'secretary.fallback.apply': ownUi({
+      input: secretaryFallbackInput, handler: p => secretaryFallback.act(p, 'apply'),
+    }),
+    'secretary.fallback.restore': ownUi({ input: secretaryTargetInputSchema, handler: p => secretaryFallback.act(p, 'restore') }),
+    'secretary.setChief': ownUi({ input: secretaryTargetInputSchema, handler: ({ secretaryId }) => secretary.setChief(secretaryId) }, 'secretary-config'),
+    'secretary.delete': ownUi({
+      input: secretaryDeleteInputSchema,
+      handler: p => deleteSecretary(p),
+    }, 'secretary-config'),
+    'secretary.setUserTags': ownUi({
+      input: secretarySetUserTagsInput, handler: ({ secretaryId, tags }) => secretary.setUserTags(secretaryId, tags),
+    }, 'secretary-config'),
+    'secretary.setGroups': ownUi({
+      input: secretarySetGroupsInputSchema, handler: p => secretary.setGroups(p.secretaryId, p.workspaceIds, p.coWorkspaceIds),
+    }),
+    'secretary.chat.send': ownUi({ input: secretarySendInputSchema,
+      handler: p => secretary.send(p.secretaryId, p.text ?? '', p.quotes, p.attachments, undefined, p.commandMode) }),
+    'secretary.openDesktop': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.openDesktop(p.secretaryId) }),
+    'secretary.session.start': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.start(p.secretaryId) }),
+    'secretary.session.stop': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.stop(p.secretaryId) }),
+    'secretary.session.interrupt': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.interrupt(p.secretaryId) }),
+    'secretary.session.reset': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.reset(p.secretaryId) }),
+    'secretary.session.rotate': ownUi({
+      input: secretaryRotateInputSchema, handler: ({ secretaryId, focus }) => secretary.rotate(secretaryId, focus),
+    }),
+    'secretary.nativeSessions.list': ownUi({
+      input: secretaryTargetInputSchema.extend({ limit: z.number().int().min(1).max(100).default(50), cursor: z.string().max(128).optional() }).strict(),
+      handler: ({ secretaryId, limit, cursor }) => secretary.nativeCandidates(secretaryId, limit, cursor),
+    }),
+    'secretary.session.attach': ownUi({ input: secretaryAttachInputSchema, handler: p => secretary.attach(p.secretaryId, p.nativeSessionId, p.cwd) }),
+    'secretary.session.detach': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.detach(p.secretaryId) }),
+    'secretary.openTerminal': ownUi({ input: secretaryTargetInputSchema.extend({ mode: terminalMode }), handler: p => secretary.openTerminal(p.secretaryId, p.mode) }),
+    'secretary.enterTui': ownUi({ input: secretaryTargetInputSchema.extend({ interruptIfRunning }), handler: p => secretary.enterTui(p.secretaryId, p.interruptIfRunning) }),
+    'secretary.exitTui': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.exitTui(p.secretaryId) }),
+    'secretary.approvals.approve': ownUi({ input: secretaryDecideInputSchema, handler: p => secretary.decide(p.secretaryId, p.id, true, p.text) }),
+    'secretary.approvals.reject': ownUi({ input: secretaryDecideInputSchema, handler: p => secretary.decide(p.secretaryId, p.id, false, p.text) }),
+    'relay.list': ownUi({ input: relayInputs.list, handler: p => relay.list(p) }),
+    'relay.create': ownUi({ input: relayInputs.create, handler: p => relay.create(p) }),
+    'relay.get': ownUi({ input: relayInputs.get, handler: p => relay.get(p) }),
+    'relay.updatePolicy': ownUi({ input: relayInputs.updatePolicy, handler: p => relay.updatePolicy(p) }),
+    'relay.delete': ownUi({
+      input: relayInputs.delete,
+      handler: async p => {
+        const result = await relay.delete(p);
+        await listPrefs.remove('relay:' + p.workspaceId + ':' + p.threadId);
+        return result;
+      },
+    }),
+    'relay.send': ownUi({ input: relayInputs.send, handler: p => relay.send(p) }),
+    'relay.enterTui': ownUi({ input: relayInputs.enterTui, handler: p => relay.enterTui(p) }),
+    'relay.exitTui': ownUi({ input: relayInputs.exitTui, handler: p => relay.exitTui(p) }),
+    'relay.openDesktop': ownUi({ input: relayInputs.openDesktop, handler: p => relay.openDesktop(p) }),
+    'relay.stop': ownUi({ input: relayInputs.stop, handler: p => relay.stop(p) }),
+    'relay.importHandoff': rpcMethod({
+      capability: 'groups',
+      access: { kind: 'plugin', allowPlugins: ['hikoo.echoes-of-ai'], allowOwnUi: true },
+      input: relayInputs.importHandoff, handler: p => relay.importHandoff(p),
+    }),
+    'hostMcp.catalog': rpcMethod({
+      capability: 'groups',
+      access: caller => caller?.callerKind === 'host' ||
+        (caller?.callerKind === 'plugin' && isOfficialPluginId(caller.callerId)),
+      forbiddenMessage: 'Host MCP catalog requires the host or an official plugin.',
+      handler: () => hostMcpCatalog,
+    }),
+    'hostMcp.builtin.list': ownUi({ handler: () => builtinMcpList(hostMcpCatalog) }),
+    'askUser.list': ownUi({ input: askUserInputs.list, handler: p => askUser.list(p) }),
+    'askUser.answer': ownUi({ input: askUserInputs.answer, handler: p => askUser.answer(p) }),
+    'askUser.cancel': ownUi({ input: askUserInputs.cancel, handler: p => askUser.cancel(p) }),
+    'hostMcp.tools': rpcMethod({
+      access: 'member',
+      forbiddenMessage: MEMBER_FORBIDDEN,
+      input: hostMcpToolsInput,
+      handler: async ({ name }, c) => {
+        const binding = requireHostMcpScope(name, c);
+        if (binding.scope === 'secretary') return secretary.tools(binding.recordId);
+        if (binding.scope === 'relay') return { tools: RELAY_TOOLS };
+        await chat.member(c);
+        return { tools: GROUP_TOOLS };
+      },
+    }),
+    'hostMcp.call': rpcMethod({
+      access: 'member',
+      forbiddenMessage: MEMBER_FORBIDDEN,
+      input: hostMcpCallInput,
+      handler: async ({ name, tool, arguments: args }, c) => {
+        const binding = requireHostMcpScope(name, c);
+        const result = binding.scope === 'secretary' ? await secretary.tool(tool, args as Document, binding.recordId)
+          : binding.scope === 'relay' ? await relay.tool(tool, args, binding.recordId) : await chat.tool(tool, args, c);
+        return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      },
+    }),
+    'listPrefs.set': ownUi({ input: listPrefsSetInput, handler: p => listPrefs.set(p) }),
+    'listPrefs.setMany': ownUi({ input: listPrefsSetManyInput, handler: ({ items }) => listPrefs.setMany(items) }),
+    'listPrefs.archiveCompleted': ownUi({
+      input: z.strictObject({}),
+      handler: async () => {
+        const result = await listPrefs.archiveCompleted();
+        await Promise.all(result.archived.map(({ key }) => reclaimWorkspaceServices(key.slice('group:'.length))));
+        return result;
+      },
+    }),
+    'groups.setLifecycle': ownUi({
+      input: workspaceInput.extend({ lifecycle: z.enum(['active', 'paused', 'completed']) }),
+      handler: async ({ workspaceId, lifecycle }) => {
+        const { group } = await store.updateGroup(workspaceId, current => ({ ...current, lifecycle }), undefined,
+          lifecycle === 'active' ? { resumeProgressBy: 'user' } : { reclaimServices: reclaimWorkspaceServices });
+        if (lifecycle !== 'active') await reclaimWorkspaceServices(workspaceId);
+        await idleWatch.notifyActivity(workspaceId);
+        await patrol.onGroupChanged(workspaceId);
+        if (lifecycle === 'active') delivery.kick(workspaceId);
+        return { workspaceId, lifecycle, group };
+      },
+    }),
+    'members.stopAll': ownUi({
+      input: workspaceInput,
+      handler: async ({ workspaceId }) => {
+        const { group } = await store.project(workspaceId);
+        const memberNameMap = new Map(group.members.map(m => [m.id, memberDisplayName(m)]));
+        const stopped: string[] = [], failed: { memberId: string; memberName: string; message: string }[] = [];
+        const onFailure = (memberId: string, error: unknown) => {
+          const memberName = memberNameMap.get(memberId) ?? memberId;
+          failed.push({ memberId, memberName, message: safeFailureReason(error, '停用未能完成') });
+        };
+        try {
+          for (const memberId of await members.liveMemberIds(workspaceId, group, onFailure)) {
+            try {
+              if ((await delivery.stop({ workspaceId, memberId })).stopped) stopped.push(memberId);
+            } catch (error) {
+              onFailure(memberId, error);
+            }
+          }
+        } finally {
+          await reclaimWorkspaceServices(workspaceId);
+        }
+        if (!stopped.length) await idleWatch.finishCompletedGroup(workspaceId);
+        await idleWatch.notifyActivity(workspaceId);
+        return { workspaceId, stopped, failed };
+      },
+    }),
+  });
+
+  const alwaysBlockedSecretaryMethods = new Set(['channels.secret.reveal', 'secretary.chat.send']);
+  const managedActionGroups = async ({ secretaryId, isChief, idleScopeWorkspaceId, patrol }: SecretaryActionContext) => {
+    const { groups } = await store.listGroupRows();
+    return groups.filter(group => (!idleScopeWorkspaceId || group.workspaceId === idleScopeWorkspaceId) &&
+      (patrol ? group.secretaryId === secretaryId : isChief || hasGroupSecretary(group, secretaryId)));
+  };
+  secretary.attachLocalActionCaller(async (action, params, actor) => {
+    const { domain, method } = action, { secretaryId, secretaryName } = actor;
+    if (alwaysBlockedSecretaryMethods.has(method) || method.startsWith('secretary.approvals.') || method.startsWith('hostMcp.') || method.startsWith('askUser.') ||
+        !Object.hasOwn(methods, method)) throw secretaryActionDenied(method);
+    if (!actor.isChief && (action.scope === 'chief' || method.startsWith('secretary.'))) throw chiefSecretaryRequired(action.action);
+    if (method === 'secretary.configure' || method === 'secretary.delete' || method === 'secretary.setChief' ||
+        method === 'secretary.create' || method === 'secretary.setUserTags') {
+      return kit.queue.run('secretary-config', async () => {
+        if (!(await secretary.activeGroupActor(secretaryId)).isChief) throw chiefSecretaryRequired(action.action);
+        if (method === 'secretary.create') return secretary.create(parseWithSchema(secretaryCreateInputSchema, params, method));
+        if (method === 'secretary.setChief') return secretary.setChief(parseWithSchema(secretaryTargetInputSchema, params, method).secretaryId);
+        if (method === 'secretary.setUserTags') {
+          const { secretaryId: targetId, tags } = parseWithSchema(secretarySetUserTagsInput, params, method);
+          return secretary.setUserTags(targetId, tags);
+        }
+        if (method === 'secretary.delete') {
+          const input = parseWithSchema(secretaryDeleteInputSchema, params, method);
+          return deleteSecretary(input, input.secretaryId === secretaryId ? actor.afterReceipt : undefined);
+        }
+        const { secretaryId: targetId, ...settings } = parseWithSchema(secretaryConfigureInputSchema, params, method);
+        return secretary.configure(targetId, settings, { actor: 'chief', deferStop: targetId === secretaryId ? actor.afterReceipt : undefined });
+      });
+    }
+    if (method.startsWith('secretary.') && !(await secretary.activeGroupActor(secretaryId)).isChief) {
+      throw chiefSecretaryRequired(action.action);
+    }
+    if (params.secretaryId === secretaryId) {
+      const options = { deferStop: actor.afterReceipt };
+      if (method === 'secretary.session.stop') return secretary.stop(secretaryId, options);
+      if (method === 'secretary.session.reset') return secretary.reset(secretaryId, options);
+      if (method === 'secretary.session.detach') return secretary.detach(secretaryId, options);
+      if (method === 'secretary.session.rotate' && actor.approvalId) {
+        const { focus } = parseWithSchema(secretaryRotateInputSchema, params, method);
+        return secretary.rotate(secretaryId, focus, actor.approvalId);
+      }
+      if (actor.approvalId && (method === 'secretary.fallback.apply' || method === 'secretary.fallback.restore')) {
+        const apply = method === 'secretary.fallback.apply';
+        const input = parseWithSchema(apply ? secretaryFallbackInput : secretaryTargetInputSchema, params, method);
+        return secretaryFallback.act(input, apply ? 'apply' : 'restore', actor.approvalId);
+      }
+      if (method === 'secretary.session.attach' && secretary.isTurnInFlight(secretaryId)) {
+        throw busy('不能在当前活跃回合中直接为自己绑定原生会话，请改由用户操作或在其他会话执行。');
+      }
+    }
+    if (method === 'chat.send') {
+      const workspaceId = id(params.workspaceId), content = text(params.text, 'text');
+      const message = await store.queue.run(workspaceId, async () => {
+        const project = (await assertActionWorkspace(store, action, params, actor))!;
+        const mentions = chat.mentions(params.mentions, project);
+        if (!mentions.length) mentions.push(project.group.leadMemberId);
+        return chat.sendAsSecretary(await store.history(project), { id: secretaryId, name: secretaryName }, content, mentions, randomUUID());
+      });
+      await idleWatch.notifyActivity(workspaceId, message);
+      delivery.kick(workspaceId);
+      return { messageId: message.id, seq: message.seq };
+    }
+    if (method === 'groups.update') {
+      const input = parseWithSchema(groupsUpdateInput, params, method);
+      assertIdleScope(actor.idleScopeWorkspaceId, input.workspaceId);
+      return updateGroupSettings(input, actor);
+    }
+    if (method === 'members.fallback.apply' || method === 'members.fallback.restore') {
+      const input = parseWithSchema(fallbackApplyInput, params, method);
+      assertIdleScope(actor.idleScopeWorkspaceId, input.workspaceId);
+      return fallback.act(input, method === 'members.fallback.apply' ? 'apply' : 'restore', async group => {
+        const { isChief } = await secretary.activeGroupActor(actor.secretaryId);
+        assertManagedGroup(actor.secretaryId, { group }, isChief, method, actor.patrol);
+      });
+    }
+    await assertActionWorkspace(store, action, params, actor);
+    if (method === 'chat.steer') {
+      return chat.steer(parseWithSchema(chatSteerInput, params, method), { id: secretaryId, name: secretaryName });
+    }
+    const taskActor: TaskActor = { kind: 'secretary', id: secretaryId, name: secretaryName };
+    if (method === 'tasks.assign') return tasks.assign(parseWithSchema(taskAssignSchema, params, method), taskActor);
+    if (method === 'tasks.reassign') return tasks.reassign(parseWithSchema(taskReassignSchema, params, method), taskActor);
+    if (method === 'tasks.setStatus') return tasks.setStatus(parseWithSchema(taskSetStatusSchema, params, method), taskActor);
+    if (!actor.isChief && (method === 'templates.save' || method === 'templates.extract')) {
+      const onOverwrite = () => chiefSecretaryRequired(action.action);
+      return kit.queue.run('templates', () => method === 'templates.save'
+        ? saveTemplate(parseWithSchema(templateSaveInput, params, method), onOverwrite)
+        : extractTemplate(parseWithSchema(templateExtractInput, params, method), onOverwrite));
+    }
+    if (!actor.isChief && ['historian.config.get', 'historian.config.saveWorkspace', 'historian.knowledge.list',
+      'historian.knowledge.read', 'historian.jobs.list'].includes(method)) {
+      const workspaceIds = new Set((await managedActionGroups(actor)).map(group => group.workspaceId));
+      if (method === 'historian.config.get') return historian.configGet(workspaceIds);
+      if (method === 'historian.config.saveWorkspace')
+        return kit.queue.run('historian', () => historian.configSaveWorkspace(parseWithSchema(historianInputs.saveWorkspace, params, method), workspaceIds));
+      if (method === 'historian.knowledge.read')
+        return historian.knowledgeRead(parseWithSchema(historianInputs.readEntry, params, method), workspaceIds);
+      if (method === 'historian.knowledge.list')
+        return historian.knowledgeList(parseWithSchema(historianInputs.listEntries, params, method), workspaceIds);
+      return historian.jobsList(workspaceIds);
+    }
+    if (!actor.isChief && ['historian.jobs.get', 'historian.jobs.cancel', 'historian.jobs.saveDraft'].includes(method)) {
+      const { jobId } = parseWithSchema(historianInputs.job, { jobId: params.jobId }, method);
+      const { workspaceId } = historian.jobsGet(jobId);
+      if (!workspaceId) throw chiefSecretaryRequired(action.action);
+      await assertActionWorkspace(store, action, { workspaceId }, actor);
+    }
+    if (domain === 'groupOperations') {
+      if (method === 'groups.list') {
+        const groups = await managedActionGroups(actor);
+        return { groups, idleAlerts: await idleWatch.alerts(groups) };
+      }
+      if (method === 'tasks.overview') {
+        const { workspaceIds } = parseWithSchema(taskOverviewInput, params, method);
+        if (workspaceIds?.length === 0) return { groups: [] };
+        const requested = workspaceIds && new Set(workspaceIds);
+        const groups = await managedActionGroups(actor);
+        return tasks.overview(groups.filter(group => !requested || requested.has(group.workspaceId)).map(group => group.workspaceId));
+      }
+      if (method === 'relay.list' && params.workspaceId === undefined && (actor.patrol || actor.idleScopeWorkspaceId)) {
+        const input = parseWithSchema(relayInputs.list, params, method);
+        return relay.list(input, (await managedActionGroups(actor)).map(group => group.workspaceId));
+      }
+    }
+    return methods[method](method === 'secretary.setGroups' ? { ...params, secretaryId: params.secretaryId === undefined ? secretaryId : params.secretaryId } : params,
+      { callerKind: 'host', callerId: 'secretary-action' });
+  });
+
+  kit.events.onTopic('harness.session.event', payload => {
+    const data = payload as { sessionId?: string; event?: HarnessTurnEvent } | undefined;
+    if (!data) return;
+    const { sessionId, event } = data;
+    if (sessionId && event?.type === 'turn-completed') {
+      const completed = liveTurns.completeGroupTurn(sessionId, event.result);
+      if (completed && members.isCurrentSession(completed.workspaceId, completed.notice.memberId, sessionId)) {
+        const { workspaceId, notice } = completed;
+        void store.queue.run(workspaceId, async () => {
+          const project = await store.workspaceGroup(workspaceId);
+          if (store.isDeleting(workspaceId) || !project?.group.members.some(row => row.id === notice.memberId && row.disabled !== true)) return;
+          const afterSeq = await store.lastMessageSeq(project);
+          if (liveTurns.addNotice(workspaceId, { ...notice, afterSeq })) store.changed(workspaceId, { chatChanged: true });
+        }).catch(error => context.logger.error('Could not record the unreported turn for display.', { workspaceId, message: String(error) }));
+      }
+    }
+    liveTurns.onSessionEvent(data);
+    patrol.onSessionEvent(data);
+    members.onSessionEvent(data);
+    secretary.onSessionEvent(data);
+    relay.onSessionEvent(data);
+    if (sessionId && event?.type === 'notice' && event.code === 'STEER_ACCEPTED' && event.messageId)
+      void delivery.onSteerAccepted(sessionId, event.messageId).catch(error =>
+        context.logger.error('Could not confirm group steering receipt.', { sessionId, message: String(error) }));
+    if (event?.type === 'turn-completed' && !event.result.error && data.sessionId) sessionRotator.onTurnCompleted(data.sessionId);
+    if (event?.type === 'turn-completed' || event?.type === 'turn-failed') {
+      const owner = data.sessionId && members.ownerOf(data.sessionId);
+      if (owner) void delivery.reconcileFallback(owner.workspaceId, owner.memberId);
+      resumeDeliveries(data.sessionId ? { sessionId: data.sessionId, event } : undefined);
+    } else if (event?.type === 'session-closed') {
+      resumeDeliveries();
+    }
+  });
+  kit.events.onTopic(TERMINAL_TUI_EXITED_EVENT, payload => {
+    const event = payload as TerminalTuiExitedEvent | undefined;
+    if (!event?.terminalId || !event.meta) return;
+    void Promise.all([members.onTerminalExit(event), secretary.onTerminalExit(event), relay.onTerminalExit(event)]).catch(error =>
+      context.logger.error('Could not hand back the TUI session.', { message: String(error) }));
+  });
+  void quota.syncAll().then(() => resumeDeliveries());
+  void secretary.bootAutoStart().catch(error => context.logger.error('Could not start secretaries.', { message: String(error) }));
+  refreshHistorian(() => historian.start());
+
+  kit.onDispose(() => { sessionRotator.close(); });
+  kit.onDispose(() => { patrol.close(); });
+  kit.onDispose(() => historian.dispose());
+  kit.onDispose(() => { idleWatch.close(); });
+  kit.onDispose(() => { secretaryFallback.close(); });
+  kit.onDispose(() => secretary.dispose());
+  kit.onDispose(() => members.dispose());
+  kit.onDispose(() => relay.dispose());
+  kit.onDispose(() => { delivery.close(); });
+  kit.onDispose(() => liveTurns.dispose());
+  kit.onDispose(() => channelBridge.dispose());
+  kit.onDispose(() => quota.dispose());
+  kit.onDispose(() => fallback.close());
+  kit.onDispose(() => askUser.dispose());
+
+  return { methods };
+});
+
+export const asAiHasWrittenPlugin = createAsAiHasWrittenPlugin();
+export default asAiHasWrittenPlugin;

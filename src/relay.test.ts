@@ -1,0 +1,1047 @@
+import { strict as assert } from 'node:assert';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { busy, failedPrecondition, isVortexError, notFound, type ChatImageAttachment, type CoreIdentityRef,
+  type HarnessTurnResult, type BuiltinMcpListResult, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
+import { createWorkspace, readWorkspaceFile, relayThreadPaths, worktreePath, writeWorkspaceFile, type Document } from '@hikoo-core/ai-scroll-spec';
+import { runSafeGit } from '@hikoo-core/ai-tide-core';
+import { PLUGIN_ID, type AskUserPendingItem, type RelaySubagentRun, type RelayThreadDetailResponse, type RelayThreadMeta, type RelayThreadSummary } from './contract.js';
+import { GatewayQuota } from './quota.js';
+import { RelayStore, type RelayThreadState } from './relay-store.js';
+import { RelayService } from './relay-runner.js';
+import type { RelayEventInput } from './relay-types.js';
+import { INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_QUESTION_TOOL_RULE } from './rules.js';
+import { deferred, fixtureContext, fixtureHost, fixtureMcp, fixturePlugin, harnessEvents, pngUpload, secretaryFixture, stamp, until } from '../testing/groups.js';
+
+async function completionFixture(t: TestContext) {
+  const { rpc, workspace, reload } = await secretaryFixture(t);
+  const workspaceId = 'relay-ws', identityRef = { identity: 'worker' }, displayName = 'Worker';
+  const root = await realpath(await workspace(workspaceId, { grouped: false }));
+  const createThread = () => rpc<RelayThreadMeta>('relay.create', { workspaceId, identityRef });
+  const { id: threadId } = await createThread();
+  const scope = { root, workspaceId, threadId }, disk = new RelayStore();
+  const paths = relayThreadPaths(root, threadId);
+  const append = (event: RelayEventInput) => disk.withThread(scope, async () => disk.append(await disk.load(scope), event));
+  const catalog = () => rpc<{ groups: Document[]; relayThreads: RelayThreadSummary[] }>('groups.list');
+  const summary = async () => {
+    const { relayThreads } = await catalog();
+    const thread = relayThreads.find(row => row.id === threadId);
+    assert.ok(thread);
+    return thread;
+  };
+  const assistant = { type: 'assistant', identityRef, displayName, text: 'A reply', syncMode: 'full' } as const;
+  const subagent = { subagentId: 'child', identityRef, displayName, mode: 'readonly', role: 'Reader' } as const;
+  return { append, catalog, createThread, summary, reload, paths, identityRef, assistant, subagent };
+}
+
+test('relay catalog advances on assistant, error and completed or failed subagent events', async t => {
+  const f = await completionFixture(t);
+  const events: RelayEventInput[] = [
+    f.assistant, { type: 'error', message: 'A failed relay turn' },
+    { ...f.subagent, type: 'subagent-done', status: 'completed' },
+    { ...f.subagent, type: 'subagent-done', status: 'failed' },
+  ];
+  for (const event of events) {
+    const row = await f.append(event), summary = await f.summary();
+    assert.deepEqual([summary.lastCompletedSeq, summary.lastCompletedAt], [row.seq, row.ts]);
+  }
+  const meta = JSON.parse(await readFile(f.paths.meta, 'utf8')) as RelayThreadMeta;
+  const summary = await f.summary();
+  assert.deepEqual([meta.lastCompletedSeq, meta.lastCompletedAt], [summary.lastCompletedSeq, summary.lastCompletedAt]);
+});
+
+test('relay catalog omits uncompleted cursors and ignores handoff, starts and stopped subagents', async t => {
+  const f = await completionFixture(t);
+  await f.append({ type: 'user', text: 'A question' });
+  const before = await f.summary();
+  assert.equal(Object.hasOwn(before, 'lastCompletedSeq'), false);
+  assert.equal(Object.hasOwn(before, 'lastCompletedAt'), false);
+
+  const reply = await f.append(f.assistant);
+  const events: RelayEventInput[] = [
+    { type: 'user', text: 'Another question' },
+    { type: 'handoff', toIdentityRef: f.identityRef },
+    { ...f.subagent, type: 'subagent-start', status: 'running' },
+    { ...f.subagent, type: 'subagent-done', status: 'stopped' },
+  ];
+  for (const event of events) await f.append(event);
+  const after = await f.summary();
+  assert.deepEqual([after.lastCompletedSeq, after.lastCompletedAt], [reply.seq, reply.ts]);
+});
+
+test('relay catalog recovers an older thread cursor when the metadata write fails', async t => {
+  const f = await completionFixture(t);
+  const otherThread = await f.createThread();
+  const reply = await f.append(f.assistant);
+  await f.append({ type: 'user', text: 'Another question' });
+  const meta = JSON.parse(await readFile(f.paths.meta, 'utf8')) as RelayThreadMeta;
+  delete meta.lastCompletedSeq;
+  delete meta.lastCompletedAt;
+  await writeFile(f.paths.meta, JSON.stringify(meta));
+  const saveMeta = RelayStore.prototype.saveMeta;
+  const write = t.mock.method(RelayStore.prototype, 'saveMeta', async function(this: RelayStore, state: RelayThreadState) {
+    if (state.meta.id === meta.id) throw Object.assign(new Error('Fixture metadata directory is read-only.'), { code: 'EACCES' });
+    return saveMeta.call(this, state);
+  });
+  await f.reload();
+  const { groups, relayThreads } = await f.catalog();
+  const restored = relayThreads.find(thread => thread.id === meta.id);
+  assert.ok(restored);
+  assert.ok(relayThreads.some(thread => thread.id === otherThread.id));
+  assert.deepEqual([restored.lastCompletedSeq, restored.lastCompletedAt], [reply.seq, reply.ts]);
+  assert.equal((JSON.parse(await readFile(f.paths.meta, 'utf8')) as RelayThreadMeta).lastCompletedSeq, undefined);
+  const group = groups.find(row => row.workspaceId === 'main');
+  assert.ok(group);
+  assert.equal(Object.hasOwn(group, 'lastCompletedSeq'), false);
+  assert.equal(Object.hasOwn(group, 'lastCompletedAt'), false);
+
+  write.mock.restore();
+  await f.catalog();
+  const saved = JSON.parse(await readFile(f.paths.meta, 'utf8')) as RelayThreadMeta;
+  assert.deepEqual([saved.lastCompletedSeq, saved.lastCompletedAt], [reply.seq, reply.ts]);
+});
+
+const a = { identity: 'first' }, b = { harness: 'second' }, c = { identity: 'third' };
+const firstPrompt = 'First identity instructions.', secondPrompt = 'Second identity instructions.';
+const presetModel = 'first/preset';
+const longContext = (label: string) => label + '\n' + 'x'.repeat(5_000);
+const isSummary = (p: Document) => String(p.text).startsWith('[Hikoo 接力交接]');
+const relayCaller = (recordId: string): RpcCallContext => ({ callerKind: 'member', callerId: 'member:' + recordId,
+  member: { scope: 'relay', ownerPluginId: PLUGIN_ID, hostMcpName: 'hikoo-relay', workspaceId: '', memberId: '', recordId } });
+const questions = { questions: [{ question: 'Choose a route', options: [{ label: 'A' }, { label: 'B' }] }] };
+const legacyRun = (id: string, extra: Partial<RelaySubagentRun> = {}) => ({
+  id, identityRef: b, role: 'Review', displayName: 'Second', task: 'Review changes', mode: 'readonly',
+  status: 'completed', createdAt: stamp, updatedAt: stamp, ...extra,
+} as const);
+
+async function relayFixture(t: TestContext, libraryInstalled = true) {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'relay-'))), root = join(home, 'workspace'), workspaceId = 'project';
+  const { onEvent, emit } = harnessEvents(), live = new Set<string>(), calls: Array<{ method: string; p: Document }> = [];
+  let next = 0, tuiWrote = false;
+  let override: ((method: string, p: Document) => unknown) | undefined;
+  const changes: unknown[] = [];
+  const host = fixtureHost((method, p, capability, pluginId) => {
+    calls.push({ method, p });
+    if (capability === 'workspaces') assert.equal(pluginId, 'hikoo.library-of-ai');
+    const response = override?.(method, p);
+    if (response !== undefined) return response;
+    if (method === 'identities.list') return { identities: [
+      { ref: a, name: 'First', harnessId: 'first', targetId: 'first-cli', model: presetModel,
+        ...(p.includeSystemPrompt === true && { systemPrompt: '  ' + firstPrompt + '\n' }) },
+      { ref: b, name: 'Second', targetId: 'second-cli', ...(p.includeSystemPrompt === true && { systemPrompt: secondPrompt }) },
+      { ref: c, name: 'Third', targetId: 'third-cli' },
+    ], issues: [] };
+    if (method === 'harness.listAdapters') return ['first-cli', 'second-cli', 'third-cli'].map(targetId => ({ targetId,
+      capabilities: { openTui: true, tuiResume: true, contextWindowOverride: true, nativeCommands: [{ name: 'compact', dispatch: 'rpc' }] } }));
+    if (method === 'sessions.open' || method === 'sessions.resume') {
+      const id = 'session-' + ++next, recordId = String(p.recordId ?? 'record-' + next);
+      live.add(id);
+      return { id, recordId, nativeSessionId: 'native', targetId: p.harness ? 'second-cli' : p.identity === c.identity ? 'third-cli' : 'first-cli' };
+    }
+    if (method === 'harness.send') return { messageId: p.messageId, nativeSessionId: 'native', text: isSummary(p) ? 'Model summary' : 'reply',
+      accepted: true, complete: true };
+    if (method === 'harness.status') return { state: 'idle', nativeSessionId: 'native' };
+    if (method === 'harness.command') return { accepted: true, complete: true, text: 'compacted', metrics: { contextPercent: 12 } };
+    if (method === 'harness.closeSession') return live.delete(String(p.sessionId));
+    if (method === 'sessions.canAttachTui') return { attachable: false };
+    if (method === 'sessions.openTui') return { session: { terminalId: 'relay-pty' }, mode: 'resume', nativeSessionId: 'native' };
+    if (method === 'sessions.history') return { messages: tuiWrote
+      ? [{ id: 'pty-output', role: 'assistant', parts: [{ type: 'text', text: 'Native output' }] }] : [] };
+    if (method === 'terminal.kill') { tuiWrote = true; return { killed: true }; }
+    if (method === 'worktrees.remove') {
+      assert.equal(p.force, undefined);
+      if (!libraryInstalled) throw notFound('Missing plugin.', { pluginId: 'hikoo.library-of-ai' });
+      return rm(worktreePath(root, String(p.memberId), String(p.repoId)), { recursive: true }).then(() => ({ removed: true }));
+    }
+    return [];
+  }, { onEvent, emitEvent: (topic, payload) => {
+    if (topic === `${PLUGIN_ID}.askUser.changed`) changes.push(payload);
+  }, listCapabilityProviders: name => libraryInstalled && name === 'workspaces' ? [{ pluginId: 'hikoo.library-of-ai', capability: { name, version: 1 } }] : [] });
+  await mkdir(root);
+  await createWorkspace(home, { id: workspaceId, name: 'Fixture', rootPath: root, repos: [{ id: 'app', path: root }] });
+  const { rpc, reload, dispose } = await fixturePlugin(t, fixtureContext(home, host));
+  const meta = await rpc<RelayThreadMeta>('relay.create', { workspaceId, identityRef: a }), key = { workspaceId, threadId: meta.id };
+  const scope = { ...key, root }, paths = relayThreadPaths(root, meta.id), disk = new RelayStore();
+  const get = () => rpc<RelayThreadDetailResponse>('relay.get', key);
+  const called = (method: string) => calls.filter(call => call.method === method).map(call => call.p);
+  const send = (text: string, identityRef = a as CoreIdentityRef, attachments?: ChatImageAttachment[]) =>
+    rpc('relay.send', { ...key, text, identityRef, attachments });
+  const idle = async () => {
+    await until(async () => (await get()).meta.status === 'idle');
+    return get();
+  };
+  const turn = async (...args: Parameters<typeof send>) => {
+    await send(...args);
+    const event = (await idle()).events.at(-1);
+    if (event?.type !== 'assistant') assert.fail('Missing assistant event: ' + JSON.stringify(event));
+    return event;
+  };
+  const append = (event: RelayEventInput) => disk.withThread(scope, async () => disk.append(await disk.load(scope), event));
+  return { rpc, get, idle, root, key, paths, disk, scope, reload, dispose, live, emit, called, send, turn, append, changes,
+    intercept: (handler?: typeof override) => { override = handler; },
+    sent: () => String(called('harness.send').filter(p => !isSummary(p)).at(-1)?.text),
+  };
+}
+
+test('relay opens native sessions, reuses warm identities and rebuilds when resume is unavailable', async t => {
+  const f = await relayFixture(t);
+  f.intercept(method => {
+    if (method === 'harness.listAdapters') return [{ targetId: 'second-cli', capabilities: { dispatchOnly: true } }];
+  });
+  const denied = { code: 'NOT_SUPPORTED', details: { code: 'DISPATCH_ONLY_UNSUPPORTED', targetId: 'second-cli' } };
+  await assert.rejects(f.rpc('relay.create', { workspaceId: f.key.workspaceId, identityRef: b }), denied);
+  await assert.rejects(f.rpc('relay.updatePolicy', { ...f.key, currentIdentityRef: b }), denied);
+  await assert.rejects(f.send('dispatch only', b), denied);
+  f.intercept();
+  const image = await f.rpc<ChatImageAttachment>('attachments.upload', { scope: 'relay', ...f.key, ...pngUpload });
+  await assert.rejects(f.send('/compact'), { details: { code: 'COMMAND_RELAY_REUSE_REQUIRED' } });
+  assert.equal((await f.turn('', a, [image])).syncMode, 'full');
+  const firstUser = (await f.get()).events[0];
+  assert.ok(firstUser.type === 'user' && firstUser.xAttachmentOnly && firstUser.attachments?.[0].id === image.id);
+  await assert.rejects(f.send('/compact', a, [image]), { details: { code: 'COMMAND_HAS_ATTACHMENTS' } });
+  const first = (await f.get()).meta.participantSessions['identity:first'];
+  assert.equal((f.called('sessions.open')[0].extra as Document).systemPrompt, firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE);
+  assert.ok(f.called('identities.list').every(row => row.includeSystemPrompt === true));
+  assert.equal((await f.turn('continue')).syncMode, 'reuse');
+  assert.equal(f.sent(), 'continue');
+  assert.equal((await f.turn('switch', b)).syncMode, 'full');
+  const firstOpen = f.called('sessions.open')[0];
+  assert.deepEqual(firstOpen.hostMcp, [{ name: 'hikoo-relay' }]);
+  assert.equal((firstOpen.extra as Document).systemPrompt, firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE);
+  const builtin = await f.rpc<BuiltinMcpListResult>('hostMcp.builtin.list');
+  assert.deepEqual(new Set(builtin.items.map(({ name, scope }) => `${name}:${scope}`)),
+    new Set(['hikoo-group-chat:member', 'hikoo-secretary:secretary', 'hikoo-relay:relay']));
+  assert.deepEqual(builtin.items.find(item => item.scope === 'relay')?.tools.map(tool => tool.name), ['ask_user']);
+  assert.equal(builtin.items.find(item => item.scope === 'member')?.tools.some(tool => tool.name === 'ask_user'), false);
+  for (const method of ['relay.subagent.stop', 'relay.subagent.transcript', 'relay.subagent.cleanupWorktree'])
+    await assert.rejects(f.rpc(method, { ...f.key, subagentId: 'old' }), TypeError);
+  const back = await f.turn('back');
+  assert.deepEqual([back.syncMode, back.syncedDeltaCount], ['delta', 2]);
+  assert.match(f.sent(), /switch/);
+  assert.doesNotMatch(f.sent(), /continue|attachments/);
+  assert.equal(f.called('sessions.resume').at(-1)?.recordId, first.recordId);
+  const previousLive = [...f.live];
+  for (const openTui of [false, true]) {
+    f.intercept(method => {
+      if (method === 'harness.listAdapters') return [{ targetId: 'first-cli', capabilities: { openTui, tuiResume: false } }];
+    });
+    await assert.rejects(f.rpc('relay.enterTui', f.key), { code: 'NOT_SUPPORTED' });
+    assert.deepEqual([...f.live], previousLive);
+  }
+  f.intercept();
+  assert.deepEqual(await f.rpc('relay.enterTui', f.key), { terminalId: 'relay-pty', mode: 'resume' });
+  await f.rpc('relay.exitTui', f.key);
+  assert.deepEqual((await f.get()).tuiHistory?.messages.map(message => message.id), ['pty-output']);
+  for (const code of ['RECORD_NOT_FOUND', 'SESSION_ROUTE_CHANGED', 'LOCATION_REMOVED', 'NATIVE_MODE_CHANGED', 'NOT_SUPPORTED', 'NOT_FOUND', 'BUSY']) {
+    f.intercept();
+    await f.turn('switch again', b);
+    f.intercept(method => {
+      if (method !== 'sessions.resume') return;
+      if (code === 'BUSY') throw busy('Busy.');
+      throw code === 'NOT_FOUND' ? notFound('Missing.') : failedPrecondition('Resume rejected.', { code });
+    });
+    assert.equal((await f.turn('resume failed')).syncMode, 'fallback-full');
+  }
+  await f.dispose();
+  assert.equal(f.live.size, 0);
+});
+
+test('relay routes pending questions to its own UI and releases them before stopping the engine', { timeout: 5_000 }, async t => {
+  const f = await relayFixture(t);
+  await f.turn('start a conversation');
+  const { recordId } = (await f.get()).meta.participantSessions['identity:first'];
+  const caller = relayCaller(recordId), scope = `relay:${f.key.workspaceId}:${f.key.threadId}`;
+  const list = () => f.rpc<{ items: AskUserPendingItem[] }>('askUser.list', { scope });
+  const ask = () => fixtureMcp<Document>(f.rpc, caller, 'hikoo-relay', 'ask_user', questions);
+  const tools = await f.rpc<{ tools: Array<{ name: string }> }>('hostMcp.tools', { name: 'hikoo-relay' }, caller);
+  assert.deepEqual(tools.tools.map(tool => tool.name), ['ask_user']);
+  assert.equal((await ask()).reason, 'scope_inactive');
+  let result = deferred<Document>();
+  const pendingAtEngineStop = new Map<string, ReturnType<typeof list>>();
+  f.intercept(method => {
+    if (method === 'harness.interrupt' || method === 'harness.closeSession') pendingAtEngineStop.set(method, list());
+    if (method === 'harness.send') return ask().then(reply => {
+      result.resolve(reply);
+      return { accepted: true, complete: true, text: 'handled' };
+    });
+  });
+  const pending = async () => {
+    await until(async () => (await list()).items.length === 1);
+    return (await list()).items[0];
+  };
+
+  await f.send('choose');
+  const item = await pending();
+  assert.deepEqual(f.changes.at(-1), { scope });
+  assert.equal(item.recordId, recordId);
+  const answers = [{ questionId: 'q1', selected: ['A'] }];
+  await assert.rejects(f.rpc('askUser.answer', { scope, requestId: item.id, answers }, caller), { code: 'FORBIDDEN' });
+  const answer = { status: 'answered', requestId: item.id, answers: [{ ...answers[0], question: 'Choose a route' }] };
+  assert.deepEqual(await f.rpc('askUser.answer', { scope, requestId: item.id, answers }), { ok: true, ...answer });
+  assert.deepEqual(await result.promise, answer);
+  await f.idle();
+
+  result = deferred<Document>();
+  await f.send('stop this question');
+  const stopped = await pending();
+  await f.rpc('relay.stop', f.key);
+  assert.deepEqual(await result.promise, { status: 'cancelled', requestId: stopped.id, reason: 'turn_interrupted' });
+  for (const method of ['harness.interrupt', 'harness.closeSession'])
+    assert.deepEqual(await pendingAtEngineStop.get(method), { items: [] }, method);
+  assert.equal((await list()).items.length, 0);
+});
+
+test('relay uses plain-text questions when the engine does not support host MCP', async t => {
+  const f = await relayFixture(t);
+  f.intercept(method => {
+    if (method === 'harness.listAdapters') return [{ targetId: 'second-cli', capabilities: { mcp: false } }];
+  });
+  await f.turn('choose', b);
+  const opened = f.called('sessions.open').at(-1)!;
+  assert.equal(opened.hostMcp, undefined);
+  assert.equal((opened.extra as Document).systemPrompt, secondPrompt + '\n\n' + NO_BLOCKING_QUESTION_TOOL_RULE);
+});
+
+test('warm return excludes the target identity’s own reply after its sync cursor', async t => {
+  const f = await relayFixture(t);
+  await f.turn('start with first');
+  await f.turn('switch to second', b);
+  await f.append({ type: 'assistant', identityRef: a, displayName: 'First', syncMode: 'reuse', text: 'already delivered to first' });
+  const result = await f.turn('switch back to first');
+  assert.deepEqual([result.syncMode, result.syncedDeltaCount], ['delta', 2]);
+  assert.match(f.sent(), /switch to second/);
+  assert.doesNotMatch(f.sent(), /already delivered to first/);
+});
+
+test('relay stages per-identity overrides and rebuilds on the next turn that changes them', async t => {
+  const f = await relayFixture(t);
+  await f.turn('original decision');
+  const original = (await f.get()).meta.participantSessions['identity:first'];
+  const staged = await f.rpc<RelayThreadMeta>('relay.updatePolicy', { ...f.key,
+    identityOverride: { model: '  provider/custom  ', reasoningEffort: 'high' } });
+  const override = { model: 'provider/custom', reasoningEffort: 'high', contextWindowTokens: 512_000 };
+  assert.deepEqual(staged.identityOverrides?.['identity:first'], { model: override.model, reasoningEffort: 'high' });
+  assert.deepEqual(staged.participantSessions['identity:first'], original);
+  assert.ok(f.live.has(original.sessionId!));
+
+  f.intercept(method => {
+    if (method === 'sessions.open') assert.equal(f.live.has(original.sessionId!), false);
+  });
+  await f.rpc('relay.send', { ...f.key, text: 'use staged parameters', contextWindowTokens: override.contextWindowTokens });
+  const { meta, events } = await f.idle();
+  assert.deepEqual(f.called('sessions.open').at(-1)?.extra,
+    { title: staged.title, systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE, ...override });
+  assert.match(f.sent(), /original decision[\s\S]*use staged parameters/);
+  const applied = meta.participantSessions['identity:first'];
+  assert.notEqual(applied.recordId, original.recordId);
+  assert.deepEqual(applied.appliedOverride, override);
+  const reply = events.at(-1);
+  assert.ok(reply?.type === 'assistant');
+  assert.deepEqual([reply.syncMode, reply.model], ['rebuild', override.model]);
+
+  await f.reload();
+  f.intercept((method, p) => {
+    if (method === 'harness.send') return { messageId: p.messageId, accepted: true, complete: true, servedModel: 'provider/actual', text: 'reply' };
+  });
+  const reused = await f.turn('same parameters after restart');
+  assert.deepEqual([reused.syncMode, reused.model], ['reuse', 'provider/actual']);
+  assert.equal(f.called('sessions.resume').at(-1)?.recordId, applied.recordId);
+  f.intercept();
+
+  await f.rpc('relay.updatePolicy', { ...f.key, identityOverride: { reasoningEffort: null } });
+  const partial = (await f.get()).meta;
+  assert.deepEqual(partial.identityOverrides?.['identity:first'], { model: override.model, contextWindowTokens: override.contextWindowTokens });
+  assert.deepEqual(partial.participantSessions['identity:first'].appliedOverride, override);
+  await f.rpc('relay.send', { ...f.key, text: 'restore preset', model: null, contextWindowTokens: null });
+  const restored = await f.idle(), defaultReply = restored.events.at(-1);
+  assert.equal(restored.meta.identityOverrides, undefined);
+  assert.equal(restored.meta.participantSessions['identity:first'].appliedOverride, undefined);
+  assert.ok(defaultReply?.type === 'assistant');
+  assert.deepEqual([defaultReply.syncMode, defaultReply.model], ['rebuild', presetModel]);
+  assert.deepEqual(f.called('sessions.open').at(-1)?.extra,
+    { title: meta.title, systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE });
+});
+
+test('relay rejects invalid overrides in send and updatePolicy with INVALID_ARGUMENT', async t => {
+  const f = await relayFixture(t);
+  for (const override of [
+    { model: '   ' }, { model: 'x'.repeat(201) }, { model: 'model\n' }, { model: 'model\u007f' },
+    { reasoningEffort: 'x'.repeat(65) }, { reasoningEffort: 'hi\tgh' },
+    { contextWindowTokens: 0 }, { contextWindowTokens: 1.5 }, { contextWindowTokens: Number.MAX_SAFE_INTEGER + 1 },
+    { contextWindowTokens: '128000' },
+  ]) {
+    const invalid = (error: unknown) => isVortexError(error) && error.code === 'INVALID_ARGUMENT' && error.details?.code === undefined;
+    await assert.rejects(f.rpc('relay.send', { ...f.key, text: 'invalid override', ...override }), invalid);
+    await assert.rejects(f.rpc('relay.updatePolicy', { ...f.key, identityOverride: override }), invalid);
+  }
+  assert.equal((await f.get()).meta.identityOverrides, undefined);
+  assert.deepEqual(f.called('sessions.open'), []);
+});
+
+test('relay validates override targets and filters saved values after adapter capabilities change', async t => {
+  const f = await relayFixture(t);
+  const update = (override: Document) => f.rpc<RelayThreadMeta>('relay.updatePolicy', { ...f.key, identityOverride: override });
+  const send = (override: Document) => f.rpc('relay.send', { ...f.key, text: 'With override', ...override });
+  const missing = { identityRef: { identity: 'missing' }, model: 'provider/custom' };
+  await assert.rejects(update(missing), { code: 'NOT_FOUND' });
+  await assert.rejects(send(missing), { code: 'NOT_FOUND' });
+  assert.equal((await f.get()).meta.identityOverrides, undefined);
+
+  const saved = { model: 'provider/custom', reasoningEffort: 'high', contextWindowTokens: 256_000 };
+  await update(saved);
+  await f.turn('Use supported overrides');
+  assert.deepEqual((await f.get()).meta.participantSessions['identity:first'].appliedOverride, saved);
+  let reasoningEfforts: string[] = [];
+  f.intercept(method => {
+    if (method === 'harness.listAdapters') return [{ targetId: 'first-cli', capabilities: { modelOverride: false, reasoningEfforts } }];
+  });
+  const unsupported = (error: unknown) => isVortexError(error) && error.code === 'NOT_SUPPORTED' && error.details?.code === undefined;
+  for (const patch of [{ model: 'provider/other' }, { reasoningEffort: 'low' }, { contextWindowTokens: 512_000 }]) {
+    await assert.rejects(update(patch), unsupported);
+    await assert.rejects(send(patch), unsupported);
+  }
+  reasoningEfforts = ['low'];
+  await assert.rejects(update({ reasoningEffort: 'medium' }), unsupported);
+  await assert.rejects(send({ reasoningEffort: 'medium' }), unsupported);
+  reasoningEfforts = [];
+
+  const rebuilt = await f.turn('Continue with supported parameters');
+  assert.deepEqual([rebuilt.syncMode, rebuilt.model], ['rebuild', presetModel]);
+  assert.deepEqual(f.called('sessions.open').at(-1)?.extra, { title: (await f.get()).meta.title,
+    systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE });
+  await f.send('/handoff');
+  const after = await f.get();
+  assert.deepEqual(f.called('sessions.open').at(-1)?.extra, { title: after.meta.title,
+    systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE });
+  assert.equal(after.meta.participantSessions['identity:first'].appliedOverride, undefined);
+  assert.deepEqual(after.meta.identityOverrides?.['identity:first'], saved);
+
+  assert.deepEqual((await update({ model: null, reasoningEffort: null })).identityOverrides?.['identity:first'],
+    { contextWindowTokens: saved.contextWindowTokens });
+  await send({ contextWindowTokens: null });
+  assert.equal((await f.idle()).meta.identityOverrides, undefined);
+});
+
+test('native commands persist overrides only after the command succeeds', async t => {
+  const f = await relayFixture(t), model = 'provider/next';
+  const sendCommand = (text: string) => f.rpc('relay.send', { ...f.key, text, model });
+  await assert.rejects(sendCommand('/handoff'), /尚无历史/);
+  await assert.rejects(sendCommand('/compact'), { details: { code: 'COMMAND_RELAY_REUSE_REQUIRED' } });
+  assert.equal((await f.get()).meta.identityOverrides, undefined);
+
+  await f.turn('Establish context');
+  await assert.rejects(sendCommand('/unknown'), { details: { code: 'COMMAND_UNKNOWN' } });
+  f.intercept(method => {
+    if (method === 'harness.command') return { accepted: false, complete: false, error: 'Fixture command refused.' };
+  });
+  await assert.rejects(sendCommand('/compact'), /Fixture command refused/);
+  assert.equal((await f.get()).meta.identityOverrides, undefined);
+  assert.equal((await f.turn('Continue using the preset model')).model, presetModel);
+
+  f.intercept();
+  await sendCommand('/compact');
+  const { meta } = await f.get();
+  assert.deepEqual(meta.identityOverrides?.['identity:first'], { model });
+  assert.equal(meta.participantSessions['identity:first'].appliedOverride, undefined);
+  const next = await f.turn('Use the staged model');
+  assert.deepEqual([next.syncMode, next.model], ['rebuild', model]);
+});
+
+test('groups.list exposes adapter override capabilities', async t => {
+  const f = await relayFixture(t);
+  const supported = { modelOverride: true, reasoningEfforts: ['low', 'high'], contextWindowOverride: true,
+    supportedModelProtocols: ['openai-responses'] };
+  f.intercept(method => {
+    if (method === 'harness.listAdapters') return [
+      { targetId: 'first-cli', capabilities: supported },
+      { targetId: 'second-cli', capabilities: { modelOverride: false } },
+    ];
+  });
+  const { adapterCapabilities } = await f.rpc<{ adapterCapabilities: Record<string, typeof supported> }>('groups.list');
+  const { modelOverride, reasoningEfforts, contextWindowOverride, supportedModelProtocols } = adapterCapabilities['first-cli'];
+  assert.deepEqual({ modelOverride, reasoningEfforts, contextWindowOverride, supportedModelProtocols }, supported);
+  assert.equal(adapterCapabilities['second-cli'].modelOverride, false);
+  assert.equal(adapterCapabilities['second-cli'].contextWindowOverride, undefined);
+});
+
+test('auto-switch anchors only delivered history and warm return injects the suffix once', async t => {
+  const f = await relayFixture(t);
+  await f.turn(longContext('first task'));
+  await f.turn(longContext('follow up'));
+  const first = (await f.get()).meta.participantSessions['identity:first'];
+  await f.append({ type: 'user', text: 'undelivered text' });
+  await f.append({ type: 'error', message: 'No adapter delivery' });
+  await f.append({ type: 'subagent-done', subagentId: 'historic', identityRef: c, displayName: 'Third', role: 'Review',
+    status: 'completed', mode: 'readonly', summary: 'older delegated conclusion' });
+  await f.turn('switch to second', b);
+  const after = await f.get(), checkpoint = after.meta.checkpoint;
+  assert.deepEqual(checkpoint && [checkpoint.throughSeq, checkpoint.summary, checkpoint.source], [first.lastSyncedSeq, 'Model summary', 'auto-switch']);
+  assert.equal(after.meta.participantSessions['identity:first'].resumeBlocked, undefined);
+  const anchors = after.events.filter(event => event.type === 'handoff' && event.summary);
+  assert.equal(anchors.length, 1);
+  assert.equal(anchors[0].ts, checkpoint?.createdAt);
+  assert.equal(f.sent().split('Model summary').length, 2);
+  assert.match(f.sent(), /undelivered text[\s\S]*older delegated conclusion/);
+  assert.doesNotMatch(f.sent(), /first task|follow up|近期原文参考/);
+  const result = await f.turn('back to first');
+  assert.deepEqual([result.syncMode, result.syncedDeltaCount], ['delta', 4]);
+  assert.equal(f.called('sessions.resume').at(-1)?.recordId, first.recordId);
+  assert.doesNotMatch(f.sent(), /Model summary|first task|follow up/);
+});
+
+test('summary deadline lets the next identities open while the old summary and close are hung', { timeout: 3_000 }, async t => {
+  const f = await relayFixture(t);
+  await f.turn(longContext('start'));
+  await f.turn(longContext('decision'));
+  const { sessionId: old, recordId } = (await f.get()).meta.participantSessions['identity:first'];
+  const summarizing = deferred(), late = deferred<Partial<HarnessTurnResult>>(), close = deferred(), nextOpened = deferred();
+  f.intercept((method, p) => {
+    if (method === 'harness.send' && isSummary(p) && p.sessionId === old) { summarizing.resolve(); return late.promise; }
+    if (method === 'harness.closeSession' && p.sessionId === old) return close.promise.then(() => f.live.delete(String(old)));
+    if (method === 'sessions.open' && p.harness === 'second') nextOpened.resolve();
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.send('switch after timeout', b);
+  await summarizing.promise;
+  assert.equal((await f.get()).summarizingFrom, 'First');
+  assert.equal((await f.disk.load(f.scope)).meta.participantSessions['identity:first'].resumeBlocked, true);
+  t.mock.timers.tick(15_000);
+  t.mock.timers.reset();
+  await nextOpened.promise;
+  const second = await f.idle();
+  assert.equal(second.meta.checkpoint, undefined);
+  assert.equal(second.summarizingFrom, undefined);
+  assert.equal(second.meta.participantSessions['identity:first'].resumeBlocked, true);
+  assert.ok(f.live.has(String(old)));
+  assert.match(f.sent(), /start[\s\S]*decision/);
+  await f.turn('switch again before retired close', c);
+  const third = await f.get(), thirdId = third.meta.participantSessions['identity:third'].sessionId;
+  close.resolve();
+  late.resolve({ accepted: true, complete: true, text: 'too late' });
+  f.emit(old, { type: 'async-reply', replyId: 'late', text: 'stale reply' });
+  f.emit(old, { type: 'session-closed' });
+  assert.deepEqual((await f.get()).events, third.events);
+  assert.ok(f.live.has(String(thirdId)));
+  assert.ok(f.called('harness.closeSession').every(row => row.sessionId !== thirdId));
+  assert.equal((await f.turn('return after timeout')).syncMode, 'rebuild');
+  assert.ok(f.called('sessions.resume').every(row => row.recordId !== recordId));
+  assert.equal((await f.get()).meta.participantSessions['identity:first'].resumeBlocked, undefined);
+});
+
+test('an incomplete auto-checkpoint stays blocked across restart', async t => {
+  const f = await relayFixture(t);
+  await f.turn('prior decision ' + 'x'.repeat(10_000));
+  const original = (await f.get()).meta.participantSessions['identity:first'];
+  f.intercept((method, p) => {
+    if (method === 'harness.send' && isSummary(p)) return { accepted: true, complete: false, text: 'partial summary' };
+  });
+  await f.turn('switch after incomplete summary', b);
+  await f.reload();
+  const { meta } = await f.get();
+  assert.deepEqual(meta.participantSessions['identity:first'], { ...original, resumeBlocked: true });
+  assert.equal(meta.checkpoint, undefined);
+  assert.equal((await f.turn('return after restart')).syncMode, 'rebuild');
+  assert.match(f.sent(), /prior decision/);
+  assert.ok(f.called('sessions.resume').every(row => row.recordId !== original.recordId));
+});
+
+test('handoffs use ledger context when they cannot persist the summary guard', async t => {
+  for (const mode of ['auto-switch', 'handoff'] as const) {
+    await t.test(mode, async t => {
+      const f = await relayFixture(t);
+      await f.turn('Decision from the ledger ' + 'x'.repeat(10_000));
+      if (mode === 'handoff') await f.reload();
+      const original = (await f.get()).meta.participantSessions['identity:first'];
+      const saveMeta = RelayStore.prototype.saveMeta;
+      const failedWrite = t.mock.method(RelayStore.prototype, 'saveMeta', async function(this: RelayStore, state: RelayThreadState) {
+        if (state.meta.id === f.key.threadId && state.meta.participantSessions['identity:first']?.resumeBlocked)
+          throw new Error('Fixture could not save the summary guard.');
+        await saveMeta.call(this, state);
+      });
+      if (mode === 'auto-switch') {
+        await f.turn('Switch without a model summary', b);
+        assert.match(f.sent(), /Decision from the ledger/);
+        assert.equal((await f.get()).meta.checkpoint, undefined);
+      } else {
+        await f.send('/handoff read the decision', b);
+        assert.match((await f.get()).meta.checkpoint?.summary ?? '', /Decision from the ledger/);
+      }
+      assert.ok(failedWrite.mock.calls.some(({ arguments: [state] }) => state.meta.participantSessions['identity:first']?.resumeBlocked));
+      assert.ok(f.called('harness.send').every(p => !isSummary(p)));
+      assert.ok(f.called('sessions.resume').every(p => p.recordId !== original.recordId));
+      assert.deepEqual((await f.get()).meta.participantSessions['identity:first'], original);
+    });
+  }
+});
+
+test('auto-checkpoint quota follows the model applied to the outgoing record', async t => {
+  const f = await relayFixture(t);
+  t.mock.method(GatewayQuota.prototype, 'bucketedTargets', () => new Set(['first-cli']));
+  t.mock.method(GatewayQuota.prototype, 'isScopeExhausted', (scope: Parameters<GatewayQuota['isScopeExhausted']>[0]) =>
+    scope?.scope === 'harness' && scope.id === 'first' && scope.bucket === 'claude');
+  await f.rpc('relay.send', { ...f.key, text: 'Outgoing context ' + 'x'.repeat(10_000), model: 'anthropic/claude-sonnet' });
+  await f.idle();
+  await f.rpc('relay.updatePolicy', { ...f.key, identityOverride: { model: 'google/gemini-pro' } });
+  await f.turn('Switch after staging another model', b);
+  assert.ok(f.called('harness.send').every(p => !isSummary(p)));
+  const { meta } = await f.get();
+  assert.equal(meta.participantSessions['identity:first'].appliedOverride?.model, 'anthropic/claude-sonnet');
+  assert.equal(meta.participantSessions['identity:first'].resumeBlocked, undefined);
+});
+
+test('stop cancels a pending summary and invalidates a native delivery only once sent', async t => {
+  const f = await relayFixture(t);
+  await f.turn(longContext('start'));
+  await f.turn(longContext('decision'));
+  const first = (await f.get()).meta.participantSessions['identity:first'];
+  const ready = deferred(), late = deferred<Partial<HarnessTurnResult>>();
+  f.intercept((method, p) => {
+    if (method === 'harness.send' && isSummary(p)) { ready.resolve(); return late.promise; }
+  });
+  await f.send('cancel switch', b);
+  await ready.promise;
+  await assert.rejects(f.rpc('relay.updatePolicy', { ...f.key, currentIdentityRef: c }), { code: 'BUSY' });
+  await assert.rejects(f.rpc('relay.updatePolicy', { ...f.key, identityOverride: { model: 'current/new' } }), { code: 'BUSY' });
+  await f.rpc('relay.updatePolicy', { ...f.key, identityOverride: { identityRef: c, model: 'third/staged' } });
+  await new RelayStore().reconcileOrphans(f.root, f.key.workspaceId);
+  assert.deepEqual((await f.disk.load(f.scope)).meta.participantSessions['identity:first'], { ...first, resumeBlocked: true });
+  assert.deepEqual(await f.rpc('relay.stop', f.key), { stopped: true });
+  late.resolve({ accepted: true, complete: true, text: 'late summary' });
+  const cancelled = await f.get();
+  assert.equal(cancelled.meta.status, 'idle');
+  assert.equal(cancelled.meta.checkpoint, undefined);
+  assert.equal(cancelled.summarizingFrom, undefined);
+  assert.equal(cancelled.events.some(event => event.type === 'handoff'), false);
+  assert.equal(f.called('sessions.open').some(row => row.harness === 'second'), false);
+  assert.deepEqual(cancelled.meta.participantSessions['identity:first'], { ...first, resumeBlocked: true });
+  assert.deepEqual(cancelled.meta.identityOverrides?.['identity:third'], { model: 'third/staged' });
+  f.intercept((method, p) => {
+    if (method === 'harness.send' && p.text === 'uncertain') return { accepted: true, complete: false };
+  });
+  assert.equal((await f.turn('catch up')).syncMode, 'rebuild');
+  assert.ok(f.called('sessions.resume').every(row => row.recordId !== first.recordId));
+  await f.send('uncertain');
+  await until(() => f.sent() === 'uncertain');
+  assert.deepEqual(await f.rpc('relay.stop', f.key), { stopped: true });
+  const stopped = await f.get();
+  assert.equal(stopped.meta.participantSessions['identity:first'], undefined);
+  const replacement = await f.turn('retry');
+  assert.equal(replacement.syncMode, 'full');
+  const readyToFail = (await f.get()).meta.participantSessions['identity:first'];
+  f.intercept((method, p) => {
+    if (method === 'harness.send' && p.text === 'failure') throw failedPrecondition('Adapter send failed.');
+  });
+  await f.send('failure');
+  assert.equal((await f.idle()).meta.participantSessions['identity:first'], undefined);
+  await f.turn('recover');
+  assert.notEqual((await f.get()).meta.participantSessions['identity:first'].recordId, readyToFail.recordId);
+});
+
+test('large or full-context deltas rebuild and compact updates the pressure sample', async t => {
+  const f = await relayFixture(t);
+  f.intercept((method, p) => {
+    if (method === 'harness.send' && p.text === 'fill context') return { accepted: true, complete: true, text: 'reply', metrics: { contextPercent: 80 } };
+  });
+  await f.turn('fill context');
+  const first = (await f.get()).meta.participantSessions['identity:first'];
+  assert.equal(first.lastContextPercent, 80);
+  const commandEntered = deferred(), commandGate = deferred();
+  f.intercept(method => {
+    if (method === 'harness.command') {
+      commandEntered.resolve();
+      return commandGate.promise.then(() => ({ accepted: true, complete: true, text: 'compacted', metrics: { contextPercent: 12 } }));
+    }
+  });
+  const compact = f.send('/compact');
+  await commandEntered.promise;
+  await assert.rejects(f.send('/compact'), { code: 'BUSY' });
+  await assert.rejects(f.rpc('relay.enterTui', f.key), { code: 'BUSY' });
+  commandGate.resolve();
+  await compact;
+  assert.equal((await f.get()).meta.participantSessions['identity:first'].lastContextPercent, 12);
+  await f.turn('take baton', b);
+  assert.equal((await f.turn('warm first after compact')).syncMode, 'delta');
+  assert.equal((await f.get()).meta.participantSessions['identity:first'].lastContextPercent, 12);
+  for (let i = 0; i < 9; i++) await f.turn('small turn ' + i, b);
+  assert.equal((await f.turn('back after many turns')).syncMode, 'rebuild');
+  assert.notEqual((await f.get()).meta.participantSessions['identity:first'].recordId, first.recordId);
+});
+
+test('/handoff seeds once, switches to a new identity and records the shared anchor', async t => {
+  const f = await relayFixture(t);
+  await assert.rejects(f.send('/handoff'), /尚无历史/);
+  await f.turn('body ' + '前'.repeat(16_000));
+  const before = await f.get();
+  f.intercept((method, p) => {
+    if (method === 'sessions.open' && p.handoff) throw failedPrecondition('Fixture seed failed.');
+  });
+  await assert.rejects(f.send('/handoff before failure', b), /Fixture seed failed/);
+  const failed = await f.get();
+  assert.deepEqual(failed.meta.participantSessions, before.meta.participantSessions);
+  assert.deepEqual(failed.events, before.events);
+  assert.equal(failed.meta.checkpoint, undefined);
+  assert.equal(failed.meta.lastCommandReceipt?.status, 'error');
+  const entered = deferred(), seed = deferred();
+  f.intercept((method, p) => {
+    if (method === 'sessions.open' && p.handoff) {
+      entered.resolve();
+      return seed.promise.then(() => ({ id: 'seeded-session', recordId: 'seeded-record', targetId: 'second-cli', nativeSessionId: 'native' }));
+    }
+  });
+  await f.rpc('relay.updatePolicy', { ...f.key, identityOverride: { identityRef: b, model: 'second/custom' } });
+  const handoff = f.rpc('relay.send', { ...f.key, text: '/handoff review changes', identityRef: b,
+    reasoningEffort: 'high', contextWindowTokens: 256_000 });
+  await entered.promise;
+  try {
+    assert.equal((await fixtureMcp<Document>(f.rpc, relayCaller('seeded-record'), 'hikoo-relay', 'ask_user', questions)).reason, 'scope_inactive');
+    await assert.rejects(f.send('/handoff competing', c), { code: 'BUSY' });
+    await assert.rejects(f.send('competing send'), { code: 'BUSY' });
+    await assert.rejects(f.rpc('relay.updatePolicy', { ...f.key, currentIdentityRef: c }), { code: 'BUSY' });
+  } finally { seed.resolve(); }
+  await handoff;
+  const rotated = await f.get(), anchor = rotated.events.at(-1), checkpoint = rotated.meta.checkpoint;
+  assert.equal(anchor?.type, 'handoff');
+  assert.deepEqual(checkpoint, { throughSeq: before.meta.lastSeq + 1, summary: 'Model summary', source: 'handoff', createdAt: anchor?.ts });
+  assert.deepEqual(rotated.meta.currentIdentityRef, b);
+  assert.equal(rotated.meta.participantSessions['identity:first'].resumeBlocked, undefined);
+  assert.equal(rotated.meta.participantSessions['harness:second'].lastSyncedSeq, checkpoint?.throughSeq);
+  assert.equal(rotated.meta.lastCompletedSeq, before.meta.lastCompletedSeq);
+  assert.equal(rotated.meta.lastCommandReceipt?.text, undefined);
+  const seeds = f.called('sessions.open').filter(row => row.handoff);
+  assert.equal(seeds.length, 2); // One failed attempt and one committed seed.
+  assert.ok(seeds.every(row => (row.hostMcp as Document[])?.[0].name === 'hikoo-relay'));
+  assert.ok(seeds.every(row => row.predecessorRecordId === before.meta.participantSessions['identity:first'].recordId));
+  assert.ok(seeds.every(row => String((row.handoff as Document).prompt).length <= 11_000));
+  const override = { model: 'second/custom', reasoningEffort: 'high', contextWindowTokens: 256_000 };
+  assert.deepEqual(seeds.at(-1)?.extra, { title: before.meta.title, systemPrompt: secondPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE, ...override });
+  assert.deepEqual(rotated.meta.identityOverrides?.['harness:second'], override);
+  assert.deepEqual(rotated.meta.participantSessions['harness:second'].appliedOverride, override);
+  f.intercept();
+  const continued = await f.turn('continue second', b);
+  assert.deepEqual([continued.syncMode, continued.model], ['reuse', override.model]);
+  assert.equal((await f.turn('return after explicit handoff')).syncMode, 'rebuild');
+  assert.ok(!Object.hasOwn(f.called('sessions.open').at(-1)!, 'predecessorRecordId'));
+  await f.send('/handoff second focus');
+  const latest = await f.get();
+  await f.reload();
+  const reopened = await f.get();
+  assert.deepEqual(reopened.meta.checkpoint, latest.meta.checkpoint);
+  assert.deepEqual(reopened.events, latest.events);
+});
+
+test('relay.stop cancels /handoff during summary or seed without touching its previous receipt', { timeout: 3_000 }, async t => {
+  const f = await relayFixture(t);
+  await f.turn('original context');
+  await f.send('/handoff original');
+  const before = await f.get(), source = before.meta.participantSessions['identity:first'], outgoing = source.sessionId;
+  const summarizing = deferred(), lateSummary = deferred<Partial<HarnessTurnResult>>();
+  f.intercept((method, p) => {
+    if (method === 'harness.send' && isSummary(p)) { summarizing.resolve(); return lateSummary.promise; }
+  });
+  const pending = f.send('/handoff stop the summary', b);
+  await summarizing.promise;
+  assert.equal((await f.get()).summarizingFrom, 'First');
+  assert.equal((await f.disk.load(f.scope)).meta.participantSessions['identity:first'].resumeBlocked, true);
+  assert.deepEqual(await f.rpc('relay.stop', f.key), { stopped: true });
+  assert.equal((await pending as { accepted: boolean }).accepted, false);
+  assert.ok(f.called('harness.interrupt').some(row => row.sessionId === outgoing));
+  assert.equal(f.called('sessions.open').filter(row => row.handoff).length, 1);
+  lateSummary.resolve({ accepted: true, complete: true, text: 'late model summary' });
+  const blocked = await f.get();
+  assert.deepEqual(blocked.events, before.events);
+  assert.deepEqual(blocked.meta.participantSessions['identity:first'], { ...source, resumeBlocked: true });
+  assert.deepEqual(blocked.meta.lastCommandReceipt, before.meta.lastCommandReceipt);
+
+  const opening = deferred(), lateSeed = deferred(), seedId = 'late-seed';
+  f.intercept((method, p) => {
+    if (method === 'sessions.open' && p.handoff) {
+      opening.resolve();
+      return lateSeed.promise.then(() => {
+        f.live.add(seedId);
+        return { id: seedId, recordId: 'late-record', nativeSessionId: 'native', targetId: 'second-cli' };
+      });
+    }
+  });
+  const seeding = f.send('/handoff stop the seed', b);
+  await opening.promise;
+  assert.equal((await f.get()).summarizingFrom, 'First');
+  assert.deepEqual(await f.rpc('relay.stop', f.key), { stopped: true });
+  assert.equal((await seeding as { accepted: boolean }).accepted, false);
+  const cancelled = await f.get();
+  assert.equal(cancelled.summarizingFrom, undefined);
+  assert.deepEqual(cancelled.events, before.events);
+  assert.deepEqual(cancelled.meta, blocked.meta);
+
+  assert.equal((await f.turn('continue after stop')).syncMode, 'rebuild');
+  assert.ok(f.called('sessions.resume').every(row => row.recordId !== source.recordId));
+  const continued = await f.get(), sessionId = continued.meta.participantSessions['identity:first'].sessionId;
+  lateSeed.resolve();
+  await until(() => f.called('harness.closeSession').some(row => row.sessionId === seedId));
+  assert.deepEqual((await f.get()).events, continued.events);
+  assert.ok(f.live.has(String(sessionId)));
+  assert.equal(f.called('harness.closeSession').some(row => row.sessionId === sessionId), false);
+});
+
+test('/handoff falls back to the ledger and rejects a stale commit', async t => {
+  const f = await relayFixture(t);
+  await f.turn('A decision kept on disk');
+  await f.send('/handoff establish checkpoint');
+  const before = (await f.get()).meta;
+  await f.reload();
+  const seeded = deferred(), resume = deferred();
+  f.intercept((method, p) => {
+    if (method === 'sessions.resume') throw notFound('Fixture record unavailable.');
+    if (method === 'sessions.open' && p.handoff) {
+      seeded.resolve();
+      return resume.promise.then(() => ({ id: 'stale-seed', recordId: 'stale-record', targetId: 'second-cli', nativeSessionId: 'native' }));
+    }
+  });
+  const pending = f.send('/handoff use local history', b);
+  await seeded.promise;
+  const { prompt } = f.called('sessions.open').at(-1)?.handoff as Document;
+  assert.match(String(prompt), /A decision kept on disk/);
+  assert.equal(String(prompt).match(/\[前文摘要\]/g)?.length, 1);
+  const newEvent = await f.append({ type: 'user', text: 'Appended before the seed settled' });
+  resume.resolve();
+  await assert.rejects(pending, /接力记录已更新/);
+  const after = await f.get();
+  assert.deepEqual(after.meta.checkpoint, before.checkpoint);
+  assert.deepEqual(after.meta.lastCommandReceipt, before.lastCommandReceipt);
+  assert.deepEqual(after.events.at(-1), newEvent);
+  assert.ok(f.called('harness.closeSession').some(row => row.sessionId === 'stale-seed'));
+  f.intercept();
+  await f.send('/handoff persist local history', b);
+  const summary = (await f.get()).meta.checkpoint?.summary ?? '';
+  assert.match(summary, /Model summary[\s\S]*Appended before the seed settled/);
+  assert.doesNotMatch(summary, /^\[前文摘要\]/);
+});
+
+test('/handoff repairs a checkpoint when its event survived a failed metadata write', async t => {
+  const f = await relayFixture(t);
+  await f.turn('existing context');
+  const previous = await f.get();
+  const saveMeta = RelayStore.prototype.saveMeta;
+  const save = t.mock.method(RelayStore.prototype, 'saveMeta', async function(this: RelayStore, state: RelayThreadState) {
+    if (state.meta.lastSeq > previous.meta.lastSeq && state.meta.checkpoint) throw new Error('Fixture failed atomic write.');
+    return saveMeta.call(this, state);
+  });
+  await assert.rejects(f.send('/handoff recover focus'), /Fixture failed atomic write/);
+  assert.equal(JSON.parse(await readFile(f.paths.meta, 'utf8')).checkpoint, undefined);
+  const events = await f.disk.events(f.paths), event = events.at(-1);
+  assert.equal(event?.type, 'handoff');
+  assert.equal(events.length, previous.events.length + 1);
+  save.mock.restore();
+  await f.reload();
+  const recovered = await f.get();
+  assert.deepEqual(recovered.meta.checkpoint, { throughSeq: event?.seq, summary: 'Model summary', source: 'handoff', createdAt: event?.ts });
+  assert.deepEqual(JSON.parse(await readFile(f.paths.meta, 'utf8')).checkpoint, recovered.meta.checkpoint);
+  assert.equal(recovered.meta.lastCompletedSeq, previous.meta.lastCompletedSeq);
+});
+
+test('legacy ledgers retain worktrees until ownership and removal can be verified', async t => {
+  const f = await relayFixture(t);
+  const oldMeta = { ...(await f.get()).meta, subagentPolicy: { enabled: true } };
+  const tree = (memberId: string) => worktreePath(f.root, memberId, 'app');
+  const owned = ['subagent-good', 'subagent-retry', 'subagent-no-repo', 'subagent-event-only', 'lead'];
+  await Promise.all(owned.map(id => mkdir(tree(id), { recursive: true })));
+  const worktree = { mode: 'worktree', cleanupStatus: 'pending' } as const;
+  const ledger = [
+    legacyRun('good', { ...worktree, worktreeMemberId: 'subagent-good', repoId: 'app' }),
+    legacyRun('retry', { ...worktree, worktreeMemberId: 'subagent-retry', repoId: 'app' }),
+    legacyRun('no-repo', { ...worktree, worktreeMemberId: 'subagent-no-repo' }),
+    legacyRun('forged', { ...worktree, worktreeMemberId: 'lead', repoId: 'app' }),
+    { id: 'orphan', status: 'running', cleanupStatus: 'pending' }, null, { status: 'completed' },
+  ];
+  await f.append({ type: 'subagent-done', subagentId: 'event-only', identityRef: b, displayName: 'Second',
+    role: 'Reader', mode: 'worktree', repoId: 'app', status: 'completed', summary: 'history only' });
+  await writeFile(f.paths.meta, JSON.stringify({ ...(await f.get()).meta, subagentPolicy: oldMeta.subagentPolicy }));
+  await writeFile(f.paths.subagents, JSON.stringify(ledger));
+  await f.rpc('workspaces.setArchived', { workspaceId: f.key.workspaceId, archived: true });
+  await f.reload();
+  const legacy = await f.get();
+  assert.equal(Object.hasOwn(legacy.meta, 'subagentPolicy'), false);
+  assert.equal(JSON.parse(await readFile(f.paths.meta, 'utf8')).subagentPolicy.enabled, true);
+  assert.deepEqual(legacy.subagents.map(run => run.id), ['good', 'retry', 'no-repo', 'forged', 'orphan']);
+  assert.equal(legacy.subagents.at(-1)?.status, 'stopped');
+  assert.equal(legacy.events.some(event => event.type === 'subagent-done' && event.subagentId === 'event-only'), true);
+  f.intercept((method, p) => {
+    if (method === 'worktrees.remove' && p.memberId === 'subagent-retry') throw notFound('Fixture worktree still on disk.');
+    if (method === 'worktrees.remove' && p.memberId === 'subagent-good') return rm(tree('subagent-good'), { recursive: true })
+      .then(() => { throw notFound('Fixture worktree already gone.'); });
+  });
+  const residualPaths = [tree('subagent-retry'), dirname(tree('subagent-no-repo')), tree('lead'), dirname(tree('subagent-event-only'))];
+  await assert.rejects(f.rpc('relay.delete', f.key), (error: unknown) => {
+    assert.ok(isVortexError(error));
+    assert.equal(error.code, 'FAILED_PRECONDITION');
+    assert.deepEqual(error.details, { code: 'RELAY_WORKTREE_CLEANUP_FAILED', paths: residualPaths });
+    assert.ok(residualPaths.every(path => error.message.includes('\n' + path)) && error.message.includes('友AI之馆'));
+    return true;
+  });
+  assert.deepEqual(f.called('worktrees.remove').map(row => row.memberId), ['subagent-good', 'subagent-retry']);
+  await assert.rejects(lstat(tree('subagent-good')), { code: 'ENOENT' });
+  assert.ok((await lstat(tree('lead'))).isDirectory());
+  const afterPartial = await f.get();
+  assert.equal(afterPartial.subagents[0].cleanupStatus, 'cleaned');
+  await Promise.all(['subagent-no-repo', 'subagent-event-only'].map(id => rm(tree(id), { recursive: true })));
+  afterPartial.subagents.find(run => run.id === 'forged')!.cleanupStatus = 'cleaned';
+  await f.disk.saveSubagents({ paths: f.paths, meta: afterPartial.meta, subagents: afterPartial.subagents });
+  f.intercept();
+  assert.deepEqual(await f.rpc('relay.delete', f.key), { removed: true });
+  await assert.rejects(lstat(f.paths.dir), { code: 'ENOENT' });
+  assert.ok((await lstat(tree('lead'))).isDirectory());
+});
+
+test('relay cleanup without Library protects dirty and registered worktrees and allows ignored build output', async t => {
+  const f = await relayFixture(t, false), memberId = 'subagent-review';
+  const path = worktreePath(f.root, memberId, 'app'), dirty = join(path, 'unsaved.txt');
+  await runSafeGit(f.root, ['init', '-b', 'main']);
+  await writeFile(join(f.root, '.gitignore'), 'dist/\n');
+  await runSafeGit(f.root, ['add', '.gitignore']);
+  await runSafeGit(f.root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Initial']);
+  await runSafeGit(f.root, ['worktree', 'add', '-b', 'relay-review', path]);
+  await writeFile(f.paths.subagents, JSON.stringify([
+    legacyRun('review', { mode: 'worktree', cleanupStatus: 'pending', worktreeMemberId: memberId, repoId: 'app' }),
+  ]));
+  await f.turn('Continue the relay');
+  await writeFile(dirty, 'keep this draft');
+  await assert.rejects(f.rpc('relay.delete', f.key), {
+    code: 'FAILED_PRECONDITION', details: { code: 'RELAY_WORKTREE_CLEANUP_FAILED', paths: [path] }, message: /未跟踪/u,
+  });
+  assert.equal(await readFile(dirty, 'utf8'), 'keep this draft');
+  assert.equal((await f.get()).subagents[0].cleanupStatus, 'pending');
+  await rm(dirty);
+  await mkdir(join(path, 'dist'));
+  const output = join(path, 'dist', 'bundle.js');
+  await writeFile(output, 'build output');
+  const workspace = (await readWorkspaceFile(f.root))!;
+  const alias = join(f.root, 'registered-repo'), ledger = await readFile(f.paths.subagents, 'utf8');
+  await symlink(path, alias, 'junction');
+  await writeWorkspaceFile(f.root, { ...workspace, repos: [...workspace.repos, { id: 'registered', path: alias }] });
+  const removalAttempts = f.called('worktrees.remove').length;
+  await assert.rejects(f.rpc('relay.delete', f.key), {
+    code: 'FAILED_PRECONDITION', details: { code: 'RELAY_WORKTREE_CLEANUP_FAILED', paths: [path] }, message: /已登记/u,
+  });
+  assert.equal(f.called('worktrees.remove').length, removalAttempts);
+  assert.equal(await readFile(output, 'utf8'), 'build output');
+  assert.equal(await readFile(f.paths.subagents, 'utf8'), ledger);
+  await writeWorkspaceFile(f.root, workspace);
+  assert.deepEqual(await f.rpc('relay.delete', f.key), { removed: true });
+  await assert.rejects(lstat(path), { code: 'ENOENT' });
+});
+
+test('relay imports an authorized handoff as one historical seed', async t => {
+  const f = await relayFixture(t);
+  const seedText = ['摘录', '### 用户\n' + '前'.repeat(1300), '### 助手\n' + '中'.repeat(1200), '### 助手\n末条决定'].join('\n\n');
+  const seed = { workspaceId: f.key.workspaceId, title: 'Handoff', seedText, identityRef: a, sourceEchoKey: 'rec:r-1' };
+  await assert.rejects(f.rpc('relay.importHandoff', seed, { callerKind: 'plugin', callerId: 'fixture.other' }), { code: 'FORBIDDEN' });
+  const imported = await f.rpc<{ threadId: string; meta: RelayThreadMeta }>('relay.importHandoff', seed,
+    { callerKind: 'plugin', callerId: 'hikoo.echoes-of-ai' });
+  const key = { workspaceId: seed.workspaceId, threadId: imported.threadId };
+  assert.deepEqual([imported.meta.lastSeq, imported.meta.sourceEchoKey], [1, seed.sourceEchoKey]);
+  await f.rpc('relay.send', { ...key, text: 'Continue excerpt' });
+  await until(async () => (await f.rpc<RelayThreadDetailResponse>('relay.get', key)).meta.status === 'idle');
+  assert.match(f.sent(), /### 助手\n末条决定/);
+  await f.rpc('relay.delete', key);
+});
+
+test('relay and project groups cannot share the same workspace', async t => {
+  const f = await secretaryFixture(t);
+  const standaloneId = 'relay-only';
+  await f.workspace(standaloneId, { grouped: false });
+
+  await assert.rejects(
+    f.rpc('relay.create', { workspaceId: 'main', identityRef: { identity: 'worker' } }),
+    { code: 'FAILED_PRECONDITION', details: { code: 'WORKSPACE_BOUND_TO_GROUP', workspaceId: 'main' } },
+  );
+  await assert.rejects(
+    f.rpc(
+      'relay.importHandoff',
+      { workspaceId: 'main', title: 'Handoff', seedText: 'seed', sourceEchoKey: 'rec:g-1' },
+      { callerKind: 'plugin', callerId: 'hikoo.echoes-of-ai' },
+    ),
+    { code: 'FAILED_PRECONDITION', details: { code: 'WORKSPACE_BOUND_TO_GROUP', workspaceId: 'main' } },
+  );
+
+  const list = t.mock.method(RelayService.prototype, 'list');
+  const readCatalog = () => f.rpc<{ workspaces: { id: string; hasGroup?: boolean; hasRelay?: boolean }[]; relayThreads: RelayThreadSummary[] }>('groups.list');
+  assert.deepEqual((await readCatalog()).relayThreads, []);
+  assert.equal(list.mock.callCount(), 0);
+  const { id: threadId } = await f.rpc<RelayThreadMeta>('relay.create', { workspaceId: standaloneId, identityRef: { identity: 'worker' } });
+  const catalog = await readCatalog();
+  assert.deepEqual(list.mock.calls.map(call => call.arguments), [[{}, [standaloneId]]]);
+  assert.deepEqual(catalog.relayThreads.map(thread => thread.id), [threadId]);
+  const mainWs = catalog.workspaces.find(ws => ws.id === 'main');
+  const relayWs = catalog.workspaces.find(ws => ws.id === standaloneId);
+  assert.equal(mainWs?.hasGroup, true);
+  assert.equal(mainWs?.hasRelay, undefined);
+  assert.equal(relayWs?.hasGroup, false);
+  assert.equal(relayWs?.hasRelay, true);
+
+  await assert.rejects(
+    f.rpc('groups.create', {
+      workspaceId: standaloneId,
+      group: {
+        specVersion: '1',
+        name: 'Conflict Team',
+        leadMemberId: 'lead',
+        rules: '',
+        members: [{ id: 'lead', name: 'Lead', identity: 'worker', role: 'Lead' }],
+      },
+    }),
+    { code: 'FAILED_PRECONDITION', details: { code: 'WORKSPACE_HAS_RELAY_THREADS', workspaceId: standaloneId } },
+  );
+  await f.rpc('relay.delete', { workspaceId: standaloneId, threadId });
+  assert.deepEqual((await readCatalog()).relayThreads, []);
+  assert.equal(list.mock.callCount(), 1);
+});
+
+test('relay appends idle async-reply idempotently and preserves participant sync cursor', async t => {
+  const f = await secretaryFixture(t);
+  const workspaceId = 'relay-async';
+  const root = await realpath(await f.workspace(workspaceId, { grouped: false }));
+  const meta = await f.rpc<RelayThreadMeta>('relay.create', { workspaceId, identityRef: { identity: 'worker' } });
+  const key = { workspaceId, threadId: meta.id };
+  const get = () => f.rpc<RelayThreadDetailResponse>('relay.get', key);
+
+  await f.rpc('relay.send', { ...key, text: 'Start background job' });
+  await until(async () => (await get()).meta.status === 'idle' && (await get()).events.some(e => e.type === 'assistant'));
+  const afterTurn = await get();
+  const sessionId = afterTurn.meta.participantSessions['identity:worker']?.sessionId;
+  assert.ok(sessionId);
+
+  const asyncEvent = {
+    type: 'async-reply' as const,
+    replyId: 'ag-async:conv-relay:512',
+    text: 'Background relay job finished.',
+    servedModel: 'gemini-3',
+  };
+  f.emit(sessionId, asyncEvent);
+  f.emit(sessionId, asyncEvent);
+  await until(async () => (await get()).events.some(e => e.type === 'assistant' && e.asyncReplyId === asyncEvent.replyId));
+  await delay(30);
+
+  const detail = await get();
+  const matched = detail.events.filter(e => e.type === 'assistant' && e.asyncReplyId === asyncEvent.replyId);
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].type, 'assistant');
+  if (matched[0].type === 'assistant') {
+    assert.deepEqual([matched[0].text, matched[0].model, matched[0].syncMode], ['Background relay job finished.', 'gemini-3', 'reuse']);
+  }
+  assert.equal(detail.meta.lastCompletedSeq, matched[0].seq);
+  assert.equal(detail.meta.participantSessions['identity:worker']?.lastSyncedSeq, detail.meta.lastSeq);
+
+  // Disk-level dedup prevents duplicate appends even if an older replyId arrives after cache eviction or restart.
+  const paths = relayThreadPaths(root, meta.id);
+  const rawEvents = (await readFile(paths.events, 'utf8')).trim().split('\n');
+  assert.equal(rawEvents.filter(line => line.includes(asyncEvent.replyId)).length, 1);
+
+  // Follow-up turn on the same identity continues reusing the live session without delta replay of its own async reply.
+  await f.rpc('relay.send', { ...key, text: 'Next step' });
+  await until(async () => (await get()).meta.status === 'idle' && (await get()).events.length > detail.events.length + 1);
+  const latest = (await get()).events.at(-1);
+  assert.equal(latest?.type, 'assistant');
+  if (latest?.type === 'assistant') assert.equal(latest.syncMode, 'reuse');
+});

@@ -1,0 +1,57 @@
+/* Group Services Drawer & top-bar entry button (semantic tokens only, explicit transitions, Day/Night AA, 390x844 safe) */
+
+.written-services-entry-btn {
+  gap: 5px;
+}
+
+.written-services-entry-pill {
+  padding: 0 6px;
+  gap: 4px;
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.45;
+}
+
+.wgs-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.wgs-footer-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.wgs-footer-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+@container sp-bar (max-width: 680px) {
+  .written-detail-bar .written-services-entry-label {
+    display: none;
+  }
+}
+
+@container sp-bar (max-width: 480px) {
+  .written-detail-bar .written-services-entry-btn {
+    display: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .wgs-footer {
+    align-items: flex-start;
+  }
+
+  .wgs-footer-actions {
+    margin-left: 0;
+  }
+}

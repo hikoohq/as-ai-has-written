@@ -1,0 +1,491 @@
+import { failedPrecondition, HOST_MCP_BY_SCOPE, MAX_CHANNEL_ATTACHMENTS_PER_MESSAGE, MAX_CHANNEL_MESSAGE_MEDIA_BYTES, type ChannelAttachment, type HarnessSessionStatus, type HarnessTurnEvent, type HarnessTurnResult } from '@hikoo-core/ai-law-contracts';
+import { extractMarkdownLocalImages, formatAttachmentPromptBlock, resolveHarnessImages, resolveSecretaryMediaForPrompt,
+  storeSecretaryOutboundMedia, validateOutboundLocalFile } from './attachments.js';
+import type { AskUserCancelReason, AskUserCoordinator } from './ask-user.js';
+import type { Chat } from './chat.js';
+import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
+import type { IdleWatcher } from './idle-watch.js';
+import type { SessionSummary } from './members.js';
+import { resolveSecretaryPermissions } from './secretary-permissions.js';
+import { escalationChannelNotice, type PersistedTurn, type SecretaryChatEntry, type SecretaryItemStore, type SecretaryMessage } from './secretary-store.js';
+import { hasGroupSecretary } from './store.js';
+
+type Turn = PersistedTurn & { epoch: number; foreground?: boolean; timer?: NodeJS.Timeout; sentAttachmentPaths?: Set<string> };
+type Running = { turn: Turn; sessionId: string; adopted?: boolean; questionsClosed?: true };
+type Reply = { entry?: SecretaryChatEntry; attachments?: ChannelAttachment[]; failure?: { message: string; outcome: DeliveryOutcome } };
+type TerminalEvent = Extract<HarnessTurnEvent, { type: 'turn-completed' | 'turn-failed' | 'session-closed' }>;
+type AdoptionCompletion = { turn: PersistedTurn; reply: Reply };
+type Session = { id: string; warnings: { code: string }[] };
+
+export const idleTimeoutMessage = '秘书在 30 秒内未能完成空闲巡检。';
+const failedReply = (message: string, outcome: DeliveryOutcome = 'unverified'): Reply =>
+  ({ entry: { role: 'system', kind: 'turn-failed', text: message }, failure: { message, outcome } });
+
+function turnReply(result: HarnessTurnResult): Reply {
+  if (!result.accepted) {
+    return failedReply('消息没发出，所选 AI 引擎暂未接收请求。请先检查秘书对应的 AI 引擎状态后重试。', 'not-sent');
+  }
+  if (result.complete === false || result.error) {
+    const message = result.complete === false ? deliveryInterruptedMessage : deliveryFollowUpMessage;
+    const outcome = result.complete === false ? 'unverified' : 'follow-up-failed';
+    return result.text ? { entry: { role: 'secretary', kind: 'chat', text: result.text + '\n\n' + message },
+      failure: { message, outcome } } : failedReply(message, outcome);
+  }
+  return result.text?.trim() ? { entry: { role: 'secretary', kind: 'chat', text: result.text } } : {};
+}
+
+const isTerminal = (event: HarnessTurnEvent): event is TerminalEvent =>
+  event.type === 'turn-completed' || event.type === 'turn-failed' || event.type === 'session-closed';
+const terminalId = (event: TerminalEvent) => event.type === 'turn-completed' ? event.result.messageId
+  : event.type === 'turn-failed' ? event.messageId : undefined;
+const terminalReply = (event: TerminalEvent) => event.type === 'turn-completed' ? turnReply(event.result)
+  : failedReply(deliveryUnverifiedMessage);
+
+export class SecretaryTurns {
+  private readonly pending = new Map<string, Turn>();
+  private readonly adoptionEvents: HarnessTurnEvent[] = [];
+  private readonly seenAsyncReplies = new Set<string>();
+  private running?: Running;
+  private unknownSessionId?: string;
+  private pumping = false;
+  private checkingDispatch = false;
+
+  constructor(private readonly item: SecretaryItemStore, private readonly askUser: AskUserCoordinator, private readonly chat: Chat, private readonly idleWatch: IdleWatcher,
+    private readonly open: (epoch: number) => Promise<Session | undefined>, private readonly changed: () => void,
+    private readonly log: (error: unknown) => void, private readonly warn: (reason: string) => void,
+    private readonly onReply?: (text: string, messageId?: string, attachments?: ChannelAttachment[]) => void | Promise<unknown>,
+    private readonly onFailure?: (messageId: string, outcome: DeliveryOutcome) => void, private readonly canDispatch = () => true,
+    private readonly onIdle?: () => void, private readonly beforeDispatch?: () => Promise<boolean | void>,
+    private readonly isDisposed = () => false) {}
+
+  private get queue() { return this.chat.store.queue; }
+  get busy() { return this.pending.size > 0 || !!this.unknownSessionId; }
+  get dispatching() { return this.pumping || !!this.running || !!this.unknownSessionId; }
+  get inFlight() { return this.pumping && !this.checkingDispatch || !!this.running || !!this.unknownSessionId; }
+  get firstPendingSeq() { return this.pending.values().next().value?.chatSeq; }
+  get escalation() { return this.running?.turn.escalation; }
+  get isPatrol() { return this.running?.turn.patrol === true; }
+
+  questionTurn(sessionId: string) {
+    const running = this.running;
+    if (running?.sessionId === sessionId && !running.questionsClosed && this.pending.has(running.turn.messageId)) return running.turn;
+  }
+
+  stopQuestions(reason: AskUserCancelReason) {
+    if (this.running) this.running.questionsClosed = true;
+    this.askUser.cancelScope(`secretary:${this.item.id}`, reason);
+  }
+
+  get activeAttachmentTurn() {
+    const turn = this.running?.turn;
+    if (turn && this.pending.has(turn.messageId)) {
+      return { messageId: turn.messageId, sentAttachmentPaths: turn.sentAttachmentPaths ??= new Set<string>() };
+    }
+  }
+  get blocksTools() {
+    return !!this.unknownSessionId || (this.running?.turn.escalation && !this.pending.has(this.running.turn.messageId));
+  }
+
+  async enqueue(entry: SecretaryChatEntry, prompt: string, epoch: number,
+    { deadline, onQueued, patrolWorkspaceIds }: { deadline?: number; onQueued?: (id: string) => void; patrolWorkspaceIds?: string[] } = {}) {
+    if (this.isDisposed()) throw failedPrecondition('Secretary session has been retired.');
+    const row = await this.item.withWriteLock(async () => {
+      const pending = await this.item.readPendingTurns();
+      const row = await this.item.appendChat(entry);
+      const turn: PersistedTurn = { messageId: row.id, chatSeq: row.seq, prompt, escalation: row.escalation, ...(entry.kind === 'patrol' && { patrol: true }),
+        ...(patrolWorkspaceIds && { patrolWorkspaceIds }), ...(row.groupReply && { groupReplyWorkspaceId: row.groupReply.workspaceId }),
+        ...(row.channelSource && { channelSource: row.channelSource }),
+        ...(row.attachments && { attachments: row.attachments }), ...(row.mediaAttachments && { mediaAttachments: row.mediaAttachments }),
+        ...(row.xAttachmentOnly && { xAttachmentOnly: true }) };
+      await this.item.savePendingTurns([...pending, turn]);
+      const local: Turn = { ...turn, epoch, foreground: row.role === 'user' };
+      this.pending.set(row.id, local);
+      if (deadline !== undefined) local.timer = setTimeout(() => {
+        void this.finish(local, failedReply(idleTimeoutMessage)).catch(this.log);
+      }, Math.max(0, deadline - Date.now())).unref();
+      return row;
+    });
+    onQueued?.(row.id);
+    this.changed();
+    this.kick();
+    return row;
+  }
+
+  bufferAdoptionEvent(event: HarnessTurnEvent) {
+    if (event.type === 'metrics' || event.type === 'async-reply' || event.type === 'turn-started' ||
+      event.type === 'commands' || isTerminal(event)) this.adoptionEvents.push(event);
+  }
+
+  takeAdoptionEvents() { return this.adoptionEvents.splice(0); }
+
+  async adopt({ id, status }: SessionSummary, epoch: number): Promise<AdoptionCompletion | undefined> {
+    if (this.isDisposed()) return;
+    this.unknownSessionId = status.state === 'running' ? id : undefined;
+    const completion = await this.item.withWriteLock(async () => {
+      const pending = await this.item.readPendingTurns();
+      const turn = pending[0];
+      const terminal = this.adoptionEvents.find((event): event is TerminalEvent =>
+        isTerminal(event) && event.type !== 'session-closed' && terminalId(event) === turn?.messageId)
+        ?? this.adoptionEvents.find((event): event is TerminalEvent => event.type === 'session-closed');
+      const running = status.state === 'running' || Boolean(turn?.sent && this.adoptionEvents.some(event =>
+        event.type === 'turn-started' && event.messageId === turn.messageId));
+      if (turn?.sent && (terminal || !running)) {
+        pending.shift();
+        const reply = await this.prepareReply(terminal ? terminalReply(terminal) : failedReply(deliveryUnverifiedMessage), this.pending.get(turn.messageId));
+        await this.item.savePendingTurns(pending);
+        if (reply.entry) await this.item.appendChat(this.replyEntry(turn, reply.entry));
+        this.unknownSessionId = undefined;
+        this.load(pending, epoch);
+        return { turn, reply };
+      }
+      this.load(pending, epoch);
+      if (pending[0]?.sent && running) {
+        this.unknownSessionId = id;
+        this.adoptRunning(pending[0].messageId, id);
+      }
+    });
+    this.kick();
+    return completion;
+  }
+
+  private load(turns: PersistedTurn[], epoch: number) {
+    const previous = new Map(this.pending);
+    this.pending.clear();
+    for (const turn of turns) {
+      this.pending.set(turn.messageId, previous.get(turn.messageId) ?? { ...turn, epoch });
+      previous.delete(turn.messageId);
+    }
+    for (const turn of previous.values()) clearTimeout(turn.timer);
+  }
+
+  restoreQueued(epoch: number) {
+    if (this.isDisposed()) return;
+    return this.item.withWriteLock(async () => this.load(await this.item.readPendingTurns(), epoch));
+  }
+
+  private adoptRunning(messageId: string, sessionId: string) {
+    const turn = this.pending.get(messageId)!;
+    clearTimeout(turn.timer);
+    this.running = { turn, sessionId, adopted: true };
+    this.unknownSessionId = undefined;
+  }
+
+  clearLocal() {
+    for (const turn of this.pending.values()) clearTimeout(turn.timer);
+    this.pending.clear();
+    this.running = undefined;
+    this.unknownSessionId = undefined;
+  }
+
+  async clearDisk({ preserveLocal = false, preserveUnsent = false } = {}) {
+    if (this.isDisposed()) return [];
+    return this.item.withWriteLock(async () => {
+      const pending = await this.item.readPendingTurns();
+      const keep = (turn: PersistedTurn) => (preserveLocal && this.pending.has(turn.messageId)) ||
+        (preserveUnsent && !turn.sent && !turn.escalation && !turn.patrol);
+      const retained = pending.filter(keep), discarded = pending.filter(turn => !keep(turn));
+      if (discarded.length) await this.item.savePendingTurns(retained);
+      return discarded;
+    });
+  }
+
+  async cancelEscalations(workspaceId: string) {
+    if (this.isDisposed()) return;
+    await this.item.withWriteLock(async () => {
+      const pending = await this.item.readPendingTurns();
+      const kept = pending.filter(turn => turn.escalation?.workspaceId !== workspaceId);
+      if (kept.length !== pending.length) await this.item.savePendingTurns(kept);
+    });
+    for (const turn of this.pending.values()) {
+      if (turn.escalation?.workspaceId !== workspaceId) continue;
+      clearTimeout(turn.timer);
+      this.pending.delete(turn.messageId);
+    }
+    this.changed();
+  }
+
+  escalationActive(escalation: NonNullable<Turn['escalation']>) {
+    return this.idleWatch.isActiveSecretaryEscalation(escalation.workspaceId, escalation.escalatedId, this.item.id);
+  }
+
+  async patrolBindingsActive(workspaceIds: readonly string[]) {
+    const groups = await Promise.all(workspaceIds.map(id => this.chat.store.workspaceGroup(id).catch(() => undefined)));
+    return groups.length > 0 && groups.every(project => project?.group.secretaryId === this.item.id && (project.group.lifecycle ?? 'active') === 'active');
+  }
+
+  private async patrolEnabled() {
+    const config = await this.item.requireConfig();
+    return config.enabled && (config.patrolIntervalMinutes ?? 0) > 0 && resolveSecretaryPermissions(config).groupOperations;
+  }
+
+  private async groupTurnAllowed(turn: Turn) {
+    if (turn.patrol) return await this.patrolEnabled() && this.patrolBindingsActive(turn.patrolWorkspaceIds ?? []);
+    if (!turn.groupReplyWorkspaceId) return true;
+    const project = await this.chat.store.workspaceGroup(turn.groupReplyWorkspaceId).catch(() => undefined);
+    return Boolean(project && hasGroupSecretary(project.group, this.item.id));
+  }
+
+  async handoff(escalation: SecretaryMessage['escalation'], summary: string) {
+    if (!escalation) return;
+    const moved = await this.idleWatch.handoffToUser(escalation.workspaceId, escalation.escalatedId, this.item.id, summary).catch(error => {
+      this.log(error);
+      return false;
+    });
+    if (moved === true) this.notifyReply(escalationChannelNotice(escalation.groupName, summary));
+  }
+
+  kick() {
+    if (!this.canDispatch() || this.dispatching) return;
+    const head = this.pending.values().next().value;
+    if (!head) return this.onIdle?.();
+    this.pumping = true;
+    void this.dispatch(head).catch(this.log).finally(() => {
+      this.pumping = false;
+      this.kick();
+    });
+  }
+
+  private async dispatch(turn: Turn) {
+    if (this.beforeDispatch) {
+      this.checkingDispatch = true;
+      try { if (await this.beforeDispatch()) return; }
+      finally { this.checkingDispatch = false; }
+    }
+    if (this.canDispatch()) await this.run(turn);
+  }
+
+  private claim(turn: Turn, sessionId: string) {
+    return this.queue.run(async () => {
+      if (this.isDisposed()) return false;
+      return this.claimPending(turn, sessionId);
+    });
+  }
+
+  private claimPending(turn: Turn, sessionId: string) {
+    return this.item.withWriteLock(async () => {
+      if (!this.canDispatch() || this.running || this.unknownSessionId || !this.pending.has(turn.messageId)) return false;
+      if ((await this.item.requireConfig()).sessionId !== sessionId) return false;
+      if (!await this.groupTurnAllowed(turn)) return 'revoked' as const;
+      let pending = await this.item.readPendingTurns();
+      const sent = pending[0];
+      if (sent?.sent) {
+        const status = await this.chat.delivery.members.call<HarnessSessionStatus>('harness.status', { sessionId }).catch(() => undefined);
+        if (status?.state === 'running') {
+          this.load(pending, turn.epoch);
+          this.adoptRunning(sent.messageId, sessionId);
+          return false;
+        }
+        pending = pending.slice(1);
+        await this.item.savePendingTurns(pending);
+        clearTimeout(this.pending.get(sent.messageId)?.timer);
+        this.pending.delete(sent.messageId);
+      }
+      const head = pending[0];
+      if (head?.messageId !== turn.messageId || head.sent) {
+        this.load(pending, turn.epoch);
+        return false;
+      }
+      head.sent = true;
+      await this.item.savePendingTurns(pending);
+      clearTimeout(turn.timer);
+      this.running = { turn, sessionId };
+      return true;
+    });
+  }
+
+  private async run(turn: Turn) {
+    try {
+      const reply = await this.send(turn);
+      if (reply) await this.finish(turn, reply);
+    } finally {
+      if (this.running?.turn === turn && !this.running.adopted) this.running = undefined;
+    }
+  }
+
+  private async send(turn: Turn): Promise<Reply | undefined> {
+    let attempted = false;
+    try {
+      if (turn.escalation && !(await this.escalationActive(turn.escalation))) return {};
+      if (turn.patrol && !await this.patrolEnabled()) return {};
+      if (!this.canDispatch()) return;
+      const session = await this.open(turn.epoch);
+      if (!session) {
+        clearTimeout(turn.timer);
+        this.pending.delete(turn.messageId);
+        return;
+      }
+      if (!this.pending.has(turn.messageId)) return;
+      if (turn.escalation && !(await this.escalationActive(turn.escalation))) return {};
+      if (turn.escalation && session.warnings.some(row => row.code === 'HOST_MCP_NAME_CONFLICT'))
+        throw failedPrecondition(`身份工具占用了 ${HOST_MCP_BY_SCOPE.secretary}，秘书无法接管空闲巡检。`);
+      const scope = { root: this.chat.store.home, parent: this.item.dir };
+      const [images, media] = await Promise.all([
+        resolveHarnessImages(scope, turn.attachments), resolveSecretaryMediaForPrompt(scope, turn.mediaAttachments),
+      ]);
+      images.push(...media.images);
+      const claimed = await this.claim(turn, session.id);
+      if (claimed === 'revoked') return {};
+      if (!claimed) return;
+      const text = turn.prompt + formatAttachmentPromptBlock(images) + media.prompt;
+      attempted = true;
+      const result = await this.chat.delivery.members.call<HarnessTurnResult>('harness.send', {
+        sessionId: session.id, messageId: turn.messageId, text,
+        ...(images.length && { attachments: images }),
+      });
+      return turnReply(result);
+    } catch (error) {
+      const { outcome, reason } = deliveryIssue(error, attempted);
+      return failedReply(outcome === 'not-sent' ? '消息没发出，' + reason + '。' : reason, outcome);
+    }
+  }
+
+  private async finalize(turn: Turn, reply: Reply) {
+    if (this.isDisposed() || !this.pending.has(turn.messageId)) return;
+    try {
+      return await this.item.withWriteLock(async () => {
+        const pending = await this.item.readPendingTurns();
+        const rest = pending.filter(row => row.messageId !== turn.messageId);
+        if (rest.length === pending.length) return;
+        const prepared = await this.prepareReply(reply, turn);
+        if (prepared.entry) await this.item.appendChat(this.replyEntry(turn, prepared.entry));
+        await this.item.savePendingTurns(rest);
+        return prepared;
+      });
+    } finally {
+      this.pending.delete(turn.messageId);
+      clearTimeout(turn.timer);
+      this.changed();
+    }
+  }
+
+  private replyEntry(turn: PersistedTurn, entry: SecretaryChatEntry): SecretaryChatEntry {
+    return entry.role === 'secretary' ? { ...entry, replyToMessageId: turn.messageId } : entry;
+  }
+
+  private async prepareReply(reply: Reply, turn?: Turn): Promise<Reply> {
+    const entry = reply.entry;
+    if (entry?.role !== 'secretary') return reply;
+    const paths = extractMarkdownLocalImages(entry.text);
+    if (!paths.length) return reply;
+    const store = this.chat.store;
+    const config = await this.item.requireConfig().catch(() => undefined);
+    if (!config) {
+      this.warn('Could not resolve the secretary’s configuration.');
+      return reply;
+    }
+    if (!resolveSecretaryPermissions(config).selfAndPreferences) {
+      this.warn('Local reply images require the selfAndPreferences permission.');
+      return reply;
+    }
+    const groups = await store.listGroupRows().then(result => result.groups).catch(() => undefined);
+    if (!groups) {
+      this.warn('Could not resolve the secretary’s allowed workspaces.');
+      return reply;
+    }
+    const scope = { root: store.home, parent: this.item.dir, cwd: config.cwd, projects: groups.map(group => group.rootPath) };
+    const sent = turn ? (turn.sentAttachmentPaths ??= new Set<string>()) : new Set<string>();
+    const attachments: ChannelAttachment[] = [];
+    let total = 0;
+    for (const path of paths) {
+      if (attachments.length >= MAX_CHANNEL_ATTACHMENTS_PER_MESSAGE) {
+        this.warn('Reply exceeds the attachment count limit.');
+        break;
+      }
+      try {
+        const file = await validateOutboundLocalFile(scope, path, { kind: 'image' });
+        if (sent.has(file.path)) continue;
+        if (total + file.content.length > MAX_CHANNEL_MESSAGE_MEDIA_BYTES) {
+          this.warn('Reply exceeds the attachment byte limit.');
+          continue;
+        }
+        const stored = await storeSecretaryOutboundMedia(scope, file);
+        if (stored.entry.attachments) (entry.attachments ??= []).push(...stored.entry.attachments);
+        if (stored.entry.mediaAttachments) (entry.mediaAttachments ??= []).push(...stored.entry.mediaAttachments);
+        attachments.push(stored.channelAttachment);
+        sent.add(file.path);
+        total += file.content.length;
+      } catch (error) {
+        this.warn(safeFailureReason(error, 'Could not send the local image.'));
+      }
+    }
+    return attachments.length ? { ...reply, attachments } : reply;
+  }
+
+  private async finish(turn: Turn, reply: Reply) {
+    if (this.running?.turn === turn) this.stopQuestions('session_closed');
+    const prepared = await this.queue.run(() => this.finalize(turn, reply));
+    if (prepared) await this.publishReply(turn, prepared);
+  }
+
+  private notifyReply(text: string, messageId?: string, attachments?: ChannelAttachment[]) {
+    void Promise.resolve(this.onReply?.(text, messageId, attachments)).catch(this.log);
+  }
+
+  private async publishReply(turn: PersistedTurn, { entry, failure, attachments }: Reply) {
+    if (entry?.role === 'secretary') this.notifyReply(entry.text, turn.messageId, attachments);
+    else if (failure && !turn.escalation) this.onFailure?.(turn.messageId, failure.outcome);
+    if (failure) await this.handoff(turn.escalation, failure.message);
+  }
+
+  private rememberAsyncReply(replyId: string) {
+    this.seenAsyncReplies.add(replyId);
+    if (this.seenAsyncReplies.size > 500) {
+      const oldest = this.seenAsyncReplies.values().next().value;
+      if (oldest !== undefined) this.seenAsyncReplies.delete(oldest);
+    }
+  }
+
+  recordAsyncReply(event: Extract<HarnessTurnEvent, { type: 'async-reply' }>, isCurrentSession: () => boolean) {
+    const replyId = event.replyId.trim();
+    const text = event.text.trim();
+    if (!replyId || !text || this.seenAsyncReplies.has(replyId)) return;
+    this.rememberAsyncReply(replyId);
+    const turn = this.running?.turn;
+    let wrote = false;
+    void this.queue.run(async () => {
+      if (this.isDisposed() || !isCurrentSession()) return;
+      return this.item.withWriteLock(async () => {
+        if (!isCurrentSession() || await this.item.hasAsyncReply(replyId)) return;
+        const reply = await this.prepareReply({ entry: { role: 'secretary', kind: 'chat', text, asyncReplyId: replyId } }, turn);
+        await this.item.appendChat(reply.entry!);
+        wrote = true;
+        return reply;
+      });
+    }).then(reply => {
+      if (!reply) {
+        if (!wrote && !isCurrentSession()) this.seenAsyncReplies.delete(replyId);
+        return;
+      }
+      this.changed();
+      this.notifyReply(text, reply.attachments?.length ? turn?.messageId : undefined, reply.attachments);
+    }).catch(error => {
+      if (!wrote) this.seenAsyncReplies.delete(replyId);
+      this.log(error);
+    });
+  }
+
+  onSessionEvent(sessionId: string, event: HarnessTurnEvent) {
+    if (!isTerminal(event)) return;
+    if (this.running?.sessionId === sessionId && (event.type === 'session-closed' || terminalId(event) === this.running.turn.messageId))
+      this.stopQuestions('session_closed');
+    void this.queue.run(async () => {
+      if (this.unknownSessionId === sessionId) {
+        this.unknownSessionId = undefined;
+        this.changed();
+      }
+      const running = this.running;
+      if (!running?.adopted || running.sessionId !== sessionId) return;
+      const turn = running.turn;
+      if (event.type !== 'session-closed' && terminalId(event) !== turn.messageId) return;
+      this.running = undefined;
+      const reply = await this.finalize(turn, terminalReply(event));
+      if (reply) return { turn, reply };
+    }).then(result => {
+      if (result) return this.publishReply(result.turn, result.reply);
+    }).catch(this.log).finally(() => this.kick());
+  }
+
+  publishAdoption({ turn, reply }: AdoptionCompletion) {
+    return this.publishReply(turn, reply);
+  }
+}

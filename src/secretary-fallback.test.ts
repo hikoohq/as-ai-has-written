@@ -1,0 +1,294 @@
+import { strict as assert } from 'node:assert';
+import { mkdtemp, readFile, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { CORE_QUOTA_CHANGED_EVENT, notFound, quotaScopeKey, type QuotaState, type RpcCallContext, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
+import { writeJsonAtomic } from '@hikoo-core/ai-tide-core';
+import { deferred, fixtureContext, fixtureHost, fixtureMcp, fixturePlugin, groupCaller, until } from '../testing/groups.js';
+import { PLUGIN_ID } from './contract.js';
+import type { Secretary } from './secretary.js';
+import type { SecretaryApproval, SecretarySummary } from './secretary-store.js';
+
+type View = Awaited<ReturnType<Secretary['get']>>;
+
+async function fixture(t: TestContext, modelFamilies = false) {
+  const dir = await mkdtemp(join(tmpdir(), 'secretary-fallback-')), home = join(dir, 'home');
+  const listeners = new Set<(payload: unknown) => void>(), live = new Map<string, string>();
+  const snapshots = new Map<string, UnifiedQuotaSnapshot>();
+  const models: Record<string, string> = { primary: 'gemini-4-neon-xhigh', backup: 'claude-opus-5-5-high' };
+  const harnessOf = (id: string) => modelFamilies && models[id] ? 'family-native' : id + '-cli';
+  const opened: Document[] = [], closed: string[] = [], archived: string[] = [], sent: Document[] = [];
+  let gate: { entered: ReturnType<typeof deferred<void>>; release: Promise<void> } | undefined, failBackup = false;
+  const host = fixtureHost(async (method, params) => {
+    switch (method) {
+      case 'identities.list': return { identities: [], issues: [] };
+      case 'quota.list': return { items: [...snapshots.values()] };
+      case 'harness.listAdapters': return [
+        { targetId: 'test-cli', ...(modelFamilies && { capabilities: { quotaBuckets: 'model-family' } }) },
+        { targetId: 'dispatch-cli', capabilities: { dispatchOnly: true } },
+      ];
+      case 'sessions.open': {
+        opened.push(params);
+        const id = 'session-' + opened.length, recordId = 'record-' + opened.length;
+        if (params.identity === 'backup') {
+          if (failBackup) throw new Error('Backup startup failed');
+          gate?.entered.resolve();
+          await gate?.release;
+        }
+        live.set(id, recordId);
+        return { id, recordId, targetId: 'test-cli', warnings: [] };
+      }
+      case 'harness.status':
+        if (!live.has(String(params.sessionId))) throw notFound('Session was closed.');
+        return { state: 'idle', nativeSessionId: 'thread' };
+      case 'harness.listSessions':
+        return [...live].map(([id, recordId]) => ({ id, recordId, targetId: 'test-cli', status: { state: 'idle', nativeSessionId: 'thread' } }));
+      case 'harness.closeSession':
+        closed.push(String(params.sessionId));
+        return live.delete(String(params.sessionId));
+      case 'sessions.archive':
+        archived.push(String(params.recordId));
+        return { archived: true };
+      case 'harness.send':
+        sent.push(params);
+        return { accepted: true, complete: true, text: 'Completed reply' };
+      default: return {};
+    }
+  }, { onEvent: (topic, listener) => {
+    if (topic === CORE_QUOTA_CHANGED_EVENT) listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  } });
+  for (const id of ['primary', 'backup', 'dispatch']) {
+    const harness = harnessOf(id);
+    await writeResource(home, 'harness', harness, { id: harness, targetId: id === 'dispatch' ? 'dispatch-cli' : 'test-cli', entryPath: process.execPath });
+    await writeResource(home, 'identity', id, { harness, name: id, ...(modelFamilies && models[id] && { model: models[id] }) });
+  }
+  const { rpc, reload } = await fixturePlugin(t, fixtureContext(home, host, dir));
+  const target = { secretaryId: 'writer' };
+  function quota(id: string, state: QuotaState) {
+    const scope = 'harness' as const, scopeId = harnessOf(id);
+    const bucket = modelFamilies ? id === 'primary' ? 'gemini' : 'claude' : undefined;
+    const snapshot = { scope, scopeId, bucket, state, checkedAt: new Date().toISOString(), source: 'harness-event' } as const;
+    snapshots.set(quotaScopeKey({ scope, id: scopeId, bucket }), snapshot);
+    for (const listener of listeners) listener({ scope, scopeId, bucket, snapshot });
+  }
+  return { rpc, reload, quota, target, opened, closed, archived, sent,
+    recoveryPath: join(home, 'secretary', 'items', 'writer', 'recovery.json'),
+    installIdentity: (id: string) => writeResource(home, 'identity', id, { harness: 'backup-cli' }),
+    create: (settings: Document = {}) => rpc('secretary.create', { id: 'writer', identity: 'primary', enabled: true, fallbackIdentities: ['backup'], ...settings }),
+    state: () => rpc<View>('secretary.get', target),
+    blockBackup: () => {
+      const entered = deferred(), release = deferred();
+      gate = { entered, release: release.promise };
+      return { entered: entered.promise, unblock: () => release.resolve() };
+    },
+    failBackup: (fail: boolean) => { failBackup = fail; },
+  };
+}
+
+test('the secretary automatically switches model families on one harness and pauses for the exhausted backup family', async t => {
+  const f = await fixture(t, true);
+  await f.create({ fallback: { mode: 'auto' } });
+  const started = await f.rpc<View>('secretary.session.start', f.target);
+  assert.deepEqual(started.config.sessionQuotaScope, { scope: 'harness', id: 'family-native', bucket: 'gemini' });
+  f.quota('backup', 'ok');
+  f.quota('primary', 'exhausted');
+  await until(async () => (await f.state()).chat.some(row => row.text.includes('Gemini 模型额度') && row.text.includes('已切换至备选身份')));
+  const switched = await f.state();
+  assert.equal(switched.config.identity, 'backup');
+  assert.deepEqual(switched.config.sessionQuotaScope, { scope: 'harness', id: 'family-native', bucket: 'claude' });
+  assert.deepEqual(f.closed, [started.config.sessionId]);
+  f.quota('backup', 'exhausted');
+  await until(async () => (await f.state()).chat.some(row => row.text.includes('Claude 模型额度耗尽') && row.text.includes('已暂停运行')));
+  assert.equal((await f.state()).config.fallbackRun?.stopped, true);
+});
+
+test('secretary fallback validates configuration and silently keeps a cold session until the user chooses a backup', async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.create({ fallbackIdentities: ['primary'] }), { details: { code: 'FALLBACK_SELF_IDENTITY', secretaryId: 'writer', identity: 'primary' } });
+  await assert.rejects(f.create({ fallbackIdentities: ['wrong/id'] }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(f.create({ fallbackIdentities: ['dispatch'] }), { details: { code: 'DISPATCH_ONLY_UNSUPPORTED', targetId: 'dispatch-cli' } });
+  await f.create({ fallbackIdentities: ['pending', 'backup', 'backup'], fallbackIdentityHints: { pending: { model: 'chat' }, unrelated: { model: 'other' } },
+    fallbackOrigin: { identity: 'dispatch' }, fallbackRun: { tried: ['dispatch'] } });
+  assert.deepEqual((await f.state()).config.fallbackIdentities, ['pending', 'backup']);
+  assert.deepEqual((await f.state()).config.fallbackIdentityHints, { pending: { model: 'chat' } });
+  assert.equal((await f.state()).config.fallbackOrigin, undefined);
+  f.quota('primary', 'exhausted');
+  assert.equal((await f.state()).fallbackStatus?.decision?.decision, 'fallback');
+  assert.equal((await f.state()).config.identity, 'primary');
+  assert.equal(f.opened.length, 0);
+  await f.rpc('secretary.fallback.apply', { ...f.target, identityId: 'backup' });
+  assert.equal((await f.state()).config.identity, 'backup');
+  assert.equal(f.opened.length, 0);
+  await assert.rejects(f.rpc('secretary.configure', { ...f.target, fallbackIdentities: ['primary'] }), { details: { code: 'FALLBACK_SELF_IDENTITY', secretaryId: 'writer', identity: 'primary' } });
+  await f.rpc('secretary.configure', { ...f.target, name: 'New name' });
+  assert.deepEqual((await f.state()).config.fallbackOrigin, { identity: 'primary' });
+  await f.rpc('secretary.configure', { ...f.target, identity: 'primary', fallbackIdentities: [] });
+  const { config } = await f.state();
+  assert.equal(config.fallbackIdentities, undefined);
+  assert.equal(config.fallbackOrigin, undefined);
+  assert.equal(config.fallbackRun, undefined);
+  assert.equal(config.fallbackIdentityHints, undefined);
+});
+
+test('a disabled secretary can save a pending primary and enable it once installed', async t => {
+  const f = await fixture(t);
+  await f.create({ identity: 'pending', enabled: false });
+  assert.equal((await f.state()).config.identity, 'pending');
+  const enable = () => f.rpc('secretary.configure', { ...f.target, enabled: true });
+  await assert.rejects(enable(), { details: { code: 'IDENTITY_NOT_FOUND' } });
+  await assert.rejects(f.rpc('secretary.session.start', f.target), { code: 'FAILED_PRECONDITION' });
+  await assert.rejects(f.rpc('secretary.chat.send', { ...f.target, text: 'Wait until configured' }), { code: 'FAILED_PRECONDITION' });
+  await f.installIdentity('pending');
+  await enable();
+  await f.rpc('secretary.session.start', f.target);
+  assert.equal(f.opened[0].identity, 'pending');
+});
+
+test('prompt switching stages a handoff outside the store queue, preserves the old session on failure and supports return', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  await f.create();
+  const started = await f.rpc<View>('secretary.session.start', f.target);
+  await f.rpc('secretary.chat.send', { ...f.target, text: 'The pending decision' });
+  await until(async () => (await f.state()).chat.some(row => row.role === 'secretary'));
+  f.quota('primary', 'exhausted');
+  await assert.rejects(f.rpc('secretary.fallback.apply', f.target, groupCaller('team')), { code: 'FORBIDDEN' });
+  await assert.rejects(f.rpc('secretary.fallback.apply', { ...f.target, identityId: 'dispatch' }), {
+    details: { code: 'FALLBACK_RECOMMENDATION_CHANGED', secretaryId: 'writer' },
+  });
+  f.failBackup(true);
+  await assert.rejects(f.rpc('secretary.fallback.apply', f.target), /Backup startup failed/);
+  assert.equal((await f.state()).config.sessionId, started.config.sessionId);
+  assert.deepEqual(f.closed, []);
+
+  f.failBackup(false);
+  const blocked = f.blockBackup(), applying = f.rpc<View>('secretary.fallback.apply', f.target);
+  await blocked.entered;
+  const configuring = f.rpc('secretary.configure', { ...f.target, name: 'Updated while switching' });
+  try {
+    assert.equal((await f.state()).config.identity, 'primary');
+    assert.equal((await f.state()).config.name, undefined);
+  } finally { blocked.unblock(); }
+  const switched = await applying;
+  await configuring;
+  assert.equal(switched.config.identity, 'backup');
+  assert.equal(switched.config.previousRecordId, started.config.sessionRecordId);
+  assert.equal(switched.config.previousSessions?.[0].recordId, started.config.sessionRecordId);
+  assert.deepEqual(switched.config.fallbackRun?.tried, ['backup']);
+  assert.deepEqual(f.closed, [started.config.sessionId]);
+  assert.deepEqual(f.archived, [started.config.sessionRecordId]);
+  assert.equal(f.opened.at(-1)?.predecessorRecordId, started.config.sessionRecordId);
+  assert.match(String((f.opened.at(-1)?.handoff as Document).prompt), /The pending decision/);
+  assert.ok(!f.sent.some(row => String(row.text).includes('[私聊会话换代]')));
+  const { secretaries } = await f.rpc<{ secretaries: SecretarySummary[] }>('secretary.list');
+  assert.deepEqual(secretaries[0].fallbackOrigin, { identity: 'primary' });
+  assert.equal(secretaries[0].fallbackStatus?.originRecovered, false);
+  await assert.rejects(f.rpc('secretary.fallback.restore', f.target), { details: { code: 'FALLBACK_ORIGIN_UNAVAILABLE', secretaryId: 'writer' } });
+  f.quota('primary', 'ok');
+  await until(async () => Boolean((await f.state()).config.fallbackRun?.recoveryNotified));
+  f.quota('primary', 'ok');
+  const restored = await f.rpc<View>('secretary.fallback.restore', f.target);
+  assert.equal(restored.config.identity, 'primary');
+  assert.equal(restored.config.fallbackOrigin, undefined);
+  assert.equal(restored.config.previousRecordId, switched.config.sessionRecordId);
+  assert.equal((await f.state()).chat.filter(row => row.text.includes('已恢复，可切回原身份')).length, 1);
+});
+
+test('the chief can approve their own fallback switch and restore', async t => {
+  const f = await fixture(t);
+  await f.create({ approvalMode: 'manual' });
+  await f.rpc('secretary.session.start', f.target);
+  const invoke = async (action: string) => {
+    const { session: { recordId } } = await f.state();
+    const caller: RpcCallContext = { callerKind: 'member', callerId: 'secretary',
+      member: { scope: 'secretary', workspaceId: '', memberId: '', recordId: recordId!, ownerPluginId: PLUGIN_ID } };
+    return fixtureMcp<{ approval: SecretaryApproval }>(f.rpc, caller, 'hikoo-secretary', 'invoke_hikoo_action', { action, params: f.target });
+  };
+  f.quota('primary', 'exhausted');
+  for (const [action, identity] of [['secretary.fallback.apply', 'backup'], ['secretary.fallback.restore', 'primary']]) {
+    const { approval } = await invoke(action);
+    assert.equal(approval.status, 'pending');
+    const decided = await f.rpc<{ approval: SecretaryApproval }>('secretary.approvals.approve', { ...f.target, id: approval.id });
+    assert.equal(decided.approval.status, 'approved', decided.approval.result?.error);
+    assert.equal((await f.state()).config.identity, identity);
+    if (identity === 'backup') {
+      f.quota('primary', 'ok');
+      await f.rpc('secretary.configure', { ...f.target, approvalMode: 'auto-routine' });
+    }
+  }
+});
+
+test('auto mode pauses queued delivery while exhausted and sends it once after recovery', async t => {
+  const f = await fixture(t);
+  await f.create({ fallback: { mode: 'auto' } });
+  f.quota('backup', 'exhausted');
+  f.quota('primary', 'exhausted');
+  await f.rpc('secretary.chat.send', { ...f.target, text: 'Keep this turn queued' });
+  await until(async () => Boolean((await f.state()).config.fallbackRun?.stopped));
+  assert.equal(f.sent.length, 0);
+  assert.equal((await f.state()).session.state, 'stopped');
+  await f.reload();
+  await until(async () => (await f.state()).fallbackStatus?.decision?.decision === 'none_available');
+  f.quota('primary', 'ok');
+  await until(async () => (await f.state()).chat.some(row => row.role === 'secretary'));
+  assert.deepEqual(f.sent.map(row => row.text), ['Keep this turn queued']);
+  assert.equal((await f.state()).config.fallbackRun?.stopped, undefined);
+  f.quota('backup', 'ok');
+  f.quota('primary', 'exhausted');
+  await until(async () => (await f.state()).config.identity === 'backup');
+  assert.deepEqual((await f.state()).config.fallbackOrigin, { identity: 'primary' });
+});
+
+test('a concurrent stop prevents committing a staged secretary session', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  await f.create();
+  await f.rpc('secretary.session.start', f.target);
+  f.quota('primary', 'exhausted');
+  const blocked = f.blockBackup();
+  const rejected = assert.rejects(f.rpc('secretary.fallback.apply', f.target), { code: 'FAILED_PRECONDITION' });
+  try {
+    await blocked.entered;
+    const stopping = f.rpc('secretary.session.stop', f.target);
+    await until(async () => !(await f.state()).config.sessionId);
+    blocked.unblock();
+    await Promise.all([rejected, stopping]);
+  } finally { blocked.unblock(); }
+  assert.equal((await f.state()).config.identity, 'primary');
+  assert.equal((await f.state()).config.fallbackOrigin, undefined);
+  assert.deepEqual(f.closed.sort(), ['session-1', 'session-2']);
+});
+
+test('automatic fallback records a failed candidate and switches to the next one in the same pass', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  await f.installIdentity('next');
+  await f.create({ fallback: { mode: 'auto' }, fallbackIdentities: ['backup', 'next'] });
+  f.failBackup(true);
+  f.quota('primary', 'exhausted');
+  await f.rpc('secretary.session.start', f.target);
+  assert.equal((await f.state()).config.identity, 'next');
+  assert.deepEqual((await f.state()).config.fallbackRun?.tried, ['backup', 'next']);
+  assert.deepEqual(f.opened.map(row => row.identity), ['backup', 'next']);
+});
+
+test('boot keeps a recovery handoff on disk while quota-paused and sends it once after recovery', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  await f.create({ fallback: { mode: 'auto' } });
+  const recovery = { specVersion: '1', id: 'writer', createdAt: new Date().toISOString(),
+    handoffNote: 'Continue the handoff', resumeWorkspaces: ['pending-project'] };
+  await writeJsonAtomic(f.recoveryPath, recovery);
+  f.quota('backup', 'exhausted');
+  f.quota('primary', 'exhausted');
+  await f.reload();
+  await until(async () => Boolean((await f.state()).config.fallbackRun?.stopped));
+  assert.deepEqual(JSON.parse(await readFile(f.recoveryPath, 'utf8')), recovery);
+  assert.equal(f.sent.length, 0);
+  await f.reload();
+  f.quota('primary', 'ok');
+  await until(async () => (await f.state()).chat.some(row => row.role === 'secretary'));
+  assert.deepEqual(f.sent.map(row => row.text), ['应用已重启。恢复交接：\nContinue the handoff\n\n待恢复项目组：pending-project']);
+  await assert.rejects(stat(f.recoveryPath), { code: 'ENOENT' });
+  await f.reload();
+  assert.equal((await f.state()).chat.filter(row => row.kind === 'recovery').length, 1);
+});

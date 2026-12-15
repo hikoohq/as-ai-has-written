@@ -1,0 +1,295 @@
+import {
+  primaryQuotaWindowKey,
+  type QuotaScopeKind,
+  type QuotaUnit,
+  type QuotaWindow,
+  type UnifiedQuotaSnapshot,
+} from "@hikoo-core/ai-law-contracts";
+import { isPaidCreditsQuotaFallback } from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
+
+export interface QuotaAlertDisplayData {
+  scope: QuotaScopeKind;
+  scopeId: string;
+  scopeName?: string;
+  level: "low" | "exhausted";
+  windowKey: string;
+  usedPercent?: number;
+  remaining?: number;
+  limit?: number;
+  unit?: QuotaUnit;
+  resetsAt?: string;
+  affectedNames?: string[];
+}
+
+export function isQuotaAlertState(
+  quota?: Pick<UnifiedQuotaSnapshot, "state"> | null,
+): quota is UnifiedQuotaSnapshot & { state: "low" | "exhausted" } {
+  return quota?.state === "low" || quota?.state === "exhausted";
+}
+
+export function formatQuotaUnitValue(value: number, unit?: QuotaUnit): string {
+  if (unit === "usd") return `$${value.toFixed(2)}`;
+  if (unit === "cny") return `¥${value.toFixed(2)}`;
+  if (unit === "percent") return `${Math.round(value)}%`;
+  const rounded = Number.isInteger(value) ? String(value) : value.toFixed(2).replace(/\.?0+$/, "");
+  return unit ? `${rounded} ${unit}` : rounded;
+}
+
+export function quotaScopeLabel(scope: QuotaScopeKind): string {
+  if (scope === "account") return t("written.quota.scopeAccount", "官方账号");
+  if (scope === "harness") return t("written.quota.scopeHarness", "本机引擎");
+  return t("written.quota.scopeGateway", "模型网关");
+}
+
+export function formatQuotaResetCountdown(resetsAt?: string, nowMs = Date.now()): string | null {
+  if (!resetsAt) return null;
+  const targetMs = Date.parse(resetsAt);
+  if (!Number.isFinite(targetMs)) return null;
+  const diffSec = Math.floor((targetMs - nowMs) / 1000);
+  if (diffSec < -60) return null;
+  if (diffSec < 60) return t("written.quota.resetSoon", "即将重置");
+  const totalMin = Math.ceil(diffSec / 60);
+  if (totalMin < 60) return t("written.quota.resetInMin", "{m} 分钟后重置", { m: totalMin });
+  const totalHours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  if (totalHours < 24) {
+    return remMin > 0
+      ? t("written.quota.resetInHourMin", "{h} 小时 {m} 分钟后重置", { h: totalHours, m: remMin })
+      : t("written.quota.resetInHour", "{h} 小时后重置", { h: totalHours });
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return t("written.quota.resetInDayHour", "{d} 天 {h} 小时后重置", { d: days, h: remHours });
+}
+
+function windowUsagePercent(win: QuotaWindow): number | undefined {
+  if (typeof win.usedPercent === "number" && Number.isFinite(win.usedPercent)) {
+    return Math.max(0, Math.min(100, Math.round(win.usedPercent)));
+  }
+  if (
+    typeof win.remaining === "number" &&
+    Number.isFinite(win.remaining) &&
+    typeof win.limit === "number" &&
+    Number.isFinite(win.limit) &&
+    win.limit > 0
+  ) {
+    return Math.max(0, Math.min(100, Math.round((1 - win.remaining / win.limit) * 100)));
+  }
+  return undefined;
+}
+
+export function windowRemainingPercent(win: QuotaWindow): number | undefined {
+  if (
+    typeof win.remaining === "number" &&
+    Number.isFinite(win.remaining) &&
+    typeof win.limit === "number" &&
+    Number.isFinite(win.limit) &&
+    win.limit > 0
+  ) {
+    return Math.max(0, Math.min(100, Math.round((win.remaining / win.limit) * 100)));
+  }
+  if (typeof win.usedPercent === "number" && Number.isFinite(win.usedPercent)) {
+    return Math.max(0, Math.min(100, Math.round(100 - win.usedPercent)));
+  }
+  return undefined;
+}
+
+function compactWindowKey(win?: QuotaWindow): string {
+  const raw = (win?.label?.trim() || win?.key || "").trim();
+  if (!raw || raw === "balance") return "";
+  return raw.length > 5 ? raw.slice(0, 5) : raw;
+}
+
+export interface QuotaTelemetrySnippet {
+  inlineLabel: string;
+  inlineValue: string;
+  tone: "normal" | "warn" | "error";
+  tooltip: string;
+}
+
+/**
+ * Formats effective-layer quota for telemetry chip:
+ * - Compact 264px sidebar uses ONLY `tooltip` inside hover popover (zero inline footprint).
+ * - Wide header (`SecretaryView` / `MemberContextPanel`) shows neutral `inlineLabel` + semantic-colored `inlineValue`.
+ */
+export function formatQuotaTelemetrySnippet(quota?: UnifiedQuotaSnapshot | null): QuotaTelemetrySnippet | null {
+  if (!quota || quota.state === "unsupported") return null;
+  const primaryKey = primaryQuotaWindowKey(quota);
+  const primaryWin = quota.windows?.find((w) => w.key === primaryKey) ?? quota.windows?.[0];
+  const primaryRemPct = primaryWin ? windowRemainingPercent(primaryWin) : undefined;
+  const hasRemaining = typeof quota.remaining === "number" && Number.isFinite(quota.remaining);
+  const balanceText = hasRemaining ? formatQuotaUnitValue(quota.remaining!, quota.unit) : undefined;
+  if (quota.state === "unknown" && primaryRemPct === undefined && !balanceText) return null;
+
+  const tone: "normal" | "warn" | "error" =
+    quota.state === "exhausted" ? "error" : quota.state === "low" ? "warn" : "normal";
+
+  let inlineLabel = t("written.quota.inlineQuotaLabel", "额度");
+  let inlineValue: string;
+  if (quota.state === "exhausted") {
+    inlineValue = t("written.quota.exhaustedShort", "耗尽");
+  } else if (primaryRemPct !== undefined) {
+    const winKey = compactWindowKey(primaryWin);
+    if (winKey) inlineLabel = winKey;
+    inlineValue = `${primaryRemPct}%`;
+  } else if (balanceText) {
+    inlineLabel = t("written.quota.inlineBalanceLabel", "余额");
+    inlineValue = balanceText;
+  } else {
+    inlineValue = t("written.quota.okShort", "正常");
+  }
+
+  const lines: string[] = [`${quotaScopeLabel(quota.scope)} · ${quota.scopeId}`];
+  const windowParts = (quota.windows ?? [])
+    .map((win) => {
+      const remPct = windowRemainingPercent(win);
+      const label = win.label?.trim() || win.key;
+      if (remPct !== undefined) return t("written.quota.remPct", "{key} 剩 {pct}%", { key: label, pct: remPct });
+      if (typeof win.remaining === "number" && Number.isFinite(win.remaining)) {
+        return `${label} ${t("written.quota.remaining", "剩余 {value}", {
+          value: formatQuotaUnitValue(win.remaining, win.unit),
+        })}`;
+      }
+      return null;
+    })
+    .filter((item): item is string => Boolean(item));
+  if (windowParts.length > 0) lines.push(windowParts.join(" · "));
+  if (hasRemaining) {
+    lines.push(t("written.quota.remaining", "剩余 {value}", { value: formatQuotaUnitValue(quota.remaining!, quota.unit) }));
+  }
+  const resetText = formatQuotaResetCountdown(primaryWin?.resetsAt ?? quota.resetsAt);
+  if (resetText) lines.push(resetText);
+  if (quota.burnRate && Number.isFinite(quota.burnRate.percentPerHour) && quota.burnRate.percentPerHour > 0) {
+    const rate = quota.burnRate.percentPerHour >= 10
+      ? String(Math.round(quota.burnRate.percentPerHour))
+      : quota.burnRate.percentPerHour.toFixed(1);
+    lines.push(t("written.quota.burnRate", "约 {rate}%/h", { rate }));
+  }
+  if (quota.stale) lines.push(t("written.quota.stale", "上次同步"));
+
+  return { inlineLabel, inlineValue, tone, tooltip: lines.join(" · ") };
+}
+
+export function formatQuotaAlertSummary(quota: UnifiedQuotaSnapshot): {
+  shortLabel: string;
+  compactLabel: string;
+  tooltip: string;
+} {
+  const exhausted = quota.state === "exhausted";
+  const primaryKey = primaryQuotaWindowKey(quota);
+  const primaryWin = quota.windows?.find((w) => w.key === primaryKey);
+  const primaryUsedPct = primaryWin ? windowUsagePercent(primaryWin) : undefined;
+  const primaryRemPct = primaryWin ? windowRemainingPercent(primaryWin) : undefined;
+  const hasRemaining = typeof quota.remaining === "number" && Number.isFinite(quota.remaining);
+  const paidFallback = isPaidCreditsQuotaFallback(quota, primaryUsedPct ?? null);
+  const windowLabel = primaryWin?.label?.trim() || primaryWin?.key;
+  const windowMetric =
+    primaryRemPct !== undefined
+      ? windowLabel && windowLabel !== "balance"
+        ? t("written.quota.remPct", "{key} 剩 {pct}%", { key: windowLabel, pct: primaryRemPct })
+        : t("written.quota.remPct", "{key} 剩 {pct}%", { key: "额度", pct: primaryRemPct })
+      : undefined;
+  const balanceText = hasRemaining ? formatQuotaUnitValue(quota.remaining!, quota.unit) : undefined;
+
+  const shortLabel = exhausted
+    ? windowMetric
+      ? t("written.quota.exhaustedValue", "已耗尽 · {value}", { value: windowMetric })
+      : t("written.quota.exhausted", "已耗尽")
+    : paidFallback && windowMetric
+      ? t("written.quota.paidFull", "{value}（使用付费积分）", { value: windowMetric })
+      : windowMetric
+        ? windowMetric
+        : balanceText
+          ? t("written.quota.lowBalanceValue", "余额偏低 {value}", { value: balanceText })
+          : t("written.quota.low", "额度偏低");
+
+  const shortWinKey = compactWindowKey(primaryWin);
+  const compactLabel = exhausted
+    ? t("written.quota.exhaustedShort", "耗尽")
+    : paidFallback
+      ? t("written.quota.paidCompactShort", "付费")
+      : primaryRemPct !== undefined
+        ? shortWinKey
+          ? `${shortWinKey} ${primaryRemPct}%`
+          : `${primaryRemPct}%`
+        : balanceText
+          ? balanceText
+          : t("written.quota.lowShort", "偏低");
+
+  const lines: string[] = [`${quotaScopeLabel(quota.scope)} · ${quota.scopeId}`];
+  const windowParts = (quota.windows ?? [])
+    .map((win) => {
+      const remPct = windowRemainingPercent(win);
+      const label = win.label?.trim() || win.key;
+      if (remPct !== undefined) return t("written.quota.remPct", "{key} 剩 {pct}%", { key: label, pct: remPct });
+      if (typeof win.remaining === "number" && Number.isFinite(win.remaining)) {
+        return `${label} ${t("written.quota.remaining", "剩余 {value}", {
+          value: formatQuotaUnitValue(win.remaining, win.unit),
+        })}`;
+      }
+      return null;
+    })
+    .filter((item): item is string => Boolean(item));
+  if (windowParts.length > 0) lines.push(windowParts.join(" · "));
+  if (hasRemaining) {
+    lines.push(t("written.quota.remaining", "剩余 {value}", { value: formatQuotaUnitValue(quota.remaining!, quota.unit) }));
+  }
+  const resetText = formatQuotaResetCountdown(primaryWin?.resetsAt ?? quota.resetsAt);
+  if (resetText) lines.push(resetText);
+  if (quota.message?.trim()) lines.push(quota.message.trim());
+
+  return { shortLabel, compactLabel, tooltip: lines.join(" · ") };
+}
+
+export interface SecretaryQuotaRefreshCall {
+  method: "quota.refresh";
+  params: {
+    scope: QuotaScopeKind;
+    scopeId: string;
+  };
+}
+
+/** Builds the unified Core `quota.refresh` RPC payload for manual Secretary quota refresh across all scopes. */
+export function buildSecretaryQuotaRefreshCall(scope: {
+  scope: QuotaScopeKind;
+  id: string;
+}): SecretaryQuotaRefreshCall {
+  return {
+    method: "quota.refresh",
+    params: { scope: scope.scope, scopeId: scope.id },
+  };
+}
+
+export function formatLocalizedQuotaAlertBody(alert: QuotaAlertDisplayData): string {
+  const status =
+    alert.level === "exhausted"
+      ? t("written.quota.exhausted", "已耗尽")
+      : t("written.quota.low", "额度偏低");
+  const details: string[] = [];
+  if (typeof alert.usedPercent === "number" && Number.isFinite(alert.usedPercent)) {
+    details.push(t("written.quota.usedPct", "{key} 已用 {pct}%", {
+      key: alert.windowKey || "quota",
+      pct: Math.round(alert.usedPercent),
+    }));
+  } else if (typeof alert.remaining === "number" && Number.isFinite(alert.remaining)) {
+    details.push(t("written.quota.remaining", "剩余 {value}", {
+      value: formatQuotaUnitValue(alert.remaining, alert.unit),
+    }));
+  }
+  const resetText = formatQuotaResetCountdown(alert.resetsAt);
+  if (resetText) details.push(resetText);
+  const head = t("written.quota.alertBody", "{scope}「{name}」{status}（{detail}）。", {
+    scope: quotaScopeLabel(alert.scope),
+    name: alert.scopeName || alert.scopeId,
+    status,
+    detail: details.join(" · ") || status,
+  });
+  if (alert.affectedNames?.length) {
+    const sep = t("written.quota.listSep", "、");
+    return `${head} ${t("written.quota.alertAffected", "受影响：{names}", {
+      names: alert.affectedNames.join(sep),
+    })}`;
+  }
+  return head;
+}

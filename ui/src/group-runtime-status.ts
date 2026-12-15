@@ -1,0 +1,346 @@
+import type { StatusTone } from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
+
+export type GroupLifecycle = "active" | "paused" | "completed";
+
+export interface GroupRuntimeInput {
+  workspaceId: string;
+  members: number;
+  lifecycle?: GroupLifecycle;
+  runningCount?: number;
+  onlineCount?: number;
+  errorCount?: number;
+  progress?: {
+    status: string;
+    blockedCount: number;
+    updatedAt?: string;
+  };
+}
+
+export interface GroupRuntimeSortInput extends GroupRuntimeInput {
+  name: string;
+  activeSince?: string;
+  lastActivityAt?: string;
+}
+
+export type GroupConfigSortKey = "lifecycle" | "name" | "members";
+
+export const DEFAULT_GROUP_CONFIG_SORT: GroupConfigSortKey = "lifecycle";
+
+export interface GroupRuntimeAlertInput {
+  workspaceId: string;
+}
+
+export interface GroupListPrefsInput {
+  pinned?: readonly string[];
+  archived?: readonly string[];
+}
+
+export interface GroupListPrefsBatchItem {
+  key: string;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
+function resolveLifecycle(group?: Pick<GroupRuntimeInput, "lifecycle"> | null): GroupLifecycle {
+  return group?.lifecycle === "paused" || group?.lifecycle === "completed" ? group.lifecycle : "active";
+}
+
+function listKeyForGroup(workspaceId: string): string {
+  return `group:${workspaceId}`;
+}
+
+export type GroupVisualState =
+  | "attention"
+  | "working"
+  | "standby"
+  | "paused"
+  | "completed"
+  | "disabled";
+
+export interface DerivedGroupRuntimeStatus {
+  visualState: GroupVisualState;
+  alertKind?: "error" | "warn";
+  tone: StatusTone;
+  icon: "dot" | "check";
+  cardLabel: string;
+  sortRank: number;
+  runningCount: number;
+  onlineCount: number;
+  errorCount: number;
+  blockedCount: number;
+  isProgressBlocked: boolean;
+}
+
+export const RUNTIME_SORT_RANK: Readonly<Record<GroupVisualState, number>> = {
+  attention: 0,
+  working: 1,
+  standby: 2,
+  disabled: 3,
+  paused: 4,
+  completed: 5,
+};
+
+function parseActivityTs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function getGroupActivityTs(
+  group: Pick<GroupRuntimeSortInput, "lastActivityAt" | "activeSince" | "progress">,
+): number {
+  return Math.max(
+    parseActivityTs(group.lastActivityAt),
+    parseActivityTs(group.progress?.updatedAt),
+    parseActivityTs(group.activeSince),
+  );
+}
+
+/**
+ * Default project group ordering shared between `GroupsConfigPage` and the chat sidebar:
+ * `attention -> working -> standby -> disabled (no members) -> paused -> completed`,
+ * tie-broken by latest activity descending, then Chinese locale name, then `workspaceId`.
+ */
+export function compareGroupsByRuntime(
+  a: GroupRuntimeSortInput,
+  b: GroupRuntimeSortInput,
+  alertByWorkspace?: ReadonlyMap<string, GroupRuntimeAlertInput> | null,
+): number {
+  const ra = deriveGroupRuntimeStatus(a, alertByWorkspace?.get(a.workspaceId)).sortRank;
+  const rb = deriveGroupRuntimeStatus(b, alertByWorkspace?.get(b.workspaceId)).sortRank;
+  if (ra !== rb) return ra - rb;
+  const tsDiff = getGroupActivityTs(b) - getGroupActivityTs(a);
+  if (tsDiff !== 0) return tsDiff;
+  const nameA = a.name.trim() || a.workspaceId;
+  const nameB = b.name.trim() || b.workspaceId;
+  const nameDiff = nameA.localeCompare(nameB, "zh-CN");
+  if (nameDiff !== 0) return nameDiff;
+  return a.workspaceId.localeCompare(b.workspaceId);
+}
+
+export function compareGroupsBySortKey(
+  a: GroupRuntimeSortInput,
+  b: GroupRuntimeSortInput,
+  sort: string | undefined,
+  alertByWorkspace?: ReadonlyMap<string, GroupRuntimeAlertInput> | null,
+): number {
+  if (sort === "members") {
+    return (
+      b.members - a.members ||
+      a.name.localeCompare(b.name, "zh-CN") ||
+      a.workspaceId.localeCompare(b.workspaceId)
+    );
+  }
+  if (sort === "name") {
+    return a.name.localeCompare(b.name, "zh-CN") || a.workspaceId.localeCompare(b.workspaceId);
+  }
+  return compareGroupsByRuntime(a, b, alertByWorkspace);
+}
+
+/**
+ * Latches the currently displayed project group ID into explicit selection state whenever
+ * no unsaved draft is open, preventing background runtime re-sorting from unmounting the
+ * active editor form while still allowing the list itself to reorder live.
+ */
+export function reconcileLatchedWorkspaceId(
+  selectedWsId: string | null,
+  displayedWsId: string | null,
+  hasDirtyDraft: boolean,
+): string | null {
+  if (hasDirtyDraft || !displayedWsId || selectedWsId === displayedWsId) return selectedWsId;
+  return displayedWsId;
+}
+
+/**
+ * Single source of truth for deriving a project group's real-time aggregated status,
+ * shared by both the chat sidebar (`GroupListPane`) and group cards (`GroupsConfigPage`).
+ */
+export function deriveGroupRuntimeStatus(
+  group: GroupRuntimeInput,
+  alert?: GroupRuntimeAlertInput | null,
+): DerivedGroupRuntimeStatus {
+  const lifecycle = resolveLifecycle(group);
+  const runningCount = Math.max(0, group.runningCount ?? 0);
+  const onlineCount = Math.max(runningCount, group.onlineCount ?? runningCount);
+  const errorCount = Math.max(0, group.errorCount ?? 0);
+  const blockedCount = Math.max(0, group.progress?.blockedCount ?? 0);
+  const isProgressBlocked = group.progress?.status === "blocked";
+  const hasHardError = blockedCount > 0 || isProgressBlocked || errorCount > 0;
+  const hasIdleAlert = Boolean(alert);
+
+  if (lifecycle === "completed") {
+    return {
+      visualState: "completed",
+      tone: "ok",
+      icon: "check",
+      cardLabel: t("written.groups.runtime.completed", "已完成"),
+      sortRank: RUNTIME_SORT_RANK.completed,
+      runningCount,
+      onlineCount,
+      errorCount,
+      blockedCount,
+      isProgressBlocked,
+    };
+  }
+
+  if (hasHardError) {
+    const cardLabel =
+      blockedCount > 1
+        ? t("written.groups.runtime.blockedCount", "阻塞 · {count} 项", { count: blockedCount })
+        : blockedCount === 1 || isProgressBlocked
+          ? t("written.groups.runtime.blocked", "阻塞")
+          : t("written.groups.runtime.errorCount", "异常 · {count} 人", { count: errorCount });
+    return {
+      visualState: "attention",
+      alertKind: "error",
+      tone: "error",
+      icon: "dot",
+      cardLabel,
+      sortRank: RUNTIME_SORT_RANK.attention,
+      runningCount,
+      onlineCount,
+      errorCount,
+      blockedCount,
+      isProgressBlocked,
+    };
+  }
+
+  if (hasIdleAlert) {
+    return {
+      visualState: "attention",
+      alertKind: "warn",
+      tone: "waiting",
+      icon: "dot",
+      cardLabel: t("written.groups.runtime.idleAlert", "空闲提醒"),
+      sortRank: RUNTIME_SORT_RANK.attention,
+      runningCount,
+      onlineCount,
+      errorCount,
+      blockedCount,
+      isProgressBlocked,
+    };
+  }
+
+  if (lifecycle === "paused") {
+    return {
+      visualState: "paused",
+      tone: "idle",
+      icon: "dot",
+      cardLabel: t("written.groups.runtime.paused", "已暂停"),
+      sortRank: RUNTIME_SORT_RANK.paused,
+      runningCount,
+      onlineCount,
+      errorCount,
+      blockedCount,
+      isProgressBlocked,
+    };
+  }
+
+  if (runningCount > 0) {
+    return {
+      visualState: "working",
+      tone: "working",
+      icon: "dot",
+      cardLabel: t("written.groups.runtime.workingCount", "运行中 · {count} 人", { count: runningCount }),
+      sortRank: RUNTIME_SORT_RANK.working,
+      runningCount,
+      onlineCount,
+      errorCount,
+      blockedCount,
+      isProgressBlocked,
+    };
+  }
+
+  if (group.members === 0) {
+    return {
+      visualState: "disabled",
+      tone: "idle",
+      icon: "dot",
+      cardLabel: t("written.groups.runtime.noMembers", "无成员"),
+      sortRank: RUNTIME_SORT_RANK.disabled,
+      runningCount,
+      onlineCount,
+      errorCount,
+      blockedCount,
+      isProgressBlocked,
+    };
+  }
+
+  return {
+    visualState: "standby",
+    tone: "info",
+    icon: "dot",
+    cardLabel:
+      onlineCount > 0
+        ? t("written.groups.runtime.standbyOnline", "待命 · {count} 在线", { count: onlineCount })
+        : t("written.groups.runtime.standby", "待命"),
+    sortRank: RUNTIME_SORT_RANK.standby,
+    runningCount,
+    onlineCount,
+    errorCount,
+    blockedCount,
+    isProgressBlocked,
+  };
+}
+
+export interface ArchivedCompletedRecord {
+  key: string;
+  wasPinned: boolean;
+}
+
+/**
+ * Builds the exact `listPrefs.setMany` undo payload from the server's authoritative
+ * `listPrefs.archiveCompleted` receipt, restoring each item's previous `pinned` state.
+ */
+export function buildUndoArchivedCompletedItems(
+  archived: readonly ArchivedCompletedRecord[],
+): GroupListPrefsBatchItem[] {
+  return archived.map(({ key, wasPinned }) =>
+    wasPinned ? { key, archived: false, pinned: true } : { key, archived: false },
+  );
+}
+
+export interface ArchiveCompletedPlan {
+  count: number;
+  workspaceIds: string[];
+  archiveItems: GroupListPrefsBatchItem[];
+  undoItems: GroupListPrefsBatchItem[];
+}
+
+/**
+ * Computes the atomic batch archive payload and exact undo payload (preserving prior
+ * `pinned` state for each completed group) without touching active or paused groups.
+ */
+export function buildArchiveCompletedPlan(
+  groups: readonly Pick<GroupRuntimeInput, "workspaceId" | "lifecycle">[],
+  listPrefs?: GroupListPrefsInput | null,
+): ArchiveCompletedPlan {
+  const archivedSet = new Set(listPrefs?.archived ?? []);
+  const pinnedSet = new Set(listPrefs?.pinned ?? []);
+  const seenKeys = new Set<string>();
+  const workspaceIds: string[] = [];
+  const archiveItems: GroupListPrefsBatchItem[] = [];
+  const undoItems: GroupListPrefsBatchItem[] = [];
+
+  for (const group of groups) {
+    if (resolveLifecycle(group) !== "completed") continue;
+    const key = listKeyForGroup(group.workspaceId);
+    if (archivedSet.has(key) || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    workspaceIds.push(group.workspaceId);
+    archiveItems.push({ key, archived: true });
+    undoItems.push(
+      pinnedSet.has(key)
+        ? { key, archived: false, pinned: true }
+        : { key, archived: false },
+    );
+  }
+
+  return {
+    count: archiveItems.length,
+    workspaceIds,
+    archiveItems,
+    undoItems,
+  };
+}

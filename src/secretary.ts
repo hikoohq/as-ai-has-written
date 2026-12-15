@@ -1,0 +1,1101 @@
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { resolveMediaAttachmentPath } from './attachments.js';
+import {
+  alreadyExists, conflict, failedPrecondition, forbidden, invalidArgument, isVortexError, MARKET_MARKER, notFound,
+  type ChannelAttachment, type ChatImageAttachment, type HarnessAccountsListResult, type NativeSessionCandidates, type HarnessTurnEvent,
+  type HistorianFeatureMode, type PluginLogger, type QuotaScopeRef,
+  type TerminalMode, type TerminalTuiExitedEvent, type UnifiedQuotaSnapshot, type UserTagsStoreFile,
+} from '@hikoo-core/ai-law-contracts';
+import { configDigest, normalizeUserTags, readCatalog, readMarketAdoptedIds, readUserTagsFile, resolveIdentity, resolveResourceUserTags, resolveSessionRoute, type Catalog, type Document } from '@hikoo-core/ai-scroll-spec';
+import { parseWithSchema, SerialQueue, type KeyedSerialQueue, type z } from '@hikoo-core/ai-tide-core';
+import type { Chat } from './chat.js';
+import { askUserUnavailable, type AskUserCoordinator } from './ask-user.js';
+import type { UnboundChannelAccount } from './channel-bridge.js';
+import { SECRETARY_TOOLS, type GroupToolInput } from './contract.js';
+import type { DeliveryOutcome } from './delivery-errors.js';
+import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
+import { stripSessionSpeed, type SessionSummary } from './members.js';
+import { parseFallbackIdentityHints } from './market-identity-match.js';
+import { deliveries, idleWatchNotice, memberDisplayName, memberRef, pendingBatch, resolveMemberIdentityName, SECRETARY_MENTION_PREFIX, type GroupReplyVia, type Message } from './rules.js';
+import { readProgress } from './progress.js';
+import { bucketedTargetsFromAdapters, isSameQuotaAlertCycle, quotaAlertCooldownMs, quotaBucketLabel, quotaScopeOf, quotaWarning,
+  type GatewayQuota, type QuotaAlertMeta } from './quota.js';
+import type { MessageQuote } from './quotes.js';
+import { hasSecretaryFallback, SecretaryFallback } from './secretary-fallback.js';
+import { SecretarySlot, type ChannelSecretarySend } from './secretary-session.js';
+import type { PrivateCommandMode } from './native-command-policy.js';
+import { isSecretaryApprovalVisible, type AfterSecretaryReceipt, type LocalSecretaryActionCaller } from './secretary-actions.js';
+import { prepareTeamPlan } from './secretary-h5.js';
+import { resolveSecretaryPermissions, secretaryMetaLocked, secretaryPermissionsPatchSchema } from './secretary-permissions.js';
+import {
+  archiveSessionRecord, clearActiveSession, pendingApprovalCount, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly,
+  secretaryDisplayName, secretaryNameOf, secretaryPrimaryIdentity, secretarySelfSettingsSchema, secretarySettingsSchema, SecretaryStore,
+  type SecretaryApproval, type SecretaryConfig, type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySettings, type SecretarySummary,
+} from './secretary-store.js';
+import { decideSecretaryApproval, notifyPendingApproval, runSecretaryTool, savePendingApproval, type SecretaryToolsDeps } from './secretary-tools.js';
+import { enabledMembers, hasGroupSecretary, type Project } from './store.js';
+import type { LiveTurnTracker } from './live-turns.js';
+import type { Tasks } from './tasks.js';
+import type { GroupTemplates } from './templates.js';
+
+export type {
+  SecretaryApproval, SecretaryConfig, SecretaryMessage, SecretarySessionInfo, SecretarySummary,
+} from './secretary-store.js';
+
+type GroupBinding = Pick<Project['group'], 'secretaryId' | 'coSecretaryIds'> & { workspaceId: string };
+type AdapterList = Awaited<ReturnType<Chat['delivery']['members']['adapters']>>;
+type StopOptions = { deferStop?: AfterSecretaryReceipt };
+const patrolCooldownMs = 60 * 60_000;
+
+const missing = (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; };
+const secretaryMarketExclusions = ['memory', 'harness', 'approvalMode', 'permissions'] as const;
+export const secretaryMarketLocalOptions = secretarySettingsSchema.pick({ memory: true, approvalMode: true }).strict().extend({
+  permissions: secretaryPermissionsPatchSchema.pick({ workspaceAndRepos: true, groupOperations: true, channelsAndPlugins: true }).optional(),
+});
+const marketSecretarySettings = secretarySettingsSchema.omit({
+  memory: true, harness: true, approvalMode: true, permissions: true, enabled: true, autonomousGroupControl: true, userTags: true,
+});
+
+function marketSecretaryFields(config: SecretaryConfig) {
+  const {
+    id: _id, enabled: _enabled, harness: _harness, approvalMode: _approval, permissions: _permissions,
+    autonomousGroupControl: _autonomy, tags: _tags, [MARKET_MARKER]: _market, marketTemplateTags: tags,
+    fallbackOrigin: _origin, fallbackRun: _run, sessionId: _session, sessionRecordId: _record,
+    previousRecordId: _previous, previousSessions: _history, chatAfterSeq: _chatAfterSeq, sessionQuotaScope: _quota,
+    identityFingerprint: _fingerprint, nativeSessionId: _native, cwd: _cwd, updatedAt: _updated,
+    ...document
+  } = config;
+  return { ...document, identity: secretaryPrimaryIdentity(config), tags };
+}
+
+function marketSecretaryRevision(config: SecretaryConfig, soul: string, memory: string) {
+  return configDigest({
+    document: marketSecretaryFields(config), soul, memory, enabled: config.enabled, harness: config.fallbackOrigin?.harness ?? config.harness,
+    approvalMode: resolveApprovalMode(config), permissions: resolveSecretaryPermissions(config),
+  });
+}
+
+function singleGroupPatrolPrompt(pulse: string, summary: string) {
+  const prompt = summary ? `${pulse} ${summary}` : pulse;
+  if (Buffer.byteLength(prompt, 'utf8') <= 300) return prompt;
+  let remaining = 300 - Buffer.byteLength(pulse + ' …', 'utf8');
+  let clipped = '';
+  for (const char of summary) {
+    const bytes = Buffer.byteLength(char, 'utf8');
+    if (bytes > remaining) break;
+    clipped += char;
+    remaining -= bytes;
+  }
+  return clipped ? `${pulse} ${clipped}…` : pulse;
+}
+
+function profileLabels(config: SecretaryConfig, tags: UserTagsStoreFile) {
+  const market = config[MARKET_MARKER];
+  return {
+    userTags: resolveResourceUserTags(tags, 'secretary', config.id),
+    ...(market && { market, marketCategories: market.marketCategories }),
+  };
+}
+
+export class Secretary {
+  private readonly registry: SecretaryStore;
+  private readonly slots = new Map<string, SecretarySlot>();
+  private readonly attachQueue = new SerialQueue();
+  private readonly patrolTimers = new Map<string, NodeJS.Timeout>();
+  private readonly lastPatrol = new Map<string, { digest: string; sentAt?: number }>();
+  private readonly patrolling = new Set<string>();
+  private readonly pendingCleanups = new Set<() => Promise<void>>();
+  private adoption?: Promise<SessionSummary[]>;
+  private callLocalAction?: LocalSecretaryActionCaller;
+  private onGroupCreated?: SecretaryToolsDeps['onGroupCreated'];
+  private fallback?: SecretaryFallback;
+  private disposed = false;
+
+  constructor(private readonly chat: Chat, private readonly idleWatch: IdleWatcher, private readonly logger: PluginLogger,
+    private readonly liveTurns: LiveTurnTracker, private readonly tasks: Tasks, private readonly templates: GroupTemplates,
+    private readonly askUser: AskUserCoordinator,
+    private readonly onChannelMessage?: (secretaryId: string, text: string, replyTo?: string, attachments?: ChannelAttachment[]) =>
+      void | Promise<{ deliveredChannels: string[]; warnings: string[] }>,
+    private readonly onChannelFailure?: (secretaryId: string, messageId: string, outcome: DeliveryOutcome) => void,
+    private readonly countChannelBindings?: (configs: SecretaryConfig[]) => Promise<Map<string, number>>,
+    private readonly hasExplicitChannelBindings?: (id: string) => Promise<boolean>,
+    private readonly unbindChannelBindings?: (id: string, configs: readonly SecretaryConfig[], nextChiefId?: string) => Promise<UnboundChannelAccount[]>,
+    private readonly quota?: GatewayQuota, private readonly historianMode?: HistorianFeatureMode, private readonly now = () => Date.now()) {
+    this.registry = new SecretaryStore(chat.store.home);
+  }
+
+  private get store() { return this.chat.store; }
+
+  attachFallback(quota: GatewayQuota, queue: KeyedSerialQueue) {
+    return this.fallback = new SecretaryFallback(this.registry, id => this.slot(id), this.chat.delivery, quota, queue);
+  }
+
+  private slot(id: string) {
+    const existing = this.slots.get(id);
+    if (existing) return existing;
+    const slot = new SecretarySlot(id, this.registry, this.chat, this.idleWatch, this.logger, this.liveTurns, this.askUser,
+      (text, replyTo, attachments) => this.onChannelMessage?.(id, text, replyTo, attachments), (messageId, outcome) => {
+        this.onChannelFailure?.(id, messageId, outcome);
+        void slot.item.findChatMessage(messageId).then(row => {
+          const proposalId = row?.kind === 'team-plan' ? row.teamProposal?.proposalId : undefined;
+          if (proposalId) return this.handoffTeamProposalToUser(slot, proposalId);
+        }).catch(error => this.logger.error('Could not hand off a team proposal to the user.', { secretaryId: id, message: String(error) }));
+      }, trigger => this.fallback?.reconcile(id, trigger) ?? Promise.resolve(), this.historianMode);
+    this.slots.set(id, slot);
+    return slot;
+  }
+
+  private async requireSlot(id: string) {
+    await this.registry.requireConfig(id);
+    return this.slot(id);
+  }
+
+  configs() { return this.registry.readConfigs(); }
+
+  async activeGroupActor(id: string) {
+    const { items, chiefSecretaryId } = await this.registry.readRegistry();
+    if (!items.some(item => item.id === id && item.enabled)) throw forbidden('Active secretary required.');
+    return { isChief: chiefSecretaryId === id };
+  }
+
+  attachLocalActionCaller(call: LocalSecretaryActionCaller) { this.callLocalAction = call; }
+
+  attachGroupCreated(handler: SecretaryToolsDeps['onGroupCreated']) { this.onGroupCreated = handler; }
+
+  async has(id: string) {
+    return (await this.configs()).some(item => item.id === id);
+  }
+
+  async listGroupSecretaries({ secretaryId, coSecretaryIds = [] }: Project['group']) {
+    const boundIds = secretaryId ? [secretaryId, ...coSecretaryIds] : coSecretaryIds;
+    if (!boundIds.length) return [];
+    const configs = await this.configs();
+    const matched = boundIds.flatMap(id => {
+      const config = configs.find(item => item.id === id);
+      return config ? [config] : [];
+    });
+    const identityCatalog = matched.some(config => secretaryNameOf(config).includes('{identity}'))
+      ? await readCatalog(this.store.home, ['identity', 'harness']).catch(() => undefined)
+      : undefined;
+    return matched.map(config => ({
+      id: config.id,
+      name: secretaryDisplayName(config, identityCatalog ? resolveMemberIdentityName(config, identityCatalog.resources) : undefined),
+      mention: SECRETARY_MENTION_PREFIX + config.id,
+      primary: config.id === secretaryId,
+      enabled: config.enabled,
+    }));
+  }
+
+  private async managedGroups(id: string, includeCo = false) {
+    return (await this.store.list()).groups
+      .filter(group => includeCo ? hasGroupSecretary(group, id) : group.secretaryId === id)
+      .map(group => group.workspaceId);
+  }
+
+  private quotaCatalog() {
+    return this.quota && readCatalog(this.store.home, ['identity', 'harness', 'gateway']);
+  }
+
+  private fallbackContext(configs: SecretaryConfig[], catalog?: Catalog, adapters?: AdapterList) {
+    return configs.some(hasSecretaryFallback) ? this.fallback?.context(catalog, adapters).catch(() => undefined) : undefined;
+  }
+
+  async list(groups?: GroupBinding[]) {
+    const [{ items: configs, chiefSecretaryId }, bindings, tags, catalog, adopted] = await Promise.all([
+      this.registry.readRegistry(), groups ?? this.store.list().then(result => result.groups),
+      readUserTagsFile(this.store.home), this.quotaCatalog(), readMarketAdoptedIds(this.store.home),
+    ]);
+    const counts = new Map<string, number>();
+    for (const { secretaryId, coSecretaryIds } of bindings) {
+      for (const id of new Set([...(coSecretaryIds ?? []), ...(secretaryId ? [secretaryId] : [])]))
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    const identityCatalog = catalog ?? (configs.some(config => secretaryNameOf(config).includes('{identity}'))
+      ? await readCatalog(this.store.home, ['identity', 'harness']).catch(() => undefined)
+      : undefined);
+    const [channelCounts, fallback] = await Promise.all([this.countChannelBindings?.(configs), this.fallbackContext(configs, catalog)]);
+    return { chiefSecretaryId, secretaries: await Promise.all(configs.map(config =>
+      this.summary(config, config.id === chiefSecretaryId, counts.get(config.id) ?? 0, channelCounts?.get(config.id) ?? 0, tags, catalog, fallback, identityCatalog, adopted.secretary))) };
+  }
+
+  private async summary(config: SecretaryConfig, isChief: boolean, groupCount: number, channelCount: number, tags: UserTagsStoreFile,
+    catalog?: Catalog, fallback?: Awaited<ReturnType<Secretary['fallbackContext']>>, identityCatalog?: Catalog, adoptedSecretaries?: ReadonlySet<string>): Promise<SecretarySummary> {
+    const slot = this.slot(config.id);
+    const { info: session } = slot.sessionInfoSnapshot();
+    slot.scheduleStatusRefresh();
+    const [approvals, soul, memory, activity] = await Promise.all([
+      slot.item.readApprovals(), slot.item.readMarkdown('SOUL.md'), slot.item.readMarkdown('MEMORY.md'),
+      slot.item.chatActivity(),
+    ]);
+    const approvalMode = resolveApprovalMode(config);
+    const busy = config.enabled && session.busy;
+    const metrics = config.enabled ? session.metrics : stripSessionSpeed(session.metrics);
+    const activeSince = busy ? slot.activeSince : undefined, lastActivityAt = activity?.lastActivityAt ?? config.updatedAt;
+    const quota = catalog && this.quota?.getScope(quotaScopeOf(config, catalog, slot.quotaSession(config), this.quota.bucketedTargets()));
+    const fallbackStatus = fallback && this.fallback?.status(config, slot, fallback);
+    return {
+      id: config.id, isChief, enabled: config.enabled, configured: Boolean(config.identity || config.harness),
+      identity: config.identity, harness: config.harness,
+      name: secretaryDisplayName(config, identityCatalog ? resolveMemberIdentityName(config, identityCatalog.resources) : undefined),
+      ...(config.avatar ? { avatar: config.avatar } : {}),
+      bio: config.bio, tags: config.tags, hasSoul: Boolean(soul), hasMemory: Boolean(memory), channelCount,
+      fromMarket: Boolean(config[MARKET_MARKER] || adoptedSecretaries?.has(config.id)),
+      ...profileLabels(config, tags),
+      pendingApprovals: pendingApprovalCount(approvals.filter(row => isSecretaryApprovalVisible(row, this.historianMode))),
+      groupCount, state: config.enabled ? session.state : 'disabled',
+      ...(config.enabled && session.sessionId && { sessionId: session.sessionId }), ...(metrics && { metrics }),
+      busy, autoStart: config.autoStart === true,
+      ...(activeSince && { activeSince }), ...(lastActivityAt && { lastActivityAt }),
+      ...(activity?.lastCompletedSeq !== undefined && { lastCompletedSeq: activity.lastCompletedSeq, lastCompletedAt: activity.lastCompletedAt }),
+      patrolIntervalMinutes: config.patrolIntervalMinutes ?? 0,
+      permissions: resolveSecretaryPermissions(config),
+      approvalMode, autonomousGroupControl: approvalMode === 'auto-all', nativeSessionId: config.nativeSessionId,
+      ...(quota && { quota }),
+      ...(config.fallbackOrigin && { fallbackOrigin: config.fallbackOrigin }),
+      ...(fallbackStatus && { fallbackStatus }),
+    };
+  }
+
+  async get(id: string, limit = 80) {
+    const { config, isChief } = await this.registry.requireProfile(id), slot = this.slot(id);
+    const { info: session, rawStatus } = slot.sessionInfoSnapshot();
+    slot.scheduleStatusRefresh();
+    const [{ chat: rows, hasMore, approvals: storedApprovals }, soul, memory, { managedGroupIds, coManagedGroupIds },
+      tags, catalog, adopted, adapters] = await Promise.all([
+      slot.item.readPage(Math.min(limit, 200), Infinity),
+      slot.item.readMarkdown('SOUL.md'), slot.item.readMarkdown('MEMORY.md'), this.store.secretaryGroupBindings(id),
+      readUserTagsFile(this.store.home), this.quotaCatalog(), readMarketAdoptedIds(this.store.home),
+      this.chat.delivery.members.adapters().catch(() => undefined),
+    ]);
+    const approvals = storedApprovals.filter(row => isSecretaryApprovalVisible(row, this.historianMode));
+    const [chat, nativeCommands, fallback] = await Promise.all([
+      this.chatWithMediaPaths(slot, rows),
+      slot.nativeCommands(config, { catalog, status: rawStatus, targetId: session.targetId, adapters: adapters ?? [] }).catch(() => undefined),
+      adapters && this.fallbackContext([config], catalog, adapters),
+    ]);
+    const liveTurn = this.liveTurns.snapshot(session.sessionId).liveTurn;
+    const tuiHistory = slot.historySupplement(session.recordId ?? config.sessionRecordId);
+    const approvalMode = resolveApprovalMode(config), autonomousGroupControl = approvalMode === 'auto-all';
+    const permissions = resolveSecretaryPermissions(config);
+    const quotaScope = catalog && quotaScopeOf(config, catalog, slot.quotaSession(config), this.quota?.bucketedTargets());
+    const quota = this.quota?.getScope(quotaScope);
+    const fallbackStatus = fallback && this.fallback?.status(config, slot, fallback);
+    return { config: { ...config, dispatchOnly: resolveSecretaryDispatchOnly(config),
+      patrolIntervalMinutes: config.patrolIntervalMinutes ?? 0, approvalMode, autonomousGroupControl, permissions },
+      isChief, approvalMode, autonomousGroupControl, permissions,
+      session, soul, memory, chat, hasMore, oldestSeq: chat[0]?.seq ?? null, approvals, pendingApprovals: pendingApprovalCount(approvals),
+      ...(nativeCommands && { nativeCommands }), ...(tuiHistory && { tuiHistory }),
+      managedGroupIds, coManagedGroupIds, fromMarket: Boolean(config[MARKET_MARKER] || adopted.secretary.has(id)), ...profileLabels(config, tags), nodeId: 'local' as const,
+      ...(liveTurn ? { liveTurn } : {}), ...(quotaScope && { quotaScope }), ...(quota && { quota }), ...(fallbackStatus && { fallbackStatus }) };
+  }
+
+  async getPage(id: string, limit = 80, before = Infinity) {
+    const slot = await this.requireSlot(id);
+    const { chat: rows, hasMore } = await slot.item.readChatPage(Math.min(limit, 200), before);
+    const chat = await this.chatWithMediaPaths(slot, rows);
+    return { chat, hasMore, oldestSeq: chat[0]?.seq ?? null };
+  }
+
+  private chatWithMediaPaths(slot: SecretarySlot, rows: SecretaryMessage[]): Promise<SecretaryMessage[]> {
+    const scope = { root: this.store.home, parent: slot.item.dir };
+    return Promise.all(rows.map(async row => row.mediaAttachments?.length ? {
+      ...row, mediaAttachments: await Promise.all(row.mediaAttachments.map(async ({ path: _path, ...item }) => {
+        const path = item.bytes > 0 ? await resolveMediaAttachmentPath(scope, item.id) : undefined;
+        return path ? { ...item, path } : item;
+      })),
+    } : row));
+  }
+
+  async notifyQuotaAlert(snapshot: UnifiedQuotaSnapshot, { level, windowKey, resetsAt, clearedAtMs = 0 }: QuotaAlertMeta): Promise<boolean> {
+    if (this.disposed) return false;
+    const sampledSlots = new Map(this.slots);
+    const { scope, scopeId, bucket } = snapshot;
+    const members = this.chat.delivery.members, versions = members.captureVersions();
+    const [{ projects }, catalog, { items, chiefSecretaryId }, adapters] = await Promise.all([
+      this.store.listGroupRows(), readCatalog(this.store.home, ['identity', 'harness', 'gateway']), this.registry.readRegistry(),
+      scope === 'harness' ? members.adapters().catch(() => undefined) : undefined,
+    ]);
+    if (!chiefSecretaryId || this.disposed) return false;
+    const bucketedTargets = adapters ? bucketedTargetsFromAdapters(adapters) : this.quota?.bucketedTargets();
+    const liveSessions = await members.listSessions();
+    const matches = (route?: QuotaScopeRef) => route?.scope === scope && route.id === scopeId && route.bucket === bucket;
+    const affectedNames = new Set<string>(), owners = new Set<string | undefined>();
+    let urgent = level === 'exhausted';
+    for (const project of projects) {
+      const { group } = project;
+      if (group.lifecycle === 'completed') continue;
+      const activeMembers = enabledMembers(group);
+      const states = await members.liveStatuses(project, activeMembers, liveSessions, versions);
+      const owner = items.find(item => item.id === group.secretaryId)?.id;
+      const matching = activeMembers.filter((member, index) =>
+        matches(quotaScopeOf(memberRef(member), catalog, states[index].session, bucketedTargets)));
+      if (!urgent && matching.length && (group.lifecycle ?? 'active') === 'active') {
+        const { events, cursors } = await this.store.snapshot(project.workspaceId);
+        urgent = matching.some(member => states.some(row => row.memberId === member.id && row.status.state === 'running') ||
+          pendingBatch(events, member.id, cursors[member.id] ?? 0).pending.length > 0);
+      }
+      for (const member of matching) {
+        owners.add(owner);
+        affectedNames.add(memberDisplayName(member));
+      }
+    }
+    const affectedSecretaries = items.filter(item => matches(quotaScopeOf(item, catalog,
+      this.slots.get(item.id)?.quotaSession(item) ?? { quotaScope: item.sessionQuotaScope }, bucketedTargets)));
+    if (!urgent) {
+      const states = await Promise.all(affectedSecretaries.map(item => this.slots.get(item.id)?.sessionInfo()));
+      urgent = states.some(state => state?.busy || state?.state === 'running');
+    }
+    if (!urgent) return false;
+    affectedSecretaries.forEach(item => affectedNames.add(secretaryDisplayName(item, resolveMemberIdentityName(item, catalog.resources))));
+    const preferred = owners.size === 1 ? [...owners][0] :
+      owners.size === 0 && affectedSecretaries.length === 1 ? affectedSecretaries[0].id : undefined;
+    const account = scope === 'account' ? (await this.store.host.callCapability<HarnessAccountsListResult>(
+      'hikoo.core', 'harnessAccounts.list', {},
+    ).catch(() => undefined))?.accounts.find(item => item.id === scopeId) : undefined;
+    const scopeName = account?.label?.trim() || account?.accountLabel?.trim()
+      || catalog.resources.find(resource => resource.kind === scope && resource.id === scopeId)?.name || scopeId;
+    const primary = snapshot.windows?.find(window => window.key === windowKey);
+    const quotaAlert: SecretaryQuotaAlert = { scope, scopeId, ...(bucket && { bucket }), scopeName, level, windowKey, resetsAt,
+      usedPercent: primary?.usedPercent, remaining: primary?.remaining ?? snapshot.remaining,
+      limit: primary?.limit ?? snapshot.limit, unit: primary?.unit ?? snapshot.unit, affectedNames: [...affectedNames] };
+    const scopeLabel = { gateway: '网关', account: '托管账号', harness: '本机 Harness' }[scope];
+    const family = scope === 'harness' && bucket ? `的 ${quotaBucketLabel(bucket)} 模型额度` : '';
+    const paid = level === 'low' && (primary?.usedPercent ?? 0) >= 100
+      && (snapshot.message === '订阅窗口已满，当前消耗付费积分' || (snapshot.remaining ?? 0) > 0);
+    const status = level === 'exhausted' ? '已耗尽' : quotaAlert.usedPercent === undefined ? '余额偏低' : '';
+    const usage = quotaAlert.usedPercent !== undefined ? `${windowKey} 已用 ${Math.round(quotaAlert.usedPercent)}%${paid ? '（使用付费积分）' : ''}` :
+      quotaAlert.remaining !== undefined ? `剩余 ${quotaAlert.remaining}${quotaAlert.unit ? ' ' + quotaAlert.unit : ''}` : undefined;
+    const details = [status && usage, resetsAt && `预计于 ${resetsAt} 重置`,
+      affectedNames.size > 0 && `受影响成员或身份包括 ${[...affectedNames].join('、')}`,
+      snapshot.burnRate?.projectedExhaustedAt && `按近期用量预计于 ${snapshot.burnRate.projectedExhaustedAt} 触顶`,
+      family ? '可在身份设置中切换至有额度的模型' : '可在身份设置中改绑有余量的网关'].filter(Boolean);
+    const text = [`${scopeLabel}「${scopeName}」${family}${status || ' ' + usage}`, ...details].join('，') + '。';
+    const targetId = preferred ?? chiefSecretaryId;
+    if (this.disposed || !(await this.has(targetId))) return false;
+    return this.store.queue.run(async () => {
+      const stillTarget = preferred === undefined
+        ? (await this.registry.readRegistry()).chiefSecretaryId === chiefSecretaryId
+        : await this.has(targetId);
+      if (this.disposed || !stillTarget) return false;
+      const slot = sampledSlots.get(targetId) ?? this.slot(targetId);
+      if (slot.isDisposed) return false;
+      return slot.item.withWriteLock(async () => {
+        if (this.disposed || slot.isDisposed) return false;
+        const since = resetsAt ? clearedAtMs : Math.max(clearedAtMs, this.now() - quotaAlertCooldownMs);
+        if (await slot.item.hasQuotaAlertSince(since, previous => isSameQuotaAlertCycle(previous,
+          level === 'low' && previous.level === 'exhausted' ? { ...quotaAlert, level: 'exhausted' } : quotaAlert))) return true;
+        await slot.item.appendChat({ role: 'system', kind: 'quota-alert', text, quotaAlert });
+        slot.changed();
+        return true;
+      });
+    });
+  }
+
+  async setUserTags(id: string, tags: string[]) {
+    await this.registry.requireConfig(id);
+    return this.store.host.callCapability<string[]>('hikoo.core', 'tags.set', { kind: 'secretary', id, tags });
+  }
+
+  private async applySettings(old: SecretaryConfig, settings: SecretarySettings): Promise<SecretaryConfig> {
+    const approvalMode = settings.approvalMode ?? resolveApprovalMode(settings.autonomousGroupControl === undefined ? old : settings);
+    const identityTouched = settings.identity !== undefined || settings.harness !== undefined;
+    const config: SecretaryConfig = {
+      ...old,
+      enabled: settings.enabled ?? old.enabled,
+      identity: identityTouched ? settings.identity || undefined : old.identity,
+      harness: identityTouched ? settings.harness || undefined : old.harness,
+      name: settings.name === undefined ? old.name : settings.name.trim() || undefined,
+      avatar: settings.avatar === undefined ? old.avatar : settings.avatar || undefined,
+      bio: settings.bio === undefined ? old.bio : settings.bio || undefined,
+      autoEscalateIdle: settings.autoEscalateIdle ?? old.autoEscalateIdle,
+      autoStart: settings.autoStart ?? old.autoStart,
+      dispatchOnly: settings.dispatchOnly ?? old.dispatchOnly,
+      patrolIntervalMinutes: settings.patrolIntervalMinutes ?? old.patrolIntervalMinutes ?? 0,
+      sessionRotation: settings.sessionRotation ?? old.sessionRotation,
+      fallback: settings.fallback ?? old.fallback,
+      fallbackIdentities: settings.fallbackIdentities ?? old.fallbackIdentities,
+      fallbackIdentityHints: parseFallbackIdentityHints(
+        settings.fallbackIdentityHints ?? old.fallbackIdentityHints,
+        settings.fallbackIdentities ?? old.fallbackIdentities ?? [],
+      ),
+      approvalMode,
+      autonomousGroupControl: approvalMode === 'auto-all',
+      permissions: settings.permissions ? { ...resolveSecretaryPermissions(old), ...settings.permissions } : old.permissions,
+      updatedAt: new Date().toISOString(),
+    };
+    const configured = config.identity || config.harness;
+    if (config.enabled && !configured) throw invalidArgument('启用秘书前请先选择身份。');
+    const enabling = !old.enabled && config.enabled;
+    if (configured && (identityTouched || settings.enabled === true)) await this.validateConfiguredBinding(config);
+    const identityChanged = config.identity !== old.identity || config.harness !== old.harness;
+    if (identityChanged) {
+      delete config.fallbackOrigin;
+      delete config.fallbackRun;
+    }
+    if (!config.fallbackIdentities?.length) delete config.fallbackIdentities;
+    if (identityChanged || enabling || settings.fallbackIdentities !== undefined) await this.validateFallback(config);
+    return config;
+  }
+
+  private async validateFallback(config: SecretaryConfig) {
+    if (!config.fallbackIdentities?.length) return;
+    const primary = secretaryPrimaryIdentity(config);
+    if (primary && config.fallbackIdentities.includes(primary)) {
+      throw invalidArgument('备选身份不能包含秘书的原身份。', { code: 'FALLBACK_SELF_IDENTITY', secretaryId: config.id, identity: primary });
+    }
+    const catalog = await readCatalog(this.store.home, ['identity', 'harness']);
+    const targets = new Map(catalog.resources.flatMap(row => row.kind === 'harness' ? [[row.id, row.targetId] as const] : []));
+    const ids = new Set(config.fallbackIdentities);
+    const known = catalog.resources.flatMap(row => row.kind === 'identity' && ids.has(row.id) ? [targets.get(row.harness)] : []);
+    if (!known.length) return;
+    const members = this.chat.delivery.members, adapters = await members.adapters();
+    for (const targetId of known) await members.requireInteractiveHarness(targetId, adapters);
+  }
+
+  private async validateConfiguredBinding(config: SecretaryConfig) {
+    try { await this.requireInteractiveBinding(config); }
+    catch (error) {
+      if (config.enabled || !config.identity || !isVortexError(error) || error.details?.code !== 'IDENTITY_NOT_FOUND') throw error;
+    }
+  }
+
+  async requireInteractiveBinding(config: Pick<SecretaryConfig, 'identity' | 'harness'>) {
+    return this.chat.delivery.members.requireInteractiveResource(await readSecretaryIdentity(this.store.home, config));
+  }
+
+  private async saveLabels(config: SecretaryConfig, { tags, userTags = tags }: SecretarySettings) {
+    if (userTags === undefined) return false;
+    await this.store.host.callCapability('hikoo.core', 'tags.set',
+      { kind: 'secretary', id: config.id, tags: normalizeUserTags(userTags) });
+    delete config.tags;
+    return true;
+  }
+
+  private createConfig({ id, ...settings }: SecretarySettings & { id?: string }, fromMarket = false) {
+    return this.store.queue.run(async () => {
+      const { items, chiefSecretaryId } = await this.registry.readRegistry();
+      const secretaryId = id ?? 'secretary-' + randomUUID();
+      if (items.some(item => item.id === secretaryId)) throw alreadyExists('秘书 ID 已存在。');
+      const config = await this.applySettings({ id: secretaryId, enabled: false }, settings);
+      const { item } = this.slot(secretaryId);
+      if (fromMarket) {
+        await mkdir(dirname(item.dir), { recursive: true, mode: 0o700 });
+        await mkdir(item.dir, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === 'EEXIST') throw conflict('Existing secretary files require a different ID.');
+          throw error;
+        });
+        config.marketTemplateTags = settings.tags;
+      }
+      let savedLabels = false;
+      const revision = fromMarket ? marketSecretaryRevision(config, settings.soul ?? '', settings.memory ?? '') : undefined;
+      try {
+        if (!fromMarket) savedLabels = await this.saveLabels(config, settings);
+        if (settings.memory !== undefined) await item.writeMarkdown('MEMORY.md', settings.memory);
+        if (settings.soul !== undefined) await item.writeMarkdown('SOUL.md', settings.soul);
+        await this.registry.saveConfigs([...items, config], chiefSecretaryId);
+      } catch (error) {
+        if (fromMarket) await rm(item.dir, { recursive: true, force: true });
+        if (savedLabels) await this.store.host.callCapability('hikoo.core', 'tags.remove', { kind: 'secretary', id: secretaryId })
+          .catch(cleanupError => this.logger.warn('Failed to clear private tags after secretary creation.', { secretaryId, error: String(cleanupError) }));
+        throw error;
+      }
+      this.schedulePatrol(config);
+      return { config, revision };
+    });
+  }
+
+  async create(settings: SecretarySettings & { id?: string }) {
+    const { config } = await this.createConfig(settings);
+    const slot = this.slot(config.id);
+    slot.changed();
+    return { config, session: await slot.sessionInfo() };
+  }
+
+  private async marketProfile(id: string) {
+    const config = (await this.registry.readConfigs()).find(item => item.id === id);
+    if (config) return config;
+    if (await lstat(join(this.registry.dir, 'items', id)).catch(missing))
+      throw conflict('Existing secretary files require a different ID.');
+  }
+
+  private async marketSnapshot(config: SecretaryConfig) {
+    const { item } = this.slot(config.id);
+    const [soul, memory] = await Promise.all([item.readMarkdown('SOUL.md'), item.readMarkdown('MEMORY.md')]);
+    return { revision: marketSecretaryRevision(config, soul, memory), document: { ...marketSecretaryFields(config), soul }, memory };
+  }
+
+  marketInspect(id: string) {
+    return this.store.queue.run(async () => {
+      const config = await this.marketProfile(id);
+      if (!config) return null;
+      const { revision, document, memory } = await this.marketSnapshot(config);
+      return { revision, document: { ...document, memory, harness: config.fallbackOrigin?.harness ?? config.harness,
+        approvalMode: config.approvalMode, permissions: config.permissions } };
+    });
+  }
+
+  marketExport(id: string) {
+    return this.store.queue.run(async () => {
+      const config = await this.marketProfile(id);
+      if (!config) return { exists: false, revision: null, document: null, excludedFields: secretaryMarketExclusions };
+      const { document, revision } = await this.marketSnapshot(config);
+      return { exists: true, revision, document, excludedFields: secretaryMarketExclusions };
+    });
+  }
+
+  async marketApply({ id, document, expectedRevision, initialLocalOptions }: {
+    id: string; document: Document; expectedRevision: string | null; initialLocalOptions?: z.infer<typeof secretaryMarketLocalOptions>;
+  }) {
+    const supplied = parseWithSchema(marketSecretarySettings, document, 'market secretary document');
+    if (expectedRevision === null) {
+      const { revision } = await this.createConfig({ ...supplied, ...initialLocalOptions, id }, true);
+      this.slot(id).changed();
+      return { revision: revision! };
+    }
+
+    const result = await this.store.queue.run(async () => {
+      const current = await this.marketProfile(id);
+      if (!current) throw conflict('Secretary changed after preview.');
+      const slot = this.slot(id), before = await this.marketSnapshot(current);
+      if (before.revision !== expectedRevision) throw conflict('Secretary changed after preview.');
+      const { soul = '', tags, ...settings } = supplied;
+      const { soul: previousSoul, tags: _previousTags, ...previousFields } = before.document;
+      const identity = settings.identity || undefined;
+      const identityChanged = identity !== secretaryPrimaryIdentity(current);
+      if (identityChanged && (current.fallbackOrigin?.harness ?? current.harness)) throw conflict('Secretary has a local Harness binding.');
+      const next: SecretaryConfig = {
+        ...current, ...Object.fromEntries(Object.keys(previousFields).map(key => [key, undefined])), ...settings,
+        name: settings.name?.trim() || undefined, avatar: settings.avatar || undefined, bio: settings.bio ?? undefined,
+        identity: identityChanged ? identity : current.identity, marketTemplateTags: tags,
+        fallbackIdentities: settings.fallbackIdentities?.length ? settings.fallbackIdentities : undefined,
+        fallbackIdentityHints: parseFallbackIdentityHints(settings.fallbackIdentityHints, settings.fallbackIdentities ?? []),
+        updatedAt: new Date().toISOString(),
+      };
+      if (identityChanged) {
+        if (next.enabled && !next.identity) throw invalidArgument('启用秘书前请先选择身份。');
+        if (next.identity) await this.validateConfiguredBinding(next);
+        delete next.fallbackOrigin;
+        delete next.fallbackRun;
+      }
+      await this.validateFallback(next);
+      const soulChanged = soul !== previousSoul;
+      const invalidate = identityChanged || soulChanged || resolveSecretaryDispatchOnly(current) !== resolveSecretaryDispatchOnly(next);
+      if (invalidate) {
+        archiveSessionRecord(next, await slot.item.chatSequence());
+        clearActiveSession(next, { clearNative: identityChanged });
+      }
+      if (soulChanged) await slot.item.writeMarkdown('SOUL.md', soul);
+      try {
+        await this.registry.saveConfig(next);
+      } catch (error) {
+        if (soulChanged) await slot.item.writeMarkdown('SOUL.md', previousSoul);
+        throw error;
+      }
+      let cleanupFailed = false;
+      let stopped: Awaited<ReturnType<SecretarySlot['invalidate']>> | undefined;
+      const cleanup = async (action: () => void | Promise<void>) => {
+        try { await action(); } catch { cleanupFailed = true; }
+      };
+      if (identityChanged) await cleanup(() => slot.item.clearRecovery());
+      await cleanup(() => slot.syncFallbackPause(next));
+      if (invalidate && (current.enabled || current.sessionId))
+        await cleanup(async () => { stopped = await slot.invalidate(current.sessionId, true,
+          { askUserReason: identityChanged ? 'session_switched' : 'session_stopped' }); });
+      await cleanup(() => this.schedulePatrol(next));
+      await cleanup(() => slot.changed());
+      return { slot, stopped, revision: marketSecretaryRevision(next, soul, before.memory), cleanupFailed };
+    });
+    if (result.stopped) {
+      try { await result.slot.finishStop(result.stopped); }
+      catch { result.cleanupFailed = true; }
+    }
+    return { revision: result.revision, ...(result.cleanupFailed ? { warning: 'SECRETARY_SESSION_CLEANUP_FAILED' } : {}) };
+  }
+
+  async configure(id: string, settings: SecretarySettings, options?: StopOptions & { actor?: 'ui' | 'secretary' | 'chief' }) {
+    if (options?.actor === 'secretary' && Object.entries(settings).some(([key, value]) =>
+      value !== undefined && !Object.hasOwn(secretarySelfSettingsSchema.shape, key))) throw secretaryMetaLocked();
+    const deferStop = options?.deferStop;
+    const { slot, config, stopped, reconcileFallback } = await this.store.queue.run(async () => {
+      const old = await this.registry.requireConfig(id);
+      const slot = this.slot(id), config = await this.applySettings(old, settings);
+      await this.saveLabels(config, settings);
+      const disabled = old.enabled && !config.enabled;
+      const groupOperationsDisabled = resolveSecretaryPermissions(old).groupOperations && !resolveSecretaryPermissions(config).groupOperations;
+      const identityChanged = old.identity !== config.identity || old.harness !== config.harness;
+      const soulChanged = settings.soul !== undefined && settings.soul !== await slot.item.readMarkdown('SOUL.md');
+      const promptChanged = soulChanged || resolveSecretaryDispatchOnly(old) !== resolveSecretaryDispatchOnly(config);
+      if (identityChanged || disabled || promptChanged) {
+        archiveSessionRecord(config, await slot.item.chatSequence());
+        clearActiveSession(config, { clearNative: identityChanged });
+      }
+      if (identityChanged) await slot.item.clearRecovery();
+      if (settings.memory !== undefined) await slot.item.writeMarkdown('MEMORY.md', settings.memory);
+      if (soulChanged) await slot.item.writeMarkdown('SOUL.md', settings.soul!);
+      await this.registry.saveConfig(config);
+      slot.syncFallbackPause(config);
+      this.schedulePatrol(config);
+      const stopped = disabled || identityChanged || promptChanged
+        ? await slot.invalidate(old.sessionId, identityChanged || promptChanged,
+          { deferClose: Boolean(deferStop), askUserReason: identityChanged && !disabled ? 'session_switched' : 'session_stopped' }) : undefined;
+      const reconcileFallback = () => {
+        if (!slot.isDisposed && this.fallback && hasSecretaryFallback(config)) void this.fallback.reconcile(id);
+      };
+      if (stopped && deferStop) this.deferCleanup(id, deferStop, async () => {
+        try { await slot.finishStop(stopped); }
+        finally { reconcileFallback(); }
+      });
+      if (disabled || groupOperationsDisabled || (old.autoEscalateIdle !== false && config.autoEscalateIdle === false)) {
+        const groups = await this.managedGroups(id);
+        for (const workspaceId of groups) await slot.cancelEscalationTurns(workspaceId);
+        const reason = disabled ? '秘书已停用' : groupOperationsDisabled
+          ? '秘书的项目组与成员管理权限已关闭' : '秘书已关闭超时空闲提醒的自动处理';
+        await this.idleWatch.handoffSecretaryCycles(groups, reason + '，原空闲提醒已转交您处理。');
+      }
+      slot.changed();
+      return { slot, config, stopped, reconcileFallback };
+    });
+    if (!stopped || !deferStop) {
+      if (stopped) await slot.finishStop(stopped);
+      reconcileFallback();
+    }
+    return { config, session: await slot.sessionInfo(config) };
+  }
+
+  // Called from the workspace store queue after either side changes a binding.
+  async groupBindingChanged(workspaceId: string, previousSecretaryId?: string) {
+    const previous = previousSecretaryId ? this.slots.get(previousSecretaryId) : undefined;
+    if (previous && !previous.isDisposed) await previous.cancelEscalationTurns(workspaceId);
+    await this.idleWatch.handoffSecretaryCycles([workspaceId], '项目组负责秘书已调整，原空闲提醒已转交您处理。');
+  }
+
+  private async writeBindings(secretaryId: string, ids: readonly string[], coIds?: readonly string[]) {
+    const desired = new Set(ids), coDesired = coIds && new Set(coIds.filter(id => !desired.has(id)));
+    const { groups } = await this.store.list();
+    const unbound = groups.filter(group => group.secretaryId === secretaryId && !desired.has(group.workspaceId))
+      .map(group => group.workspaceId);
+    const formerCo = coDesired ? groups.filter(group => group.coSecretaryIds?.includes(secretaryId)).map(group => group.workspaceId) : [];
+    const affected = new Set([...desired, ...unbound, ...(coDesired ?? []), ...formerCo]);
+    const projects = await Promise.all([...affected].map(id => this.store.project(id)));
+    const reassigned: string[] = [];
+    const primaryChanges: Array<{ id: string; previous?: string }> = [];
+    for (const project of projects) {
+      const id = project.workspaceId, previous = project.group.secretaryId;
+      const next = desired.has(id) ? secretaryId : previous === secretaryId ? undefined : previous;
+      const currentCo = project.group.coSecretaryIds ?? [];
+      const addCo = coDesired?.has(id);
+      const coChanged = addCo !== undefined && addCo !== currentCo.includes(secretaryId);
+      if (previous === next && !coChanged) continue;
+      const coSecretaryIds = coChanged ? addCo ? [...currentCo, secretaryId] : currentCo.filter(id => id !== secretaryId) : currentCo;
+      await this.store.setSecretaryBindings(project, { secretaryId: next, coSecretaryIds });
+      if (previous !== next) {
+        primaryChanges.push({ id, previous });
+        if (previous && next) reassigned.push(id);
+      }
+    }
+    for (const { id, previous } of primaryChanges) await this.groupBindingChanged(id, previous);
+    return { secretaryId, workspaceIds: [...desired], unbound, reassigned, ...(coDesired && { coWorkspaceIds: [...coDesired] }) };
+  }
+
+  setGroups(id: string, workspaceIds: readonly string[], coWorkspaceIds?: readonly string[]) {
+    return this.store.queue.run(async () => {
+      const config = await this.registry.requireConfig(id), result = await this.writeBindings(id, workspaceIds, coWorkspaceIds);
+      this.schedulePatrol(config);
+      return result;
+    });
+  }
+
+  setChief(id: string) {
+    return this.store.queue.run(async () => {
+      const { items, chiefSecretaryId } = await this.registry.readRegistry();
+      if (!items.some(item => item.id === id)) throw notFound('秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
+      await this.registry.saveConfigs(items, id);
+      if (chiefSecretaryId && chiefSecretaryId !== id) this.slot(chiefSecretaryId).changed();
+      this.slot(id).changed();
+      return { chiefSecretaryId: id };
+    });
+  }
+
+  private deferCleanup(id: string, afterReceipt: AfterSecretaryReceipt | undefined, cleanup: () => Promise<void>) {
+    let completion: Promise<void> | undefined;
+    const run = () => completion ??= Promise.resolve().then(cleanup).catch(error => {
+      this.logger.error('Deferred secretary cleanup failed.', { secretaryId: id, message: String(error) });
+    }).finally(() => { this.pendingCleanups.delete(run); });
+    this.pendingCleanups.add(run);
+    if (this.disposed) void run();
+    else if (afterReceipt) afterReceipt(run);
+    else setImmediate(run).unref();
+  }
+
+  private async withActionReceipt<T>(action: (afterReceipt: AfterSecretaryReceipt) => Promise<T>) {
+    const cleanups: (() => Promise<void>)[] = [];
+    try { return await action(cleanup => cleanups.push(cleanup)); }
+    finally {
+      // Let the RPC response propagate through the promise chain before closing its session.
+      for (const cleanup of cleanups) setImmediate(cleanup).unref();
+    }
+  }
+
+  async delete(id: string, { handoffToSecretaryId, selfDelete, afterDelete }: {
+    handoffToSecretaryId?: string; selfDelete?: AfterSecretaryReceipt; afterDelete?: () => Promise<void>;
+  } = {}) {
+    const { finishStop, nextChiefId, unboundChannels } = await this.store.queue.run(async () => {
+      const { items, chiefSecretaryId } = await this.registry.readRegistry();
+      const config = items.find(item => item.id === id);
+      if (!config) throw notFound('秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
+      const deletingChief = id === chiefSecretaryId;
+      if (handoffToSecretaryId !== undefined) {
+        if (!deletingChief) throw invalidArgument('仅删除当前秘书长时才可指定移交目标。');
+        if (handoffToSecretaryId === id) throw invalidArgument('移交目标不能是待删除的当前秘书长。');
+        if (!items.some(item => item.id === handoffToSecretaryId)) {
+          throw notFound('指定的移交目标秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
+        }
+      } else if (deletingChief && items.length > 1) {
+        throw conflict('请先将秘书长移交给其他秘书，或在删除时指定移交目标。', { code: 'CHIEF_SECRETARY_HANDOFF_REQUIRED' });
+      }
+      const nextChiefId = deletingChief ? handoffToSecretaryId : chiefSecretaryId;
+      const unboundChannels = await this.unbindChannelBindings?.(id, items, nextChiefId) ?? [];
+      const slot = this.slot(id), stopped = await slot.retire(config.sessionId, { deferClose: Boolean(selfDelete), emitChanged: false });
+      const finishStop = () => slot.finishStop(stopped);
+      this.stopPatrol(id);
+      try {
+        await this.writeBindings(id, [], []);
+        await this.registry.saveConfigs(items.filter(item => item.id !== id), nextChiefId);
+        await this.registry.removeItem(id).catch(error => {
+          this.logger.error('Could not remove deleted secretary data.', { secretaryId: id, message: String(error) });
+        });
+      } catch (error) {
+        this.deferCleanup(id, selfDelete, finishStop);
+        throw error;
+      } finally {
+        this.slots.delete(id);
+        slot.changed();
+      }
+      if (nextChiefId && nextChiefId !== chiefSecretaryId) this.slot(nextChiefId).changed();
+      return { finishStop, nextChiefId, unboundChannels };
+    });
+    if (selfDelete) {
+      this.deferCleanup(id, selfDelete, finishStop);
+      try { await afterDelete?.(); }
+      catch (error) { this.logger.error('Could not clear metadata after secretary deletion.', { secretaryId: id, message: String(error) }); }
+    } else {
+      try { await finishStop(); }
+      finally { await afterDelete?.(); }
+    }
+    return { deleted: true, ...(selfDelete && { selfDeleted: true }), chiefSecretaryId: nextChiefId ?? null,
+      ...(unboundChannels.length && { unboundChannels }) };
+  }
+
+  async attachmentScope(id: string) {
+    return { root: this.store.home, parent: (await this.requireSlot(id)).item.dir };
+  }
+
+  async send(id: string, text: string, quotes?: MessageQuote[], images?: ChatImageAttachment[], channel?: ChannelSecretarySend, commandMode?: PrivateCommandMode) {
+    return (await this.requireSlot(id)).send(text, quotes, images, channel, commandMode);
+  }
+
+  async channelDeliveryWarning(id: string, text: string) {
+    await (await this.requireSlot(id)).append({ role: 'system', text });
+  }
+
+  async channelDeliveryFailed(id: string, text: string) {
+    await (await this.requireSlot(id)).append({ role: 'system', kind: 'channel-delivery-failed', text });
+  }
+  async openDesktop(id: string) { return (await this.requireSlot(id)).openDesktop(); }
+  async start(id: string) { return (await this.requireSlot(id)).start(); }
+  private async stopSession(id: string, options?: StopOptions, message?: string) {
+    const slot = await this.requireSlot(id);
+    const deferStop = options?.deferStop;
+    return slot.stop(message, deferStop ? cleanup => this.deferCleanup(id, deferStop, cleanup) : undefined);
+  }
+  stop(id: string, options?: StopOptions) { return this.stopSession(id, options); }
+  async interrupt(id: string) { return (await this.requireSlot(id)).interrupt(); }
+  async openTerminal(id: string, mode?: TerminalMode) { return (await this.requireSlot(id)).openTerminal(mode); }
+  async enterTui(id: string, interruptIfRunning?: boolean) { return (await this.requireSlot(id)).enterTui(interruptIfRunning); }
+  async exitTui(id: string) { return (await this.requireSlot(id)).exitTui(); }
+  onTerminalExit({ terminalId, meta: { secretaryId } }: TerminalTuiExitedEvent) {
+    if (secretaryId) return this.slots.get(secretaryId)?.onTerminalExit(terminalId);
+  }
+  reset(id: string, options?: StopOptions) { return this.stopSession(id, options, '已开启新的秘书对话。以上为此前的私聊记录。'); }
+  async rotate(id: string, focus?: string, approvalId?: string) { return (await this.requireSlot(id)).rotate(focus, approvalId); }
+  detach(id: string, options?: StopOptions) { return this.stopSession(id, options, '已解绑原生会话，原对话历史仍保留。'); }
+  isTurnInFlight(id: string) { return this.slots.get(id)?.isTurnInFlight === true; }
+
+  async nativeCandidates(id: string, limit: number, cursor?: string): Promise<NativeSessionCandidates & { nextCursor?: string }> {
+    const config = await this.registry.requireConfig(id);
+    const ref = config.identity ? { identity: config.identity } : config.harness ? { harness: config.harness } : undefined;
+    if (!ref) return { items: [], status: 'unavailable' };
+    const catalog = await readCatalog(this.store.home, ['identity', 'harness']);
+    const { identity, harness } = resolveIdentity(catalog.resources, ref, {}, true);
+    if (!harness) return { items: [], status: 'unavailable' };
+    if (resolveSessionRoute(identity).mode !== 'native') return { items: [], status: 'unsupported' };
+    const result = await this.chat.delivery.members.call<NativeSessionCandidates>('sessions.nativeCandidates', { harnessId: harness.id })
+      .catch((): NativeSessionCandidates => ({ items: [], status: 'unavailable' }));
+    if (result.status) return result;
+    const others = await this.registry.readConfigs();
+    const blocked = new Set(others.filter(item => item.id !== id).map(item => item.nativeSessionId));
+    const rows = result.items.filter(item => !blocked.has(item.nativeSessionId));
+    const key = (row: typeof rows[number]) => configDigest([id, harness.id, row.updatedAt, row.nativeSessionId]);
+    const offset = cursor ? rows.findIndex(row => key(row) === cursor) + 1 : 0;
+    if (cursor && !offset) throw invalidArgument('候选列表已变化，请刷新。');
+    const items = rows.slice(offset, offset + limit);
+    return { items, ...(offset + limit < rows.length && { nextCursor: key(items[items.length - 1]) }) };
+  }
+
+  attach(id: string, nativeSessionId: string, cwd?: string) {
+    return this.attachQueue.run(async () => {
+      const items = await this.registry.readConfigs();
+      if (items.some(config => config.id !== id && config.nativeSessionId === nativeSessionId)) {
+        throw alreadyExists('该原生会话已绑定其他秘书。', { code: 'NATIVE_SESSION_ALREADY_BOUND' });
+      }
+      return (await this.requireSlot(id)).attach({ nativeSessionId, cwd });
+    });
+  }
+
+  async bootAutoStart() {
+    const configs = this.registry.readConfigs();
+    const liveSessions = await (this.adoption = configs.then(async items => {
+      const candidates = items.filter(item => item.enabled && item.sessionId);
+      if (this.disposed || !candidates.length) return [];
+      const live = await this.chat.delivery.members.call<SessionSummary[]>('harness.listSessions').catch(() => []);
+      if (!this.disposed) await Promise.all(candidates.map(config => this.slot(config.id).adoptLive(live)));
+      return live;
+    }));
+    if (this.disposed) return;
+    await Promise.all((await configs).map(config => {
+      this.schedulePatrol(config);
+      return this.slot(config.id).bootAutoStart(liveSessions);
+    }));
+  }
+
+  private stopPatrol(id: string) {
+    clearInterval(this.patrolTimers.get(id));
+    this.patrolTimers.delete(id);
+    this.lastPatrol.delete(id);
+  }
+
+  private schedulePatrol(config: SecretaryConfig) {
+    const { id, enabled, patrolIntervalMinutes } = config;
+    if (this.disposed || !enabled || !patrolIntervalMinutes || !(config.identity || config.harness) || !resolveSecretaryPermissions(config).groupOperations) {
+      this.stopPatrol(id);
+      return;
+    }
+    clearInterval(this.patrolTimers.get(id));
+    this.patrolTimers.set(id, setInterval(() => {
+      void this.runPatrolCheck(id).catch(error => this.logger.error('Secretary patrol failed.', { secretaryId: id, message: String(error) }));
+    }, patrolIntervalMinutes * 60_000).unref());
+  }
+
+  async runPatrolCheck(id: string) {
+    if (this.disposed || this.patrolling.has(id)) return false;
+    this.patrolling.add(id);
+    try {
+      const config = await this.registry.requireConfig(id);
+      if (!config.enabled || !config.patrolIntervalMinutes || !(config.identity || config.harness) || !resolveSecretaryPermissions(config).groupOperations) return false;
+      const slot = this.slot(id), session = await slot.sessionInfo();
+      if (session.busy || session.state === 'running' || session.state === 'starting') return false;
+      const [{ resources }, catalog] = await Promise.all([readCatalog(this.store.home, ['workspace']), this.quotaCatalog()]);
+      const rows = await Promise.all(resources.map(async ({ id: workspaceId }) => {
+        const project = await this.store.workspaceGroup(workspaceId).catch(() => undefined);
+        if (!project || project.group.secretaryId !== id || (project.group.lifecycle ?? 'active') !== 'active') return;
+        const [states, { progress, error }] = await Promise.all([
+          this.chat.delivery.members.liveStatuses(project), readProgress(project.root),
+        ]);
+        if (this.idleWatch.completedAndStopped(project, progress, states)) {
+          await this.idleWatch.finishCompletedGroup(workspaceId);
+          return;
+        }
+        const { events } = await this.store.history(project);
+        const messages = events.filter((event): event is Message => {
+          if (event.type !== 'message' || idleWatchNotice(event)) return false;
+          const message: Message = event;
+          return !(message.xSecretaryCc?.length && !message.mentions.length && !message.xSecretaryMentions?.length && !message.replyTo);
+        });
+        const messageIds = new Set(messages.map(event => event.id)), queuedByMember = new Map<string, number>();
+        for (const row of deliveries(events).values()) if (row.status === 'queued' && messageIds.has(row.messageId))
+          queuedByMember.set(row.to, (queuedByMember.get(row.to) ?? 0) + 1);
+        const problems = states.flatMap(({ memberId, status }) => {
+          const member = project.group.members.find(item => item.id === memberId), pending = queuedByMember.get(memberId) ?? 0;
+          return (pending && (member?.disabled || status.state === 'stopped')) ||
+            (!member?.disabled && ['error', 'exited', 'unknown'].includes(status.state))
+            ? [{ memberId, status: member?.disabled ? 'disabled' : status.state, pending, reason: status.reason }] : [];
+        });
+        const blocked = progress?.steps.filter(step => step.status === 'blocked').map(step => step.title) ?? [];
+        const hasIssue = Boolean(error || problems.length || blocked.length || progress?.status === 'blocked');
+        const queued = [...queuedByMember.values()].reduce((sum, count) => sum + count, 0);
+        const running = states.filter(row => row.status.state === 'running').length;
+        const quotaWarnings = catalog && this.quota ? states.flatMap(({ memberId, session, status }) => {
+          const member = project.group.members.find(item => item.id === memberId);
+          if (!member || member.disabled) return [];
+          const snapshot = this.quota?.getScope(quotaScopeOf(memberRef(member), catalog, session, this.quota.bucketedTargets()));
+          const warning = quotaWarning(snapshot, status.state === 'running' || (queuedByMember.get(memberId) ?? 0) > 0, this.now());
+          return warning ? [{ memberId, ...warning }] : [];
+        }) : [];
+        const st = progress?.status ?? 'active';
+        const pulse = `- ${workspaceId} st=${st} seq=${messages.at(-1)?.seq ?? 0} run=${running} q=${queued}`;
+        const summary = Array.from(progress?.summary?.replace(/\s+/gu, ' ').trim() ?? '').slice(0, 80).join('');
+        return { workspaceId, pulse, summary, problems, blocked, error, hasIssue, quotaWarnings };
+      }));
+      const groups = rows.filter(row => row !== undefined).sort((a, b) => a.workspaceId.localeCompare(b.workspaceId));
+      if (this.disposed) return false;
+      const digest = configDigest(groups.map(({ quotaWarnings, ...row }) => row)), prior = this.lastPatrol.get(id);
+      if (!groups.length) {
+        this.lastPatrol.set(id, { digest });
+        return false;
+      }
+      const issueCount = groups.filter(row => row.hasIssue).length;
+      if (!issueCount && !prior) {
+        this.lastPatrol.set(id, { digest });
+        return false;
+      }
+      if (prior?.digest === digest && (!issueCount || (prior.sentAt !== undefined && this.now() - prior.sentAt < patrolCooldownMs))) return false;
+      const displayText = issueCount === 0 ? `定时巡检 · ${groups.length} 个活跃组正常`
+        : issueCount === groups.length ? `定时巡检 · ${issueCount} 组异常/阻塞`
+          : `定时巡检 · ${groups.length} 组中 ${issueCount} 组异常/阻塞`;
+      const queued = await slot.enqueuePatrol(groups.map(group => group.workspaceId), Array.from(displayText).slice(0, 30).join(''), mode => {
+        const head = `[巡检 mode=${mode}] 深查用 read_group_context：\n`;
+        if (groups.length === 1 && !issueCount && !groups[0].quotaWarnings.length)
+          return singleGroupPatrolPrompt(head + groups[0].pulse, groups[0].summary);
+        return head + groups.flatMap(({ pulse, summary, problems, blocked, error, quotaWarnings }) => [
+          summary ? `${pulse} ${summary}` : pulse,
+          ...problems.map(({ memberId, status, pending, reason }) => `  ! ${memberId} st=${status} q=${pending}${reason ? ` ${reason}` : ''}`),
+          ...blocked.map(title => `  ! blocked: ${title}`),
+          ...quotaWarnings.map(({ memberId, bucket, state, priority, windowKey, remainingPercent, resetsAt }) => {
+            const amount = state === 'exhausted' ? '已耗尽' : remainingPercent === undefined ? '余额偏低' : `剩余 ${Math.round(remainingPercent)}%`;
+            return `  ${priority === 'high' ? '! ' : ''}${memberId} ${bucket ? quotaBucketLabel(bucket) + ' ' : ''}额度 ${windowKey} ${amount}${resetsAt ? '，重置 ' + resetsAt : ''}`;
+          }),
+          ...(error ? [`  ! error: ${error}`] : []),
+        ]).join('\n');
+      });
+      if (queued) this.lastPatrol.set(id, { digest, sentAt: this.now() });
+      return queued;
+    } finally { this.patrolling.delete(id); }
+  }
+
+  async prepareEscalation(info: Escalation): Promise<EscalationDecision> {
+    if (!info.secretaryId || !(await this.has(info.secretaryId))) return { accepted: false };
+    return this.slot(info.secretaryId).prepareEscalation(info);
+  }
+
+  async notifyGroupReply(workspaceId: string, message: Message, targetSecretaryId?: string, via: GroupReplyVia = 'reply') {
+    await this.store.queue.run(workspaceId, async () => {
+      const current = await this.store.workspaceGroup(workspaceId);
+      const id = targetSecretaryId ?? current?.group.secretaryId;
+      if (id && current && hasGroupSecretary(current.group, id) && await this.has(id))
+        await this.slot(id).notifyGroupReply(current, message, via);
+    }).catch(error => this.logger.error('Could not relay the group reply to its secretary.', { workspaceId, message: String(error) }));
+  }
+
+  async proposeTeamPlan(workspaceId: string, leadId: string, input: GroupToolInput<'propose_team_plan'>) {
+    const { project, approval, deps } = await this.store.queue.run(async () => {
+      const project = await this.store.project(workspaceId);
+      const bound = (await this.configs()).find(config => config.id === project.group.secretaryId && config.enabled && (config.identity || config.harness));
+      if (!bound || !(await readSecretaryIdentity(this.store.home, bound).catch(() => undefined))) {
+        throw failedPrecondition('Bind an enabled secretary with a valid identity before proposing a team.', { code: 'SECRETARY_NOT_BOUND' });
+      }
+      const draft = await prepareTeamPlan(this.store, project, leadId, input);
+      const deps = this.toolDeps(this.slot(bound.id));
+      const approval = await savePendingApproval(deps, { ...draft, userOnly: resolveApprovalMode(bound) !== 'auto-all' });
+      return { project, approval, deps };
+    });
+    notifyPendingApproval(deps, approval);
+    await this.notifyTeamProposal(project, approval);
+    return { approval };
+  }
+
+  private async notifyTeamProposal(project: Project, approval: SecretaryApproval) {
+    const id = project.group.secretaryId!;
+    const slot = this.slot(id);
+    try {
+      if (await slot.notifyTeamProposal(project, approval)) return;
+    } catch (error) {
+      this.logger.error('Could not relay a team proposal to its secretary.', { secretaryId: id, message: String(error) });
+    }
+    await this.handoffTeamProposalToUser(slot, approval.id);
+  }
+
+  private async handoffTeamProposalToUser(slot: SecretarySlot, proposalId: string) {
+    const updated = await this.store.queue.run(async () => {
+      const approvals = await slot.item.readApprovals(), approval = approvals.find(row => row.id === proposalId);
+      if (approval?.status !== 'pending' || approval.userOnly !== false) return;
+      approval.userOnly = true;
+      await slot.item.saveApprovals(approvals);
+      slot.changed();
+      return approval;
+    });
+    if (updated) notifyPendingApproval(this.toolDeps(slot), updated);
+  }
+
+  private async toolSlot(recordId: string) {
+    const find = () => [...this.slots.values()].find(item => recordId && item.activeRecordId === recordId);
+    let slot = find();
+    if (!slot && this.adoption) {
+      await this.adoption.catch(() => undefined);
+      slot = find();
+    }
+    return slot;
+  }
+
+  async tools(recordId: string) {
+    const slot = await this.toolSlot(recordId);
+    if (!slot) throw forbidden('Active secretary connection required.');
+    await slot.requireToolSession(recordId);
+    return { tools: SECRETARY_TOOLS };
+  }
+
+  private toolDeps(slot: SecretarySlot, afterReceipt?: AfterSecretaryReceipt): SecretaryToolsDeps {
+    return {
+      chat: this.chat, idleWatch: this.idleWatch, tasks: this.tasks, templates: this.templates, item: slot.item,
+      historianMode: this.historianMode,
+      requireToolSession: recordId => slot.requireToolSession(recordId),
+      isDisposed: () => slot.isDisposed,
+      runningEscalation: () => slot.runningEscalation,
+      runningPatrol: () => slot.runningPatrol,
+      ephemeralActionParams: slot.ephemeralActionParams,
+      actions: {
+        host: this.store.host,
+        configureSelf: settings => this.configure(slot.id, settings, { actor: 'secretary', deferStop: afterReceipt }),
+        callLocal: (action, params, context) => {
+          if (!this.callLocalAction) throw failedPrecondition('Local secretary actions are unavailable.');
+          return this.callLocalAction(action, params, { ...context, afterReceipt });
+        },
+      },
+      append: entry => slot.append(entry), changed: () => slot.changed(),
+      onApprovalSettled: () => slot.maybeRotate(),
+      askQuestion: (recordId, input) => slot.askQuestion(recordId, input),
+      onGroupCreated: this.onGroupCreated,
+      sendAttachment: (recordId, input) => slot.sendAttachment(recordId, input),
+      notifyChannel: text => { void this.onChannelMessage?.(slot.id, text); },
+    };
+  }
+
+  async tool(tool: unknown, input: Document, recordId: string) {
+    const slot = await this.toolSlot(recordId);
+    if (!slot) {
+      if (tool === 'ask_user') return askUserUnavailable('scope_inactive');
+      throw forbidden('Active secretary connection required.');
+    }
+    return this.withActionReceipt(afterReceipt => runSecretaryTool(this.toolDeps(slot, afterReceipt), tool, input, recordId));
+  }
+
+  async decide(id: string, approvalId: string, approve: boolean, text?: string) {
+    const slot = await this.requireSlot(id);
+    return this.withActionReceipt(afterReceipt =>
+      decideSecretaryApproval(this.toolDeps(slot, afterReceipt), () => this.registry.requireProfile(id), approvalId, approve, text));
+  }
+
+  onSessionEvent(payload: { sessionId?: string; event?: HarnessTurnEvent }) {
+    for (const slot of this.slots.values()) slot.onSessionEvent(payload);
+  }
+
+  async dispose() {
+    this.disposed = true;
+    for (const id of this.patrolTimers.keys()) this.stopPatrol(id);
+    const stopping = Promise.all([...this.slots.values()].map(slot => slot.dispose()));
+    const cleaning = Promise.all([...this.pendingCleanups].map(cleanup => cleanup()));
+    try { await stopping; }
+    finally { await cleaning; }
+  }
+}

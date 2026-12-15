@@ -1,0 +1,747 @@
+import { randomUUID } from 'node:crypto';
+import { alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, VortexError, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
+import { readCatalog, type Document, type GroupEvent, type GroupMember } from '@hikoo-core/ai-scroll-spec';
+import { parseWithSchema } from '@hikoo-core/ai-tide-core';
+import { bindChatImages, groupImageScope } from './attachments.js';
+import { chatSendSchema, memberIdsSchema, parseGroupTool, type GroupToolInput, type IdleWatchLane, type MemberRestartInput, type TeamPlanMemberSpec } from './contract.js';
+import { callEchoesReadMemberContext, callEchoesSearchWorkspace } from './context.js';
+import { deliveryKey, type ChatWindowInput } from './chat-events.js';
+import { canContactSecretary, enabledMembers, GroupStore, hasGroupSecretary, id, idleSettings, patrolSettings, requireLeadFullControl, text, validateMemberResources,
+  validateWorktreeRepos, type GroupHistory, type Project, type ProjectGroup, type ProjectGroupMember, type Snapshot } from './store.js';
+import { DeliveryQueue } from './delivery.js';
+import { listDocs, readDoc, writeDoc } from './docs.js';
+import { clearProgress, readProgress, writeProgressPatch } from './progress.js';
+import type { IdleWatcher } from './idle-watch.js';
+import type { LiveTurnTracker } from './live-turns.js';
+import type { MemberFallback } from './member-fallback.js';
+import { quotaScopeOf } from './quota.js';
+import { createWorkspaceWorktree, listWorkspaceWorktrees } from './worktree-fallback.js';
+import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
+  mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
+  type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
+
+type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled'>>;
+type LeadStart = { leadId: string; messageId: string };
+
+function validateLaneMembers(group: ProjectGroup, lanes: IdleWatchLane[]) {
+  const members = new Set(group.members.map(member => member.id));
+  for (const lane of lanes) for (const memberId of lane.memberIds) {
+    if (!members.has(memberId)) throw invalidArgument('Idle-watch lane member does not exist.', { memberId });
+  }
+}
+
+function parseGroupTargets(tokens: string[] | undefined, group: ProjectGroup, field: 'mentions' | 'cc', from: string) {
+  const memberIds: string[] = [], secretaryIds = new Set<string>();
+  for (const token of tokens ?? []) {
+    if (token !== SECRETARY_ID && !token.startsWith(SECRETARY_MENTION_PREFIX)) {
+      memberIds.push(token);
+      continue;
+    }
+    if (!canContactSecretary(group, from)) {
+      throw forbidden('Only the group lead can mention or CC secretaries while allowNonLeadSecretaryContact is disabled. Report to the group lead instead.',
+        { code: 'SECRETARY_CONTACT_RESTRICTED', field, leadMemberId: group.leadMemberId });
+    }
+    const secretaryId = token === SECRETARY_ID ? group.secretaryId : token.slice(SECRETARY_MENTION_PREFIX.length);
+    if (!secretaryId || !hasGroupSecretary(group, secretaryId)) {
+      throw invalidArgument('Mentioned secretary is not bound to this group.', { mention: token });
+    }
+    secretaryIds.add(secretaryId);
+  }
+  return { memberIds: messageMemberIds(memberIds, group.members, field), secretaryIds: [...secretaryIds] };
+}
+
+export class Chat {
+  private readonly deferredLeadStarts = new Map<string, LeadStart>();
+
+  constructor(
+    readonly store: GroupStore, readonly delivery: DeliveryQueue, readonly pluginId: string, readonly idleWatch?: IdleWatcher,
+    private readonly onSecretaryReply?: (workspaceId: string, message: Message, targetSecretaryId?: string, via?: GroupReplyVia) => Promise<void>,
+    private readonly onGroupMessage?: (workspaceId: string, message: Message) => Promise<void>,
+    private readonly onGroupChanged?: (workspaceId: string) => void,
+    private readonly onTeamPlan?: (workspaceId: string, leadId: string, input: GroupToolInput<'propose_team_plan'>) => Promise<unknown>,
+    private readonly listSecretaries?: (group: ProjectGroup) => Promise<{
+      id: string; name: string; mention: string; primary: boolean; enabled: boolean;
+    }[]>,
+    private readonly liveTurns?: LiveTurnTracker,
+    private readonly fallback?: MemberFallback,
+  ) {}
+  async list({ workspaceId, ...input }: ChatWindowInput & { workspaceId: string }) {
+    const page = await this.store.chatPage(workspaceId, input);
+    const unreportedTurns = this.liveTurns?.noticesFor(workspaceId);
+    return { ...page, ...(unreportedTurns && { unreportedTurns }),
+      sending: page.group.members.filter(m => this.delivery.sending.has(this.delivery.members.key(workspaceId, m.id))).map(m => m.id),
+      steering: page.group.members.filter(m => this.delivery.steering.has(this.delivery.members.key(workspaceId, m.id))).map(m => m.id) };
+  }
+  mentions(value: unknown, { group }: Project): string[] {
+    return messageMemberIds(parseWithSchema(memberIdsSchema.optional(), value, 'mentions'), group.members, 'mentions');
+  }
+  private replyTarget(value: string | undefined, snapshot: Snapshot): Message | undefined {
+    if (value === undefined) return undefined;
+    const target = snapshot.events.find((e): e is Message => e.type === 'message' && e.id === value);
+    if (!target) throw notFound('Referenced message not found.');
+    return target;
+  }
+  async send(input: unknown) {
+    const p = parseWithSchema(chatSendSchema, input, 'chat.send');
+    const { workspaceId } = p;
+    const { message, leadId, target } = await this.store.queue.run(workspaceId, async () => {
+      const snapshot = await this.store.snapshot(workspaceId), eventId = randomUUID();
+      const target = p.quotes ? undefined : this.replyTarget(p.replyTo, snapshot);
+      const { content, preamble, parts, partTargets, ...flags } = composeMessage(p, snapshot.group.members);
+      const attachments = await bindChatImages(this.store.host, groupImageScope(snapshot.root), p.attachments);
+      const mentions = [...new Set([...messageMemberIds(p.mentions, snapshot.group.members, 'mentions'), ...partTargets])];
+      const draft: Message = {
+        type: 'message', seq: 0, id: eventId, ts: '', from: 'user', text: content,
+        mentions,
+        ...(preamble ? { preamble } : {}),
+        ...(parts ? { parts } : {}),
+        ...(target ? { replyTo: target.id } : {}),
+        ...(p.quotes ? { quotes: p.quotes } : {}),
+        ...flags,
+        ...(attachments && { attachments }),
+        rootUserMessageId: eventId,
+      };
+      const intents = route(snapshot.events, snapshot.group, draft).deliveries, { leadMemberId } = snapshot.group;
+      return {
+        message: await this.appendMessage(snapshot, draft, undefined, intents),
+        leadId: intents.some(intent => intent.to === leadMemberId) ? leadMemberId : undefined,
+        target,
+      };
+    });
+    await this.finishUserActivity(workspaceId, message);
+    if (target?.from === SECRETARY_ID) await this.onSecretaryReply?.(workspaceId, message, secretaryAuthor(target)?.id);
+    if (leadId) await this.autoStartLead(workspaceId, { leadId, messageId: message.id });
+    return { messageId: message.id, seq: message.seq };
+  }
+  cancelDeferredLeadStart(workspaceId: string, memberId: string) {
+    if (this.deferredLeadStarts.get(workspaceId)?.leadId === memberId) this.deferredLeadStarts.delete(workspaceId);
+  }
+  resumeDeferredLeadStarts() {
+    for (const [workspaceId, start] of this.deferredLeadStarts) void this.autoStartLead(workspaceId, start, true);
+  }
+  private async autoStartLead(workspaceId: string, start: LeadStart, retry = false) {
+    const { leadId, messageId } = start;
+    const { members, quota, logger } = this.delivery;
+    const pending = this.deferredLeadStarts.get(workspaceId);
+    const clear = () => {
+      if (this.deferredLeadStarts.get(workspaceId) === pending) this.cancelDeferredLeadStart(workspaceId, leadId);
+    };
+    const fail = (error: unknown) => {
+      clear();
+      logger.warn('Could not auto-start the group lead.', { workspaceId, memberId: leadId, error: String(error) });
+    };
+    const busyMember = () => members.isInTui(workspaceId, leadId) || members.isChanging(workspaceId, leadId) || members.isStarting(workspaceId, leadId);
+    if (busyMember()) return clear();
+    try {
+      const existing = await members.find(workspaceId, leadId).catch(() => null);
+      if (existing === null || (existing && existing.status.state !== 'exited' && existing.status.state !== 'error')) return clear();
+      const project = await this.store.project(workspaceId), { group } = project;
+      const lead = group.members.find(member => member.id === leadId);
+      if (group.leadMemberId !== leadId || !lead || lead.disabled === true) return clear();
+      const scope = quota && quotaScopeOf(memberRef(lead), await readCatalog(this.store.home, ['identity', 'harness']), undefined, quota.bucketedTargets());
+      if (retry && !await this.store.inspectEvents(project, log => log.queuedDeliveries.has(deliveryKey(messageId, leadId)))) return clear();
+      if (retry && this.deferredLeadStarts.get(workspaceId) !== start) return;
+      if (busyMember()) return clear();
+      if (quota?.isScopeExhausted(scope)) {
+        this.deferredLeadStarts.set(workspaceId, start);
+        if (lead.fallbackIdentities?.length) void this.delivery.reconcileFallback(workspaceId, leadId, 'start')?.catch(fail);
+        return;
+      }
+      this.cancelDeferredLeadStart(workspaceId, leadId);
+      void members.start({ workspaceId, memberId: leadId }, { announceColdStart: true })
+        .then(() => this.delivery.kick(workspaceId, leadId), fail);
+    } catch (error) {
+      fail(error);
+    }
+  }
+  async finishUserActivity(workspaceId: string, queued?: Message, memberId?: string, activityMemberId = memberId) {
+    await this.idleWatch?.notifyActivity(workspaceId, queued, activityMemberId ? [activityMemberId] : undefined);
+    if (queued || memberId) this.delivery.kick(workspaceId, memberId);
+    if (queued) void this.onGroupMessage?.(workspaceId, queued);
+  }
+  // The caller owns the store queue while this writes the message and delivery intents.
+  async sendAsSecretary(snapshot: GroupHistory, author: SecretaryAuthor, content: string, mentions: string[], eventId: string): Promise<Message> {
+    const existing = snapshot.events.find((event): event is Message => event.type === 'message' && event.id === eventId && !!secretaryAuthor(event));
+    const message = await this.appendMessage(snapshot, existing ?? {
+      type: 'message', seq: 0, id: eventId, ts: '', from: SECRETARY_ID, text: content,
+      mentions: this.mentions(mentions, snapshot), rootUserMessageId: eventId, xSecretary: author,
+    }, existing);
+    if (!existing) void this.onGroupMessage?.(snapshot.workspaceId, message);
+    return message;
+  }
+  async steer(p: Document, author?: SecretaryAuthor) {
+    const workspaceId = id(p.workspaceId), memberId = id(p.memberId), content = text(p.text, 'text');
+    const group = (await this.store.snapshot(workspaceId)).group;
+    const member = group.members.find(m => m.id === memberId);
+    if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+    if (member.disabled === true) throw failedPrecondition('Member is disabled.', { code: 'MEMBER_DISABLED', memberId });
+    const session = await this.delivery.requireSteerSession(workspaceId, memberId);
+    const message = await this.store.queue.run(workspaceId, async () => {
+      const snapshot = await this.store.snapshot(workspaceId);
+      const currentMember = snapshot.group.members.find(m => m.id === memberId);
+      if (!currentMember) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+      if (currentMember.disabled === true) throw failedPrecondition('Member is disabled.', { code: 'MEMBER_DISABLED', memberId });
+      const messageId = randomUUID();
+      const message = await this.store.append(snapshot, {
+        type: 'message', from: author ? SECRETARY_ID : 'user', text: content, mentions: [memberId],
+        ...(author ? { xSecretary: author } : {}), rootUserMessageId: messageId, kind: 'steer',
+      }, messageId) as Message;
+      const delivery = await this.store.append(snapshot, {
+        type: 'delivery', messageId, to: memberId, status: 'unverified', auto: false, reason: 'STEER_SENDING',
+        xSteerSessionId: session.id,
+      }) as Delivery;
+      this.delivery.enqueueSteer(workspaceId, memberId, session, { message, delivery, group: snapshot.group });
+      return message;
+    });
+    await this.idleWatch?.notifyActivity(workspaceId, message);
+    void this.onGroupMessage?.(workspaceId, message);
+    return { messageId: message.id, seq: message.seq };
+  }
+  // Caller holds the store queue while writing the message and its delivery intents.
+  async appendMessage(snapshot: GroupHistory, message: Message, existing?: Message,
+    intents = route(snapshot.events, snapshot.group, message).deliveries): Promise<Message> {
+    const author = secretaryAuthor(message);
+    const saved = existing ?? await this.store.append(snapshot, {
+      type: 'message', from: message.from, text: message.text, mentions: message.mentions,
+      ...(message.cc?.length ? { cc: message.cc } : {}),
+      ...(message.replyTo ? { replyTo: message.replyTo } : {}),
+      ...(message.preamble ? { preamble: message.preamble } : {}),
+      ...(message.parts?.length ? { parts: message.parts } : {}),
+      ...(message.quotes?.length ? { quotes: message.quotes } : {}),
+      ...(message.xQuoteOnly ? { xQuoteOnly: message.xQuoteOnly } : {}),
+      ...(message.attachments?.length && { attachments: message.attachments }),
+      ...(message.xAttachmentOnly && { xAttachmentOnly: true }),
+      rootUserMessageId: message.rootUserMessageId,
+      ...(message.handledMessageId ? { handledMessageId: message.handledMessageId } : {}),
+      ...(author ? { xSecretary: author } : {}),
+      ...(message.xSecretaryMentions?.length ? { xSecretaryMentions: message.xSecretaryMentions } : {}),
+      ...(message.xSecretaryCc?.length ? { xSecretaryCc: message.xSecretaryCc } : {}),
+      ...(message.xTask ? { xTask: message.xTask } : {}),
+      ...(message.xAuthorSnapshot && { xAuthorSnapshot: message.xAuthorSnapshot }),
+    }, message.id) as Message;
+    for (const intent of intents) await this.store.append(snapshot, intent);
+    return saved;
+  }
+  private memberCaller(c: RpcCallContext | undefined) {
+    if (c?.callerKind !== 'member' || c.member?.ownerPluginId !== this.pluginId || c.member.scope === 'secretary')
+      throw forbidden('Only an authenticated member connection can use group tools.');
+    return c.member;
+  }
+  async member(c: RpcCallContext | undefined) {
+    const { workspaceId, memberId } = this.memberCaller(c);
+    const snapshot = await this.store.snapshot(workspaceId);
+    const member = snapshot.group.members.find(m => m.id === memberId);
+    if (!member) throw forbidden('This member has been removed.');
+    if (member.disabled === true) throw forbidden('This member has been disabled.');
+    return { snapshot, memberId };
+  }
+  async tool(name: unknown, args: unknown, c: RpcCallContext | undefined): Promise<unknown> {
+    const { name: tool, input } = parseGroupTool(name, args);
+    if (tool === 'list_members') return this.listMembers(c);
+    if (tool === 'list_services' || tool === 'manage_service' || tool === 'manage_port') {
+      const { snapshot: { workspaceId } } = await this.member(c);
+      const services = this.delivery.members.workspaceServices;
+      if (tool === 'list_services') return services.list(workspaceId);
+      if (tool === 'manage_service') return services.manageService(workspaceId, input);
+      return services.managePort(workspaceId, input);
+    }
+    if (tool === 'read_member_context' || tool === 'search_member_context') {
+      const { snapshot: { workspaceId, group }, memberId } = await this.member(c);
+      const own = memberId !== group.leadMemberId;
+      if (own && input.memberId && input.memberId !== memberId) throw forbidden('Members can only read their own session context.');
+      const scope = { workspaceId, ...(own ? { memberId } : {}) };
+      return tool === 'read_member_context' ? callEchoesReadMemberContext(this.store.host, { ...input, ...scope }, this.store.home)
+        : callEchoesSearchWorkspace(this.store.host, { ...input, ...scope }, this.store.home);
+    }
+    if (tool === 'add_member') return this.addMember(input, c);
+    if (tool === 'configure_group') return this.configureGroup(input, c);
+    if (tool === 'configure_member') return this.configureMember(input, c);
+    if (tool === 'propose_team_plan') {
+      const { snapshot: { workspaceId }, memberId } = await this.lead(c);
+      if (!this.onTeamPlan) throw failedPrecondition('Bind an enabled secretary before proposing a team.', { code: 'SECRETARY_NOT_BOUND' });
+      return this.onTeamPlan(workspaceId, memberId, input);
+    }
+    if (tool === 'start_member') return this.startMember(input, c);
+    if (tool === 'fallback_member') {
+      const { snapshot: { workspaceId }, memberId } = await this.lead(c);
+      return this.fallback?.act({ workspaceId, memberId: input.memberId, identityId: input.identityId }, input.action,
+        group => this.requireLeadConfiguration(group, memberId));
+    }
+    if (tool === 'stop_member') return this.stopMember(input, c);
+    if (tool === 'set_idle_watch_lanes') return this.setIdleWatchLanes(input, c);
+    if (tool === 'interrupt_member' || tool === 'restart_member') {
+      const { snapshot: { workspaceId }, memberId } = await this.lead(c);
+      const target = { workspaceId, ...input };
+      return tool === 'interrupt_member' ? this.delivery.members.interrupt(target, memberId) : this.restart(target, memberId);
+    }
+    if (tool === 'list_docs' || tool === 'read_doc') {
+      const { snapshot: { root, group } } = await this.member(c);
+      return tool === 'list_docs' ? listDocs(root, group) : readDoc(root, group, input.name);
+    }
+    const caller = this.memberCaller(c), { workspaceId } = caller;
+    if (tool === 'write_doc') {
+      const { doc, memberId } = await this.store.queue.run(workspaceId, async () => {
+        const { snapshot, memberId } = await this.member(c);
+        const doc = await writeDoc(snapshot.root, snapshot.group, memberId, input);
+        return { doc, memberId };
+      });
+      await this.idleWatch?.notifyActivity(workspaceId, undefined, [memberId]);
+      this.store.changed(workspaceId, { docsChanged: true });
+      return doc;
+    }
+    if (tool === 'get_progress') {
+      const { snapshot } = await this.member(c);
+      return readProgress(snapshot.root);
+    }
+    if (tool === 'update_progress') {
+      if (input.clear === true) {
+        const { memberId, cleared } = await this.store.queue.run(workspaceId, async () => {
+          const { snapshot, memberId } = await this.member(c);
+          return { memberId, ...(await clearProgress(snapshot.root)) };
+        });
+        if (cleared) {
+          await this.idleWatch?.notifyActivity(workspaceId, undefined, [memberId]);
+          this.store.changed(workspaceId, { progressChanged: true });
+        }
+        return { progress: null, cleared };
+      }
+      const { clear: _ignoredClear, ...patch } = input;
+      const { memberId, progress } = await this.store.queue.run(workspaceId, async () => {
+        const { snapshot, memberId } = await this.member(c);
+        const progress = await writeProgressPatch(snapshot.root, patch, memberId);
+        return { memberId, progress };
+      });
+      if (progress.status === 'completed') await this.idleWatch?.finishCompletedGroup(workspaceId);
+      await this.idleWatch?.notifyActivity(workspaceId, undefined, [memberId]);
+      this.store.changed(workspaceId, { progressChanged: true });
+      return { progress };
+    }
+    let event: GroupEvent | undefined;
+    let secretaryReplies: Map<string, GroupReplyVia> | undefined;
+    let confirmedMember: string | undefined;
+    const result = await this.store.queue.run(workspaceId, async () => {
+      const { snapshot, memberId } = await this.member(c);
+      if (tool === 'send_message') {
+        const message = await this.memberMessage(snapshot, memberId, caller.recordId, input);
+        this.liveTurns?.markReported(caller);
+        event = message;
+        secretaryReplies = new Map((message.xSecretaryMentions ?? []).map(id => [id, 'mention']));
+        const handled = snapshot.events.find(row => row.id === message.handledMessageId);
+        const replied = message.replyTo
+          ? snapshot.events.find(row => row.type === 'message' && row.id === message.replyTo)
+          : undefined;
+        const mayReplyToHandled = !message.mentions.length && !message.xSecretaryCc?.length &&
+          (input.handledMessageId !== undefined || (!secretaryReplies.size && !message.cc?.length));
+        const original = replied ?? (mayReplyToHandled ? handled : undefined);
+        const author = original && secretaryAuthor(original);
+        if (author) {
+          const id = author.id ?? snapshot.group.secretaryId;
+          if (id && hasGroupSecretary(snapshot.group, id) && !secretaryReplies.has(id)) secretaryReplies.set(id, 'reply');
+        }
+        return { messageId: message.id, seq: message.seq };
+      }
+      if (tool === 'ack_message') {
+        const { messageId } = input;
+        if (!snapshot.events.some(e => e.type === 'message' && e.id === messageId)) throw notFound('Message not found.');
+        const sessionId = this.activeMemberSession(snapshot, memberId, caller.recordId);
+        if (await this.confirmUnverified(snapshot, messageId, memberId, sessionId) || sessionId) confirmedMember = memberId;
+        if (!snapshot.events.some(e => e.type === 'ack' && e.messageId === messageId && e.from === memberId))
+          event = await this.store.append(snapshot, { type: 'ack', from: memberId, messageId });
+        return { ok: true };
+      }
+      const beforeCursor = snapshot.cursors[memberId] ?? 0;
+      const window = readWindow(snapshot.events, beforeCursor, input.ackSeq);
+      const result = { messages: window.messages, endSeq: window.endSeq };
+      if (input.ackSeq === undefined) return result;
+      const sessionId = this.delivery.members.currentSessionId(workspaceId, memberId, caller.recordId);
+      const messages = new Map(snapshot.events.filter((row): row is Message => row.type === 'message').map(row => [row.id, row]));
+      const allDeliveries = [...deliveries(snapshot.events).values()];
+      const mustDispatch = (d: Delivery, message: Message) =>
+        d.status === 'queued' && (mustDeliverBehindCursor(d.reason) || Boolean(message.attachments?.length));
+      let firstBlockedSeq = Infinity;
+      for (const d of allDeliveries) {
+        const message = messages.get(d.messageId);
+        if (d.to === memberId && message && message.seq > beforeCursor && mustDispatch(d, message))
+          firstBlockedSeq = Math.min(firstBlockedSeq, message.seq);
+      }
+      const steerReceipts: Delivery[] = [];
+      for (const d of allDeliveries) {
+        const message = messages.get(d.messageId);
+        if (d.to !== memberId || !message) continue;
+        if (d.xSteerSessionId) {
+          if (d.status === 'unverified' && d.reason !== 'STEER_SENDING' && d.xSteerSessionId === sessionId
+            && message.seq > beforeCursor && message.seq <= window.cursor) steerReceipts.push(d);
+          continue;
+        }
+        if (message.seq <= beforeCursor || message.seq > window.cursor) continue;
+        if (d.status !== 'queued' && d.status !== 'unverified') continue;
+        if (mustDispatch(d, message)) continue;
+        if (d.status === 'unverified' && (d.reason === 'SENDING' || d.reason === 'STEER_SENDING')) continue;
+        await this.store.append(snapshot, {
+          type: 'delivery', messageId: d.messageId, to: memberId, auto: d.auto, status: 'delivered',
+          reason: message.seq > firstBlockedSeq ? 'MEMBER_CONFIRMED' : 'READ_ACKNOWLEDGED',
+        });
+      }
+      if (sessionId && steerReceipts.length) {
+        this.delivery.members.clearSoftDeliveryError(workspaceId, memberId, sessionId);
+        await this.delivery.confirmSteerReceipts(snapshot, memberId, steerReceipts, 'MEMBER_CONFIRMED');
+        confirmedMember = memberId;
+      }
+      await this.delivery.advanceCursorSafely(snapshot, memberId, window.cursor);
+      return result;
+    });
+    if (confirmedMember) this.delivery.kick(workspaceId, confirmedMember);
+    if (event?.type === 'message' || event?.type === 'ack') await this.idleWatch?.notifyActivity(workspaceId, event);
+    if (tool === 'send_message') {
+      this.delivery.kick(workspaceId);
+      if (event?.type === 'message') {
+        void this.onGroupMessage?.(workspaceId, event);
+        for (const [id, via] of secretaryReplies ?? []) await this.onSecretaryReply?.(workspaceId, event, id, via);
+      }
+    }
+    return result;
+  }
+  private async lead(c: RpcCallContext | undefined) {
+    const context = await this.member(c);
+    if (context.memberId !== context.snapshot.group.leadMemberId) throw forbidden('Only the group lead can manage members.');
+    return context;
+  }
+  private requireLeadConfiguration(group: ProjectGroup, leadId: string) {
+    if (group.leadMemberId !== leadId) throw forbidden('Only the group lead can configure this group.');
+    requireLeadFullControl(group);
+  }
+
+  private async configureGroup({ patrol, idleWatch, sessionRotation, ...patch }: GroupToolInput<'configure_group'>, c: RpcCallContext | undefined) {
+    const { snapshot: { workspaceId }, memberId } = await this.lead(c);
+    const reclaimServices = patch.lifecycle === 'paused' || patch.lifecycle === 'completed'
+      ? () => this.delivery.members.workspaceServices.reclaim(workspaceId)
+      : undefined;
+    const { group, idleActivityMembers } = await this.store.updateGroup(workspaceId, current => {
+      this.requireLeadConfiguration(current, memberId);
+      const next = { ...current, ...patch };
+      if (patrol) {
+        const { memberId: targetId, ...settings } = patrol;
+        if (targetId != null && !enabledMembers(current).some(member => member.id === targetId))
+          throw invalidArgument('Patrol member must be an enabled group member.', { memberId: targetId });
+        next.patrol = { ...current.patrol, ...settings };
+        if (targetId !== undefined) next.patrol.memberId = targetId ?? undefined;
+      }
+      if (idleWatch) {
+        if (idleWatch.lanes) validateLaneMembers(current, idleWatch.lanes);
+        next.idleWatch = { ...current.idleWatch, ...idleWatch };
+      }
+      if (sessionRotation) next.sessionRotation = { ...current.sessionRotation, ...sessionRotation };
+      return next;
+    }, undefined, {
+      ...(patch.lifecycle === 'active' && { resumeProgressBy: memberId }),
+      beforeWrite: patch.sharedTools === undefined ? undefined : async catalog => validateMemberResources(catalog, { tools: patch.sharedTools }),
+      reclaimServices,
+    });
+    await reclaimServices?.();
+    await this.idleWatch?.notifyActivity(workspaceId, undefined, idleActivityMembers);
+    this.onGroupChanged?.(workspaceId);
+    if (patch.lifecycle === 'active') this.delivery.kick(workspaceId);
+    return { workspaceId, group };
+  }
+
+  private async configureMember({ memberId, remove, instructions, ...patch }: GroupToolInput<'configure_member'>, c: RpcCallContext | undefined) {
+    const { snapshot: { workspaceId, group }, memberId: leadId } = await this.lead(c);
+    requireLeadFullControl(group);
+    if (remove && patch.disabled) throw invalidArgument('remove and disabled are mutually exclusive.');
+    if (!remove) {
+      return this.updateMember(workspaceId, memberId, { ...patch, ...(instructions !== undefined && { instructions: instructions ?? undefined }) }, leadId);
+    }
+    if (memberId === leadId) throw invalidArgument('The group lead cannot remove itself.');
+    if (!group.members.some(member => member.id === memberId)) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+    const { stopped } = await this.delivery.stop({ workspaceId, memberId }, { removeBy: leadId });
+    await this.idleWatch?.notifyActivity(workspaceId, undefined, [memberId]);
+    this.onGroupChanged?.(workspaceId);
+    return { memberId, stopped, removed: true };
+  }
+
+  private async setIdleWatchLanes({ mode, lanes }: GroupToolInput<'set_idle_watch_lanes'>, c: RpcCallContext | undefined) {
+    const { snapshot: { workspaceId }, memberId } = await this.lead(c);
+    const { group, idleActivity, idleActivityMembers } = await this.store.updateGroup(workspaceId, current => {
+      if (current.leadMemberId !== memberId) throw forbidden('Only the group lead can configure idle-watch lanes.');
+      validateLaneMembers(current, lanes);
+      const idleWatch = { ...current.idleWatch };
+      if (mode !== undefined) idleWatch.mode = mode;
+      if (lanes.length) idleWatch.lanes = lanes;
+      else delete idleWatch.lanes;
+      return { ...current, idleWatch };
+    });
+    if (idleActivity) await this.idleWatch?.notifyActivity(workspaceId, undefined, idleActivityMembers);
+    return { idleWatch: group.idleWatch };
+  }
+
+  private async listMembers(c: RpcCallContext | undefined) {
+    const { snapshot, memberId } = await this.member(c);
+    const hasFallbacks = snapshot.group.fallback || snapshot.group.members.some(member => member.fallbackIdentities?.length || member.fallbackOrigin);
+    const [{ workspace }, statuses, worktrees, generations, secretaries, catalog] = await Promise.all([
+      this.store.location(snapshot.workspaceId),
+      (hasFallbacks ? this.delivery.members.status({ workspaceId: snapshot.workspaceId }) : this.delivery.members.liveStatuses(snapshot)).catch(() =>
+        snapshot.group.members.map(m => ({ memberId: m.id, sessionId: undefined, recordId: undefined, warnings: [],
+          status: { state: 'unknown' as const, reason: '无法获取实时状态' } }))),
+      this.delivery.members.loadMemberWorktrees(snapshot.workspaceId, snapshot.root),
+      Promise.all(snapshot.group.members.map(m => this.delivery.members.ownedRecords(snapshot.root, m.id).catch(() => undefined))),
+      this.listSecretaries?.(snapshot.group) ?? [],
+      snapshot.group.members.some(member => (member.overrideName?.trim() || member.name).includes('{identity}'))
+        ? readCatalog(this.store.home, ['identity', 'harness']) : undefined,
+    ]);
+    const byId = new Map(statuses.map(s => [s.memberId, s]));
+    const { active: _active, ...idleWatch } = idleSettings(snapshot.group);
+    return {
+      leadMemberId: snapshot.group.leadMemberId,
+      allowNonLeadSecretaryContact: snapshot.group.allowNonLeadSecretaryContact === true,
+      secretaries: canContactSecretary(snapshot.group, memberId) ? secretaries
+        : secretaries.map(({ mention: _mention, ...secretary }) => ({ ...secretary, contactAllowed: false })),
+      idleWatch,
+      workspaceRoot: snapshot.root,
+      repos: workspace.repos,
+      ...(worktrees === null ? { worktreesError: '暂时无法读取挂载 worktree' } : {}),
+      members: snapshot.group.members.map((m, index) => {
+        const live = byId.get(m.id);
+        const state = live?.status.state ?? 'stopped';
+        const history = generations[index];
+        const currentIndex = history?.records.findIndex(record => record.id === (live?.recordId ?? history.current)) ?? -1;
+        const predecessorRecordId = history && (live?.recordId && currentIndex === -1
+          ? history.records.find(record => record.id === history.current)?.id ?? history.records.at(-1)?.id
+          : history.records[currentIndex - 1]?.id);
+        return {
+          id: m.id, name: memberDisplayName(m, resolveMemberIdentityName(m, catalog?.resources ?? [])), role: m.role,
+          disabled: m.disabled === true,
+          ...(m.identity ? { identity: m.identity } : { harness: m.harness }),
+          cwd: m.cwd ?? '.',
+          worktrees: worktrees === null ? null : worktrees[m.id] ?? [],
+          state,
+          active: state === 'starting' || state === 'idle' || state === 'running',
+          ...(live && 'fallback' in live && live.fallback ? { fallback: live.fallback } : {}),
+          ...(predecessorRecordId ? { predecessorRecordId } : {}),
+          ...(live?.status.reason ? { reason: live.status.reason } : {}),
+          queued: pendingBatch(snapshot.events, m.id, snapshot.cursors[m.id] ?? 0).pending.length,
+        };
+      }),
+    };
+  }
+  private async addMember(input: GroupToolInput<'add_member'>, c: RpcCallContext | undefined) {
+    const { snapshot: { workspaceId }, memberId: leadId } = await this.lead(c);
+    return this.addMemberInternal(workspaceId, input, current => {
+      if (current.leadMemberId !== leadId) throw forbidden('Only the group lead can manage members.');
+    });
+  }
+
+  async addMemberInternal(workspaceId: string, input: TeamPlanMemberSpec, authorize: (group: ProjectGroup) => void) {
+    const { id: newId, name, identity, harness, role, cwd, instructions, tools, worktrees = [] } = input;
+    const newMember: GroupMember = { id: newId, name, identity, harness, role, cwd, instructions, tools };
+    const createdWorktrees: { repoId: string; branch: string; path: string }[] = [];
+    const { group } = await this.store.updateGroup(workspaceId, current => {
+      authorize(current);
+      if (current.members.some(m => m.id === newId)) throw alreadyExists('Member ID already exists.');
+      return { ...current, members: [...current.members, newMember] };
+    }, undefined, {
+      beforeWrite: async catalog => {
+        validateMemberResources(catalog, newMember);
+        if (!worktrees.length) return;
+        const { root, workspace } = await this.store.location(workspaceId);
+        validateWorktreeRepos(workspace.repos, worktrees);
+        const mounted = await listWorkspaceWorktrees(this.store.host, { workspaceId, root });
+        for (const { repoId, branch, from } of worktrees) {
+          try {
+            const existing = mounted.find(tree => tree.memberId === newId && tree.repoId === repoId);
+            if (existing) {
+              if (existing.branch !== branch) throw failedPrecondition(`工作树已挂载其他分支「${existing.branch}」。`);
+              createdWorktrees.push({ repoId, branch, path: existing.path });
+              continue;
+            }
+            const repo = workspace.repos.find(row => row.id === repoId)!;
+            const { path } = await createWorkspaceWorktree(this.store.host, {
+              workspaceId, root, repo, memberId: newId, branch, from,
+            });
+            createdWorktrees.push({ repoId, branch, path });
+            this.delivery.members.invalidateWorktrees(workspaceId);
+          } catch (error) {
+            const kept = createdWorktrees.map(tree => tree.repoId).join('、');
+            const reason = error instanceof Error ? error.message : String(error);
+            const message = `仓库「${repoId}」分支「${branch}」：${reason}${kept ? `（已保留工作树：${kept}）` : ''}`;
+            throw isVortexError(error) ? new VortexError(error.code, message, error.details) : new Error(message, { cause: error });
+          }
+        }
+      },
+    });
+    await this.idleWatch?.notifyActivity(workspaceId, undefined, [newId]);
+    this.onGroupChanged?.(workspaceId);
+    let started: { id: string; status: unknown } | undefined;
+    if (input.start !== false) {
+      const opened = await this.delivery.members.start({ workspaceId, memberId: newId });
+      this.delivery.kick(workspaceId);
+      started = { id: opened.id, status: opened.status };
+    }
+    return { member: group.members.find(m => m.id === newId)!, worktrees: createdWorktrees, started: Boolean(started), ...(started ? { session: started } : {}) };
+  }
+  private async updateMember(workspaceId: string, memberId: string, patch: MemberPatch, leadId?: string) {
+    const result = await this.store.updateGroup(
+      workspaceId,
+      current => {
+        if (leadId !== undefined) this.requireLeadConfiguration(current, leadId);
+        const target = current.members.find(m => m.id === memberId);
+        if (!target) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+        if (patch.disabled && memberId === current.leadMemberId) {
+          throw invalidArgument('The group lead cannot be disabled.');
+        }
+        return {
+          ...current,
+          members: current.members.map(m => m.id === memberId ? { ...m, ...patch } : m),
+        };
+      },
+      patch.disabled !== true ? undefined : async ({ snapshot, newlyDisabled }) => {
+        if (newlyDisabled.includes(memberId)) {
+          await this.delivery.failQueuedForMember(snapshot, memberId, 'MEMBER_DISABLED');
+        }
+      },
+      leadId !== undefined && (patch.disabled === false || patch.tools !== undefined) ? {
+        beforeWrite: async (catalog, group) => validateMemberResources(catalog, group.members.find(m => m.id === memberId)!),
+      } : undefined,
+    );
+    const stopped = patch.disabled === true && (await this.delivery.stop({ workspaceId, memberId }, { disabledOrRemovedOnly: true })).stopped;
+    if (result.idleActivity) await this.idleWatch?.notifyActivity(workspaceId, undefined, result.idleActivityMembers);
+    this.onGroupChanged?.(workspaceId);
+    return { member: result.group.members.find(m => m.id === memberId)!, stopped };
+  }
+
+  async setMemberDisabled(workspaceId: string, memberId: string, disabled: boolean) {
+    const { stopped } = await this.updateMember(workspaceId, memberId, { disabled });
+    return { memberId, disabled, stopped };
+  }
+  private async startMember(input: GroupToolInput<'start_member'>, c: RpcCallContext | undefined) {
+    const { snapshot, memberId: leadId } = await this.lead(c);
+    const targetId = input.memberId;
+    const target = snapshot.group.members.find(m => m.id === targetId);
+    if (!target) throw notFound('Member not found.');
+    if (target.disabled === true) {
+      if (input.enable !== true) {
+        throw failedPrecondition('Member is disabled. Pass enable: true to re-enable and start.', { code: 'MEMBER_DISABLED', memberId: targetId });
+      }
+      await this.updateMember(snapshot.workspaceId, targetId, { disabled: false }, leadId);
+    }
+    await this.idleWatch?.notifyActivity(snapshot.workspaceId, undefined, [targetId]);
+    const opened = await this.delivery.members.start({ workspaceId: snapshot.workspaceId, memberId: targetId });
+    this.delivery.kick(snapshot.workspaceId);
+    return { memberId: targetId, sessionId: opened.id, status: opened.status, ...(target.disabled === true ? { enabled: true } : {}) };
+  }
+  private async stopMember(input: GroupToolInput<'stop_member'>, c: RpcCallContext | undefined) {
+    const { snapshot, memberId: leadId } = await this.lead(c);
+    const targetId = input.memberId;
+    if (input.remove === true && input.disable === true) throw invalidArgument('remove and disable are mutually exclusive.');
+    if (targetId === snapshot.group.leadMemberId) {
+      throw invalidArgument(input.disable === true ? 'The group lead cannot be disabled.' : 'The group lead cannot stop or remove itself.');
+    }
+    if (!snapshot.group.members.some(m => m.id === targetId)) throw notFound('Member not found.');
+    if (input.disable === true) {
+      await this.updateMember(snapshot.workspaceId, targetId, { disabled: true }, leadId);
+      return { memberId: targetId, stopped: true, disabled: true, removed: false };
+    }
+    await this.delivery.stop({ workspaceId: snapshot.workspaceId, memberId: targetId }, input.remove === true ? { removeBy: leadId } : undefined);
+    await this.idleWatch?.notifyActivity(snapshot.workspaceId, undefined, [targetId]);
+    if (input.remove === true) this.onGroupChanged?.(snapshot.workspaceId);
+    return { memberId: targetId, stopped: true, removed: input.remove === true };
+  }
+  async restart(input: MemberRestartInput, requesterId?: string) {
+    const { handoff, ...result } = await this.delivery.members.restart(input, requesterId);
+    if (handoff) void this.onGroupMessage?.(input.workspaceId, handoff);
+    await this.idleWatch?.notifyActivity(input.workspaceId, undefined, [input.memberId]);
+    this.delivery.kick(input.workspaceId, input.memberId);
+    return result;
+  }
+  private activeMemberSession(snapshot: Snapshot, memberId: string, recordId: string) {
+    const { workspaceId } = snapshot, { members } = this.delivery;
+    const sessionId = members.currentSessionId(workspaceId, memberId, recordId);
+    if (sessionId) members.clearSoftDeliveryError(workspaceId, memberId, sessionId, true);
+    return sessionId;
+  }
+
+  private async confirmUnverified(snapshot: Snapshot, messageId: string, memberId: string, sessionId?: string) {
+    const previous = deliveries(snapshot.events).get(pair(messageId, memberId));
+    if (previous?.status !== 'unverified') return;
+    if (previous.xSteerSessionId) {
+      if (previous.xSteerSessionId !== sessionId) return;
+      await this.delivery.confirmSteerReceipts(snapshot, memberId, [previous], 'MEMBER_CONFIRMED');
+      return true;
+    }
+    await this.store.append(snapshot, {
+      type: 'delivery', messageId, to: memberId, auto: previous.auto, status: 'delivered', reason: 'MEMBER_CONFIRMED',
+    });
+    return true;
+  }
+  private async memberMessage(snapshot: Snapshot, from: string, recordId: string, p: GroupToolInput<'send_message'>) {
+    const { group } = snapshot;
+    const mentionTargets = parseGroupTargets(p.mentions, group, 'mentions', from);
+    const ccTargets = parseGroupTargets(p.cc, group, 'cc', from);
+    const { content, preamble, parts, partTargets } = composeMessage(p, snapshot.group.members);
+    const explicitHandled = p.handledMessageId !== undefined;
+    const patrol = patrolSettings(snapshot.group);
+    const handled = !explicitHandled
+      ? (lastHandled(snapshot.events, from) ?? (patrol.enabled && patrol.targetId === from ? lastValidRoot(snapshot.events) : undefined))
+      : snapshot.events.find((e): e is Message => e.type === 'message' && e.id === p.handledMessageId);
+    if (!handled || !snapshot.events.some(e => isValidRoot(e, handled.rootUserMessageId)))
+      throw invalidArgument('A handled user message or idle reminder is required.');
+    const target = this.replyTarget(p.replyTo, snapshot);
+    const { memberIds, secretaryIds } = mentionTargets;
+    const mentions = [...new Set([...memberIds, ...partTargets])];
+    const deliveredSet = new Set(mentions);
+    if (target && !secretaryAuthor(target) && target.from !== from && snapshot.group.members.some(m => m.id === target.from && m.disabled !== true)) {
+      deliveredSet.add(target.from);
+    }
+    const cc = ccTargets.memberIds.filter(memberId => memberId !== from && !deliveredSet.has(memberId));
+    const secretaryCc = ccTargets.secretaryIds.filter(id => !secretaryIds.includes(id));
+    const member = snapshot.group.members.find(row => row.id === from)!;
+    const binding = await this.delivery.members.authorBinding(snapshot, from, recordId);
+    const identityName = (member.overrideName?.trim() || member.name).includes('{identity}')
+      ? resolveMemberIdentityName(binding ? { identity: binding.identity, harness: binding.harnessId } : member,
+        (await readCatalog(this.store.home, ['identity', 'harness'])).resources) : undefined;
+    const sessionId = this.activeMemberSession(snapshot, from, recordId);
+    if (explicitHandled) await this.confirmUnverified(snapshot, handled.id, from, sessionId);
+    else if (sessionId) await this.delivery.advanceUnverifiedSteerCursor(snapshot, from, sessionId);
+    return this.appendMessage(snapshot, {
+      type: 'message', id: randomUUID(), seq: 0, ts: '', from, text: content, mentions,
+      xAuthorSnapshot: { name: memberDisplayName(member, identityName), ...binding },
+      ...(secretaryIds.length ? { xSecretaryMentions: secretaryIds } : {}),
+      ...(secretaryCc.length ? { xSecretaryCc: secretaryCc } : {}),
+      ...(cc.length ? { cc } : {}),
+      ...(target ? { replyTo: target.id } : {}),
+      ...(preamble ? { preamble } : {}),
+      ...(parts ? { parts } : {}),
+      rootUserMessageId: handled.rootUserMessageId, handledMessageId: handled.id,
+    });
+  }
+  async resend(p: Document) {
+    const workspaceId = id(p.workspaceId), to = id(p.to), messageId = text(p.messageId, 'messageId');
+    const result = await this.store.queue.run(workspaceId, async () => {
+      const snapshot = await this.store.snapshot(workspaceId), previous = deliveries(snapshot.events).get(pair(messageId, to));
+      const message = snapshot.events.find(row => row.type === 'message' && row.id === messageId);
+      const retryable = previous?.status === 'failed' && message?.kind !== 'steer' && !isIdleReminderCancelled(previous.reason)
+        && !['MEMBER_DISABLED', 'STEER_TURN_ENDED', 'STEER_UNSUPPORTED'].includes(previous.reason ?? '');
+      if (!message || !previous || (previous.status !== 'unverified' && !retryable))
+        throw invalidArgument('This delivery cannot be resent.');
+      const target = snapshot.group.members.find(m => m.id === to);
+      if (!target) throw notFound('Member not found.');
+      if (target.disabled === true) throw failedPrecondition('Member is disabled.', { code: 'MEMBER_DISABLED', memberId: to });
+      const uncertain = previous.status === 'unverified' || previous.xTurnId
+        || previous.reason === 'Turn interrupted.' || previous.reason?.endsWith(': 无法确认送达');
+      if (uncertain && p.confirmUncertain !== true)
+        throw failedPrecondition('该消息可能已送达。请确认重复执行风险后再发送。', { code: 'RESEND_CONFIRMATION_REQUIRED' });
+      const { quota, members } = this.delivery;
+      if (quota) {
+        const [catalog, session] = await Promise.all([readCatalog(this.store.home, ['identity', 'harness', 'gateway']),
+          members.find(workspaceId, to, undefined, snapshot.root).catch(() => undefined)]);
+        if (quota.isScopeExhausted(quotaScopeOf(memberRef(target), catalog, session, quota.bucketedTargets())))
+          throw failedPrecondition('该成员当前额度已耗尽，请更换身份或等待额度恢复后再重试。', { code: 'QUOTA_EXHAUSTED' });
+      }
+      const key = members.key(workspaceId, to);
+      if (this.delivery.sending.has(key) || this.delivery.steering.has(key)) throw busy('Delivery is still in progress.');
+      await this.store.append(snapshot, { type: 'delivery', messageId, to, auto: previous.auto, status: 'queued', reason: 'USER_REQUESTED_RESEND' });
+      return { queued: true };
+    });
+    await this.idleWatch?.notifyActivity(workspaceId, undefined, [to]);
+    this.delivery.kick(workspaceId); return result;
+  }
+}

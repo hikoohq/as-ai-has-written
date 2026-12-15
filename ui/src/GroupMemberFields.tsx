@@ -1,0 +1,899 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  AiContextIndicator,
+  Button,
+  ConfigSectionCard,
+  ConfirmDialog,
+  deepEqualSlice,
+  Field,
+  LightDialog,
+  Notice,
+  StatusBadge,
+  useUiLocale,
+} from "@hikoo-core/ai-weaver-ui/react";
+import { AvatarPickerField } from "./AvatarPickerField.js";
+import { EffectiveToolsSection } from "./EffectiveToolsSection.js";
+import { t } from "./i18n.js";
+import { IdentityEffectiveSummary } from "./IdentityEffectiveSummary.js";
+import { MemberFallbackChainField } from "./MemberFallbackChainField.js";
+import type { MarketIdentityHint } from "./market-identity-replace.js";
+import {
+  findMemberIndexByKeyOrId,
+  memberDraftContentSignature,
+  normalizeFallbackIdentities,
+  reconcileMemberModalEdit,
+  resolvePrimaryIdentityId,
+} from "./member-fallback.js";
+import {
+  AvatarBadge,
+  EmptyEngineScanBar,
+  IdentitySelect,
+  makeEmptyScanAction,
+  toIdentityOptions,
+  useWrittenIdentityContext,
+} from "./v21-widgets.js";
+import { ErrorNotice, formatWrittenError } from "./written-errors.js";
+
+export function LeadDispatchOnlySwitch({ id, checked, onChange }: { id: string; checked: boolean; onChange: (next: boolean) => void }) {
+  return (
+    <label className={`written-lead-control-tile${checked ? " is-on" : ""}`} data-lead-dispatch-only={checked ? "true" : "false"}>
+      <span className="wsc-perm-switch">
+        <input id={id} type="checkbox" role="switch" className="wsc-perm-switch-input" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+        <span className="wsc-perm-switch-track" aria-hidden="true"><span className="wsc-perm-switch-thumb" /></span>
+      </span>
+      <span className="written-lead-control-copy">
+        <span className="written-lead-control-title">{t("written.groups.leadDispatchOnly.title", "负责人仅调度验收（不直接执行）")}</span>
+        <span className="written-lead-control-sub">{t("written.groups.leadDispatchOnly.sub", "开启后，负责人专注任务拆解、@ 成员派发与成果验收，不亲自修改代码；单人组自动不生效，修改后下次启动或换代生效。")}</span>
+      </span>
+    </label>
+  );
+}
+import {
+  Icon,
+  memberDisplayName,
+  type AdapterCapabilitiesMap,
+  type GroupMember,
+  type IdentityOption,
+  type MemberFallbackOrigin,
+  type ToolCatalog,
+  type ToolSelection,
+} from "./types.js";
+
+export interface MemberDraft {
+  key: string;
+  id: string;
+  name: string;
+  overrideName?: string;
+  overrideAvatar?: string;
+  identityRef: string;
+  fallbackIdentities: string[];
+  fallbackIdentityHints?: Record<string, MarketIdentityHint>;
+  fallbackOrigin?: MemberFallbackOrigin;
+  role: string;
+  instructions: string;
+  tools: ToolSelection[];
+  cwd: string;
+  disabled?: boolean;
+}
+
+let nextMemberKey = 1;
+
+export function encodeIdentityRef(ref?: { identity?: string; harness?: string }): string {
+  if (ref?.identity) return `identity:${ref.identity}`;
+  if (ref?.harness) return `harness:${ref.harness}`;
+  return "";
+}
+
+export function decodeIdentityRef(value: string): { identity?: string; harness?: string } {
+  if (value.startsWith("identity:")) return { identity: value.slice("identity:".length) };
+  if (value.startsWith("harness:")) return { harness: value.slice("harness:".length) };
+  return {};
+}
+
+export function makeMemberDraft(
+  seed?: Partial<GroupMember>,
+  fallbackRef = "",
+  identities?: readonly IdentityOption[],
+): MemberDraft {
+  const ref = encodeIdentityRef({ identity: seed?.identity, harness: seed?.harness }) || fallbackRef;
+  const matchedIdentity = identities?.find((item) => encodeIdentityRef(item.ref) === ref);
+  const idName = matchedIdentity?.name.trim() ?? "";
+  const seedOverride = seed?.overrideName?.trim() ?? "";
+  const seedName = seed?.name?.trim() ?? "";
+  const initialOverride =
+    seedOverride || (seedName && (!idName || seedName !== idName) ? seedName : "");
+
+  return {
+    key: `member-${nextMemberKey++}`,
+    id: seed?.id ?? "",
+    name: seedName,
+    overrideName: initialOverride,
+    overrideAvatar: seed?.overrideAvatar ?? "",
+    identityRef: ref,
+    fallbackIdentities: Array.isArray(seed?.fallbackIdentities) ? [...seed.fallbackIdentities] : [],
+    ...(seed?.fallbackIdentityHints ? { fallbackIdentityHints: { ...seed.fallbackIdentityHints } } : {}),
+    ...(seed?.fallbackOrigin ? { fallbackOrigin: { ...seed.fallbackOrigin } } : {}),
+    role: seed?.role ?? "",
+    instructions: seed?.instructions ?? "",
+    tools: seed?.tools ? seed.tools.map((t) => ({ ...t })) : [],
+    cwd: seed?.cwd ?? "",
+    disabled: seed?.disabled === true,
+  };
+}
+
+export function memberDraftDisplayName(
+  draft: Pick<MemberDraft, "id" | "name" | "overrideName" | "identityRef">,
+  identityByValue?: ReadonlyMap<string, IdentityOption>,
+  fallback = "成员",
+): string {
+  const custom = draft.overrideName?.trim();
+  const matched = identityByValue?.get(draft.identityRef)?.name.trim();
+  const decoded = decodeIdentityRef(draft.identityRef);
+  if (custom) {
+    return (
+      memberDisplayName(
+        { id: draft.id.trim() || undefined, name: draft.name, overrideName: custom, ...decoded },
+        matched ?? "",
+      ) || fallback
+    );
+  }
+  if (matched) return matched;
+  if (draft.name.trim()) {
+    return (
+      memberDisplayName(
+        { id: draft.id.trim() || undefined, name: draft.name, ...decoded },
+        "",
+      ) || fallback
+    );
+  }
+  return draft.id.trim() || fallback;
+}
+
+export function resolveMemberNamesForSave(
+  draft: Pick<MemberDraft, "name" | "overrideName">,
+  identityName?: string,
+): { name: string; overrideName?: string } {
+  const custom = draft.overrideName?.trim() ?? "";
+  const base = identityName?.trim() || draft.name.trim();
+  if (custom && base && custom !== base) {
+    return { name: base, overrideName: custom };
+  }
+  return { name: custom || base };
+}
+
+function cloneMemberDraft(draft: MemberDraft): MemberDraft {
+  return {
+    ...draft,
+    fallbackIdentities: [...draft.fallbackIdentities],
+    ...(draft.fallbackIdentityHints ? { fallbackIdentityHints: { ...draft.fallbackIdentityHints } } : {}),
+    ...(draft.fallbackOrigin ? { fallbackOrigin: { ...draft.fallbackOrigin } } : {}),
+    tools: draft.tools.map((item) => ({ ...item })),
+  };
+}
+
+interface MemberModalState {
+  mode: "edit" | "add";
+  initial: MemberDraft;
+  draft: MemberDraft;
+  initialLeadDispatchOnly: boolean;
+  leadDispatchOnly: boolean;
+  conflictAckSig?: string;
+}
+
+export interface GroupMemberFieldsProps {
+  members: MemberDraft[];
+  leadMemberId: string;
+  leadDispatchOnly?: boolean;
+  showLeadDispatchOnly?: boolean;
+  onLeadDispatchOnlyChange?: (next: boolean) => void;
+  openMemberId?: string;
+  openMemberSeq?: number;
+  saveBusy?: boolean;
+  onSaveMembers?: (nextMembers: MemberDraft[], leadDispatchOnly?: boolean, surfaceCardError?: boolean) => Promise<void>;
+  patrolMemberId?: string;
+  /** When true (portable group templates), hides seat disable/enable controls and workspace-local cwd. */
+  portable?: boolean;
+  workspaceRoot?: string;
+  identities: IdentityOption[];
+  sharedTools: ToolSelection[];
+  toolsCatalog?: ToolCatalog;
+  adapterCapabilities?: AdapterCapabilitiesMap;
+  title?: ReactNode;
+  dirty?: boolean;
+  badge?: ReactNode;
+  subtitle?: ReactNode;
+  footHint?: ReactNode;
+  footActions?: ReactNode;
+  footerNotice?: ReactNode;
+  createDraft: () => MemberDraft;
+  onCommitAdd: (draft: MemberDraft) => void;
+  onUpdate: (key: string, patch: Partial<MemberDraft>) => void;
+  onRemove: (key: string) => void;
+}
+
+export function GroupMemberFields({
+  members,
+  leadMemberId,
+  leadDispatchOnly = false,
+  showLeadDispatchOnly = false,
+  onLeadDispatchOnlyChange,
+  openMemberId,
+  openMemberSeq = 0,
+  saveBusy = false,
+  onSaveMembers,
+  patrolMemberId,
+  portable = false,
+  workspaceRoot,
+  identities,
+  sharedTools,
+  toolsCatalog,
+  adapterCapabilities,
+  title,
+  dirty,
+  badge,
+  subtitle,
+  footHint,
+  footActions,
+  footerNotice,
+  createDraft,
+  onCommitAdd,
+  onUpdate,
+  onRemove,
+}: GroupMemberFieldsProps) {
+  useUiLocale();
+  const [modal, setModal] = useState<MemberModalState | null>(null);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
+  const [removeTarget, setRemoveTarget] = useState<MemberDraft | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [modalSaving, setModalSaving] = useState(false);
+  const [modalError, setModalError] = useState<{ text: string; seq: number }>({ text: "", seq: 0 });
+  const [memberSearch, setMemberSearch] = useState("");
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const directSave = Boolean(onSaveMembers);
+  const consumedOpenSeqRef = useRef(0);
+
+  const { quotaMap, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
+  const handleScanForModal = () =>
+    openScanHarness((harnessId) => {
+      const nextRef = encodeIdentityRef({ harness: harnessId });
+      patchModalDraft({
+        identityRef: nextRef,
+        fallbackOrigin: undefined,
+        fallbackIdentities: normalizeFallbackIdentities(modal?.draft.fallbackIdentities ?? [], harnessId),
+      });
+      return true;
+    });
+  const handleScanForCard = () =>
+    openScanHarness((harnessId) => {
+      const nextRef = encodeIdentityRef({ harness: harnessId });
+      const target = members.find((m) => !m.identityRef.trim());
+      if (target) {
+        onUpdate(target.key, { identityRef: nextRef });
+      }
+      return true;
+    });
+  const identityByValue = useMemo(
+    () => new Map(identities.map((item) => [encodeIdentityRef(item.ref), item])),
+    [identities],
+  );
+  const richIdentityOptions = useMemo(
+    () => toIdentityOptions(identities, quotaMap, (item) => encodeIdentityRef(item.ref)),
+    [identities, quotaMap],
+  );
+
+  const query = memberSearch.trim().toLowerCase();
+  const filteredMembers = useMemo(() => {
+    if (!query) return members;
+    return members.filter((m) =>
+      [
+        m.id,
+        m.name,
+        m.overrideName ?? "",
+        memberDraftDisplayName(m, identityByValue, ""),
+        m.role,
+        identityByValue.get(m.identityRef)?.name ?? "",
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(query),
+    );
+  }, [members, query, identityByValue]);
+
+  const setModalErr = (text: string) => setModalError((prev) => ({ text, seq: text ? prev.seq + 1 : prev.seq }));
+  const openModal = (mode: "edit" | "add", member: MemberDraft) => {
+    const snap = cloneMemberDraft(member);
+    setDiscardConfirmOpen(false);
+    setRemoveTarget(null);
+    setModalErr("");
+    setModal({ mode, initial: snap, draft: cloneMemberDraft(snap), initialLeadDispatchOnly: leadDispatchOnly, leadDispatchOnly });
+  };
+  const openEditModal = (member: MemberDraft) => openModal("edit", member);
+  const handleAddMember = () => openModal("add", createDraft());
+
+  useEffect(() => {
+    if (!openMemberId || !openMemberSeq || consumedOpenSeqRef.current === openMemberSeq) return;
+    const target = members.find((m) => m.id.trim() === openMemberId);
+    if (!target) return;
+    consumedOpenSeqRef.current = openMemberSeq;
+    openModal("edit", target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openMemberId, openMemberSeq, members]);
+
+  const modalDirty = Boolean(modal && (!deepEqualSlice(modal.draft, modal.initial) || modal.leadDispatchOnly !== modal.initialLeadDispatchOnly));
+  const modalBusy = avatarBusy || modalSaving || saveBusy;
+  const patchModalDraft = (patch: Partial<MemberDraft>) => {
+    setModalErr("");
+    setModal((prev) => (prev ? { ...prev, draft: { ...prev.draft, ...patch }, conflictAckSig: undefined } : prev));
+  };
+  const closeModalImmediate = () => { setDiscardConfirmOpen(false); setRemoveTarget(null); setModalErr(""); setModal(null); };
+  const requestCloseModal = () => { if (!modalBusy) modalDirty ? setDiscardConfirmOpen(true) : closeModalImmediate(); };
+
+  const applyModalAndClose = async () => {
+    if (!modal || modalBusy) return;
+    const nextItem = cloneMemberDraft(modal.draft);
+    let nextMembers: MemberDraft[];
+    let appliedItem = nextItem;
+    let matchedKey = nextItem.key;
+
+    if (modal.mode === "add") {
+      nextMembers = [...members, nextItem];
+    } else {
+      let reconciled = reconcileMemberModalEdit(members, modal.initial, nextItem);
+      if (reconciled.status === "missing") {
+        setModalErr(t("written.memberModal.memberRemoved", "该成员已从项目组中移除，无法保存当前修改（草稿已保留）。"));
+        return;
+      }
+      if (reconciled.status === "fallback-same-binding") {
+        const originRef = reconciled.live.fallbackOrigin;
+        const originEncoded = originRef ? encodeIdentityRef(originRef) : "";
+        const originLabel =
+          (originEncoded ? identityByValue.get(originEncoded)?.name : undefined) ||
+          originRef?.identity ||
+          originRef?.harness ||
+          "";
+        setModal((prev) => (prev ? { ...prev, conflictAckSig: undefined } : prev));
+        setModalErr(
+          originLabel
+            ? t(
+                "written.memberModal.fallbackSameBindingNamed",
+                "该席位正在由原身份「{origin}」降级顶班于所选身份，直接保存无法清除顶班记录（草稿已保留）。请先回切原身份「{origin}」或改选其他身份后再保存。",
+                { origin: originLabel },
+              )
+            : t(
+                "written.memberModal.fallbackSameBinding",
+                "该席位正在降级顶班于所选身份，直接保存无法清除顶班记录（草稿已保留）。请先回切原身份或改选其他身份后再保存。",
+              ),
+        );
+        return;
+      }
+      if (reconciled.status === "conflict") {
+        const liveSig = memberDraftContentSignature(reconciled.live);
+        if (modal.conflictAckSig === liveSig) {
+          reconciled = reconcileMemberModalEdit(members, modal.initial, nextItem, { forceOverwriteConflicts: true });
+        } else {
+          setModal((prev) => (prev ? { ...prev, conflictAckSig: liveSig } : prev));
+          setModalErr(
+            t(
+              "written.memberModal.conflictOverwrite",
+              "该成员在编辑期间已被更新（例如后台自动降级切换了身份），当前草稿已保留；请核对后关闭重开，或再次点击保存以当前草稿覆盖。",
+            ),
+          );
+          return;
+        }
+      }
+      if (reconciled.status !== "ok") return;
+      nextMembers = reconciled.nextMembers;
+      appliedItem = reconciled.merged;
+      matchedKey = reconciled.matchedKey;
+    }
+
+    const isEditingLead = Boolean(appliedItem.id.trim() && appliedItem.id.trim() === leadMemberId);
+    if (onSaveMembers) {
+      setModalSaving(true);
+      setModalErr("");
+      try {
+        await onSaveMembers(nextMembers, showLeadDispatchOnly && isEditingLead ? modal.leadDispatchOnly : undefined, false);
+        closeModalImmediate();
+      } catch (err) {
+        setModalErr(formatWrittenError(err));
+      } finally {
+        setModalSaving(false);
+      }
+      return;
+    }
+    if (modal.mode === "add" && onCommitAdd) onCommitAdd(appliedItem);
+    else {
+      const { key: _dropKey, ...patch } = appliedItem;
+      onUpdate(matchedKey, patch);
+    }
+    if (showLeadDispatchOnly && isEditingLead && modal.leadDispatchOnly !== modal.initialLeadDispatchOnly) onLeadDispatchOnlyChange?.(modal.leadDispatchOnly);
+    closeModalImmediate();
+  };
+
+  const confirmRemoveMember = async () => {
+    if (!removeTarget || removing || saveBusy) return;
+    const target = removeTarget;
+    const stableId = modal?.mode === "edit" && modal.draft.key === target.key ? modal.initial.id : target.id;
+    const targetIdx = findMemberIndexByKeyOrId(members, target.key, stableId);
+    if (targetIdx < 0) {
+      setRemoveTarget(null);
+      if (modal?.draft.key === target.key) closeModalImmediate();
+      return;
+    }
+    const matchedKey = members[targetIdx].key;
+    if (!onSaveMembers) {
+      setRemoveTarget(null);
+      if (modal?.draft.key === target.key) closeModalImmediate();
+      onRemove(matchedKey);
+      return;
+    }
+    setRemoving(true);
+    try {
+      await onSaveMembers(members.filter((_, idx) => idx !== targetIdx), undefined, !modal);
+      setRemoveTarget(null);
+      if (modal?.draft.key === target.key) closeModalImmediate();
+    } catch (err) {
+      setRemoveTarget(null);
+      if (modal) setModalErr(formatWrittenError(err));
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  const renderEditDialog = () => {
+    const editingMember = modal?.draft ?? null;
+    const matchedIdentity = editingMember ? identityByValue.get(editingMember.identityRef) : undefined;
+    const missingIdentity = Boolean(editingMember?.identityRef && !matchedIdentity);
+    const isLead = Boolean(editingMember?.id.trim() && editingMember.id.trim() === leadMemberId);
+    const customName = editingMember?.overrideName?.trim() ?? "";
+    const inheritedName = matchedIdentity?.name.trim() ?? "";
+    const previewName = editingMember ? memberDraftDisplayName(editingMember, identityByValue, "成员") : "";
+    const hasNameOverride = Boolean(customName && (!inheritedName || customName !== inheritedName));
+
+    return (
+      <LightDialog
+        open={Boolean(modal)}
+        size="md"
+        busy={modalBusy}
+        eyebrow={
+          editingMember
+            ? t("written.memberModal.eyebrow", "成员配置 · {id}", {
+                id: editingMember.id.trim() || t("written.memberModal.newMember", "新成员"),
+              })
+            : undefined
+        }
+        title={previewName || t("written.memberModal.titleFallback", "编辑成员席位")}
+        onClose={requestCloseModal}
+        onExited={() => { setDiscardConfirmOpen(false); setModalErr(""); }}
+      >
+        {editingMember && (
+          <div className="sp-form">
+            {!portable && isLead && editingMember.disabled && (
+              <Notice tone="warn" text={t("written.groups.leadConflict", "请先在「基础与归属」更换负责人后再移除或停用当前负责人。")} />
+            )}
+
+            {/* 1. 先选绑定身份 */}
+            <Field
+              label={t("written.memberModal.fieldIdentity", "绑定身份（角色）")}
+              required
+              hint={t(
+                "written.memberModal.fieldIdentityHint",
+                "先选定底层身份，名称、头像、AI 引擎、模型与自带工具将自动沿用，可在本席位按需覆写或追加。",
+              )}
+            >
+              <IdentitySelect
+                options={richIdentityOptions}
+                placeholder={t("written.memberModal.fieldIdentityPh", "请先选择底层身份")}
+                value={editingMember.identityRef}
+                emptyAction={makeEmptyScanAction(handleScanForModal)}
+                onChange={(val) => {
+                  if (val === editingMember.identityRef) return;
+                  const nextPrimary = resolvePrimaryIdentityId({ identityRef: val });
+                  patchModalDraft({
+                    identityRef: val,
+                    fallbackOrigin: undefined,
+                    fallbackIdentities: normalizeFallbackIdentities(editingMember.fallbackIdentities, nextPrimary),
+                  });
+                }}
+                footerAction={{
+                  label: "+ 快速派生身份",
+                  onClick: () =>
+                    openQuickDerive((created) => {
+                      const nextRef = encodeIdentityRef({ identity: created.id });
+                      patchModalDraft({
+                        identityRef: nextRef,
+                        fallbackOrigin: undefined,
+                        fallbackIdentities: normalizeFallbackIdentities(editingMember.fallbackIdentities, created.id),
+                      });
+                    }),
+                }}
+              />
+              <EmptyEngineScanBar visible={richIdentityOptions.length === 0} onScan={handleScanForModal} />
+            </Field>
+
+            {missingIdentity && (
+              <Notice
+                tone={editingMember.identityRef.startsWith("identity:") ? "warn" : "error"}
+                text={
+                  editingMember.identityRef.startsWith("identity:")
+                    ? t(
+                        "written.memberModal.pendingIdentity",
+                        "原绑定的身份「{ref}」本机暂未安装（待配）；可直接保存稍后配齐，或立即改选其他可用身份。",
+                        { ref: editingMember.identityRef.slice("identity:".length) },
+                      )
+                    : t(
+                        "written.memberModal.missingIdentity",
+                        "原绑定的身份「{ref}」已不存在，请重新选择可用身份后再保存。",
+                        { ref: editingMember.identityRef },
+                      )
+                }
+              />
+            )}
+
+            {/* 2. 身份生效属性摘要（紧凑 1-2 行，系统提示词默认折叠） */}
+            <IdentityEffectiveSummary
+              identity={matchedIdentity}
+              workspaceRoot={workspaceRoot}
+              memberCwd={editingMember.cwd}
+            />
+
+            {/* 3. 覆盖型属性原地合一：单一成员名称 + 成员 ID */}
+            <div className="sp-form-row">
+              <Field label={t("written.memberModal.fieldName", "成员名称")}>
+                <input
+                  data-drawer-autofocus=""
+                  className="sp-input"
+                  value={editingMember.overrideName ?? ""}
+                  placeholder={inheritedName || t("written.memberModal.fieldNamePh", "输入成员名称")}
+                  onChange={(e) => patchModalDraft({ overrideName: e.target.value })}
+                />
+                <div className="written-inherit-status">
+                  {hasNameOverride ? (
+                    <>
+                      <span className="written-inherit-pill is-overridden">
+                        {t("written.memberModal.overridden", "已本席位覆写")}
+                      </span>
+                      {customName.includes("{identity}") && previewName && (
+                        <span className="written-inherit-pill">
+                          {t("written.memberModal.placeholderPreview", "当前渲染：{name}", { name: previewName })}
+                        </span>
+                      )}
+                      {inheritedName && (
+                        <button
+                          type="button"
+                          className="written-inherit-reset"
+                          onClick={() => patchModalDraft({ overrideName: "" })}
+                        >
+                          {t("written.memberModal.resetName", "恢复默认（{name}）", { name: inheritedName })}
+                        </button>
+                      )}
+                    </>
+                  ) : inheritedName ? (
+                    <span className="written-inherit-pill">
+                      {t("written.memberModal.inheritedName", "当前沿用身份名「{name}」", { name: inheritedName })}
+                    </span>
+                  ) : (
+                    <span className="written-inherit-muted">
+                      {t("written.memberModal.inheritedNameEmpty", "选定身份后留空即可沿用身份名")}
+                    </span>
+                  )}
+                </div>
+              </Field>
+              <Field
+                label={t("written.memberModal.fieldId", "成员 ID")}
+                required
+                hint={t("written.memberModal.fieldIdHint", "群聊 @ 与任务交办使用的唯一标识。")}
+              >
+                <input
+                  className="sp-input sp-input--mono"
+                  value={editingMember.id}
+                  placeholder={t("written.memberModal.fieldIdPh", "如 lead / dev1")}
+                  onChange={(e) => patchModalDraft({ id: e.target.value })}
+                />
+              </Field>
+            </div>
+
+            {/* 4. 覆盖型属性原地合一：单一头像控件 */}
+            <AvatarPickerField
+              key={editingMember.key}
+              label={t("written.memberModal.fieldAvatar", "成员头像")}
+              hint={t(
+                "written.memberModal.fieldAvatarHint",
+                "未覆写时直接沿用所选身份头像；支持本地上传（超 512KB 自动压缩，上限 20MB）或 https:// 链接。",
+              )}
+              value={editingMember.overrideAvatar ?? ""}
+              inheritedSrc={matchedIdentity?.avatar ?? ""}
+              inheritedLabel={t("written.memberModal.inheritedAvatar", "沿用身份头像")}
+              overriddenLabel={t("written.memberModal.overridden", "已本席位覆写")}
+              resetLabel={t("written.action.resetDefault", "恢复默认")}
+              fallbackName={previewName}
+              tone={isLead ? "seal" : "ink"}
+              onChange={(val) => patchModalDraft({ overrideAvatar: val })}
+              onBusyChange={setAvatarBusy}
+            />
+
+            {/* 5. 岗位职责（项目组另支持工作目录） */}
+            {portable ? (
+              <Field
+                label={
+                  <>
+                    {t("written.memberModal.fieldRole", "岗位职责短称")}
+                    <AiContextIndicator
+                      tooltip={t("written.aiTip.memberRole", "岗位职责短称会注入该成员与队友的系统提示词上下文")}
+                    />
+                  </>
+                }
+              >
+                <input
+                  className="sp-input"
+                  value={editingMember.role}
+                  placeholder={t("written.memberModal.fieldRolePh", "例如：主应用前端与公共底座开发")}
+                  onChange={(e) => patchModalDraft({ role: e.target.value })}
+                />
+              </Field>
+            ) : (
+              <div className="sp-form-row">
+                <Field
+                  label={
+                    <>
+                      {t("written.memberModal.fieldRole", "岗位职责短称")}
+                      <AiContextIndicator
+                        tooltip={t("written.aiTip.memberRole", "岗位职责短称会注入该成员与队友的系统提示词上下文")}
+                      />
+                    </>
+                  }
+                >
+                  <input
+                    className="sp-input"
+                    value={editingMember.role}
+                    placeholder={t("written.memberModal.fieldRolePh", "例如：主应用前端与公共底座开发")}
+                    onChange={(e) => patchModalDraft({ role: e.target.value })}
+                  />
+                </Field>
+                <Field label={t("written.memberModal.fieldCwd", "工作目录（选填）")}>
+                  <input
+                    className="sp-input sp-input--mono"
+                    value={editingMember.cwd}
+                    placeholder={t("written.memberModal.fieldCwdPh", "默认工作区根目录 .")}
+                    onChange={(e) => patchModalDraft({ cwd: e.target.value })}
+                  />
+                </Field>
+              </div>
+            )}
+
+            {!portable && showLeadDispatchOnly && isLead && modal && (
+              <LeadDispatchOnlySwitch id="member-modal-lead-dispatch-only" checked={modal.leadDispatchOnly} onChange={(v) => { setModalErr(""); setModal((prev) => (prev ? { ...prev, leadDispatchOnly: v } : prev)); }} />
+            )}
+
+            {/* 5b. 席位备选身份链（纯项目组/模板维度，置于名称/ID与岗位/工作目录之后） */}
+            <MemberFallbackChainField
+              identityRef={editingMember.identityRef}
+              fallbackOrigin={portable ? undefined : editingMember.fallbackOrigin}
+              fallbackIdentities={editingMember.fallbackIdentities}
+              fallbackIdentityHints={editingMember.fallbackIdentityHints}
+              identities={identities}
+              disabled={modalBusy}
+              onChange={(fallbackIdentities) => patchModalDraft({ fallbackIdentities })}
+            />
+
+            <Field
+              label={
+                <>
+                  {t("written.memberModal.fieldManual", "岗位说明 / 员工手册（选填）")}
+                  <AiContextIndicator
+                    tooltip={t("written.aiTip.memberManual", "岗位说明 / 员工手册会直接注入该成员的系统提示词")}
+                  />
+                </>
+              }
+              hint={t(
+                "written.memberModal.fieldManualHint",
+                "仅对本成员生效，留空不注入；修改后下次启动或重启将自动开启新会话。",
+              )}
+            >
+              <textarea
+                className="sp-textarea"
+                rows={5}
+                value={editingMember.instructions}
+                placeholder={t("written.memberModal.fieldManualPh", "填写该岗位的专属工作方式、边界或检查清单…")}
+                onChange={(e) => patchModalDraft({ instructions: e.target.value })}
+              />
+            </Field>
+
+            {/* 6. 加合型属性统一最终生效视图：身份自带 + 全组共享 + 岗位追加 */}
+            <EffectiveToolsSection
+              identityTools={matchedIdentity?.resolvedTools}
+              identityRawTools={matchedIdentity?.tools}
+              sharedTools={sharedTools}
+              memberTools={editingMember.tools}
+              toolsCatalog={toolsCatalog}
+              targetId={matchedIdentity?.targetId}
+              adapterCapabilities={adapterCapabilities}
+              onChangeMemberTools={(tools) => patchModalDraft({ tools })}
+            />
+
+            {saveBusy && !modalSaving && <Notice tone="info" text="另一项配置正在保存，请稍候完成后再保存当前改动（草稿已保留）。" />}
+            <ErrorNotice message={modalError.text} seq={modalError.seq} />
+
+            <div className="written-member-drawer-foot">
+              <div className="written-inline-actions">
+                {!portable && (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    disabled={modalBusy || Boolean(isLead && !editingMember.disabled)}
+                    title={isLead && !editingMember.disabled ? t("written.memberModal.disableLeadTip", "请先更换负责人再停用") : undefined}
+                    onClick={() => patchModalDraft({ disabled: !editingMember.disabled })}
+                  >
+                    {editingMember.disabled
+                      ? t("written.memberModal.enableSeat", "重新启用")
+                      : t("written.memberModal.disableSeat", "停用该席位")}
+                  </Button>
+                )}
+                {modal?.mode === "edit" && (
+                  <Button
+                    size="small"
+                    variant="danger"
+                    disabled={modalBusy || members.length <= 1}
+                    onClick={() => setRemoveTarget(editingMember)}
+                  >
+                    {t("written.memberModal.removeSeat", "移除成员")}
+                  </Button>
+                )}
+              </div>
+              <div className="written-inline-actions">
+                <Button size="small" variant="quiet" disabled={modalBusy} onClick={requestCloseModal}>
+                  {t("written.action.cancel", "取消")}
+                </Button>
+                <Button size="small" variant="primary" busy={modalSaving || saveBusy} disabled={modalBusy} onClick={() => void applyModalAndClose()}>
+                  {modal?.mode === "add"
+                    ? (directSave ? t("written.memberModal.addSaveDone", "添加并保存") : t("written.memberModal.addDone", "加入成员列表"))
+                    : (directSave ? t("written.memberModal.saveDone", "保存改动") : t("written.memberModal.done", "应用改动"))}
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <ConfirmDialog
+          open={discardConfirmOpen}
+          title={t("written.memberModal.discardTitle", "放弃未保存的成员改动？")}
+          text={t("written.memberModal.discardText", "当前成员表单有尚未应用的编辑，关闭弹窗将丢失这些改动。")}
+          confirmLabel={t("written.memberModal.discardOk", "放弃改动")}
+          cancelLabel={t("written.memberModal.keepEditing", "继续编辑")}
+          danger
+          onConfirm={closeModalImmediate}
+          onCancel={() => setDiscardConfirmOpen(false)}
+        />
+      </LightDialog>
+    );
+  };
+
+  return (
+    <ConfigSectionCard
+      title={title ?? t("written.groups.secMembers.title", "成员配置")}
+      count={members.length}
+      dirty={dirty}
+      badge={badge}
+      subtitle={subtitle ?? t("written.groups.secMembers.sub", "维护各席位身份、职责短称、员工手册与岗位工具；点击「保存」仅更新成员列表。")}
+      footHint={footHint}
+      footActions={footActions}
+      actions={
+        <div className="written-inline-actions">
+          {members.length > 6 && (
+            <input
+              type="search"
+              className="sp-input written-member-grid-search"
+              value={memberSearch}
+              placeholder={t("written.memberModal.filterPh", "筛选成员…")}
+              onChange={(e) => setMemberSearch(e.target.value)}
+            />
+          )}
+          <Button size="small" onClick={handleAddMember}>
+            <Icon name="plus" />
+            <span>{t("written.groups.secMembers.add", "添加成员")}</span>
+          </Button>
+        </div>
+      }
+    >
+      {identities.length === 0 && (
+        <EmptyEngineScanBar visible onScan={handleScanForCard} />
+      )}
+
+      <div className="written-member-summary-grid">
+        {filteredMembers.map((member, index) => {
+          const matchedIdentity = identityByValue.get(member.identityRef);
+          const displayName = memberDraftDisplayName(member, identityByValue, `成员 ${index + 1}`);
+          const missingIdentity = Boolean(member.identityRef && !matchedIdentity);
+          const isLead = Boolean(member.id.trim() && member.id.trim() === leadMemberId);
+          const isPatrol = Boolean(patrolMemberId && member.id.trim() && member.id.trim() === patrolMemberId);
+          const effectiveToolCount =
+            (matchedIdentity?.resolvedTools?.length ?? matchedIdentity?.tools?.length ?? 0) +
+            sharedTools.length +
+            member.tools.length;
+          const hasManual = Boolean(member.instructions.trim());
+
+          return (
+            <div
+              key={member.key}
+              className={`written-member-tile${member.disabled ? " is-disabled" : ""}${missingIdentity ? " is-error" : ""}`}
+            >
+              <button
+                type="button"
+                className="written-member-tile-hit"
+                onClick={() => openEditModal(member)}
+              >
+                <div className="written-member-tile-top">
+                  <AvatarBadge
+                    src={member.overrideAvatar?.trim() || matchedIdentity?.avatar}
+                    name={displayName}
+                    size="s"
+                    tone={isLead ? "seal" : "ink"}
+                  />
+                  <div className="written-member-tile-titles">
+                    <span className="written-member-tile-name">{displayName}</span>
+                    <span className="written-member-tile-id">
+                      {member.id.trim() || t("written.memberModal.noId", "未设 ID")}
+                    </span>
+                  </div>
+                  <StatusBadge tone={missingIdentity ? "error" : !portable && member.disabled ? "idle" : "ok"} plain>
+                    {missingIdentity
+                      ? t("written.memberModal.stateMissingId", "身份缺失")
+                      : !portable && member.disabled
+                        ? t("written.memberModal.stateDisabled", "已停用")
+                        : t("written.memberModal.stateActive", "在岗")}
+                  </StatusBadge>
+                </div>
+                {member.role && <div className="written-member-tile-role">{member.role}</div>}
+                <div className="written-member-tile-tags">
+                  {isLead && <span className="written-tile-tag is-lead">{t("written.memberModal.tagLead", "负责人")}</span>}
+                  {isPatrol && <span className="written-tile-tag">{t("written.memberModal.tagPatrol", "巡检")}</span>}
+                  <span className="written-tile-tag">
+                    {matchedIdentity?.name ?? t("written.memberModal.tagUnbound", "未选身份")}
+                  </span>
+                  {member.fallbackIdentities.length > 0 && (
+                    <span className="written-tile-tag">
+                      {t("written.fallback.chain.tileTag", "备选 {n}", { n: member.fallbackIdentities.length })}
+                    </span>
+                  )}
+                  {effectiveToolCount > 0 && (
+                    <span className="written-tile-tag">
+                      {t("written.memberModal.tagTools", "{n} 工具", { n: effectiveToolCount })}
+                    </span>
+                  )}
+                  {hasManual && <span className="written-tile-tag">{t("written.memberModal.tagManual", "含手册")}</span>}
+                </div>
+              </button>
+              <div className="written-member-tile-ops">
+                <Button size="small" variant="quiet" onClick={() => openEditModal(member)}>
+                  {t("written.action.edit", "编辑")}
+                </Button>
+                {!portable && (
+                  <Button size="small" variant="quiet" disabled={Boolean(isLead && !member.disabled) || saveBusy} onClick={() => { if (!saveBusy) onUpdate(member.key, { disabled: !member.disabled }); }}>
+                    {member.disabled ? t("written.action.enable", "启用") : t("written.action.disable", "停用")}
+                  </Button>
+                )}
+                  <Button size="small" variant="quiet" disabled={members.length <= 1 || removing || saveBusy} onClick={() => setRemoveTarget(member)}>
+                  {t("written.action.remove", "移除")}
+                </Button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {footerNotice}
+      {renderEditDialog()}
+      <ConfirmDialog
+        open={Boolean(removeTarget)}
+        title={removeTarget ? t("written.memberModal.removeTitle", "移除成员「{name}」？", { name: memberDraftDisplayName(removeTarget, identityByValue, "成员") }) : ""}
+        text={removeTarget ? (directSave ? t("written.memberModal.removeText", "移除成员「{name}」后，该成员将退出本项目组并停止运行中的会话；历史群聊消息与上下文记录保留。", { name: memberDraftDisplayName(removeTarget, identityByValue, "成员") }) : t("written.memberModal.removeDraftText", "确认后将从当前建组草稿移除成员「{name}」。", { name: memberDraftDisplayName(removeTarget, identityByValue, "成员") })) : ""}
+        confirmLabel={t("written.memberModal.removeOk", "确认移除")}
+        cancelLabel={t("written.action.cancel", "取消")}
+        danger
+        busy={removing || saveBusy}
+        onConfirm={() => void confirmRemoveMember()}
+        onCancel={() => { if (!removing && !saveBusy) setRemoveTarget(null); }}
+      />
+    </ConfigSectionCard>
+  );
+}

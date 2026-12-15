@@ -1,0 +1,53 @@
+{
+  "manifestVersion": 1,
+  "protocolMajor": 1,
+  "id": "hikoo.as-ai-has-written",
+  "name": "如AI所书 · As AI Has Written",
+  "version": "0.4.43",
+  "kind": "composite",
+  "activation": "eager",
+  "description": "Workspace groups, durable chat delivery and authenticated member MCP.",
+  "platforms": [
+    "any"
+  ],
+  "privileges": [
+    "groups",
+    "avatar"
+  ],
+  "capabilities": [
+    {
+      "name": "groups",
+      "version": 1,
+      "methods": [
+        "historian.jobs.enqueueEchoes",
+        "market.templates.export",
+        "market.templates.apply",
+        "market.secretaries.inspect",
+        "market.secretaries.export",
+        "market.secretaries.apply",
+        "evaluation.groups.inspect",
+        "evaluation.localSubjects.list",
+        "relay.importHandoff",
+        "hostMcp.catalog"
+      ]
+    },
+    {
+      "name": "channel.bridge",
+      "version": 1,
+      "methods": [
+        "channelBridge.listTargets",
+        "channelBridge.inbound"
+      ]
+    }
+  ],
+  "entry": {
+    "module": "./dist/index.js"
+  },
+  "ui": {
+    "entry": "ui/index.html",
+    "title": "如AI所书 · As AI Has Written",
+    "modes": [
+      "embedded"
+    ]
+  }
+}

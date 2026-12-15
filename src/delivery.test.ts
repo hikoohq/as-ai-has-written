@@ -1,0 +1,1245 @@
+import { strict as assert } from 'node:assert';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { mkdir, stat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_STEER_REASONS, timeoutError, unavailable, type GatewayQuotaSnapshot, type HarnessTurnResult, type QuotaScopeKind, type QuotaSource, type QuotaState } from '@hikoo-core/ai-law-contracts';
+import { readSessionIndex, workspacePaths, writeResource, writeSessionIndex, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
+import { groupImageScope, uploadImage } from './attachments.js';
+import { PLUGIN_ID } from './contract.js';
+import { LiveTurnTracker, type UnreportedTurnNotice } from './live-turns.js';
+import { Members } from './members.js';
+import { writeProgressPatch } from './progress.js';
+import { deliveries, pair, route, type Message } from './rules.js';
+import { DEFAULT_HANDOFF_TIMEOUT_MS, SessionAutoRotator } from './session-rotation.js';
+import { patrolSettings } from './store.js';
+import { Secretary } from './secretary.js';
+import { capabilityStub, deferred, fixtureContext, fixturePlugin, groupCaller, groupFixture, group, pngUpload, secretaryFixture, stamp, until } from '../testing/groups.js';
+
+function emitQuota(f: Awaited<ReturnType<typeof groupFixture>>, scope: QuotaScopeKind, scopeId: string, state: QuotaState, resetsAt?: string,
+  source: QuotaSource = 'harness-event', usedPercent?: number, windowKey = '5h') {
+  f.emit(CORE_QUOTA_CHANGED_EVENT, { scope, scopeId, snapshot: { scope, scopeId, state, checkedAt: stamp, source, resetsAt,
+    ...(usedPercent !== undefined && { windows: [{ key: windowKey, usedPercent, resetsAt }] }) } });
+}
+function stubCapabilities(t: TestContext, { store: { host } }: Awaited<ReturnType<typeof groupFixture>>, stubs: Record<string, (p: Document) => unknown>) {
+  const original = host.callCapability.bind(host);
+  return t.mock.method(host, 'callCapability', capabilityStub((method, params, capability, pluginId) =>
+    stubs[method] ? stubs[method](params) : original(capability, method, params, { pluginId })));
+}
+function quotaAlertContext(t: TestContext) {
+  const context = new AsyncLocalStorage<boolean>(), notify = Secretary.prototype.notifyQuotaAlert;
+  const warning = t.mock.method(Secretary.prototype, 'notifyQuotaAlert', function (this: Secretary, ...args: Parameters<Secretary['notifyQuotaAlert']>) {
+    return context.run(true, () => notify.apply(this, args));
+  });
+  return { context, warning };
+}
+
+test('ordinary group turns return unreported cards via chat.list without persisting or delivering them', async t => {
+  const f = await secretaryFixture(t), workspaceId = 'main', memberId = 'lead';
+  await f.workspace('separate');
+  const { id: sessionId, recordId } = await f.rpc<{ id: string; recordId: string }>('members.start', { workspaceId, memberId });
+  const sender = groupCaller(workspaceId, memberId);
+  const caller = { ...sender, member: { ...sender.member!, recordId } };
+  const pending: { id: string; finish: (result: HarnessTurnResult | Error) => void }[] = [];
+  const privateSteers: unknown[] = [], originalCall = Members.prototype.call;
+  let startGate: { sampled: ReturnType<typeof deferred<void>>; release: ReturnType<typeof deferred<void>> } | undefined;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: true } }];
+    if (method === 'harness.steer') { privateSteers.push(params.text); return { accepted: true, mode: 'native' }; }
+    if (method !== 'harness.send') {
+      const response = await originalCall.call(this, method, params);
+      if (method === 'harness.listSessions' && startGate && this.isChanging(workspaceId, memberId)) {
+        const gate = startGate;
+        startGate = undefined;
+        gate.sampled.resolve();
+        await gate.release.promise;
+      }
+      return response;
+    }
+    const response = deferred<HarnessTurnResult | Error>();
+    pending.push({ id: String(params.messageId), finish: response.resolve });
+    const result = await response.promise;
+    if (result instanceof Error) throw result;
+    return result;
+  });
+  const page = (params?: Document) => f.rpc<{ events: GroupEvent[]; unreportedTurns?: UnreportedTurnNotice[]; sending: string[] }>(
+    'chat.list', { workspaceId, ...params });
+  const begin = async (text: string) => {
+    const before = pending.length;
+    const message = await f.rpc<{ messageId: string; seq: number }>('chat.send', { workspaceId, text, mentions: [memberId] });
+    await until(() => pending.length > before);
+    const turn = pending[before];
+    f.emit(sessionId, { type: 'turn-started', messageId: turn.id });
+    return { turn, message };
+  };
+  const end = async (turn: typeof pending[number], patch?: Partial<HarnessTurnResult>) => {
+    const result = { messageId: turn.id, nativeSessionId: 'thread', accepted: true, complete: true, ...patch };
+    for (let i = 0; i < 2; i++) f.emit(sessionId, { type: 'turn-completed', result });
+    turn.finish(result);
+    await until(async () => !(await page()).sending.length);
+  };
+
+  const silent = await begin('Finish without a group post');
+  f.emit(sessionId, { type: 'text-delta', messageId: silent.turn.id, delta: 'First section.\n\nLast section.' });
+  f.emit(sessionId, { type: 'reasoning-delta', messageId: silent.turn.id, delta: 'private reasoning' });
+  await end(silent.turn);
+  const { events, unreportedTurns } = await page();
+  assert.equal(unreportedTurns?.length, 1);
+  assert.deepEqual(unreportedTurns?.map(({ memberId, afterSeq, preview, text }) => [memberId, afterSeq, preview, text]),
+    [[memberId, silent.message.seq, 'Last section.', 'Last section.']]);
+  assert.deepEqual(events.filter(row => row.type === 'message').map(row => row.id), [silent.message.messageId]);
+  assert.deepEqual([...deliveries(events).values()].map(({ messageId, status }) => [messageId, status]), [[silent.message.messageId, 'delivered']]);
+  const incremental = await page({ afterSeq: events.at(-1)!.seq });
+  assert.deepEqual([incremental.events, incremental.unreportedTurns], [[], unreportedTurns]);
+  assert.equal((await page({ workspaceId: 'separate' })).unreportedTurns, undefined);
+
+  const reported = await begin('Send a real group post');
+  await f.tool(recordId, 'send_message', { text: 'Posted', handledMessageId: reported.message.messageId }, caller);
+  await end(reported.turn, { text: 'Already posted' });
+  const blocked = await begin('Incomplete response');
+  await end(blocked.turn, { complete: false, text: 'Ignore incomplete output' });
+  const privateTurn = await begin('Group turn later steered privately');
+  f.live.get(sessionId)!.listedStatus = { state: 'running', nativeSessionId: 'thread' };
+  await f.rpc('members.directSend', { workspaceId, memberId, text: 'Private instruction' });
+  assert.deepEqual(privateSteers, ['Private instruction']);
+  delete f.live.get(sessionId)!.listedStatus;
+  await end(privateTurn.turn, { text: 'Private output' });
+  assert.deepEqual((await page()).unreportedTurns, unreportedTurns);
+
+  const rejected = await begin('Try replying to a missing message');
+  await assert.rejects(f.tool(recordId, 'send_message', {
+    text: 'Rejected post', handledMessageId: rejected.message.messageId, replyTo: 'missing-message',
+  }, caller), /Referenced message not found/);
+  await end(rejected.turn, { text: 'The reference was unavailable.' });
+  const afterRejection = await page();
+  assert.deepEqual(afterRejection.unreportedTurns?.map(({ afterSeq, text }) => [afterSeq, text]), [
+    [silent.message.seq, 'Last section.'], [rejected.message.seq, 'The reference was unavailable.'],
+  ]);
+  assert.deepEqual(afterRejection.events.filter(row => row.type === 'message' && row.from === memberId).map(row => row.text), ['Posted']);
+
+  const repeatedStart = await begin('Complete while another start is in flight');
+  const gate = startGate = { sampled: deferred(), release: deferred() };
+  const starting = f.rpc<{ id: string }>('members.start', { workspaceId, memberId });
+  await gate.sampled.promise;
+  try { await end(repeatedStart.turn, { text: 'Finished in the same session.' }); }
+  finally { gate.release.resolve(); }
+  assert.equal((await starting).id, sessionId);
+
+  const timedOut = await begin('Complete after the transport times out');
+  timedOut.turn.finish(timeoutError('Transport timed out'));
+  const receipt = async () => deliveries((await page()).events).get(pair(timedOut.message.messageId, memberId));
+  await until(async () => (await receipt())?.status === 'failed' && !(await page()).sending.length);
+  await end(timedOut.turn, { text: 'Finished after the timeout.' });
+  await until(async () => (await receipt())?.status === 'delivered');
+  const confirmed = (await page()).unreportedTurns;
+
+  const late = await begin('Stop before the turn settles');
+  await f.rpc('members.stop', { workspaceId, memberId });
+  await end(late.turn, { text: 'Late output' });
+  assert.deepEqual((await page()).unreportedTurns, confirmed);
+  assert.deepEqual(confirmed?.slice(2).map(row => [row.id, row.text]), [
+    [`${sessionId}:${repeatedStart.turn.id}`, 'Finished in the same session.'],
+    [`${sessionId}:${timedOut.turn.id}`, 'Finished after the timeout.'],
+  ]);
+  await f.reload();
+  assert.equal((await page()).unreportedTurns, undefined);
+});
+
+test('explicit steering fails if the selected session is replaced during the capability query', async t => {
+  const { rpc, live, called } = await secretaryFixture(t);
+  const input = { workspaceId: 'main', memberId: 'lead' };
+  const start = () => rpc<{ id: string }>('members.start', input);
+  const { id: sessionId } = await start();
+  live.get(sessionId)!.listedStatus = { state: 'running', nativeSessionId: 'thread' };
+  const entered = deferred(), release = deferred(), call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.listAdapters') {
+      entered.resolve();
+      await release.promise;
+      return [{ targetId: 'test-cli', capabilities: { steer: true } }];
+    }
+    return call.call(this, method, params);
+  });
+  const steering = rpc('chat.steer', { ...input, text: 'Only for the original turn' });
+  await entered.promise;
+  try {
+    await rpc('members.stop', input);
+    assert.notEqual((await start()).id, sessionId);
+  } finally { release.resolve(); }
+  await assert.rejects(steering, { details: { code: 'STEER_TURN_ENDED' } });
+  assert.deepEqual([called('harness.steer'), called('harness.send')], [[], []]);
+});
+
+test('historical member messages and reply previews keep the posting session snapshot', async t => {
+  const f = await groupFixture(t), memberId = 'worker';
+  const index = (await readSessionIndex(f.root, memberId))!;
+  await writeSessionIndex(f.root, memberId, { ...index, records: [{ ...index.records[0], targetId: 'old-engine',
+    'x-vortex': { ownerPluginId: PLUGIN_ID } }] });
+  const caller = f.caller(memberId);
+  const { messageId } = await f.send({ text: 'Original request', mentions: [memberId] });
+  const first = await f.chat.tool('send_message', { text: 'Before rename', handledMessageId: messageId }, caller) as { messageId: string; seq: number };
+  await f.store.updateGroup(f.workspaceId, group => ({ ...group, members: group.members.map(member =>
+    member.id === memberId ? { ...member, overrideName: 'Renamed' } : member) }));
+  await f.chat.tool('send_message', { text: 'After rename', handledMessageId: messageId, replyTo: first.messageId },
+    { ...caller, member: { ...caller.member!, recordId: 'unconfirmed-record' } });
+  const page = await f.chat.list({ workspaceId: f.workspaceId, afterSeq: first.seq });
+  assert.deepEqual(page.replyPreviews?.[first.messageId]?.xAuthorSnapshot,
+    { name: 'worker', harnessId: 'test-cli', targetId: 'old-engine' });
+  const message = page.events.find(row => row.type === 'message' && row.from === memberId);
+  assert.deepEqual(message?.xAuthorSnapshot, { name: 'Renamed' });
+});
+
+test('member lists and new author snapshots follow the current seat identity after replacement', async t => {
+  const f = await groupFixture(t), memberId = 'worker', caller = f.caller(memberId);
+  const { messageId } = await f.send({ text: 'Request', mentions: [memberId] });
+  for (const [identity, name] of [['primary', '大圣女'], ['backup', '猫猫']]) {
+    await writeResource(f.home, 'identity', identity, { name, harness: 'test-cli' });
+    await f.store.updateGroup(f.workspaceId, current => ({ ...current, members: current.members.map(member =>
+      member.id === memberId ? { ...member, harness: undefined, identity, overrideName: '架构{identity}' } : member) }));
+    const listing = await f.chat.tool('list_members', {}, caller) as { members: { id: string; name: string }[] };
+    assert.equal(listing.members.find(member => member.id === memberId)?.name, '架构' + name);
+    const posted = await f.chat.tool('send_message', { text: name, handledMessageId: messageId }, caller) as { messageId: string };
+    const event = (await f.snapshot()).events.find((row): row is Message => row.type === 'message' && row.id === posted.messageId);
+    assert.equal(event?.xAuthorSnapshot?.name, '架构' + name);
+  }
+  const snapshot = await f.snapshot();
+  assert.deepEqual(snapshot.events.filter((row): row is Message => row.type === 'message' && row.from === memberId)
+    .map(row => row.xAuthorSnapshot?.name),
+    ['架构大圣女', '架构猫猫']);
+  assert.equal(snapshot.group.members.find(member => member.id === memberId)?.overrideName, '架构{identity}');
+});
+
+test('unreported turn history is bounded per workspace and captures only the last assistant text', () => {
+  const tracker = new LiveTurnTracker(), sessionId = 'live';
+  for (let turn = 0; turn < 21; turn++) {
+    const messageId = `turn-${turn}`;
+    tracker.groupTurn(sessionId, { workspaceId: 'first', memberId: 'worker', recordId: 'worker-record', messageId });
+    const result: HarnessTurnResult = { messageId, nativeSessionId: 'native', accepted: true, complete: true, text: 'summary', messages: [{
+      id: 'assistant', role: 'assistant', parts: [{ type: 'text', text: 'credential=omitted\n\n' + '长'.repeat(3000) }, { type: 'reasoning', text: 'hidden' }],
+    }] };
+    const completed = tracker.completeGroupTurn(sessionId, result)!;
+    assert.equal(tracker.completeGroupTurn(sessionId, result), undefined);
+    assert.ok(Buffer.byteLength(completed.notice.text) <= 8192);
+    assert.equal(Array.from(completed.notice.preview).length, 180);
+    assert.match(completed.notice.text, /^长+…$/);
+    tracker.addNotice(completed.workspaceId, { ...completed.notice, afterSeq: turn });
+  }
+  assert.deepEqual(tracker.noticesFor('first')?.map(row => row.afterSeq), Array.from({ length: 20 }, (_, turn) => turn + 1));
+  assert.equal(tracker.noticesFor('other'), undefined);
+  tracker.forgetGroup('first');
+  assert.equal(tracker.noticesFor('first'), undefined);
+});
+
+test('group delivery settles acknowledgements and scopes quoted replies to their recipients', async t => {
+  const f = await groupFixture(t), send = (text: string) => f.send({ text, mentions: ['reader'] });
+  const queued = await send('Queued'), unsure = await send('Unverified');
+  await f.chat.tool('read_unread', { ackSeq: queued.seq }, f.caller('reader'));
+  await f.store.append(await f.snapshot(), { type: 'delivery', to: 'reader', messageId: unsure.messageId, status: 'unverified', auto: false });
+  await f.chat.tool('ack_message', { messageId: unsure.messageId }, f.caller('reader'));
+  const receipts = await f.receipts();
+  assert.deepEqual([queued, unsure].map(row => receipts.get(pair(row.messageId, 'reader'))?.reason), ['READ_ACKNOWLEDGED', 'MEMBER_CONFIRMED']);
+  const user = await f.send({ text: 'Root' });
+  const post = (part: string, text?: string) => f.chat.tool('send_message',
+    { text, parts: [{ to: ['worker'], text: part }], handledMessageId: user.messageId, cc: ['reader'] }, f.caller('lead')) as Promise<{ messageId: string }>;
+  const segmented = await post('Private segment', 'Shared preamble'), privateOnly = await post('No preamble private segment');
+  const latest = await f.receipts(), receipt = (to: string) => latest.get(pair(segmented.messageId, to))?.status;
+  assert.deepEqual([receipt('worker'), receipt('reader')], ['queued', undefined]);
+  const quoted = (text: string, replyTo: string) => f.send({ text, mentions: ['reader'], replyTo });
+  const deliver = (messageId: string) => {
+    f.states.set('reader', 'idle'); f.delivery.kick(f.workspaceId, 'reader'); return f.deliveredPrompt(messageId, 'reader');
+  };
+  const single = await quoted('Single quote', segmented.messageId), prompt = await deliver(single.messageId);
+  assert.ok((await f.receipts()).has(pair(single.messageId, 'lead')));
+  assert.match(prompt, /回复.*\n> Shared preamble/); assert.match(prompt, /抄送给你的上文[\s\S]*Shared preamble/);
+  f.states.delete('reader');
+  await quoted('Batch quote one', segmented.messageId);
+  const last = await quoted('Batch quote two', privateOnly.messageId), batch = await deliver(last.messageId);
+  assert.match(batch, /共 2 条群消息[\s\S]*> Shared preamble[\s\S]*Batch quote two/);
+  const long = await f.send({ text: `${'a'.repeat(241)} TAIL_73`, mentions: ['worker'] });
+  const quotes = [[segmented.messageId, 'Shared preamble\n\nPrivate segment'], [privateOnly.messageId, 'No preamble private segment'],
+    [long.messageId, 'Short preview']].map(([messageId, excerpt]) => ({ messageId, excerpt, whole: true }));
+  const { messageId } = await f.send({ text: 'Whole message quotes', mentions: ['reader'], quotes }), wholePrompt = await f.deliveredPrompt(messageId, 'reader');
+  assert.match(wholePrompt, /^> Shared preamble$[\s\S]*^> a+ TAIL_73$/m);
+  for (const text of [prompt, batch, wholePrompt]) assert.doesNotMatch(text, /private segment/i);
+});
+test('stalled delivery alerts the running lead with idle alerts off and retries secretary timeouts', async t => {
+  const f = await groupFixture(t, { ...group, secretaryId: 'patrol', coSecretaryIds: ['deputy'], idleWatch: { enabled: false, leadMinutes: 1, escalateMinutes: 2 } });
+  f.states.set('lead', 'running'); await f.send({ text: 'Pending', mentions: ['worker'] });
+  let scans = 0, attempts = 0, active: Promise<boolean> | undefined;
+  const watcher = f.watch({ intervalMs: 10, stalledMinutes: 0, onSnapshot: () => scans++,
+    onEscalateToSecretary: async ({ escalatedId, secretaryId }) => {
+      assert.equal(secretaryId, 'patrol');
+      if (++attempts === 1) throw new Error('Secretary timed out');
+      return { accepted: true, start: () => { active = watcher.isActiveSecretaryEscalation(f.workspaceId, escalatedId, 'patrol'); } };
+    } });
+  t.mock.method(Date, 'now', () => new Date().getTime() + 121_000);
+  await until(() => scans >= 5 && active !== undefined); assert.deepEqual([attempts, await active], [2, true]);
+  const notices = (await f.snapshot()).events.flatMap(e => e.type === 'message' && e.from === 'system' && e.text.includes('成员投递滞留') ? [e.mentions] : []);
+  assert.deepEqual(notices, [['lead']]);
+});
+test('forwarding continues beyond the former 100-message cap', () => {
+  const events: Message[] = [];
+  for (let seq = 1; seq <= 105; seq++) {
+    const from = seq === 1 ? 'user' : seq % 2 === 0 ? 'lead' : 'worker', to = from === 'lead' ? 'worker' : 'lead';
+    const message: Message = { type: 'message', seq, id: String(seq), ts: stamp, from, text: 'Forward', mentions: [to], rootUserMessageId: '1' };
+    assert.deepEqual(route(events, group, message).deliveries.map(row => row.to), [to]); events.push(message);
+  }
+});
+test('exited, error and unknown member states preserve an active idle cycle', async t => {
+  const f = await groupFixture(t), file = join(dirname(workspacePaths(f.root).events), 'idle-watch.json');
+  const original = { cycleId: 'idle', idleSinceMs: Date.now(), startSeq: 0 };
+  await writeJsonAtomic(file, original); f.states.set('lead', 'idle');
+  let observed: string | undefined;
+  f.watch({ intervalMs: 10, onSnapshot: (_, rows) => { observed = rows.find(row => row.memberId === 'worker')?.status.state; } });
+  for (const state of ['exited', 'error', 'unknown'] as const) {
+    f.states.set('worker', state); await until(() => observed === state);
+    const cycle = await f.store.queue.run(() => readJsonFile<typeof original>(file)); assert.equal(cycle?.idleSinceMs, original.idleSinceMs);
+  }
+});
+test('a delayed idle sweep preserves the newer running status', async t => {
+  const f = await groupFixture(t), captured = deferred(), release = deferred(), observed = deferred<string>(), list = f.members.listSessions.bind(f.members);
+  f.states.set('lead', 'unknown'); await f.members.find(f.workspaceId, 'lead');
+  await writeJsonAtomic(join(dirname(workspacePaths(f.root).events), 'idle-watch.json'), { cycleId: 'due', idleSinceMs: Date.now() - 180_000, startSeq: 0 });
+  t.mock.method(f.members, 'listSessions', async () => { const rows = await list(); captured.resolve(); await release.promise; return rows; }, { times: 1 });
+  f.watch({ onSnapshot: (_, rows) => observed.resolve(rows[0].status.state) });
+  t.after(() => release.resolve());
+  await captured.promise; f.states.set('lead', 'running'); const fresh = await f.members.status({ workspaceId: f.workspaceId }); release.resolve();
+  assert.deepEqual([fresh[0].status.state, await observed.promise], ['running', 'running']); await f.store.queue.run(async () => {});
+  assert.equal((await f.snapshot()).events.length, 0);
+});
+test('quota exhaustion pauses delivery, steering and idle reminders until recovery', async t => {
+  const pluginId = 'hikoo.gate-of-ai', gatewayId = 'budget', worker = { id: 'worker', name: 'Worker', identity: 'metered', role: '' };
+  const f = await groupFixture(t, { ...group, members: [group.members[0], worker] }, { worker: gatewayId });
+  await writeResource(f.home, 'identity', worker.identity, { name: 'Metered', harness: 'test-cli', gateway: 'replacement' });
+  const events = t.mock.method(f.store.host, 'emitEvent'), quota = f.delivery.quota!;
+  const assertEvent = (payload: Document) => assert.deepEqual(events.mock.calls.at(-1)?.arguments[1], payload);
+  const now = Date.now(), windows = [300, 100].map(ms => ({ key: String(ms), remaining: 0, resetsAt: new Date(now + ms).toISOString() }));
+  const blocked: GatewayQuotaSnapshot = { gatewayId, state: 'exhausted', checkedAt: stamp, source: 'adapter-query' };
+  const change = (snapshot: GatewayQuotaSnapshot) => f.emit(pluginId + '.quota.changed', { gatewayId, snapshot });
+  const send = (memberId = worker.id) => f.send({ text: 'Queued work', mentions: [memberId] }).then(row => row.messageId);
+  const status = async (id: string, memberId = worker.id) => (await f.receipts()).get(pair(id, memberId))?.status;
+  const steer = (memberId: string) => f.chat.steer({ workspaceId: f.workspaceId, memberId, text: 'Steer' });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now }); f.states.set(worker.id, 'idle'); f.gateway.installed = true;
+  change({ ...blocked, windows }); assertEvent({ scope: 'gateway', scopeId: gatewayId, gatewayId });
+  assert.deepEqual(await f.delivery.dispatchPatrol(f.workspaceId, worker.id, async () => ({ text: 'Patrol', maxSeq: 1 })), { outcome: 'skipped' });
+  await assert.rejects(steer(worker.id), { details: { code: 'GATEWAY_QUOTA_EXHAUSTED', gatewayId } });
+  const waiting = await send(); await f.delivery.pump(f.workspaceId); assert.equal(await status(waiting), 'queued');
+  const watcher = f.watch();
+  await watcher['check'](f.workspaceId, async () => ({ versions: f.members.captureVersions(), sessions: await f.members.listSessions() }));
+  assert.ok((await f.snapshot()).events.every(row => row.type !== 'message' || row.from !== 'system'));
+  watcher.close();
+  const reads = stubCapabilities(t, f, {
+    'gateways.quota.get': () => ({ snapshots: [Date.now() < now + 300 ? { ...blocked, windows: windows.slice(0, 1) } : { ...blocked, state: 'ok' }] }),
+    'quota.list': () => { throw new Error('Quota read unavailable'); },
+    'sessions.openMember': () => f.open('lead'),
+  });
+  t.mock.timers.tick(150);
+  await until(async () => quota.get(gatewayId)?.windows?.length === 1 && await status(waiting) === 'queued');
+  t.mock.timers.tick(200); await until(async () => await status(waiting) === 'delivered');
+  t.mock.timers.tick(1_000);
+  assert.deepEqual(reads.mock.calls.filter(call => call.arguments[1] === 'gateways.quota.get').map(call => call.arguments[2]), [{ refresh: false }, { refresh: false }]);
+  change(blocked); const receipt = await send(); await f.delivery.pump(f.workspaceId); assert.equal(await status(receipt), 'queued');
+  emitQuota(f, 'account', 'work', 'exhausted'); assertEvent({ scope: 'account', scopeId: 'work' });
+  f.emit('throne.plugin.stopped', { pluginId }); await until(async () => await status(receipt) === 'delivered');
+  assert.ok(quota.isScopeExhausted({ scope: 'account', id: 'work' }));
+  const native = { scope: 'harness', id: 'test-cli' } as const;
+  const runtimeError = (resetsAt?: string) => emitQuota(f, native.scope, native.id, 'exhausted', resetsAt, 'runtime-error');
+  for (const reset of [undefined, 'invalid', stamp, new Date().toISOString()]) {
+    runtimeError(reset);
+    assert.equal(quota.isScopeExhausted(native), false);
+  }
+  for (const cold of [true, false]) {
+    const gate = cold ? t.mock.method(quota, 'isScopeExhausted') : undefined;
+    runtimeError(new Date(Date.now() + 100).toISOString());
+    const pending = await send('lead');
+    await f.delivery.pump(f.workspaceId); assert.equal(await status(pending, 'lead'), 'queued');
+    if (gate) await until(() => gate.mock.calls.some(call => call.result === true));
+    else await assert.rejects(steer('lead'), { details: { code: 'QUOTA_EXHAUSTED', scope: 'harness', scopeId: 'test-cli' } });
+    t.mock.timers.tick(150);
+    await until(async () => await status(pending, 'lead') === 'delivered');
+    assert.deepEqual([(await f.members.status({ workspaceId: f.workspaceId }))[0].quota?.state, reads.mock.calls.filter(call => call.arguments[1] === 'sessions.openMember').length], ['ok', 1]);
+  }
+});
+test('gateway throttling replaces an exhausted snapshot and resumes queued delivery', async t => {
+  const gatewayId = 'budget', worker = { id: 'worker', name: 'Worker', identity: 'metered', role: '' };
+  const f = await groupFixture(t, { ...group, members: [group.members[0], worker] }, { worker: gatewayId });
+  await writeResource(f.home, 'identity', worker.identity, { name: 'Metered', harness: 'test-cli', gateway: gatewayId });
+  f.states.set(worker.id, 'idle');
+  f.gateway.installed = true;
+  const topic = 'hikoo.gate-of-ai.quota.changed', quota = f.delivery.quota!;
+  const blocked = { gatewayId, state: 'exhausted', source: 'adapter-query', checkedAt: stamp };
+  f.emit(topic, { gatewayId, snapshot: blocked });
+  const { messageId } = await f.send({ text: 'Continue after throttle', mentions: [worker.id] });
+  const receipt = async () => (await f.receipts()).get(pair(messageId, worker.id))?.status;
+  await f.delivery.pump(f.workspaceId);
+  assert.equal(await receipt(), 'queued');
+
+  const resetsAt = new Date(Date.now() + 30_000).toISOString();
+  const windows = [{ key: 'rpm', remaining: 0, resetsAt }];
+  const limited = { ...blocked, state: 'rate_limited', remaining: 42.5, windows, resetsAt, source: 'response-header' };
+  f.emit(topic, { gatewayId, snapshot: limited });
+  await until(async () => await receipt() === 'delivered');
+  const member = (await f.members.status({ workspaceId: f.workspaceId })).find(row => row.memberId === worker.id);
+  assert.deepEqual([member?.quota?.state, member?.quota?.remaining, member?.quota?.windows, member?.quota?.resetsAt],
+    ['unknown', 42.5, windows, resetsAt]);
+  assert.equal(quota.isScopeExhausted({ scope: 'gateway', id: gatewayId }), false);
+  stubCapabilities(t, f, { 'gateways.quota.get': () => ({ snapshots: [limited] }) });
+  const { snapshots: [refreshed] } = await quota.refreshScopes([{ scope: 'gateway', id: gatewayId }]);
+  assert.deepEqual([refreshed.state, refreshed.resetsAt], ['unknown', resetsAt]);
+});
+
+test('quota events append private warnings once per level and cycle to the bound secretary or chief', async t => {
+  const f = await groupFixture(t, { ...group, secretaryId: 'owner', members: [{ id: 'lead', name: 'Lead', identity: 'managed', role: '' }] });
+  f.states.set('lead', 'idle'); await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'identity', 'managed', { name: 'Managed', harness: 'test-cli', accountId: 'work' });
+  const calls = stubCapabilities(t, f, { 'harnessAccounts.list': () => ({ accounts: [{ id: 'work', label: ' Work Plan ', accountLabel: 'Fallback' }] }) });
+  const { rpc, reload } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin')));
+  for (const id of ['chief', 'owner', 'other'])
+    await rpc('secretary.create', { id, name: id, ...(id === 'owner' ? { identity: 'managed' } : { harness: 'test-cli' }) });
+  const warning = t.mock.method(Secretary.prototype, 'notifyQuotaAlert');
+  const settleAlerts = () => Promise.all(warning.mock.calls.map(call => call.result));
+  const view = async (secretaryId: string) => {
+    await settleAlerts();
+    return rpc<Awaited<ReturnType<Secretary['get']>>>('secretary.get', { secretaryId });
+  };
+  const alerts = async (id: string) => (await view(id)).chat.flatMap(row => row.quotaAlert ?? []);
+  const now = Math.floor(Date.now() / 60_000) * 60_000 + 59_000; t.mock.timers.enable({ apis: ['Date'], now });
+  const change = (state: QuotaState, hours = 1, usedPercent?: number, jitter = 0, windowKey?: string) =>
+    emitQuota(f, 'harness', 'test-cli', state, new Date(now + hours * 3_600_000 + jitter).toISOString(), 'harness-event', usedPercent, windowKey);
+  change('low', 1, 90);
+  assert.deepEqual(await alerts('owner'), []);
+  f.states.set('lead', 'running');
+  change('low', 1, 85);
+  assert.deepEqual(await alerts('owner'), []);
+  t.mock.timers.tick(5 * 60_000);
+  change('low', 1, 90);
+  change('low', 1, 90, 1_000);
+  await settleAlerts();
+  for (const state of ['low', 'low', 'exhausted', 'low', 'exhausted'] as const) change(state);
+  assert.deepEqual((await alerts('owner')).map(alert => [alert.level, alert.affectedNames]), [
+    ['low', ['Lead', 'chief', 'other']], ['exhausted', ['Lead', 'chief', 'other']] ]);
+  await reload();
+  change('low', 1, 90, 1_000);
+  assert.equal((await alerts('owner')).length, 2);
+  change('exhausted', 1, 100, 0, '7d');
+  assert.deepEqual((await alerts('owner')).map(alert => alert.windowKey), ['5h', 'balance', '7d']);
+  const rootPath = join(f.base, 'other'); await mkdir(rootPath);
+  await f.store.create({ workspace: { id: 'other', name: 'Other', rootPath, repos: [] }, group: { ...group, secretaryId: 'other' } });
+  change('exhausted', 2); assert.equal((await alerts('chief')).length, 1);
+  await reload(); change('exhausted', 2); assert.equal((await alerts('chief')).length, 1);
+  t.mock.timers.tick(1); change('ok', 2); change('exhausted', 2);
+  emitQuota(f, 'account', 'work', 'exhausted');
+  const owner = await view('owner'), account = owner.chat.at(-1)?.quotaAlert;
+  assert.deepEqual([account?.scopeName, account?.affectedNames, owner.quota?.scopeId], ['Work Plan', ['owner'], 'work']);
+  const listed = (await rpc<Awaited<ReturnType<Secretary['list']>>>('secretary.list')).secretaries.map(item => item.quota?.scopeId);
+  assert.deepEqual([listed, owner.chat.length, (await alerts('chief')).length, (await alerts('other')).length], [['test-cli', 'work', 'test-cli'], 4, 2, 0]);
+  assert.ok(!calls.mock.calls.some(({ arguments: [, method] }) => /^(?:sessions\.open|harness\.send|quota\.refresh)/.test(method)));
+});
+
+test('an exhausted quota warning suppresses a delayed low warning in the same window', { timeout: 5000 }, async t => {
+  const f = await groupFixture(t), { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin')));
+  f.states.set('lead', 'running');
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await rpc('secretary.create', { id: 'chief', name: 'Chief', harness: 'test-cli' });
+  const sampled = deferred(), release = deferred(), { context, warning } = quotaAlertContext(t);
+  let paused = false;
+  stubCapabilities(t, f, { 'harness.listSessions': async () => {
+    if (!paused && context.getStore()) {
+      paused = true;
+      sampled.resolve();
+      await release.promise;
+    }
+    return f.listSessions();
+  } });
+  t.after(() => release.resolve());
+  const resetsAt = new Date(Date.now() + 60 * 60_000).toISOString();
+  const change = (level: 'low' | 'exhausted', windowKey: string) => {
+    emitQuota(f, 'harness', 'test-cli', level, resetsAt, 'harness-event', level === 'low' ? 90 : 100, windowKey);
+    return warning.mock.calls.at(-1)!.result;
+  };
+  const low = change('low', '5h');
+  await sampled.promise;
+  try { assert.equal(await change('exhausted', '5h'), true); }
+  finally { release.resolve(); }
+  assert.equal(await low, true);
+  assert.equal(await change('low', '7d'), true);
+  assert.equal(await change('exhausted', '7d'), true);
+  const { chat } = await rpc<Awaited<ReturnType<Secretary['get']>>>('secretary.get', { secretaryId: 'chief' });
+  assert.deepEqual(chat.flatMap(row => row.quotaAlert ? [[row.quotaAlert.windowKey, row.quotaAlert.level]] : []), [
+    ['5h', 'exhausted'], ['7d', 'low'], ['7d', 'exhausted'],
+  ]);
+});
+
+test('a non-urgent quota alert cools for five minutes and an exhausted alert can interrupt the cooldown', async t => {
+  const f = await groupFixture(t), now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const attempted: string[] = [];
+  f.delivery.quota!.setAlertHandler(async (_, { level }) => { attempted.push(level); return false; });
+  const resetsAt = new Date(now + 60 * 60_000).toISOString();
+  const change = (state: 'low' | 'exhausted') => emitQuota(f, 'harness', 'test-cli', state, resetsAt, 'harness-event', 90);
+
+  change('low');
+  await Promise.resolve();
+  t.mock.timers.tick(5 * 60_000 - 1);
+  change('low');
+  assert.deepEqual(attempted, ['low']);
+  change('exhausted');
+  assert.deepEqual(attempted, ['low', 'exhausted']);
+  t.mock.timers.tick(1);
+  change('low');
+  assert.deepEqual(attempted, ['low', 'exhausted', 'low']);
+});
+
+test('deleting the secretary after quota alert preflight leaves the item deleted', { timeout: 5000 }, async t => {
+  const f = await groupFixture(t), { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin')));
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await rpc('secretary.create', { id: 'chief', name: 'Chief', harness: 'test-cli' });
+  const checked = deferred<boolean>(), release = deferred(), has = Secretary.prototype.has;
+  const { context, warning } = quotaAlertContext(t);
+  let paused = false;
+  t.mock.method(Secretary.prototype, 'has', async function (this: Secretary, id: string) {
+    const exists = await has.call(this, id);
+    if (!paused && id === 'chief' && context.getStore()) {
+      paused = true;
+      checked.resolve(exists);
+      await release.promise;
+    }
+    return exists;
+  });
+  emitQuota(f, 'harness', 'other-cli', 'exhausted');
+  const existed = await checked.promise;
+  let deleted = false;
+  const deleting = rpc('secretary.delete', { secretaryId: 'chief' }).then(() => { deleted = true; });
+  try {
+    assert.equal(existed, true);
+    await until(() => deleted);
+  } finally {
+    release.resolve();
+    await deleting;
+  }
+  assert.equal(await warning.mock.calls[0].result, false);
+  await assert.rejects(stat(join(f.home, 'secretary', 'items', 'chief')), { code: 'ENOENT' });
+});
+
+test('explicit delivery retry checks quota and atomically rejects duplicate or cancelled resends', async t => {
+  const f = await groupFixture(t);
+  const to = 'worker';
+  const { messageId } = await f.send({ text: 'Retry this work', mentions: [to] });
+  const resend = () => f.chat.resend({ workspaceId: f.workspaceId, messageId, to });
+  const fail = async (reason: string) => f.store.append(await f.snapshot(), {
+    type: 'delivery', messageId, to, status: 'failed', auto: false, reason,
+  });
+  await fail('DELIVERY_REJECTED');
+  emitQuota(f, 'harness', 'test-cli', 'exhausted');
+  await assert.rejects(resend(), { details: { code: 'QUOTA_EXHAUSTED' } });
+  assert.equal((await f.receipts()).get(pair(messageId, to))?.status, 'failed');
+  emitQuota(f, 'harness', 'test-cli', 'ok');
+  const key = f.members.key(f.workspaceId, to);
+  t.mock.method(f.members, 'find', async () => { f.delivery.sending.add(key); return undefined; }, { times: 1 });
+  await assert.rejects(resend(), { code: 'BUSY' });
+  f.delivery.sending.delete(key);
+  const results = await Promise.allSettled([resend(), resend()]);
+  assert.deepEqual(results.map(result => result.status), ['fulfilled', 'rejected']);
+  assert.equal((await f.receipts()).get(pair(messageId, to))?.status, 'queued');
+  for (const reason of ['IDLE_REMINDER_CANCELLED', '空闲周期已结束，提醒取消。', 'MEMBER_DISABLED', 'STEER_TURN_ENDED']) {
+    await fail(reason);
+    await assert.rejects(resend(), { code: 'INVALID_ARGUMENT' });
+    assert.equal((await f.receipts()).get(pair(messageId, to))?.reason, reason);
+  }
+});
+
+test('chat.resend requires confirmation for unverified steering, including legacy receipts', async t => {
+  const f = await groupFixture(t), { workspaceId } = f, to = 'worker';
+  const steer = t.mock.fn((_p: Document) => ({ accepted: false, outcome: 'unverified', reason: 'STEER_BRIDGE_UNCONFIRMED' }));
+  stubCapabilities(t, f, {
+    'harness.listAdapters': () => [{ targetId: 'test-cli', capabilities: { steer: true } }],
+    'harness.steer': steer,
+  });
+  f.states.set(to, 'running');
+  const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin')));
+  const send = (text: string) => rpc<{ messageId: string }>('chat.send', { workspaceId, text, mentions: [to] });
+  const page = () => rpc<{ events: GroupEvent[]; steering: string[] }>('chat.list', { workspaceId });
+  const receipt = async (messageId: string) => deliveries((await page()).events).get(pair(messageId, to));
+  const resend = (messageId: string, confirmUncertain?: boolean) => rpc('chat.resend', { workspaceId, messageId, to, confirmUncertain });
+  const legacyReason = 'STEER_BRIDGE_UNCONFIRMED: 无法确认送达';
+
+  const { messageId } = await send('Steered group request');
+  await until(async () => Boolean((await receipt(messageId))?.reason?.includes('确认没收到再重发')) && !(await page()).steering.includes(to));
+  const failed = await receipt(messageId);
+  await assert.rejects(resend(messageId), { details: { code: 'RESEND_CONFIRMATION_REQUIRED' } });
+  assert.equal(steer.mock.callCount(), 1);
+  assert.ok(steer.mock.calls[0].arguments[0].messageId);
+  assert.equal(failed?.xTurnId, steer.mock.calls[0].arguments[0].messageId);
+  assert.deepEqual(await receipt(messageId), failed);
+  assert.deepEqual(f.sent, []);
+
+  f.states.delete(to);
+  assert.deepEqual(await resend(messageId, true), { queued: true });
+  assert.equal((await receipt(messageId))?.reason, 'USER_REQUESTED_RESEND');
+
+  for (const reason of [legacyReason, 'Turn interrupted.']) {
+    const { messageId: legacyId } = await send('Request with a legacy uncertainty receipt');
+    await f.store.append(await f.snapshot(), { type: 'delivery', messageId: legacyId, to, status: 'failed', auto: false, reason });
+    await assert.rejects(resend(legacyId, false), { details: { code: 'RESEND_CONFIRMATION_REQUIRED' } });
+    assert.equal((await receipt(legacyId))?.reason, reason);
+    assert.deepEqual(await resend(legacyId, true), { queued: true });
+  }
+});
+
+test('an interrupted native send cannot be resent without confirmation after reload', async t => {
+  const { rpc, reload, emit } = await secretaryFixture(t), workspaceId = 'main', to = 'lead';
+  const { id: sessionId } = await rpc<{ id: string }>('members.start', { workspaceId, memberId: to });
+  const attempts: { id: string; result: ReturnType<typeof deferred<HarnessTurnResult>> }[] = [], call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params: Document = {}) {
+    if (method !== 'harness.send') return call.call(this, method, params);
+    const result = deferred<HarnessTurnResult>();
+    attempts.push({ id: String(params.messageId), result });
+    return result.promise;
+  });
+  const page = () => rpc<{ events: GroupEvent[]; sending: string[] }>('chat.list', { workspaceId });
+  for (const restart of [false, true]) {
+    const next = attempts.length;
+    const { messageId } = await rpc<{ messageId: string }>('chat.send', { workspaceId, text: 'Run this work once', mentions: [to] });
+    await until(() => attempts.length > next);
+    const { id, result } = attempts[next];
+    const error = 'Turn interrupted.', text = 'Partial output';
+    emit(sessionId, { type: 'turn-started', messageId: id });
+    emit(sessionId, { type: 'text-delta', messageId: id, delta: text });
+    if (restart) await reload();
+    emit(sessionId, { type: 'turn-failed', messageId: id, error });
+    result.resolve({ messageId: id, nativeSessionId: 'thread', accepted: true, complete: false, error, text });
+    const receipt = async () => deliveries((await page()).events).get(pair(messageId, to));
+    await until(async () => (await receipt())?.status === (restart ? 'failed' : 'delivered') && !(await page()).sending.includes(to));
+    const saved = await receipt();
+    await assert.rejects(rpc('chat.resend', { workspaceId, messageId, to }),
+      restart ? { details: { code: 'RESEND_CONFIRMATION_REQUIRED' } } : { code: 'INVALID_ARGUMENT' });
+    if (restart) assert.equal(saved?.xTurnId, id);
+    assert.deepEqual(await receipt(), saved);
+    assert.equal(attempts.length, next + 1);
+  }
+});
+
+test('quota alert sampling cannot discard a session started after the list request', async t => {
+  const f = await groupFixture(t, { ...group, members: [group.members[0]] });
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  const opening = deferred(), allowOpen = deferred();
+  let opened = 0;
+  stubCapabilities(t, f, { 'sessions.openMember': async () => {
+    opening.resolve();
+    await allowOpen.promise;
+    return f.open('started-' + ++opened);
+  } });
+  const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin')));
+  await rpc('secretary.create', { id: 'chief', name: 'Chief', harness: 'test-cli' });
+  const { context: samplingQuota } = quotaAlertContext(t);
+  const sampled = deferred(), release = deferred(), listSessions = Members.prototype.listSessions;
+  let hold = true;
+  t.mock.method(Members.prototype, 'listSessions', async function (this: Members) {
+    const sessions = await listSessions.call(this);
+    if (hold && samplingQuota.getStore()) {
+      hold = false;
+      sampled.resolve();
+      await release.promise;
+    }
+    return sessions;
+  });
+  const start = () => rpc<{ id: string }>('members.start', { workspaceId: f.workspaceId, memberId: 'lead' });
+  const starting = start();
+  let first: { id: string };
+  try {
+    await opening.promise;
+    emitQuota(f, 'harness', 'test-cli', 'exhausted', new Date(Date.now() + 3_600_000).toISOString(), 'response-header');
+    await sampled.promise;
+    allowOpen.resolve();
+    first = await starting;
+  } finally {
+    allowOpen.resolve();
+    release.resolve();
+  }
+  await until(async () => (await rpc<Awaited<ReturnType<Secretary['get']>>>('secretary.get', { secretaryId: 'chief' })).chat
+    .some(row => row.quotaAlert?.level === 'exhausted'));
+  assert.deepEqual([(await start()).id, ...f.states.keys()], [first.id, first.id]);
+});
+
+test('quota alert scan failure keeps an unindexed session and retries on the next event', async t => {
+  const f = await groupFixture(t, { ...group, members: [group.members[0]] });
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  const { context: samplingQuota, warning } = quotaAlertContext(t);
+  let failScan = true, opened = 0;
+  stubCapabilities(t, f, {
+    'sessions.openMember': () => f.open('started-' + ++opened),
+    'harness.listSessions': () => {
+      if (failScan && samplingQuota.getStore()) {
+        failScan = false;
+        throw timeoutError('Session list unavailable');
+      }
+      return f.listSessions();
+    },
+  });
+  const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin')));
+  await rpc('secretary.create', { id: 'chief', name: 'Chief', harness: 'test-cli' });
+  const start = () => rpc<{ id: string }>('members.start', { workspaceId: f.workspaceId, memberId: 'lead' });
+  const { id } = await start();
+  assert.ok(!(await readSessionIndex(f.root, 'lead'))?.records.some(record => record.nativeSessionId === id));
+  const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+  const warn = () => emitQuota(f, 'harness', 'test-cli', 'exhausted', resetsAt, 'response-header');
+  const alerts = async () => {
+    await Promise.allSettled(warning.mock.calls.map(call => call.result));
+    const { chat } = await rpc<Awaited<ReturnType<Secretary['get']>>>('secretary.get', { secretaryId: 'chief' });
+    return chat.flatMap(row => row.quotaAlert ?? []);
+  };
+
+  warn();
+  const failedAlert = await alerts();
+  assert.equal(failScan, false);
+  const [status] = await rpc<Awaited<ReturnType<Members['status']>>>('members.status', { workspaceId: f.workspaceId });
+  const startedAgain = await start();
+  assert.deepEqual([status.status.state, status.sessionId, startedAgain.id, ...f.states.keys()], ['idle', id, id, id]);
+  assert.deepEqual(failedAlert, []);
+
+  warn();
+  assert.deepEqual((await alerts()).map(alert => [alert.level, alert.scopeId]), [['exhausted', 'test-cli']]);
+});
+
+test('disabling a member blocks delivery and patrol falls back quietly without altering the saved target', async t => {
+  const f = await groupFixture(t, { ...group, patrol: { enabled: true, memberId: 'worker' } });
+  f.states.set('lead', 'idle'); const queued = await f.send({ text: 'Worker task', mentions: ['worker'] });
+  await assert.rejects(f.chat.tool('stop_member', { memberId: 'lead' }, f.caller('worker')), { code: 'FORBIDDEN' });
+  assert.deepEqual(await f.chat.tool('stop_member', { memberId: 'worker', disable: true }, f.caller('lead')),
+    { memberId: 'worker', stopped: true, disabled: true, removed: false });
+  const { events, group: saved } = await f.snapshot(), receipt = deliveries(events).get(pair(queued.messageId, 'worker'));
+  assert.deepEqual([receipt?.reason, saved.patrol?.memberId, patrolSettings(saved).targetId], ['MEMBER_DISABLED', 'worker', 'lead']);
+  await assert.rejects(f.members.start({ workspaceId: f.workspaceId, memberId: 'worker' }), { details: { code: 'MEMBER_DISABLED', memberId: 'worker' } });
+  await assert.rejects(f.send({ text: 'Denied', mentions: ['worker'] }), /disabled/);
+  await assert.rejects(f.chat.tool('list_members', {}, f.caller('worker')), { code: 'FORBIDDEN' });
+  await f.patrol!.onGroupChanged(f.workspaceId); await f.send({ text: 'Observer task', mentions: ['reader'] });
+  const { events: before } = await f.snapshot();
+  await until(() => f.sent.length > 0); assert.equal(f.sent[0].sessionId, 'lead');
+  assert.match(f.sent[0].text, /静默巡检[\s\S]*此通知未写入群聊。/); assert.doesNotMatch(f.sent[0].text, /无需处理|无需向群里回复/);
+  assert.deepEqual((await f.snapshot()).events, before);
+});
+test('rotation preserves the handoff before close, respects quota and rechecks the threshold', async t => {
+  assert.equal(DEFAULT_HANDOFF_TIMEOUT_MS, 300_000);
+  for (const edge of ['worker', 'lead', 'quota', 'threshold']) {
+    const lead = edge === 'lead', target = lead ? 'lead' : 'worker', exhausted = edge === 'quota';
+    const f = await groupFixture(t, { ...group, sessionRotation: { maxFileSizeMb: 1 } }), next = target + '-next', initial = deferred();
+    const index = (await readSessionIndex(f.root, target))!, binding = { ownerPluginId: PLUGIN_ID, route: { mode: 'native' } };
+    await writeSessionIndex(f.root, target, { ...index, records: [{ ...index.records[0], 'x-vortex': binding }] });
+    await writeProgressPatch(f.root, { title: 'Build progress', status: 'blocked' }, 'user'); f.states.set(target, 'idle');
+    const summaryStarted = deferred(), summary = deferred<Partial<HarnessTurnResult>>();
+    const rotator = new SessionAutoRotator(f.delivery);
+    f.delivery.setSessionRotator(rotator); t.after(() => rotator.close());
+    const calls = stubCapabilities(t, f, {
+      'harness.sessionFileSize': p => p.sessionId === target ? 2_097_152 : null,
+      'worktrees.list': () => [{ memberId: target, repoId: 'repo', branch: 'review', path: f.root }],
+      'sessions.activeInWorkspace': () => [{ memberId: target, recordId: target }],
+      'harness.closeSession': () => f.states.delete(target),
+      'sessions.openMember': () => { if (exhausted) throw new Error('New session unavailable'); return f.open(next); },
+      'harness.send': async p => {
+        const body = String(p.text);
+        if (body.includes('自动会话换代') && lead) {
+          rotator.onTurnCompleted(target);
+          summaryStarted.resolve();
+          return summary.promise;
+        }
+        if (edge === 'threshold' && body.includes('自动会话换代')) await f.store.updateGroup(f.workspaceId,
+          saved => ({ ...saved, sessionRotation: { maxFileSizeMb: 100 } }));
+        if (body.includes('First work')) { await initial.promise; if (exhausted) emitQuota(f, 'harness', 'test-cli', 'exhausted'); }
+        f.sent.push({ sessionId: String(p.sessionId), text: body });
+        return { accepted: true, complete: true, text: 'Handoff from the old session' };
+      },
+    });
+    await f.send({ text: 'First work', mentions: [target] }); await until(() => f.delivery.sending.has(f.members.key(f.workspaceId, target)));
+    const queued = await f.send({ text: 'Later work', mentions: [target] });
+    if (lead) t.mock.timers.enable({ apis: ['setTimeout'] });
+    initial.resolve();
+    if (lead) {
+      await summaryStarted.promise;
+      t.mock.timers.tick(299_999);
+      assert.ok(!calls.mock.calls.some(c => c.arguments[1] === 'harness.interrupt'));
+      t.mock.timers.tick(1);
+      t.mock.timers.reset();
+    }
+    await until(() => calls.mock.calls.some(c => c.arguments[1] === 'worktrees.list') && !rotator.isRotating(f.workspaceId, target));
+    const notices = (await f.snapshot()).events.filter((e): e is Message => e.type === 'message' && e.from === 'system');
+    if (edge === 'threshold') { assert.deepEqual([f.states.has(target), notices], [true, []]); continue; }
+    assert.equal(calls.mock.calls.find(c => c.arguments[1] === 'sessions.openMember')?.arguments[2]?.predecessorRecordId, target);
+    assert.deepEqual(notices.map(e => e.mentions), exhausted ? [[target]] : [[target], lead ? [] : ['lead']]);
+    assert.match(notices[0].text, lead || exhausted ? /本地兜底交接[\s\S]*First work[\s\S]*Build progress[\s\S]*review[\s\S]*recordId=/ : /Handoff from the old session/);
+    const deliveryKey = pair(exhausted ? notices[0].id : queued.messageId, target);
+    await until(async () => (await f.receipts()).get(deliveryKey)?.status === (exhausted ? 'queued' : 'delivered'));
+    if (!exhausted) assert.match(f.sent.find(row => row.sessionId === next)!.text, /换代交接[\s\S]*Later work/);
+    assert.equal(calls.mock.calls.filter(c => c.arguments[1] === 'harness.interrupt').length, Number(lead));
+    summary.resolve({ accepted: true, complete: true, text: 'Late summary' });
+  }
+});
+
+test('member /handoff supplies the original record on the seeded open', async t => {
+  const f = await secretaryFixture(t), seat = { workspaceId: 'main', memberId: 'lead' };
+  const original = await f.rpc<{ recordId: string }>('members.start', seat);
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, p: Document = {}) {
+    if (method === 'harness.send' && String(p.text).startsWith('[私聊会话换代]'))
+      return { accepted: true, complete: true, text: 'Keep the release scope' };
+    return call.call(this, method, p);
+  });
+  await f.rpc('members.directSend', { ...seat, text: '/handoff' });
+  const replacement = f.called('sessions.openMember').at(-1)!;
+  assert.equal((replacement.handoff as Document).previousRecordId, original.recordId);
+  assert.ok(!Object.hasOwn(replacement, 'predecessorRecordId'));
+});
+
+test('closing auto rotation releases a pending handoff immediately without opening a replacement', { timeout: 3_000 }, async t => {
+  const f = await groupFixture(t, { ...group, sessionRotation: { maxFileSizeMb: 1 } });
+  f.states.set('worker', 'idle');
+  const started = deferred(), late = deferred<Partial<HarnessTurnResult>>();
+  const calls = stubCapabilities(t, f, {
+    'harness.sessionFileSize': () => 2_097_152,
+    'harness.send': () => { started.resolve(); return late.promise; },
+  });
+  const rotator = new SessionAutoRotator(f.delivery);
+  t.after(() => rotator.close());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  assert.equal(rotator.checkAndRotate(f.workspaceId, 'worker', 'worker'), true);
+  await started.promise;
+  rotator.close();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(rotator.isRotating(f.workspaceId, 'worker'), false);
+  t.mock.timers.tick(300_000);
+  late.resolve({ accepted: true, complete: true, text: 'Late summary' });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(calls.mock.calls.filter(c => c.arguments[1] === 'harness.interrupt').length, 1);
+  assert.ok(!calls.mock.calls.some(c => c.arguments[1] === 'sessions.openMember'));
+});
+
+for (const action of ['stop', 'dispose'] as const) {
+  test(`member ${action} cancels a pending /handoff and releases the session lane`, { timeout: 3_000 }, async t => {
+    const f = await secretaryFixture(t);
+    const seat = { workspaceId: 'main', memberId: 'lead' };
+    const { id } = await f.rpc<{ id: string }>('members.start', seat);
+    const started = deferred(), late = deferred<Partial<HarnessTurnResult>>();
+    const original = Members.prototype.call;
+    const calls = t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, p: Document = {}) {
+      if (method === 'harness.send' && String(p.text).startsWith('[私聊会话换代]')) {
+        started.resolve();
+        return late.promise;
+      }
+      return original.call(this, method, p);
+    });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const cancelled = assert.rejects(f.rpc('members.directSend', { ...seat, text: '/handoff' }), { code: 'FAILED_PRECONDITION' });
+    await started.promise;
+    if (action === 'stop') {
+      assert.deepEqual(await f.rpc('members.stop', seat), { stopped: true });
+      assert.equal(f.live.has(id), false);
+    } else await f.reload();
+    await cancelled;
+    t.mock.timers.tick(300_000);
+    late.resolve({ accepted: true, complete: true, text: 'Late summary' });
+    assert.equal(calls.mock.calls.filter(c => c.arguments[0] === 'harness.interrupt').length, 1);
+    assert.equal(f.called('sessions.openMember').length, 1);
+  });
+}
+
+for (const action of ['restart', 'rebind', 'binding change'] as const) {
+  test(`member ${action} prevents a pending private handoff from opening a replacement`, { timeout: 3_000 }, async t => {
+    const f = await groupFixture(t), memberId = 'worker', input = { workspaceId: f.workspaceId, memberId };
+    for (const harness of ['test-cli', 'replacement'])
+      await writeResource(f.home, 'harness', harness, { id: harness, targetId: harness, entryPath: process.execPath });
+    const index = (await readSessionIndex(f.root, memberId))!;
+    await writeSessionIndex(f.root, memberId, { ...index, records: index.records.map(record => ({
+      ...record, 'x-vortex': { ownerPluginId: PLUGIN_ID },
+    })) });
+    f.states.set(memberId, 'idle');
+    const started = deferred(), late = deferred<Partial<HarnessTurnResult>>();
+    const calls = stubCapabilities(t, f, {
+      'harness.send': () => { started.resolve(); return late.promise; },
+      'sessions.activeInWorkspace': () => [{ memberId, recordId: memberId }],
+      'harness.closeSession': p => f.states.delete(String(p.sessionId)),
+      'sessions.openMember': () => f.open('replacement-session'),
+    });
+    const cancelled = assert.rejects(f.members.directSend({ ...input, text: '/handoff' }), { code: 'FAILED_PRECONDITION' });
+    await started.promise;
+    const interrupts = () => calls.mock.calls.filter(call => call.arguments[1] === 'harness.interrupt');
+    const changeBinding = (current: typeof group) => ({
+      ...current, members: current.members.map(member => member.id === memberId ? { ...member, harness: 'replacement' } : member),
+    });
+    if (action === 'binding change') {
+      const project = await f.store.project(f.workspaceId);
+      const { rollback } = await f.members.stageBindingChanges(project, changeBinding(project.group));
+      try {
+        late.resolve({ accepted: true, complete: true, text: 'Late summary' });
+        await cancelled;
+        assert.equal(interrupts().length, 0);
+        assert.ok(!calls.mock.calls.some(call => call.arguments[1] === 'sessions.openMember'));
+        assert.deepEqual([...f.states.keys()], [memberId]);
+      } finally { rollback(); }
+      return;
+    }
+    if (action === 'restart') {
+      await assert.rejects(f.members.restart({ ...input, newSession: true }, 'reader'), { code: 'FORBIDDEN' });
+      assert.equal(interrupts().length, 0);
+      assert.equal(f.states.has(memberId), true);
+      await f.members.restart({ ...input, newSession: true }, 'lead');
+    } else {
+      await f.store.updateGroup(f.workspaceId, changeBinding, undefined,
+        { stageBindings: async (...args) => (await f.members.stageBindingChanges(...args)).rollback });
+      await f.members.rebind(f.workspaceId, memberId);
+    }
+    await cancelled;
+    late.resolve({ accepted: true, complete: true, text: 'Late summary' });
+    assert.equal(interrupts().length, 1);
+    const opens = calls.mock.calls.filter(call => call.arguments[1] === 'sessions.openMember');
+    assert.equal(opens.length, 1);
+    assert.equal(opens[0].arguments[2]?.handoff, undefined);
+    assert.deepEqual([...f.states.keys()], ['replacement-session']);
+  });
+}
+
+for (const phase of ['worktree lookup', 'session open'] as const) {
+  test(`member disposal cancels a handoff during ${phase}`, { timeout: 3_000 }, async t => {
+    const f = await secretaryFixture(t), seat = { workspaceId: 'main', memberId: 'lead' };
+    const previous = await f.rpc<{ id: string }>('members.start', seat);
+    const reached = deferred(), release = deferred();
+    let lateSessionId: string | undefined;
+    const call = Members.prototype.call, loadWorktrees = Members.prototype.loadMemberWorktrees;
+    if (phase === 'worktree lookup') {
+      t.mock.method(Members.prototype, 'loadMemberWorktrees', async function (this: Members, ...args: Parameters<Members['loadMemberWorktrees']>) {
+        reached.resolve();
+        await release.promise;
+        return loadWorktrees.apply(this, args);
+      });
+    }
+    t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, p: Document = {}) {
+      if (method === 'harness.send' && String(p.text).startsWith('[私聊会话换代]'))
+        return { accepted: true, complete: true, text: 'Keep the old task' };
+      const result = await call.call(this, method, p);
+      if (phase === 'session open' && method === 'sessions.openMember' && p.handoff) {
+        lateSessionId = (result as { id: string }).id;
+        reached.resolve();
+        await release.promise;
+      }
+      return result;
+    });
+    const cancelled = assert.rejects(f.rpc('members.directSend', { ...seat, text: '/handoff' }), { code: 'FAILED_PRECONDITION' });
+    await reached.promise;
+    try { await f.reload(); }
+    finally { release.resolve(); }
+    await cancelled;
+    assert.equal(f.live.has(previous.id), true);
+    if (phase === 'session open') assert.ok(lateSessionId && !f.live.has(lateSessionId));
+    assert.deepEqual(f.called('harness.closeSession'), lateSessionId ? [{ sessionId: lateSessionId, rollbackHandoff: true }] : []);
+    assert.equal(f.called('sessions.openMember').filter(params => params.handoff).length, phase === 'session open' ? 1 : 0);
+  });
+}
+
+test('completed teams skip the delivery sweep, settle owned turns and resume on activation', async t => {
+  const f = await groupFixture(t, { ...group, lifecycle: 'completed' });
+  const memberId = 'worker';
+  const { messageId } = await f.send({ text: 'Awaiting the turn receipt', mentions: [memberId] });
+  const pending = await f.send({ text: 'Deliver after reopening', mentions: [memberId] });
+  const turnId = 'pending-turn';
+  await f.store.append(await f.snapshot(), { type: 'delivery', messageId, to: memberId, auto: false, status: 'unverified', reason: 'SENDING' }, turnId);
+  const event = { type: 'turn-completed', result: { messageId: turnId, nativeSessionId: memberId, accepted: true, complete: true } } as const;
+  const pump = t.mock.method(f.delivery, 'pump');
+  await f.delivery.all({ sessionId: 'unowned', event });
+  assert.equal((await f.receipts()).get(pair(messageId, memberId))?.status, 'unverified');
+
+  f.states.set(memberId, 'idle');
+  await f.members.liveStatus(f.workspaceId, memberId);
+  await f.delivery.all({ sessionId: memberId, event });
+  assert.equal((await f.receipts()).get(pair(messageId, memberId))?.status, 'delivered');
+  assert.equal(pump.mock.callCount(), 0);
+
+  await f.chat.tool('configure_group', { lifecycle: 'active' }, f.caller('lead'));
+  assert.match(await f.deliveredPrompt(pending.messageId, memberId), /Deliver after reopening/);
+});
+
+test('send completion repairs both timeout orders and unconfirmed steering alerts without requeueing', async t => {
+  const f = await groupFixture(t); f.states.set('worker', 'idle'); f.states.set('lead', 'idle');
+  const complete = (messageId = 'turn') => {
+    const payload = { sessionId: 'worker', event: { type: 'turn-completed' as const, result: { messageId, nativeSessionId: 'worker', accepted: true, complete: true } } };
+    f.members.onSessionEvent(payload); return f.delivery.all(payload);
+  };
+  stubCapabilities(t, f, {
+    'harness.send': p => {
+      if (String(p.text).includes('Event first')) void complete(String(p.messageId));
+      if (String(p.text).includes('Reject work')) return { accepted: false, error: 'refused' };
+      if (p.sessionId === 'worker' || String(p.text).includes('Lead failure')) throw timeoutError('transport stalled');
+      return { accepted: true, complete: true };
+    },
+    'harness.listAdapters': () => [{ targetId: 'test-cli', capabilities: { steer: true } }],
+    'harness.steer': p => {
+      if (String(p.text).includes('Explicit refused')) return { accepted: false, outcome: 'not-sent', reason: 'fixture UNAVAILABLE' };
+      if (String(p.text).includes('Explicit')) throw timeoutError('steer stalled');
+      return String(p.text).includes('Fallback') ? { accepted: false, outcome: 'not-sent', reason: 'STEER_STATE_UNKNOWN' }
+        : { accepted: false, outcome: 'unverified', reason: 'STEER_BRIDGE_UNCONFIRMED' };
+    },
+  });
+  const receipt = async (id: string, memberId = 'worker') => (await f.receipts()).get(pair(id, memberId));
+  for (const text of ['Reject work', 'Timeout then confirm', 'Event first', 'Lead failure']) {
+    const memberId = text === 'Lead failure' ? 'lead' : 'worker', early = text === 'Event first', late = text === 'Timeout then confirm';
+    const { messageId, seq } = await f.send({ text, mentions: [memberId] });
+    await until(async () => (await receipt(messageId, memberId))?.status === (early ? 'delivered' : 'failed'));
+    assert.equal((await f.members.liveStatus(f.workspaceId, memberId)).status.state, early ? 'idle' : 'error');
+    if (memberId === 'worker') assert.equal((await f.snapshot()).cursors.worker ?? 0, early ? seq : 0);
+    if (early || memberId === 'lead') continue;
+    const failed = (await receipt(messageId))!;
+    assert.match(failed.reason!, late ? /先查看对应会话.*确认没收到再重发/ : /所选服务暂未接收请求/);
+    assert.equal(Boolean(failed.xTurnId), late);
+    assert.deepEqual(failed.xTargetSnapshot, { name: 'worker', targetId: 'test-cli' });
+    await complete(late ? String(failed.xTurnId) : undefined);
+    if (late) assert.deepEqual([(await receipt(messageId))?.status, (await f.snapshot()).cursors.worker], ['delivered', seq]);
+  }
+  for (const [text, expected, reason] of [['Explicit steer', 'failed', /确认没收到再重发/],
+    ['Explicit refused', 'failed', /没能插入当前回合/], ['Automatic unknown', 'failed', /确认没收到再重发/],
+    ['Fallback', 'queued', /^STEER_FALLBACK_QUEUED$/]] as const) {
+    f.states.set('worker', 'running');
+    const message = text.startsWith('Explicit') ? await f.chat.steer({ workspaceId: f.workspaceId, memberId: 'worker', text })
+      : await f.send({ text, mentions: ['worker'] });
+    await until(async () => {
+      const saved = await receipt(message.messageId);
+      return saved?.status === expected && reason.test(saved.reason ?? '');
+    });
+    await complete();
+  }
+  const notices = (await f.snapshot()).events.flatMap(e => e.type === 'message' && e.from === 'system' && /^发给 .+ 的消息 #/.test(e.text) ? [e] : []);
+  assert.deepEqual(notices.map(e => e.mentions), [['lead'], ['lead'], [], ['lead']]);
+  for (const notice of notices.filter(row => row.text.includes('可能已送达'))) {
+    assert.match(notice.text, /先查看该成员会话/);
+    assert.doesNotMatch(notice.text, /TIMEOUT|UNAVAILABLE|restart_member|重启/);
+  }
+});
+test('desktop permission denials record an actionable rejection while timeouts still require verification', async t => {
+  const f = await groupFixture(t);
+  stubCapabilities(t, f, {
+    'harness.send': p => {
+      if (p.sessionId === 'lead') {
+        throw failedPrecondition('Fixture desktop diagnostic', { code: 'MACOS_PERMISSION_DENIED' });
+      }
+      throw timeoutError('Transport stalled');
+    },
+  });
+  const deliver = async (memberId: string, text: string) => {
+    f.states.set(memberId, 'idle');
+    const { messageId } = await f.send({ text, mentions: [memberId] });
+    const receipt = () => f.receipts().then(rows => rows.get(pair(messageId, memberId)));
+    await until(async () => (await receipt())?.status === 'failed');
+    return (await receipt())!;
+  };
+  const denied = await deliver('lead', 'Permission denied');
+  assert.match(denied.reason ?? '', /系统设置 → 隐私与安全性.*辅助功能.*自动化/);
+  assert.equal(denied.xTurnId, undefined);
+  const uncertain = await deliver('worker', 'Timeout');
+  assert.match(uncertain.reason ?? '', /先查看对应会话.*确认没收到再重发/);
+  assert.ok(uncertain.xTurnId);
+});
+test('members.status exposes quotaScope and members.quota.refresh covers gateway, account, and harness scopes', async t => {
+  const f = await groupFixture(t, {
+    ...group,
+    members: [
+      { id: 'lead', name: 'Lead', harness: 'test-cli', role: '' },
+      { id: 'peer', name: 'Peer', harness: 'test-cli', role: '' },
+      { id: 'acct', name: 'Acct', identity: 'managed', role: '' },
+      { id: 'gw', name: 'GW', identity: 'metered', role: '' },
+      { id: 'off', name: 'Off', identity: 'metered', role: '', disabled: true },
+    ],
+  });
+  f.gateway.installed = true;
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'identity', 'managed', { name: 'Managed', harness: 'test-cli', accountId: 'work' });
+  await writeResource(f.home, 'identity', 'metered', { name: 'Metered', harness: 'test-cli', gateway: 'budget' });
+  const coreRefreshCalls: Array<{ params: Document; pluginId?: string }> = [];
+  const gatewayRefreshCalls: Array<{ params: Document; pluginId?: string }> = [];
+  let coreCheckedAt = '2026-12-06T12:05:00.000Z';
+  let coreState: QuotaState = 'ok';
+  const original = f.store.host.callCapability.bind(f.store.host);
+  t.mock.method(f.store.host, 'callCapability', capabilityStub((method, params, capability, pluginId) => {
+    if (capability === 'gateway' && method === 'gateways.quota.get') {
+      gatewayRefreshCalls.push({ params, pluginId });
+      if (params.refresh !== true) return { snapshots: [] };
+      return { snapshots: [{ gatewayId: 'budget', state: 'low', remaining: 12, unit: 'usd', checkedAt: '2026-12-06T12:05:00.000Z', source: 'adapter-query' }] };
+    }
+    if (capability === 'hikoo.core' && method === 'quota.refresh') {
+      assert.equal(pluginId, undefined, 'hikoo.core quota.refresh must not override target pluginId');
+      coreRefreshCalls.push({ params, pluginId });
+      return { snapshot: { scope: params.scope, scopeId: params.scopeId, state: coreState, remaining: 88, unit: 'percent', checkedAt: coreCheckedAt, source: 'adapter-query' } };
+    }
+    return original(capability, method, params, pluginId ? { pluginId } : undefined);
+  }));
+  const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin-quota')));
+  type StatusRow = { memberId: string; gatewayId?: string; quotaScope?: { scope: QuotaScopeKind; id: string }; quota?: { scope: QuotaScopeKind; scopeId: string; state: QuotaState } };
+  const before = await rpc<StatusRow[]>('members.status', { workspaceId: f.workspaceId });
+  assert.deepEqual(
+    before.map(row => [row.memberId, row.gatewayId, row.quotaScope]),
+    [
+      ['lead', undefined, { scope: 'harness', id: 'test-cli' }],
+      ['peer', undefined, { scope: 'harness', id: 'test-cli' }],
+      ['acct', undefined, { scope: 'account', id: 'work' }],
+      ['gw', 'budget', { scope: 'gateway', id: 'budget' }],
+      ['off', 'budget', { scope: 'gateway', id: 'budget' }],
+    ],
+  );
+  gatewayRefreshCalls.length = 0; coreRefreshCalls.length = 0;
+  const all = await rpc<{ snapshots: Array<{ scope: QuotaScopeKind; scopeId: string; state: QuotaState }> }>('members.quota.refresh', { workspaceId: f.workspaceId });
+  assert.deepEqual(gatewayRefreshCalls, [{ params: { ids: ['budget'], refresh: true }, pluginId: 'hikoo.gate-of-ai' }]);
+  assert.deepEqual(coreRefreshCalls.map(c => c.params), [
+    { scope: 'harness', scopeId: 'test-cli' },
+    { scope: 'account', scopeId: 'work' },
+  ]);
+  assert.deepEqual(all.snapshots.map(s => `${s.scope}:${s.scopeId}:${s.state}`).sort(), [
+    'account:work:ok', 'gateway:budget:low', 'harness:test-cli:ok',
+  ]);
+  const after = await rpc<StatusRow[]>('members.status', { workspaceId: f.workspaceId });
+  assert.deepEqual(
+    after.filter(row => row.memberId !== 'off').map(row => [row.memberId, row.quota?.scope, row.quota?.scopeId, row.quota?.state]),
+    [
+      ['lead', 'harness', 'test-cli', 'ok'],
+      ['peer', 'harness', 'test-cli', 'ok'],
+      ['acct', 'account', 'work', 'ok'],
+      ['gw', 'gateway', 'budget', 'low'],
+    ],
+  );
+  coreRefreshCalls.length = 0; gatewayRefreshCalls.length = 0;
+  coreCheckedAt = '2026-12-06T12:00:00.000Z'; coreState = 'exhausted';
+  const single = await rpc<{ snapshots: Array<{ scope: QuotaScopeKind; scopeId: string }> }>('members.quota.refresh', { workspaceId: f.workspaceId, memberId: 'acct' });
+  assert.deepEqual(gatewayRefreshCalls, []);
+  assert.deepEqual(coreRefreshCalls.map(c => c.params), [{ scope: 'account', scopeId: 'work' }]);
+  assert.deepEqual(single.snapshots.map(s => `${s.scope}:${s.scopeId}`), ['account:work']);
+  assert.equal((await rpc<StatusRow[]>('members.status', { workspaceId: f.workspaceId })).find(r => r.memberId === 'acct')?.quota?.state, 'ok');
+  await assert.rejects(rpc('members.quota.refresh', { workspaceId: f.workspaceId, memberId: 'missing' }), { details: { code: 'MEMBER_NOT_FOUND' } });
+});
+
+const delayedSteer = { accepted: false, outcome: 'unverified', reason: HARNESS_STEER_REASONS.UNVERIFIED } as const;
+async function steeringGroup(t: TestContext, response: (params: Document) => unknown = () => delayedSteer) {
+  const f = await groupFixture(t), to = 'worker', { workspaceId } = f;
+  f.states.set(to, 'running');
+  const submit = t.mock.fn(response);
+  stubCapabilities(t, f, {
+    'harness.listAdapters': () => [{ targetId: 'test-cli', capabilities: { steer: true } }], 'harness.steer': submit,
+  });
+  const receipt = async (id: string) => (await f.receipts()).get(pair(id, to));
+  const steer = (text: string) => f.chat.steer({ workspaceId, memberId: to, text });
+  const complete = async () => {
+    f.states.set(to, 'idle');
+    const event = { type: 'turn-completed', result: { messageId: 'turn', accepted: true, complete: true, nativeSessionId: to } } as const;
+    f.members.onSessionEvent({ sessionId: to, event });
+    await f.delivery.all({ sessionId: to, event });
+  };
+  return { ...f, to, receipt, steer, submit, complete };
+}
+
+test('late steering evidence confirms the receipt without skipping an older queued image', async t => {
+  const f = await steeringGroup(t);
+  const calls = stubCapabilities(t, f, {});
+  const image = await uploadImage(groupImageScope(f.root), { ...pngUpload, mimeType: 'image/png' });
+  const older = await f.send({ text: 'Image first', mentions: [f.to], attachments: [image] });
+  const input = await f.steer('Inserted while running');
+  await until(async () => !!(await f.receipt(input.messageId))?.xTurnId);
+  const receipt = (await f.receipt(input.messageId))!;
+  assert.equal(receipt.status, 'unverified');
+  assert.equal((await f.members.liveStatus(f.workspaceId, f.to)).status.state, 'running');
+  await f.delivery.onSteerAccepted(f.to, String(receipt.xTurnId));
+  assert.equal((await f.receipt(input.messageId))?.reason, 'STEER_INJECTED');
+  const after = await f.send({ text: 'Read after image', mentions: [f.to] });
+  await f.chat.tool('read_unread', { ackSeq: after.seq }, f.caller(f.to));
+  const read = await f.receipt(after.messageId);
+  assert.deepEqual([read?.status, read?.reason], ['delivered', 'MEMBER_CONFIRMED']);
+  assert.equal((await f.snapshot()).cursors.worker ?? 0, older.seq - 1);
+  assert.equal((await f.receipt(older.messageId))?.status, 'queued');
+  await f.complete();
+  const prompt = await f.deliveredPrompt(older.messageId, f.to);
+  assert.match(prompt, /Image first/);
+  assert.doesNotMatch(prompt, /Read after image/);
+  const sends = calls.mock.calls.filter(({ arguments: [, method] }) => method === 'harness.send');
+  assert.equal(sends.length, 1);
+  assert.equal((sends[0].arguments[2]?.attachments as unknown[]).length, 1);
+  assert.equal(f.submit.mock.callCount(), 1);
+});
+
+test('an uncertain receipt written after turn completion still allows idle delivery of new input', async t => {
+  const response = deferred<typeof delayedSteer>(), f = await steeringGroup(t, () => response.promise);
+  t.after(() => response.resolve(delayedSteer));
+  const input = await f.steer('First uncertain input');
+  await until(() => f.submit.mock.callCount() === 1);
+  const next = await f.send({ text: 'New input', mentions: [f.to] });
+  await f.complete();
+  response.resolve(delayedSteer);
+  assert.doesNotMatch(await f.deliveredPrompt(next.messageId, f.to), /First uncertain input/);
+  assert.equal((await f.receipt(input.messageId))?.status, 'unverified');
+  assert.equal((await f.snapshot()).cursors.worker, next.seq);
+  await assert.rejects(f.chat.resend({ workspaceId: f.workspaceId, to: f.to, messageId: input.messageId }),
+    { details: { code: 'RESEND_CONFIRMATION_REQUIRED' } });
+  assert.equal(f.submit.mock.callCount(), 1);
+});
+
+test('member activity advances the cursor and only the matching session confirms steering', async t => {
+  const f = await steeringGroup(t), caller = f.caller(f.to);
+  const stale = { ...caller, member: { ...caller.member!, recordId: 'previous-record' } };
+  const input = await f.steer('Awaiting explicit acknowledgement');
+  await until(async () => !!(await f.receipt(input.messageId))?.xTurnId);
+  await f.delivery.onSteerAccepted('replaced-session', String((await f.receipt(input.messageId))?.xTurnId));
+  await f.chat.tool('ack_message', { messageId: input.messageId }, stale);
+  await f.chat.tool('send_message', { text: 'Active' }, caller);
+  assert.equal((await f.receipt(input.messageId))?.status, 'unverified');
+  assert.equal((await f.snapshot()).cursors.worker, input.seq);
+  await f.chat.tool('read_unread', { ackSeq: input.seq }, stale);
+  assert.equal((await f.receipt(input.messageId))?.status, 'unverified');
+  await f.chat.tool('read_unread', { ackSeq: input.seq }, caller);
+  assert.equal((await f.receipt(input.messageId))?.status, 'unverified');
+  const image = await uploadImage(groupImageScope(f.root), { ...pngUpload, mimeType: 'image/png' });
+  await f.send({ text: 'Image awaits dispatch', mentions: [f.to], attachments: [image] });
+  const inWindow = await f.steer('Current unread steer');
+  await until(async () => !!(await f.receipt(inWindow.messageId))?.xTurnId);
+  await f.chat.tool('read_unread', { ackSeq: inWindow.seq }, stale);
+  assert.equal((await f.receipt(inWindow.messageId))?.status, 'unverified');
+  await f.chat.tool('read_unread', { ackSeq: inWindow.seq }, caller);
+  assert.equal((await f.receipt(inWindow.messageId))?.reason, 'MEMBER_CONFIRMED');
+  for (const tool of ['ack_message', 'send_message'] as const) {
+    const next = await f.steer(tool);
+    await until(async () => !!(await f.receipt(next.messageId))?.xTurnId);
+    await f.chat.tool(tool, tool === 'ack_message' ? { messageId: next.messageId }
+      : { text: 'Confirmed', handledMessageId: next.messageId }, caller);
+    assert.equal((await f.receipt(next.messageId))?.reason, 'MEMBER_CONFIRMED');
+  }
+});
+
+test('the current member can acknowledge a confirmation lock without rewriting its failed receipt', async t => {
+  const f = await steeringGroup(t, () => { throw unavailable('Confirmation timed out', { code: 'DELIVERY_UNCONFIRMED' }); });
+  const input = await f.steer('First input');
+  await until(async () => (await f.receipt(input.messageId))?.status === 'failed');
+  await f.complete();
+  await f.chat.tool('ack_message', { messageId: input.messageId }, f.caller(f.to));
+  const next = await f.send({ text: 'Send after acknowledgement', mentions: [f.to] });
+  assert.match(await f.deliveredPrompt(next.messageId, f.to), /Send after acknowledgement/);
+  assert.equal((await f.receipt(input.messageId))?.status, 'failed');
+});
+
+test('disconnect and nested login errors keep delivery blocked after completion', async t => {
+  for (const error of [unavailable('Disconnected', { deliveryUncertain: true }), failedPrecondition('Login required', { code: 'LOGIN_REQUIRED' })]) {
+    const f = await steeringGroup(t, () => { throw error; });
+    const input = await f.steer('First input');
+    await until(async () => (await f.receipt(input.messageId))?.status === 'failed');
+    await f.complete();
+    await f.chat.tool('ack_message', { messageId: input.messageId }, f.caller(f.to));
+    const next = await f.send({ text: 'Wait for recovery', mentions: [f.to] });
+    assert.equal((await f.members.liveStatus(f.workspaceId, f.to)).status.state, 'error');
+    assert.equal((await f.receipt(next.messageId))?.status, 'queued');
+    assert.deepEqual([f.submit.mock.callCount(), f.sent.length], [1, 0]);
+  }
+
+  const f = await steeringGroup(t, () => { throw unavailable('Not sent', { code: 'NOT_SENT' }); });
+  const explicit = await f.steer('Explicit steer before submission');
+  await until(async () => (await f.receipt(explicit.messageId))?.status === 'failed');
+  assert.notEqual((await f.members.liveStatus(f.workspaceId, f.to)).status.state, 'error');
+  const auto = await f.send({ text: 'Automatic steer before submission', mentions: [f.to] });
+  await until(async () => (await f.receipt(auto.messageId))?.reason === 'STEER_FALLBACK_QUEUED');
+  assert.equal((await f.receipt(auto.messageId))?.status, 'queued');
+  assert.notEqual((await f.members.liveStatus(f.workspaceId, f.to)).status.state, 'error');
+  await f.complete();
+  const prompt = await f.deliveredPrompt(auto.messageId, f.to);
+  assert.match(prompt, /Automatic steer before submission/);
+  assert.doesNotMatch(prompt, /Explicit steer before submission/);
+  assert.deepEqual([f.submit.mock.callCount(), f.sent.length], [2, 1]);
+});

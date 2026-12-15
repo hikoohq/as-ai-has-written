@@ -1,0 +1,810 @@
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Button, formatVortexError, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
+import {
+  getSendingVersion,
+  isDraftSending,
+  readChatDraft,
+  readSteerDraft,
+  saveChatDraft,
+  saveSteerDraft,
+  setDraftSending,
+  subscribeDraftPrefill,
+  subscribeSending,
+} from "./composer-drafts.js";
+import { parseComposerParts } from "./composer-parts.js";
+import {
+  findActiveMentionTrigger,
+  replaceMentionTrigger,
+  stripMentionTrigger,
+  type MentionTriggerMatch,
+} from "./mention-trigger.js";
+import { MentionPicker, type MentionPickerActions } from "./MentionPicker.js";
+import {
+  hasAnyQuoteNote,
+  toPayloadQuotes,
+  type DraftQuoteItem,
+} from "./quote-helpers.js";
+import { QuoteQueueTray } from "./QuoteQueueTray.js";
+import { ComposerExpandButton } from "./ComposerExpandButton.js";
+import { AttachImageButton, ChatAttachmentTray } from "./ChatAttachmentTray.js";
+import { useChatAttachments } from "./useChatAttachments.js";
+import {
+  GROUP_SLASH_COMMANDS,
+  isSlashCommandDraft,
+  matchSlashMenu,
+  parseGroupSlashCommand,
+  type ParsedSlashCommand,
+  type SlashCommandSpec,
+} from "./slash-commands.js";
+import { SlashCommandMenu } from "./SlashCommandMenu.js";
+import { useWrittenIdentityContext } from "./v21-widgets.js";
+import {
+  Icon,
+  isSendShortcutTriggered,
+  memberDisplayName,
+  messageAuthorLabel,
+  messagePreview,
+  sendShortcutLabel,
+  type ChatAttachmentItem,
+  type ChatMessage,
+  type GroupMember,
+  type GroupSummary,
+  type MessagePart,
+  type MessageQuote,
+  type ProgressStep,
+} from "./types.js";
+
+export interface ComposerProps {
+  workspaceId: string;
+  members: GroupMember[];
+  leadMemberId: string;
+  steps: readonly ProgressStep[];
+  otherProjects: readonly GroupSummary[];
+  steerTarget: GroupMember | null;
+  replyTarget: ChatMessage | null;
+  quotes?: readonly DraftQuoteItem[];
+  focusQuoteId?: string | null;
+  onUpdateQuoteNote?: (localId: string, note: string) => void;
+  onRemoveQuote?: (localId: string) => void;
+  onClearQuotes?: () => void;
+  onQuoteFocusHandled?: () => void;
+  onExitSteer: () => void;
+  onCancelReply: () => void;
+  onCheckSteerAlive: (memberId: string) => Promise<boolean>;
+  onSend: (
+    text: string,
+    mentions: string[],
+    replyTo?: string,
+    parts?: MessagePart[],
+    quotes?: MessageQuote[],
+    attachments?: ChatAttachmentItem[],
+  ) => Promise<void>;
+  onSteer: (memberId: string, text: string) => Promise<void>;
+  onSlashCommand: (command: ParsedSlashCommand) => Promise<void>;
+  onStatus: (text: string, error?: boolean) => void;
+  attachFilesRef?: { current: ((files: readonly File[]) => number) | null };
+}
+
+export function Composer({
+  workspaceId,
+  members,
+  leadMemberId,
+  steps,
+  otherProjects,
+  steerTarget,
+  replyTarget,
+  quotes = [],
+  focusQuoteId = null,
+  onUpdateQuoteNote,
+  onRemoveQuote,
+  onClearQuotes,
+  onQuoteFocusHandled,
+  onExitSteer,
+  onCancelReply,
+  onCheckSteerAlive,
+  onSend,
+  onSteer,
+  onSlashCommand,
+  onStatus,
+  attachFilesRef,
+}: ComposerProps) {
+  useUiLocale();
+  const { preferences } = useUiPreferences();
+  const sendShortcut = preferences.sendShortcut ?? "enter";
+  const sendKeyLabel = sendShortcutLabel(sendShortcut);
+  const sendHintPair =
+    sendShortcut === "mod-enter"
+      ? t("written.composer.shortcutModEnter", "⌘ / Ctrl + Enter 发送 · Enter 换行")
+      : t("written.composer.shortcutEnter", "Enter 发送 · Shift + Enter 换行");
+  const draftKey = steerTarget ? `steer:${workspaceId}:${steerTarget.id}` : `chat:${workspaceId}`;
+  const validIds = useMemo(() => new Set(members.map((m) => m.id)), [members]);
+  const validIdsRef = useRef(validIds);
+  validIdsRef.current = validIds;
+
+  const [text, setText] = useState(() =>
+    steerTarget ? readSteerDraft(workspaceId, steerTarget.id) : readChatDraft(workspaceId).text,
+  );
+  const [mentions, setMentions] = useState<string[]>(() =>
+    steerTarget ? [] : readChatDraft(workspaceId).mentions.filter((id) => validIds.has(id)),
+  );
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [inlineTrigger, setInlineTrigger] = useState<MentionTriggerMatch | null>(null);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashError, setSlashError] = useState<string | null>(null);
+  const [composerExpanded, setComposerExpanded] = useState(false);
+  const [sendAsWhole, setSendAsWhole] = useState(() =>
+    steerTarget ? false : Boolean(readChatDraft(workspaceId).sendAsWhole),
+  );
+  useSyncExternalStore(subscribeSending, getSendingVersion);
+  const sending = isDraftSending(draftKey);
+  const attachScope = useMemo(() => ({ scope: "group" as const, workspaceId }), [workspaceId]);
+  const attachments = useChatAttachments({
+    scope: attachScope,
+    disabled: Boolean(steerTarget) || sending,
+    onStatus,
+  });
+
+  useEffect(() => {
+    if (!attachFilesRef) return;
+    attachFilesRef.current = attachments.addFiles;
+    return () => {
+      if (attachFilesRef.current === attachments.addFiles) {
+        attachFilesRef.current = null;
+      }
+    };
+  }, [attachFilesRef, attachments.addFiles]);
+
+  const mountedRef = useRef(true);
+  const mentionOpenedByKeyRef = useRef(false);
+  const mentionActionsRef = useRef<MentionPickerActions | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const latestTextRef = useRef(text);
+  latestTextRef.current = text;
+  const latestMentionsRef = useRef(mentions);
+  latestMentionsRef.current = mentions;
+  const latestSendAsWholeRef = useRef(sendAsWhole);
+  latestSendAsWholeRef.current = sendAsWhole;
+  const latestKeyRef = useRef(draftKey);
+  latestKeyRef.current = draftKey;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const unsubscribePrefill = subscribeDraftPrefill((notice) => {
+      if (notice.key !== latestKeyRef.current) return;
+      latestTextRef.current = notice.text;
+      setText(notice.text);
+      if (notice.clearMentions) {
+        latestMentionsRef.current = [];
+        latestSendAsWholeRef.current = false;
+        setMentions([]);
+        setSendAsWhole(false);
+      }
+    });
+    return () => {
+      mountedRef.current = false;
+      unsubscribePrefill();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (steerTarget) {
+      const savedSteer = readSteerDraft(workspaceId, steerTarget.id);
+      latestTextRef.current = savedSteer;
+      setText(savedSteer);
+      setSendAsWhole(false);
+    } else {
+      const saved = readChatDraft(workspaceId);
+      const nextMentions = validIdsRef.current.size > 0
+        ? saved.mentions.filter((id) => validIdsRef.current.has(id))
+        : saved.mentions;
+      latestTextRef.current = saved.text;
+      latestMentionsRef.current = nextMentions;
+      latestSendAsWholeRef.current = Boolean(saved.sendAsWhole);
+      setText(saved.text);
+      setMentions(nextMentions);
+      setSendAsWhole(Boolean(saved.sendAsWhole));
+    }
+    setMentionOpen(false);
+    setInlineTrigger(null);
+    setSlashDismissed(false);
+    setSlashError(null);
+    setComposerExpanded(false);
+    mentionOpenedByKeyRef.current = false;
+    if (steerTarget) requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [workspaceId, steerTarget?.id]);
+
+  // Prune removed members from mentions only after member list has loaded.
+  useEffect(() => {
+    if (members.length === 0) return;
+    setMentions((prev) => {
+      const filtered = prev.filter((id) => validIds.has(id));
+      if (filtered.length === prev.length) return prev;
+      latestMentionsRef.current = filtered;
+      if (!steerTarget) saveChatDraft(workspaceId, latestTextRef.current, filtered, latestSendAsWholeRef.current);
+      return filtered;
+    });
+  }, [members.length, validIds, workspaceId, steerTarget]);
+
+  // Poll member running state every 2s while steering
+  useEffect(() => {
+    if (!steerTarget) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void onCheckSteerAlive(steerTarget.id).then((alive) => {
+        if (!active || alive) return;
+        onStatus(`「${memberDisplayName(steerTarget, identities)}」当前回合已结束，已退出实时引导模式。`);
+        onExitSteer();
+      });
+    }, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [steerTarget, onCheckSteerAlive, onExitSteer, onStatus]);
+
+  useEffect(() => {
+    if (replyTarget && !steerTarget) requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [replyTarget?.id, steerTarget]);
+
+  const prevQuoteCountRef = useRef(quotes.length);
+  useEffect(() => {
+    if (quotes.length > prevQuoteCountRef.current && !focusQuoteId && !steerTarget) {
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+    prevQuoteCountRef.current = quotes.length;
+  }, [quotes.length, focusQuoteId, steerTarget]);
+
+  const { identities } = useWrittenIdentityContext();
+  const enabledMembers = useMemo(() => members.filter((m) => m.disabled !== true), [members]);
+  const isSingleMember = enabledMembers.length === 1;
+  const singleMember = isSingleMember ? enabledMembers[0] : null;
+  const showMentionBar = !steerTarget && (!isSingleMember || steps.length > 0 || otherProjects.length > 0);
+  const memberMap = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
+  const memberNames = useMemo(() => new Map(members.map((m) => [m.id, memberDisplayName(m, identities)])), [members, identities]);
+  const disabledMentionIds = useMemo(
+    () => (isSingleMember ? [] : mentions.filter((id) => memberMap.get(id)?.disabled === true)),
+    [isSingleMember, mentions, memberMap],
+  );
+
+  // Close mention popover automatically if no @ items exist
+  useEffect(() => {
+    if (!showMentionBar) {
+      setMentionOpen(false);
+      setInlineTrigger(null);
+      mentionOpenedByKeyRef.current = false;
+    }
+  }, [showMentionBar]);
+
+  const slashMenuItems = useMemo(
+    () => (!steerTarget && !slashDismissed ? matchSlashMenu(text, GROUP_SLASH_COMMANDS) : []),
+    [steerTarget, slashDismissed, text],
+  );
+  const safeSlashIndex = slashMenuItems.length > 0 ? Math.min(slashIndex, slashMenuItems.length - 1) : 0;
+
+  const isSlashDraft = !steerTarget && isSlashCommandDraft(text);
+  const leadMember = memberMap.get(leadMemberId);
+  const leadName = leadMember ? memberDisplayName(leadMember, identities) : leadMemberId;
+  const parsedParts = useMemo(
+    () => (steerTarget || isSingleMember || isSlashDraft ? null : parseComposerParts(text, enabledMembers, identities)),
+    [steerTarget, isSingleMember, isSlashDraft, text, enabledMembers, identities],
+  );
+  const activeParts = parsedParts && !sendAsWhole ? parsedParts : null;
+  const partRecipientNames = parsedParts
+    ? parsedParts.recipientIds.map((id) => memberNames.get(id) ?? id).join("、")
+    : "";
+  const quoteAutoRecipientNames = useMemo(() => {
+    if (steerTarget || quotes.length === 0) return "";
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const q of quotes) {
+      const from = q.sourceFrom;
+      if (!from || from === "user" || from === "system" || from === "secretary" || seen.has(from)) continue;
+      const member = memberMap.get(from);
+      if (!member || member.disabled === true) continue;
+      seen.add(from);
+      names.push(memberNames.get(from) ?? from);
+    }
+    return names.join("、");
+  }, [steerTarget, quotes, memberMap, memberNames]);
+
+  const replyAuthor = replyTarget ? messageAuthorLabel(replyTarget, memberNames) : "";
+  const replyIsSecretary = Boolean(replyTarget && replyTarget.from === "secretary" && replyTarget.xSecretary?.name?.trim());
+  const replyWillNotify = Boolean(
+    replyTarget
+    && !replyIsSecretary
+    && memberMap.get(replyTarget.from)
+    && memberMap.get(replyTarget.from)?.disabled !== true,
+  );
+  const extraFullTextNames = useMemo(() => {
+    if (!parsedParts || parsedParts.preamble) return "";
+    const covered = new Set(parsedParts.recipientIds);
+    const extras: string[] = [];
+    for (const id of mentions) {
+      if (!covered.has(id) && !extras.includes(id)) extras.push(id);
+    }
+    if (replyWillNotify && replyTarget && !covered.has(replyTarget.from) && !extras.includes(replyTarget.from)) {
+      extras.push(replyTarget.from);
+    }
+    return extras.map((id) => memberNames.get(id) ?? id).join("、");
+  }, [parsedParts, mentions, replyWillNotify, replyTarget, memberNames]);
+
+  const updateText = useCallback(
+    (value: string) => {
+      latestTextRef.current = value;
+      setText(value);
+      setSlashDismissed(false);
+      setSlashIndex(0);
+      setSlashError(null);
+      if (steerTarget) {
+        saveSteerDraft(workspaceId, steerTarget.id, value);
+      } else {
+        const nextWhole = value || latestMentionsRef.current.length > 0 ? latestSendAsWholeRef.current : false;
+        if (nextWhole !== latestSendAsWholeRef.current) setSendAsWhole(nextWhole);
+        saveChatDraft(workspaceId, value, latestMentionsRef.current, nextWhole);
+      }
+    },
+    [workspaceId, steerTarget],
+  );
+
+  const updateMentions = (next: string[]) => {
+    latestMentionsRef.current = next;
+    setMentions(next);
+    if (!steerTarget) {
+      const nextWhole = latestTextRef.current || next.length > 0 ? latestSendAsWholeRef.current : false;
+      if (nextWhole !== latestSendAsWholeRef.current) setSendAsWhole(nextWhole);
+      saveChatDraft(workspaceId, latestTextRef.current, next, nextWhole);
+    }
+  };
+
+  const updateSendAsWhole = (next: boolean) => {
+    setSendAsWhole(next);
+    if (!steerTarget) saveChatDraft(workspaceId, latestTextRef.current, latestMentionsRef.current, next);
+  };
+
+  const toggleMention = (memberId: string) => {
+    updateMentions(mentions.includes(memberId) ? mentions.filter((id) => id !== memberId) : [...mentions, memberId]);
+  };
+
+  const handleToggleMentionOpen = useCallback((next: boolean) => {
+    mentionOpenedByKeyRef.current = false;
+    if (!next) setInlineTrigger(null);
+    setMentionOpen(next);
+  }, []);
+
+  const syncInlineTrigger = useCallback((value: string, caret: number, allowOpen: boolean) => {
+    if (!showMentionBar) { setInlineTrigger(null); return; }
+    const match = findActiveMentionTrigger(value, caret, !steerTarget && isSlashCommandDraft(value));
+    setInlineTrigger(match);
+    if (match && allowOpen) { mentionOpenedByKeyRef.current = true; setMentionOpen(true); }
+    else if (!match && mentionOpenedByKeyRef.current) { mentionOpenedByKeyRef.current = false; setMentionOpen(false); }
+  }, [showMentionBar, steerTarget]);
+
+  const focusTextareaAt = (caret: number) =>
+    requestAnimationFrame(() => { textareaRef.current?.focus(); textareaRef.current?.setSelectionRange(caret, caret); });
+
+  const handlePickInlineMember = useCallback((memberId: string) => {
+    if (!latestMentionsRef.current.includes(memberId)) updateMentions([...latestMentionsRef.current, memberId]);
+    const current = latestTextRef.current;
+    const range = inlineTrigger ?? findActiveMentionTrigger(current, textareaRef.current?.selectionStart ?? current.length, false);
+    mentionOpenedByKeyRef.current = false;
+    setInlineTrigger(null);
+    setMentionOpen(false);
+    if (range) { const res = stripMentionTrigger(current, range); updateText(res.text); focusTextareaAt(res.caret); }
+  }, [inlineTrigger, updateText]);
+
+  const handleInsertReference = useCallback((refText: string) => {
+    const el = textareaRef.current;
+    const current = latestTextRef.current;
+    const start = el?.selectionStart ?? current.length;
+    const end = el?.selectionEnd ?? current.length;
+    const range = inlineTrigger ?? findActiveMentionTrigger(current, start, isSlashDraft) ?? { start, end };
+    const res = replaceMentionTrigger(current, range, refText);
+    mentionOpenedByKeyRef.current = false;
+    setInlineTrigger(null);
+    setMentionOpen(false);
+    updateText(res.text);
+    focusTextareaAt(res.caret);
+  }, [inlineTrigger, isSlashDraft, updateText]);
+
+  const applySlashCommand = (spec: SlashCommandSpec) => {
+    updateText(spec.insert);
+    setSlashDismissed(true);
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(spec.insert.length, spec.insert.length);
+      }
+    });
+  };
+
+  const handleSubmit = async () => {
+    if (isDraftSending(draftKey)) return;
+    const content = text;
+    const activeQuotes = !steerTarget && quotes.length > 0 ? toPayloadQuotes(quotes) : undefined;
+    const canSendQuoteOnly = Boolean(activeQuotes && hasAnyQuoteNote(activeQuotes));
+    const activeAttachments = !steerTarget && attachments.readyAttachments.length > 0 ? attachments.readyAttachments : undefined;
+    if (!steerTarget && attachments.hasPending) {
+      onStatus(t("written.attach.waitUpload", "图片正在处理或上传，请稍候再发送。"));
+      return;
+    }
+    if (!steerTarget && attachments.hasErrors) {
+      onStatus(t("written.attach.fixFailed", "存在上传失败的图片，请先重试或移除后再发送。"), true);
+      return;
+    }
+    if (!content.trim() && !canSendQuoteOnly && !activeAttachments) {
+      onStatus(
+        steerTarget
+          ? "请先输入实时引导内容。"
+          : activeQuotes
+            ? "请填写批注或输入补充回复内容。"
+            : "请先输入要发送的消息。",
+      );
+      return;
+    }
+
+    if (!steerTarget && content.trim()) {
+      const slash = parseGroupSlashCommand(content, members, leadMemberId, steps);
+      if (slash) {
+        if (!slash.ok) {
+          setSlashError(slash.error);
+          onStatus(slash.error, true);
+          return;
+        }
+        setSlashError(null);
+        const key = draftKey;
+        const sentWsId = workspaceId;
+        const keptMentions = [...latestMentionsRef.current];
+        const keptSendAsWhole = latestSendAsWholeRef.current;
+        latestTextRef.current = "";
+        setText("");
+        saveChatDraft(sentWsId, "", keptMentions, keptSendAsWhole);
+        setDraftSending(key, true);
+        try {
+          await onSlashCommand(slash.command);
+        } catch (err) {
+          const persisted = readChatDraft(sentWsId);
+          if (!persisted.text) {
+            saveChatDraft(sentWsId, content, persisted.mentions, persisted.sendAsWhole);
+            if (mountedRef.current && latestKeyRef.current === key && !latestTextRef.current) {
+              latestTextRef.current = content;
+              setText(content);
+            }
+          }
+          if (mountedRef.current && latestKeyRef.current === key) {
+            setSlashError(formatVortexError(err));
+          }
+        } finally {
+          setDraftSending(key, false);
+        }
+        return;
+      }
+    }
+
+    if (!steerTarget && disabledMentionIds.length > 0) {
+      const names = disabledMentionIds.map((id) => memberNames.get(id) ?? id).join("、");
+      onStatus(`收件人「${names}」已停用，请先改选或移除该收件人后再发送。`, true);
+      return;
+    }
+    const key = draftKey;
+    const sentWsId = workspaceId;
+    const targetId = steerTarget?.id;
+    const prevMentions = [...mentions];
+    const prevSendAsWhole = sendAsWhole;
+    const sentMentions = targetId || isSingleMember ? [] : prevMentions;
+    const sentReplyTo = targetId || activeQuotes ? undefined : replyTarget?.id;
+    const sentParts = targetId || isSingleMember ? undefined : activeParts?.parts;
+    const sentText = targetId ? content : activeParts ? (activeParts.preamble ?? "") : content;
+    const detachedAttachments = !targetId && activeAttachments ? attachments.detachForSubmit() : null;
+
+    // Synchronously clear input & persisted draft at submit time so follow-up typing starts the next draft cleanly.
+    latestTextRef.current = "";
+    setText("");
+    if (targetId) {
+      saveSteerDraft(sentWsId, targetId, "");
+    } else {
+      if (!isSingleMember) {
+        latestMentionsRef.current = [];
+        setMentions([]);
+      }
+      latestSendAsWholeRef.current = false;
+      setSendAsWhole(false);
+      saveChatDraft(sentWsId, "", [], false);
+    }
+
+    setDraftSending(key, true);
+    try {
+      if (targetId) {
+        await onSteer(targetId, content);
+      } else {
+        await onSend(sentText, sentMentions, sentReplyTo, sentParts, activeQuotes, activeAttachments);
+        if (detachedAttachments) attachments.commitSubmit(detachedAttachments);
+      }
+    } catch {
+      if (targetId) {
+        if (!readSteerDraft(sentWsId, targetId)) {
+          saveSteerDraft(sentWsId, targetId, content);
+          if (mountedRef.current && latestKeyRef.current === key && !latestTextRef.current) {
+            latestTextRef.current = content;
+            setText(content);
+          }
+        }
+      } else {
+        const persisted = readChatDraft(sentWsId);
+        if (!persisted.text && persisted.mentions.length === 0) {
+          saveChatDraft(sentWsId, content, prevMentions, prevSendAsWhole);
+          if (mountedRef.current && latestKeyRef.current === key && !latestTextRef.current && latestMentionsRef.current.length === 0) {
+            latestTextRef.current = content;
+            latestMentionsRef.current = prevMentions;
+            latestSendAsWholeRef.current = prevSendAsWhole;
+            setText(content);
+            setMentions(prevMentions);
+            setSendAsWhole(prevSendAsWhole);
+          }
+        }
+        if (detachedAttachments) attachments.restoreSubmitIfEmpty(detachedAttachments);
+      }
+    } finally {
+      setDraftSending(key, false);
+    }
+  };
+
+  const mentionPlaceholder = isSingleMember
+    ? t("written.composer.mentionSingle", "输入 @ 或点此引用任务 / 项目")
+    : activeParts
+      ? t("written.composer.mentionParts", "将按下方分段定向投递给 {names}（可输入 @ 或点此追加）", {
+          names: partRecipientNames,
+        })
+      : quotes.length > 0 && mentions.length === 0 && quoteAutoRecipientNames
+        ? t("written.composer.mentionQuotes", "将送达引用作者：{names}（或手动 @ 指定）", {
+            names: quoteAutoRecipientNames,
+          })
+        : replyWillNotify
+          ? t("written.composer.mentionReply", "将自动通知「{author}」（输入 @ 选成员、任务或项目）", {
+              author: replyAuthor,
+            })
+          : t("written.composer.mentionLead", "默认发给负责人「{lead}」（输入 @ 选成员/任务/项目；/ 使用命令）", {
+              lead: leadName,
+            });
+
+  return (
+    <div className="written-composer-wrap">
+      <div
+        className={`written-composer-box${!steerTarget && attachments.isDragging ? " is-dragging" : ""}`}
+        {...(!steerTarget ? attachments.dragProps : {})}
+      >
+        {steerTarget ? (
+          <div className="written-steer-banner">
+            <div className="written-steer-banner-text">
+              <span className="written-steer-banner-title">正在实时引导「{memberDisplayName(steerTarget, identities)}」</span>
+              <span className="written-steer-banner-note">将直接注入当前运行中的回合，不会等待本轮结束。</span>
+            </div>
+            <Button size="small" variant="quiet" onClick={onExitSteer}>退出</Button>
+          </div>
+        ) : showMentionBar ? (
+          <MentionPicker
+            open={mentionOpen}
+            commandMode={isSlashDraft}
+            inlineMode={Boolean(mentionOpen && inlineTrigger)}
+            inlineQuery={mentionOpen && inlineTrigger ? inlineTrigger.query : undefined}
+            showMembers={!isSingleMember}
+            mentions={mentions}
+            enabledMembers={enabledMembers}
+            memberMap={memberMap}
+            leadMemberId={leadMemberId}
+            tasks={steps}
+            projects={otherProjects}
+            placeholder={mentionPlaceholder}
+            actionsRef={mentionActionsRef}
+            onToggleOpen={handleToggleMentionOpen}
+            onToggleMention={toggleMention}
+            onPickInlineMember={handlePickInlineMember}
+            onUpdateMentions={updateMentions}
+            onInsertReference={handleInsertReference}
+          />
+        ) : null}
+
+        {!steerTarget && quotes.length > 0 && onUpdateQuoteNote && onRemoveQuote && onClearQuotes && (
+          <QuoteQueueTray
+            items={quotes}
+            focusQuoteId={focusQuoteId}
+            disabled={sending}
+            distillContext={{
+              sourceKind: "group-chat",
+              sourceTitle: `项目组 ${workspaceId}`,
+              subjectType: "group",
+              subjectId: workspaceId,
+            }}
+            onUpdateNote={onUpdateQuoteNote}
+            onRemove={onRemoveQuote}
+            onClearAll={onClearQuotes}
+            onSubmitShortcut={() => void handleSubmit()}
+            onFocusHandled={onQuoteFocusHandled}
+          />
+        )}
+
+        {!steerTarget && quotes.length === 0 && replyTarget && (
+          <div className="written-reply-preview">
+            <div className="written-reply-preview-main">
+              <span className="written-reply-preview-head">回复 {replyAuthor} #{replyTarget.seq}</span>
+              {replyWillNotify && <span className="written-reply-notify-tag">将自动通知</span>}
+              {replyIsSecretary && (
+                <span className="written-reply-notify-tag">
+                  {t("written.composer.replyRouteSecretary", "将回推该发信秘书")}
+                </span>
+              )}
+              <span className="written-reply-preview-text">：{messagePreview(replyTarget.text, 80)}</span>
+            </div>
+            <Button size="small" variant="quiet" onClick={onCancelReply} aria-label="取消回复">取消</Button>
+          </div>
+        )}
+
+        {slashMenuItems.length > 0 && (
+          <SlashCommandMenu
+            items={slashMenuItems}
+            activeIndex={safeSlashIndex}
+            onHover={setSlashIndex}
+            onSelect={applySlashCommand}
+          />
+        )}
+
+        {!steerTarget && (
+          <ChatAttachmentTray
+            items={attachments.items}
+            maxCount={attachments.maxCount}
+            disabled={sending}
+            isDragging={attachments.isDragging}
+            fileInputRef={attachments.fileInputRef}
+            onFileInputChange={attachments.handleFileInputChange}
+            onRetry={attachments.retryItem}
+            onRemove={attachments.removeItem}
+          />
+        )}
+
+        <textarea
+          ref={textareaRef}
+          className={`written-composer-input${composerExpanded ? " is-expanded" : ""}`}
+          id="chat-composer"
+          rows={4}
+          value={text}
+          placeholder={
+            steerTarget
+              ? t("written.composer.placeholderSteer", "输入要实时引导「{name}」的补充指示…", {
+                  name: memberDisplayName(steerTarget, identities),
+                })
+              : quotes.length > 0
+                ? hasAnyQuoteNote(quotes)
+                  ? t(
+                      "written.composer.placeholderQuoteNotes",
+                      "整体补充说明（选填，不填将直接发出以上批注；{key} 发送）",
+                      { key: sendKeyLabel },
+                    )
+                  : t(
+                      "written.composer.placeholderQuoteReply",
+                      "输入回复内容或上方填单条批注…（{key} 发送）",
+                      { key: sendKeyLabel },
+                    )
+                : singleMember
+                  ? t(
+                      "written.composer.placeholderSingle",
+                      "向「{name}」发消息，或输入 / 使用任务命令…（{key} 发送）",
+                      { name: memberDisplayName(singleMember, identities), key: sendKeyLabel },
+                    )
+                  : t(
+                      "written.composer.placeholderGroup",
+                      "输入群消息内容，输入 / 使用任务命令…（{key} 发送）",
+                      { key: sendKeyLabel },
+                    )
+          }
+          onChange={(e) => {
+            updateText(e.target.value);
+            if (!(e.nativeEvent as InputEvent).isComposing) syncInlineTrigger(e.target.value, e.target.selectionStart ?? e.target.value.length, true);
+          }}
+          onCompositionEnd={(e) => syncInlineTrigger(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length, true)}
+          onSelect={(e) => { if (mentionOpenedByKeyRef.current) syncInlineTrigger(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length, false); }}
+          onPaste={!steerTarget ? attachments.handlePaste : undefined}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (mentionOpen && inlineTrigger) {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); mentionActionsRef.current?.move(e.key === "ArrowDown" ? 1 : -1); return; }
+              if (((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") && !e.ctrlKey && !e.metaKey && !e.altKey && mentionActionsRef.current?.selectActive()) { e.preventDefault(); return; }
+              if (e.key === "Escape") { e.preventDefault(); handleToggleMentionOpen(false); return; }
+            }
+            if (slashMenuItems.length > 0) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSlashIndex((i) => (i + 1) % slashMenuItems.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSlashIndex((i) => (i - 1 + slashMenuItems.length) % slashMenuItems.length);
+                return;
+              }
+              if (((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                e.preventDefault();
+                applySlashCommand(slashMenuItems[safeSlashIndex]);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setSlashDismissed(true);
+                return;
+              }
+            }
+            if (isSendShortcutTriggered(e, sendShortcut)) {
+              e.preventDefault();
+              void handleSubmit();
+            }
+          }}
+        />
+
+        {slashError && (
+          <div className="written-slash-error" role="alert">
+            <span className="sp-selectable">{slashError}</span>
+            <Button size="small" variant="quiet" onClick={() => setSlashError(null)}>知道了</Button>
+          </div>
+        )}
+
+        {!steerTarget && !isSingleMember && parsedParts && (
+          <div className={`written-parts-preview${sendAsWhole ? " is-whole" : ""}`}>
+            <span className="written-parts-preview-text">
+              {sendAsWhole
+                ? `已改为整条发送（不拆段，原 ${parsedParts.parts.length} 段合并为普通消息）`
+                : extraFullTextNames
+                  ? `将分段定向投递给 ${partRecipientNames}（共 ${parsedParts.parts.length} 段，各收对应内容）；无前言，${extraFullTextNames} 将收到全文`
+                  : `将分段定向投递给 ${partRecipientNames}（共 ${parsedParts.parts.length} 段，各收对应内容）`}
+            </span>
+            <Button size="small" variant="quiet" onClick={() => updateSendAsWhole(!sendAsWhole)}>
+              {sendAsWhole ? "恢复分段投递" : "改为整条发送"}
+            </Button>
+          </div>
+        )}
+
+        <div className="written-composer-foot">
+          <div className="written-composer-foot-start">
+            {!steerTarget && (
+              <AttachImageButton
+                count={attachments.items.length}
+                maxCount={attachments.maxCount}
+                disabled={!attachments.canAddMore}
+                onClick={attachments.openPicker}
+              />
+            )}
+            <span className="written-composer-hint">
+              {steerTarget
+                ? t("written.composer.hintSteer", "{key} 立即实时引导", { key: sendKeyLabel })
+                : isSlashDraft
+                  ? t(
+                      "written.composer.hintSlash",
+                      "{key} 执行命令 · 支持 /task /reassign /status /start /done /block",
+                      { key: sendKeyLabel },
+                    )
+                  : isSingleMember
+                    ? t("written.composer.hintSingle", "{shortcut} · 未启动时自动拉起 · 输入 / 可用任务命令", { shortcut: sendHintPair })
+                    : t("written.composer.hintGroup", "{shortcut} · 负责人未启动时自动拉起，其他成员先排队", { shortcut: sendHintPair })}
+            </span>
+          </div>
+          <div className="written-composer-foot-end">
+            <ComposerExpandButton
+              expanded={composerExpanded}
+              controlsId="chat-composer"
+              onToggle={() => setComposerExpanded((prev) => !prev)}
+            />
+            <Button size="small" variant="primary" id="btn-send-chat" busy={sending} onClick={() => void handleSubmit()}>
+              <Icon name="send" />
+              <span>
+                {steerTarget
+                  ? t("written.composer.btnSteer", "实时引导")
+                  : isSlashDraft
+                    ? t("written.composer.btnExec", "执行")
+                    : t("written.composer.btnSend", "发送")}
+              </span>
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

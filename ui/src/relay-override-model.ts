@@ -1,6 +1,8 @@
 import {
   CONTEXT_WINDOW_PRESETS,
+  toCascadingModelOptions,
   toModelComboboxOptions,
+  type CascadingModelOption,
   type ModelCandidateItem,
   type ModelEffortCapabilities,
   type ModelSupplyMode,
@@ -180,6 +182,13 @@ export function toRelayModelComboboxOptions(
     const desc = [opt.description ?? "", ctxLabel].filter(Boolean).join(" · ");
     return { ...opt, description: desc };
   });
+}
+
+export function toRelayCascadingModelOptions(
+  candidates: readonly ModelCandidateItem[],
+  defaultModelHint?: string,
+): CascadingModelOption[] {
+  return toCascadingModelOptions(candidates, defaultModelHint);
 }
 
 export interface RelayOverrideSaveQueue {

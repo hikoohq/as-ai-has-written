@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  CascadingModelSelect,
   PaperCombobox,
   Select,
   resolvePreferredGatewayDefaultModel,
@@ -20,7 +21,7 @@ import {
   parseContextWindowInput,
   resolveIdentitySupplyMode,
   resolveRelayDefaultContextWindow,
-  toRelayModelComboboxOptions,
+  toRelayCascadingModelOptions,
   type RelayIdentityOverride,
   type RelayIdentityOverridePatch,
 } from "./relay-override-model.js";
@@ -114,7 +115,7 @@ export function RelayOverrideBar({
     () =>
       modelUnsupported
         ? []
-        : toRelayModelComboboxOptions(modelData.candidates, defaultModelHint || undefined),
+        : toRelayCascadingModelOptions(modelData.candidates, defaultModelHint || undefined),
     [modelUnsupported, modelData.candidates, defaultModelHint],
   );
 
@@ -367,28 +368,23 @@ export function RelayOverrideBar({
               {t("written.relay.override.modelLabel", "模型")}
             </label>
             <div className="relay-override-input-wrap">
-              <PaperCombobox
+              <CascadingModelSelect
                 id={`${baseId}-model`}
                 name="relayModelOverride"
                 size="small"
                 mono
-                showAllOnFocus
                 value={modelDraft}
                 options={modelOptions}
                 maxLength={RELAY_OVERRIDE_MODEL_MAX_LEN}
                 placeholder={modelPlaceholder}
                 ariaLabel={t("written.relay.override.modelAria", "临时覆写模型（不改身份预设）")}
                 disabled={disabled || modelUnsupported}
-                inputClassName={modelDraft.trim() ? "relay-override-input has-clear" : "relay-override-input"}
+                clearable={!disabled && !modelUnsupported}
+                loading={modelData.loading}
+                inputClassName="relay-override-input"
                 onChange={setModelDraft}
                 onCommit={commitModel}
               />
-              {modelDraft.trim() && !disabled && (
-                <ClearOverrideButton
-                  label={t("written.relay.override.clearModel", "恢复默认模型")}
-                  onClick={() => commitModel("")}
-                />
-              )}
             </div>
           </div>
         )}

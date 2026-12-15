@@ -3,7 +3,7 @@
   "protocolMajor": 1,
   "id": "hikoo.as-ai-has-written",
   "name": "如AI所书 · As AI Has Written",
-  "version": "0.4.43",
+  "version": "0.1.0-beta.1",
   "kind": "composite",
   "activation": "eager",
   "description": "Workspace groups, durable chat delivery and authenticated member MCP.",

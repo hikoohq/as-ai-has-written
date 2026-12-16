@@ -107,6 +107,105 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   assert.deepEqual(Object.keys((await invoke<{ workspaceNames: Document }>('historian.knowledge.list')).result.workspaceNames), [ws.workspaceId]);
 });
 
+test('market actions preview and install through secretary governance', async t => {
+  const pin = { id: 'skills/notes', version: '1.2.3', commit: 'a'.repeat(40) };
+  const previewId = 'b'.repeat(64);
+  const params = { ...pin, previewId, options: { keepExisting: [pin.id] } };
+  const stale = { code: 'PREVIEW_CHANGED', message: '本机资源或安装选择已变化，请重新预览。' };
+  const calls: unknown[][] = [];
+  let installResult: { ok: true } | { ok: false; error: typeof stale } = { ok: true };
+  const market = fixtureHost((method, params, capability, pluginId) => {
+    calls.push([capability, method, params, pluginId]);
+    return method === 'market.preview' ? { previewId } : installResult;
+  });
+  const permissions = { channelsAndPlugins: true };
+  const f = await secretaryFixture(t, { aster: { approvalMode: 'manual', permissions }, beryl: { permissions } }, undefined, {
+    ...asAiHasWrittenPlugin,
+    activate(context) {
+      return asAiHasWrittenPlugin.activate({ ...context, host: {
+        ...context.host,
+        callCapability: (capability, ...args) =>
+          (capability === 'market' ? market : context.host).callCapability(capability, ...args),
+      } });
+    },
+  });
+  const chief = (await f.start('aster')).session.recordId!, other = (await f.start('beryl')).session.recordId!;
+  const list = (record: string) => f.tool<{ actions: { action: string; level: string }[] }>(
+    record, 'list_hikoo_actions', { domain: 'channelsAndPlugins', query: 'market.' });
+  const invoke = (action: string, params: Document, reason?: string, record = chief) =>
+    f.tool<{ approval?: SecretaryApproval; applied?: boolean; result?: unknown }>(
+      record, 'invoke_hikoo_action', { action, params, reason });
+  const install = (params: Document, reason?: string) => invoke('market.install', params, reason);
+  const configure = (settings: Document) => f.secretary('aster', 'configure', settings);
+  const approve = (id: string) => f.secretary<{ approval: SecretaryApproval }>('aster', 'approvals.approve', { id });
+  const denied = (code: string, details: Document = {}) => ({ code: 'FORBIDDEN', details: { code, ...details } });
+  const permissionDisabled = { permissions: { channelsAndPlugins: false } };
+  const disabled = denied('PERMISSION_DOMAIN_DISABLED', { domain: 'channelsAndPlugins' });
+
+  const { actions } = await list(chief);
+  assert.equal(actions.find(row => row.action === 'market.preview')?.level, 'read');
+  assert.equal(actions.find(row => row.action === 'market.install')?.level, 'high');
+  assert.deepEqual((await list(other)).actions, []);
+  await configure(permissionDisabled);
+  for (const [action, input] of [['market.preview', pin], ['market.install', params]] as const) {
+    await assert.rejects(invoke(action, input, undefined, other), denied('CHIEF_SECRETARY_REQUIRED', { action }));
+    await assert.rejects(invoke(action, input), disabled);
+  }
+  await configure({ permissions });
+
+  await assert.rejects(install(pin), { code: 'INVALID_ARGUMENT', message: /market\.preview/ });
+  for (const [input, message] of [
+    [{ previewId: 'B'.repeat(64) }, /market\.preview/],
+    [{ previewId: 'b'.repeat(63) }, /market\.preview/],
+    [{ id: 'skills/notes/extra' }, /id in/],
+    [{ id: 'skills/no\u0085tes' }, /id in/],
+    [{ version: '1.2.3\n' }, /version/],
+    [{ commit: 'A'.repeat(40) }, /commit/],
+  ] as const) await assert.rejects(install({ ...params, ...input }), { code: 'INVALID_ARGUMENT', message, details: undefined });
+  await assert.rejects(install(params), { code: 'INVALID_ARGUMENT', message: /non-empty reason/ });
+  await assert.rejects(install(params, ' \t '), { code: 'INVALID_ARGUMENT' });
+  assert.deepEqual(calls, []);
+  assert.equal((await f.state('aster')).pendingApprovals, 0);
+
+  assert.deepEqual(await invoke('market.preview', pin), { applied: true, result: { previewId } });
+  const reason = '为项目组增配笔记技能';
+  const { approval } = await install(params, reason);
+  assert.ok(approval?.governedAction?.paramsPreview);
+  assert.deepEqual([approval.kind, approval.status, approval.summaryText, approval.reason],
+    ['governed-action', 'pending', '安装市场资源：skills/notes@1.2.3', reason]);
+  assert.deepEqual(JSON.parse(approval.governedAction.paramsPreview), params);
+  assert.deepEqual(calls, [['market', 'market.preview', pin, 'hikoo.market']]);
+  assert.equal((await approve(approval.id)).approval.status, 'approved');
+  assert.deepEqual(calls.at(-1), ['market', 'market.install', params, 'hikoo.market']);
+  assert.ok((await f.state('aster')).chat.some(row => row.kind === 'action-result' &&
+    row.text.includes('安装市场资源：skills/notes@1.2.3') && row.text.includes('已执行')));
+
+  await configure({ approvalMode: 'auto-routine' });
+  const apiKey = 'sample-private-market-key';
+  const privateParams = { ...params, options: { providers: { 'provider-presets/sample': { apiKey } } } };
+  const { approval: waiting } = await install(privateParams);
+  assert.ok(waiting?.governedAction?.hasEphemeralSecret && waiting.governedAction.paramsPreview);
+  assert.equal(waiting.status, 'pending');
+  const review = JSON.parse(waiting.governedAction.paramsPreview);
+  assert.deepEqual([review.previewId, review.options.providers['provider-presets/sample'].apiKey], [previewId, '[REDACTED]']);
+  assert.ok(!(await readFile(join(f.dir, 'items', 'aster', 'approvals.json'), 'utf8')).includes(apiKey));
+  installResult = { ok: false, error: stale };
+  const { approval: failed } = await approve(waiting.id);
+  assert.deepEqual([failed.status, failed.result?.error, failed.result?.data],
+    ['failed', 'PREVIEW_CHANGED：' + stale.message, installResult]);
+  assert.deepEqual(calls.at(-1), ['market', 'market.install', privateParams, 'hikoo.market']);
+
+  await configure({ approvalMode: 'auto-all' });
+  assert.deepEqual(await install(params), { applied: false, result: installResult });
+  const { chat, pendingApprovals } = await f.state('aster');
+  assert.equal(pendingApprovals, 0);
+  assert.match(chat.at(-1)?.text ?? '', /执行失败：PREVIEW_CHANGED：/);
+  installResult = { ok: true };
+  assert.deepEqual(await install(params), { applied: true, result: installResult });
+  assert.equal((await f.state('aster')).pendingApprovals, 0);
+  assert.deepEqual(calls.at(-1), ['market', 'market.install', params, 'hikoo.market']);
+});
+
 test('coming-soon hides historian actions and blocks stale approvals without affecting Echoes actions', async t => {
   const secretaryId = 'aster', workspaceId = 'main';
   const f = await secretaryFixture(t, { [secretaryId]: { approvalMode: 'manual' } }, undefined, enabledPlugin);

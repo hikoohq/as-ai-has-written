@@ -14,7 +14,8 @@ import { createAsAiHasWrittenPlugin } from './plugin.js';
 import { OrgChartService, orgChartPath } from './org-chart.js';
 import { readProgress, writeProgressPatch } from './progress.js';
 import { GatewayQuota, quotaBucketLabel } from './quota.js';
-import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, pair, SECRETARY_DISPATCH_ONLY_RULE, type Message } from './rules.js';
+import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, pair, SECRETARY_DISPATCH_ONLY_RULE,
+  SECRETARY_TOOL_DISCOVERY_RULE, type Message } from './rules.js';
 import { SecretarySlot } from './secretary-session.js';
 import { secretaryDisplayName, SecretaryItemStore, SecretaryStore, type PersistedTurn, type SecretaryChatEntry, type SecretarySummary } from './secretary-store.js';
 import { SecretaryTurns } from './secretary-turns.js';
@@ -1157,8 +1158,9 @@ test('secretary Markdown is persisted and Soul changes invalidate the live sessi
   const configure = (settings: Document) => f.secretary('profile', 'configure', settings);
   const { session } = await f.start('profile'), record = session.recordId!;
   const prompt = () => (f.called('sessions.open').at(-1)?.extra as Document).systemPrompt;
+  const rules = [SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE, INTERACTIVE_ASK_USER_RULE].join('\n\n');
   assert.equal(prompt(), 'Standard prompt\n\n# 秘书人格（SOUL.md）\n\nSoul\n\n# 个人长期记忆（MEMORY.md）\n\nMemory\n\n' +
-    SECRETARY_DISPATCH_ONLY_RULE + '\n\n' + INTERACTIVE_ASK_USER_RULE);
+    rules);
   assert.deepEqual(await f.tool(record, 'update_memory', { content: 'Next', mode: 'append' }), { saved: true, length: 12 });
   await assert.rejects(f.tool(record, 'update_memory', { content: '字'.repeat(21845), mode: 'append' }), { code: 'INVALID_ARGUMENT' });
   const current = await configure({ bio: 'One line', soul: 'Soul' }), file = join(f.dir, 'items', 'profile', 'MEMORY.md');
@@ -1167,17 +1169,16 @@ test('secretary Markdown is persisted and Soul changes invalidate the live sessi
   const reset = await configure({ soul: 'New Soul', memory: '' }); await assert.rejects(readFile(file), { code: 'ENOENT' });
   await assert.rejects(f.tool(record, 'read_memory'), forbidden); assert.equal(reset.config.sessionRecordId, undefined);
   assert.notEqual((await f.start('profile')).session.sessionId, session.sessionId);
-  assert.equal(prompt(), 'Standard prompt\n\n# 秘书人格（SOUL.md）\n\nNew Soul\n\n' +
-    SECRETARY_DISPATCH_ONLY_RULE + '\n\n' + INTERACTIVE_ASK_USER_RULE);
+  assert.equal(prompt(), 'Standard prompt\n\n# 秘书人格（SOUL.md）\n\nNew Soul\n\n' + rules);
   await f.start('plain');
-  assert.equal(prompt(), 'Standard prompt\n\n' + SECRETARY_DISPATCH_ONLY_RULE + '\n\n' + INTERACTIVE_ASK_USER_RULE);
+  assert.equal(prompt(), 'Standard prompt\n\n' + rules);
 });
 
 test('secretary dispatch mode replaces the session only when its effective value changes', async t => {
   const f = await fixture(t, { profile: {} }), id = 'profile';
   const configure = (settings: Document) => f.secretary(id, 'configure', settings);
-  const hasDispatchRule = () => String((f.called('sessions.open').at(-1)?.extra as Document).systemPrompt)
-    .includes(SECRETARY_DISPATCH_ONLY_RULE);
+  const prompt = () => String((f.called('sessions.open').at(-1)?.extra as Document).systemPrompt);
+  const hasDispatchRule = () => prompt().includes(SECRETARY_DISPATCH_ONLY_RULE);
   let current = await f.start(id);
   assert.equal((await f.state(id)).config.dispatchOnly, true);
   assert.ok(hasDispatchRule());
@@ -1199,6 +1200,7 @@ test('secretary dispatch mode replaces the session only when its effective value
     assert.ok(started.config.identityFingerprint);
     assert.notEqual(started.config.identityFingerprint, identityFingerprint);
     assert.equal(hasDispatchRule(), dispatchOnly);
+    assert.ok(prompt().includes(SECRETARY_TOOL_DISCOVERY_RULE));
     current = await f.secretary(id, 'session.rotate');
     assert.equal(current.config.identityFingerprint, started.config.identityFingerprint);
     assert.equal(hasDispatchRule(), dispatchOnly);

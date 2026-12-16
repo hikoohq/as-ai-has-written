@@ -281,7 +281,10 @@ function governedResult(value: unknown): NonNullable<SecretaryApproval['result']
   const { sanitized } = redactSecretaryAction(value);
   const data = sanitized && typeof sanitized === 'object' ? sanitized as Record<string, unknown> : {};
   if (data.ok === false) {
-    const error = [data.errorCode, data.error ?? data.message].filter(item => typeof item === 'string' && item.trim()).join('：');
+    const issue = data.error && typeof data.error === 'object' ? data.error as Record<string, unknown> : undefined;
+    const code = issue?.code ?? data.errorCode;
+    const message = issue?.message ?? (typeof data.error === 'string' ? data.error : data.message);
+    const error = [code, message].filter(item => typeof item === 'string' && item.trim()).join('：');
     return { error: error || '操作未完成。', data: sanitized };
   }
   let summary = '操作完成。';
@@ -403,7 +406,10 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     const secretaryName = await resolveSecretaryDisplayName(deps.chat.store.home, config);
     const context = { secretaryId: config.id, secretaryName, isChief,
       idleScopeWorkspaceId: deps.runningEscalation()?.workspaceId, patrol: deps.runningPatrol() };
-    const draft = { kind: 'governed-action' as const, workspaceId: '', groupName: context.secretaryName, summaryText: action.title };
+    const draft = {
+      kind: 'governed-action' as const, workspaceId: '', groupName: context.secretaryName,
+      summaryText: action.action === 'market.install' ? `${action.title}：${params.id}@${params.version}` : action.title,
+    };
     if (action.level === 'read' || !needsActionApproval(config, action)) return { action, params, draft, context };
     await assertActionWorkspace(deps.chat.store, action, params, context);
     const workspace = workspaceForDefaultDirectory(action.action, params);
@@ -419,6 +425,9 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
       approvalParams = withWorkspaceParams(action.action, params, { id: plan.id });
     }
     const governedAction = { ...governedActionDraft(action, approvalParams), ...(plannedRootPath && { plannedRootPath }) };
+    if (action.action === 'market.install' && !governedAction.hasEphemeralSecret && !input.reason?.trim()) {
+      throw invalidArgument('market.install requires a non-empty reason explaining the target and purpose.');
+    }
     const approval = await savePendingApproval(deps, {
       ...draft, governedAction, reason: governedAction.hasEphemeralSecret ? undefined : input.reason,
     });
@@ -429,14 +438,18 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     notifyPendingApproval(deps, ready.approval);
     return { approval: ready.approval };
   }
-  let applied = false;
+  let status = '执行失败。';
   try {
     const result = await executeSecretaryAction(deps.actions, ready.action, ready.params, ready.context);
-    applied = true;
+    if (ready.action.action === 'market.install' && result !== null && typeof result === 'object' && 'ok' in result && result.ok === false) {
+      status = '执行失败：' + governedResult(result).error;
+      return { applied: false, result };
+    }
+    status = '已执行。';
     return { applied: true, result };
   } finally {
     if (!deps.isDisposed()) await deps.chat.store.queue.run(async () => {
-      if (!deps.isDisposed()) await deps.append(actionResult(ready.draft, applied ? '已执行。' : '执行失败。'));
+      if (!deps.isDisposed()) await deps.append(actionResult(ready.draft, status));
     });
   }
 }

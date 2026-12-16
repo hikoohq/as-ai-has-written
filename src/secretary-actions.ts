@@ -1,4 +1,5 @@
-import { forbidden, isHistorianFeatureEnabled, MARKET_CAPABILITY, MARKET_PLUGIN_ID, type HistorianFeatureMode, type PluginHostBridge } from '@hikoo-core/ai-law-contracts';
+import { forbidden, invalidArgument, isHistorianFeatureEnabled, MARKET_CAPABILITY, MARKET_PLUGIN_ID,
+  type HistorianFeatureMode, type PluginHostBridge } from '@hikoo-core/ai-law-contracts';
 import { object } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
 import { PLUGIN_ID, type SecretaryToolInput } from './contract.js';
@@ -183,7 +184,8 @@ export const ACTION_REGISTRY: ReadonlyMap<string, SecretaryAction> = new Map([
     high: [['hostMcp.reload', '重载宿主 MCP']],
   }),
   ...entries('channelsAndPlugins', 'market', {
-    read: [['market.list', '查看市场目录'], ['market.adopted.list', '查看已安装的市场资源']],
+    read: [['market.list', '查看市场目录'], ['market.adopted.list', '查看已安装的市场资源'], ['market.preview', '预览市场资源安装']],
+    high: [['market.install', '安装市场资源']],
   }),
 ]);
 
@@ -270,6 +272,17 @@ export function actionParams({ action, fixedParams }: SecretaryAction, params: P
     const group = object(params.group, 'group');
     if (!isChief && group.leadFullControl !== undefined) throw secretaryActionDenied(action);
     return { ...params, group: { ...group, secretaryId: isChief && group.secretaryId !== undefined ? group.secretaryId : secretaryId } };
+  }
+  if (action === 'market.install') {
+    const { id, version, commit, previewId } = params;
+    if (typeof previewId !== 'string' || !/^[a-f0-9]{64}$/.test(previewId))
+      throw invalidArgument('market.install requires a 64-character lowercase hex previewId. Call market.preview first to obtain it.');
+    if (typeof id !== 'string' || !/^[^/\s\p{Cc}]+\/[^/\s\p{Cc}]+$/u.test(id))
+      throw invalidArgument('market.install requires an id in <category>/<slug> format without whitespace or control characters.');
+    if (typeof version !== 'string' || !/^[^\s\p{Cc}]+$/u.test(version))
+      throw invalidArgument('market.install requires a non-empty version without whitespace or control characters.');
+    if (typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit))
+      throw invalidArgument('market.install requires a 40-character lowercase hex commit.');
   }
   return fixedParams ? { ...params, ...fixedParams } : params;
 }

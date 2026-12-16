@@ -14,7 +14,7 @@ import { clearProgress, MAX_STEPS, readProgress, updateProgress } from './progre
 import { PLUGIN_ID } from './contract.js';
 import { Members } from './members.js';
 import { deliveries, LEAD_DISPATCH_ONLY_RULE, memberDisplayName, NO_BLOCKING_QUESTION_TOOL_RULE, normalizePromptForResume, pair,
-  ROTATION_CONTEXT_HEADER, teamPrompt, WORKSPACE_SANDBOX_PREVIEW_RULE, WORKSPACE_SERVICES_MCP_RULE, type Message } from './rules.js';
+  ROTATION_CONTEXT_HEADER, TEAM_TOOL_REQUEST_RULE, teamPrompt, WORKSPACE_SANDBOX_PREVIEW_RULE, WORKSPACE_SERVICES_MCP_RULE, type Message } from './rules.js';
 import { buildRotationContext } from './session-rotation.js';
 import { GroupStore, type EventInput, type ProjectGroup } from './store.js';
 import { extractPortableGroupTemplate, GroupTemplates } from './templates.js';
@@ -173,6 +173,9 @@ test('member sessions compare configuration and write handoffs outside the promp
   const saved = await readResource(f.home, 'mcp', tool.id); assert.ok(saved.kind === 'mcp');
   const systemPrompt = teamPrompt(project, member.id, 'repo：branch');
   const normalized = normalizePromptForResume(systemPrompt, '', project, member.id)!;
+  assert.ok(systemPrompt.includes(TEAM_TOOL_REQUEST_RULE));
+  const beforeToolRequests = systemPrompt.replace('\n' + TEAM_TOOL_REQUEST_RULE, '');
+  assert.equal(normalizePromptForResume(beforeToolRequests, '', project, member.id), normalized);
   assert.ok(normalized.endsWith('本岗位说明：Check\n你名下挂载的 Git worktree：原文。\n本组规矩：Rule one\nRule two'));
   const previewPrompt = teamPrompt(project, member.id, 'repo：branch', undefined, true);
   assert.ok(previewPrompt.endsWith(WORKSPACE_SANDBOX_PREVIEW_RULE + '\n' + NO_BLOCKING_QUESTION_TOOL_RULE));
@@ -186,7 +189,7 @@ test('member sessions compare configuration and write handoffs outside the promp
     if (failResume && method === 'sessions.resume') throw resumeError;
     return (method.startsWith('sessions.') ? { id: method, recordId: 'new-record', status: { state: 'idle' } } : []) as T;
   });
-  const legacyPrompt = systemPrompt.replace('\n' + WORKSPACE_SERVICES_MCP_RULE, '');
+  const legacyPrompt = beforeToolRequests.replace('\n' + WORKSPACE_SERVICES_MCP_RULE, '');
   await saveRecord({}, legacyPrompt.slice(0, -1 - NO_BLOCKING_QUESTION_TOOL_RULE.length));
   await assert.rejects(f.members.start(input), error => error === resumeError);
   assert.equal(calls.mock.calls.some(call => call.arguments[1] === 'workspace.services.list'), false);

@@ -258,6 +258,10 @@ export const WORKSPACE_SANDBOX_PREVIEW_RULE =
   '浏览器与 Electron 在当前沙箱内直接运行，临时文件请写入 $TMPDIR（Chromium 内部沙箱已按设计关闭，外层由工作区沙箱隔离）。';
 export const WORKSPACE_SERVICES_MCP_RULE =
   '【工作区服务与端口】启动/查看本工作区服务与预览地址请统一调用 hikoo-group-chat 的 list_services / manage_service；自定义脚本占用端口请通过 manage_port 申请或登记，禁止私自猜端口或绕过注册簿占用端口。';
+export const TEAM_TOOL_REQUEST_RULE =
+  '【外部工具能力申请】成员发现缺少外部工具能力（如网页访问/验收、桌面自动化、文档检索等）时，严禁自行下载或安装未知第三方包，应向组长说明所需能力与适用席位；组长汇总后直接 @secretary 发起工具增配申请（写明所需能力与目标席位或全组）。';
+export const SECRETARY_TOOL_DISCOVERY_RULE =
+  '【工具自发现与增配】无论自身对话遇到能力缺口（含客户端内置浏览器因无头不可用），还是收到项目组组长 @secretary 的工具增配申请，不要直接回「做不到」：先调 ui.mcp.list / ui.skills.list 查本机已装工具（已装直接按需申请挂载复用）；未装则调 market.list 检索并核对来源，以目录的 id、version、commit_sha（作为 commit）调 market.preview，仅当预览 ready=true 且无待确认项时携同一组参数、previewId 与安装理由调 market.install（遇冲突或待确认项先处理后重新预览）。安装进入待批时向用户或组长说明等待批准，核实安装成功后再按目标席位或项目组申请挂载（groups.update 亦可能需审批），确认挂载完成后再通知组长重启席位生效。若所需动作不可用或无权限，说明需由主秘书处理或请用户在设置中开启对应权限。';
 export const LEAD_DISPATCH_ONLY_RULE = '【负责人分工模式】你仅负责任务拆解、@ 成员分派、协调阻塞与成果验收，不亲自编写、修改业务代码或直接替成员执行具体实现。';
 export const SECRETARY_DISPATCH_ONLY_RULE =
   '【秘书统筹派发模式】你是用户的个人统筹与项目组调度秘书。当用户提出「你做/你改/你加」等工程或代码需求时，本质上是安排你组织项目组去实施与验真；你负责需求澄清、只读调研、立项或派发给合适的项目组、监督推进与独立验收，不亲自修改业务代码仓库（除非用户明确要求由你直接动手）。';
@@ -284,6 +288,7 @@ export function teamPrompt(group: Group, memberId: string, worktrees?: string, i
   lines.push(GROUP_RULES + group.rules);
   lines.push(canContactSecretary(group, memberId) ? SECRETARY_CONTACT_GUIDANCE : secretaryContactRestriction(group.leadMemberId));
   lines.push(WORKSPACE_SERVICES_MCP_RULE);
+  lines.push(TEAM_TOOL_REQUEST_RULE);
   if (sandboxEnabled) lines.push(WORKSPACE_SANDBOX_PREVIEW_RULE);
   lines.push(NO_BLOCKING_QUESTION_TOOL_RULE);
   return lines.join('\n');
@@ -298,6 +303,7 @@ export function normalizePromptForResume(prompt: string | undefined, identityPro
     team = team.slice(0, contextStart);
   if (team.endsWith('\n' + NO_BLOCKING_QUESTION_TOOL_RULE)) team = team.slice(0, -NO_BLOCKING_QUESTION_TOOL_RULE.length - 1);
   if (team.endsWith('\n' + WORKSPACE_SANDBOX_PREVIEW_RULE)) team = team.slice(0, -WORKSPACE_SANDBOX_PREVIEW_RULE.length - 1);
+  if (team.endsWith('\n' + TEAM_TOOL_REQUEST_RULE)) team = team.slice(0, -TEAM_TOOL_REQUEST_RULE.length - 1);
   if (team.endsWith('\n' + WORKSPACE_SERVICES_MCP_RULE)) team = team.slice(0, -WORKSPACE_SERVICES_MCP_RULE.length - 1);
   const guidance = [LEGACY_SECRETARY_MENTION_GUIDANCE, SECRETARY_CONTACT_GUIDANCE, secretaryContactRestriction(group.leadMemberId)]
     .find(rule => team.endsWith('\n' + rule));

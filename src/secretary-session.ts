@@ -18,7 +18,8 @@ import type { FallbackRun } from './fallback.js';
 import { isOnline, mergeSessionMetrics, stripSessionSpeed, type Members, type SessionSummary } from './members.js';
 import { bucketedTargetsFromAdapters, liveQuotaScope, quotaScopeForRoute } from './quota.js';
 import { chatBody, composePromptWithQuotes, type MessageQuote } from './quotes.js';
-import { INTERACTIVE_ASK_USER_RULE, memberDisplayName, SECRETARY_DISPATCH_ONLY_RULE, type GroupReplyVia, type Message } from './rules.js';
+import { INTERACTIVE_ASK_USER_RULE, memberDisplayName, SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE,
+  type GroupReplyVia, type Message } from './rules.js';
 import { isSecretaryApprovalVisible } from './secretary-actions.js';
 import { managedGroupsSnapshot, recentHandoffChat, secretaryColdStartContext, secretaryHandoffPrompt } from './secretary-context.js';
 import { requireSecretaryPermission, resolveSecretaryPermissions } from './secretary-permissions.js';
@@ -502,7 +503,7 @@ export class SecretarySlot {
             title: secretaryDisplayName(config, identity.kind === 'identity' ? identity.name : identity.label ?? identity.name),
             systemPrompt: [identity.kind === 'identity' && identity.systemPrompt?.trim(), soul ? '# 秘书人格（SOUL.md）\n\n' + soul : '',
               memory ? '# 个人长期记忆（MEMORY.md）\n\n' + memory : '', continuity,
-              dispatchOnly && SECRETARY_DISPATCH_ONLY_RULE, INTERACTIVE_ASK_USER_RULE].filter(Boolean).join('\n\n'),
+              dispatchOnly && SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE, INTERACTIVE_ASK_USER_RULE].filter(Boolean).join('\n\n'),
           };
           if (handoff?.previous && handoff.automaticBytes !== undefined &&
             !await this.rotationAllowed(await this.config(), epoch, handoff.previous, handoff.automaticBytes)) return;

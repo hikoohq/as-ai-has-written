@@ -1,0 +1,342 @@
+import {
+  quotaScopeKey,
+  type GatewayQuotaSnapshot,
+  type QuotaScopeKind,
+  type QuotaScopeRef,
+  type UnifiedQuotaSnapshot,
+  type UnifiedUsageRow,
+} from "@hikoo-core/ai-law-contracts";
+import {
+  isFreshValidQuotaSnapshot,
+  isSnapshotAutoRefreshSkippable,
+  resolveAutoRefreshResetsAt,
+  resolveHarnessAutoRefreshTier,
+  type QuotaAutoRefreshTier,
+  type UsageDimensionGroupBy,
+} from "@hikoo-core/ai-weaver-ui/react";
+import {
+  resolveIdentityQuotaScope,
+  type QuotaSnapshotMap,
+} from "./identity-options.js";
+import { resolveBindingQuotaScope } from "./secretary-refresh.js";
+import {
+  resolveSecretaryIdentity,
+  type AdapterCapabilitiesMap,
+  type Group,
+  type IdentityOption,
+  type MemberStatusItem,
+  type SecretaryStateResponse,
+  type StandardIdentityItem,
+} from "./types.js";
+
+export interface UsageQuotaAccountSummary {
+  id: string;
+  targetId: string;
+  label?: string;
+  enabled?: boolean;
+  lastAuthState?: string;
+  quota?: UnifiedQuotaSnapshot | null;
+}
+
+export interface UsageQuotaAutoRefreshDescriptor {
+  key: string;
+  scope: QuotaScopeKind;
+  scopeId: string;
+  bucket?: string;
+  tier: QuotaAutoRefreshTier;
+  checkedAt: string | null;
+  resetsAt: string | null;
+}
+
+export function collectUsageOverviewAutoQuotaTargets(input: {
+  accounts: readonly UsageQuotaAccountSummary[];
+  identities?: readonly IdentityOption[];
+  quotaMap: QuotaSnapshotMap;
+  adapterCapabilities?: AdapterCapabilitiesMap;
+  summaryRows?: readonly UnifiedUsageRow[];
+}): UsageQuotaAutoRefreshDescriptor[] {
+  const out: UsageQuotaAutoRefreshDescriptor[] = [];
+  const seen = new Set<string>();
+  const accountsById = new Map<string, UsageQuotaAccountSummary>();
+  for (const acc of input.accounts) accountsById.set(acc.id, acc);
+
+  const pushTarget = (
+    scope: QuotaScopeKind,
+    scopeId: string,
+    tier: QuotaAutoRefreshTier | null,
+    snapshot: UnifiedQuotaSnapshot | null | undefined,
+    bucket?: string,
+  ) => {
+    if (!scopeId || !tier) return;
+    const key = quotaScopeKey({ scope, id: scopeId, ...(bucket ? { bucket } : {}) });
+    if (seen.has(key)) return;
+    if (isSnapshotAutoRefreshSkippable(snapshot)) return;
+    seen.add(key);
+    out.push({
+      key,
+      scope,
+      scopeId,
+      ...(bucket ? { bucket } : {}),
+      tier,
+      checkedAt: snapshot?.checkedAt ?? null,
+      resetsAt: resolveAutoRefreshResetsAt(snapshot),
+    });
+  };
+
+  for (const acc of input.accounts) {
+    if (acc.enabled === false || acc.lastAuthState === "logged-out") continue;
+    const tier = resolveHarnessAutoRefreshTier(input.adapterCapabilities?.[acc.targetId]);
+    const snap = input.quotaMap.get(`account:${acc.id}`) ?? acc.quota ?? null;
+    pushTarget("account", acc.id, tier, snap);
+  }
+
+  for (const item of input.identities ?? []) {
+    const scopeRef = resolveIdentityQuotaScope(item);
+    if (!scopeRef) continue;
+    if (scopeRef.scope === "gateway") {
+      pushTarget("gateway", scopeRef.id, "online", input.quotaMap.get(`gateway:${scopeRef.id}`), scopeRef.bucket);
+      continue;
+    }
+    if (scopeRef.scope === "account") {
+      const known = accountsById.get(scopeRef.id);
+      if (known && (known.enabled === false || known.lastAuthState === "logged-out")) continue;
+    }
+    const tier = resolveHarnessAutoRefreshTier(item.targetId ? input.adapterCapabilities?.[item.targetId] : null);
+    pushTarget(
+      scopeRef.scope,
+      scopeRef.id,
+      tier,
+      input.quotaMap.get(`${scopeRef.scope}:${scopeRef.id}`),
+      scopeRef.bucket,
+    );
+  }
+
+  for (const row of input.summaryRows ?? []) {
+    const gwId = row.gatewayId?.trim();
+    if (gwId && row.source === "gateway") {
+      pushTarget("gateway", gwId, "online", input.quotaMap.get(`gateway:${gwId}`));
+    }
+  }
+
+  for (const snap of input.quotaMap.values()) {
+    if (snap.scope === "gateway") {
+      pushTarget("gateway", snap.scopeId, "online", snap, snap.bucket);
+    }
+  }
+
+  return out;
+}
+
+export function resolveUsageRowQuotaSnapshot(input: {
+  row: UnifiedUsageRow;
+  groupBy: UsageDimensionGroupBy;
+  quotaMap: QuotaSnapshotMap;
+  accountsById: ReadonlyMap<string, UsageQuotaAccountSummary>;
+  harnessIdByTargetId: ReadonlyMap<string, string>;
+}): UnifiedQuotaSnapshot | null {
+  const { row, groupBy, quotaMap, accountsById, harnessIdByTargetId } = input;
+  if (groupBy === "account" && row.accountId) {
+    return quotaMap.get(`account:${row.accountId}`) ?? accountsById.get(row.accountId)?.quota ?? null;
+  }
+  if (groupBy === "target" && row.targetId) {
+    const harnessId = harnessIdByTargetId.get(row.targetId) ?? row.targetId;
+    return quotaMap.get(`harness:${harnessId}`) ?? quotaMap.get(`harness:${row.targetId}`) ?? null;
+  }
+  if (groupBy === "provider" && row.gatewayId) {
+    return quotaMap.get(`gateway:${row.gatewayId}`) ?? null;
+  }
+  return null;
+}
+
+export interface SecretaryAutoQuotaDescriptor {
+  key: string;
+  scope: QuotaScopeRef;
+  tier: QuotaAutoRefreshTier;
+  checkedAt: string | null;
+  resetsAt: string | null;
+}
+
+export function resolveSecretaryAutoQuotaDescriptor(input: {
+  state: Pick<SecretaryStateResponse, "config" | "session" | "quota" | "quotaScope" | "nativeCommands"> | null;
+  identities: readonly StandardIdentityItem[];
+  adapterCapabilities?: AdapterCapabilitiesMap;
+}): SecretaryAutoQuotaDescriptor | null {
+  const { state, identities, adapterCapabilities } = input;
+  if (!state) return null;
+  if (isSnapshotAutoRefreshSkippable(state.quota)) return null;
+  const scope: QuotaScopeRef | null = state.quotaScope
+    ? { scope: state.quotaScope.scope, id: state.quotaScope.id, ...(state.quotaScope.bucket ? { bucket: state.quotaScope.bucket } : {}) }
+    : state.quota
+      ? { scope: state.quota.scope, id: state.quota.scopeId, ...(state.quota.bucket ? { bucket: state.quota.bucket } : {}) }
+      : resolveBindingQuotaScope(state.config, identities);
+  if (!scope) return null;
+
+  let tier: QuotaAutoRefreshTier | null = null;
+  if (scope.scope === "gateway") {
+    tier = "online";
+  } else {
+    const matchedIdentity = resolveSecretaryIdentity(state.config, identities);
+    const targetId = state.session.targetId ?? state.nativeCommands?.targetId ?? matchedIdentity?.targetId;
+    tier = resolveHarnessAutoRefreshTier(targetId ? adapterCapabilities?.[targetId] : null);
+  }
+  if (!tier) return null;
+
+  return {
+    key: quotaScopeKey(scope),
+    scope,
+    tier,
+    checkedAt: state.quota?.checkedAt ?? null,
+    resetsAt: resolveAutoRefreshResetsAt(state.quota),
+  };
+}
+
+export interface WorkspaceAutoQuotaDescriptor {
+  key: string;
+  scope: QuotaScopeRef;
+  tier: QuotaAutoRefreshTier;
+  checkedAt: string | null;
+  resetsAt: string | null;
+}
+
+export function collectWorkspaceAutoQuotaDescriptors(input: {
+  group: Group | null;
+  statuses: ReadonlyMap<string, MemberStatusItem>;
+  identities?: readonly IdentityOption[];
+  adapterCapabilities?: AdapterCapabilitiesMap;
+  quotaMap: QuotaSnapshotMap;
+}): WorkspaceAutoQuotaDescriptor[] {
+  const { group, statuses, identities, adapterCapabilities, quotaMap } = input;
+  if (!group) return [];
+  const out: WorkspaceAutoQuotaDescriptor[] = [];
+  const seen = new Set<string>();
+
+  for (const member of group.members) {
+    if (member.disabled === true) continue;
+    const status = statuses.get(member.id);
+    const matchedIdentity = identities?.find(
+      (item) =>
+        (member.identity && !item.default && item.ref?.identity === member.identity) ||
+        (!member.identity && member.harness && (item.ref?.harness === member.harness || item.harnessId === member.harness)),
+    );
+    const scope: QuotaScopeRef | null =
+      status?.quotaScope ??
+      (status?.quota
+        ? {
+            scope: status.quota.scope,
+            id: status.quota.scopeId,
+            ...(status.quota.bucket ? { bucket: status.quota.bucket } : {}),
+          }
+        : status?.gatewayId
+          ? { scope: "gateway", id: status.gatewayId }
+          : matchedIdentity
+            ? resolveIdentityQuotaScope(matchedIdentity)
+            : member.harness
+              ? { scope: "harness", id: member.harness }
+              : null);
+    if (!scope) continue;
+
+    const key = quotaScopeKey(scope);
+    if (seen.has(key)) continue;
+
+    const snapshot = status?.quota ?? quotaMap.get(key) ?? quotaMap.get(`${scope.scope}:${scope.id}`) ?? null;
+    if (isSnapshotAutoRefreshSkippable(snapshot)) continue;
+
+    const targetId =
+      matchedIdentity?.targetId ??
+      (scope.scope === "harness"
+        ? identities?.find((item) => item.harnessId === scope.id || item.ref?.harness === scope.id)?.targetId
+        : undefined);
+    const tier: QuotaAutoRefreshTier | null =
+      scope.scope === "gateway"
+        ? "online"
+        : resolveHarnessAutoRefreshTier(targetId ? adapterCapabilities?.[targetId] : null);
+    if (!tier) continue;
+
+    seen.add(key);
+    out.push({
+      key,
+      scope,
+      tier,
+      checkedAt: snapshot?.checkedAt ?? null,
+      resetsAt: resolveAutoRefreshResetsAt(snapshot),
+    });
+  }
+
+  return out;
+}
+
+export function resolveCurrentSecretaryQuotaScopeKey(
+  state: Pick<SecretaryStateResponse, "config" | "quota" | "quotaScope"> | null,
+  identities: readonly StandardIdentityItem[],
+): string | null {
+  if (!state) return null;
+  const scope: QuotaScopeRef | null = state.quotaScope
+    ? {
+        scope: state.quotaScope.scope,
+        id: state.quotaScope.id,
+        ...(state.quotaScope.bucket ? { bucket: state.quotaScope.bucket } : {}),
+      }
+    : state.quota
+      ? {
+          scope: state.quota.scope,
+          id: state.quota.scopeId,
+          ...(state.quota.bucket ? { bucket: state.quota.bucket } : {}),
+        }
+      : resolveBindingQuotaScope(state.config, identities);
+  return scope ? quotaScopeKey(scope) : null;
+}
+
+export function isIncomingQuotaNotOlder(
+  currentCheckedAt: string | undefined,
+  incomingCheckedAt: string | undefined,
+): boolean {
+  if (!currentCheckedAt || !incomingCheckedAt) return true;
+  const curMs = Date.parse(currentCheckedAt);
+  const nextMs = Date.parse(incomingCheckedAt);
+  if (Number.isNaN(curMs) || Number.isNaN(nextMs)) return true;
+  return nextMs >= curMs;
+}
+
+export function shouldApplySecretaryQuotaUpdate(input: {
+  prev: Pick<SecretaryStateResponse, "config" | "quota" | "quotaScope"> | null;
+  targetSecId: string;
+  expectedScopeKey: string;
+  incoming: UnifiedQuotaSnapshot;
+  identities: readonly StandardIdentityItem[];
+}): boolean {
+  const { prev, targetSecId, expectedScopeKey, incoming, identities } = input;
+  if (!prev || prev.config.id !== targetSecId) return false;
+  const currentScopeKey = resolveCurrentSecretaryQuotaScopeKey(prev, identities);
+  if (currentScopeKey !== expectedScopeKey) return false;
+  const incomingKey = quotaScopeKey({
+    scope: incoming.scope,
+    id: incoming.scopeId,
+    ...(incoming.bucket ? { bucket: incoming.bucket } : {}),
+  });
+  if (incomingKey !== expectedScopeKey) return false;
+  if (!isIncomingQuotaNotOlder(prev.quota?.checkedAt, incoming.checkedAt)) return false;
+  return prev.quota?.checkedAt !== incoming.checkedAt || prev.quota?.state !== incoming.state;
+}
+
+export function selectRefreshedWorkspaceQuotaKeys(
+  snapshots: readonly (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[] | undefined,
+  prevCheckedAtByKey: ReadonlyMap<string, string | null>,
+): string[] {
+  if (!Array.isArray(snapshots) || snapshots.length === 0) return [];
+  const keys: string[] = [];
+  for (const snap of snapshots) {
+    let key: string | null = null;
+    if ("scope" in snap && snap.scope && snap.scopeId) {
+      const bucket = "bucket" in snap && typeof snap.bucket === "string" ? snap.bucket : undefined;
+      key = quotaScopeKey({ scope: snap.scope, id: snap.scopeId, ...(bucket ? { bucket } : {}) });
+    } else if ("gatewayId" in snap && snap.gatewayId) {
+      key = `gateway:${snap.gatewayId}`;
+    }
+    if (!key) continue;
+    const prevCheckedAt = prevCheckedAtByKey.get(key) ?? null;
+    if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
+      keys.push(key);
+    }
+  }
+  return keys;
+}

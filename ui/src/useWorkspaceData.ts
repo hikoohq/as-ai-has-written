@@ -1,9 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { GatewayQuotaSnapshot, UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
-import { useUiBridge, useUiEvent } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  quotaScopeKey,
+  type GatewayQuotaSnapshot,
+  type QuotaGetResult,
+  type UnifiedQuotaSnapshot,
+} from "@hikoo-core/ai-law-contracts";
+import {
+  useAutoQuotaRefresh,
+  useUiBridge,
+  useUiEvent,
+  type AutoQuotaRefreshTarget,
+} from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
+import {
+  collectWorkspaceAutoQuotaDescriptors,
+  isIncomingQuotaNotOlder,
+  selectRefreshedWorkspaceQuotaKeys,
+} from "./quota-auto-refresh.js";
 import {
   groupLifecycle,
   memberDisplayName,
@@ -30,6 +45,7 @@ import { createChatRefreshRunner } from "./chat-refresh.js";
 
 export interface UseWorkspaceDataOptions {
   summary: GroupSummary;
+  visible?: boolean;
   chatSignal: number;
   groupChangedSignal: number;
   docsSignal: number;
@@ -42,6 +58,7 @@ export interface UseWorkspaceDataOptions {
 
 export function useWorkspaceData({
   summary,
+  visible = true,
   chatSignal,
   groupChangedSignal,
   docsSignal,
@@ -52,7 +69,7 @@ export function useWorkspaceData({
   onNotice,
 }: UseWorkspaceDataOptions) {
   const bridge = useUiBridge();
-  const { mergeQuotaSnapshots, identities } = useWrittenIdentityContext();
+  const { mergeQuotaSnapshots, identities, adapterCapabilities, quotaMap } = useWrittenIdentityContext();
   const workspaceId = summary.workspaceId;
   const [groupDetail, setGroupDetail] = useState<GroupDetailResponse | null>(null);
   const [chat, setChat] = useState<ChatListResponse | null>(null);
@@ -732,6 +749,62 @@ export function useWorkspaceData({
     [bridge, workspaceId, loadStatuses, onStatus],
   );
 
+  const autoQuotaTargets = useMemo<AutoQuotaRefreshTarget[]>(() => {
+    if (!bridge) return [];
+    const descriptors = collectWorkspaceAutoQuotaDescriptors({
+      group,
+      statuses,
+      identities,
+      adapterCapabilities,
+      quotaMap,
+    });
+    return descriptors.map((desc) => ({
+      key: desc.key,
+      tier: desc.tier,
+      checkedAt: desc.checkedAt,
+      resetsAt: desc.resetsAt,
+      refresh: async () => {
+        const seq = wsLoadSeqRef.current;
+        const res = await bridge.invoke<QuotaGetResult>("quota.refresh", {
+          scope: desc.scope.scope,
+          scopeId: desc.scope.id,
+          ...(desc.scope.bucket ? { bucket: desc.scope.bucket } : {}),
+          auto: true,
+        });
+        const snap = res?.snapshot ?? null;
+        if (snap) {
+          mergeQuotaSnapshots?.([snap]);
+          if (seq === wsLoadSeqRef.current) {
+            setStatuses((prev) => {
+              let changed = false;
+              const next = new Map(prev);
+              for (const [mId, item] of prev) {
+                const matchScope =
+                  item.quotaScope?.scope === desc.scope.scope &&
+                  item.quotaScope?.id === desc.scope.id &&
+                  (!desc.scope.bucket || !item.quotaScope?.bucket || item.quotaScope.bucket === desc.scope.bucket);
+                const matchGateway =
+                  desc.scope.scope === "gateway" && item.gatewayId === desc.scope.id;
+                if (!matchScope && !matchGateway) continue;
+                if (!isIncomingQuotaNotOlder(item.quota?.checkedAt, snap.checkedAt)) continue;
+                if (item.quota?.checkedAt === snap.checkedAt && item.quota?.state === snap.state) continue;
+                next.set(mId, { ...item, quota: snap });
+                changed = true;
+              }
+              return changed ? next : prev;
+            });
+          }
+        }
+        return snap?.checkedAt ?? null;
+      },
+    }));
+  }, [adapterCapabilities, bridge, group, identities, mergeQuotaSnapshots, quotaMap, statuses]);
+
+  const autoQuota = useAutoQuotaRefresh({
+    active: visible && Boolean(group),
+    targets: autoQuotaTargets,
+  });
+
   const refreshQuota = useCallback(
     async (memberId?: string) => {
       if (!bridge) return;
@@ -743,6 +816,16 @@ export function useWorkspaceData({
       const seq = wsLoadSeqRef.current;
       const task: Promise<void> = (async () => {
         try {
+          const prevCheckedAtByKey = new Map<string, string | null>();
+          for (const desc of collectWorkspaceAutoQuotaDescriptors({
+            group,
+            statuses,
+            identities,
+            adapterCapabilities,
+            quotaMap,
+          })) {
+            prevCheckedAtByKey.set(desc.key, desc.checkedAt);
+          }
           const res = await bridge.invoke<{ snapshots?: (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[] }>(
             "members.quota.refresh",
             {
@@ -750,14 +833,26 @@ export function useWorkspaceData({
               ...(memberId ? { memberId } : {}),
             },
           );
+          let freshCount = 0;
           if (Array.isArray(res?.snapshots) && res.snapshots.length > 0) {
             mergeQuotaSnapshots?.(res.snapshots);
+            const refreshedKeys = selectRefreshedWorkspaceQuotaKeys(res.snapshots, prevCheckedAtByKey);
+            freshCount = refreshedKeys.length;
+            for (const refreshedKey of refreshedKeys) {
+              autoQuota.markRefreshed(refreshedKey);
+            }
           }
           if (seq !== wsLoadSeqRef.current) return;
           await loadStatuses();
           if (seq !== wsLoadSeqRef.current) return;
-          const count = Array.isArray(res?.snapshots) ? res.snapshots.length : 0;
-          onStatus(count > 0 ? "已刷新成员额度。" : "当前没有可查询的成员额度。");
+          const total = Array.isArray(res?.snapshots) ? res.snapshots.length : 0;
+          if (total === 0) {
+            onStatus("当前没有可查询的成员额度。");
+          } else if (freshCount === 0) {
+            onStatus("未取得最新额度，已保留上次缓存。", true);
+          } else {
+            onStatus("已刷新成员额度。");
+          }
         } catch (err) {
           if (seq === wsLoadSeqRef.current) onStatus(formatVortexError(err), true);
         }
@@ -769,7 +864,7 @@ export function useWorkspaceData({
       refreshQuotaInFlightRef.current.set(key, task);
       return task;
     },
-    [bridge, workspaceId, loadStatuses, onStatus, mergeQuotaSnapshots],
+    [adapterCapabilities, autoQuota, bridge, group, identities, loadStatuses, mergeQuotaSnapshots, onStatus, quotaMap, statuses, workspaceId],
   );
 
   const applyMemberFallback = useCallback(

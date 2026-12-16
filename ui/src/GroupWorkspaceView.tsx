@@ -224,6 +224,7 @@ export function GroupWorkspaceView({
 
   const data = useWorkspaceData({
     summary,
+    visible,
     chatSignal,
     groupChangedSignal,
     docsSignal,

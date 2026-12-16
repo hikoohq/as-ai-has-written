@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { quotaScopeKey, type QuotaGetResult } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 import {
   ActionMenu, Button, ConfirmDialog, DetailBar, EmptyState, Notice, Select, StatusBadge,
-  supportsTuiResume, useUiBridge, useUiEvent, useUiPreferences, formatVortexError,
-  type ActionMenuItem, type FileLinkTarget, type SessionLiveTurn,
+  isFreshValidQuotaSnapshot, supportsTuiResume, useAutoQuotaRefresh, useUiBridge, useUiEvent, useUiPreferences, formatVortexError,
+  type ActionMenuItem, type AutoQuotaRefreshTarget, type FileLinkTarget, type SessionLiveTurn,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { EmbeddedTerminalView } from "@hikoo-core/ai-weaver-ui/terminal";
 import {
@@ -51,6 +52,10 @@ import {
   shouldRefreshSecretaryForQuotaEvent,
   type SecretaryQuotaChangedPayload,
 } from "./secretary-refresh.js";
+import {
+  resolveSecretaryAutoQuotaDescriptor,
+  shouldApplySecretaryQuotaUpdate,
+} from "./quota-auto-refresh.js";
 import {
   evictSecretarySnapshot,
   MAX_ANCHOR_BACKFILL_PAGES,
@@ -123,7 +128,7 @@ export function SecretaryView({
   }
   const initialSnapshot = initialSnapshotRef.current;
 
-  const { adapterCapabilities } = useWrittenIdentityContext();
+  const { adapterCapabilities, mergeQuotaSnapshots } = useWrittenIdentityContext();
   const [state, setState] = useState<SecretaryStateResponse | null>(() => initialSnapshot?.state ?? null);
   const [loadedSecretaryId, setLoadedSecretaryId] = useState<string | null>(() =>
     initialSnapshot ? secretaryId : null,
@@ -1076,6 +1081,58 @@ export function SecretaryView({
     }
   };
 
+  const autoQuotaTargets = useMemo<AutoQuotaRefreshTarget[]>(() => {
+    if (!bridge || !state || loadedSecretaryId !== secretaryId) return [];
+    const desc = resolveSecretaryAutoQuotaDescriptor({ state, identities, adapterCapabilities });
+    if (!desc) return [];
+    return [
+      {
+        key: desc.key,
+        tier: desc.tier,
+        checkedAt: desc.checkedAt,
+        resetsAt: desc.resetsAt,
+        refresh: async () => {
+          const targetSecId = secretaryId;
+          const expectedScopeKey = desc.key;
+          const res = await bridge.invoke<QuotaGetResult>("quota.refresh", {
+            scope: desc.scope.scope,
+            scopeId: desc.scope.id,
+            ...(desc.scope.bucket ? { bucket: desc.scope.bucket } : {}),
+            auto: true,
+          });
+          const snap = res?.snapshot ?? null;
+          if (mountedRef.current && snap) {
+            mergeQuotaSnapshots?.([snap]);
+            if (secretaryIdRef.current === targetSecId) {
+              setState((prev) => {
+                if (
+                  !shouldApplySecretaryQuotaUpdate({
+                    prev,
+                    targetSecId,
+                    expectedScopeKey,
+                    incoming: snap,
+                    identities,
+                  })
+                ) {
+                  return prev;
+                }
+                const next = { ...prev!, quota: snap };
+                stateRef.current = next;
+                return next;
+              });
+            }
+          }
+          return snap?.checkedAt ?? null;
+        },
+      },
+    ];
+  }, [adapterCapabilities, bridge, identities, loadedSecretaryId, mergeQuotaSnapshots, secretaryId, state]);
+
+  const autoQuota = useAutoQuotaRefresh({
+    active: visible && Boolean(state) && loadedSecretaryId === secretaryId,
+    targets: autoQuotaTargets,
+  });
+
   const runHeaderAction = async (action: string) => {
     if (!bridge || busyAction) return;
     if (action === "enable" && !(state?.config.identity || state?.config.harness)) { onOpenSecretaryConfig(secretaryId); return; }
@@ -1138,16 +1195,30 @@ export function SecretaryView({
         onStatus(`已结束「${secretaryName}」TUI 接管并交回后台托管。`);
       } else if (action === "refresh-quota") {
         const curState = stateRef.current;
+        const prevCheckedAt = curState?.quota?.checkedAt ?? null;
         const scope = curState?.quotaScope
-          ? { scope: curState.quotaScope.scope, id: curState.quotaScope.id }
+          ? {
+              scope: curState.quotaScope.scope,
+              id: curState.quotaScope.id,
+              ...(curState.quotaScope.bucket ? { bucket: curState.quotaScope.bucket } : {}),
+            }
           : curState?.quota
-            ? { scope: curState.quota.scope, id: curState.quota.scopeId }
+            ? {
+                scope: curState.quota.scope,
+                id: curState.quota.scopeId,
+                ...(curState.quota.bucket ? { bucket: curState.quota.bucket } : {}),
+              }
             : resolveBindingQuotaScope(curState?.config, identities);
         if (scope) {
           const req = buildSecretaryQuotaRefreshCall(scope);
-          await bridge.invoke(req.method, req.params);
+          const res = await bridge.invoke<QuotaGetResult>(req.method, req.params);
+          const snap = res?.snapshot ?? null;
+          const fresh = isFreshValidQuotaSnapshot(snap, prevCheckedAt);
+          if (fresh) {
+            autoQuota.markRefreshed(quotaScopeKey(scope));
+          }
           await refresh({ silent: true });
-          onStatus("已刷新秘书额度。");
+          onStatus(fresh ? "已刷新秘书额度。" : "未取得最新额度，已保留上次缓存。", !fresh);
         }
       }
     } catch (err) {

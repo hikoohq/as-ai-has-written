@@ -729,8 +729,10 @@ export type AdapterCapabilitiesEntry = Pick<
   | "contextWindowOverride"
   | "supportedModelProtocols"
   | "nativeCommands"
+  | "quotaMode"
 > & {
   displayName?: string;
+  supportsOfflineQuota?: boolean;
 };
 
 export type AdapterCapabilitiesMap = Record<string, AdapterCapabilitiesEntry>;

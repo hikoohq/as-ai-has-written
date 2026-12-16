@@ -1,0 +1,385 @@
+import * as assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type {
+  GatewayQuotaSnapshot,
+  HarnessAccountSummary,
+  UnifiedQuotaSnapshot,
+  UnifiedUsageRow,
+} from "@hikoo-core/ai-law-contracts";
+import type {
+  AdapterCapabilitiesMap,
+  Group,
+  IdentityOption,
+  MemberStatusItem,
+  StandardIdentityItem,
+} from "./types.js";
+import type { QuotaSnapshotMap } from "./identity-options.js";
+import {
+  collectUsageOverviewAutoQuotaTargets,
+  collectWorkspaceAutoQuotaDescriptors,
+  resolveSecretaryAutoQuotaDescriptor,
+  resolveUsageRowQuotaSnapshot,
+  selectRefreshedWorkspaceQuotaKeys,
+  shouldApplySecretaryQuotaUpdate,
+} from "./quota-auto-refresh.js";
+
+function makeSnap(
+  scope: "account" | "harness" | "gateway",
+  scopeId: string,
+  overrides: Partial<UnifiedQuotaSnapshot> = {},
+): UnifiedQuotaSnapshot {
+  return {
+    scope,
+    scopeId,
+    state: "ok",
+    source: "adapter-query",
+    checkedAt: "2026-12-16T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeAccount(overrides: Partial<HarnessAccountSummary>): HarnessAccountSummary {
+  return {
+    id: "acc-1",
+    targetId: "codex-cli",
+    label: "Work",
+    rank: 0,
+    enabled: true,
+    usedBy: [],
+    lastAuthState: "logged-in",
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeUsageRow(overrides: Partial<UnifiedUsageRow>): UnifiedUsageRow {
+  return {
+    key: "k",
+    label: "L",
+    gatewayId: "",
+    model: "gpt-5",
+    source: "native",
+    priceSource: "default",
+    requests: 1,
+    usageKnownRequests: 1,
+    inputTokens: 100,
+    freshInputTokens: 100,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 50,
+    visibleOutputTokens: 50,
+    reasoningTokens: 0,
+    totalTokens: 150,
+    estimatedCostUsd: 0.01,
+    unpricedRequests: 0,
+    cacheHitRate: 0,
+    errors: 0,
+    failoverSaves: 0,
+    usageUnknownRequests: 0,
+    cacheSavedUsd: null,
+    reasoningRatio: null,
+    ttftP50Ms: null,
+    ttftP95Ms: null,
+    durationP50Ms: null,
+    durationP95Ms: null,
+    avgTps: null,
+    medianTps: null,
+    errorBreakdown: { rateLimit: 0, server: 0, timeout: 0, network: 0, other: 0 },
+    ...overrides,
+  };
+}
+
+const CAPS: AdapterCapabilitiesMap = {
+  "codex-cli": { mcp: true, skills: true, modelOverride: true, quotaMode: "offline", supportsOfflineQuota: true },
+  "gemini-cli": { mcp: true, skills: true, modelOverride: true, quotaMode: "manual-online", supportsOfflineQuota: true },
+  "cursor-cli": { mcp: false, skills: false, modelOverride: false, quotaMode: "offline", supportsOfflineQuota: false },
+};
+
+describe("As AI Has Written quota auto-refresh frontend helpers", () => {
+  it("collectUsageOverviewAutoQuotaTargets deduplicates scopes, respects tiers, and skips ineligible entries", () => {
+    const quotaMap: QuotaSnapshotMap = new Map([
+      ["account:acc-codex", makeSnap("account", "acc-codex", { remaining: 80, unit: "percent" })],
+      ["gateway:gw-ds", makeSnap("gateway", "gw-ds", { remaining: 12.5, unit: "usd" })],
+      ["gateway:gw-auth", makeSnap("gateway", "gw-auth", { state: "unknown", errorKind: "auth" })],
+    ]);
+
+    const accounts: HarnessAccountSummary[] = [
+      makeAccount({ id: "acc-codex", targetId: "codex-cli" }),
+      makeAccount({ id: "acc-gemini", targetId: "gemini-cli" }),
+      makeAccount({ id: "acc-disabled", targetId: "codex-cli", enabled: false }),
+      makeAccount({ id: "acc-logged-out", targetId: "codex-cli", lastAuthState: "logged-out" }),
+      makeAccount({ id: "acc-no-quota", targetId: "cursor-cli" }),
+    ];
+
+    const identities: IdentityOption[] = [
+      { name: "Codex Work", ref: { identity: "id-acc" }, accountId: "acc-codex", targetId: "codex-cli", issues: [] }, // dup of acc-codex
+      { name: "DeepSeek", ref: { identity: "id-gw" }, gateway: "gw-ds", issues: [] },
+      { name: "Claude", ref: { harness: "h-codex" }, harnessId: "h-codex", targetId: "codex-cli", issues: [] },
+      { name: "Cursor", ref: { harness: "h-cursor" }, harnessId: "h-cursor", targetId: "cursor-cli", issues: [] },
+    ];
+
+    const summaryRows: UnifiedUsageRow[] = [
+      makeUsageRow({ key: "provider:gw-row", label: "OpenRouter", source: "gateway", gatewayId: "gw-row" }),
+      makeUsageRow({ key: "provider:gw-ds", label: "DeepSeek", source: "gateway", gatewayId: "gw-ds" }),
+    ];
+
+    const targets = collectUsageOverviewAutoQuotaTargets({
+      accounts,
+      identities,
+      quotaMap,
+      adapterCapabilities: CAPS,
+      summaryRows,
+    });
+
+    assert.deepEqual(
+      targets.map((t) => ({ key: t.key, tier: t.tier })),
+      [
+        { key: "account:acc-codex", tier: "offline" },
+        { key: "account:acc-gemini", tier: "online" },
+        { key: "gateway:gw-ds", tier: "online" },
+        { key: "harness:h-codex", tier: "offline" },
+        { key: "gateway:gw-row", tier: "online" },
+      ],
+    );
+
+    const accountsById = new Map(accounts.map((a) => [a.id, a]));
+    const harnessIdByTargetId = new Map([["codex-cli", "h-codex"]]);
+
+    assert.equal(
+      resolveUsageRowQuotaSnapshot({
+        row: makeUsageRow({ accountId: "acc-codex" }),
+        groupBy: "account",
+        quotaMap,
+        accountsById,
+        harnessIdByTargetId,
+      })?.remaining,
+      80,
+    );
+    assert.equal(
+      resolveUsageRowQuotaSnapshot({
+        row: makeUsageRow({ source: "gateway", gatewayId: "gw-ds" }),
+        groupBy: "provider",
+        quotaMap,
+        accountsById,
+        harnessIdByTargetId,
+      })?.remaining,
+      12.5,
+    );
+    assert.equal(
+      resolveUsageRowQuotaSnapshot({
+        row: makeUsageRow({ model: "gpt-5" }),
+        groupBy: "model",
+        quotaMap,
+        accountsById,
+        harnessIdByTargetId,
+      }),
+      null,
+    );
+  });
+
+  it("resolveSecretaryAutoQuotaDescriptor resolves single active secretary scope and tier", () => {
+    const identities: StandardIdentityItem[] = [
+      { id: "id-codex", name: "Codex", harnessId: "h-codex", targetId: "codex-cli", issues: [] },
+    ];
+    const baseSession = {
+      sessionId: "s-1",
+      state: "idle" as const,
+      targetId: "codex-cli",
+      warnings: [],
+      busy: false,
+      capabilities: { interrupt: false },
+    };
+
+    const offline = resolveSecretaryAutoQuotaDescriptor({
+      state: {
+        config: { id: "default", name: "Sec", enabled: true, identity: "id-codex" },
+        session: baseSession,
+        quotaScope: { scope: "account", id: "acc-1" },
+        quota: makeSnap("account", "acc-1", {
+          state: "exhausted",
+          resetsAt: "2026-12-16T00:04:00.000Z",
+        }),
+      },
+      identities,
+      adapterCapabilities: CAPS,
+    });
+    assert.deepEqual(offline, {
+      key: "account:acc-1",
+      scope: { scope: "account", id: "acc-1" },
+      tier: "offline",
+      checkedAt: "2026-12-16T00:00:00.000Z",
+      resetsAt: "2026-12-16T00:04:00.000Z",
+    });
+
+    const gateway = resolveSecretaryAutoQuotaDescriptor({
+      state: {
+        config: { id: "default", name: "Sec", enabled: true },
+        session: { ...baseSession, sessionId: "s-2", targetId: undefined },
+        quotaScope: { scope: "gateway", id: "gw-1" },
+        quota: makeSnap("gateway", "gw-1"),
+      },
+      identities,
+      adapterCapabilities: CAPS,
+    });
+    assert.equal(gateway?.tier, "online");
+    assert.equal(gateway?.key, "gateway:gw-1");
+
+    const skipped = resolveSecretaryAutoQuotaDescriptor({
+      state: {
+        config: { id: "default", name: "Sec", enabled: true },
+        session: baseSession,
+        quotaScope: { scope: "account", id: "acc-1" },
+        quota: makeSnap("account", "acc-1", { state: "unsupported" }),
+      },
+      identities,
+      adapterCapabilities: CAPS,
+    });
+    assert.equal(skipped, null);
+  });
+
+  it("collectWorkspaceAutoQuotaDescriptors deduplicates shared member scopes and skips disabled/skippable members", () => {
+    const group: Group = {
+      specVersion: "1",
+      id: "g-1",
+      workspaceId: "ws-1",
+      name: "Demo",
+      leadMemberId: "m1",
+      rules: "",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      members: [
+        { id: "m1", name: "Lead", role: "lead", identity: "id-codex" },
+        { id: "m2", name: "Peer", role: "dev", identity: "id-codex" }, // shares same account:acc-shared
+        { id: "m3", name: "Disabled", role: "off", identity: "id-gw", disabled: true },
+        { id: "m4", name: "API", role: "api", identity: "id-gw" },
+        { id: "m5", name: "AuthErr", role: "err", identity: "id-err" },
+      ],
+    };
+
+    const statuses = new Map<string, MemberStatusItem>([
+      ["m1", { memberId: "m1", status: { state: "idle" }, quotaScope: { scope: "account", id: "acc-shared" } }],
+      ["m2", { memberId: "m2", status: { state: "idle" }, quotaScope: { scope: "account", id: "acc-shared" } }],
+      ["m3", { memberId: "m3", status: { state: "stopped" }, quotaScope: { scope: "gateway", id: "gw-disabled" } }],
+      ["m4", { memberId: "m4", status: { state: "idle" }, quotaScope: { scope: "gateway", id: "gw-active" } }],
+      [
+        "m5",
+        {
+          memberId: "m5",
+          status: { state: "idle" },
+          quotaScope: { scope: "account", id: "acc-err" },
+          quota: makeSnap("account", "acc-err", { state: "unknown", errorKind: "auth" }),
+        },
+      ],
+    ]);
+
+    const identities: IdentityOption[] = [
+      { name: "Codex", ref: { identity: "id-codex" }, accountId: "acc-shared", targetId: "codex-cli", issues: [] },
+      { name: "Gateway", ref: { identity: "id-gw" }, gateway: "gw-active", issues: [] },
+      { name: "Err", ref: { identity: "id-err" }, accountId: "acc-err", targetId: "codex-cli", issues: [] },
+    ];
+
+    const descriptors = collectWorkspaceAutoQuotaDescriptors({
+      group,
+      statuses,
+      identities,
+      adapterCapabilities: CAPS,
+      quotaMap: new Map(),
+    });
+
+    assert.deepEqual(
+      descriptors.map((d) => ({ key: d.key, tier: d.tier })),
+      [
+        { key: "account:acc-shared", tier: "offline" },
+        { key: "gateway:gw-active", tier: "online" },
+      ],
+    );
+  });
+
+  it("rejects stale or cross-binding secretary quota responses and filters workspace refreshed keys strictly", () => {
+    const identities: StandardIdentityItem[] = [
+      { id: "id-a", name: "A", accountId: "acc-a", targetId: "codex-cli", issues: [] },
+      { id: "id-b", name: "B", accountId: "acc-b", targetId: "codex-cli", issues: [] },
+    ];
+    const t0 = "2026-12-16T00:00:00.000Z";
+    const t1 = "2026-12-16T00:05:00.000Z";
+    const t2 = "2026-12-16T00:06:00.000Z";
+
+    // Secretary switched binding A -> B: delayed response from A (even with auth error) must NOT apply to B
+    assert.equal(
+      shouldApplySecretaryQuotaUpdate({
+        prev: {
+          config: { id: "sec-1", name: "Sec", enabled: true, identity: "id-b" },
+          quotaScope: { scope: "account", id: "acc-b" },
+          quota: makeSnap("account", "acc-b", { checkedAt: t0 }),
+        },
+        targetSecId: "sec-1",
+        expectedScopeKey: "account:acc-a",
+        incoming: makeSnap("account", "acc-a", { checkedAt: t2, state: "unknown", errorKind: "auth" }),
+        identities,
+      }),
+      false,
+    );
+
+    // Same scope, older T0 response arriving after T2 event must be rejected
+    assert.equal(
+      shouldApplySecretaryQuotaUpdate({
+        prev: {
+          config: { id: "sec-1", name: "Sec", enabled: true, identity: "id-a" },
+          quotaScope: { scope: "account", id: "acc-a" },
+          quota: makeSnap("account", "acc-a", { checkedAt: t2, remaining: 50 }),
+        },
+        targetSecId: "sec-1",
+        expectedScopeKey: "account:acc-a",
+        incoming: makeSnap("account", "acc-a", { checkedAt: t0, remaining: 80 }),
+        identities,
+      }),
+      false,
+    );
+
+    // Same secretary + matching scope + newer timestamp is accepted
+    assert.equal(
+      shouldApplySecretaryQuotaUpdate({
+        prev: {
+          config: { id: "sec-1", name: "Sec", enabled: true, identity: "id-a" },
+          quotaScope: { scope: "account", id: "acc-a" },
+          quota: makeSnap("account", "acc-a", { checkedAt: t0, remaining: 80 }),
+        },
+        targetSecId: "sec-1",
+        expectedScopeKey: "account:acc-a",
+        incoming: makeSnap("account", "acc-a", { checkedAt: t1, remaining: 77 }),
+        identities,
+      }),
+      true,
+    );
+
+    // Workspace manual refresh key filtering: only fresh non-stale non-error snapshots markRefreshed
+    const prevByKey = new Map<string, string | null>([
+      ["account:acc-fresh", t0],
+      ["account:acc-same", t0],
+      ["account:acc-stale", t0],
+      ["gateway:gw-fresh", t0],
+    ]);
+    const legacyGwFresh: GatewayQuotaSnapshot = {
+      gatewayId: "gw-fresh",
+      state: "ok",
+      remaining: 10,
+      unit: "usd",
+      source: "adapter-query",
+      checkedAt: t1,
+    };
+    assert.deepEqual(selectRefreshedWorkspaceQuotaKeys([], prevByKey), []);
+    assert.deepEqual(
+      selectRefreshedWorkspaceQuotaKeys(
+        [
+          makeSnap("account", "acc-fresh", { checkedAt: t1 }),
+          makeSnap("account", "acc-same", { checkedAt: t0 }),
+          makeSnap("account", "acc-stale", { checkedAt: t1, stale: true }),
+          makeSnap("account", "acc-err", { checkedAt: t1, errorKind: "transient" }),
+          legacyGwFresh,
+        ],
+        prevByKey,
+      ),
+      ["account:acc-fresh", "gateway:gw-fresh"],
+    );
+  });
+});

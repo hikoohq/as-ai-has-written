@@ -302,7 +302,7 @@ export class GatewayQuota {
     return this.host.listCapabilityProviders(GATEWAY_CAPABILITY).some(p => p.pluginId === GATEWAY_PLUGIN_ID);
   }
 
-  private async query(input: { refresh: boolean; ids?: string[] }) {
+  private async query(input: { refresh: boolean; ids?: string[]; auto?: boolean }) {
     const clearedVersion = this.clearedGatewayVersion;
     const result = await this.host.callCapability<{ snapshots: GatewayQuotaReport[] }>(
       GATEWAY_CAPABILITY, 'gateways.quota.get', input, { pluginId: GATEWAY_PLUGIN_ID },
@@ -351,21 +351,30 @@ export class GatewayQuota {
 
   async syncAll() { await Promise.all([this.syncGateways(), this.syncCore()]); }
 
-  async refreshIds(rawIds: string[]) {
+  async refreshIds(rawIds: string[], { auto }: { auto?: boolean } = {}) {
     const ids = [...new Set(rawIds.filter(isValidHikooId))].slice(0, 200);
     if (!ids.length || !this.hasProvider()) return { snapshots: [] };
     const clearedVersion = this.clearedGatewayVersion;
-    const { snapshots: reports } = await this.query({ ids, refresh: true });
+    const { snapshots: reports } = await this.query({ ids, refresh: true, ...(auto && { auto: true }) });
     if (this.disposed || clearedVersion !== this.clearedGatewayVersion) return { snapshots: [] };
-    const snapshots = reports.map(gatewaySnapshot);
+    const snapshots: UnifiedQuotaSnapshot[] = reports.map(gatewaySnapshot);
     let recovered = false;
-    for (const snapshot of snapshots) if (this.update(snapshot)) recovered = true;
-    this.changed({ ids });
+    let changed = !auto;
+    for (const [index, snapshot] of snapshots.entries()) {
+      const previous = this.snapshots.get(scopeKey(snapshotScope(snapshot)));
+      if (auto && previous && (Date.parse(previous.checkedAt) > Date.parse(snapshot.checkedAt) || isDeepStrictEqual(previous, snapshot))) {
+        snapshots[index] = previous;
+        continue;
+      }
+      if (this.update(snapshot)) recovered = true;
+      changed = true;
+    }
+    if (changed) this.changed({ ids });
     if (recovered) this.resumeDeliveries();
     return { snapshots };
   }
 
-  async refreshScopes(rawScopes: readonly QuotaScopeRef[]): Promise<{ snapshots: UnifiedQuotaSnapshot[] }> {
+  async refreshScopes(rawScopes: readonly QuotaScopeRef[], { auto }: { auto?: boolean } = {}): Promise<{ snapshots: UnifiedQuotaSnapshot[] }> {
     const gatewayIds: string[] = [];
     const coreScopes = new Map<string, QuotaScopeRef>();
     for (const scope of rawScopes) {
@@ -377,10 +386,11 @@ export class GatewayQuota {
       }
     }
     const [gatewayResult, coreResults] = await Promise.all([
-      gatewayIds.length ? this.refreshIds(gatewayIds) : Promise.resolve({ snapshots: [] }),
+      gatewayIds.length ? this.refreshIds(gatewayIds, { auto }) : Promise.resolve({ snapshots: [] }),
       Promise.all([...coreScopes.values()].map(scope =>
         this.host.callCapability<QuotaGetResult>('hikoo.core', 'quota.refresh', {
           scope: scope.scope, scopeId: scope.id, ...(scope.bucket && { bucket: scope.bucket }),
+          ...(auto && { auto: true }),
         }).catch(() => undefined),
       )),
     ]);

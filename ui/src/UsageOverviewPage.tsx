@@ -1,16 +1,34 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  type QuotaGetResult,
+  type QuotaListResult,
+  type UnifiedQuotaSnapshot,
+} from "@hikoo-core/ai-law-contracts";
+import {
+  hasVisibleQuota,
+  QuotaInlineBadge,
+  quotaToDisplaySnapshot,
   UsageDashboard,
+  useAutoQuotaRefresh,
   useUiBridge,
   useUiLocale,
+  type AutoQuotaRefreshTarget,
   type UnifiedUsageFilters,
   type UnifiedUsageLedgerResult,
   type UnifiedUsageNativeMeta,
   type UnifiedUsageRange,
+  type UnifiedUsageRow,
   type UnifiedUsageSummary,
   type UsageDashboardDataSource,
+  type UsageDimensionGroupBy,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import {
+  collectUsageOverviewAutoQuotaTargets,
+  resolveUsageRowQuotaSnapshot,
+  type UsageQuotaAccountSummary,
+} from "./quota-auto-refresh.js";
+import { useWrittenIdentityContext } from "./v21-widgets.js";
 
 export interface UsageFocusRequest {
   workspaceId?: string;
@@ -63,9 +81,20 @@ export function UsageOverviewPage({
 }: UsageOverviewPageProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const { quotaMap, adapterCapabilities, identities, mergeQuotaSnapshots } = useWrittenIdentityContext();
   const [refreshSeq, setRefreshSeq] = useState(0);
+  const [accounts, setAccounts] = useState<UsageQuotaAccountSummary[]>([]);
+  const [summary, setSummary] = useState<UnifiedUsageSummary | null>(null);
+  const mountedRef = useRef(true);
   const wasActiveRef = useRef(active);
   const lastFocusSeqRef = useRef(focusRequest?.seq ?? 0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const prevActive = wasActiveRef.current;
@@ -77,6 +106,122 @@ export function UsageOverviewPage({
       setRefreshSeq((n) => n + 1);
     }
   }, [active, focusRequest?.seq]);
+
+  useEffect(() => {
+    if (!active || !bridge) return;
+    let alive = true;
+    void bridge
+      .invoke<{ accounts?: UsageQuotaAccountSummary[] }>("usage.quotaAccounts", {})
+      .then((res) => {
+        if (!alive) return;
+        const list = res?.accounts ?? [];
+        setAccounts(list);
+        const snaps = list
+          .map((acc) => acc.quota)
+          .filter((s): s is UnifiedQuotaSnapshot => Boolean(s));
+        if (snaps.length > 0) mergeQuotaSnapshots?.(snaps);
+      })
+      .catch(() => undefined);
+    void bridge
+      .invoke<QuotaListResult>("quota.list", {})
+      .then((res) => {
+        if (!alive || !res?.items?.length) return;
+        mergeQuotaSnapshots?.(res.items);
+      })
+      .catch(() => undefined);
+    void bridge
+      .invoke<QuotaListResult>("quota.list", { scope: "gateway" })
+      .then((res) => {
+        if (!alive || !res?.items?.length) return;
+        mergeQuotaSnapshots?.(res.items);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [active, bridge, mergeQuotaSnapshots]);
+
+  const accountsById = useMemo(() => {
+    const map = new Map<string, UsageQuotaAccountSummary>();
+    for (const acc of accounts) map.set(acc.id, acc);
+    return map;
+  }, [accounts]);
+
+  const harnessIdByTargetId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of identities ?? []) {
+      const targetId = item.targetId?.trim();
+      const harnessId = item.harnessId?.trim() || item.ref?.harness?.trim();
+      if (targetId && harnessId && !map.has(targetId)) {
+        map.set(targetId, harnessId);
+      }
+    }
+    return map;
+  }, [identities]);
+
+  const autoQuotaTargets = useMemo<AutoQuotaRefreshTarget[]>(() => {
+    if (!bridge) return [];
+    const descriptors = collectUsageOverviewAutoQuotaTargets({
+      accounts,
+      identities,
+      quotaMap,
+      adapterCapabilities,
+      summaryRows: summary?.rows,
+    });
+    return descriptors.map((desc) => ({
+      key: desc.key,
+      tier: desc.tier,
+      checkedAt: desc.checkedAt,
+      resetsAt: desc.resetsAt,
+      refresh: async () => {
+        const res = await bridge.invoke<QuotaGetResult>("quota.refresh", {
+          scope: desc.scope,
+          scopeId: desc.scopeId,
+          ...(desc.bucket ? { bucket: desc.bucket } : {}),
+          auto: true,
+        });
+        const snap = res?.snapshot ?? null;
+        if (mountedRef.current && snap) {
+          mergeQuotaSnapshots?.([snap]);
+          if (desc.scope === "account") {
+            setAccounts((prev) =>
+              prev.some((acc) => acc.id === desc.scopeId && (acc.quota?.checkedAt !== snap.checkedAt || acc.quota?.state !== snap.state))
+                ? prev.map((acc) => (acc.id === desc.scopeId ? { ...acc, quota: snap } : acc))
+                : prev,
+            );
+          }
+        }
+        return snap?.checkedAt ?? null;
+      },
+    }));
+  }, [accounts, adapterCapabilities, bridge, identities, mergeQuotaSnapshots, quotaMap, summary?.rows]);
+
+  useAutoQuotaRefresh({
+    active,
+    targets: autoQuotaTargets,
+  });
+
+  const renderRowExtra = useCallback(
+    (row: UnifiedUsageRow, ctx: { groupBy: UsageDimensionGroupBy }) => {
+      const snap = resolveUsageRowQuotaSnapshot({
+        row,
+        groupBy: ctx.groupBy,
+        quotaMap,
+        accountsById,
+        harnessIdByTargetId,
+      });
+      if (!hasVisibleQuota(snap)) return null;
+      return (
+        <QuotaInlineBadge
+          mode="single"
+          snapshot={quotaToDisplaySnapshot(snap)}
+          hideWhenEmpty
+          hoverSummaryTitle={row.label}
+        />
+      );
+    },
+    [accountsById, harnessIdByTargetId, quotaMap],
+  );
 
   const dataSource = useMemo<UsageDashboardDataSource<UnifiedUsageSummary>>(
     () => ({
@@ -130,6 +275,8 @@ export function UsageOverviewPage({
           initialFilters={initialFilters}
           jumpSeq={focusRequest?.seq ?? 0}
           refreshSeq={refreshSeq}
+          renderRowExtra={renderRowExtra}
+          onSummaryLoaded={setSummary}
           onStatus={onStatus}
         />
       </div>

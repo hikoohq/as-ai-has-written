@@ -1035,6 +1035,32 @@ test('desktop permission denials record an actionable rejection while timeouts s
   assert.match(uncertain.reason ?? '', /先查看对应会话.*确认没收到再重发/);
   assert.ok(uncertain.xTurnId);
 });
+test('usage.quotaAccounts exposes unbound accounts through the owning window with a minimal response', async t => {
+  const f = await groupFixture(t);
+  const quota = { scope: 'account', scopeId: 'unbound', state: 'ok', source: 'adapter-query', remaining: 42, checkedAt: stamp };
+  const summaries = [
+    { id: 'unbound', targetId: 'test-cli', label: 'Pool account', enabled: true, lastAuthState: 'logged-in', quota },
+    { id: 'disabled', targetId: 'test-cli', label: 'Disabled account', enabled: false, lastAuthState: 'logged-out', quota: null },
+  ];
+  let available = true;
+  const calls = stubCapabilities(t, f, {
+    'harnessAccounts.list': () => {
+      if (!available) throw unavailable('Core is offline');
+      return { accounts: summaries.map(row => ({ ...row, usedBy: [], rank: 1, accountLabel: 'Private profile label' })) };
+    },
+  });
+  const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin-usage-quota')));
+  assert.deepEqual(await rpc('usage.quotaAccounts'), { accounts: summaries });
+  await assert.rejects(rpc('usage.quotaAccounts', {}, { callerKind: 'ui', callerId: 'hikoo.path-of-ai' }), { code: 'FORBIDDEN' });
+  await assert.rejects(rpc('usage.quotaAccounts', {}, groupCaller(f.workspaceId)), { code: 'FORBIDDEN' });
+  assert.deepEqual(calls.mock.calls
+    .map(call => call.arguments)
+    .filter(([, method]) => method === 'harnessAccounts.list'),
+  [['hikoo.core', 'harnessAccounts.list', {}]]);
+  available = false;
+  assert.deepEqual(await rpc('usage.quotaAccounts'), { accounts: [] });
+});
+
 test('members.status exposes quotaScope and members.quota.refresh covers gateway, account, and harness scopes', async t => {
   const f = await groupFixture(t, {
     ...group,
@@ -1052,14 +1078,19 @@ test('members.status exposes quotaScope and members.quota.refresh covers gateway
   await writeResource(f.home, 'identity', 'metered', { name: 'Metered', harness: 'test-cli', gateway: 'budget' });
   const coreRefreshCalls: Array<{ params: Document; pluginId?: string }> = [];
   const gatewayRefreshCalls: Array<{ params: Document; pluginId?: string }> = [];
+  let gatewayCheckedAt = '2026-12-06T12:05:00.000Z';
   let coreCheckedAt = '2026-12-06T12:05:00.000Z';
   let coreState: QuotaState = 'ok';
   const original = f.store.host.callCapability.bind(f.store.host);
   t.mock.method(f.store.host, 'callCapability', capabilityStub((method, params, capability, pluginId) => {
+    if (capability === 'harness.runtime' && method === 'harness.listAdapters') return [
+      { targetId: 'test-cli', capabilities: { quotaMode: 'manual-online' }, supportsOfflineQuota: true },
+      { targetId: 'display-only', capabilities: {} },
+    ];
     if (capability === 'gateway' && method === 'gateways.quota.get') {
       gatewayRefreshCalls.push({ params, pluginId });
       if (params.refresh !== true) return { snapshots: [] };
-      return { snapshots: [{ gatewayId: 'budget', state: 'low', remaining: 12, unit: 'usd', checkedAt: '2026-12-06T12:05:00.000Z', source: 'adapter-query' }] };
+      return { snapshots: [{ gatewayId: 'budget', state: 'low', remaining: 12, unit: 'usd', checkedAt: gatewayCheckedAt, source: 'adapter-query' }] };
     }
     if (capability === 'hikoo.core' && method === 'quota.refresh') {
       assert.equal(pluginId, undefined, 'hikoo.core quota.refresh must not override target pluginId');
@@ -1069,6 +1100,10 @@ test('members.status exposes quotaScope and members.quota.refresh covers gateway
     return original(capability, method, params, pluginId ? { pluginId } : undefined);
   }));
   const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin-quota')));
+  const { adapterCapabilities } = await rpc<{ adapterCapabilities: Record<string, { quotaMode?: string; supportsOfflineQuota: boolean }> }>('groups.list');
+  assert.equal(adapterCapabilities['test-cli'].quotaMode, 'manual-online');
+  assert.equal(adapterCapabilities['test-cli'].supportsOfflineQuota, true);
+  assert.equal(adapterCapabilities['display-only'].supportsOfflineQuota, false);
   type StatusRow = { memberId: string; gatewayId?: string; quotaScope?: { scope: QuotaScopeKind; id: string }; quota?: { scope: QuotaScopeKind; scopeId: string; state: QuotaState } };
   const before = await rpc<StatusRow[]>('members.status', { workspaceId: f.workspaceId });
   assert.deepEqual(
@@ -1101,6 +1136,17 @@ test('members.status exposes quotaScope and members.quota.refresh covers gateway
       ['gw', 'gateway', 'budget', 'low'],
     ],
   );
+  coreRefreshCalls.length = 0; gatewayRefreshCalls.length = 0;
+  const automatic = await rpc<typeof all>('members.quota.refresh', { workspaceId: f.workspaceId, auto: true });
+  assert.deepEqual(automatic, all);
+  assert.deepEqual(gatewayRefreshCalls, [{ params: { ids: ['budget'], refresh: true, auto: true }, pluginId: 'hikoo.gate-of-ai' }]);
+  assert.deepEqual(coreRefreshCalls.map(c => c.params), [
+    { scope: 'harness', scopeId: 'test-cli', auto: true },
+    { scope: 'account', scopeId: 'work', auto: true },
+  ]);
+  gatewayCheckedAt = '2026-12-06T12:00:00.000Z';
+  const late = await rpc<typeof all>('members.quota.refresh', { workspaceId: f.workspaceId, memberId: 'gw', auto: true });
+  assert.deepEqual(late.snapshots, all.snapshots.filter(snapshot => snapshot.scope === 'gateway'));
   coreRefreshCalls.length = 0; gatewayRefreshCalls.length = 0;
   coreCheckedAt = '2026-12-06T12:00:00.000Z'; coreState = 'exhausted';
   const single = await rpc<{ snapshots: Array<{ scope: QuotaScopeKind; scopeId: string }> }>('members.quota.refresh', { workspaceId: f.workspaceId, memberId: 'acct' });

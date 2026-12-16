@@ -829,7 +829,13 @@ export function App() {
               if (!prior?.sessionId || prior.sessionId !== sec.sessionId) return sec;
               return prior.metrics ? { ...sec, metrics: prior.metrics } : { ...sec, metrics: undefined };
             });
-            const nextCatalog: CatalogResponse = { ...next, groups, secretaries: mergedSecs, relayThreads: relays };
+            const nextCatalog: CatalogResponse = {
+              ...next,
+              workspaces: Array.isArray(next.workspaces) ? next.workspaces : [],
+              groups,
+              secretaries: mergedSecs,
+              relayThreads: relays,
+            };
             catalogRef.current = nextCatalog;
             latestResult = nextCatalog;
             setCatalog(nextCatalog);

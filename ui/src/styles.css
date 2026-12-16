@@ -22,6 +22,7 @@
 @import "@hikoo-core/ai-weaver-ui/styles/config-card.css";
 @import "@hikoo-core/ai-weaver-ui/styles/historian.css";
 @import "@hikoo-core/ai-weaver-ui/styles/usage.css";
+@import "@hikoo-core/ai-weaver-ui/styles/quota-components.css";
 @import "@hikoo-core/ai-weaver-ui/styles/workspace-services.css";
 @import "@hikoo-core/ai-weaver-ui/styles/responsive.css";
 @import "./styles/sidebar-list.css";

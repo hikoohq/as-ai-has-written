@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type EvaluationFeatureMode, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type QuotaScopeRef, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
+import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type QuotaScopeRef, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { configDigest, object, readCatalog, resolveHikooHome, resolveWorkspaceArchived, workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
@@ -617,14 +617,16 @@ export const createAsAiHasWrittenPlugin = (
           ),
         }));
         const groups = rows.map((row, index) => ({ ...row, ...memberSummaries.get(row.workspaceId), ...activities[index] }));
-        const adapterCapabilities = Object.fromEntries(adapters.map(({ targetId, displayName, capabilities }) => [
-          targetId, { displayName, nativeCommands: capabilities?.nativeCommands,
+        const adapterCapabilities = Object.fromEntries(adapters.map(adapter => {
+          const { targetId, displayName, capabilities } = adapter;
+          return [targetId, { displayName, nativeCommands: capabilities?.nativeCommands,
             mcp: capabilities?.mcp === true, skills: capabilities?.skills === true, dispatchOnly: capabilities?.dispatchOnly === true,
             openTui: capabilities?.openTui, tuiResume: capabilities?.tuiResume, openDesktop: capabilities?.openDesktop,
             openDesktopDirectory: capabilities?.openDesktopDirectory, modelOverride: capabilities?.modelOverride,
             reasoningEfforts: capabilities?.reasoningEfforts, contextWindowOverride: capabilities?.contextWindowOverride,
-            supportedModelProtocols: capabilities?.supportedModelProtocols },
-        ]));
+            supportedModelProtocols: capabilities?.supportedModelProtocols, quotaMode: capabilities?.quotaMode,
+            supportsOfflineQuota: 'supportsOfflineQuota' in adapter && adapter.supportsOfflineQuota === true }];
+        }));
         return { ...result, workspaces, groups, idleAlerts, ...summaries, adapterCapabilities, relayThreads, listPrefs: prefs };
       },
     }),
@@ -682,6 +684,15 @@ export const createAsAiHasWrittenPlugin = (
     'groups.usage.get': ownUi({
       input: workspaceInput.extend({ range: z.enum(['today', '7d', '30d', 'all']).default('all') }),
       handler: ({ workspaceId, range }) => getGroupUsage(store, context.host, workspaceId, range),
+    }),
+    'usage.quotaAccounts': ownUi({
+      handler: async () => {
+        const result = await context.host.callCapability<HarnessAccountsListResult>(
+          'hikoo.core', 'harnessAccounts.list', {},
+        ).catch(() => undefined);
+        return { accounts: (result?.accounts ?? []).map(({ id, targetId, label, enabled, lastAuthState, quota }) =>
+          ({ id, targetId, label, enabled, lastAuthState, ...(quota !== undefined && { quota }) })) };
+      },
     }),
     'groups.historian.get': ownUi({
       input: workspaceInput,
@@ -881,8 +892,8 @@ export const createAsAiHasWrittenPlugin = (
     'members.fallback.apply': ownUi({ input: fallbackApplyInput, handler: p => fallback.act(p, 'apply') }),
     'members.fallback.restore': ownUi({ input: memberInput, handler: p => fallback.act(p, 'restore') }),
     'members.quota.refresh': ownUi({
-      input: workspaceInput.extend({ memberId: hikooIdSchema.optional() }),
-      handler: async ({ workspaceId, memberId }) => {
+      input: workspaceInput.extend({ memberId: hikooIdSchema.optional(), auto: z.boolean().optional() }),
+      handler: async ({ workspaceId, memberId, auto }) => {
         const [project, catalog] = await Promise.all([store.project(workspaceId), readCatalog(store.home, ['identity', 'harness'])]);
         const targets = project.group.members.filter(member => memberId === undefined ? member.disabled !== true : member.id === memberId);
         if (memberId !== undefined && !targets.length) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
@@ -893,7 +904,7 @@ export const createAsAiHasWrittenPlugin = (
           member.fallbackOrigin ? quotaScopeOf(member.fallbackOrigin, catalog, undefined, bucketedTargets) : undefined,
         ])
           .filter((scope): scope is QuotaScopeRef => scope !== undefined);
-        return quota.refreshScopes(scopes);
+        return quota.refreshScopes(scopes, { auto });
       },
     }),
     'members.context': ownUi({ input: memberContextInputSchema, handler: p => readMemberContextView({ store, members, liveTurns }, p) }),

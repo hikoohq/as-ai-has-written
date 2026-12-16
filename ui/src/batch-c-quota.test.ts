@@ -14,9 +14,11 @@ import {
   buildSecretaryQuotaRefreshCall,
   formatQuotaAlertSummary,
   formatQuotaTelemetrySnippet,
+  formatQuotaUnitValue,
   isQuotaAlertState,
   windowRemainingPercent,
 } from "./quota-alert-model.js";
+import { formatQuotaBrief } from "./types.js";
 
 const snap = (
   scope: "gateway" | "account" | "harness",
@@ -202,5 +204,69 @@ describe("Batch C #C10 identity quota isolation and #C4 display helpers", () => 
     assert.equal(gwCall.method, "quota.refresh");
     assert.deepEqual(gwCall.params, { scope: "gateway", scopeId: "gw-or" });
     assert.equal("id" in gwCall.params, false);
+  });
+
+  it("formats credits, tokens, currency, and percentages cleanly without raw 8-decimal floats in identity options and brief quota", () => {
+    assert.equal(formatQuotaUnitValue(31721.54824525, "credits"), "31,721.55 credits");
+    assert.equal(formatQuotaUnitValue(31688.5960815, "credits"), "31,688.6 credits");
+    assert.equal(formatQuotaUnitValue(50000, "tokens"), "50,000 tokens");
+    assert.equal(formatQuotaUnitValue(1.2, "usd"), "$1.20");
+    assert.equal(formatQuotaUnitValue(1234.5, "cny"), "¥1,234.50");
+    assert.equal(formatQuotaUnitValue(18.4, "percent"), "18%");
+    assert.equal(formatQuotaUnitValue(0.0045, "credits"), "0.0045 credits");
+
+    const lowCreditsSnap: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "codex-cli",
+      state: "low",
+      remaining: 31721.54824525,
+      unit: "credits",
+      source: "adapter-query",
+      checkedAt: "2026-12-16T12:00:00.000Z",
+    };
+    const lowPctSnap: UnifiedQuotaSnapshot = {
+      scope: "account",
+      scopeId: "acc-pct",
+      state: "low",
+      remaining: 18,
+      unit: "percent",
+      source: "adapter-query",
+      checkedAt: "2026-12-16T12:00:00.000Z",
+    };
+    const okUsdSnap: UnifiedQuotaSnapshot = {
+      scope: "gateway",
+      scopeId: "gw-ok",
+      state: "ok",
+      remaining: 42.5,
+      unit: "usd",
+      source: "adapter-query",
+      checkedAt: "2026-12-16T12:00:00.000Z",
+    };
+    const okWinSnap: UnifiedQuotaSnapshot = {
+      scope: "account",
+      scopeId: "acc-win",
+      state: "ok",
+      windows: [{ key: "5h", usedPercent: 25 }],
+      source: "adapter-query",
+      checkedAt: "2026-12-16T12:00:00.000Z",
+    };
+
+    const map = mergeQuotaSnapshots(new Map(), [lowCreditsSnap, lowPctSnap, okUsdSnap, okWinSnap]);
+    const lowCreditsOpt = toIdentityOption({ id: "i-cred", name: "Codex", harnessId: "codex-cli" }, map);
+    const lowPctOpt = toIdentityOption({ id: "i-pct", name: "Claude", accountId: "acc-pct" }, map);
+    const okUsdOpt = toIdentityOption({ id: "i-usd", name: "OpenRouter", gateway: "gw-ok" }, map);
+    const okWinOpt = toIdentityOption({ id: "i-win", name: "Team Pro", accountId: "acc-win" }, map);
+
+    assert.equal(lowCreditsOpt.quotaState, "low");
+    assert.equal(lowCreditsOpt.quotaText, "余额偏低 31,721.55 credits");
+    assert.doesNotMatch(lowCreditsOpt.quotaText ?? "", /54824525/);
+    assert.equal(lowPctOpt.quotaText, "额度偏低 18%");
+    assert.equal(okUsdOpt.quotaState, "ok");
+    assert.equal(okUsdOpt.quotaText, "额度正常 · 剩余 $42.50");
+    assert.equal(okWinOpt.quotaState, "ok");
+    assert.equal(okWinOpt.quotaText, "额度正常 · 剩余 5h 75%");
+
+    assert.equal(formatQuotaBrief(lowCreditsSnap), "余额偏低 31,721.55 credits");
+    assert.equal(formatQuotaBrief(lowPctSnap), "额度偏低 18%");
   });
 });

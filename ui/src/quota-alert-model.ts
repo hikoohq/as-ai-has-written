@@ -28,11 +28,26 @@ export function isQuotaAlertState(
   return quota?.state === "low" || quota?.state === "exhausted";
 }
 
+function formatGroupedNumber(value: number, minFractionDigits = 0, maxFractionDigits = 2): string {
+  const abs = Math.abs(value);
+  const resolvedMax = minFractionDigits === 0 && abs > 0 && abs < 0.01 ? 4 : maxFractionDigits;
+  try {
+    return new Intl.NumberFormat("en-US", {
+      minimumFractionDigits: minFractionDigits,
+      maximumFractionDigits: resolvedMax,
+    }).format(value);
+  } catch {
+    const fixed = value.toFixed(resolvedMax);
+    return minFractionDigits > 0 ? fixed : fixed.replace(/\.?0+$/, "");
+  }
+}
+
 export function formatQuotaUnitValue(value: number, unit?: QuotaUnit): string {
-  if (unit === "usd") return `$${value.toFixed(2)}`;
-  if (unit === "cny") return `¥${value.toFixed(2)}`;
+  if (!Number.isFinite(value)) return "0";
+  if (unit === "usd") return `$${formatGroupedNumber(value, 2, 2)}`;
+  if (unit === "cny") return `¥${formatGroupedNumber(value, 2, 2)}`;
   if (unit === "percent") return `${Math.round(value)}%`;
-  const rounded = Number.isInteger(value) ? String(value) : value.toFixed(2).replace(/\.?0+$/, "");
+  const rounded = formatGroupedNumber(value, 0, 2);
   return unit ? `${rounded} ${unit}` : rounded;
 }
 

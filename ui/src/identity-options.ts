@@ -1,8 +1,14 @@
-import type { GatewayQuotaSnapshot, QuotaScopeRef, UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
+import {
+  primaryQuotaWindowKey,
+  type GatewayQuotaSnapshot,
+  type QuotaScopeRef,
+  type UnifiedQuotaSnapshot,
+} from "@hikoo-core/ai-law-contracts";
 import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import type { IdentityOption as RichIdentityOption } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { isIdentityItemPendingSetup } from "./pending-setup.js";
+import { formatQuotaUnitValue, windowRemainingPercent } from "./quota-alert-model.js";
 
 export type InteractiveAdapterCapabilitiesMap = Record<string, { dispatchOnly?: boolean }>;
 
@@ -12,13 +18,44 @@ function encodeIdentityKey(ref?: { identity?: string; harness?: string }): strin
   return "";
 }
 
+function primaryWindowRemainingText(quota?: UnifiedQuotaSnapshot): string | undefined {
+  if (!quota?.windows?.length) return undefined;
+  const primaryKey = primaryQuotaWindowKey(quota);
+  const primaryWin = quota.windows.find((w) => w.key === primaryKey) ?? quota.windows[0];
+  if (!primaryWin) return undefined;
+  const remPct = windowRemainingPercent(primaryWin);
+  if (remPct === undefined) return undefined;
+  const label = primaryWin.label?.trim() || primaryWin.key;
+  return label && label !== "balance" ? `${label} ${remPct}%` : `${remPct}%`;
+}
+
 function briefQuota(quota?: UnifiedQuotaSnapshot): string | undefined {
   if (!quota || (quota.state !== "exhausted" && quota.state !== "low")) return undefined;
+  if (quota.state === "exhausted") return t("written.quota.exhausted", "已耗尽");
   if (typeof quota.remaining === "number" && Number.isFinite(quota.remaining)) {
-    const val = quota.unit === "usd" ? `$${quota.remaining.toFixed(2)}` : quota.unit === "cny" ? `¥${quota.remaining.toFixed(2)}` : quota.unit === "percent" ? `${Math.round(quota.remaining)}%` : `${quota.remaining}${quota.unit ? ` ${quota.unit}` : ""}`;
-    return quota.state === "exhausted" ? t("written.quota.exhausted", "已耗尽") : t("written.quota.lowBalanceValue", "余额偏低 {value}", { value: val });
+    const val = formatQuotaUnitValue(quota.remaining, quota.unit);
+    return quota.unit === "percent"
+      ? t("written.quota.lowValue", "额度偏低 {value}", { value: val })
+      : t("written.quota.lowBalanceValue", "余额偏低 {value}", { value: val });
   }
-  return quota.state === "exhausted" ? t("written.quota.exhausted", "已耗尽") : t("written.quota.low", "额度偏低");
+  const winText = primaryWindowRemainingText(quota);
+  if (winText) return t("written.quota.lowValue", "额度偏低 {value}", { value: winText });
+  return t("written.quota.low", "额度偏低");
+}
+
+function briefOkQuota(quota?: UnifiedQuotaSnapshot): string | undefined {
+  if (!quota || quota.state !== "ok") return undefined;
+  if (typeof quota.remaining === "number" && Number.isFinite(quota.remaining)) {
+    if (quota.unit === "percent") return `${Math.round(quota.remaining)}%`;
+    return t("written.quota.okBalanceValue", "额度正常 · 剩余 {value}", {
+      value: formatQuotaUnitValue(quota.remaining, quota.unit),
+    });
+  }
+  const winText = primaryWindowRemainingText(quota);
+  if (winText) {
+    return t("written.quota.okBalanceValue", "额度正常 · 剩余 {value}", { value: winText });
+  }
+  return undefined;
 }
 
 export type QuotaSnapshotMap = ReadonlyMap<string, UnifiedQuotaSnapshot>;
@@ -111,7 +148,7 @@ export function toIdentityOption(item: IdentityOptionSource, quotaMap?: QuotaSna
   const quotaState = snap && (snap.state === "ok" || snap.state === "low" || snap.state === "exhausted") ? snap.state : undefined;
   const quotaText =
     quotaState === "ok"
-      ? typeof snap?.remaining === "number" && snap.unit === "percent" ? `${Math.round(snap.remaining)}%` : undefined
+      ? briefOkQuota(snap)
       : quotaState ? briefQuota(snap) : undefined;
   const resolved = item.resolvedTools ?? item.tools ?? [];
   const combo = (item.tools ?? []).find((x) => x.kind === "combination")?.id;

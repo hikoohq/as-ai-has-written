@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useMemo } from "react";
 import type { GatewayQuotaSnapshot, UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
@@ -109,7 +109,15 @@ export const WrittenIdentityContext = createContext<WrittenIdentityContextValue>
   openQuickDerive: () => {},
   openScanHarness: () => {},
 });
-export const useWrittenIdentityContext = () => useContext(WrittenIdentityContext);
+export function useWrittenIdentityContext(): WrittenIdentityContextValue {
+  const ctx = useContext(WrittenIdentityContext);
+  const locale = useUiLocale();
+  const localizedQuotaMap = useMemo(() => {
+    void locale;
+    return new Map(ctx.quotaMap);
+  }, [ctx.quotaMap, locale]);
+  return useMemo(() => ({ ...ctx, quotaMap: localizedQuotaMap }), [ctx, localizedQuotaMap]);
+}
 
 export function makeEmptyScanAction(onScan: () => void): NonNullable<IdentitySelectProps["emptyAction"]> {
   return {

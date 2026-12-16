@@ -20,11 +20,6 @@
   margin-bottom: 6px;
 }
 
-/* Elevate PaperTooltip cleanly above OrgChartModal (2200 > 2100) */
-.sp-tooltip {
-  z-index: 2200;
-}
-
 /* ---- Semantic Role Tone Tokens (Day/Night AA >= 4.5:1 text on tinted raised paper) ---- */
 [data-role-tone="brand"] {
   --woc-role-accent: var(--sp-seal);

@@ -954,6 +954,7 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.metrics.tipModel": { "zh-CN": "模型 {model}", en: "Model {model}" },
 
   // #30 Phase 3 restrained quota alert pills & proactive secretary alert
+  "written.quota.okBalanceValue": { "zh-CN": "额度正常 · 剩余 {value}", en: "Quota OK · {value} left" },
   "written.quota.low": { "zh-CN": "额度偏低", en: "Low quota" },
   "written.quota.lowValue": { "zh-CN": "额度偏低 {value}", en: "Low {value}" },
   "written.quota.lowBalanceValue": { "zh-CN": "余额偏低 {value}", en: "Low balance {value}" },

@@ -1,5 +1,6 @@
 import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
+import { formatQuotaUnitValue } from "./quota-alert-model.js";
 import type { ChatAttachmentItem } from "@hikoo-core/ai-weaver-ui/react";
 import type { MarketIdentityHint } from "./market-identity-replace.js";
 import {
@@ -817,21 +818,14 @@ export function decodeSecretaryIdentityKey(key: string): { identity: string | nu
 
 export function formatQuotaBrief(quota?: UnifiedQuotaSnapshot | GatewayQuotaSnapshot): string | null {
   if (!quota || (quota.state !== "exhausted" && quota.state !== "low")) return null;
+  if (quota.state === "exhausted") return t("written.quota.exhausted", "已耗尽");
   if (typeof quota.remaining === "number" && Number.isFinite(quota.remaining)) {
-    const val = quota.unit === "usd"
-      ? `$${quota.remaining.toFixed(2)}`
-      : quota.unit === "cny"
-        ? `¥${quota.remaining.toFixed(2)}`
-        : quota.unit === "percent"
-          ? `${Math.round(quota.remaining)}%`
-          : `${quota.remaining}${quota.unit ? ` ${quota.unit}` : ""}`;
-    return quota.state === "exhausted"
-      ? t("written.quota.exhausted", "已耗尽")
+    const val = formatQuotaUnitValue(quota.remaining, quota.unit);
+    return quota.unit === "percent"
+      ? t("written.quota.lowValue", "额度偏低 {value}", { value: val })
       : t("written.quota.lowBalanceValue", "余额偏低 {value}", { value: val });
   }
-  return quota.state === "exhausted"
-    ? t("written.quota.exhausted", "已耗尽")
-    : t("written.quota.low", "额度偏低");
+  return t("written.quota.low", "额度偏低");
 }
 
 export function resolveSecretaryIdentity(

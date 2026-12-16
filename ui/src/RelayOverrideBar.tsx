@@ -132,7 +132,8 @@ export function RelayOverrideBar({
   );
 
   const supportsEffortSelect = effortState.mode === "select";
-  const showEffortControl = supportsEffortSelect || Boolean(effortDraft.trim());
+  const showStandaloneEffortControl =
+    modelUnsupported && (supportsEffortSelect || Boolean(effortDraft.trim()));
   const effortIncompatibleError = useMemo(() => {
     const cur = effortDraft.trim();
     if (!cur) return null;
@@ -146,15 +147,17 @@ export function RelayOverrideBar({
     return null;
   }, [effortDraft, effortState.unsupportedCurrent, supportsEffortSelect]);
 
-  const effortOptions = useMemo<SelectOptionItem[]>(() => {
+  const defaultEffortLabel = useMemo(() => {
     const presetEffort = identity?.reasoningEffort?.trim();
-    const defaultLabel = presetEffort
+    return presetEffort
       ? t("written.relay.override.defaultValue", "默认 · {value}", { value: presetEffort })
       : t("written.relay.override.default", "默认");
-    return effortState.options.map((opt) =>
-      opt.value === "" ? { ...opt, label: defaultLabel } : opt,
-    );
-  }, [effortState.options, identity?.reasoningEffort]);
+  }, [identity?.reasoningEffort]);
+
+  const effortOptions = useMemo<SelectOptionItem[]>(
+    () => effortState.options.map((opt) => (opt.value === "" ? { ...opt, label: defaultEffortLabel } : opt)),
+    [effortState.options, defaultEffortLabel],
+  );
 
   const supportsContextWindow = capabilities?.contextWindowOverride === true;
   const showContextControl =
@@ -198,6 +201,32 @@ export function RelayOverrideBar({
     lastSubmittedRef.current.effort = trimmed;
     setEffortDraft(trimmed);
     void onPatch({ reasoningEffort: trimmed || null });
+  };
+
+  const commitModelAndEffort = (rawModel: string, rawEffort: string) => {
+    if (disabled) return;
+    const nextModel = rawModel.trim();
+    const nextEffort = rawEffort.trim();
+    if (modelUnsupported && nextModel) return;
+    const patch: RelayIdentityOverridePatch = {};
+    let changed = false;
+    if (nextModel !== lastSubmittedRef.current.model) {
+      lastSubmittedRef.current.model = nextModel;
+      setModelDraft(nextModel);
+      patch.model = nextModel || null;
+      changed = true;
+    } else if (rawModel !== nextModel) {
+      setModelDraft(nextModel);
+    }
+    if (nextEffort !== lastSubmittedRef.current.effort) {
+      lastSubmittedRef.current.effort = nextEffort;
+      setEffortDraft(nextEffort);
+      patch.reasoningEffort = nextEffort || null;
+      changed = true;
+    } else if (rawEffort !== nextEffort) {
+      setEffortDraft(nextEffort);
+    }
+    if (changed) void onPatch(patch);
   };
 
   const commitContext = (raw: string): boolean => {
@@ -355,14 +384,9 @@ export function RelayOverrideBar({
       <div className="relay-override-fields">
         {showModelControl && (
           <div
-            className="relay-override-field relay-override-field--model"
+            className={`relay-override-field relay-override-field--model${!showStandaloneEffortControl && effortIncompatibleError ? " is-invalid" : ""}`}
             data-override-field="model"
-            data-overridden={modelDraft.trim() ? "true" : "false"}
-            onBlurCapture={(event) => {
-              if (!event.currentTarget.contains(event.relatedTarget as Node | null) && !modelUnsupported) {
-                commitModel(modelDraft);
-              }
-            }}
+            data-overridden={modelDraft.trim() || (!showStandaloneEffortControl && effortDraft.trim()) ? "true" : "false"}
           >
             <label className="relay-override-label" htmlFor={`${baseId}-model`}>
               {t("written.relay.override.modelLabel", "模型")}
@@ -375,21 +399,30 @@ export function RelayOverrideBar({
                 mono
                 value={modelDraft}
                 options={modelOptions}
+                grouping={modelData.grouping}
+                effortValue={effortDraft}
+                effortInheritLabel={defaultEffortLabel}
+                discovered={modelData.discovered}
+                capabilities={capabilities}
+                defaultModelHint={defaultModelHint || undefined}
+                enableEffortCascade={!modelUnsupported}
                 maxLength={RELAY_OVERRIDE_MODEL_MAX_LEN}
                 placeholder={modelPlaceholder}
                 ariaLabel={t("written.relay.override.modelAria", "临时覆写模型（不改身份预设）")}
+                ariaInvalid={Boolean(!showStandaloneEffortControl && effortIncompatibleError)}
                 disabled={disabled || modelUnsupported}
                 clearable={!disabled && !modelUnsupported}
                 loading={modelData.loading}
                 inputClassName="relay-override-input"
                 onChange={setModelDraft}
+                onSelectPair={commitModelAndEffort}
                 onCommit={commitModel}
               />
             </div>
           </div>
         )}
 
-        {showEffortControl && (
+        {showStandaloneEffortControl && (
           <div
             className={`relay-override-field relay-override-field--effort${effortIncompatibleError ? " is-invalid" : ""}`}
             data-override-field="reasoningEffort"
@@ -488,7 +521,16 @@ export function RelayOverrideBar({
 
       {activeError && (
         <div className="relay-override-error" role="alert">
-          {activeError}
+          <span>{activeError}</span>
+          {effortIncompatibleError && !contextError && effortDraft.trim() && !disabled && (
+            <button
+              type="button"
+              className="relay-override-reset-btn"
+              onClick={() => commitEffort("")}
+            >
+              {t("written.relay.override.clearEffort", "恢复默认思考程度")}
+            </button>
+          )}
         </div>
       )}
     </div>

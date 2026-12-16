@@ -5661,12 +5661,14 @@ b .written-mention-inline {
 }
 
 .relay-override-field[data-overridden="true"] .sp-input,
-.relay-override-field[data-overridden="true"] .sp-select-trigger {
+.relay-override-field[data-overridden="true"] .sp-select-trigger,
+.relay-override-field[data-overridden="true"] .sp-cmodel-trigger {
   border-color: var(--sp-line-gold);
 }
 
 .relay-override-field.is-invalid .sp-input,
-.relay-override-field.is-invalid .sp-select-trigger {
+.relay-override-field.is-invalid .sp-select-trigger,
+.relay-override-field.is-invalid .sp-cmodel-trigger {
   border-color: var(--sp-seal);
 }
 
@@ -5778,6 +5780,10 @@ b .written-mention-inline {
 }
 
 .relay-override-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   color: var(--sp-seal);
   font-size: var(--sp-text-data-tiny);
   line-height: 1.35;

@@ -1,5 +1,4 @@
-import { createElement, useEffect, useRef } from "react";
-import { formatVortexError, Notice, type VortexErrorOverrides } from "@hikoo-core/ai-weaver-ui/react";
+import { formatVortexError, type VortexErrorOverrides } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 
 export type DirectFailureOutcome = "not-sent" | "unverified" | "follow-up-failed";
@@ -61,11 +60,18 @@ const WRITTEN_ERROR_OVERRIDES: VortexErrorOverrides = {
   },
 };
 
-const RAW_MESSAGE_MAP: ReadonlyArray<readonly [RegExp, string]> = [
+const RAW_MESSAGE_MAP: ReadonlyArray<readonly [RegExp, string | (() => string)]> = [
   [/workspace registration does not match/i, "工作区目录中的 .hikoo/workspace.json 与登记记录不一致，请检查该目录归属或重新登记工作区。"],
   [/workspace already (?:has|contains) a project group/i, "所选工作区已绑定其他项目组，请更换工作区或新建工作区。"],
   [/workspace root must be absolute/i, "工作区根目录必须是绝对路径（例如 /path/to/dir 或 ~/dir）。"],
-  [/invalid resource id/i, "标识格式不合法，请仅使用英文字母、数字、连字符或下划线。"],
+  [/invalid(?:\s+(?:hikoo\s+)?resource|\s+local\s+adapter)\s+id/i, () => t(
+    "written.err.invalidResourceId",
+    "标识 ID 格式无效：仅支持小写字母、数字和连字符 -，须以小写字母或数字开头（1–64 位，不可使用系统保留名）。",
+  )],
+  [/member ids? .* reserved/i, () => t(
+    "written.err.reservedMemberId",
+    "成员 ID 不可使用系统保留名（user、system、secretary），请更换其他标识。",
+  )],
   [/project group not found/i, "未找到对应项目组，可能已被解绑，请刷新列表。"],
   [/only unverified delivery can be resent|this delivery cannot be resent/i, "当前投递状态不支持重发，请刷新消息流后确认最新状态。"],
   [/delivery is still in progress/i, "该成员正在处理投递中，请稍候再试。"],
@@ -125,8 +131,10 @@ export function isSecretaryNotFoundError(error: unknown): boolean {
 export function formatWrittenError(error: unknown): string {
   const formatted = formatVortexError(error, WRITTEN_ERROR_OVERRIDES);
   const raw = !hasStructuredDetailCode(error) ? readRawErrorMessage(error) : "";
-  for (const [pattern, zh] of RAW_MESSAGE_MAP) {
-    if (pattern.test(formatted) || (raw && pattern.test(raw))) return zh;
+  for (const [pattern, message] of RAW_MESSAGE_MAP) {
+    if (pattern.test(formatted) || (raw && pattern.test(raw))) {
+      return typeof message === "function" ? message() : message;
+    }
   }
   return formatted;
 }
@@ -238,27 +246,4 @@ export function formatDirectFailureToast(
     return `单独发给${target}的消息已收到，但回复中断：${reason}`;
   }
   return `单独发给${target}的消息状态待核实：${reason}`;
-}
-
-export function useScrollToError<T extends HTMLElement = HTMLDivElement>(error: string, seq: number, focusFieldId?: string) {
-  const ref = useRef<T | null>(null);
-  useEffect(() => {
-    if (!error || seq <= 0) return;
-    const raf = window.requestAnimationFrame(() => {
-      const reduced = document.documentElement.getAttribute("data-sp-reduced-motion") === "true" || Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-      const target = (focusFieldId ? document.getElementById(focusFieldId) : null) ?? ref.current;
-      if (!target) return;
-      target.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
-      if (typeof target.focus === "function") target.focus({ preventScroll: true });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [error, seq, focusFieldId]);
-  return ref;
-}
-
-export function ErrorNotice({ message, seq, focusFieldId, className }: { message: string; seq: number; focusFieldId?: string; className?: string }) {
-  const ref = useScrollToError(message, seq, focusFieldId);
-  return message
-    ? createElement("div", { ref, tabIndex: -1, role: "alert", className }, createElement(Notice, { tone: "error", text: message }))
-    : null;
 }

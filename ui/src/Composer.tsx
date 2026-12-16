@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Button, formatVortexError, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, formatVortexError, usePaperToast, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
   getSendingVersion,
@@ -132,7 +132,7 @@ export function Composer({
   const [inlineTrigger, setInlineTrigger] = useState<MentionTriggerMatch | null>(null);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
-  const [slashError, setSlashError] = useState<string | null>(null);
+  const toast = usePaperToast();
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [sendAsWhole, setSendAsWhole] = useState(() =>
     steerTarget ? false : Boolean(readChatDraft(workspaceId).sendAsWhole),
@@ -209,7 +209,6 @@ export function Composer({
     setMentionOpen(false);
     setInlineTrigger(null);
     setSlashDismissed(false);
-    setSlashError(null);
     setComposerExpanded(false);
     mentionOpenedByKeyRef.current = false;
     if (steerTarget) requestAnimationFrame(() => textareaRef.current?.focus());
@@ -336,7 +335,6 @@ export function Composer({
       setText(value);
       setSlashDismissed(false);
       setSlashIndex(0);
-      setSlashError(null);
       if (steerTarget) {
         saveSteerDraft(workspaceId, steerTarget.id, value);
       } else {
@@ -448,11 +446,10 @@ export function Composer({
       const slash = parseGroupSlashCommand(content, members, leadMemberId, steps);
       if (slash) {
         if (!slash.ok) {
-          setSlashError(slash.error);
+          toast.push({ tone: "error", text: slash.error });
           onStatus(slash.error, true);
           return;
         }
-        setSlashError(null);
         const key = draftKey;
         const sentWsId = workspaceId;
         const keptMentions = [...latestMentionsRef.current];
@@ -472,9 +469,9 @@ export function Composer({
               setText(content);
             }
           }
-          if (mountedRef.current && latestKeyRef.current === key) {
-            setSlashError(formatVortexError(err));
-          }
+          const msg = formatVortexError(err);
+          toast.push({ tone: "error", text: msg });
+          onStatus(msg, true);
         } finally {
           setDraftSending(key, false);
         }
@@ -739,13 +736,6 @@ export function Composer({
             }
           }}
         />
-
-        {slashError && (
-          <div className="written-slash-error" role="alert">
-            <span className="sp-selectable">{slashError}</span>
-            <Button size="small" variant="quiet" onClick={() => setSlashError(null)}>知道了</Button>
-          </div>
-        )}
 
         {!steerTarget && !isSingleMember && parsedParts && (
           <div className={`written-parts-preview${sendAsWhole ? " is-whole" : ""}`}>

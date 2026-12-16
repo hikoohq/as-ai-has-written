@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import type { HarnessNativeCommand } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
-import { Button, ConfirmDialog, formatVortexError, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
+import { ConfirmDialog, formatVortexError, usePaperToast, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
 import {
   classifyNativeCommand,
   mergeSnapshotCommands,
@@ -392,22 +392,47 @@ export function usePrivateSlash({
   const [dismissed, setDismissed] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [navigated, setNavigated] = useState(false);
-  const [alert, setAlert] = useState<PrivateSlashAlert | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PrivateSlashConfirm | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
-  const [desktopBusy, setDesktopBusy] = useState(false);
+  const desktopBusyRef = useRef(false);
+  const toast = usePaperToast();
+  const activeToastIdsRef = useRef<Set<string>>(new Set());
+  const genRef = useRef(0);
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const onOpenDesktopRef = useRef(onOpenDesktop);
+  onOpenDesktopRef.current = onOpenDesktop;
+  const alternativeActionsRef = useRef(alternativeActions);
+  alternativeActionsRef.current = alternativeActions;
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
+
+  const dismissSlashToasts = useCallback(() => {
+    genRef.current += 1;
+    if (activeToastIdsRef.current.size > 0) {
+      for (const id of activeToastIdsRef.current) toast.dismiss(id);
+      activeToastIdsRef.current.clear();
+    }
+  }, [toast]);
 
   useEffect(() => {
     setDismissed(false);
     setActiveIndex(0);
     setNavigated(false);
-    setAlert(null);
     setPendingConfirm(null);
-  }, [scopeKey]);
+    dismissSlashToasts();
+    return () => {
+      dismissSlashToasts();
+    };
+  }, [scopeKey, dismissSlashToasts]);
 
   useEffect(() => {
-    setAlert((prev) => (prev?.kind === "unknown" ? null : prev));
-  }, [snapshot]);
+    dismissSlashToasts();
+  }, [snapshot, dismissSlashToasts]);
 
   const insertText = useCallback(
     (nextText: string) => {
@@ -436,8 +461,8 @@ export function usePrivateSlash({
     setDismissed(false);
     setActiveIndex(0);
     setNavigated(false);
-    setAlert(null);
-  }, []);
+    dismissSlashToasts();
+  }, [dismissSlashToasts]);
 
   const selectMenuIndex = useCallback((index: number) => {
     setNavigated(true);
@@ -449,9 +474,9 @@ export function usePrivateSlash({
       insertText(item.insert);
       setDismissed(true);
       setNavigated(false);
-      setAlert(null);
+      dismissSlashToasts();
     },
-    [insertText],
+    [insertText, dismissSlashToasts],
   );
 
   const handleKeyDown = useCallback(
@@ -486,12 +511,132 @@ export function usePrivateSlash({
     [flatItems, safeIndex, applyMenuItem, draft, scope, snapshot, navigated, sendShortcut],
   );
 
+  const canActOnAction = useCallback(
+    (action?: PrivateCommandAction): boolean => {
+      if (!action) return false;
+      if (action === "handoff") return true;
+      return Boolean(alternativeActionsRef.current?.[action]);
+    },
+    [],
+  );
+
+  const runCommandRef = useRef<(rawText: string, mode?: PrivateCommandMode) => Promise<void>>(async () => {});
+
+  const notifyAlert = useCallback(
+    (nextAlert: PrivateSlashAlert) => {
+      dismissSlashToasts();
+      const capturedGen = genRef.current;
+      const capturedScopeKey = scopeKeyRef.current;
+      const isFresh = () => genRef.current === capturedGen && scopeKeyRef.current === capturedScopeKey;
+      const trackToast = (id: string) => {
+        if (id) activeToastIdsRef.current.add(id);
+      };
+
+      if (nextAlert.kind === "guard") {
+        trackToast(toast.push({ tone: "error", text: nextAlert.text }));
+        return;
+      }
+
+      if (nextAlert.kind === "blocked") {
+        const localizedAlt = localizeAlternative(nextAlert.alternative);
+        const text = `${t("written.slash.blockedPrefix", "命令 ")}${nextAlert.command}${t(
+          "written.slash.blockedSuffix",
+          " 涉及会话或环境控制，为避免破坏 Hikoo 托管状态已拦截；请改用 Hikoo 的「{alternative}」。",
+          { alternative: localizedAlt },
+        )}`;
+        const action = canActOnAction(nextAlert.action)
+          ? {
+              label:
+                nextAlert.action === "handoff"
+                  ? t("written.slash.useHandoff", "改用 /handoff 换代")
+                  : t("written.slash.openAlternative", "前往{alternative}", { alternative: localizedAlt }),
+              onClick: () => {
+                if (!isFresh()) return;
+                dismissSlashToasts();
+                if (nextAlert.action === "handoff") {
+                  insertText("/handoff ");
+                } else if (nextAlert.action) {
+                  alternativeActionsRef.current?.[nextAlert.action]?.();
+                }
+              },
+            }
+          : undefined;
+        trackToast(toast.push({ tone: "warn", text, durationMs: 6500, action }));
+        return;
+      }
+
+      if (nextAlert.kind === "desktop-only") {
+        const text = `${nextAlert.command}${t(
+          "written.slash.desktopOnlySuffix",
+          " 属于 Antigravity 原生窗口独占命令，无法从私聊透传执行。",
+        )}${
+          nextAlert.suggestHandoff
+            ? t("written.slash.desktopOnlyHandoffHint", " 如需整理压缩上下文，可改用全引擎通用的 /handoff。")
+            : ""
+        }`;
+        const canOpenDesktop = Boolean(snapshot?.openDesktop && onOpenDesktopRef.current);
+        const action = canOpenDesktop
+          ? {
+              label: t("written.slash.openAntigravity", "在 Antigravity 原生窗口打开"),
+              onClick: () => {
+                if (!isFresh() || desktopBusyRef.current || !onOpenDesktopRef.current) return;
+                desktopBusyRef.current = true;
+                dismissSlashToasts();
+                void onOpenDesktopRef.current()
+                  .catch((err) => {
+                    onStatusRef.current?.(formatVortexError(err), true);
+                  })
+                  .finally(() => {
+                    desktopBusyRef.current = false;
+                  });
+              },
+            }
+          : nextAlert.suggestHandoff
+            ? {
+                label: t("written.slash.useHandoff", "改用 /handoff 换代"),
+                onClick: () => {
+                  if (!isFresh()) return;
+                  dismissSlashToasts();
+                  insertText("/handoff ");
+                },
+              }
+            : undefined;
+        trackToast(toast.push({ tone: "info", text, durationMs: 6500, action }));
+        return;
+      }
+
+      if (nextAlert.kind === "unknown") {
+        const text = `${t("written.slash.unknownPrefix", "当前引擎未声明斜杠命令 ")}${nextAlert.command}${t(
+          "written.slash.unknownSuffix",
+          "（可能是未识别指令或以 / 开头的普通话术）。",
+        )}`;
+        const capturedRawText = nextAlert.rawText;
+        trackToast(
+          toast.push({
+            tone: "info",
+            text,
+            durationMs: 6500,
+            action: {
+              label: t("written.slash.sendAsPlain", "仍作为普通消息发送"),
+              onClick: () => {
+                if (!isFresh() || busyRef.current || draftRef.current !== capturedRawText) return;
+                dismissSlashToasts();
+                void runCommandRef.current(capturedRawText, "text");
+              },
+            },
+          }),
+        );
+      }
+    },
+    [canActOnAction, dismissSlashToasts, insertText, snapshot?.openDesktop, toast],
+  );
+
   const runCommandWithFallback = useCallback(
     async (rawText: string, mode?: PrivateCommandMode) => {
       const parsed = parsePrivateSlashCommand(rawText);
       try {
         await onExecuteCommand(rawText, mode);
-        setAlert(null);
+        dismissSlashToasts();
       } catch (err) {
         const details = readErrorDetails(err);
         const code = typeof details?.code === "string" ? details.code : undefined;
@@ -507,27 +652,28 @@ export function usePrivateSlash({
           return;
         }
         if (code === "COMMAND_DESKTOP_ONLY" && parsed) {
-          setAlert({ kind: "desktop-only", command: `/${parsed.name}`, suggestHandoff: parsed.name === "compact" });
+          notifyAlert({ kind: "desktop-only", command: `/${parsed.name}`, suggestHandoff: parsed.name === "compact" });
           return;
         }
         if (code === "COMMAND_UNKNOWN" && parsed) {
-          setAlert({ kind: "unknown", command: `/${parsed.name}`, rawText });
+          notifyAlert({ kind: "unknown", command: `/${parsed.name}`, rawText });
           return;
         }
         if (code === "COMMAND_BLOCKED" && parsed) {
           const policy = classifyNativeCommand(parsed.name, scope, snapshot);
           const alternative = policy.kind === "blocked" ? policy.alternative : "对应 Hikoo 控制面板";
           const action = parseCommandAction(details?.action) ?? (policy.kind === "blocked" ? policy.action : undefined);
-          setAlert({ kind: "blocked", command: `/${parsed.name}`, alternative, action });
+          notifyAlert({ kind: "blocked", command: `/${parsed.name}`, alternative, action });
           return;
         }
         const msg = formatPrivateCommandError(err);
-        setAlert({ kind: "guard", text: msg });
+        notifyAlert({ kind: "guard", text: msg });
         onStatus?.(msg, true);
       }
     },
-    [onExecuteCommand, onStatus, scope, snapshot],
+    [dismissSlashToasts, notifyAlert, onExecuteCommand, onStatus, scope, snapshot],
   );
+  runCommandRef.current = runCommandWithFallback;
 
   const interceptSubmit = useCallback(async (): Promise<boolean> => {
     const parsed = parsePrivateSlashCommand(draft);
@@ -537,12 +683,12 @@ export function usePrivateSlash({
 
     const policy = classifyNativeCommand(parsed.name, scope, snapshot);
     if (policy.kind === "local" && policy.command === "status") {
-      setAlert(null);
+      dismissSlashToasts();
       onExecuteLocalStatus?.(parsed.args ?? "");
       return true;
     }
     if (policy.kind === "blocked") {
-      setAlert({
+      notifyAlert({
         kind: "blocked",
         command: `/${parsed.name}`,
         alternative: policy.alternative,
@@ -551,23 +697,23 @@ export function usePrivateSlash({
       return true;
     }
     if (policy.kind === "desktop-only") {
-      setAlert({ kind: "desktop-only", command: `/${parsed.name}`, suggestHandoff: parsed.name === "compact" });
+      notifyAlert({ kind: "desktop-only", command: `/${parsed.name}`, suggestHandoff: parsed.name === "compact" });
       return true;
     }
     if (policy.kind === "unknown" && snapshot) {
-      setAlert({ kind: "unknown", command: `/${parsed.name}`, rawText: draft });
+      notifyAlert({ kind: "unknown", command: `/${parsed.name}`, rawText: draft });
       return true;
     }
 
     if (busy) {
-      setAlert({
+      notifyAlert({
         kind: "guard",
         text: t("written.slash.guardBusy", "当前会话正在执行或接管中，请等待空闲后再运行斜杠命令。"),
       });
       return true;
     }
     if (hasQuotesOrAttachments) {
-      setAlert({
+      notifyAlert({
         kind: "guard",
         text: t("written.slash.guardAttachments", "执行斜杠命令时不能同时附带图片或引用，请先清空附件或引用后再试。"),
       });
@@ -575,7 +721,7 @@ export function usePrivateSlash({
     }
 
     if (policy.kind === "confirm") {
-      setAlert(null);
+      dismissSlashToasts();
       const isBuiltin = !isProjectOrSkillCommand(policy.command);
       setPendingConfirm({
         command: `/${parsed.name}`,
@@ -589,8 +735,10 @@ export function usePrivateSlash({
     return true;
   }, [
     busy,
+    dismissSlashToasts,
     draft,
     hasQuotesOrAttachments,
+    notifyAlert,
     onExecuteLocalStatus,
     runCommandWithFallback,
     scope,
@@ -609,76 +757,20 @@ export function usePrivateSlash({
     }
   }, [confirmBusy, pendingConfirm, runCommandWithFallback]);
 
-  const sendUnknownAsPlain = useCallback(async () => {
-    if (!alert || alert.kind !== "unknown") return;
-    const rawText = alert.rawText;
-    setAlert(null);
-    await runCommandWithFallback(rawText, "text");
-  }, [alert, runCommandWithFallback]);
-
-  const triggerOpenDesktop = useCallback(async () => {
-    if (!onOpenDesktop || desktopBusy) return;
-    setDesktopBusy(true);
-    try {
-      await onOpenDesktop();
-      setAlert(null);
-    } catch (err) {
-      onStatus?.(formatVortexError(err), true);
-    } finally {
-      setDesktopBusy(false);
-    }
-  }, [desktopBusy, onOpenDesktop, onStatus]);
-
-  const switchToHandoff = useCallback(() => {
-    setAlert(null);
-    insertText("/handoff ");
-  }, [insertText]);
-
-  const canActOnAction = useCallback(
-    (action?: PrivateCommandAction): boolean => {
-      if (!action) return false;
-      if (action === "handoff") return true;
-      return Boolean(alternativeActions?.[action]);
-    },
-    [alternativeActions],
-  );
-
-  const triggerAction = useCallback(
-    (action?: PrivateCommandAction) => {
-      setAlert(null);
-      if (!action) return;
-      if (action === "handoff") {
-        insertText("/handoff ");
-        return;
-      }
-      alternativeActions?.[action]?.();
-    },
-    [alternativeActions, insertText],
-  );
-
   return {
     sections,
     hasMenu: flatItems.length > 0,
     activeIndex: safeIndex,
     setActiveIndex: selectMenuIndex,
     isSlashDraft,
-    alert,
-    clearAlert: () => setAlert(null),
     pendingConfirm,
     confirmBusy,
-    desktopBusy,
-    canOpenDesktop: Boolean(snapshot?.openDesktop && onOpenDesktop),
-    canActOnAction,
     notifyDraftChanged,
     applyMenuItem,
     handleKeyDown,
     interceptSubmit,
     confirmPending,
     cancelPending: () => setPendingConfirm(null),
-    sendUnknownAsPlain,
-    triggerOpenDesktop,
-    switchToHandoff,
-    triggerAction,
   };
 }
 
@@ -686,104 +778,33 @@ export type PrivateSlashController = ReturnType<typeof usePrivateSlash>;
 
 export function PrivateSlashFeedback({ controller }: { controller: PrivateSlashController }) {
   useUiLocale();
-  const { alert, pendingConfirm } = controller;
-  const localizedAlt = alert?.kind === "blocked" ? localizeAlternative(alert.alternative) : "";
+  const { pendingConfirm } = controller;
 
   return (
-    <>
-      {alert && (
-        <div
-          className={`written-slash-error${alert.kind === "desktop-only" || alert.kind === "unknown" ? " is-info" : ""}`}
-          role="alert"
-        >
-          <span className="sp-selectable">
-            {alert.kind === "blocked" && (
-              <>
-                {t("written.slash.blockedPrefix", "命令 ")}
-                <code>{alert.command}</code>
-                {t("written.slash.blockedSuffix", " 涉及会话或环境控制，为避免破坏 Hikoo 托管状态已拦截；请改用 Hikoo 的「{alternative}」。", {
-                  alternative: localizedAlt,
-                })}
-              </>
-            )}
-            {alert.kind === "desktop-only" && (
-              <>
-                <code>{alert.command}</code>
-                {t("written.slash.desktopOnlySuffix", " 属于 Antigravity 原生窗口独占命令，无法从私聊透传执行。")}
-                {alert.suggestHandoff
-                  ? t("written.slash.desktopOnlyHandoffHint", " 如需整理压缩上下文，可改用全引擎通用的 /handoff。")
-                  : ""}
-              </>
-            )}
-            {alert.kind === "unknown" && (
-              <>
-                {t("written.slash.unknownPrefix", "当前引擎未声明斜杠命令 ")}
-                <code>{alert.command}</code>
-                {t("written.slash.unknownSuffix", "（可能是未识别指令或以 / 开头的普通话术）。")}
-              </>
-            )}
-            {alert.kind === "guard" && alert.text}
-          </span>
-          <div className="written-slash-alert-actions">
-            {alert.kind === "blocked" && controller.canActOnAction(alert.action) && (
-              <Button size="small" variant="primary" onClick={() => controller.triggerAction(alert.action)}>
-                {alert.action === "handoff"
-                  ? t("written.slash.useHandoff", "改用 /handoff 换代")
-                  : t("written.slash.openAlternative", "前往{alternative}", { alternative: localizedAlt })}
-              </Button>
-            )}
-            {alert.kind === "desktop-only" && controller.canOpenDesktop && (
-              <Button
-                size="small"
-                variant="primary"
-                busy={controller.desktopBusy}
-                onClick={() => void controller.triggerOpenDesktop()}
-              >
-                {t("written.slash.openAntigravity", "在 Antigravity 原生窗口打开")}
-              </Button>
-            )}
-            {alert.kind === "desktop-only" && alert.suggestHandoff && (
-              <Button size="small" variant="quiet" onClick={controller.switchToHandoff}>
-                {t("written.slash.useHandoff", "改用 /handoff 换代")}
-              </Button>
-            )}
-            {alert.kind === "unknown" && (
-              <Button size="small" variant="primary" onClick={() => void controller.sendUnknownAsPlain()}>
-                {t("written.slash.sendAsPlain", "仍作为普通消息发送")}
-              </Button>
-            )}
-            <Button size="small" variant="quiet" onClick={controller.clearAlert}>
-              {t("written.slash.dismiss", "知道了")}
-            </Button>
-          </div>
-        </div>
-      )}
-
-      <ConfirmDialog
-        open={Boolean(pendingConfirm)}
-        title={t("written.slash.confirmTitle", "确认执行原生命令 {command}？", {
-          command: pendingConfirm?.command ?? "",
-        })}
-        text={
-          pendingConfirm?.description
-            ? t(
-                "written.slash.confirmTextWithDesc",
-                "{description}。该命令会调整当前会话状态或工作区上下文，请确认继续。",
-                { description: pendingConfirm.description },
-              )
-            : t(
-                "written.slash.confirmTextDefault",
-                "该原生命令会调整当前会话状态或工作区上下文，请确认是否继续执行。",
-              )
-        }
-        confirmLabel={t("written.slash.confirmAction", "确认执行")}
-        cancelLabel={t("written.slash.cancelAction", "取消")}
-        busy={controller.confirmBusy}
-        onCancel={() => {
-          if (!controller.confirmBusy) controller.cancelPending();
-        }}
-        onConfirm={() => void controller.confirmPending()}
-      />
-    </>
+    <ConfirmDialog
+      open={Boolean(pendingConfirm)}
+      title={t("written.slash.confirmTitle", "确认执行原生命令 {command}？", {
+        command: pendingConfirm?.command ?? "",
+      })}
+      text={
+        pendingConfirm?.description
+          ? t(
+              "written.slash.confirmTextWithDesc",
+              "{description}。该命令会调整当前会话状态或工作区上下文，请确认继续。",
+              { description: pendingConfirm.description },
+            )
+          : t(
+              "written.slash.confirmTextDefault",
+              "该原生命令会调整当前会话状态或工作区上下文，请确认是否继续执行。",
+            )
+      }
+      confirmLabel={t("written.slash.confirmAction", "确认执行")}
+      cancelLabel={t("written.slash.cancelAction", "取消")}
+      busy={controller.confirmBusy}
+      onCancel={() => {
+        if (!controller.confirmBusy) controller.cancelPending();
+      }}
+      onConfirm={() => void controller.confirmPending()}
+    />
   );
 }

@@ -149,7 +149,6 @@ function HistorianPageEnabled({
   const [distillInstruction, setDistillInstruction] = useState("");
   const [distillInstructionEdited, setDistillInstructionEdited] = useState(false);
   const [distillSubmitting, setDistillSubmitting] = useState(false);
-  const [distillError, setDistillError] = useState<string | null>(null);
   const [echoesSessions, setEchoesSessions] = useState<HistorianEchoSessionItem[]>([]);
   const [echoesLoading, setEchoesLoading] = useState(false);
   const [echoesError, setEchoesError] = useState<string | null>(null);
@@ -360,7 +359,6 @@ function HistorianPageEnabled({
       (targetWs ? targetWs.effective.config.defaultInstruction : config?.global.defaultInstruction) ?? "",
     );
     setDistillInstructionEdited(false);
-    setDistillError(null);
     setSelectedEchoIds([]);
     setEchoesError(null);
     setDistillOpen(true);
@@ -511,7 +509,6 @@ function HistorianPageEnabled({
     if (distillSourceMode === "workspace" && !distillWsId) return;
     if (distillSourceMode === "echoes" && selectedEchoItems.length === 0) return;
     setDistillSubmitting(true);
-    setDistillError(null);
     try {
       const ref = distillIdentityKey ? decodeSecretaryIdentityKey(distillIdentityKey) : null;
       let started: HistorianJobStarted;
@@ -558,7 +555,7 @@ function HistorianPageEnabled({
         sound: "stamp",
       });
     } catch (err) {
-      setDistillError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setDistillSubmitting(false);
     }
@@ -703,8 +700,6 @@ function HistorianPageEnabled({
         eyebrow={t("written.historian.drawerEyebrow", "统一入队 · 生成草稿后人工审阅落盘")}
       >
         <div className="sp-form">
-          {distillError && <Notice tone="error" text={distillError} />}
-
           {distillMissingIdentity && (
             <div className="written-historian-missing-banner" role="status">
               <span className="written-historian-missing-banner-text">
@@ -733,7 +728,6 @@ function HistorianPageEnabled({
               value={distillSourceMode}
               onChange={(nextMode) => {
                 setDistillSourceMode(nextMode);
-                setDistillError(null);
                 if (nextMode === "echoes") {
                   if (!sharedEchoWorkspace) {
                     setDistillTier("global");

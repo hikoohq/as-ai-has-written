@@ -2247,6 +2247,14 @@ const WRITTEN_MESSAGES: MessageBundle = {
     "zh-CN": "所选身份属于「仅群聊派发」桌面适配器，不支持直连秘书或接力工作台，请改绑其他身份。",
     en: "This identity uses a group-dispatch-only desktop adapter and cannot be used in Secretary or Relay. Choose another identity.",
   },
+  "written.err.invalidResourceId": {
+    "zh-CN": "标识 ID 格式无效：仅支持小写字母、数字和连字符 -，须以小写字母或数字开头（1–64 位，不可使用系统保留名）。",
+    en: "Invalid resource ID: use 1–64 lowercase letters, digits, or hyphens (-), starting with a letter or digit (no underscores or reserved names).",
+  },
+  "written.err.reservedMemberId": {
+    "zh-CN": "成员 ID 不可使用系统保留名（user、system、secretary），请更换其他标识。",
+    en: "Member ID cannot use reserved names (user, system, secretary). Choose another ID.",
+  },
   "written.relay.defaultWorkspace": { "zh-CN": "工作区", en: "Workspace" },
   "written.relay.defaultSubtitle": { "zh-CN": "多身份接力", en: "Multi-Identity Relay" },
   "written.relay.summarizing": {
@@ -2877,6 +2885,180 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.chat.loadFailed": { "zh-CN": "未能加载群聊消息", en: "Could not load group messages" },
   "written.chat.loadingGroup": { "zh-CN": "正在加载项目组…", en: "Loading group…" },
   "written.action.retry": { "zh-CN": "重试", en: "Retry" },
+
+  // Group & Secretary creation/edit validation errors and visible form labels (A-M1 / B-M1)
+  "written.groups.field.workspaceSelect": { "zh-CN": "所属工作区", en: "Workspace" },
+  "written.groups.field.singleLeadHint": {
+    "zh-CN": "当前为单人项目组，已自动将唯一在岗成员「{label}」设为负责人。",
+    en: "Single-member group: \"{label}\" is automatically assigned as lead.",
+  },
+  "written.groups.defaultLeadRole": { "zh-CN": "统筹推进", en: "Coordinator" },
+  "written.groups.err.workspaceRequired": {
+    "zh-CN": "请先选择目标工作区或点击「+ 新建工作区」就地创建。",
+    en: "Select a workspace or click \"+ New Workspace\" to create one.",
+  },
+  "written.groups.err.nameRequired": {
+    "zh-CN": "请填写项目组名称。",
+    en: "Enter a project group name.",
+  },
+  "written.groups.err.membersMinOne": {
+    "zh-CN": "至少需要 1 名成员。",
+    en: "At least 1 member is required.",
+  },
+  "written.groups.err.memberIdMissing": {
+    "zh-CN": "第 {index} 位成员缺少 ID。",
+    en: "Member #{index} is missing an ID.",
+  },
+  "written.groups.err.memberIdDuplicate": {
+    "zh-CN": "项目组没能保存，第 {first} 位和第 {second} 位成员使用了相同的 ID「{id}」。请修改其中一个后再保存。",
+    en: "Could not save group: member #{first} and member #{second} share the same ID \"{id}\". Change one before saving.",
+  },
+  "written.groups.err.memberIdentityRequired": {
+    "zh-CN": "成员「{name}」需要选择一个底层身份。",
+    en: "Member \"{name}\" requires a base identity.",
+  },
+  "written.groups.err.memberIdentityMissing": {
+    "zh-CN": "成员「{name}」绑定的身份已不存在，请重新选择可用身份。",
+    en: "The identity bound to \"{name}\" no longer exists. Choose an available identity.",
+  },
+  "written.groups.err.memberNameRequired": {
+    "zh-CN": "成员「{id}」缺少显示名称。",
+    en: "Member \"{id}\" is missing a display name.",
+  },
+  "written.groups.err.membersActiveMinOne": {
+    "zh-CN": "至少需要 1 名在岗成员。",
+    en: "At least 1 active member is required.",
+  },
+  "written.groups.err.idleMin": {
+    "zh-CN": "空闲提醒负责人间隔需为 1～1440 分钟。",
+    en: "Lead idle reminder interval must be between 1 and 1440 minutes.",
+  },
+  "written.groups.err.escalateMin": {
+    "zh-CN": "转交提醒时间需大于提醒负责人间隔（且 ≤ 1440 分钟）。",
+    en: "Escalation timeout must be greater than lead reminder interval (and ≤ 1440 minutes).",
+  },
+  "written.groups.err.laneNameRequired": {
+    "zh-CN": "请为第 {index} 个角色组填写名称。",
+    en: "Enter a name for role lane #{index}.",
+  },
+  "written.groups.err.laneNameTooLong": {
+    "zh-CN": "角色组「{prefix}…」名称需在 60 字以内。",
+    en: "Role lane name \"{prefix}…\" must be 60 characters or fewer.",
+  },
+  "written.groups.err.patrolInterval": {
+    "zh-CN": "持续巡检间隔需为 1～60 分钟。",
+    en: "Patrol interval must be between 1 and 60 minutes.",
+  },
+  "written.groups.err.configLoading": {
+    "zh-CN": "项目组配置尚未加载完成，请稍后再试。",
+    en: "Project group configuration is still loading. Try again shortly.",
+  },
+  "written.groups.err.anotherSaving": {
+    "zh-CN": "当前有其他配置正在保存，请等待完成后再重试。",
+    en: "Another section is currently saving. Wait for it to finish and try again.",
+  },
+  "written.groups.templateNoticeTitleNamed": {
+    "zh-CN": "按模板「{name}」实例化新建项目组",
+    en: "Create project group from template \"{name}\"",
+  },
+  "written.groups.templateNoticeTitle": {
+    "zh-CN": "按模板实例化新建项目组",
+    en: "Create project group from template",
+  },
+  "written.groups.templateNoticeText": {
+    "zh-CN": "按模板建组是一次性实例化：创建后新项目组与原模板双向独立演进、互不影响。",
+    en: "Instantiating from a template creates an independent copy; future edits to either do not affect the other.",
+  },
+  "written.groups.source.aria": { "zh-CN": "项目组创建来源", en: "Project group creation source" },
+  "written.groups.source.blank": { "zh-CN": "空白新建", en: "Start Blank" },
+  "written.groups.source.template": { "zh-CN": "选用模板", en: "From Template" },
+  "written.groups.source.copy": { "zh-CN": "从已有组复制", en: "Copy Existing" },
+  "written.groups.source.pickTemplateLabel": { "zh-CN": "选择项目组模板", en: "Select Project Group Template" },
+  "written.groups.source.loadingTemplates": { "zh-CN": "正在读取模板…", en: "Loading templates…" },
+  "written.groups.source.pickTemplatePh": { "zh-CN": "请选择一个模板…", en: "Select a template…" },
+  "written.groups.source.noTemplates": { "zh-CN": "暂无已保存模板", en: "No saved templates" },
+  "written.groups.source.templateMembers": { "zh-CN": "{name}（{count} 人）", en: "{name} ({count} members)" },
+  "written.groups.source.deleteTemplateBtn": { "zh-CN": "删除模板", en: "Delete Template" },
+  "written.groups.source.templateDeleted": { "zh-CN": "已删除模板「{name}」。", en: "Deleted template \"{name}\"." },
+  "written.groups.source.templateIssues": {
+    "zh-CN": "发现 {count} 个损坏或格式异常的模板文件（{files}），已自动跳过，不影响正常建组。",
+    en: "Skipped {count} damaged or invalid template file(s) ({files}). Group creation is unaffected.",
+  },
+  "written.groups.source.copyLabel": { "zh-CN": "复制自已有项目组", en: "Copy from Existing Group" },
+  "written.groups.source.copyHint": {
+    "zh-CN": "复制成员岗位、工具、规矩和巡检设置。新建后独立运行。",
+    en: "Copies member roles, tools, rules, and patrol settings. The new group runs independently.",
+  },
+  "written.groups.source.loadingCopy": { "zh-CN": "正在读取项目组…", en: "Loading project group…" },
+  "written.groups.source.copyPh": { "zh-CN": "请选择已有项目组…", en: "Select an existing project group…" },
+  "written.groups.source.deleteTitle": { "zh-CN": "删除模板「{name}」", en: "Delete Template \"{name}\"" },
+  "written.groups.source.deleteText": {
+    "zh-CN": "将删除 ~/.hikoo/templates/groups/ 下的该模板文件，不影响已创建的任何项目组。",
+    en: "Removes the template file under ~/.hikoo/templates/groups/ without affecting any existing project groups.",
+  },
+  "written.groups.source.deleteConfirm": { "zh-CN": "确认删除", en: "Delete" },
+  "written.sec.err.nameRequired": {
+    "zh-CN": "请先选择身份或填写秘书名称。",
+    en: "Select an identity or enter a secretary name first.",
+  },
+  "written.sec.err.identityRequired": {
+    "zh-CN": "启用秘书前请先选择一个默认或自定义身份。",
+    en: "Select a default or custom identity before enabling this secretary.",
+  },
+  "written.sec.err.quickDeriveDispatchOnly": {
+    "zh-CN": "刚派生的身份属于「仅群聊派发」桌面适配器，不能用于秘书；身份已创建但未自动填入。",
+    en: "The derived identity uses a dispatch-only desktop adapter and cannot be used for a secretary. It was created but not selected.",
+  },
+  "written.sec.createSubtitleBound": { "zh-CN": "绑定身份：{name}", en: "Identity: {name}" },
+  "written.sec.createSubtitleEmpty": { "zh-CN": "填写基础信息并创建", en: "Fill in basic details to create" },
+  "written.sec.createBasicAria": { "zh-CN": "新建秘书基础信息", en: "New secretary basic settings" },
+  "written.sec.field.identity": {
+    "zh-CN": "绑定身份（支持本机原生引擎或自定义身份）",
+    en: "Bound Identity (Local Engine or Custom Identity)",
+  },
+  "written.sec.field.identityHint": {
+    "zh-CN": "未装「命途」时可直接选用本机原生引擎（默认）；名称、头像与工具将自动沿用。",
+    en: "Select a local native engine or custom identity; its name, avatar, and tools are inherited automatically.",
+  },
+  "written.sec.field.identityEmpty": { "zh-CN": "（暂不绑定身份）", en: "(No identity bound)" },
+  "written.sec.field.identityPh": {
+    "zh-CN": "请选择本机原生引擎或自定义身份",
+    en: "Select a local engine or custom identity",
+  },
+  "written.sec.field.quickDerive": { "zh-CN": "+ 快速派生身份", en: "+ Quick Derive Identity" },
+  "written.sec.field.name": { "zh-CN": "秘书名称", en: "Secretary Name" },
+  "written.sec.field.namePh": { "zh-CN": "例如：主研发秘书", en: "e.g. Engineering Secretary" },
+  "written.sec.field.nameInherited": { "zh-CN": "当前沿用身份名「{name}」", en: "Inheriting identity name \"{name}\"" },
+  "written.sec.field.nameOverridden": { "zh-CN": "已自定义秘书名", en: "Custom name" },
+  "written.sec.field.nameReset": { "zh-CN": "恢复默认（{name}）", en: "Reset ({name})" },
+  "written.sec.field.nameInheritedEmpty": {
+    "zh-CN": "选定身份后留空即可沿用身份名",
+    en: "Leave blank after selecting an identity to inherit its name",
+  },
+  "written.sec.field.bio": { "zh-CN": "一句话人设简介（选填）", en: "One-line Persona Bio (Optional)" },
+  "written.sec.field.id": { "zh-CN": "秘书 ID（选填）", en: "Secretary ID (Optional)" },
+  "written.sec.field.idPh": { "zh-CN": "留空自动生成，如 dev-sec", en: "Auto-generated if blank, e.g. dev-sec" },
+  "written.sec.field.idHint": {
+    "zh-CN": "仅小写字母、数字与连字符 -，留空或随名称自动生成。",
+    en: "Lowercase letters, digits, and hyphens (-) only; auto-generated if left blank.",
+  },
+  "written.sec.field.avatar": { "zh-CN": "秘书头像", en: "Secretary Avatar" },
+  "written.sec.field.avatarInherited": { "zh-CN": "沿用身份头像", en: "Using identity avatar" },
+  "written.sec.field.avatarOverridden": { "zh-CN": "已自定义头像", en: "Custom avatar" },
+  "written.sec.field.enabledToggle": {
+    "zh-CN": "启用该秘书（停用会立即关闭会话并保留历史与项目组绑定）",
+    en: "Enable this secretary (disabling closes its session while keeping history and group bindings)",
+  },
+  "written.sec.field.autoEscalateToggle": {
+    "zh-CN": "自动处理所负责项目组的超时空闲提醒",
+    en: "Automatically handle idle timeout escalations for assigned groups",
+  },
+  "written.sec.field.autoStartToggle": {
+    "zh-CN": "随应用启动自动拉起并续接原会话（仅就绪至空闲态，不耗模型额度）",
+    en: "Auto-start and resume session on app launch (idles cleanly without using model quota)",
+  },
+  "written.sec.previewFallback": { "zh-CN": "新建秘书", en: "New Secretary" },
+  "written.sec.previewNoIdentity": { "zh-CN": "未选身份", en: "No identity" },
 };
 
 i18n.register(WRITTEN_MESSAGES);

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, PopoverPortal, formatVortexError, useUiBridge } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, PopoverPortal, formatVortexError, usePaperToast, useUiBridge } from "@hikoo-core/ai-weaver-ui/react";
 import { useFloatingPanel } from "./useFloatingPanel.js";
 import {
   type GroupSummary,
@@ -90,6 +90,7 @@ export function ForwardPopover({
   onForwarded,
 }: ForwardPopoverProps) {
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const [query, setQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [note, setNote] = useState("");
@@ -179,7 +180,13 @@ export function ForwardPopover({
   const relayTooLong = selectedOption?.kind === "relay" && forwardedText.length > RELAY_MAX_TEXT;
 
   const handleConfirm = async () => {
-    if (!bridge || !selectedOption || sending || relayTooLong) return;
+    if (!bridge || !selectedOption || sending) return;
+    if (relayTooLong) {
+      const msg = `转发正文共 ${forwardedText.length} 字，超出接力线程 ${RELAY_MAX_TEXT.toLocaleString()} 字上限，请缩短附言或转发至群聊/秘书。`;
+      toast.push({ tone: "error", text: msg });
+      onStatus(msg, true);
+      return;
+    }
     const text = forwardedText;
     setSending(true);
     try {
@@ -199,7 +206,9 @@ export function ForwardPopover({
       onForwarded?.();
       onClose(true);
     } catch (err) {
-      onStatus(formatVortexError(err), true);
+      const msg = formatVortexError(err);
+      toast.push({ tone: "error", text: msg });
+      onStatus(msg, true);
     } finally {
       setSending(false);
     }
@@ -292,21 +301,16 @@ export function ForwardPopover({
           maxLength={2000}
           placeholder="附言（选填）…"
           aria-label="转发附言（选填）"
+          aria-invalid={relayTooLong || undefined}
           onChange={(e) => setNote(e.target.value)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && selectedOption && !sending && !relayTooLong) {
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && selectedOption && !sending) {
               e.preventDefault();
               void handleConfirm();
             }
           }}
         />
-
-        {relayTooLong && (
-          <div className="written-forward-warn" role="alert">
-            转发正文共 {forwardedText.length} 字，超出接力线程 {RELAY_MAX_TEXT.toLocaleString()} 字上限，请缩短附言或转发至群聊/秘书。
-          </div>
-        )}
 
         <div className="written-forward-foot">
           <Button size="small" variant="quiet" disabled={sending} onClick={() => onClose(true)}>
@@ -318,7 +322,7 @@ export function ForwardPopover({
             className="written-forward-confirm"
             title={selectedOption ? `转发至「${selectedOption.label}」` : undefined}
             busy={sending}
-            disabled={!selectedOption || relayTooLong}
+            disabled={!selectedOption}
             onClick={() => void handleConfirm()}
           >
             <span className="written-forward-confirm-label">

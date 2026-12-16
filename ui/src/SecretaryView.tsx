@@ -965,17 +965,21 @@ export function SecretaryView({
     cancelAnchorBackfill();
     const sentQuoteKey = `secretary:${sentSecId}`;
     const prevDraft = draftRef.current;
-    const prevQuotes = activeItems.length > 0 ? [...activeItems] : null;
+    const preserveDifferentDraft =
+      overrideText !== undefined && prevDraft.trim().length > 0 && prevDraft.trim() !== overrideText.trim();
+    const prevQuotes = !preserveDifferentDraft && activeItems.length > 0 ? [...activeItems] : null;
 
-    // Synchronously clear draft & quotes on submit so subsequent typing forms the next message cleanly.
-    draftRef.current = "";
-    setDraft("");
-    saveSecretaryDraft(sentSecId, "");
-    if (prevQuotes) {
-      quoteQueueRef.current = [];
-      saveQuoteDraft(sentQuoteKey, []);
-      setQuoteQueue([]);
-      setFocusQuoteId(null);
+    // Synchronously clear draft & quotes on submit unless sending an explicit overrideText while user typed a different draft.
+    if (!preserveDifferentDraft) {
+      draftRef.current = "";
+      setDraft("");
+      saveSecretaryDraft(sentSecId, "");
+      if (prevQuotes) {
+        quoteQueueRef.current = [];
+        saveQuoteDraft(sentQuoteKey, []);
+        setQuoteQueue([]);
+        setFocusQuoteId(null);
+      }
     }
 
     setSending(true);

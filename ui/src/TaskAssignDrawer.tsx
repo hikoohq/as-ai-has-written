@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, Field, LightDialog, Notice, Select, formatVortexError } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, Field, LightDialog, Select, focusFormField, formatVortexError, usePaperToast } from "@hikoo-core/ai-weaver-ui/react";
 import type { GroupMember, MemberStatusItem } from "./types.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { memberDisplayName, statusLabel } from "./types.js";
@@ -31,17 +31,18 @@ export function TaskAssignDrawer({
   const enabledMembers = members.filter((m) => m.disabled !== true);
   const defaultOwner = enabledMembers.find((m) => m.id === leadMemberId)?.id ?? enabledMembers[0]?.id ?? "";
 
+  const toast = usePaperToast();
   const [title, setTitle] = useState("");
   const [owner, setOwner] = useState(defaultOwner);
   const [note, setNote] = useState("");
   const [status, setStatus] = useState<"queued" | "in_progress">("queued");
   const [notify, setNotify] = useState(true);
-  const [error, setError] = useState("");
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (!open) {
-      setError("");
+      setSubmitAttempted(false);
       setSubmitting(false);
       return;
     }
@@ -50,9 +51,23 @@ export function TaskAssignDrawer({
     setNote("");
     setStatus("queued");
     setNotify(true);
-    setError("");
+    setSubmitAttempted(false);
     setSubmitting(false);
   }, [open, defaultOwner]);
+
+  const titleError = (() => {
+    const cleanTitle = title.trim();
+    if (!cleanTitle) return submitAttempted ? "请填写任务标题。" : undefined;
+    if (/[\r\n]/.test(cleanTitle) || Array.from(cleanTitle).length > 160) return "任务标题须为单行且不超过 160 字。";
+    return undefined;
+  })();
+  const noteError = (() => {
+    const cleanNote = note.trim();
+    if (cleanNote && (/[\r\n]/.test(cleanNote) || Array.from(cleanNote).length > 240)) {
+      return "任务说明须为单行且不超过 240 字。";
+    }
+    return undefined;
+  })();
 
   const ownerOptions = enabledMembers.map((m) => {
     const st = statuses.get(m.id)?.status.state ?? "stopped";
@@ -63,25 +78,28 @@ export function TaskAssignDrawer({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    setSubmitAttempted(true);
     const cleanTitle = title.trim();
     const cleanNote = note.trim();
     if (!cleanTitle) {
-      setError("请填写任务标题。");
+      toast.push({ tone: "error", text: "请填写任务标题。" });
+      focusFormField("task-assign-title");
       return;
     }
     if (/[\r\n]/.test(cleanTitle) || Array.from(cleanTitle).length > 160) {
-      setError("任务标题须为单行且不超过 160 字。");
+      toast.push({ tone: "error", text: "任务标题须为单行且不超过 160 字。" });
+      focusFormField("task-assign-title");
       return;
     }
     if (!owner) {
-      setError("请选择承接成员。");
+      toast.push({ tone: "error", text: "请选择承接成员。" });
       return;
     }
     if (cleanNote && (/[\r\n]/.test(cleanNote) || Array.from(cleanNote).length > 240)) {
-      setError("任务说明须为单行且不超过 240 字。");
+      toast.push({ tone: "error", text: "任务说明须为单行且不超过 240 字。" });
+      focusFormField("task-assign-note");
       return;
     }
-    setError("");
     setSubmitting(true);
     try {
       await onSubmit({
@@ -93,7 +111,7 @@ export function TaskAssignDrawer({
       });
       onClose();
     } catch (err) {
-      setError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setSubmitting(false);
     }
@@ -111,12 +129,13 @@ export function TaskAssignDrawer({
       title="交办新任务"
     >
       <div className="written-drawer-form">
-        <form className="sp-form" onSubmit={(e) => void handleSubmit(e)}>
-          <Field label="任务标题" htmlFor="task-assign-title" required>
+        <form className="sp-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
+          <Field label="任务标题" htmlFor="task-assign-title" required reserveMessageSlot error={titleError}>
             <input
               id="task-assign-title"
               data-drawer-autofocus=""
               className="sp-input"
+              aria-invalid={titleError ? "true" : undefined}
               value={title}
               maxLength={160}
               placeholder="例如：联调登录回调并补充验证"
@@ -145,10 +164,17 @@ export function TaskAssignDrawer({
             />
           </Field>
 
-          <Field label="补充说明（选填）" htmlFor="task-assign-note" hint="单行 ≤240 字，将写入进展步骤并在勾选通知时附在群聊交办中。">
+          <Field
+            label="补充说明（选填）"
+            htmlFor="task-assign-note"
+            reserveMessageSlot
+            error={noteError}
+            hint="单行 ≤240 字，将写入进展步骤并在勾选通知时附在群聊交办中。"
+          >
             <input
               id="task-assign-note"
               className="sp-input"
+              aria-invalid={noteError ? "true" : undefined}
               value={note}
               maxLength={240}
               placeholder="例如：优先覆盖错误回执与空态"
@@ -160,12 +186,6 @@ export function TaskAssignDrawer({
             <input type="checkbox" checked={notify} onChange={(e) => setNotify(e.target.checked)} />
             <span>同步发群聊定向交办消息提醒该成员</span>
           </label>
-
-          {error && (
-            <div className="written-drawer-error" role="alert">
-              <Notice tone="error" text={error} />
-            </div>
-          )}
 
           <div className="sp-form-actions">
             <Button size="small" disabled={submitting} onClick={onClose}>取消</Button>

@@ -9,11 +9,15 @@ import {
   LightDialog,
   ListDetailLayout,
   Notice,
+  ResourceIdField,
   Select,
+  focusFormField,
   useCardDensity,
+  usePaperToast,
   useUiBridge,
   useUiLocale,
   useViewportTier,
+  validateHikooIdInput,
   WorkbenchList,
   formatVortexError,
   type FilterField,
@@ -63,6 +67,7 @@ export function ExternalChannelsTab({
   onStatus,
 }: ExternalChannelsTabProps) {
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const locale = useUiLocale();
   const tier = useViewportTier();
 
@@ -78,12 +83,12 @@ export function ExternalChannelsTab({
   const consumedFocusRef = useRef<string | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [createOpenSeq, setCreateOpenSeq] = useState(0);
   const [createPluginId, setCreatePluginId] = useState("");
   const [createLabel, setCreateLabel] = useState("");
   const [createAccountId, setCreateAccountId] = useState("");
   const [createSecretaryId, setCreateSecretaryId] = useState("");
   const [creating, setCreating] = useState(false);
-  const [createError, setCreateError] = useState("");
   const detailDirtyRef = useRef<{ dirty: boolean; labels: string[] }>({ dirty: false, labels: [] });
   const [detailDirty, setDetailDirty] = useState(false);
   const [discardConfirm, setDiscardConfirm] = useState<{ text: string; action: () => void } | null>(null);
@@ -233,12 +238,17 @@ export function ExternalChannelsTab({
     }
   }, [activeAccountKey, selectedKey]);
 
+  const existingAccountIdsForPlugin = useMemo(
+    () => accounts.filter((a) => a.pluginId === createPluginId).map((a) => a.accountId),
+    [accounts, createPluginId],
+  );
+
   const openCreateDrawer = () => {
     setCreatePluginId(channelGroups[0]?.pluginId ?? "");
     setCreateLabel("");
     setCreateAccountId("");
     setCreateSecretaryId("");
-    setCreateError("");
+    setCreateOpenSeq((n) => n + 1);
     setCreateOpen(true);
   };
 
@@ -246,11 +256,19 @@ export function ExternalChannelsTab({
     event.preventDefault();
     if (!bridge || creating) return;
     if (!createPluginId) {
-      setCreateError("请选择一个已安装的外部渠道插件。");
+      toast.push({ tone: "error", text: "请选择一个已安装的外部渠道插件。" });
+      return;
+    }
+    const idCheck = validateHikooIdInput(createAccountId, {
+      required: false,
+      existingIds: existingAccountIdsForPlugin,
+    });
+    if (!idCheck.valid) {
+      toast.push({ tone: "error", text: idCheck.message });
+      focusFormField("ch-new-id");
       return;
     }
     setCreating(true);
-    setCreateError("");
     try {
       const res = await bridge.invoke<{ account: { accountId: string } }>("channels.accounts.create", {
         pluginId: createPluginId,
@@ -267,9 +285,11 @@ export function ExternalChannelsTab({
         setMobileView("detail");
       }
       setCreateOpen(false);
-      onStatus("已新建渠道账号实例，请继续配置凭据或扫码登录。");
+      const okMsg = "已新建渠道账号实例，请继续配置凭据或扫码登录。";
+      toast.push({ tone: "ok", text: okMsg, sound: "stamp" });
+      onStatus(okMsg);
     } catch (err) {
-      setCreateError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setCreating(false);
     }
@@ -459,7 +479,7 @@ export function ExternalChannelsTab({
           if (!creating) setCreateOpen(false);
         }}
       >
-        <form className="sp-form" onSubmit={(e) => void handleCreateAccount(e)}>
+        <form className="sp-form" noValidate onSubmit={(e) => void handleCreateAccount(e)}>
           <Notice
             tone="info"
             text="同平台可创建任意多个账号（如多个飞书应用、多个 Telegram Bot），每个账号独立隔离 Vault 凭据与运行态，且仅归属 1 位秘书防串线。"
@@ -472,7 +492,7 @@ export function ExternalChannelsTab({
             />
           </Field>
           <div className="sp-form-row">
-            <Field label="账号显示名称（选填）" htmlFor="ch-new-label">
+            <Field label="账号显示名称（选填）" htmlFor="ch-new-label" reserveMessageSlot>
               <input
                 id="ch-new-label"
                 data-drawer-autofocus=""
@@ -482,15 +502,20 @@ export function ExternalChannelsTab({
                 onChange={(e) => setCreateLabel(e.target.value)}
               />
             </Field>
-            <Field label="账号 ID（选填）" htmlFor="ch-new-id" hint="仅字母数字连字符，留空自动生成。">
-              <input
-                id="ch-new-id"
-                className="sp-input sp-input--mono"
-                value={createAccountId}
-                placeholder="如 work-bot"
-                onChange={(e) => setCreateAccountId(e.target.value)}
-              />
-            </Field>
+            <ResourceIdField
+              id="ch-new-id"
+              label="账号 ID（选填）"
+              value={createAccountId}
+              onChange={setCreateAccountId}
+              sourceName={createLabel}
+              fallbackPrefix="channel"
+              existingIds={existingAccountIdsForPlugin}
+              required={false}
+              disabled={creating}
+              resetKey={`${createOpenSeq}:${createPluginId}`}
+              placeholder="如 work-bot"
+              hint="仅小写字母、数字与连字符 -，留空或随名称自动生成。"
+            />
           </div>
           <Field label="专属归属秘书（选填）" hint="严锁 1 账号最多绑定 1 位秘书；稍后也可随时更换。">
             <Select
@@ -499,7 +524,6 @@ export function ExternalChannelsTab({
               onChange={setCreateSecretaryId}
             />
           </Field>
-          {createError && <Notice tone="error" text={createError} />}
           <div className="sp-form-actions written-sticky-actions">
             <Button size="small" disabled={creating} onClick={() => setCreateOpen(false)}>
               取消

@@ -15,6 +15,7 @@ import {
   SaveBoundaryPill,
   Select,
   StatusBadge,
+  usePaperToast,
   useSectionCardState,
   formatVortexError,
   useUiBridge,
@@ -125,7 +126,24 @@ export function ChannelDetailPane({
   const [phoneNumber, setPhoneNumber] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [pendingRebindSecId, setPendingRebindSecId] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<ChannelActionNoticeInput | null>(null);
+  const toast = usePaperToast();
+  const pushActionNotice = (notice: ChannelActionNoticeInput | null) => {
+    if (!notice || !notice.text) return;
+    const preview = resolveChannelAuthFlowPresentation({
+      authFlow: account.authFlow as ChannelAuthFlowLike | undefined,
+      actions,
+      lastError: account.lastError,
+      actionNotice: notice,
+      authBannerVisible: effectiveSubTab === "connection" && hasAuthFlowSection,
+    });
+    if (!preview.suppressActionNotice) {
+      toast.push({
+        tone: notice.tone,
+        text: notice.text,
+        ...(notice.tone === "ok" ? { sound: "knock" as const } : {}),
+      });
+    }
+  };
   const [pendingQrResult, setPendingQrResult] = useState<{
     seq: number;
     accountKey: string;
@@ -147,7 +165,6 @@ export function ChannelDetailPane({
     setRevealedSecrets({});
     setRevealingKey(null);
     setSecretDrafts({});
-    setActionNotice(null);
     setPhoneNumber("");
     setConfirmDelete(false);
     setPendingRebindSecId(null);
@@ -252,7 +269,6 @@ export function ChannelDetailPane({
       const { wasDisabled } = linkingRef.current;
       linkingRef.current = { accountKey, active: false, wasDisabled: false };
       if (account.state === "error") {
-        setActionNotice(null);
         return;
       }
       const notice = !account.enabled
@@ -269,7 +285,7 @@ export function ChannelDetailPane({
                   ? "扫码/设备关联成功，渠道已恢复连接。"
                   : "扫码/设备关联成功，渠道已启用，正在恢复连接。",
             };
-      setActionNotice(notice);
+      pushActionNotice(notice);
       onStatus(`${displayTitle}：${notice.text}`);
       return;
     }
@@ -299,14 +315,13 @@ export function ChannelDetailPane({
       linkingRef.current = { accountKey, active: false, wasDisabled: false };
     }
     setBusyAction("toggle");
-    setActionNotice(null);
     try {
       await bridge.invoke("channels.save", { pluginId, accountId, enabled: !account.enabled });
       await onRefresh();
       onStatus(`${displayTitle} 已${account.enabled ? "停用" : "启用"}。`);
     } catch (err) {
       const msg = formatVortexError(err);
-      setActionNotice({ tone: "error", text: msg });
+      pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setBusyAction(null);
@@ -317,7 +332,6 @@ export function ChannelDetailPane({
     const current = account.egressNodeId ?? "";
     if (!bridge || busyAction || nextNodeId === current) return;
     setBusyAction("egress");
-    setActionNotice(null);
     try {
       await bridge.invoke("channels.save", {
         pluginId,
@@ -329,11 +343,11 @@ export function ChannelDetailPane({
       const msg = nextNodeId
         ? `已将「${displayTitle}」出口节点设为「${targetLabel}」。`
         : `已将「${displayTitle}」切回跟随出口路由规则。`;
-      setActionNotice({ tone: "ok", text: msg });
+      pushActionNotice({ tone: "ok", text: msg });
       onStatus(msg);
     } catch (err) {
       const msg = formatVortexError(err);
-      setActionNotice({ tone: "error", text: msg });
+      pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setBusyAction(null);
@@ -345,17 +359,16 @@ export function ChannelDetailPane({
     const submitted = labelCard.draft.trim();
     const submittedKey = accountKey;
     setBusyAction("label");
-    setActionNotice(null);
     try {
       await bridge.invoke("channels.save", { pluginId, accountId, label: submitted });
       labelCard.setDraft((cur) => (cur.trim() === submitted ? submitted : cur));
       labelCard.commit(submitted, submittedKey);
       await onRefresh();
-      setActionNotice({ tone: "ok", text: "账号备注名已保存。" });
+      pushActionNotice({ tone: "ok", text: "账号备注名已保存。" });
       onStatus(`${platformName} 账号备注名已更新。`);
     } catch (err) {
       const msg = formatVortexError(err);
-      setActionNotice({ tone: "error", text: msg });
+      pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setBusyAction(null);
@@ -375,7 +388,6 @@ export function ChannelDetailPane({
   const handleBindSecretary = async (nextSecId: string) => {
     if (!bridge || busyAction) return;
     setBusyAction("bind-secretary");
-    setActionNotice(null);
     try {
       await bridge.invoke("channels.account.bindSecretary", {
         pluginId,
@@ -386,11 +398,11 @@ export function ChannelDetailPane({
       await onRefresh();
       const targetName = nextSecId ? (secretaries.find((s) => s.id === nextSecId)?.name ?? nextSecId) : "";
       const msg = nextSecId ? `已将「${displayTitle}」专属绑定至秘书「${targetName}」。` : `已解除「${displayTitle}」的秘书绑定。`;
-      setActionNotice({ tone: "ok", text: msg });
+      pushActionNotice({ tone: "ok", text: msg });
       onStatus(msg);
     } catch (err) {
       const msg = formatVortexError(err);
-      setActionNotice({ tone: "error", text: msg });
+      pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setBusyAction(null);
@@ -400,7 +412,6 @@ export function ChannelDetailPane({
   const handleDeleteAccount = async () => {
     if (!bridge || busyAction) return;
     setBusyAction("delete");
-    setActionNotice(null);
     try {
       await bridge.invoke("channels.accounts.delete", { pluginId, accountId });
       setConfirmDelete(false);
@@ -409,7 +420,7 @@ export function ChannelDetailPane({
       await onRefresh();
     } catch (err) {
       const msg = formatVortexError(err);
-      setActionNotice({ tone: "error", text: msg });
+      pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setBusyAction(null);
@@ -421,7 +432,6 @@ export function ChannelDetailPane({
     const submittedSnapshot = { ...fieldsCard.draft };
     const submittedKey = accountKey;
     setSavingFields(true);
-    setActionNotice(null);
     try {
       const payloadFields: Record<string, unknown> = {};
       const savedSnapshot: Record<string, string | boolean> = { ...submittedSnapshot };
@@ -443,11 +453,11 @@ export function ChannelDetailPane({
       fieldsCard.setDraft((cur) => (deepEqualSlice(cur, submittedSnapshot) ? savedSnapshot : cur));
       fieldsCard.commit(savedSnapshot, submittedKey);
       await onRefresh();
-      setActionNotice({ tone: "ok", text: "账号参数已保存。" });
+      pushActionNotice({ tone: "ok", text: "账号参数已保存。" });
       onStatus(`${displayTitle} 参数已保存。`);
     } catch (err) {
       const msg = formatVortexError(err);
-      setActionNotice({ tone: "error", text: msg });
+      pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingFields(false);
@@ -458,11 +468,10 @@ export function ChannelDetailPane({
     if (!bridge || busyAction) return;
     const raw = (secretDrafts[key] ?? "").trim();
     if (!raw) {
-      setActionNotice({ tone: "warn", text: "请先输入新的凭据值。" });
+      pushActionNotice({ tone: "warn", text: "请先输入新的凭据值。" });
       return;
     }
     setBusyAction(`secret:${key}`);
-    setActionNotice(null);
     try {
       revealEpochRef.current += 1;
       setRevealingKey(null);
@@ -476,11 +485,11 @@ export function ChannelDetailPane({
         return next;
       });
       await onRefresh();
-      setActionNotice({ tone: "ok", text: `凭据已加密写入本地 Vault（账号 ${accountId} 独立隔离）。` });
+      pushActionNotice({ tone: "ok", text: `凭据已加密写入本地 Vault（账号 ${accountId} 独立隔离）。` });
       onStatus(`${displayTitle} 凭据已保存至 Vault。`);
     } catch (err) {
       const msg = formatVortexError(err);
-      setActionNotice({ tone: "error", text: msg });
+      pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setBusyAction(null);
@@ -490,7 +499,6 @@ export function ChannelDetailPane({
   const handleClearSecret = async (key: string) => {
     if (!bridge || busyAction) return;
     setBusyAction(`clear:${key}`);
-    setActionNotice(null);
     try {
       revealEpochRef.current += 1;
       setRevealingKey(null);
@@ -503,11 +511,11 @@ export function ChannelDetailPane({
         return next;
       });
       await onRefresh();
-      setActionNotice({ tone: "info", text: "已从本地 Vault 清除该账号的对应凭据。" });
+      pushActionNotice({ tone: "info", text: "已从本地 Vault 清除该账号的对应凭据。" });
       onStatus(`已清除 ${displayTitle} 凭据。`);
     } catch (err) {
       const msg = formatVortexError(err);
-      setActionNotice({ tone: "error", text: msg });
+      pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setBusyAction(null);
@@ -528,7 +536,6 @@ export function ChannelDetailPane({
     if (!bridge || !active || revealingKey || busyAction === `secret:${key}` || busyAction === `clear:${key}`) return;
     const epoch = revealEpochRef.current;
     setRevealingKey(key);
-    setActionNotice(null);
     try {
       const res = await bridge.invoke<ChannelSecretRevealResponse>("channels.secret.reveal", { pluginId, accountId, key });
       if (revealEpochRef.current !== epoch) return;
@@ -536,7 +543,7 @@ export function ChannelDetailPane({
     } catch (err) {
       if (revealEpochRef.current !== epoch) return;
       const msg = formatVortexError(err);
-      setActionNotice({ tone: "error", text: msg });
+      pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       if (revealEpochRef.current === epoch) setRevealingKey(null);
@@ -555,7 +562,6 @@ export function ChannelDetailPane({
       linkingRef.current = { accountKey, active: false, wasDisabled: false };
     }
     setBusyAction(busyKey);
-    setActionNotice(null);
     setPendingQrResult(null);
     try {
       const actionResult = await bridge.invoke("channels.auth.action", { pluginId, accountId, action, ...(params ? { params } : {}) });
@@ -569,14 +575,14 @@ export function ChannelDetailPane({
         });
       } else if (action === "webhookSync") {
         const feedback = resolveWebhookSyncActionFeedback(actionResult);
-        setActionNotice({ tone: feedback.tone, text: feedback.text, source: "other" });
+        pushActionNotice({ tone: feedback.tone, text: feedback.text, source: "other" });
         onStatus(`${displayTitle}：${feedback.text}`, feedback.isError);
         await onRefresh();
       } else {
         const okText = formatAuthActionSuccessText(action, params);
         const isLinkStart = action === "startCode";
         if (!isLinkStart || (linkingRef.current.active && linkingRef.current.accountKey === accountKey)) {
-          setActionNotice({ tone: "ok", text: okText, source: "other" });
+          pushActionNotice({ tone: "ok", text: okText, source: "other" });
           onStatus(`${displayTitle}：${okText}`);
         }
         await onRefresh();
@@ -596,7 +602,7 @@ export function ChannelDetailPane({
           errorMessage: msg,
         });
       } else {
-        setActionNotice({ tone: "error", text: msg, source: "other" });
+        pushActionNotice({ tone: "error", text: msg, source: "other" });
         onStatus(msg, true);
         await onRefresh().catch(() => undefined);
       }
@@ -620,7 +626,7 @@ export function ChannelDetailPane({
       actions,
       lastError: account.lastError,
     });
-    setActionNotice(feedback.notice);
+    pushActionNotice(feedback.notice);
     if (feedback.statusText) {
       onStatus(feedback.statusText, feedback.statusError);
     }
@@ -644,18 +650,8 @@ export function ChannelDetailPane({
     authFlow: account.authFlow as ChannelAuthFlowLike | undefined,
     actions,
     lastError: account.lastError,
-    actionNotice,
     authBannerVisible: effectiveSubTab === "connection" && hasAuthFlowSection,
   });
-
-  const prevAuthReasonRef = useRef<string | null>(null);
-  useEffect(() => {
-    const nextReason = authFlowView.reason;
-    if (nextReason && nextReason !== prevAuthReasonRef.current) {
-      setActionNotice((prev) => (prev?.tone === "ok" ? null : prev));
-    }
-    prevAuthReasonRef.current = nextReason;
-  }, [authFlowView.reason]);
 
   const hasSecretDraft = Object.values(secretDrafts).some((v) => v.trim().length > 0);
   const dirtyLabels = useMemo(() => {
@@ -769,9 +765,6 @@ export function ChannelDetailPane({
           )}
           {account.lastError && !authFlowView.suppressTopLastError && (
             <Notice tone="warn" title="最近连接提示" text={sanitizeChannelAuthText(account.lastError)} />
-          )}
-          {actionNotice && !authFlowView.suppressActionNotice && (
-            <Notice tone={actionNotice.tone} text={actionNotice.text} />
           )}
           {account.authFlow?.hint && !authFlowView.authBanner && (
             <Notice
@@ -931,7 +924,7 @@ export function ChannelDetailPane({
               account={account}
               secretaryName={boundSecretaryName}
               onRefresh={onRefresh}
-              onNotice={setActionNotice}
+              onNotice={pushActionNotice}
               onStatus={onStatus}
               onCopy={copyText}
             />

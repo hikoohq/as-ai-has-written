@@ -8,15 +8,18 @@ import {
   DetailBar,
   Field,
   LockedPreviewGrid,
-  Notice,
+  ResourceIdField,
   SaveBoundaryPill,
+  focusFormField,
+  usePaperToast,
   useUiBridge,
   useUiLocale,
+  validateHikooIdInput,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AdvancedConfigDisclosure } from "./AdvancedConfigDisclosure.js";
 import { AvatarPickerField } from "./AvatarPickerField.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
-import { ErrorNotice, formatWrittenError as formatVortexError } from "./written-errors.js";
+import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { t } from "./i18n.js";
 import { IdentityEffectiveSummary } from "./IdentityEffectiveSummary.js";
 import {
@@ -81,6 +84,7 @@ export interface SecretaryCreateDraftPreview {
 
 export interface SecretaryCreatePaneProps {
   identities: StandardIdentityItem[];
+  existingSecretaryIds?: readonly string[];
   willBeChief?: boolean;
   catalogLoaded?: boolean;
   catalogSuccessSeq?: number;
@@ -100,6 +104,7 @@ const INNER_LAYER_SELECTOR =
 
 export function SecretaryCreatePane({
   identities,
+  existingSecretaryIds = [],
   willBeChief = false,
   catalogLoaded = true,
   catalogSuccessSeq,
@@ -115,6 +120,7 @@ export function SecretaryCreatePane({
 }: SecretaryCreatePaneProps) {
   const bridge = useUiBridge();
   const locale = useUiLocale();
+  const toast = usePaperToast();
   const { quotaMap, adapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
   const effectiveCatalogSeq = catalogSuccessSeq ?? (catalogLoaded ? 1 : 0);
   const requiredCatalogSeq = preferredHarnessRequest?.requiredCatalogSeq ?? 1;
@@ -263,13 +269,21 @@ export function SecretaryCreatePane({
   const [fallbackMaxWaitHours, setFallbackMaxWaitHours] = useState(String(DEFAULT_FALLBACK_MAX_WAIT_HOURS));
   const [fallbackMode, setFallbackMode] = useState<GroupFallbackMode>(DEFAULT_FALLBACK_MODE);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [error, setError] = useState("");
-  const [errorSeq, setErrorSeq] = useState(0);
-  const fail = (msg: string) => { setError(msg); setErrorSeq((n) => n + 1); };
+  const [submitAttempted, setSubmitAttempted] = useState(false);
+  const fail = (msg: string, focusTarget?: string | HTMLElement | null, openAdv = false) => {
+    toast.push({ tone: "error", text: msg });
+    if (openAdv) setAdvancedOpen(true);
+    if (focusTarget) {
+      if (openAdv || !focusFormField(focusTarget)) {
+        window.setTimeout(() => focusFormField(focusTarget), 0);
+      }
+    }
+  };
   const [saving, setSaving] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
 
   const basicCardRef = useRef<HTMLDivElement | null>(null);
+  const identityFieldRef = useRef<HTMLDivElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const aliveRef = useRef(true);
 
@@ -326,21 +340,22 @@ export function SecretaryCreatePane({
   }, [dirty, onDirtyChange]);
 
   const decodedDraftIdentity = decodeSecretaryIdentityKey(identityKey);
+  const fallbackPreviewName = t("written.sec.previewFallback", "新建秘书");
   const previewName = name.includes("{identity}")
     ? secretaryDisplayName(
         { name, identity: decodedDraftIdentity.identity ?? undefined, harness: decodedDraftIdentity.harness ?? undefined },
         matchedIdentity?.name ?? identities,
-        "新建秘书",
+        fallbackPreviewName,
       )
-    : name.trim() || matchedIdentity?.name?.trim() || "新建秘书";
+    : name.trim() || matchedIdentity?.name?.trim() || fallbackPreviewName;
 
   useEffect(() => {
     onPreviewChange({
       name: previewName,
       avatar: avatar.trim() || matchedIdentity?.avatar || "",
-      identityName: matchedIdentity?.name || "未选身份",
+      identityName: matchedIdentity?.name || t("written.sec.previewNoIdentity", "未选身份"),
     });
-  }, [previewName, avatar, matchedIdentity, onPreviewChange]);
+  }, [previewName, avatar, matchedIdentity, onPreviewChange, locale]);
 
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
@@ -361,28 +376,51 @@ export function SecretaryCreatePane({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [active, exiting]);
 
+  const parsedFallbackLive = useMemo(
+    () => parseGroupFallbackInput(fallbackMaxWaitHours, fallbackMode),
+    [fallbackMaxWaitHours, fallbackMode],
+  );
+  const maxWaitError = !parsedFallbackLive.ok
+    ? t(
+        "written.fallback.err.maxWaitHours",
+        "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
+      )
+    : undefined;
+
   const handleSubmit = async (event?: React.FormEvent) => {
     event?.preventDefault();
     if (saving || avatarBusy || exiting) return;
+    setSubmitAttempted(true);
     if (pendingOnboardingResolve) {
       return fail(t("written.onboarding.secLoadingEngines", "正在读取本机引擎目录，请稍候再保存。"));
     }
-    setError("");
     const trimmedName = name.trim() || matchedIdentity?.name.trim() || "";
-    if (!trimmedName) return fail("请先选择身份或填写秘书名称。");
+    if (!trimmedName) {
+      return fail(t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。"), "sec-create-name");
+    }
     const decoded = decodeSecretaryIdentityKey(identityKey);
     if (enabled && !decoded.identity && !decoded.harness) {
-      setAdvancedOpen(true);
-      return fail("启用秘书前请先选择一个默认或自定义身份。");
+      return fail(
+        t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。"),
+        identityFieldRef.current,
+      );
+    }
+    const idCheck = validateHikooIdInput(customId, {
+      required: false,
+      existingIds: existingSecretaryIds,
+    });
+    if (!idCheck.valid) {
+      return fail(idCheck.message, "sec-create-id", true);
     }
     const parsedFallback = parseGroupFallbackInput(fallbackMaxWaitHours, fallbackMode);
     if (!parsedFallback.ok) {
-      setAdvancedOpen(true);
       return fail(
         t(
           "written.fallback.err.maxWaitHours",
           "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
         ),
+        "sec-create-fallback-hours",
+        true,
       );
     }
     const primaryId = resolvePrimaryIdentityId({ identityRef: identityKey });
@@ -393,15 +431,16 @@ export function SecretaryCreatePane({
       dispatchOnlyNamedIds,
     );
     if (!fbCheck.ok) {
-      setAdvancedOpen(true);
       if (fbCheck.code === "FALLBACK_SELF_IDENTITY") {
-        return fail(t("written.fallback.err.secSelfIdentity", "秘书的备选身份链不能包含自身主身份。"));
+        return fail(t("written.fallback.err.secSelfIdentity", "秘书的备选身份链不能包含自身主身份。"), undefined, true);
       }
       if (fbCheck.code === "FALLBACK_DISPATCH_ONLY") {
         return fail(
           t("written.fallback.err.secDispatchOnly", "备选身份「{id}」仅支持群聊派发，不可用于秘书，请移除后重试。", {
             id: fbCheck.identityId ?? "",
           }),
+          undefined,
+          true,
         );
       }
       if (fbCheck.code === "FALLBACK_INVALID_ID") {
@@ -409,9 +448,11 @@ export function SecretaryCreatePane({
           t("written.fallback.err.secInvalidId", "备选身份 ID「{id}」格式无效，请移除后重试。", {
             id: fbCheck.identityId ?? "",
           }),
+          undefined,
+          true,
         );
       }
-      return fail(t("written.fallback.err.secLimitExceeded", "秘书的备选身份最多可配置 8 项。"));
+      return fail(t("written.fallback.err.secLimitExceeded", "秘书的备选身份最多可配置 8 项。"), undefined, true);
     }
     const includeFallbackPolicy =
       fbCheck.ids.length > 0 ||
@@ -443,10 +484,17 @@ export function SecretaryCreatePane({
     } catch (err) {
       if (aliveRef.current) {
         const msg = formatVortexError(err);
-        if (customId.trim() || /id|标识|已存在|exists|冲突|patrol|巡检|头像|avatar/i.test(msg)) {
-          setAdvancedOpen(true);
-        }
-        fail(msg);
+        const errCode = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "";
+        const detailCode =
+          typeof (err as { details?: { code?: unknown } })?.details?.code === "string"
+            ? (err as { details: { code: string } }).details.code
+            : "";
+        const isSecretaryIdErr =
+          errCode === "ALREADY_EXISTS" ||
+          detailCode === "SECRETARY_ID_EXISTS" ||
+          detailCode === "INVALID_RESOURCE_ID";
+        const isFallbackErr = detailCode.startsWith("FALLBACK_");
+        fail(msg, isSecretaryIdErr ? "sec-create-id" : undefined, isSecretaryIdErr || isFallbackErr);
       }
     } finally {
       if (aliveRef.current) setSaving(false);
@@ -468,7 +516,6 @@ export function SecretaryCreatePane({
     openScanHarness,
     (key) => {
       applySelectedIdentity(key);
-      setError("");
     },
     fail,
   );
@@ -516,7 +563,11 @@ export function SecretaryCreatePane({
             <SaveBoundaryPill state="pending" />
           </span>
         }
-        subtitle={matchedIdentity ? `绑定身份：${matchedIdentity.name}` : "填写基础信息并创建"}
+        subtitle={
+          matchedIdentity
+            ? t("written.sec.createSubtitleBound", "绑定身份：{name}", { name: matchedIdentity.name })
+            : t("written.sec.createSubtitleEmpty", "填写基础信息并创建")
+        }
         actions={
           <Button size="small" variant="quiet" disabled={saving || exiting} onClick={onCancel}>
             {t("written.action.cancel", "取消")}
@@ -526,13 +577,13 @@ export function SecretaryCreatePane({
 
       <div className="paper-scroll-body written-config-scroll">
         <div className="sp-form">
-          <form className="sp-form" onSubmit={(e) => void handleSubmit(e)}>
+          <form className="sp-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
             <div ref={basicCardRef} data-wsc-create-basic="">
               <ConfigSectionCard
                 title={t("written.sec.cardBasic.title", "基础信息与权限")}
                 tone="highlight"
                 badge={<SaveBoundaryPill state="pending" label={t("written.pill.step1", "基础必填")} />}
-                ariaLabel="新建秘书基础信息"
+                ariaLabel={t("written.sec.createBasicAria", "新建秘书基础信息")}
                 footHint={t("written.sec.createFootHint", "创建后将自动定位到新秘书并解锁扩展配置。")}
                 footActions={
                   <CardSaveBar
@@ -556,70 +607,104 @@ export function SecretaryCreatePane({
                     : t("written.sec.createGuide", "填写基础信息并创建，创建后将自动解锁人格、记忆、渠道与负责项目组等扩展配置。")}
                 </CreateGuideBanner>
 
-                <Field
-                  label="绑定身份（支持本机原生引擎或自定义身份）"
-                  required={enabled}
-                  hint="未装「命途」时可直接选用本机原生引擎（默认）；名称、头像与工具将自动沿用。"
-                >
-                  <IdentitySelect
-                    options={richIdentityOptions}
-                    value={identityKey}
-                    allowEmpty
-                    emptyLabel="（暂不绑定身份）"
-                    placeholder="请选择本机原生引擎或自定义身份"
-                    preferredTags={["秘书"]}
-                    emptyAction={makeEmptyScanAction(handleScanHarness)}
-                    onChange={(nextVal) => applySelectedIdentity(nextVal)}
-                    footerAction={{
-                      label: "+ 快速派生身份",
-                      onClick: () =>
-                        openQuickDerive((created) => {
-                          const nextKey = resolveQuickDeriveInteractiveKey(created, adapterCapabilities);
-                          if (!nextKey) {
-                            fail("刚派生的身份属于「仅群聊派发」桌面适配器，不能用于秘书；身份已创建但未自动填入。");
-                            return;
-                          }
-                          applySelectedIdentity(nextKey);
-                        }),
-                    }}
-                  />
-                  <EmptyEngineScanBar visible={richIdentityOptions.length === 0} onScan={handleScanHarness} />
-                </Field>
+                <div ref={identityFieldRef}>
+                  <Field
+                    label={t("written.sec.field.identity", "绑定身份（支持本机原生引擎或自定义身份）")}
+                    required={enabled}
+                    reserveMessageSlot
+                    error={
+                      submitAttempted && enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness
+                        ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
+                        : undefined
+                    }
+                    hint={t(
+                      "written.sec.field.identityHint",
+                      "未装「命途」时可直接选用本机原生引擎（默认）；名称、头像与工具将自动沿用。",
+                    )}
+                  >
+                    <IdentitySelect
+                      options={richIdentityOptions}
+                      value={identityKey}
+                      allowEmpty
+                      emptyLabel={t("written.sec.field.identityEmpty", "（暂不绑定身份）")}
+                      placeholder={t("written.sec.field.identityPh", "请选择本机原生引擎或自定义身份")}
+                      preferredTags={["秘书"]}
+                      emptyAction={makeEmptyScanAction(handleScanHarness)}
+                      onChange={(nextVal) => applySelectedIdentity(nextVal)}
+                      footerAction={{
+                        label: t("written.sec.field.quickDerive", "+ 快速派生身份"),
+                        onClick: () =>
+                          openQuickDerive((created) => {
+                            const nextKey = resolveQuickDeriveInteractiveKey(created, adapterCapabilities);
+                            if (!nextKey) {
+                              fail(
+                                t(
+                                  "written.sec.err.quickDeriveDispatchOnly",
+                                  "刚派生的身份属于「仅群聊派发」桌面适配器，不能用于秘书；身份已创建但未自动填入。",
+                                ),
+                              );
+                              return;
+                            }
+                            applySelectedIdentity(nextKey);
+                          }),
+                      }}
+                    />
+                    <EmptyEngineScanBar visible={richIdentityOptions.length === 0} onScan={handleScanHarness} />
+                  </Field>
+                </div>
 
                 <IdentityEffectiveSummary identity={matchedIdentity} showTools />
 
-                <Field label="秘书名称" htmlFor="sec-create-name">
+                <Field
+                  label={t("written.sec.field.name", "秘书名称")}
+                  htmlFor="sec-create-name"
+                  reserveMessageSlot
+                  error={
+                    submitAttempted && !(name.trim() || matchedIdentity?.name.trim())
+                      ? t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。")
+                      : undefined
+                  }
+                >
                   <input
                     ref={nameInputRef}
                     id="sec-create-name"
                     className="sp-input"
+                    aria-invalid={submitAttempted && !(name.trim() || matchedIdentity?.name.trim()) ? "true" : undefined}
                     value={name}
-                    placeholder={matchedIdentity?.name || "例如：主研发秘书"}
+                    placeholder={matchedIdentity?.name || t("written.sec.field.namePh", "例如：主研发秘书")}
                     onChange={(e) => setName(e.target.value)}
                   />
                   <div className="written-inherit-status">
                     {matchedIdentity?.name ? (
                       !name.trim() || name.trim() === matchedIdentity.name ? (
-                        <span className="written-inherit-pill">当前沿用身份名「{matchedIdentity.name}」</span>
+                        <span className="written-inherit-pill">
+                          {t("written.sec.field.nameInherited", "当前沿用身份名「{name}」", {
+                            name: matchedIdentity.name,
+                          })}
+                        </span>
                       ) : (
                         <>
-                          <span className="written-inherit-pill is-overridden">已自定义秘书名</span>
+                          <span className="written-inherit-pill is-overridden">
+                            {t("written.sec.field.nameOverridden", "已自定义秘书名")}
+                          </span>
                           <button
                             type="button"
                             className="written-inherit-reset"
                             onClick={() => setName("")}
                           >
-                            恢复默认（{matchedIdentity.name}）
+                            {t("written.sec.field.nameReset", "恢复默认（{name}）", { name: matchedIdentity.name })}
                           </button>
                         </>
                       )
                     ) : (
-                      <span className="written-inherit-muted">选定身份后留空即可沿用身份名</span>
+                      <span className="written-inherit-muted">
+                        {t("written.sec.field.nameInheritedEmpty", "选定身份后留空即可沿用身份名")}
+                      </span>
                     )}
                   </div>
                 </Field>
 
-                <Field label="一句话人设简介（选填）" htmlFor="sec-create-bio">
+                <Field label={t("written.sec.field.bio", "一句话人设简介（选填）")} htmlFor="sec-create-bio">
                   <input
                     id="sec-create-bio"
                     className="sp-input"
@@ -645,25 +730,29 @@ export function SecretaryCreatePane({
                   onToggle={setAdvancedOpen}
                   summary={advancedSummary}
                 >
-                  <Field label="秘书 ID（选填）" htmlFor="sec-create-id">
-                    <input
-                      id="sec-create-id"
-                      className="sp-input sp-input--mono"
-                      value={customId}
-                      placeholder="留空自动生成，如 dev-sec"
-                      onChange={(e) => setCustomId(e.target.value)}
-                    />
-                  </Field>
+                  <ResourceIdField
+                    id="sec-create-id"
+                    label={t("written.sec.field.id", "秘书 ID（选填）")}
+                    value={customId}
+                    onChange={setCustomId}
+                    sourceName={name}
+                    fallbackPrefix="secretary"
+                    existingIds={existingSecretaryIds}
+                    required={false}
+                    disabled={saving}
+                    placeholder={t("written.sec.field.idPh", "留空自动生成，如 dev-sec")}
+                    hint={t("written.sec.field.idHint", "仅小写字母、数字与连字符 -，留空或随名称自动生成。")}
+                  />
 
                   <AvatarPickerField
-                    label="秘书头像"
+                    label={t("written.sec.field.avatar", "秘书头像")}
                     hint={t("written.memberModal.fieldAvatarHint", "未覆写时直接沿用所选身份头像；支持本地上传（超 512KB 自动压缩，上限 20MB）或 https:// 链接。")}
                     value={avatar}
                     inheritedSrc={matchedIdentity?.avatar ?? ""}
-                    inheritedLabel="沿用身份头像"
-                    overriddenLabel="已自定义头像"
-                    resetLabel="恢复默认"
-                    fallbackName={previewName === "新建秘书" ? "秘书" : previewName}
+                    inheritedLabel={t("written.sec.field.avatarInherited", "沿用身份头像")}
+                    overriddenLabel={t("written.sec.field.avatarOverridden", "已自定义头像")}
+                    resetLabel={t("written.action.resetDefault", "恢复默认")}
+                    fallbackName={previewName === fallbackPreviewName ? t("written.sec.cardBasic.title", "秘书") : previewName}
                     tone="gold"
                     onChange={setAvatar}
                     onBusyChange={setAvatarBusy}
@@ -696,6 +785,7 @@ export function SecretaryCreatePane({
                     scope="secretary"
                     maxWaitHours={fallbackMaxWaitHours}
                     mode={fallbackMode}
+                    maxWaitError={maxWaitError}
                     onMaxWaitHoursChange={setFallbackMaxWaitHours}
                     onModeChange={setFallbackMode}
                   />
@@ -709,7 +799,7 @@ export function SecretaryCreatePane({
                         setEnabled(e.target.checked);
                       }}
                     />
-                    <span>启用该秘书（停用会立即关闭会话并保留历史与项目组绑定）</span>
+                    <span>{t("written.sec.field.enabledToggle", "启用该秘书（停用会立即关闭会话并保留历史与项目组绑定）")}</span>
                   </label>
 
                   <label className="written-sec-checkbox">
@@ -718,16 +808,14 @@ export function SecretaryCreatePane({
                       checked={autoEscalateIdle}
                       onChange={(e) => setAutoEscalateIdle(e.target.checked)}
                     />
-                    <span>自动处理所负责项目组的超时空闲提醒</span>
+                    <span>{t("written.sec.field.autoEscalateToggle", "自动处理所负责项目组的超时空闲提醒")}</span>
                   </label>
 
                   <label className="written-sec-checkbox">
                     <input type="checkbox" checked={autoStart} onChange={(e) => setAutoStart(e.target.checked)} />
-                    <span>随应用启动自动拉起并续接原会话（仅就绪至空闲态，不耗模型额度）</span>
+                    <span>{t("written.sec.field.autoStartToggle", "随应用启动自动拉起并续接原会话（仅就绪至空闲态，不耗模型额度）")}</span>
                   </label>
                 </AdvancedConfigDisclosure>
-
-                <ErrorNotice message={error} seq={errorSeq} />
               </ConfigSectionCard>
             </div>
           </form>

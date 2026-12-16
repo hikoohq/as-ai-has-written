@@ -224,12 +224,9 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
   const [editMode, setEditMode] = useState(false);
   const [editDraft, setEditDraft] = useState("");
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [saveConflict, setSaveConflict] = useState(false);
 
   const [pendingTrash, setPendingTrash] = useState<PendingTrashState | null>(null);
   const [trashing, setTrashing] = useState(false);
-  const [skippedNotice, setSkippedNotice] = useState<WorkspaceFilesTrashResponse["skipped"] | null>(null);
   const [pendingDiscard, setPendingDiscard] = useState<PendingDiscardState | null>(null);
 
   const listSeqRef = useRef(0);
@@ -239,6 +236,26 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
   const staleFromSignalRef = useRef(false);
   const selfMutateUntilRef = useRef(0);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const rootDataRef = useRef(rootData);
+  rootDataRef.current = rootData;
+  const activePathRef = useRef(activePath);
+  activePathRef.current = activePath;
+  const workspaceIdRef = useRef(workspaceId);
+  workspaceIdRef.current = workspaceId;
+  const conflictToastIdRef = useRef<string | null>(null);
+  const dismissConflictToast = useCallback(() => {
+    if (conflictToastIdRef.current) {
+      toast.dismiss(conflictToastIdRef.current);
+      conflictToastIdRef.current = null;
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    dismissConflictToast();
+    return () => {
+      dismissConflictToast();
+    };
+  }, [workspaceId, activePath, dismissConflictToast]);
 
   const editorDirty = Boolean(
     editMode &&
@@ -288,8 +305,17 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
       } catch (err) {
         if (isRoot && seq !== listSeqRef.current) return null;
         const msg = formatFileError(err);
-        if (isRoot) setRootError(msg);
-        else onStatus?.(msg, true);
+        if (isRoot) {
+          if (rootDataRef.current) {
+            onStatus?.(msg, true);
+            toast.push({ tone: "error", text: msg });
+          } else {
+            setRootError(msg);
+          }
+        } else {
+          onStatus?.(msg, true);
+          toast.push({ tone: "error", text: msg });
+        }
         return null;
       } finally {
         if (isRoot) {
@@ -304,7 +330,7 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
         }
       }
     },
-    [bridge, onStatus],
+    [bridge, onStatus, toast],
   );
 
   const reloadAll = useCallback(
@@ -315,8 +341,8 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
         !nextOnlyChanged && opts?.keepExpanded !== false
           ? Object.keys(expandedDirs).filter((k) => expandedDirs[k])
           : [];
-      setDirEntries({});
-      await loadDirectory(workspaceId, "", { showHidden: nextShowHidden, onlyChanged: nextOnlyChanged });
+      const rootRes = await loadDirectory(workspaceId, "", { showHidden: nextShowHidden, onlyChanged: nextOnlyChanged });
+      if (!rootRes) return;
       if (expandedToReload.length > 0) {
         await Promise.all(
           expandedToReload.map((dir) =>
@@ -346,10 +372,7 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
     setFileError(null);
     setEditMode(false);
     setEditDraft("");
-    setSaveError(null);
-    setSaveConflict(false);
     setPendingTrash(null);
-    setSkippedNotice(null);
     setPendingDiscard(null);
   }, [workspaceId]);
 
@@ -389,8 +412,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
         setFileError(null);
         setEditMode(false);
         setEditDraft("");
-        setSaveError(null);
-        setSaveConflict(false);
         return;
       }
       if (!bridge) return;
@@ -399,8 +420,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
       setActiveDeleted(false);
       setFileLoading(true);
       setFileError(null);
-      setSaveError(null);
-      setSaveConflict(false);
       setEditMode(false);
       try {
         const res = await bridge.invoke<WorkspaceFileReadResponse>("workspaceFiles.read", {
@@ -433,6 +452,9 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
     [editorDirty, fileData],
   );
 
+  const guardEditorThenRef = useRef(guardEditorThen);
+  guardEditorThenRef.current = guardEditorThen;
+
   useEffect(() => {
     if (!dirtyGuardRef) return;
     dirtyGuardRef.current = guardEditorThen;
@@ -444,8 +466,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
   const handleSave = useCallback(async () => {
     if (!bridge || !fileData || !fileData.editable || !fileData.etag || saving || !editorDirty) return;
     setSaving(true);
-    setSaveError(null);
-    setSaveConflict(false);
     selfMutateUntilRef.current = Date.now() + 1500;
     try {
       const saved = await bridge.invoke<WorkspaceFileWriteResponse>("workspaceFiles.write", {
@@ -460,18 +480,42 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
           : prev,
       );
       const msg = t("written.files.saved", "已保存 {path}", { path: saved.relativePath });
+      dismissConflictToast();
       onStatus?.(msg, false);
       toast.push({ tone: "ok", text: msg, sound: "knock" });
       void reloadAll({ keepExpanded: true });
     } catch (err) {
       const msg = formatFileError(err);
-      setSaveError(msg);
-      if (getDetailCode(err) === "FILE_CONFLICT") setSaveConflict(true);
+      const isConflict = getDetailCode(err) === "FILE_CONFLICT";
+      const conflictWsId = workspaceId;
+      const targetPath = fileData.relativePath;
+      if (isConflict) dismissConflictToast();
+      const id = toast.push({
+        tone: "error",
+        text: msg,
+        ...(isConflict
+          ? {
+              durationMs: 6500,
+              action: {
+                label: t("written.files.reloadLatest", "刷新最新"),
+                onClick: () => {
+                  conflictToastIdRef.current = null;
+                  if (workspaceIdRef.current !== conflictWsId || activePathRef.current !== targetPath) return;
+                  guardEditorThenRef.current(() => {
+                    onStatus?.("", false);
+                    void openFile(targetPath);
+                  });
+                },
+              },
+            }
+          : {}),
+      });
+      if (isConflict && id) conflictToastIdRef.current = id;
       onStatus?.(msg, true);
     } finally {
       setSaving(false);
     }
-  }, [bridge, editDraft, editorDirty, fileData, onStatus, reloadAll, saving, toast, workspaceId]);
+  }, [bridge, dismissConflictToast, editDraft, editorDirty, fileData, onStatus, openFile, reloadAll, saving, toast, workspaceId]);
 
   useEffect(() => {
     if (!active || !editMode || !editorDirty) return;
@@ -518,7 +562,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
     if (!bridge || !pendingTrash || trashing) return;
     const { paths, dirtyConfirm } = pendingTrash;
     setTrashing(true);
-    setSkippedNotice(null);
     selfMutateUntilRef.current = Date.now() + 1500;
     try {
       const res = await bridge.invoke<WorkspaceFilesTrashResponse>("workspaceFiles.trash", {
@@ -534,8 +577,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
         setFileData(null);
         setEditMode(false);
         setEditDraft("");
-        setSaveError(null);
-        setSaveConflict(false);
       }
       if (res.trashed.length > 0) {
         const msg = t("written.files.trashDone", "已将 {count} 项移入系统废纸篓。", {
@@ -545,7 +586,17 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
         toast.push({ tone: "ok", text: msg, sound: "thud" });
       }
       if (res.skipped.length > 0) {
-        setSkippedNotice(res.skipped);
+        const summary = res.skipped
+          .slice(0, 3)
+          .map((s) => `${s.path}（${localizeSkipReason(s.reasonCode, s.code, s.reason)}）`)
+          .join("；");
+        const extra = res.skipped.length > 3 ? ` 等 ${res.skipped.length} 项` : "";
+        toast.push({
+          tone: "warn",
+          title: t("written.files.trashSkippedTitle", "部分条目已跳过"),
+          text: `${summary}${extra}`,
+          durationMs: 6500,
+        });
       }
       await reloadAll({ keepExpanded: true });
     } catch (err) {
@@ -777,8 +828,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
           setPendingDiscard(null);
           setEditDraft(fileData?.content ?? "");
           setEditMode(false);
-          setSaveError(null);
-          setSaveConflict(false);
           fn?.();
         }}
       />
@@ -876,8 +925,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
                   setActiveDeleted(false);
                   setFileData(null);
                   setEditMode(false);
-                  setSaveError(null);
-                  setSaveConflict(false);
                 })
               }
             >
@@ -944,8 +991,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
                       guardEditorThen(() => {
                         setEditDraft(fileData.content ?? "");
                         setEditMode(false);
-                        setSaveError(null);
-                        setSaveConflict(false);
                       });
                     } else {
                       setEditMode(false);
@@ -962,8 +1007,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
                     if (editMode) return;
                     setEditDraft(fileData.content ?? "");
                     setEditMode(true);
-                    setSaveError(null);
-                    setSaveConflict(false);
                   }}
                 >
                   {t("written.files.modeEdit", "编辑")}
@@ -989,8 +1032,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
                     disabled={saving}
                     onClick={() => {
                       setEditDraft(fileData.content ?? "");
-                      setSaveError(null);
-                      setSaveConflict(false);
                     }}
                   >
                     {t("written.files.discard", "放弃")}
@@ -999,29 +1040,6 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
               </>
             )}
           </div>
-
-          {saveError && (
-            <Notice
-              tone="error"
-              text={saveError}
-              actions={
-                saveConflict ? (
-                  <Button
-                    size="small"
-                    variant="quiet"
-                    onClick={() => {
-                      setSaveError(null);
-                      setSaveConflict(false);
-                      onStatus?.("", false);
-                      void openFile(activePath);
-                    }}
-                  >
-                    {t("written.files.reloadLatest", "刷新最新")}
-                  </Button>
-                ) : undefined
-              }
-            />
-          )}
         </div>
 
         <div className="written-files-reader-body paper-scroll-body">
@@ -1204,31 +1222,8 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
         )}
       </div>
 
-      {skippedNotice && skippedNotice.length > 0 && (
-        <div className="written-files-pad">
-          <Notice
-            tone="warn"
-            title={t("written.files.trashSkippedTitle", "部分条目已跳过")}
-            actions={
-              <Button size="small" variant="quiet" onClick={() => setSkippedNotice(null)}>
-                <Icon name="close" />
-              </Button>
-            }
-          >
-            <ul className="written-files-path-list">
-              {skippedNotice.map((s) => (
-                <li key={s.path}>
-                  <span className="sp-mono">{s.path}</span> ·{" "}
-                  {localizeSkipReason(s.reasonCode, s.code, s.reason)}
-                </li>
-              ))}
-            </ul>
-          </Notice>
-        </div>
-      )}
-
       <div ref={listRef} className="written-files-tree paper-scroll-body" role="tree">
-        {rootError ? (
+        {rootError && !rootData ? (
           <div className="written-files-pad">
             <Notice tone="error" title={t("written.files.loadFailed", "读取目录失败")} text={rootError} />
           </div>

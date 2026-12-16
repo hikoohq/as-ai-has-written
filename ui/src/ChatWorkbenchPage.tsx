@@ -144,7 +144,6 @@ export function ChatWorkbenchPage({
   const [renameTarget, setRenameTarget] = useState<RelayThreadSummary | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RelayThreadSummary | null>(null);
   const [deletingRelay, setDeletingRelay] = useState(false);
-  const [deleteRelayError, setDeleteRelayError] = useState<string | null>(null);
   const [archiveStopTarget, setArchiveStopTarget] = useState<{ key: string; name: string } | null>(null);
   const [archivingStopActive, setArchivingStopActive] = useState(false);
 
@@ -176,7 +175,6 @@ export function ChatWorkbenchPage({
     setAssignTarget(null);
     setRenameTarget(null);
     setDeleteTarget(null);
-    setDeleteRelayError(null);
     setArchiveStopTarget(null);
   }, [sectionEpoch]);
 
@@ -227,7 +225,9 @@ export function ChatWorkbenchPage({
       try {
         await work();
       } catch (err) {
-        onStatus(formatVortexError(err), true);
+        const msg = formatVortexError(err);
+        onStatus(msg, true);
+        toast.push({ tone: "error", text: msg });
       } finally {
         setBusyKeys((prev) => {
           if (!prev.has(key)) return prev;
@@ -237,7 +237,7 @@ export function ChatWorkbenchPage({
         });
       }
     },
-    [onStatus],
+    [onStatus, toast],
   );
 
   const openWorkspace = useCallback(
@@ -479,18 +479,21 @@ export function ChatWorkbenchPage({
           const firstName = first.memberName?.trim() || first.memberId;
           const firstReason = first.message?.trim() || "停用未能完成";
           const more = res.failed.length > 1 ? ` 等 ${res.failed.length} 人` : "";
-          onStatus(
-            `部分成员未能停用（${firstName}：${firstReason}${more}）。请打开对应成员面板查看状态后单独重试。`,
-            true,
-          );
+          const msg = `部分成员未能停用（${firstName}：${firstReason}${more}）。请打开对应成员面板查看状态后单独重试。`;
+          onStatus(msg, true);
+          toast.push({ tone: "error", text: msg, durationMs: 6000 });
         } else if (res.stopped.length > 0) {
-          onStatus(`已停用「${group.name}」全部 ${res.stopped.length} 位在线成员以省额度。`);
+          const msg = `已停用「${group.name}」全部 ${res.stopped.length} 位在线成员以省额度。`;
+          onStatus(msg);
+          toast.push({ tone: "ok", text: msg, sound: "knock" });
         } else {
-          onStatus(`「${group.name}」当前没有在线成员。`);
+          const msg = `「${group.name}」当前没有在线成员。`;
+          onStatus(msg);
+          toast.push({ tone: "info", text: msg });
         }
       });
     },
-    [bridge, runKeyAction, onRefreshCatalog, onStatus],
+    [bridge, runKeyAction, onRefreshCatalog, onStatus, toast],
   );
 
   const handleGroupAssignTask = useCallback(
@@ -609,7 +612,6 @@ export function ChatWorkbenchPage({
   const handleRelayDeleteConfirm = useCallback(async () => {
     if (!bridge || !deleteTarget || deletingRelay) return;
     setDeletingRelay(true);
-    setDeleteRelayError(null);
     try {
       await bridge.invoke("relay.delete", {
         workspaceId: deleteTarget.workspaceId,
@@ -621,18 +623,29 @@ export function ChatWorkbenchPage({
       }
       const deletedTitle = deleteTarget.title;
       setDeleteTarget(null);
-      setDeleteRelayError(null);
       await onRefreshCatalog();
       onStatus(t("written.relay.delete.successTitle", "已删除接力线程「{title}」。", { title: deletedTitle }));
     } catch (err) {
       const msg = formatWrittenError(err);
-      setDeleteRelayError(msg);
+      const wsId = deleteTarget.workspaceId;
+      toast.push({
+        tone: "error",
+        text: msg,
+        durationMs: 6500,
+        action: {
+          label: t("written.relay.subagent.viewInLibrary", "前往友AI之馆查看"),
+          onClick: () => {
+            setDeleteTarget(null);
+            onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, tab: "branches" });
+          },
+        },
+      });
       onStatus(msg, true);
       await onRefreshCatalog().catch(() => undefined);
     } finally {
       setDeletingRelay(false);
     }
-  }, [bridge, deleteTarget, deletingRelay, selectedId, onSelectId, onRefreshCatalog, onStatus, onSessionDeleted]);
+  }, [bridge, deleteTarget, deletingRelay, selectedId, onSelectId, onRefreshCatalog, onStatus, onSessionDeleted, onNavigateSection, toast]);
 
   const detailVisible = tier !== "mobile" || mobileView === "detail";
   useLayoutEffect(() => {
@@ -711,7 +724,6 @@ export function ChatWorkbenchPage({
             onRelayStop={handleRelayStop}
             onRelayRename={(thread) => setRenameTarget(thread)}
             onRelayDelete={(thread) => {
-              setDeleteRelayError(null);
               setDeleteTarget(thread);
             }}
           />
@@ -890,36 +902,13 @@ export function ChatWorkbenchPage({
         open={Boolean(deleteTarget)}
         title={t("written.relay.delete.dialogTitle", "删除接力线程")}
         text={
-          deleteTarget ? (
-            <>
-              <span>
-                {t(
-                  "written.relay.delete.confirmText",
-                  "将移除「{title}」在工作区 .hikoo/relay/ 下的对话账本（不会改动原 Git 仓库）；历史残余工作树将自动安全清理。",
-                  { title: deleteTarget.title },
-                )}
-              </span>
-              {deleteRelayError && (
-                <span className="relay-delete-error sp-selectable" role="alert">
-                  {deleteRelayError}
-                  <button
-                    type="button"
-                    className="relay-delete-library-link"
-                    onClick={() => {
-                      const wsId = deleteTarget.workspaceId;
-                      setDeleteTarget(null);
-                      setDeleteRelayError(null);
-                      onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, tab: "branches" });
-                    }}
-                  >
-                    {t("written.relay.subagent.viewInLibrary", "前往友AI之馆查看")}
-                  </button>
-                </span>
-              )}
-            </>
-          ) : (
-            ""
-          )
+          deleteTarget
+            ? t(
+                "written.relay.delete.confirmText",
+                "将移除「{title}」在工作区 .hikoo/relay/ 下的对话账本（不会改动原 Git 仓库）；历史残余工作树将自动安全清理。",
+                { title: deleteTarget.title },
+              )
+            : ""
         }
         confirmLabel={
           deletingRelay
@@ -932,7 +921,6 @@ export function ChatWorkbenchPage({
         onCancel={() => {
           if (!deletingRelay) {
             setDeleteTarget(null);
-            setDeleteRelayError(null);
           }
         }}
         onConfirm={() => void handleRelayDeleteConfirm()}

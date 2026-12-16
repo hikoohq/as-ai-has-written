@@ -1,5 +1,7 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { i18n } from "@hikoo-core/ai-weaver-ui";
+import { t as trWritten } from "./i18n.js";
 import { findActiveMentionTrigger, replaceMentionTrigger, stripMentionTrigger } from "./mention-trigger.js";
 import {
   authorSnapshotEngineTag,
@@ -98,7 +100,57 @@ describe("formatWrittenError (#B8)", () => {
     assert.match(formatWrittenError(new Error("Workspace already contains a project group.")), /已绑定其他项目组/);
     assert.match(formatWrittenError("VortexError: Workspace registration does not match."), /登记记录不一致/);
     assert.equal(formatWrittenError("VortexError: Workspace registration does not match.").includes("Workspace registration"), false);
-    assert.match(formatWrittenError(new Error("Invalid resource ID.")), /标识格式不合法/);
+  });
+
+  it("localizes resource ID rules and reserved member names in both locales", () => {
+    const resourceErrors = [
+      new Error("Invalid resource ID."),
+      new Error("Invalid resource ID: foo_bar"),
+      { code: "INVALID_ARGUMENT", details: { issues: [{ path: ["memberId"], message: "Invalid Hikoo resource ID." }] } },
+      { code: "INVALID_ARGUMENT", message: "Invalid local adapter ID." },
+    ];
+    const reservedError = { code: "INVALID_ARGUMENT", message: "Member IDs user, system and secretary are reserved." };
+    const previousLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      for (const error of resourceErrors) {
+        const message = formatWrittenError(error);
+        assert.match(message, /小写字母、数字和连字符.*1–64.*系统保留名/);
+        assert.doesNotMatch(message, /下划线|foo_bar|Invalid .* ID/i);
+      }
+      const reservedZh = formatWrittenError(reservedError);
+      assert.match(reservedZh, /成员 ID.*保留名.*user、system、secretary/);
+      assert.doesNotMatch(reservedZh, /下划线/);
+
+      i18n.set("en");
+      for (const error of resourceErrors) {
+        const message = formatWrittenError(error);
+        assert.match(message, /1–64 lowercase letters, digits, or hyphens.*no underscores or reserved names/i);
+        assert.doesNotMatch(message, /[\u4e00-\u9fff]|foo_bar/);
+      }
+      const reservedEn = formatWrittenError(reservedError);
+      assert.match(reservedEn, /Member ID.*reserved names.*user, system, secretary/i);
+      assert.doesNotMatch(reservedEn, /[\u4e00-\u9fff]/);
+
+      for (const [key, fallback] of [
+        ["written.groups.err.nameRequired", "请填写项目组名称。"],
+        ["written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"],
+        ["written.groups.field.workspaceSelect", "所属工作区"],
+        ["written.groups.source.blank", "空白新建"],
+        ["written.sec.err.nameRequired", "请先选择身份或填写秘书名称。"],
+        ["written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。"],
+        ["written.sec.field.name", "秘书名称"],
+      ] as const) {
+        const enText = trWritten(key, fallback);
+        assert.ok(enText.length > 0 && enText !== fallback);
+        assert.doesNotMatch(enText, /[\u4e00-\u9fff]/);
+      }
+      i18n.set("zh-CN");
+      assert.equal(trWritten("written.groups.err.nameRequired", ""), "请填写项目组名称。");
+      assert.equal(trWritten("written.sec.err.nameRequired", ""), "请先选择身份或填写秘书名称。");
+    } finally {
+      i18n.set(previousLocale);
+    }
   });
 });
 

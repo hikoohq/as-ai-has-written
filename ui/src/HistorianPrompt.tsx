@@ -3,7 +3,6 @@ import {
   Button,
   Field,
   LightDialog,
-  Notice,
   formatVortexError,
   usePaperToast,
   useUiBridge,
@@ -55,7 +54,6 @@ export function useHistorianClosePrompt(
   const [request, setRequest] = useState<HistorianPromptRequest | null>(null);
   const [note, setNote] = useState("");
   const [running, setRunning] = useState(false);
-  const [errorText, setErrorText] = useState<string | null>(null);
 
   const navigateHistorian = useCallback(
     (payload: MainSectionNavPayload) => {
@@ -74,7 +72,6 @@ export function useHistorianClosePrompt(
       const cfg = await fetchHistorianClosePromptConfig(bridge, workspaceId, historianMode);
       if (cfg) {
         setNote("");
-        setErrorText(null);
         setRequest({ workspaceId, groupName, reason, config: cfg });
       }
     },
@@ -91,7 +88,6 @@ export function useHistorianClosePrompt(
   const handleConfirm = useCallback(async () => {
     if (!bridge || !request || running || missingIdentity) return;
     setRunning(true);
-    setErrorText(null);
     try {
       const started = await bridge.invoke<HistorianRunStart>("groups.historian.run", {
         workspaceId: request.workspaceId,
@@ -124,7 +120,7 @@ export function useHistorianClosePrompt(
       setRequest(null);
     } catch (err) {
       const msg = formatVortexError(err);
-      setErrorText(msg);
+      toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setRunning(false);
@@ -201,8 +197,6 @@ export function useHistorianClosePrompt(
               </Button>
             </div>
           )}
-
-          {errorText && <Notice tone="error" text={errorText} />}
 
           <Field label={t("written.historian.promptNote", "归档重点补充（可选）")} htmlFor={noteId}>
             <textarea

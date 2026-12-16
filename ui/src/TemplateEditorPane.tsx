@@ -11,10 +11,12 @@ import {
   deepEqualSlice,
   DetailBar,
   Field,
+  focusFormField,
   MarketCategoryList,
   Notice,
   SaveBoundaryPill,
   Select,
+  usePaperToast,
   useSectionCardState,
   UserTagEditor,
   useUiLocale,
@@ -23,7 +25,7 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AvatarPickerField } from "./AvatarPickerField.js";
 import { t } from "./i18n.js";
-import { ErrorNotice, formatWrittenError as formatVortexError } from "./written-errors.js";
+import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import {
   decodeIdentityRef,
   encodeIdentityRef,
@@ -281,23 +283,17 @@ export function TemplateEditorPane({
   const [subTab, setSubTab] = useState<TemplateSubTab>("basic");
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [savingCard, setSavingCard] = useState<TemplateCardKey | "create" | null>(null);
-  const [cardError, setCardError] = useState<Record<TemplateCardKey | "create", string>>({
-    basic: "",
-    members: "",
-    collab: "",
-    create: "",
-  });
-  const [errorScroll, setErrorScroll] = useState<{ key: TemplateCardKey | "create"; seq: number }>({ key: "create", seq: 0 });
-  const reportCardError = useCallback((key: TemplateCardKey | "create", msg: string) => {
-    setCardError((prev) => ({ ...prev, [key]: msg }));
-    setErrorScroll((prev) => ({ key, seq: prev.seq + 1 }));
-  }, []);
-  const errSeqFor = (key: TemplateCardKey | "create") => (errorScroll.key === key ? errorScroll.seq : 0);
-  const [cardSaved, setCardSaved] = useState<Record<TemplateCardKey, string>>({
-    basic: "",
-    members: "",
-    collab: "",
-  });
+  const [nameSubmitAttempted, setNameSubmitAttempted] = useState(false);
+  const toast = usePaperToast();
+  const reportCardError = useCallback((_key: TemplateCardKey | "create", msg: string, fieldId?: string) => {
+    if (!msg) return;
+    toast.push({ tone: "error", text: msg });
+    if (fieldId) {
+      if (!focusFormField(fieldId)) {
+        window.setTimeout(() => focusFormField(fieldId), 0);
+      }
+    }
+  }, [toast]);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const savingRef = useRef(false);
   savingRef.current = savingCard !== null;
@@ -305,18 +301,14 @@ export function TemplateEditorPane({
   onCancelNewRef.current = onCancelNew;
   const genRef = useRef(0);
 
-  const clearCardNotice = useCallback((card: TemplateCardKey) => {
-    setCardError((prev) => (prev[card] ? { ...prev, [card]: "" } : prev));
-    setCardSaved((prev) => (prev[card] ? { ...prev, [card]: "" } : prev));
-  }, []);
+  const clearCardNotice = useCallback((_card: TemplateCardKey) => {}, []);
 
   useEffect(() => {
     genRef.current += 1;
     setSubTab("basic");
     setAvatarBusy(false);
     setSavingCard(null);
-    setCardError({ basic: "", members: "", collab: "", create: "" });
-    setCardSaved({ basic: "", members: "", collab: "" });
+    setNameSubmitAttempted(false);
     if (isNew) {
       setUserTags([]);
       nameInputRef.current?.focus({ preventScroll: true });
@@ -480,7 +472,8 @@ export function TemplateEditorPane({
     if (!latest || savingCard || avatarBusy) return;
     const trimmedName = basicCard.draft.name.trim();
     if (!trimmedName) {
-      reportCardError("basic", "请填写模板名称。");
+      setNameSubmitAttempted(true);
+      reportCardError("basic", "请填写模板名称。", "tpl-edit-name");
       return;
     }
     const trimmedAvatar = basicCard.draft.avatar.trim();
@@ -515,7 +508,8 @@ export function TemplateEditorPane({
       };
       basicCard.setDraft((cur) => (deepEqualSlice(cur, submittedDraft) ? savedSlice : cur));
       basicCard.commit(savedSlice, submittedKey);
-      setCardSaved((prev) => ({ ...prev, basic: t("written.templates.savedBasic", "已保存模板蓝图基础配置。") }));
+      setNameSubmitAttempted(false);
+      toast.push({ tone: "ok", text: t("written.templates.savedBasic", "已保存模板蓝图基础配置。"), sound: "knock" });
     } catch (err) {
       if (reqId !== genRef.current) return;
       reportCardError("basic", formatVortexError(err));
@@ -554,7 +548,7 @@ export function TemplateEditorPane({
           : cur,
       );
       membersCard.commit(savedDrafts, submittedKey);
-      setCardSaved((prev) => ({ ...prev, members: t("written.templates.savedMembers", "已保存模板默认成员席位。") }));
+      toast.push({ tone: "ok", text: t("written.templates.savedMembers", "已保存模板默认成员席位。"), sound: "knock" });
     } catch (err) {
       if (reqId !== genRef.current) return;
       reportCardError("members", formatVortexError(err));
@@ -572,6 +566,7 @@ export function TemplateEditorPane({
       reportCardError(
         "collab",
         t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。"),
+        "tpl-fallback-hours",
       );
       return;
     }
@@ -603,7 +598,7 @@ export function TemplateEditorPane({
       };
       collabCard.setDraft((cur) => (deepEqualSlice(cur, submittedDraft) ? savedSlice : cur));
       collabCard.commit(savedSlice, submittedKey);
-      setCardSaved((prev) => ({ ...prev, collab: t("written.templates.savedCollab", "已保存模板共享工具与默认组规矩。") }));
+      toast.push({ tone: "ok", text: t("written.templates.savedCollab", "已保存模板共享工具与默认组规矩。"), sound: "knock" });
     } catch (err) {
       if (reqId !== genRef.current) return;
       reportCardError("collab", formatVortexError(err));
@@ -614,10 +609,10 @@ export function TemplateEditorPane({
 
   const handleCreateSubmit = async () => {
     if (savingCard || avatarBusy) return;
-    setCardError((prev) => ({ ...prev, create: "" }));
+    setNameSubmitAttempted(true);
     const trimmedName = basicCard.draft.name.trim();
     if (!trimmedName) {
-      reportCardError("create", "请填写模板名称。");
+      reportCardError("create", "请填写模板名称。", "tpl-edit-name");
       return;
     }
     const parsedMembers = parseMembersSlice(membersCard.draft);
@@ -630,6 +625,7 @@ export function TemplateEditorPane({
       reportCardError(
         "create",
         t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。"),
+        "tpl-fallback-hours",
       );
       return;
     }
@@ -699,11 +695,18 @@ export function TemplateEditorPane({
       }
     >
       <div className="sp-form-row">
-        <Field label={t("written.templates.field.name", "模板名称")} required htmlFor="tpl-edit-name">
+        <Field
+          label={t("written.templates.field.name", "模板名称")}
+          required
+          htmlFor="tpl-edit-name"
+          reserveMessageSlot
+          error={nameSubmitAttempted && !basicCard.draft.name.trim() ? "请填写模板名称。" : undefined}
+        >
           <input
             ref={nameInputRef}
             id="tpl-edit-name"
             className="sp-input"
+            aria-invalid={nameSubmitAttempted && !basicCard.draft.name.trim() ? "true" : undefined}
             value={basicCard.draft.name}
             placeholder={t("written.templates.field.namePh", "例如：多线研发标准团队")}
             onChange={(e) => {
@@ -712,7 +715,7 @@ export function TemplateEditorPane({
             }}
           />
         </Field>
-        <Field label={t("written.templates.field.lead", "默认负责人")} required htmlFor="tpl-edit-lead">
+        <Field label={t("written.templates.field.lead", "默认负责人")} required htmlFor="tpl-edit-lead" reserveMessageSlot>
           <Select
             id="tpl-edit-lead"
             options={memberOptions}
@@ -744,7 +747,6 @@ export function TemplateEditorPane({
         tone="ink"
         onChange={(nextAvatar) => {
           clearCardNotice("basic");
-          if (isNew) setCardError((prev) => (prev.create ? { ...prev, create: "" } : prev));
           basicCard.patchDraft({ avatar: nextAvatar });
         }}
         onBusyChange={setAvatarBusy}
@@ -757,8 +759,6 @@ export function TemplateEditorPane({
           onChange={setUserTags}
         />
       )}
-      {!isNew && <ErrorNotice message={cardError.basic} seq={errSeqFor("basic")} />}
-      {!isNew && cardSaved.basic && <Notice tone="ok" text={cardSaved.basic} />}
     </ConfigSectionCard>
   );
 
@@ -827,14 +827,8 @@ export function TemplateEditorPane({
           />
         ) : undefined
       }
-      footerNotice={
-        <>
-          {!isNew && <ErrorNotice message={cardError.members} seq={errSeqFor("members")} />}
-          {!isNew && cardSaved.members && <Notice tone="ok" text={cardSaved.members} />}
-        </>
-      }
       createDraft={() =>
-        makeMemberDraft({ id: `role-${membersCard.draft.length + 1}`, name: "", role: "" }, defaultIdentityRef, identities)
+        makeMemberDraft({ id: "", name: "", role: "" }, defaultIdentityRef, identities)
       }
       onCommitAdd={(draft) => {
         clearCardNotice("members");
@@ -892,6 +886,14 @@ export function TemplateEditorPane({
         idPrefix="tpl"
         maxWaitHours={collabCard.draft.fallbackMaxWaitHours}
         mode={collabCard.draft.fallbackMode}
+        maxWaitError={
+          !parseGroupFallbackInput(collabCard.draft.fallbackMaxWaitHours, collabCard.draft.fallbackMode).ok
+            ? t(
+                "written.fallback.err.maxWaitHours",
+                "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
+              )
+            : undefined
+        }
         onMaxWaitHoursChange={(fallbackMaxWaitHours) => {
           clearCardNotice("collab");
           collabCard.patchDraft({ fallbackMaxWaitHours });
@@ -948,8 +950,6 @@ export function TemplateEditorPane({
           }}
         />
       </div>
-      {!isNew && <ErrorNotice message={cardError.collab} seq={errSeqFor("collab")} />}
-      {!isNew && cardSaved.collab && <Notice tone="ok" text={cardSaved.collab} />}
     </ConfigSectionCard>
   );
 
@@ -1043,6 +1043,7 @@ export function TemplateEditorPane({
           {isNew ? (
             <form
               className="sp-form"
+              noValidate
               onSubmit={(e) => {
                 e.preventDefault();
                 void handleCreateSubmit();
@@ -1051,7 +1052,6 @@ export function TemplateEditorPane({
               {basicSection}
               {membersSection}
               {collabSection}
-              <ErrorNotice message={cardError.create} seq={errSeqFor("create")} />
               <div className="sp-form-actions written-sticky-actions">
                 <CardSaveBar
                   mode="create"

@@ -8,6 +8,7 @@ import {
   Notice,
   PaperSegmented,
   StatusBadge,
+  usePaperToast,
   useUiBridge,
   useUiLocale,
   type StatusTone,
@@ -184,12 +185,15 @@ export function GroupUsageDrawer({
 }: GroupUsageDrawerProps) {
   const locale = useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const [range, setRange] = useState<GroupUsageRange>("all");
   const [data, setData] = useState<GroupUsageResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const reqSeqRef = useRef(0);
+  const dataRef = useRef<GroupUsageResponse | null>(null);
+  dataRef.current = data;
 
   const rangeOptions = useMemo<ReadonlyArray<{ value: GroupUsageRange; label: string }>>(
     () => [
@@ -225,13 +229,20 @@ export function GroupUsageDrawer({
       } catch (err) {
         if (seq !== reqSeqRef.current) return;
         const msg = formatWrittenError(err);
-        setError(msg);
+        const hasVisibleData = Boolean(
+          dataRef.current && dataRef.current.workspaceId === workspaceId && dataRef.current.range === targetRange,
+        );
+        if (hasVisibleData) {
+          toast.push({ tone: "error", text: msg });
+        } else {
+          setError(msg);
+        }
         onStatus?.(msg, true);
       } finally {
         if (seq === reqSeqRef.current) setLoading(false);
       }
     },
-    [bridge, workspaceId, onSummaryLoaded, onStatus],
+    [bridge, workspaceId, onSummaryLoaded, onStatus, toast],
   );
 
   useEffect(() => {
@@ -348,7 +359,7 @@ export function GroupUsageDrawer({
           </div>
         </div>
 
-        {error && <Notice tone="error" title={t("written.usage.loadFailed", "加载本组 Token 统计失败")} text={error} />}
+        {error && !scopedData && <Notice tone="error" title={t("written.usage.loadFailed", "加载本组 Token 统计失败")} text={error} />}
 
         {scopedData && (scopedData.dataMode === "local-only" || !scopedData.gatewayAvailable) && (
           <Notice

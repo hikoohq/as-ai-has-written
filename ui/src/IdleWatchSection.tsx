@@ -26,6 +26,10 @@ export interface IdleWatchSectionProps {
   laneRepeatMinutes: string;
   lanes: IdleWatchLaneDraft[];
   members: IdleWatchMemberItem[];
+  leadMinutesError?: string;
+  escalateMinutesError?: string;
+  laneRepeatError?: string;
+  laneNameErrors?: ReadonlyMap<string, string>;
   onEnabledChange: (enabled: boolean) => void;
   onModeChange: (mode: IdleWatchMode) => void;
   onLeadMinutesChange: (val: string) => void;
@@ -59,6 +63,10 @@ export function IdleWatchSection({
   laneRepeatMinutes,
   lanes,
   members,
+  leadMinutesError,
+  escalateMinutesError,
+  laneRepeatError,
+  laneNameErrors,
   onEnabledChange,
   onModeChange,
   onLeadMinutesChange,
@@ -214,7 +222,12 @@ export function IdleWatchSection({
             </p>
 
             <div className="iw-thresholds">
-              <Field label="提醒负责人（分钟）" htmlFor="grp-idle-min">
+              <Field
+                label="提醒负责人（分钟）"
+                htmlFor="grp-idle-min"
+                reserveMessageSlot
+                error={leadMinutesError}
+              >
                 <input
                   id="grp-idle-min"
                   type="number"
@@ -222,12 +235,18 @@ export function IdleWatchSection({
                   max={1440}
                   disabled={!enabled}
                   tabIndex={enabled ? 0 : -1}
+                  aria-invalid={leadMinutesError ? "true" : undefined}
                   className="sp-input iw-num-input"
                   value={leadMinutes}
                   onChange={(e) => onLeadMinutesChange(e.target.value)}
                 />
               </Field>
-              <Field label="全队超时转交秘书/您（分钟）" htmlFor="grp-esc-min">
+              <Field
+                label="全队超时转交秘书/您（分钟）"
+                htmlFor="grp-esc-min"
+                reserveMessageSlot
+                error={escalateMinutesError}
+              >
                 <input
                   id="grp-esc-min"
                   type="number"
@@ -235,6 +254,7 @@ export function IdleWatchSection({
                   max={1440}
                   disabled={!enabled}
                   tabIndex={enabled ? 0 : -1}
+                  aria-invalid={escalateMinutesError ? "true" : undefined}
                   className="sp-input iw-num-input"
                   value={escalateMinutes}
                   onChange={(e) => onEscalateMinutesChange(e.target.value)}
@@ -248,6 +268,8 @@ export function IdleWatchSection({
                   <Field
                     label={t("written.groups.field.laneRepeat", "角色组复提醒间隔（分钟）")}
                     htmlFor="grp-lane-repeat-min"
+                    reserveMessageSlot
+                    error={laneRepeatError}
                     hint={t(
                       "written.groups.field.laneRepeatHint",
                       "某角色组首报后仍无进展时的周期复告间隔；留空默认复用首报间隔，填 0 关闭复提醒。",
@@ -260,6 +282,7 @@ export function IdleWatchSection({
                       max={1440}
                       disabled={!lanesOpen}
                       tabIndex={lanesOpen ? 0 : -1}
+                      aria-invalid={laneRepeatError ? "true" : undefined}
                       className="sp-input iw-num-input"
                       placeholder={t("written.groups.field.laneRepeatPh", "留空默认同首报（{min}），0 关闭", {
                         min: leadMinutes.trim() || "2",
@@ -292,6 +315,7 @@ export function IdleWatchSection({
                     <div className="iw-lane-list">
                       {lanes.map((lane) => {
                         const pickerOpen = pickerLaneKey === lane.key;
+                        const laneErr = laneNameErrors?.get(lane.key);
                         const activeCount = lane.memberIds.filter((mid) => {
                           const item = memberById.get(mid);
                           return Boolean(item && !item.disabled);
@@ -301,6 +325,7 @@ export function IdleWatchSection({
                           <div key={lane.key} className="iw-lane-card">
                             <div className="iw-lane-top">
                               <input
+                                id={`grp-idle-lane-${lane.key}`}
                                 ref={(el) => {
                                   if (el) nameInputsRef.current.set(lane.key, el);
                                   else nameInputsRef.current.delete(lane.key);
@@ -308,6 +333,7 @@ export function IdleWatchSection({
                                 className="iw-lane-name"
                                 maxLength={60}
                                 tabIndex={lanesOpen ? 0 : -1}
+                                aria-invalid={laneErr ? "true" : undefined}
                                 value={lane.name}
                                 placeholder="例如：线 1 · 主应用研发"
                                 aria-label="角色组名称"
@@ -330,6 +356,9 @@ export function IdleWatchSection({
                               >
                                 <Icon name="trash" />
                               </button>
+                            </div>
+                            <div className="sp-field-slot" role={laneErr ? "alert" : undefined} aria-live="polite">
+                              {laneErr ? <span className="sp-field-error">{laneErr}</span> : null}
                             </div>
 
                             <div className="iw-chip-row">

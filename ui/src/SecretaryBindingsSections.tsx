@@ -109,12 +109,10 @@ export function SecretaryBindingsSections({
   const [selectedPrimaryGroups, setSelectedPrimaryGroups] = useState<string[]>(managedGroupIds);
   const [selectedCoGroups, setSelectedCoGroups] = useState<string[]>(serverCoManagedIds);
   const [savingGroups, setSavingGroups] = useState(false);
-  const [groupsNotice, setGroupsNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   const [attachId, setAttachId] = useState(config.nativeSessionId ?? "");
   const [attachCwd, setAttachCwd] = useState(config.cwd ?? "");
   const [attachBusy, setAttachBusy] = useState(false);
-  const [attachError, setAttachError] = useState("");
   const [nativeCandidates, setNativeCandidates] = useState<NativeSessionCandidate[]>([]);
   const [nativeStatus, setNativeStatus] = useState<"unavailable" | "unsupported" | null>(null);
   const [nativeLoading, setNativeLoading] = useState(false);
@@ -180,7 +178,6 @@ export function SecretaryBindingsSections({
     if (switchedSecretary || (serverChanged && !userEdited)) {
       setSelectedPrimaryGroups(managedGroupIds);
       setSelectedCoGroups(serverCoManagedIds);
-      if (switchedSecretary) setGroupsNotice(null);
     }
   }, [secretaryId, serverBindingsKey, managedGroupIds, serverCoManagedIds]);
 
@@ -193,7 +190,6 @@ export function SecretaryBindingsSections({
   useEffect(() => {
     setAttachId(config.nativeSessionId ?? "");
     setAttachCwd(config.cwd ?? "");
-    setAttachError("");
     setConfirmDelete(false);
     setConfirmRemount(false);
   }, [secretaryId, config.nativeSessionId, config.cwd]);
@@ -287,7 +283,6 @@ export function SecretaryBindingsSections({
   );
 
   const setGroupRole = (workspaceId: string, role: GroupRoleValue) => {
-    setGroupsNotice(null);
     setSelectedPrimaryGroups((prev) => {
       const without = prev.filter((id) => id !== workspaceId);
       return role === "primary" ? [...without, workspaceId] : without;
@@ -313,9 +308,13 @@ export function SecretaryBindingsSections({
       });
       setConfirmRemount(false);
       await onRefresh();
-      onStatus(`已将「${channelAccountTitle(selectedMountAccount)}」挂载至本秘书。`);
+      const okMsg = `已将「${channelAccountTitle(selectedMountAccount)}」挂载至本秘书。`;
+      onStatus(okMsg);
+      toast.push({ tone: "ok", text: okMsg, sound: "knock" });
     } catch (err) {
-      onStatus(formatVortexError(err), true);
+      const msg = formatVortexError(err);
+      onStatus(msg, true);
+      toast.push({ tone: "error", text: msg });
     } finally {
       setBindingBusy(false);
     }
@@ -331,9 +330,13 @@ export function SecretaryBindingsSections({
         secretaryId: null,
       });
       await onRefresh();
-      onStatus(`已解绑渠道账号「${title}」。`);
+      const okMsg = `已解绑渠道账号「${title}」。`;
+      onStatus(okMsg);
+      toast.push({ tone: "ok", text: okMsg, sound: "knock" });
     } catch (err) {
-      onStatus(formatVortexError(err), true);
+      const msg = formatVortexError(err);
+      onStatus(msg, true);
+      toast.push({ tone: "error", text: msg });
     } finally {
       setBindingBusy(false);
     }
@@ -342,11 +345,10 @@ export function SecretaryBindingsSections({
   const handleSaveManagedGroups = async () => {
     if (!bridge || savingGroups) return;
     if (!groupsDirty) {
-      setGroupsNotice({ tone: "ok", text: "负责项目组当前无未保存改动。" });
+      toast.push({ tone: "info", text: "负责项目组当前无未保存改动。" });
       return;
     }
     setSavingGroups(true);
-    setGroupsNotice(null);
     const savedPrimary = [...new Set(selectedPrimaryGroups)];
     const primarySet = new Set(savedPrimary);
     const savedCo = [...new Set(selectedCoGroups)].filter((id) => !primarySet.has(id));
@@ -358,11 +360,11 @@ export function SecretaryBindingsSections({
       });
       lastServerKeyRef.current = groupBindingsKey(savedPrimary, savedCo);
       await onRefresh();
-      setGroupsNotice({ tone: "ok", text: "负责项目组已保存。" });
+      toast.push({ tone: "ok", text: "负责项目组已保存。", sound: "knock" });
       onStatus("已更新该秘书负责的项目组。");
     } catch (err) {
       const msg = formatVortexError(err);
-      setGroupsNotice({ tone: "error", text: msg });
+      toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingGroups(false);
@@ -372,7 +374,6 @@ export function SecretaryBindingsSections({
   const handleAttach = async () => {
     if (!bridge || attachBusy || !attachId.trim()) return;
     setAttachBusy(true);
-    setAttachError("");
     try {
       await bridge.invoke("secretary.session.attach", {
         secretaryId,
@@ -380,9 +381,11 @@ export function SecretaryBindingsSections({
         ...(attachCwd.trim() ? { cwd: attachCwd.trim() } : {}),
       });
       await onRefresh();
-      onStatus(`已绑定原生会话（${shortNativeId(attachId)}）。`);
+      const msg = `已绑定原生会话（${shortNativeId(attachId)}）。`;
+      toast.push({ tone: "ok", text: msg, sound: "knock" });
+      onStatus(msg);
     } catch (err) {
-      setAttachError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setAttachBusy(false);
     }
@@ -391,15 +394,16 @@ export function SecretaryBindingsSections({
   const handleDetach = async () => {
     if (!bridge || attachBusy) return;
     setAttachBusy(true);
-    setAttachError("");
     try {
       await bridge.invoke("secretary.session.detach", { secretaryId });
       setAttachId("");
       setAttachCwd("");
       await onRefresh();
-      onStatus("已解绑原生会话（原原生对话历史未受影响）。");
+      const msg = "已解绑原生会话（原原生对话历史未受影响）。";
+      toast.push({ tone: "ok", text: msg, sound: "knock" });
+      onStatus(msg);
     } catch (err) {
-      setAttachError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setAttachBusy(false);
     }
@@ -561,7 +565,6 @@ export function SecretaryBindingsSections({
                 onReset={() => {
                   setSelectedPrimaryGroups(managedGroupIds);
                   setSelectedCoGroups(serverCoManagedIds);
-                  setGroupsNotice(null);
                 }}
               />
             ) : undefined
@@ -646,7 +649,6 @@ export function SecretaryBindingsSections({
                   })}
                 />
               )}
-              {groupsNotice && <Notice tone={groupsNotice.tone} text={groupsNotice.text} />}
             </>
           )}
         </ConfigSectionCard>
@@ -704,7 +706,6 @@ export function SecretaryBindingsSections({
             />
           </Field>
         </div>
-        {attachError && <Notice tone="error" text={attachError} />}
         {chiefDeleteBlocked && (
           <Notice
             tone="warn"

@@ -6,6 +6,7 @@ import {
   resolvePreferredGatewayDefaultModel,
   resolveReasoningEffortOptions,
   useModelAndEffortData,
+  usePaperToast,
   useUiLocale,
   type GatewayModelSource,
   type ModelEffortCapabilities,
@@ -70,6 +71,7 @@ export function RelayOverrideBar({
   beforeSendRef,
 }: RelayOverrideBarProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const baseId = useId();
 
   const normalizedOverride = useMemo(() => normalizeRelayOverride(override), [override]);
@@ -233,9 +235,12 @@ export function RelayOverrideBar({
     if (disabled) return true;
     const parsed = parseContextWindowInput(raw);
     if (!parsed.ok) {
-      setContextError(
-        t("written.relay.override.contextInvalid", "上下文窗口请输入正整数或预设值（如 256K、1M）。"),
+      const msg = t(
+        "written.relay.override.contextInvalid",
+        "上下文窗口请输入正整数或预设值（如 256K、1M）。",
       );
+      setContextError(msg);
+      toast.push({ tone: "error", text: msg });
       return false;
     }
     if (!supportsContextWindow && parsed.tokens !== null) {
@@ -255,6 +260,7 @@ export function RelayOverrideBar({
   flushRef.current = () => {
     if (!identity) return { ok: true };
     if (effortIncompatibleError) {
+      toast.push({ tone: "error", text: effortIncompatibleError });
       return { ok: false, error: effortIncompatibleError };
     }
     if (showContextControl && supportsContextWindow) {
@@ -265,6 +271,7 @@ export function RelayOverrideBar({
           "上下文窗口请输入正整数或预设值（如 256K、1M）。",
         );
         setContextError(msg);
+        toast.push({ tone: "error", text: msg });
         return { ok: false, error: msg };
       }
       if (parsed.tokens !== lastSubmittedRef.current.context) {
@@ -316,8 +323,6 @@ export function RelayOverrideBar({
   const contextPlaceholder = defaultContextLabel
     ? t("written.relay.override.defaultValue", "默认 · {value}", { value: defaultContextLabel })
     : t("written.relay.override.default", "默认");
-
-  const activeError = contextError ?? effortIncompatibleError;
 
   if (!anySupported) {
     return (
@@ -470,6 +475,7 @@ export function RelayOverrideBar({
             className={`relay-override-field relay-override-field--context${contextError ? " is-invalid" : ""}`}
             data-override-field="contextWindowTokens"
             data-overridden={contextDraft.trim() ? "true" : "false"}
+            title={contextError ?? undefined}
             onBlurCapture={(event) => {
               if (!event.currentTarget.contains(event.relatedTarget as Node | null) && supportsContextWindow) {
                 commitContext(contextDraft);
@@ -518,21 +524,6 @@ export function RelayOverrideBar({
           </div>
         )}
       </div>
-
-      {activeError && (
-        <div className="relay-override-error" role="alert">
-          <span>{activeError}</span>
-          {effortIncompatibleError && !contextError && effortDraft.trim() && !disabled && (
-            <button
-              type="button"
-              className="relay-override-reset-btn"
-              onClick={() => commitEffort("")}
-            >
-              {t("written.relay.override.clearEffort", "恢复默认思考程度")}
-            </button>
-          )}
-        </div>
-      )}
     </div>
   );
 }

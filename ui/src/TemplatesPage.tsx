@@ -132,7 +132,7 @@ export function TemplatesPage({
   const [extractName, setExtractName] = useState("");
   const [extractDesc, setExtractDesc] = useState("");
   const [extracting, setExtracting] = useState(false);
-  const [extractError, setExtractError] = useState("");
+  const [extractSubmitAttempted, setExtractSubmitAttempted] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<GroupTemplateItem | null>(null);
   const [deletingTemplate, setDeletingTemplate] = useState(false);
@@ -460,10 +460,9 @@ export function TemplatesPage({
         if (mode === "list") setMode("split");
         setMobileView("detail");
       }
-      onStatus(
-        `模板「${tpl.name}」含 ${tpl.userTags!.length} 项标签，超过副本上限 32 项，请先在「我的标签」删减至 32 项以内后再克隆。`,
-        true,
-      );
+      const msg = `模板「${tpl.name}」含 ${tpl.userTags!.length} 项标签，超过副本上限 32 项，请先在「我的标签」删减至 32 项以内后再克隆。`;
+      onStatus(msg, true);
+      toast.push({ tone: "error", text: msg });
       return;
     }
     try {
@@ -475,16 +474,20 @@ export function TemplatesPage({
       await loadTemplates();
       setCreatingNew(false);
       setSelectedId(saved.id);
-      onStatus(`已克隆模板「${tpl.name}（副本）」。`);
+      const okMsg = `已克隆模板「${tpl.name}（副本）」。`;
+      onStatus(okMsg);
+      toast.push({ tone: "ok", text: okMsg, sound: "stamp" });
     } catch (err) {
-      onStatus(formatVortexError(err, {
+      const msg = formatVortexError(err, {
         TEMPLATE_ID_EXISTS: (e) => {
           const dupId = typeof e.details?.id === "string" && e.details.id.trim() ? e.details.id.trim() : "";
           return dupId
             ? `模板没能保存，ID「${dupId}」已经被使用了。请换一个新 ID，或回到模板列表直接编辑原模板。`
             : "模板没能保存，该 ID 已经被使用了。请换一个新 ID，或回到模板列表直接编辑原模板。";
         },
-      }), true);
+      });
+      onStatus(msg, true);
+      toast.push({ tone: "error", text: msg });
     }
   };
 
@@ -495,16 +498,20 @@ export function TemplatesPage({
       await bridge.invoke("templates.delete", { id: tpl.id });
       setDeleteTarget(null);
       await loadTemplates();
-      onStatus(`已删除模板「${tpl.name}」（不影响已有项目组）。`);
+      const okMsg = `已删除模板「${tpl.name}」（不影响已有项目组）。`;
+      onStatus(okMsg);
+      toast.push({ tone: "ok", text: okMsg, sound: "thud" });
     } catch (err) {
-      onStatus(formatVortexError(err, {
+      const msg = formatVortexError(err, {
         TEMPLATE_ID_EXISTS: (e) => {
           const dupId = typeof e.details?.id === "string" && e.details.id.trim() ? e.details.id.trim() : "";
           return dupId
             ? `模板没能保存，ID「${dupId}」已经被使用了。请换一个新 ID，或回到模板列表直接编辑原模板。`
             : "模板没能保存，该 ID 已经被使用了。请换一个新 ID，或回到模板列表直接编辑原模板。";
         },
-      }), true);
+      });
+      onStatus(msg, true);
+      toast.push({ tone: "error", text: msg });
     } finally {
       setDeletingTemplate(false);
     }
@@ -513,12 +520,17 @@ export function TemplatesPage({
   const handleExtractSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!bridge || extracting) return;
+    setExtractSubmitAttempted(true);
     if (!extractWsId) {
-      setExtractError("请先选择要提取的运行中项目组。");
+      toast.push({ tone: "error", text: "请先选择要提取的运行中项目组。" });
+      return;
+    }
+    if (!extractName.trim()) {
+      toast.push({ tone: "error", text: "请填写模板名称。" });
+      document.getElementById("tpl-extract-name")?.focus();
       return;
     }
     setExtracting(true);
-    setExtractError("");
     try {
       const res = await bridge.invoke<{ id: string; template?: { name?: string } }>("templates.extract", {
         workspaceId: extractWsId,
@@ -531,9 +543,11 @@ export function TemplatesPage({
       setExtractOpen(false);
       setMode("split");
       setMobileView("detail");
-      onStatus(`已从项目组提取模板「${res.template?.name ?? res.id}」。`);
+      const okMsg = `已从项目组提取模板「${res.template?.name ?? res.id}」。`;
+      toast.push({ tone: "ok", text: okMsg, sound: "stamp" });
+      onStatus(okMsg);
     } catch (err) {
-      setExtractError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setExtracting(false);
     }
@@ -606,7 +620,7 @@ export function TemplatesPage({
                 setExtractWsId(first?.workspaceId ?? "");
                 setExtractName(first?.name ?? "");
                 setExtractDesc("");
-                setExtractError("");
+                setExtractSubmitAttempted(false);
                 setExtractOpen(true);
               }}
             >
@@ -857,12 +871,18 @@ export function TemplatesPage({
         title="从已有项目组提取模板"
       >
         <div className="written-drawer-form">
-          <form className="sp-form" onSubmit={(e) => void handleExtractSubmit(e)}>
+          <form className="sp-form" noValidate onSubmit={(e) => void handleExtractSubmit(e)}>
             <Notice
               tone="info"
               text="仅提取成员岗位、员工手册、岗位/共享工具与组规矩，不带入工作区路径或运行态会话。"
             />
-            <Field label="来源项目组" required htmlFor="tpl-extract-ws">
+            <Field
+              label="来源项目组"
+              required
+              htmlFor="tpl-extract-ws"
+              reserveMessageSlot
+              error={extractSubmitAttempted && !extractWsId ? "请先选择要提取的运行中项目组。" : undefined}
+            >
               <Select
                 id="tpl-extract-ws"
                 options={catalog.groups.map((g) => ({ value: g.workspaceId, label: `${g.name} (${g.workspaceId})` }))}
@@ -874,10 +894,17 @@ export function TemplatesPage({
                 }}
               />
             </Field>
-            <Field label="模板名称" required htmlFor="tpl-extract-name">
+            <Field
+              label="模板名称"
+              required
+              htmlFor="tpl-extract-name"
+              reserveMessageSlot
+              error={extractSubmitAttempted && !extractName.trim() ? "请填写模板名称。" : undefined}
+            >
               <input
                 id="tpl-extract-name"
                 className="sp-input"
+                aria-invalid={extractSubmitAttempted && !extractName.trim() ? "true" : undefined}
                 value={extractName}
                 placeholder="例如：标准研发团队"
                 onChange={(e) => setExtractName(e.target.value)}
@@ -892,7 +919,6 @@ export function TemplatesPage({
                 onChange={(e) => setExtractDesc(e.target.value)}
               />
             </Field>
-            {extractError && <Notice tone="error" text={extractError} />}
             <div className="sp-form-actions">
               <Button size="small" disabled={extracting} onClick={() => setExtractOpen(false)}>取消</Button>
               <Button size="small" variant="primary" type="submit" busy={extracting}>确认提取</Button>

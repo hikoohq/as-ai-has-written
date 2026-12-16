@@ -952,6 +952,7 @@ export function SecretaryPage({
           createOpen ? (
             <SecretaryCreatePane
               identities={standardIdentities}
+              existingSecretaryIds={secretaries.map((s) => s.id)}
               willBeChief={secretaries.length === 0}
               catalogLoaded={loaded}
               catalogSuccessSeq={catalogSuccessSeq}
@@ -1103,10 +1104,14 @@ export function SecretaryPage({
               setChiefTarget(null);
               await refreshAll();
               setDetailReloadTick((n) => n + 1);
-              onStatus(t("written.sec.chief.promoted", "已将「{name}」设为唯一秘书长。", { name: target.name }));
+              const okMsg = t("written.sec.chief.promoted", "已将「{name}」设为唯一秘书长。", { name: target.name });
+              onStatus(okMsg);
+              toast.push({ tone: "ok", text: okMsg, sound: "stamp" });
             })
             .catch((err) => {
-              onStatus(formatVortexError(err), true);
+              const msg = formatVortexError(err);
+              onStatus(msg, true);
+              toast.push({ tone: "error", text: msg });
             })
             .finally(() => {
               setChiefBusy(false);

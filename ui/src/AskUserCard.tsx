@@ -7,7 +7,7 @@ import {
   useState,
   type KeyboardEvent,
 } from "react";
-import { Button, useUiBridge, useUiEvent, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, usePaperToast, useUiBridge, useUiEvent, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import type {
   AskUserAnswerEntry,
@@ -382,7 +382,6 @@ export interface AskUserCardProps {
   drafts: AskUserDraftMap;
   queueTotal?: number;
   busyAction?: "submit" | "cancel" | null;
-  errorText?: string | null;
   onDraftChange: (questionId: string, next: AskUserQuestionDraft) => void;
   onSubmit: () => void;
   onCancel: () => void;
@@ -393,7 +392,6 @@ export function AskUserCard({
   drafts,
   queueTotal = 1,
   busyAction = null,
-  errorText = null,
   onDraftChange,
   onSubmit,
   onCancel,
@@ -651,12 +649,6 @@ export function AskUserCard({
         })}
       </div>
 
-      {errorText && (
-        <div className="ask-user-error-bar" role="alert">
-          {errorText}
-        </div>
-      )}
-
       <div className="ask-user-foot">
         <span className="ask-user-foot-hint">
           {!buildPreview.ok && buildPreview.tooLongIds.length > 0
@@ -761,13 +753,13 @@ export interface AskUserTrayProps {
 
 export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   useUiLocale();
 
   const [items, setItems] = useState<AskUserPendingItem[]>([]);
   const [, setDraftVersion] = useState(0);
   const [receipt, setReceipt] = useState<AskUserReceiptData | null>(null);
   const [busyAction, setBusyAction] = useState<"submit" | "cancel" | null>(null);
-  const [errorText, setErrorText] = useState<string | null>(null);
 
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
@@ -793,7 +785,6 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
     setItems(nextItems);
     setDraftVersion((v) => v + 1);
     setReceipt((prev) => reconcileReceiptOnPendingChange(prev, nextItems));
-    if (nextItems.length === 0) setErrorText(null);
   }, []);
 
   const fetchPending = useCallback(
@@ -831,7 +822,6 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
     setItems([]);
     setReceipt(null);
     setBusyAction(null);
-    setErrorText(null);
     void fetchPending(true);
     return () => {
       clearRetryTimer();
@@ -866,7 +856,6 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
         getCachedAskUserDrafts(curScope, activeItem.id) ??
         createEmptyDraftMap(activeItem.questions);
       setCachedAskUserDrafts(curScope, activeItem.id, setDraftForQuestion(current, questionId, next));
-      setErrorText(null);
       setDraftVersion((v) => v + 1);
     },
     [activeItem],
@@ -879,7 +868,6 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
       deleteCachedAskUserDrafts(reqScope, requestId);
       setItems(remaining);
       setDraftVersion((v) => v + 1);
-      setErrorText(null);
       onStatusRef.current?.(
         t("written.askUser.expiredNotice", "该提问已失效或已由会话取消，已自动收起。"),
         false,
@@ -899,7 +887,6 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
     const reqEpoch = scopeEpochRef.current;
     busyRef.current = true;
     setBusyAction("submit");
-    setErrorText(null);
 
     try {
       await bridge.invoke("askUser.answer", {
@@ -922,7 +909,7 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
         removeExpiredItem(reqScope, reqItem.id);
       } else {
         const msg = formatWrittenError(err);
-        setErrorText(msg);
+        toast.push({ tone: "error", text: msg });
         onStatusRef.current?.(msg, true);
       }
     } finally {
@@ -931,7 +918,7 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
         setBusyAction(null);
       }
     }
-  }, [bridge, activeItem, activeDrafts, removeExpiredItem]);
+  }, [bridge, activeItem, activeDrafts, removeExpiredItem, toast]);
 
   const handleCancel = useCallback(async () => {
     if (!bridge || !activeItem || busyRef.current) return;
@@ -940,7 +927,6 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
     const reqEpoch = scopeEpochRef.current;
     busyRef.current = true;
     setBusyAction("cancel");
-    setErrorText(null);
 
     try {
       await bridge.invoke("askUser.cancel", {
@@ -963,7 +949,7 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
         removeExpiredItem(reqScope, reqItem.id);
       } else {
         const msg = formatWrittenError(err);
-        setErrorText(msg);
+        toast.push({ tone: "error", text: msg });
         onStatusRef.current?.(msg, true);
       }
     } finally {
@@ -972,7 +958,7 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
         setBusyAction(null);
       }
     }
-  }, [bridge, activeItem, removeExpiredItem]);
+  }, [bridge, activeItem, removeExpiredItem, toast]);
 
   if (!activeItem && !receipt) return null;
 
@@ -988,7 +974,6 @@ export function AskUserTray({ scope, onStatus }: AskUserTrayProps) {
           drafts={activeDrafts}
           queueTotal={items.length}
           busyAction={busyAction}
-          errorText={errorText}
           onDraftChange={handleDraftChange}
           onSubmit={() => {
             void handleSubmit();

@@ -2,11 +2,12 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import {
   Button,
   Field,
-  Notice,
   PopoverPortal,
   dialogStack,
+  focusFormField,
   formatVortexError,
   useAnchoredPopover,
+  usePaperToast,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
@@ -136,8 +137,9 @@ export function RelayRenameDialog({
   onSubmit,
 }: RelayRenameDialogProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const [title, setTitle] = useState(initialTitle);
-  const [error, setError] = useState("");
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const [saving, setSaving] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -150,7 +152,7 @@ export function RelayRenameDialog({
     const prev = document.activeElement;
     previousFocusRef.current = prev instanceof HTMLElement && prev !== document.body ? prev : null;
     setTitle(initialTitleRef.current);
-    setError("");
+    setSubmitAttempted(false);
     setSaving(false);
     const id = window.requestAnimationFrame(() => {
       inputRef.current?.focus();
@@ -211,25 +213,34 @@ export function RelayRenameDialog({
 
   if (!open) return null;
 
+  const titleError = (() => {
+    const clean = title.trim();
+    if (!clean) return submitAttempted ? t("written.relay.rename.requiredErr", "请输入接力线程标题。") : undefined;
+    if (Array.from(clean).length > 120) return t("written.relay.rename.tooLongErr", "标题不超过 120 字。");
+    return undefined;
+  })();
+
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (saving) return;
+    setSubmitAttempted(true);
     const clean = title.trim();
     if (!clean) {
-      setError(t("written.relay.rename.requiredErr", "请输入接力线程标题。"));
+      toast.push({ tone: "error", text: t("written.relay.rename.requiredErr", "请输入接力线程标题。") });
+      focusFormField("wsl-rename-input");
       return;
     }
     if (Array.from(clean).length > 120) {
-      setError(t("written.relay.rename.tooLongErr", "标题不超过 120 字。"));
+      toast.push({ tone: "error", text: t("written.relay.rename.tooLongErr", "标题不超过 120 字。") });
+      focusFormField("wsl-rename-input");
       return;
     }
     setSaving(true);
-    setError("");
     try {
       await onSubmit(clean);
       onClose();
     } catch (err) {
-      setError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setSaving(false);
     }
@@ -255,19 +266,25 @@ export function RelayRenameDialog({
           <h3 id="wsl-rename-title" className="sp-confirm-title">
             {t("written.relay.rename.dialogTitle", "重命名接力线程")}
           </h3>
-          <form className="wsl-rename-form" onSubmit={(e) => void handleSubmit(e)}>
-            <Field label={t("written.relay.rename.fieldLabel", "线程标题")} htmlFor="wsl-rename-input" required>
+          <form className="wsl-rename-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
+            <Field
+              label={t("written.relay.rename.fieldLabel", "线程标题")}
+              htmlFor="wsl-rename-input"
+              required
+              reserveMessageSlot
+              error={titleError}
+            >
               <input
                 ref={inputRef}
                 id="wsl-rename-input"
                 className="sp-input"
+                aria-invalid={titleError ? "true" : undefined}
                 value={title}
                 maxLength={120}
                 placeholder={t("written.relay.rename.placeholder", "输入新的接力线程标题")}
                 onChange={(e) => setTitle(e.target.value)}
               />
             </Field>
-            {error && <Notice tone="error" text={error} />}
             <div className="wsl-rename-actions">
               <Button size="small" disabled={saving} onClick={onClose}>
                 {t("written.action.cancel", "取消")}

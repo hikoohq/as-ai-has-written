@@ -10,7 +10,9 @@ import {
   LightDialog,
   Notice,
   PaperSegmented,
+  focusFormField,
   formatVortexError,
+  usePaperToast,
   useUiBridge,
 } from "@hikoo-core/ai-weaver-ui/react";
 
@@ -74,6 +76,7 @@ function ScenarioDistillDrawerEnabled({
   evaluationMode = EVALUATION_FEATURE_MODE,
 }: ScenarioDistillDrawerProps) {
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const [mode, setMode] = useState<"single_turn" | "multi_turn">("single_turn");
   const [name, setName] = useState("");
   const [subjectTypes, setSubjectTypes] = useState<Array<"identity" | "secretary" | "team">>(["secretary", "identity"]);
@@ -87,8 +90,7 @@ function ScenarioDistillDrawerEnabled({
   const [privacyFindings, setPrivacyFindings] = useState<DistilledDraftResponse["privacyFindings"]>([]);
   const [distilling, setDistilling] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [infoNote, setInfoNote] = useState("");
-  const [errorText, setErrorText] = useState("");
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const [savedReceipt, setSavedReceipt] = useState<{ slug: string; name: string } | null>(null);
 
   const applyResponse = useCallback((res: DistilledDraftResponse) => {
@@ -101,15 +103,14 @@ function ScenarioDistillDrawerEnabled({
     setMaterialText(res.draft.materialText);
     setRubric(res.draft.rubric);
     setPrivacyFindings(res.privacyFindings);
-    setInfoNote(res.usedAi ? "已由本地 AI 提炼题面、追问与采分标准，审阅后即可保存。" : (res.aiNote ?? ""));
-  }, []);
+    const note = res.usedAi ? "已由本地 AI 提炼题面、追问与采分标准，审阅后即可保存。" : (res.aiNote ?? "");
+    if (note) toast.push({ tone: "info", text: note });
+  }, [toast]);
 
   const runDistill = useCallback(
     async (nextMode: "single_turn" | "multi_turn", useAi: boolean) => {
       if (!bridge || items.length === 0) return;
       setDistilling(true);
-      setErrorText("");
-      setInfoNote("");
       try {
         const res = await bridge.invoke<DistilledDraftResponse>("evalScenario.distill", {
           sourceKind: context?.sourceKind ?? "secretary-chat",
@@ -125,19 +126,18 @@ function ScenarioDistillDrawerEnabled({
         });
         applyResponse(res);
       } catch (err) {
-        setErrorText(formatVortexError(err));
+        toast.push({ tone: "error", text: formatVortexError(err) });
       } finally {
         setDistilling(false);
       }
     },
-    [applyResponse, bridge, context?.sourceKind, context?.sourceTitle, items],
+    [applyResponse, bridge, context?.sourceKind, context?.sourceTitle, items, toast],
   );
 
   useEffect(() => {
     if (!open || items.length === 0) return;
     setSavedReceipt(null);
-    setErrorText("");
-    setInfoNote("");
+    setSubmitAttempted(false);
     const defaultMode = items.length >= 2 ? "multi_turn" : "single_turn";
     setMode(defaultMode);
     void runDistill(defaultMode, false);
@@ -145,7 +145,6 @@ function ScenarioDistillDrawerEnabled({
 
   const handleRedact = async () => {
     if (!bridge || distilling || saving) return;
-    setErrorText("");
     try {
       const fields = [name, prompt, followUpText, materialText, rubric];
       const res = await bridge.invoke<{ texts: string[] }>("evalScenario.redact", { texts: fields });
@@ -156,25 +155,37 @@ function ScenarioDistillDrawerEnabled({
       setMaterialText(cleaned[3] ?? materialText);
       setRubric(cleaned[4] ?? rubric);
       setPrivacyFindings([]);
-      setInfoNote("已将检测到的本机路径、密钥、邮箱或号码替换为安全占位符。");
+      toast.push({ tone: "ok", text: "已将检测到的本机路径、密钥、邮箱或号码替换为安全占位符。", sound: "knock" });
     } catch (err) {
-      setErrorText(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     }
   };
 
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!bridge || saving || distilling) return;
-    if (!name.trim() || !prompt.trim() || !rubric.trim()) {
-      setErrorText("请填写考题名称、首轮题面与采分标准。");
+    setSubmitAttempted(true);
+    if (!name.trim()) {
+      toast.push({ tone: "error", text: "请填写考题名称。" });
+      focusFormField("distill-scen-name");
       return;
     }
     if (subjectTypes.length === 0) {
-      setErrorText("请至少勾选一种适用受测对象。");
+      toast.push({ tone: "error", text: "请至少勾选一种适用受测对象。" });
+      focusFormField("distill-scen-subjects");
+      return;
+    }
+    if (!prompt.trim()) {
+      toast.push({ tone: "error", text: "请填写首轮题面要求（prompt）。" });
+      focusFormField("distill-scen-prompt");
+      return;
+    }
+    if (!rubric.trim()) {
+      toast.push({ tone: "error", text: "请填写独立裁判采分标准（rubric.md）。" });
+      focusFormField("distill-scen-rubric");
       return;
     }
     setSaving(true);
-    setErrorText("");
     try {
       const followUpTurns = followUpText
         .split(/\n-{3,}\n/)
@@ -199,7 +210,7 @@ function ScenarioDistillDrawerEnabled({
       setSavedReceipt(saved);
       onSaved?.(saved);
     } catch (err) {
-      setErrorText(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setSaving(false);
     }
@@ -253,7 +264,7 @@ function ScenarioDistillDrawerEnabled({
           </div>
         </div>
       ) : (
-        <form className="sp-form" onSubmit={e => void handleSave(e)}>
+        <form className="sp-form" noValidate onSubmit={e => void handleSave(e)}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <PaperSegmented
               size="small"
@@ -291,21 +302,30 @@ function ScenarioDistillDrawerEnabled({
               }
             />
           )}
-          {infoNote && <Notice tone="info" text={infoNote} />}
-          {errorText && <Notice tone="error" text={errorText} />}
-
-          <Field label="考题名称" required htmlFor="distill-scen-name">
+          <Field
+            label="考题名称"
+            required
+            htmlFor="distill-scen-name"
+            reserveMessageSlot
+            error={submitAttempted && !name.trim() ? "请填写考题名称。" : undefined}
+          >
             <input
               id="distill-scen-name"
               className="sp-input"
+              aria-invalid={submitAttempted && !name.trim() ? "true" : undefined}
               value={name}
               onChange={e => setName(e.target.value)}
               placeholder="例如：紧急变更通知与风险回滚方案"
             />
           </Field>
 
-          <Field label="适用受测对象">
-            <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+          <Field
+            label="适用受测对象"
+            required
+            reserveMessageSlot
+            error={submitAttempted && subjectTypes.length === 0 ? "请至少勾选一种适用受测对象。" : undefined}
+          >
+            <div id="distill-scen-subjects" style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
               {(
                 [
                   ["identity", "本地身份"],
@@ -325,10 +345,17 @@ function ScenarioDistillDrawerEnabled({
             </div>
           </Field>
 
-          <Field label="首轮题面要求（prompt）" required htmlFor="distill-scen-prompt">
+          <Field
+            label="首轮题面要求（prompt）"
+            required
+            htmlFor="distill-scen-prompt"
+            reserveMessageSlot
+            error={submitAttempted && !prompt.trim() ? "请填写首轮题面要求。" : undefined}
+          >
             <textarea
               id="distill-scen-prompt"
               className="sp-input"
+              aria-invalid={submitAttempted && !prompt.trim() ? "true" : undefined}
               rows={4}
               value={prompt}
               onChange={e => setPrompt(e.target.value)}
@@ -384,10 +411,13 @@ function ScenarioDistillDrawerEnabled({
             label="独立裁判采分标准（rubric.md · 引用卡片上的批注会自动汇总至此）"
             required
             htmlFor="distill-scen-rubric"
+            reserveMessageSlot
+            error={submitAttempted && !rubric.trim() ? "请填写独立裁判采分标准。" : undefined}
           >
             <textarea
               id="distill-scen-rubric"
               className="sp-input"
+              aria-invalid={submitAttempted && !rubric.trim() ? "true" : undefined}
               rows={5}
               value={rubric}
               onChange={e => setRubric(e.target.value)}

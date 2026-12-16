@@ -4,7 +4,9 @@ import {
   Field,
   LightDialog,
   Notice,
+  focusFormField,
   formatVortexError,
+  usePaperToast,
   useUiBridge,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
@@ -70,11 +72,12 @@ export function RelayCreateDrawer({
 }: RelayCreateDrawerProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const [workspaceId, setWorkspaceId] = useState("");
   const [identityKey, setIdentityKey] = useState("");
   const [title, setTitle] = useState("");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const [localCreatedWorkspaces, setLocalCreatedWorkspaces] = useState<WorkspaceItem[]>([]);
   const [unarchivedWorkspaceIds, setUnarchivedWorkspaceIds] = useState<string[]>([]);
 
@@ -84,9 +87,8 @@ export function RelayCreateDrawer({
     openScanHarness,
     (key) => {
       setIdentityKey(key);
-      setError("");
     },
-    setError,
+    (text) => toast.push({ tone: "error", text }),
   );
 
   const mergedWorkspaces = useMemo(() => {
@@ -121,7 +123,7 @@ export function RelayCreateDrawer({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
-      setError("");
+      setSubmitAttempted(false);
       setSaving(false);
       setLocalCreatedWorkspaces([]);
       setUnarchivedWorkspaceIds([]);
@@ -136,7 +138,7 @@ export function RelayCreateDrawer({
       setWorkspaceId(preferredWs);
       setIdentityKey(preferredIdentity);
       setTitle("");
-      setError("");
+      setSubmitAttempted(false);
       return;
     }
     if (preferredWs) {
@@ -166,7 +168,6 @@ export function RelayCreateDrawer({
         ...prev.filter((item) => item.id !== created.id),
       ]);
       setWorkspaceId(created.id);
-      setError("");
       if (onRefreshCatalog) {
         await onRefreshCatalog().catch(() => undefined);
       }
@@ -180,7 +181,6 @@ export function RelayCreateDrawer({
       if (!bridge) throw new Error(t("written.relay.create.notConnected", "当前未连接到本地服务。"));
       await bridge.invoke("workspaces.setArchived", { workspaceId: targetWorkspaceId, archived: false });
       setUnarchivedWorkspaceIds((prev) => (prev.includes(targetWorkspaceId) ? prev : [...prev, targetWorkspaceId]));
-      setError("");
       if (onRefreshCatalog) {
         await onRefreshCatalog().catch(() => undefined);
       }
@@ -193,15 +193,19 @@ export function RelayCreateDrawer({
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!bridge || saving) return;
+    setSubmitAttempted(true);
     const pendingInlineCreate = !workspaceId && Boolean(workspaceSelectRef.current?.isCreateOpen());
     if (!workspaceId && !pendingInlineCreate) {
-      setError(t("written.relay.create.workspaceRequiredErr", "请先选择一个工作区，或点击右侧「+ 新建工作区」就地创建。"));
+      toast.push({
+        tone: "error",
+        text: t("written.relay.create.workspaceRequiredErr", "请先选择一个工作区，或点击右侧「+ 新建工作区」就地创建。"),
+      });
+      focusFormField("relay-create-ws");
       return;
     }
     if (pendingInlineCreate) {
       const wsErr = workspaceSelectRef.current?.validatePendingCreate();
       if (wsErr) {
-        setError(wsErr);
         return;
       }
     }
@@ -213,7 +217,6 @@ export function RelayCreateDrawer({
         : undefined;
 
     setSaving(true);
-    setError("");
     try {
       let resolvedWorkspaceId = workspaceId;
       if (!resolvedWorkspaceId && workspaceSelectRef.current?.isCreateOpen()) {
@@ -222,7 +225,11 @@ export function RelayCreateDrawer({
         resolvedWorkspaceId = createdId;
       }
       if (!resolvedWorkspaceId) {
-        setError(t("written.relay.create.workspaceRequiredErr", "请先选择一个工作区，或点击右侧「+ 新建工作区」就地创建。"));
+        toast.push({
+          tone: "error",
+          text: t("written.relay.create.workspaceRequiredErr", "请先选择一个工作区，或点击右侧「+ 新建工作区」就地创建。"),
+        });
+        focusFormField("relay-create-ws");
         return;
       }
       const meta = await bridge.invoke<RelayThreadMeta>("relay.create", {
@@ -234,7 +241,7 @@ export function RelayCreateDrawer({
       onCreated(meta);
       onClose();
     } catch (err) {
-      setError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setSaving(false);
     }
@@ -250,7 +257,7 @@ export function RelayCreateDrawer({
       title={t("written.relay.create.title", "新建多身份接力线程")}
     >
       <div className="written-drawer-form">
-        <form className="sp-form" onSubmit={(e) => void handleSubmit(e)}>
+        <form className="sp-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
           <Notice
             tone="info"
             text={t(
@@ -261,10 +268,18 @@ export function RelayCreateDrawer({
 
           <Field
             label={t("written.relay.create.workspaceLabel", "绑定工作区")}
+            htmlFor="relay-create-ws"
             required
+            reserveMessageSlot
+            error={
+              submitAttempted && !workspaceId && !workspaceSelectRef.current?.isCreateOpen()
+                ? t("written.relay.create.workspaceRequiredErr", "请先选择一个工作区，或点击右侧「+ 新建工作区」就地创建。")
+                : undefined
+            }
             hint={t("written.relay.create.workspaceHint", "仅展示未绑定项目组的独立工作区；支持搜索、标签筛选与就地新建工作区")}
           >
             <WorkspaceSelect
+              id="relay-create-ws"
               actionRef={workspaceSelectRef}
               size="small"
               label={t("written.relay.create.workspaceLabel", "绑定工作区")}
@@ -279,7 +294,6 @@ export function RelayCreateDrawer({
               )}
               onChange={(nextId) => {
                 setWorkspaceId(nextId);
-                setError("");
               }}
               onCreateWorkspace={handleQuickCreateWorkspace}
               onUnarchiveWorkspace={handleUnarchiveWorkspace}
@@ -313,12 +327,13 @@ export function RelayCreateDrawer({
                   openQuickDerive((created) => {
                     const nextKey = resolveQuickDeriveInteractiveKey(created, adapterCapabilities);
                     if (!nextKey) {
-                      setError(
-                        t(
+                      toast.push({
+                        tone: "error",
+                        text: t(
                           "written.relay.composer.quickDeriveDispatchOnly",
                           "刚派生的身份属于「仅群聊派发」桌面适配器，不支持用于接力；身份已创建但未换绑。",
                         ),
-                      );
+                      });
                       return;
                     }
                     setIdentityKey(nextKey);
@@ -339,12 +354,6 @@ export function RelayCreateDrawer({
               onChange={(e) => setTitle(e.target.value)}
             />
           </Field>
-
-          {error && (
-            <div className="written-drawer-error" role="alert">
-              <Notice tone="error" text={error} />
-            </div>
-          )}
 
           <div className="sp-form-actions">
             <Button size="small" disabled={saving} onClick={onClose}>

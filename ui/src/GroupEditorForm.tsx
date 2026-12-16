@@ -9,13 +9,16 @@ import {
   ConfigSubTabs,
   deepEqualSlice,
   Field,
+  focusFormField,
   mergeCardPatch,
   Notice,
   SaveBoundaryPill,
   Select,
+  usePaperToast,
   useSectionCardState,
   useUiBridge,
   useUiLocale,
+  validateHikooIdInput,
   type ConfigSubTabItem,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
@@ -35,7 +38,7 @@ function normalizePathForMatch(raw: string): string {
   if (/^[/\\]+$/.test(trimmed) || /^[A-Za-z]:[/\\]+$/.test(trimmed)) return trimmed;
   return trimmed.replace(/[/\\]+$/g, "");
 }
-import { ErrorNotice, formatWrittenError as formatVortexError } from "./written-errors.js";
+import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { reconcileSavedDraft } from "./system-notice-pref.js";
 import {
   decodeIdentityRef,
@@ -44,6 +47,8 @@ import {
   LeadDispatchOnlySwitch,
   makeMemberDraft,
   memberDraftDisplayName,
+  RESERVED_MEMBER_IDS_ALL,
+  RESERVED_MEMBER_IDS_LEGACY,
   resolveMemberNamesForSave,
   type MemberDraft,
 } from "./GroupMemberFields.js";
@@ -150,7 +155,7 @@ function selectionCarriesSkill(
 }
 
 function stripMemberKey(m: MemberDraft) {
-  const { key: _key, ...rest } = m;
+  const { key: _key, persistedId: _persistedId, ...rest } = m;
   return rest;
 }
 
@@ -382,8 +387,14 @@ export function GroupEditorForm({
     const defaultSupportsSkills = !defaultTarget || adapterCapabilities?.[defaultTarget]?.skills !== false;
     const defaultLeadTools: ToolSelection[] =
       hasLeadSkill && defaultSupportsSkills ? [{ kind: "skill", id: OFFICIAL_LEAD_SKILL_ID }] : [];
-    return [makeMemberDraft({ id: "lead", name: "", role: "统筹推进", tools: defaultLeadTools }, defaultIdentityRef, identities)];
-  }, [adapterCapabilities, defaultIdentityRef, identities, identityByValue, toolsCatalog?.skills]);
+    return [
+      makeMemberDraft(
+        { id: "lead", name: "", role: t("written.groups.defaultLeadRole", "统筹推进"), tools: defaultLeadTools },
+        defaultIdentityRef,
+        identities,
+      ),
+    ];
+  }, [adapterCapabilities, defaultIdentityRef, identities, identityByValue, locale, toolsCatalog?.skills]);
 
   const entityKey = useMemo(() => {
     if (!active) return null;
@@ -416,7 +427,9 @@ export function GroupEditorForm({
 
   const serverMembers = useMemo<MemberDraft[]>(() => {
     if (mode === "edit" && editingGroup) {
-      return editingGroup.members.map((m) => makeMemberDraft(m, defaultIdentityRef, identities));
+      return editingGroup.members.map((m) =>
+        makeMemberDraft(m, defaultIdentityRef, identities, { persistedId: m.id }),
+      );
     }
     if (initialSeed) {
       return initialSeed.members.length > 0
@@ -470,37 +483,42 @@ export function GroupEditorForm({
   const [savingCard, setSavingCard] = useState<GroupCardKey | "create" | null>(null);
   const savingCardRef = useRef<GroupCardKey | "create" | null>(null);
   const setSaving = (next: GroupCardKey | "create" | null) => { savingCardRef.current = next; setSavingCard(next); };
-  const [cardError, setCardError] = useState<Partial<Record<GroupCardKey | "create", { text: string; seq: number; fieldId?: string }>>>({});
-  const errSeqRef = useRef(0);
-  const reportCardError = useCallback((key: GroupCardKey | "create", text: string, fieldId?: string) => {
-    if (
+  const toast = usePaperToast();
+  const [basicSubmitAttempted, setBasicSubmitAttempted] = useState(false);
+  const [collabSubmitAttempted, setCollabSubmitAttempted] = useState(false);
+  const memberOpenSeqRef = useRef(0);
+  const [memberModalRequest, setMemberModalRequest] = useState<{
+    target: string;
+    seq: number;
+    focusId?: string;
+  } | null>(null);
+  const reportCardError = useCallback((_key: GroupCardKey | "create", text: string, fieldId?: string) => {
+    if (!text) return;
+    const needsAdvanced = Boolean(
       isCreate &&
-      fieldId &&
-      (fieldId === "grp-lifecycle" ||
-        fieldId === "grp-secretary" ||
-        fieldId === "grp-lead-full-control" ||
-        fieldId === "grp-lead-dispatch-only" ||
-        fieldId === "grp-session-rotate-mb" ||
-        fieldId === "grp-rules" ||
-        fieldId.startsWith("grp-idle") ||
-        fieldId.startsWith("grp-patrol") ||
-        fieldId.startsWith("grp-fallback"))
-    ) {
-      setAdvancedOpen(true);
+        fieldId &&
+        (fieldId === "grp-lifecycle" ||
+          fieldId === "grp-secretary" ||
+          fieldId === "grp-lead-full-control" ||
+          fieldId === "grp-lead-dispatch-only" ||
+          fieldId === "grp-session-rotate-mb" ||
+          fieldId === "grp-rules" ||
+          fieldId.startsWith("grp-idle") ||
+          fieldId.startsWith("grp-lane") ||
+          fieldId.startsWith("grp-patrol") ||
+          fieldId.startsWith("grp-fallback")),
+    );
+    if (needsAdvanced) setAdvancedOpen(true);
+    toast.push({ tone: "error", text });
+    if (fieldId) {
+      if (needsAdvanced || !focusFormField(fieldId)) {
+        window.setTimeout(() => focusFormField(fieldId), 0);
+      }
     }
-    setCardError((prev) => ({ ...prev, [key]: { text, seq: ++errSeqRef.current, fieldId } }));
-  }, [isCreate]);
-  const [cardSaved, setCardSaved] = useState<Record<GroupCardKey, string>>({
-    basic: "",
-    members: "",
-    collab: "",
-  });
+  }, [isCreate, toast]);
   const genRef = useRef(0);
 
-  const clearCardNotice = useCallback((card: GroupCardKey) => {
-    setCardError((prev) => (prev[card] ? { ...prev, [card]: undefined } : prev));
-    setCardSaved((prev) => (prev[card] ? { ...prev, [card]: "" } : prev));
-  }, []);
+  const clearCardNotice = useCallback((_card: GroupCardKey) => {}, []);
 
   useEffect(() => {
     genRef.current += 1;
@@ -508,8 +526,9 @@ export function GroupEditorForm({
     setAdvancedOpen(false);
     setAvatarBusy(false);
     setSaving(null);
-    setCardError({});
-    setCardSaved({ basic: "", members: "", collab: "" });
+    setBasicSubmitAttempted(false);
+    setCollabSubmitAttempted(false);
+    setMemberModalRequest(null);
     if (isCreate) {
       const nextWs = initialSeed ? "" : pickDefaultAvailableWorkspace(availableWorkspaces);
       setWorkspaceChoice(nextWs);
@@ -551,6 +570,9 @@ export function GroupEditorForm({
     if (!active || isCreate || !editingGroup || !initialFocusSeq || consumedFocusSeqRef.current === initialFocusSeq) return;
     consumedFocusSeqRef.current = initialFocusSeq;
     if (initialSubTab || initialFocusMemberId) setSubTab(initialSubTab ?? "members");
+    if (initialFocusMemberId) {
+      setMemberModalRequest({ target: initialFocusMemberId, seq: ++memberOpenSeqRef.current });
+    }
   }, [active, isCreate, editingGroup, initialFocusSeq, initialSubTab, initialFocusMemberId]);
 
   const resetBlankCreate = useCallback(() => {
@@ -560,7 +582,8 @@ export function GroupEditorForm({
     basicCard.setDraft(groupToBasicSlice(null));
     membersCard.setDraft(makeBlankLeadMembers());
     collabCard.setDraft(groupToCollabSlice(null, defaultRules));
-    setCardError((prev) => ({ ...prev, create: undefined }));
+    setBasicSubmitAttempted(false);
+    setCollabSubmitAttempted(false);
   }, [availableWorkspaces, basicCard, collabCard, defaultRules, makeBlankLeadMembers, membersCard]);
 
   const applySeed = useCallback(
@@ -601,7 +624,8 @@ export function GroupEditorForm({
         fallbackMode: seedFb.mode,
         rules: seed.rules ?? "",
       });
-      setCardError((prev) => ({ ...prev, create: undefined }));
+      setBasicSubmitAttempted(false);
+      setCollabSubmitAttempted(false);
     },
     [basicCard, collabCard, identities, makeBlankLeadMembers, membersCard],
   );
@@ -887,17 +911,50 @@ export function GroupEditorForm({
   };
 
   // Validators for each slice
-  const parseMembersSlice = (draftList: readonly MemberDraft[]): GroupMember[] | string => {
-    if (draftList.length === 0) return "至少需要 1 名成员。";
+  const parseMembersSlice = (
+    draftList: readonly MemberDraft[],
+  ): GroupMember[] | { error: string; memberKey?: string; focusId?: string } => {
+    if (draftList.length === 0) {
+      return { error: t("written.groups.err.membersMinOne", "至少需要 1 名成员。") };
+    }
     const seenIds = new Map<string, number>();
     const parsedMembers: GroupMember[] = [];
     for (let i = 0; i < draftList.length; i += 1) {
       const m = draftList[i];
       const mId = m.id.trim();
-      if (!mId) return `第 ${i + 1} 位成员缺少 ID。`;
+      if (!mId) {
+        return {
+          error: t("written.groups.err.memberIdMissing", "第 {index} 位成员缺少 ID。", { index: i + 1 }),
+          memberKey: m.key,
+          focusId: "member-modal-id",
+        };
+      }
       const prevIdx = seenIds.get(mId);
       if (prevIdx !== undefined) {
-        return `项目组没能保存，第 ${prevIdx} 位和第 ${i + 1} 位成员使用了相同的 ID「${mId}」。请修改其中一个后再保存。`;
+        return {
+          error: t(
+            "written.groups.err.memberIdDuplicate",
+            "项目组没能保存，第 {first} 位和第 {second} 位成员使用了相同的 ID「{id}」。请修改其中一个后再保存。",
+            { first: prevIdx, second: i + 1, id: mId },
+          ),
+          memberKey: m.key,
+          focusId: "member-modal-id",
+        };
+      }
+      const reservedForMember =
+        !isCreate && m.persistedId === "secretary" && mId === "secretary"
+          ? RESERVED_MEMBER_IDS_LEGACY
+          : RESERVED_MEMBER_IDS_ALL;
+      const idCheck = validateHikooIdInput(mId, {
+        required: true,
+        reservedIds: reservedForMember,
+      });
+      if (!idCheck.valid) {
+        return {
+          error: idCheck.message,
+          memberKey: m.key,
+          focusId: "member-modal-id",
+        };
       }
       seenIds.set(mId, i + 1);
       const decoded = decodeIdentityRef(m.identityRef);
@@ -908,7 +965,14 @@ export function GroupEditorForm({
           { id: mId, name: resolvedNames.name, overrideName: resolvedNames.overrideName, ...decoded },
           identities,
         ) || mId;
-      if (!decoded.identity && !decoded.harness) return `成员「${displayLabel}」需要选择一个底层身份。`;
+      if (!decoded.identity && !decoded.harness) {
+        return {
+          error: t("written.groups.err.memberIdentityRequired", "成员「{name}」需要选择一个底层身份。", {
+            name: displayLabel,
+          }),
+          memberKey: m.key,
+        };
+      }
       const isPendingNamedIdentity = Boolean(decoded.identity && isValidHikooId(decoded.identity));
       if (
         !knownIdentityRefs.has(m.identityRef) &&
@@ -916,9 +980,21 @@ export function GroupEditorForm({
         (!m.disabled ||
           m.identityRef !== encodeIdentityRef(latestServerGroupRef.current?.members.find((orig) => orig.id === mId)))
       ) {
-        return `成员「${displayLabel}」绑定的身份已不存在，请重新选择可用身份。`;
+        return {
+          error: t(
+            "written.groups.err.memberIdentityMissing",
+            "成员「{name}」绑定的身份已不存在，请重新选择可用身份。",
+            { name: displayLabel },
+          ),
+          memberKey: m.key,
+        };
       }
-      if (!resolvedNames.name) return `成员「${mId}」缺少显示名称。`;
+      if (!resolvedNames.name) {
+        return {
+          error: t("written.groups.err.memberNameRequired", "成员「{id}」缺少显示名称。", { id: mId }),
+          memberKey: m.key,
+        };
+      }
       const primaryId = resolvePrimaryIdentityId({
         identityRef: m.identityRef,
         fallbackOrigin: m.fallbackOrigin,
@@ -926,15 +1002,28 @@ export function GroupEditorForm({
       const fbCheck = validateMemberFallbackIdentities(m.fallbackIdentities, primaryId, knownNamedIdentityIds);
       if (!fbCheck.ok) {
         if (fbCheck.code === "FALLBACK_SELF_IDENTITY") {
-          return t("written.fallback.err.selfIdentity", "成员「{name}」的备选身份链不能包含自身主身份。", { name: displayLabel });
+          return {
+            error: t("written.fallback.err.selfIdentity", "成员「{name}」的备选身份链不能包含自身主身份。", {
+              name: displayLabel,
+            }),
+            memberKey: m.key,
+          };
         }
         if (fbCheck.code === "FALLBACK_INVALID_ID") {
-          return t("written.fallback.err.invalidId", "成员「{name}」的备选身份 ID「{id}」格式无效。", {
-            name: displayLabel,
-            id: fbCheck.identityId ?? "",
-          });
+          return {
+            error: t("written.fallback.err.invalidId", "成员「{name}」的备选身份 ID「{id}」格式无效。", {
+              name: displayLabel,
+              id: fbCheck.identityId ?? "",
+            }),
+            memberKey: m.key,
+          };
         }
-        return t("written.fallback.err.limitExceeded", "成员「{name}」的备选身份最多可配置 8 项。", { name: displayLabel });
+        return {
+          error: t("written.fallback.err.limitExceeded", "成员「{name}」的备选身份最多可配置 8 项。", {
+            name: displayLabel,
+          }),
+          memberKey: m.key,
+        };
       }
       const keptHints =
         m.fallbackIdentityHints && fbCheck.ids.length > 0
@@ -959,7 +1048,9 @@ export function GroupEditorForm({
       if (m.cwd.trim()) row.cwd = m.cwd.trim();
       parsedMembers.push(row);
     }
-    if (!parsedMembers.some((m) => !m.disabled)) return "至少需要 1 名在岗成员。";
+    if (!parsedMembers.some((m) => !m.disabled)) {
+      return { error: t("written.groups.err.membersActiveMinOne", "至少需要 1 名在岗成员。") };
+    }
     return parsedMembers;
   };
 
@@ -973,10 +1064,16 @@ export function GroupEditorForm({
     const escalateMinNum = Number.parseInt(slice.escalateMinutes, 10);
     if (slice.idleEnabled) {
       if (!Number.isSafeInteger(idleMinNum) || idleMinNum < 1 || idleMinNum > 1440) {
-        return { error: "空闲提醒负责人间隔需为 1～1440 分钟。", fieldId: "grp-idle-min" };
+        return {
+          error: t("written.groups.err.idleMin", "空闲提醒负责人间隔需为 1～1440 分钟。"),
+          fieldId: "grp-idle-min",
+        };
       }
       if (!Number.isSafeInteger(escalateMinNum) || escalateMinNum <= idleMinNum || escalateMinNum > 1440) {
-        return { error: "转交提醒时间需大于提醒负责人间隔（且 ≤ 1440 分钟）。", fieldId: "grp-esc-min" };
+        return {
+          error: t("written.groups.err.escalateMin", "转交提醒时间需大于提醒负责人间隔（且 ≤ 1440 分钟）。"),
+          fieldId: "grp-esc-min",
+        };
       }
     }
     const rawLaneRepeat = slice.laneRepeatMinutes.trim();
@@ -1007,11 +1104,21 @@ export function GroupEditorForm({
       const raw = slice.idleLanes[i];
       const laneName = raw.name.replace(/[\r\n]+/g, " ").trim();
       if (!laneName) {
-        if (slice.idleEnabled && slice.idleMode === "lanes") return { error: `请为第 ${i + 1} 个角色组填写名称。` };
+        if (slice.idleEnabled && slice.idleMode === "lanes") {
+          return {
+            error: t("written.groups.err.laneNameRequired", "请为第 {index} 个角色组填写名称。", { index: i + 1 }),
+            fieldId: `grp-idle-lane-${raw.key}`,
+          };
+        }
         continue;
       }
       if (Array.from(laneName).length > 60) {
-        return { error: `角色组「${laneName.slice(0, 12)}…」名称需在 60 字以内。` };
+        return {
+          error: t("written.groups.err.laneNameTooLong", "角色组「{prefix}…」名称需在 60 字以内。", {
+            prefix: laneName.slice(0, 12),
+          }),
+          fieldId: `grp-idle-lane-${raw.key}`,
+        };
       }
       let laneId = raw.id.trim();
       if (!laneId || usedLaneIds.has(laneId)) {
@@ -1025,12 +1132,16 @@ export function GroupEditorForm({
     }
     const patrolMinNum = Number.parseInt(slice.patrolInterval, 10);
     if (slice.patrolEnabled && (!Number.isSafeInteger(patrolMinNum) || patrolMinNum < 1 || patrolMinNum > 60)) {
-      return { error: "持续巡检间隔需为 1～60 分钟。", fieldId: "grp-patrol-min" };
+      return {
+        error: t("written.groups.err.patrolInterval", "持续巡检间隔需为 1～60 分钟。"),
+        fieldId: "grp-patrol-min",
+      };
     }
     const parsedFallback = parseGroupFallbackInput(slice.fallbackMaxWaitHours, slice.fallbackMode);
     if (!parsedFallback.ok) {
       return {
         error: t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。"),
+        fieldId: "grp-fallback-hours",
       };
     }
     const validPatrolTarget = validMemberIds.has(slice.patrolMemberId) ? slice.patrolMemberId : undefined;
@@ -1074,7 +1185,8 @@ export function GroupEditorForm({
     const latest = latestServerGroupRef.current;
     const trimmedName = basicCard.draft.groupName.trim();
     if (!trimmedName) {
-      reportCardError("basic", "请填写项目组名称。", "grp-name");
+      setBasicSubmitAttempted(true);
+      reportCardError("basic", t("written.groups.err.nameRequired", "请填写项目组名称。"), "grp-name");
       return;
     }
     const resolvedAvatar = basicCard.draft.avatar.trim() || undefined;
@@ -1131,7 +1243,8 @@ export function GroupEditorForm({
       basicCard.setDraft((cur) => (deepEqualSlice(cur, submittedDraft) ? savedSlice : cur));
       basicCard.commit(savedSlice, submittedKey);
       const msg = t("written.groups.savedBasic", "已保存项目组基础与归属配置。");
-      setCardSaved((prev) => ({ ...prev, basic: msg }));
+      setBasicSubmitAttempted(false);
+      toast.push({ tone: "ok", text: msg, sound: "knock" });
       onStatus?.(msg);
     } catch (err) {
       if (reqId !== genRef.current) return;
@@ -1142,15 +1255,29 @@ export function GroupEditorForm({
   };
 
   const saveMembersDirect = async (submittedDrafts: MemberDraft[], nextLeadDispatchOnly?: boolean, surfaceCardError = false): Promise<void> => {
-    if (!editing || !latestServerGroupRef.current) throw new Error("项目组配置尚未加载完成，请稍后再试。");
+    if (!editing || !latestServerGroupRef.current) {
+      throw new Error(t("written.groups.err.configLoading", "项目组配置尚未加载完成，请稍后再试。"));
+    }
     if (savingCard || savingCardRef.current) {
-      const msg = "当前有其他配置正在保存，请等待完成后再重试。";
+      const msg = t("written.groups.err.anotherSaving", "当前有其他配置正在保存，请等待完成后再重试。");
       if (surfaceCardError) reportCardError("members", msg);
       throw new Error(msg);
     }
     const latest = latestServerGroupRef.current;
     const parsed = parseMembersSlice(submittedDrafts);
-    if (typeof parsed === "string") { if (surfaceCardError) reportCardError("members", parsed); throw new Error(parsed); }
+    if (!Array.isArray(parsed)) {
+      if (surfaceCardError) {
+        reportCardError("members", parsed.error);
+        if (parsed.memberKey) {
+          setMemberModalRequest({
+            target: parsed.memberKey,
+            seq: ++memberOpenSeqRef.current,
+            focusId: parsed.focusId,
+          });
+        }
+      }
+      throw new Error(parsed.error);
+    }
     if (!parsed.some((m) => m.id === latest.leadMemberId && !m.disabled)) {
       const msg = t("written.groups.leadConflict", "请先在「基础与归属」更换负责人后再移除或停用当前负责人。");
       if (surfaceCardError) reportCardError("members", msg);
@@ -1162,7 +1289,9 @@ export function GroupEditorForm({
     const reqId = ++genRef.current;
     const submittedKey = entityKey;
     const baseDraft = membersCard.draft;
-    const savedDrafts = parsed.map((m) => makeMemberDraft(m, defaultIdentityRef, identities));
+    const savedDrafts = parsed.map((m) =>
+      makeMemberDraft(m, defaultIdentityRef, identities, { persistedId: m.id }),
+    );
     setSaving("members");
     clearCardNotice("members");
     try {
@@ -1177,7 +1306,7 @@ export function GroupEditorForm({
         basicCard.commit({ ...basicCard.baseline, leadDispatchOnly: nextLeadDispatchOnly }, submittedKey);
       }
       const msg = t("written.groups.savedMembers", "已保存项目组成员配置。");
-      setCardSaved((prev) => ({ ...prev, members: msg }));
+      toast.push({ tone: "ok", text: msg, sound: "knock" });
       onStatus?.(msg);
     } catch (err) {
       if (reqId !== genRef.current) return;
@@ -1192,6 +1321,7 @@ export function GroupEditorForm({
 
   const handleSaveCollab = async () => {
     if (!editing || !latestServerGroupRef.current || savingCard || savingCardRef.current) return;
+    setCollabSubmitAttempted(true);
     const latest = latestServerGroupRef.current;
     const validIds = new Set(latest.members.map((m) => m.id));
     const submittedDraft = collabCard.draft;
@@ -1224,8 +1354,9 @@ export function GroupEditorForm({
           : cur,
       );
       collabCard.commit(savedSlice, submittedKey);
+      setCollabSubmitAttempted(false);
       const msg = t("written.groups.savedCollab", "已保存共享工具、协作与规矩配置。");
-      setCardSaved((prev) => ({ ...prev, collab: msg }));
+      toast.push({ tone: "ok", text: msg, sound: "knock" });
       onStatus?.(msg);
     } catch (err) {
       if (reqId !== genRef.current) return;
@@ -1238,27 +1369,38 @@ export function GroupEditorForm({
   // Single-submit handler (create mode)
   const handleCreateSubmit = async () => {
     if (savingCard || savingCardRef.current || avatarBusy) return;
-    setCardError((prev) => ({ ...prev, create: undefined }));
+    setBasicSubmitAttempted(true);
+    setCollabSubmitAttempted(true);
     const pendingInlineCreate = !workspaceChoice && Boolean(workspaceSelectRef.current?.isCreateOpen());
     if (!workspaceChoice && !pendingInlineCreate) {
-      reportCardError("create", "请先选择目标工作区或点击「+ 新建工作区」就地创建。", "grp-ws-select");
+      reportCardError(
+        "create",
+        t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"),
+        "grp-ws-select",
+      );
       return;
     }
     if (pendingInlineCreate) {
       const wsErr = workspaceSelectRef.current?.validatePendingCreate();
       if (wsErr) {
-        reportCardError("create", wsErr, "grp-ws-select");
         return;
       }
     }
     const trimmedName = basicCard.draft.groupName.trim();
     if (!trimmedName) {
-      reportCardError("create", "请填写项目组名称。", "grp-name");
+      reportCardError("create", t("written.groups.err.nameRequired", "请填写项目组名称。"), "grp-name");
       return;
     }
     const parsedMembers = parseMembersSlice(membersCard.draft);
-    if (typeof parsedMembers === "string") {
-      reportCardError("create", parsedMembers);
+    if (!Array.isArray(parsedMembers)) {
+      reportCardError("create", parsedMembers.error);
+      if (parsedMembers.memberKey) {
+        setMemberModalRequest({
+          target: parsedMembers.memberKey,
+          seq: ++memberOpenSeqRef.current,
+          focusId: parsedMembers.focusId,
+        });
+      }
       return;
     }
     const enabledList = parsedMembers.filter((m) => !m.disabled);
@@ -1314,7 +1456,11 @@ export function GroupEditorForm({
         resolvedWorkspaceId = createdId;
       }
       if (!resolvedWorkspaceId) {
-        reportCardError("create", "请先选择目标工作区或点击「+ 新建工作区」就地创建。", "grp-ws-select");
+        reportCardError(
+          "create",
+          t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"),
+          "grp-ws-select",
+        );
         return;
       }
       const params: Record<string, unknown> = { workspaceId: resolvedWorkspaceId, group: built };
@@ -1620,7 +1766,17 @@ export function GroupEditorForm({
       }
     >
       {isCreate ? (
-        <Field label="所属工作区" required htmlFor="grp-ws-select">
+        <Field
+          label={t("written.groups.field.workspaceSelect", "所属工作区")}
+          required
+          htmlFor="grp-ws-select"
+          reserveMessageSlot
+          error={
+            basicSubmitAttempted && !workspaceChoice && !workspaceSelectRef.current?.isCreateOpen()
+              ? t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。")
+              : undefined
+          }
+        >
           <WorkspaceSelect
             id="grp-ws-select"
             actionRef={workspaceSelectRef}
@@ -1686,11 +1842,22 @@ export function GroupEditorForm({
         )
       )}
 
-      <Field label={t("written.groups.field.name", "项目组名称")} required htmlFor="grp-name">
+      <Field
+        label={t("written.groups.field.name", "项目组名称")}
+        required
+        htmlFor="grp-name"
+        reserveMessageSlot
+        error={
+          basicSubmitAttempted && !basicCard.draft.groupName.trim()
+            ? t("written.groups.err.nameRequired", "请填写项目组名称。")
+            : undefined
+        }
+      >
         <input
           id="grp-name"
           data-drawer-autofocus=""
           className="sp-input"
+          aria-invalid={basicSubmitAttempted && !basicCard.draft.groupName.trim() ? "true" : undefined}
           value={basicCard.draft.groupName}
           placeholder={t("written.groups.field.namePh", "例如：核心研发组")}
           onChange={(e) => {
@@ -1708,7 +1875,6 @@ export function GroupEditorForm({
         tone="seal"
         onChange={(nextAvatar) => {
           clearCardNotice("basic");
-          if (isCreate) setCardError((prev) => (prev.create ? { ...prev, create: undefined } : prev));
           basicCard.patchDraft({ avatar: nextAvatar });
         }}
         onBusyChange={setAvatarBusy}
@@ -1720,13 +1886,14 @@ export function GroupEditorForm({
         </Field>
       ) : (
         <p className="written-single-lead-hint">
-          当前为单人项目组，已自动将唯一在岗成员「{enabledMemberOptions[0]?.label}」设为负责人。
+          {t(
+            "written.groups.field.singleLeadHint",
+            "当前为单人项目组，已自动将唯一在岗成员「{label}」设为负责人。",
+            { label: enabledMemberOptions[0]?.label ?? "" },
+          )}
         </p>
       )}
       {!isCreate && basicAdvancedFields}
-
-      {!isCreate && <ErrorNotice message={cardError.basic?.text ?? ""} seq={cardError.basic?.seq ?? 0} focusFieldId={cardError.basic?.fieldId} />}
-      {!isCreate && cardSaved.basic && <Notice tone="ok" text={cardSaved.basic} />}
     </ConfigSectionCard>
   );
 
@@ -1737,8 +1904,9 @@ export function GroupEditorForm({
       leadDispatchOnly={basicCard.draft.leadDispatchOnly}
       showLeadDispatchOnly={!isSingleEnabled}
       onLeadDispatchOnlyChange={isCreate ? (leadDispatchOnly) => { clearCardNotice("basic"); basicCard.patchDraft({ leadDispatchOnly }); } : undefined}
-      openMemberId={!isCreate ? initialFocusMemberId : undefined}
-      openMemberSeq={!isCreate ? initialFocusSeq : 0}
+      openMemberId={memberModalRequest?.target}
+      openMemberSeq={memberModalRequest?.seq ?? 0}
+      openMemberFocusId={memberModalRequest?.focusId}
       saveBusy={savingCard !== null}
       onSaveMembers={!isCreate ? saveMembersDirect : undefined}
       patrolMemberId={collabCard.baseline.patrolEnabled ? collabCard.baseline.patrolMemberId : undefined}
@@ -1778,12 +1946,10 @@ export function GroupEditorForm({
       footerNotice={
         <>
           {renderSkillGuardBanner(membersSkillGuard, handleQuickRemoveMemberSkills)}
-          {!isCreate && <ErrorNotice message={cardError.members?.text ?? ""} seq={cardError.members?.seq ?? 0} focusFieldId={cardError.members?.fieldId} />}
-          {!isCreate && cardSaved.members && <Notice tone="ok" text={cardSaved.members} />}
         </>
       }
       createDraft={() =>
-        makeMemberDraft({ id: `member-${membersCard.draft.length + 1}`, name: "", role: "" }, defaultIdentityRef, identities)
+        makeMemberDraft({ id: "", name: "", role: "" }, defaultIdentityRef, identities)
       }
       onCommitAdd={(draft) => {
         clearCardNotice("members");
@@ -1799,6 +1965,79 @@ export function GroupEditorForm({
       }}
     />
   );
+
+  const collabFieldErrors = useMemo(() => {
+    const laneNameErrors = new Map<string, string>();
+    if (!collabSubmitAttempted) {
+      return {
+        idleLeadError: undefined as string | undefined,
+        idleEscalateError: undefined as string | undefined,
+        laneRepeatError: undefined as string | undefined,
+        laneNameErrors,
+        patrolIntervalError: undefined as string | undefined,
+        sessionRotateMbError: undefined as string | undefined,
+      };
+    }
+    const slice = collabCard.draft;
+    const idleMinNum = Number.parseInt(slice.idleMinutes, 10);
+    const escalateMinNum = Number.parseInt(slice.escalateMinutes, 10);
+    const idleLeadError =
+      slice.idleEnabled && (!Number.isSafeInteger(idleMinNum) || idleMinNum < 1 || idleMinNum > 1440)
+        ? t("written.groups.err.idleMin", "空闲提醒负责人间隔需为 1～1440 分钟。")
+        : undefined;
+    const idleEscalateError =
+      slice.idleEnabled &&
+      !idleLeadError &&
+      (!Number.isSafeInteger(escalateMinNum) || escalateMinNum <= idleMinNum || escalateMinNum > 1440)
+        ? t("written.groups.err.escalateMin", "转交提醒时间需大于提醒负责人间隔（且 ≤ 1440 分钟）。")
+        : undefined;
+    const rawLaneRepeat = slice.laneRepeatMinutes.trim();
+    const laneRepeatNum = Number.parseInt(rawLaneRepeat, 10);
+    const laneRepeatError =
+      rawLaneRepeat !== "" &&
+      (!/^\d+$/.test(rawLaneRepeat) || !Number.isSafeInteger(laneRepeatNum) || laneRepeatNum < 0 || laneRepeatNum > 1440)
+        ? t("written.groups.err.laneRepeat", "角色组复提醒间隔需为 0～1440 的整数（0 关闭，留空同首报间隔）。")
+        : undefined;
+    for (let i = 0; i < slice.idleLanes.length; i += 1) {
+      const raw = slice.idleLanes[i];
+      const laneName = raw.name.replace(/[\r\n]+/g, " ").trim();
+      if (!laneName) {
+        if (slice.idleEnabled && slice.idleMode === "lanes") {
+          laneNameErrors.set(
+            raw.key,
+            t("written.groups.err.laneNameRequired", "请为第 {index} 个角色组填写名称。", { index: i + 1 }),
+          );
+        }
+      } else if (Array.from(laneName).length > 60) {
+        laneNameErrors.set(
+          raw.key,
+          t("written.groups.err.laneNameTooLong", "角色组「{prefix}…」名称需在 60 字以内。", {
+            prefix: laneName.slice(0, 12),
+          }),
+        );
+      }
+    }
+    const patrolMinNum = Number.parseInt(slice.patrolInterval, 10);
+    const patrolIntervalError =
+      slice.patrolEnabled && (!Number.isSafeInteger(patrolMinNum) || patrolMinNum < 1 || patrolMinNum > 60)
+        ? t("written.groups.err.patrolInterval", "持续巡检间隔需为 1～60 分钟。")
+        : undefined;
+    const rawRotateMb = slice.sessionRotationMb.trim();
+    const rotateMbNum = Number.parseInt(rawRotateMb, 10);
+    const sessionRotateMbError =
+      rawRotateMb !== "" &&
+      (!/^\d+$/.test(rawRotateMb) || !Number.isSafeInteger(rotateMbNum) || rotateMbNum < 0 || rotateMbNum > 1024)
+        ? t("written.groups.err.sessionRotateMb", "单次会话记录上限需为 0～1024 的整数（0 表示关闭）。")
+        : undefined;
+    return {
+      idleLeadError,
+      idleEscalateError,
+      laneRepeatError,
+      laneNameErrors,
+      patrolIntervalError,
+      sessionRotateMbError,
+    };
+  }, [collabSubmitAttempted, collabCard.draft, locale]);
 
   const collabSection = (
     <ConfigSectionCard
@@ -1823,6 +2062,7 @@ export function GroupEditorForm({
             onSave={handleSaveCollab}
             onReset={() => {
               collabCard.reset();
+              setCollabSubmitAttempted(false);
               clearCardNotice("collab");
             }}
           />
@@ -1855,6 +2095,10 @@ export function GroupEditorForm({
         laneRepeatMinutes={collabCard.draft.laneRepeatMinutes}
         lanes={collabCard.draft.idleLanes}
         members={idleWatchMembers}
+        leadMinutesError={collabFieldErrors.idleLeadError}
+        escalateMinutesError={collabFieldErrors.idleEscalateError}
+        laneRepeatError={collabFieldErrors.laneRepeatError}
+        laneNameErrors={collabFieldErrors.laneNameErrors}
         onEnabledChange={(idleEnabled) => {
           clearCardNotice("collab");
           collabCard.patchDraft({ idleEnabled });
@@ -1903,12 +2147,18 @@ export function GroupEditorForm({
           {collabCard.draft.patrolEnabled && (
             <>
               <div className="sp-form-row written-patrol-row">
-                <Field label={t("written.groups.field.patrolInterval", "巡检间隔（分钟）")} htmlFor="grp-patrol-min">
+                <Field
+                  label={t("written.groups.field.patrolInterval", "巡检间隔（分钟）")}
+                  htmlFor="grp-patrol-min"
+                  reserveMessageSlot
+                  error={collabFieldErrors.patrolIntervalError}
+                >
                   <input
                     id="grp-patrol-min"
                     type="number"
                     min={1}
                     max={60}
+                    aria-invalid={collabFieldErrors.patrolIntervalError ? "true" : undefined}
                     className="sp-input"
                     value={collabCard.draft.patrolInterval}
                     onChange={(e) => {
@@ -1917,7 +2167,11 @@ export function GroupEditorForm({
                     }}
                   />
                 </Field>
-                <Field label={t("written.groups.field.patrolTarget", "巡检目标席位")} htmlFor="grp-patrol-target">
+                <Field
+                  label={t("written.groups.field.patrolTarget", "巡检目标席位")}
+                  htmlFor="grp-patrol-target"
+                  reserveMessageSlot
+                >
                   <Select
                     id="grp-patrol-target"
                     options={patrolTargetOptions}
@@ -1938,6 +2192,8 @@ export function GroupEditorForm({
       <Field
         label={t("written.groups.field.sessionRotateMb", "单次会话记录上限（MB）")}
         htmlFor="grp-session-rotate-mb"
+        reserveMessageSlot
+        error={collabFieldErrors.sessionRotateMbError}
         hint={t(
           "written.groups.field.sessionRotateMbHint",
           "对话文件超过该大小时自动开启新会话并延续近期上下文；默认 20 MB，填 0 关闭（1～1024）。",
@@ -1948,6 +2204,7 @@ export function GroupEditorForm({
           type="number"
           min={0}
           max={1024}
+          aria-invalid={collabFieldErrors.sessionRotateMbError ? "true" : undefined}
           className="sp-input iw-num-input"
           placeholder="20"
           value={collabCard.draft.sessionRotationMb}
@@ -1962,6 +2219,14 @@ export function GroupEditorForm({
         idPrefix="grp"
         maxWaitHours={collabCard.draft.fallbackMaxWaitHours}
         mode={collabCard.draft.fallbackMode}
+        maxWaitError={
+          !parseGroupFallbackInput(collabCard.draft.fallbackMaxWaitHours, collabCard.draft.fallbackMode).ok
+            ? t(
+                "written.fallback.err.maxWaitHours",
+                "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
+              )
+            : undefined
+        }
         onMaxWaitHoursChange={(fallbackMaxWaitHours) => {
           clearCardNotice("collab");
           collabCard.patchDraft({ fallbackMaxWaitHours });
@@ -2017,9 +2282,6 @@ export function GroupEditorForm({
           }}
         />
       </div>
-
-      {!isCreate && <ErrorNotice message={cardError.collab?.text ?? ""} seq={cardError.collab?.seq ?? 0} focusFieldId={cardError.collab?.fieldId} />}
-      {!isCreate && cardSaved.collab && <Notice tone="ok" text={cardSaved.collab} />}
     </ConfigSectionCard>
   );
 
@@ -2028,6 +2290,7 @@ export function GroupEditorForm({
     return (
       <form
         className="sp-form written-editor-form"
+        noValidate
         onSubmit={(e) => {
           e.preventDefault();
           void handleCreateSubmit();
@@ -2037,8 +2300,17 @@ export function GroupEditorForm({
         {initialSeed ? (
           <Notice
             tone="info"
-            title={initialSeedLabel ? `按模板「${initialSeedLabel}」实例化新建项目组` : "按模板实例化新建项目组"}
-            text="按模板建组是一次性实例化：创建后新项目组与原模板双向独立演进、互不影响。"
+            title={
+              initialSeedLabel
+                ? t("written.groups.templateNoticeTitleNamed", "按模板「{name}」实例化新建项目组", {
+                    name: initialSeedLabel,
+                  })
+                : t("written.groups.templateNoticeTitle", "按模板实例化新建项目组")
+            }
+            text={t(
+              "written.groups.templateNoticeText",
+              "按模板建组是一次性实例化：创建后新项目组与原模板双向独立演进、互不影响。",
+            )}
           />
         ) : (
           <GroupSourceBar
@@ -2071,7 +2343,6 @@ export function GroupEditorForm({
         </AdvancedConfigDisclosure>
 
         <div className="sp-form-actions written-sticky-actions">
-          <ErrorNotice message={cardError.create?.text ?? ""} seq={cardError.create?.seq ?? 0} focusFieldId={cardError.create?.fieldId} className="written-drawer-error" />
           <CardSaveBar
             mode="create"
             dirty

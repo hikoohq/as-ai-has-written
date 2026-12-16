@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, Field, LightDialog, Notice } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, Field, LightDialog, focusFormField, usePaperToast } from "@hikoo-core/ai-weaver-ui/react";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import type { GroupMember } from "./types.js";
 
@@ -10,30 +10,30 @@ export interface MemberRestartDialogProps {
 }
 
 export function MemberRestartDialog({ member, onClose, onConfirm }: MemberRestartDialogProps) {
+  const toast = usePaperToast();
   const [mode, setMode] = useState<"refresh" | "rotate">("rotate");
   const [handoffNote, setHandoffNote] = useState("");
-  const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (!member) {
-      setError("");
       setSubmitting(false);
       return;
     }
     setMode("rotate");
     setHandoffNote("");
-    setError("");
     setSubmitting(false);
   }, [member?.id]);
+
+  const noteTooLong = mode === "rotate" && Array.from(handoffNote.trim()).length > 4000;
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!member || submitting) return;
-    setError("");
     const note = mode === "rotate" ? handoffNote.trim() : "";
     if (Array.from(note).length > 4000) {
-      setError("交接事项不能超过 4000 字。");
+      toast.push({ tone: "error", text: "交接事项不能超过 4000 字。" });
+      focusFormField("member-handoff-note");
       return;
     }
     setSubmitting(true);
@@ -44,7 +44,7 @@ export function MemberRestartDialog({ member, onClose, onConfirm }: MemberRestar
       });
       onClose();
     } catch (err) {
-      setError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setSubmitting(false);
     }
@@ -62,7 +62,7 @@ export function MemberRestartDialog({ member, onClose, onConfirm }: MemberRestar
       title={member ? `重启「${member.name}」` : "重启成员"}
     >
       <div className="written-drawer-form">
-        <form className="sp-form" onSubmit={(e) => void handleSubmit(e)}>
+        <form className="sp-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
           <div className="written-restart-modes" role="radiogroup" aria-label="重启方式">
             <label className={`written-restart-option${mode === "rotate" ? " is-selected" : ""}`}>
               <input
@@ -98,24 +98,21 @@ export function MemberRestartDialog({ member, onClose, onConfirm }: MemberRestar
             <Field
               label="额外交接重点（选填）"
               htmlFor="member-handoff-note"
+              reserveMessageSlot
+              error={noteTooLong ? "交接事项不能超过 4000 字。" : undefined}
               hint="换代已自动附带近期群聊与任务承接，此处仅需补充额外交接重点；填写后会作为群聊定向交接消息持久投递给新会话。"
             >
               <textarea
                 id="member-handoff-note"
                 data-drawer-autofocus=""
                 className="sp-textarea"
+                aria-invalid={noteTooLong ? "true" : undefined}
                 rows={5}
                 value={handoffNote}
                 placeholder="例如：已完成前两步接口联调，下一步继续修单测并回报负责人…"
                 onChange={(e) => setHandoffNote(e.target.value)}
               />
             </Field>
-          )}
-
-          {error && (
-            <div className="written-drawer-error" role="alert">
-              <Notice tone="error" text={error} />
-            </div>
           )}
 
           <div className="sp-form-actions">

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Field, LightDialog, Notice, Select, formatVortexError } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, Field, LightDialog, Notice, Select, focusFormField, formatVortexError, usePaperToast } from "@hikoo-core/ai-weaver-ui/react";
 import { normalizeDocName } from "./doc-refs.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
@@ -80,11 +80,12 @@ export function ProgressEditorDrawer({
   onSave,
 }: ProgressEditorDrawerProps) {
   const { identities } = useWrittenIdentityContext();
+  const toast = usePaperToast();
   const [title, setTitle] = useState("");
   const [status, setStatus] = useState<ProgressStatus>("in_progress");
   const [summary, setSummary] = useState("");
   const [steps, setSteps] = useState<DraftStep[]>([]);
-  const [error, setError] = useState("");
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const [saving, setSaving] = useState(false);
   const [remoteUpdated, setRemoteUpdated] = useState(false);
 
@@ -118,7 +119,7 @@ export function ProgressEditorDrawer({
     setStatus(nextStatus);
     setSummary(nextSummary);
     setSteps(nextSteps);
-    setError("");
+    setSubmitAttempted(false);
     setRemoteUpdated(false);
     openedStampRef.current = rec?.updatedAt ?? null;
     initialRef.current = {
@@ -134,7 +135,7 @@ export function ProgressEditorDrawer({
     if (!open) {
       genRef.current++;
       setSaving(false);
-      setError("");
+      setSubmitAttempted(false);
       setRemoteUpdated(false);
       return;
     }
@@ -180,11 +181,12 @@ export function ProgressEditorDrawer({
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (saving) return;
-    setError("");
+    setSubmitAttempted(true);
     const trimmedTitle = title.trim();
     const trimmedSummary = summary.trim();
     if (!trimmedTitle) {
-      setError("请填写项目进展标题。");
+      toast.push({ tone: "error", text: "请填写项目进展标题。" });
+      focusFormField("prog-title");
       return;
     }
 
@@ -193,7 +195,8 @@ export function ProgressEditorDrawer({
       const row = steps[i];
       const stTitle = row.title.trim();
       if (!stTitle) {
-        setError(`第 ${i + 1} 项步骤缺少标题。`);
+        toast.push({ tone: "error", text: `第 ${i + 1} 项步骤缺少标题。` });
+        focusFormField(`prog-step-title-${row.key}`);
         return;
       }
       const docRaw = row.doc.trim();
@@ -201,7 +204,8 @@ export function ProgressEditorDrawer({
       if (docRaw) {
         const normalized = normalizeDocName(docRaw);
         if (!normalized) {
-          setError(`第 ${i + 1} 项步骤的文档名不合法（仅支持 docs/ 下的 .md 文件名）。`);
+          toast.push({ tone: "error", text: `第 ${i + 1} 项步骤的文档名不合法（仅支持 docs/ 下的 .md 文件名）。` });
+          focusFormField(`prog-step-doc-${row.key}`);
           return;
         }
         safeDoc = normalized;
@@ -240,7 +244,7 @@ export function ProgressEditorDrawer({
       onClose();
     } catch (err) {
       if (reqId !== genRef.current) return;
-      setError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       if (reqId === genRef.current) setSaving(false);
     }
@@ -267,20 +271,27 @@ export function ProgressEditorDrawer({
             }
           />
         )}
-        <form className="sp-form" onSubmit={(e) => void handleSubmit(e)}>
+        <form className="sp-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
           <div className="sp-form-row written-progress-head-row">
-            <Field label="当前主题 / 目标" required htmlFor="prog-title">
+            <Field
+              label="当前主题 / 目标"
+              required
+              htmlFor="prog-title"
+              reserveMessageSlot
+              error={submitAttempted && !title.trim() ? "请填写项目进展标题。" : undefined}
+            >
               <input
                 id="prog-title"
                 data-drawer-autofocus=""
                 className="sp-input"
+                aria-invalid={submitAttempted && !title.trim() ? "true" : undefined}
                 value={title}
                 placeholder="例如：Q3 发布前资料核对与验收"
                 onChange={(e) => setTitle(e.target.value)}
               />
             </Field>
 
-            <Field label="总体状态" required htmlFor="prog-status">
+            <Field label="总体状态" required htmlFor="prog-status" reserveMessageSlot>
               <Select
                 id="prog-status"
                 options={PROGRESS_STATUS_OPTIONS}
@@ -304,11 +315,20 @@ export function ProgressEditorDrawer({
           <div className="sp-field">
             <span className="sp-field-label">执行步骤（{steps.length}）</span>
             <div className="written-progress-steps-editor">
-              {steps.map((step, index) => (
+              {steps.map((step, index) => {
+                const stepTitleErr = submitAttempted && !step.title.trim() ? `步骤 ${index + 1} 缺少标题。` : undefined;
+                const stepDocErr =
+                  submitAttempted && Boolean(step.doc.trim()) && !normalizeDocName(step.doc.trim())
+                    ? `步骤 ${index + 1} 的文档名仅支持 docs/ 下的单层文件名（不能含路径分隔符）。`
+                    : undefined;
+                const stepErr = stepTitleErr ?? stepDocErr;
+                return (
                 <div key={step.key} className="written-progress-step-edit">
                   <div className="written-progress-step-edit-row">
                     <input
+                      id={`prog-step-title-${step.key}`}
                       className="sp-input"
+                      aria-invalid={stepTitleErr ? "true" : undefined}
                       value={step.title}
                       placeholder={`步骤 ${index + 1} 标题`}
                       aria-label={`步骤 ${index + 1} 标题`}
@@ -370,7 +390,9 @@ export function ProgressEditorDrawer({
                       />
                     )}
                     <input
+                      id={`prog-step-doc-${step.key}`}
                       className="sp-input"
+                      aria-invalid={stepDocErr ? "true" : undefined}
                       value={step.doc}
                       placeholder="关联 docs/ 文件名（选填）"
                       onChange={(e) => updateStep(step.key, { doc: e.target.value })}
@@ -382,8 +404,12 @@ export function ProgressEditorDrawer({
                       onChange={(e) => updateStep(step.key, { note: e.target.value })}
                     />
                   </div>
+                  <div className="sp-field-slot" role={stepErr ? "alert" : undefined}>
+                    {stepErr ? <span className="sp-field-error">{stepErr}</span> : null}
+                  </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
             <div className="written-progress-steps-add">
               <Button size="small" onClick={addStep}>
@@ -392,12 +418,6 @@ export function ProgressEditorDrawer({
               </Button>
             </div>
           </div>
-
-          {error && (
-            <div className="written-drawer-error" role="alert">
-              <Notice tone="error" text={error} />
-            </div>
-          )}
 
           <div className="sp-form-actions written-sticky-actions">
             <Button size="small" disabled={saving} onClick={onClose}>

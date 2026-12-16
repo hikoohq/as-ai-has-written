@@ -15,6 +15,7 @@ import {
   formatVortexError,
   supportsTuiResume,
   targetLabel,
+  usePaperToast,
   useUiBridge,
   useUiEvent,
   useUiLocale,
@@ -225,7 +226,7 @@ export function RelayWorkspaceView({
   const [renameOpen, setRenameOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const toast = usePaperToast();
   const [rightPreview, setRightPreview] = useState<RightPreviewTarget | null>(null);
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [deriveCatalog, setDeriveCatalog] = useState<DeriveCatalogResponse | null>(null);
@@ -338,7 +339,6 @@ export function RelayWorkspaceView({
     setRightPreview(null);
     setRenameOpen(false);
     setConfirmDelete(false);
-    setDeleteError(null);
     setHandoffPending(false);
     setComposerExpanded(false);
     setSwitchedNativeCommands(null);
@@ -688,19 +688,22 @@ export function RelayWorkspaceView({
       if (await slash.interceptSubmit()) return;
     }
     const isSlashExec = overrideText !== undefined && commandMode !== "text";
-    if (!isSlashExec && attachments.hasPending) {
+    const preserveDifferentDraft =
+      overrideText !== undefined && draftRef.current.trim() !== overrideText.trim();
+    const isDetachedOverride = isSlashExec || preserveDifferentDraft;
+    if (!isDetachedOverride && attachments.hasPending) {
       onStatus(t("written.attach.waitUpload", "图片正在处理或上传，请稍候再发送。"));
       return;
     }
-    if (!isSlashExec && attachments.hasErrors) {
+    if (!isDetachedOverride && attachments.hasErrors) {
       onStatus(t("written.attach.fixFailed", "存在上传失败的图片，请先重试或移除后再发送。"), true);
       return;
     }
     const text = (overrideText ?? draftRef.current).trim();
-    const activeItems = isSlashExec ? [] : quoteQueueRef.current;
+    const activeItems = isDetachedOverride ? [] : quoteQueueRef.current;
     const activeQuotes = activeItems.length > 0 ? toPayloadQuotes(activeItems) : undefined;
     const canSendQuoteOnly = Boolean(activeQuotes && hasAnyQuoteNote(activeQuotes));
-    const activeAttachments = !isSlashExec && attachments.readyAttachments.length > 0 ? attachments.readyAttachments : undefined;
+    const activeAttachments = !isDetachedOverride && attachments.readyAttachments.length > 0 ? attachments.readyAttachments : undefined;
     if (!text && !canSendQuoteOnly && !activeAttachments) return;
     const identityRef = refFromKey(selectedIdentityKey) ?? freshDetail.meta.currentIdentityRef;
     if (!identityRef) {
@@ -719,8 +722,8 @@ export function RelayWorkspaceView({
     const sentWsId = workspaceId;
     const sentThreadId = threadId;
     const sentQuoteKey = `relay:${sentWsId}:${sentThreadId}`;
-    const prevDraft = draftRef.current;
-    const prevQuotes = activeItems.length > 0 ? [...activeItems] : null;
+    const prevDraft = preserveDifferentDraft ? "" : draftRef.current;
+    const prevQuotes = !preserveDifferentDraft && activeItems.length > 0 ? [...activeItems] : null;
 
     setSending(true);
     const overridesReady = await overrideSaveQueueRef.current.waitForSettled();
@@ -736,10 +739,12 @@ export function RelayWorkspaceView({
 
     const detached = activeAttachments ? attachments.detachForSubmit() : null;
 
-    // Synchronously clear draft, quotes & attachments at submit time.
-    draftRef.current = "";
-    setDraft("");
-    saveRelayDraft(sentWsId, sentThreadId, "");
+    // Synchronously clear draft, quotes & attachments at submit time (never clear a different user draft).
+    if (!preserveDifferentDraft) {
+      draftRef.current = "";
+      setDraft("");
+      saveRelayDraft(sentWsId, sentThreadId, "");
+    }
     if (prevQuotes) {
       quoteQueueRef.current = [];
       saveQuoteDraft(sentQuoteKey, []);
@@ -1059,17 +1064,26 @@ export function RelayWorkspaceView({
   const handleDeleteThread = async () => {
     if (!bridge || deleting) return;
     setDeleting(true);
-    setDeleteError(null);
     try {
       await bridge.invoke("relay.delete", { workspaceId, threadId });
       setConfirmDelete(false);
-      setDeleteError(null);
       onStatus(t("written.relay.delete.success", "已删除该多身份接力线程。"));
       await onRefreshCatalog();
       onDeleted();
     } catch (err) {
       const msg = formatWrittenError(err);
-      setDeleteError(msg);
+      toast.push({
+        tone: "error",
+        text: msg,
+        durationMs: 6500,
+        action: {
+          label: t("written.relay.subagent.viewInLibrary", "前往友AI之馆查看"),
+          onClick: () => {
+            setConfirmDelete(false);
+            onOpenWorkspace(workspaceId, "branches");
+          },
+        },
+      });
       onStatus(msg, true);
       await Promise.all([refresh({ silent: true }), onRefreshCatalog()]).catch(() => undefined);
     } finally {
@@ -1180,7 +1194,6 @@ export function RelayWorkspaceView({
       danger: true,
       separatorBefore: true,
       onSelect: () => {
-        setDeleteError(null);
         setConfirmDelete(true);
       },
     },
@@ -2030,33 +2043,11 @@ export function RelayWorkspaceView({
       <ConfirmDialog
         open={confirmDelete}
         title={t("written.relay.delete.title", "确认删除接力线程「{title}」？", { title: meta.title })}
-        text={
-          <>
-            <span>
-              {t(
-                "written.relay.delete.confirmText",
-                "将移除「{title}」在工作区 .hikoo/relay/ 下的对话账本（不会改动原 Git 仓库）；历史残余工作树将自动安全清理。",
-                { title: meta.title },
-              )}
-            </span>
-            {deleteError && (
-              <span className="relay-delete-error sp-selectable" role="alert">
-                {deleteError}
-                <button
-                  type="button"
-                  className="relay-delete-library-link"
-                  onClick={() => {
-                    setConfirmDelete(false);
-                    setDeleteError(null);
-                    onOpenWorkspace(workspaceId, "branches");
-                  }}
-                >
-                  {t("written.relay.subagent.viewInLibrary", "前往友AI之馆查看")}
-                </button>
-              </span>
-            )}
-          </>
-        }
+        text={t(
+          "written.relay.delete.confirmText",
+          "将移除「{title}」在工作区 .hikoo/relay/ 下的对话账本（不会改动原 Git 仓库）；历史残余工作树将自动安全清理。",
+          { title: meta.title },
+        )}
         confirmLabel={
           deleting
             ? t("written.relay.delete.deletingBtn", "正在清理并删除…")
@@ -2068,7 +2059,6 @@ export function RelayWorkspaceView({
         onCancel={() => {
           if (!deleting) {
             setConfirmDelete(false);
-            setDeleteError(null);
           }
         }}
         onConfirm={() => void handleDeleteThread()}

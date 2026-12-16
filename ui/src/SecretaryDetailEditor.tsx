@@ -12,11 +12,12 @@ import {
   EmptyState,
   Field,
   MarketCategoryList,
-  Notice,
   SaveBoundaryPill,
   StatusBadge,
   UserTagEditor,
+  focusFormField,
   formatVortexError,
+  usePaperToast,
   useUiBridge,
   useUiEvent,
   useUiLocale,
@@ -254,19 +255,17 @@ export function SecretaryDetailEditor({
   const identityFieldRef = useRef<HTMLDivElement | null>(null);
   const [savingBasic, setSavingBasic] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
-  const [basicNotice, setBasicNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [basicSubmitAttempted, setBasicSubmitAttempted] = useState(false);
+  const toast = usePaperToast();
 
   const [permissions, setPermissions] = useState<SecretaryPermissions>(() => ({ ...DEFAULT_SECRETARY_PERMISSIONS }));
   const [approvalMode, setApprovalMode] = useState<SecretaryApprovalMode>("manual");
   const [savingPermissions, setSavingPermissions] = useState(false);
-  const [permissionsNotice, setPermissionsNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   const [soul, setSoul] = useState("");
   const [memory, setMemory] = useState("");
   const [savingSoul, setSavingSoul] = useState(false);
   const [savingMemory, setSavingMemory] = useState(false);
-  const [soulNotice, setSoulNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-  const [memoryNotice, setMemoryNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [groupsDirty, setGroupsDirty] = useState(false);
   const [headerBusy, setHeaderBusy] = useState<string | null>(null);
   const [confirmSetChief, setConfirmSetChief] = useState(false);
@@ -363,22 +362,19 @@ export function SecretaryDetailEditor({
         const keepDirty = Boolean(opts.preserveDirty && sameSecretary);
         hydratedIdRef.current = secretaryId;
         syncBasicFromConfig(next.config, !keepDirty);
-        if (!keepDirty) setBasicNotice(null);
+        if (!keepDirty) setBasicSubmitAttempted(false);
         if (!keepDirty || !permissionsDirtyRef.current) {
           setPermissions(resolveSecretaryPermissions(next.config));
           setApprovalMode(resolveSecretaryApprovalMode(next.config));
-          if (!keepDirty) setPermissionsNotice(null);
         }
         setUserTags(next.userTags ? [...next.userTags] : []);
         if (!keepDirty || !soulDirtyRef.current) {
           soulDirtyRef.current = false;
           setSoul(next.soul ?? "");
-          if (!keepDirty) setSoulNotice(null);
         }
         if (!keepDirty || !memoryDirtyRef.current) {
           memoryDirtyRef.current = false;
           setMemory(next.memory ?? "");
-          if (!keepDirty) setMemoryNotice(null);
         }
       } else {
         syncBasicFromConfig(next.config, false);
@@ -513,16 +509,24 @@ export function SecretaryDetailEditor({
   const handleSaveBasic = async (event?: React.FormEvent) => {
     event?.preventDefault();
     if (!bridge || savingBasic || avatarBusy) return;
+    setBasicSubmitAttempted(true);
     const cfg = state?.config;
     const touched = basicTouchedRef.current;
     const include = (field: BasicField) => !cfg || touched.has(field);
     const trimmedName = name.trim() || matchedIdentity?.name.trim() || "";
     if (include("name") && !trimmedName) {
-      return setBasicNotice({ tone: "error", text: "请先选择身份或填写秘书名称。" });
+      toast.push({ tone: "error", text: t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。") });
+      focusFormField("sec-edit-name");
+      return;
     }
     const decoded = decodeSecretaryIdentityKey(identity);
     if ((include("enabled") || include("identity")) && enabled && !decoded.identity && !decoded.harness) {
-      return setBasicNotice({ tone: "error", text: "启用秘书前请先选择一个默认或自定义身份。" });
+      toast.push({
+        tone: "error",
+        text: t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。"),
+      });
+      focusFormField(identityFieldRef.current);
+      return;
     }
     const submittedName = name;
     const submittedAvatar = avatar;
@@ -576,10 +580,12 @@ export function SecretaryDetailEditor({
         const rawMb = rotationMbInput.trim();
         const parsedMb = Number.parseInt(rawMb, 10);
         if (!/^\d+$/.test(rawMb) || !Number.isSafeInteger(parsedMb) || parsedMb < 1 || parsedMb > 1024) {
-          return setBasicNotice({
+          toast.push({
             tone: "error",
             text: t("written.sec.err.sessionRotateMb", "单次会话记录上限需为 1～1024 的整数（如需关闭请取消勾选开关）。"),
           });
+          focusFormField("sec-edit-rotate-mb");
+          return;
         }
         lastNonZeroRotationMbRef.current = parsedMb;
         payload.sessionRotation = { maxFileSizeMb: parsedMb };
@@ -589,13 +595,15 @@ export function SecretaryDetailEditor({
     if (include("fallback")) {
       const parsedFallback = parseGroupFallbackInput(fallbackMaxWaitHours, fallbackMode);
       if (!parsedFallback.ok) {
-        return setBasicNotice({
+        toast.push({
           tone: "error",
           text: t(
             "written.fallback.err.maxWaitHours",
             "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
           ),
         });
+        focusFormField(`sec-detail-${secretaryId}-fallback-hours`);
+        return;
       }
       payload.fallback = parsedFallback.config;
       submitted.fallback = fallbackPolicyKey(fallbackMaxWaitHours, fallbackMode);
@@ -613,31 +621,35 @@ export function SecretaryDetailEditor({
       );
       if (!fbCheck.ok) {
         if (fbCheck.code === "FALLBACK_SELF_IDENTITY") {
-          return setBasicNotice({
+          toast.push({
             tone: "error",
             text: t("written.fallback.err.secSelfIdentity", "秘书的备选身份链不能包含自身主身份。"),
           });
+          return;
         }
         if (fbCheck.code === "FALLBACK_DISPATCH_ONLY") {
-          return setBasicNotice({
+          toast.push({
             tone: "error",
             text: t("written.fallback.err.secDispatchOnly", "备选身份「{id}」仅支持群聊派发，不可用于秘书，请移除后重试。", {
               id: fbCheck.identityId ?? "",
             }),
           });
+          return;
         }
         if (fbCheck.code === "FALLBACK_INVALID_ID") {
-          return setBasicNotice({
+          toast.push({
             tone: "error",
             text: t("written.fallback.err.secInvalidId", "备选身份 ID「{id}」格式无效，请移除后重试。", {
               id: fbCheck.identityId ?? "",
             }),
           });
+          return;
         }
-        return setBasicNotice({
+        toast.push({
           tone: "error",
           text: t("written.fallback.err.secLimitExceeded", "秘书的备选身份最多可配置 8 项。"),
         });
+        return;
       }
       if (include("fallbackIdentities")) {
         payload.fallbackIdentities = fbCheck.ids;
@@ -646,7 +658,6 @@ export function SecretaryDetailEditor({
     }
 
     setSavingBasic(true);
-    setBasicNotice(null);
     try {
       if (Object.keys(payload).length > 1) {
         await bridge.invoke("secretary.configure", payload);
@@ -660,12 +671,13 @@ export function SecretaryDetailEditor({
         }
       }
       await Promise.all([loadDetail(), onRefreshAll()]);
+      setBasicSubmitAttempted(false);
       const savedMsg = t("written.sec.cardBasic.saved", "基础信息与运行配置已保存。");
-      setBasicNotice({ tone: "ok", text: savedMsg });
+      toast.push({ tone: "ok", text: savedMsg, sound: "knock" });
       onStatus(savedMsg);
     } catch (err) {
       const msg = formatVortexError(err);
-      setBasicNotice({ tone: "error", text: msg });
+      toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingBasic(false);
@@ -676,7 +688,6 @@ export function SecretaryDetailEditor({
     event?.preventDefault();
     if (!bridge || savingPermissions) return;
     setSavingPermissions(true);
-    setPermissionsNotice(null);
     try {
       const prevMode = state ? resolveSecretaryApprovalMode(state.config) : "manual";
       const widenedWithPending =
@@ -695,11 +706,11 @@ export function SecretaryDetailEditor({
             "授权权限与审批设置已保存（调宽审批模式仅对后续新提案生效，队列中历史草稿仍需手动确认）。",
           )
         : t("written.sec.cardPerms.saved", "授权权限与审批设置已保存。");
-      setPermissionsNotice({ tone: "ok", text: savedMsg });
+      toast.push({ tone: "ok", text: savedMsg, sound: "knock" });
       onStatus(savedMsg);
     } catch (err) {
       const msg = formatVortexError(err);
-      setPermissionsNotice({ tone: "error", text: msg });
+      toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingPermissions(false);
@@ -709,22 +720,21 @@ export function SecretaryDetailEditor({
   const handleSaveSoul = async () => {
     if (!bridge || savingSoul) return;
     if (!soulDirty) {
-      setSoulNotice({ tone: "ok", text: "SOUL.md 当前无未保存改动。" });
+      toast.push({ tone: "info", text: "SOUL.md 当前无未保存改动。" });
       return;
     }
     const savedSoul = soul;
     setSavingSoul(true);
-    setSoulNotice(null);
     try {
       await bridge.invoke("secretary.configure", { secretaryId, soul: savedSoul });
       if (soulValRef.current === savedSoul) soulDirtyRef.current = false;
       await Promise.all([loadDetail(), onRefreshAll()]);
       const msg = "SOUL.md 已保存（下次新会话按新人格启动；若会话正在运行将自动重置）。";
-      setSoulNotice({ tone: "ok", text: msg });
+      toast.push({ tone: "ok", text: msg, sound: "knock" });
       onStatus(msg);
     } catch (err) {
       const msg = formatVortexError(err);
-      setSoulNotice({ tone: "error", text: msg });
+      toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingSoul(false);
@@ -734,22 +744,21 @@ export function SecretaryDetailEditor({
   const handleSaveMemory = async () => {
     if (!bridge || savingMemory) return;
     if (!memoryDirty) {
-      setMemoryNotice({ tone: "ok", text: "MEMORY.md 当前无未保存改动。" });
+      toast.push({ tone: "info", text: "MEMORY.md 当前无未保存改动。" });
       return;
     }
     const savedMemory = memory;
     setSavingMemory(true);
-    setMemoryNotice(null);
     try {
       await bridge.invoke("secretary.configure", { secretaryId, memory: savedMemory });
       if (memoryValRef.current === savedMemory) memoryDirtyRef.current = false;
       await Promise.all([loadDetail(), onRefreshAll()]);
       const msg = "MEMORY.md 已保存（立即生效，不打断当前活会话）。";
-      setMemoryNotice({ tone: "ok", text: msg });
+      toast.push({ tone: "ok", text: msg, sound: "knock" });
       onStatus(msg);
     } catch (err) {
       const msg = formatVortexError(err);
-      setMemoryNotice({ tone: "error", text: msg });
+      toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingMemory(false);
@@ -1040,7 +1049,7 @@ export function SecretaryDetailEditor({
                       onSave={() => handleSaveBasic()}
                       onReset={() => {
                         syncBasicFromConfig(config, true);
-                        setBasicNotice(null);
+                        setBasicSubmitAttempted(false);
                       }}
                     />
                   }
@@ -1049,6 +1058,12 @@ export function SecretaryDetailEditor({
                     <Field
                       label="绑定标准 Hikoo 身份"
                       required={enabled}
+                      reserveMessageSlot
+                      error={
+                        basicSubmitAttempted && enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness
+                          ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
+                          : undefined
+                      }
                       hint={
                         isBoundDispatchOnly
                           ? "当前绑定的身份属于「仅群聊派发」桌面适配器，不支持直连秘书，请改绑其他身份或停用。"
@@ -1061,7 +1076,7 @@ export function SecretaryDetailEditor({
                           (key) => {
                             applyIdentityChange(key);
                           },
-                          (text) => setBasicNotice({ tone: "error", text }),
+                          (text) => toast.push({ tone: "error", text }),
                         );
                         return (
                           <>
@@ -1080,7 +1095,7 @@ export function SecretaryDetailEditor({
                                   openQuickDerive((created) => {
                                     const nextVal = resolveQuickDeriveInteractiveKey(created, adapterCapabilities);
                                     if (!nextVal) {
-                                      setBasicNotice({
+                                      toast.push({
                                         tone: "error",
                                         text: "刚派生的身份属于「仅群聊派发」桌面适配器，不支持直连秘书；身份已创建但未换绑。",
                                       });
@@ -1118,6 +1133,14 @@ export function SecretaryDetailEditor({
                     scope="secretary"
                     maxWaitHours={fallbackMaxWaitHours}
                     mode={fallbackMode}
+                    maxWaitError={
+                      !parseGroupFallbackInput(fallbackMaxWaitHours, fallbackMode).ok
+                        ? t(
+                            "written.fallback.err.maxWaitHours",
+                            "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
+                          )
+                        : undefined
+                    }
                     onMaxWaitHoursChange={(nextHours) => {
                       markBasicField("fallback", fallbackPolicyKey(nextHours, fallbackMode), serverFallbackPolicyKey(config));
                       setFallbackMaxWaitHours(nextHours);
@@ -1128,10 +1151,21 @@ export function SecretaryDetailEditor({
                     }}
                   />
 
-                  <Field label="秘书名称" htmlFor="sec-edit-name" className="written-compact-field">
+                  <Field
+                    label="秘书名称"
+                    htmlFor="sec-edit-name"
+                    className="written-compact-field"
+                    reserveMessageSlot
+                    error={
+                      basicSubmitAttempted && !(name.trim() || matchedIdentity?.name.trim())
+                        ? t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。")
+                        : undefined
+                    }
+                  >
                     <input
                       id="sec-edit-name"
                       className="sp-input"
+                      aria-invalid={basicSubmitAttempted && !(name.trim() || matchedIdentity?.name.trim()) ? "true" : undefined}
                       value={name}
                       placeholder={matchedIdentity?.name || "例如：主研发秘书"}
                       onChange={(e) => {
@@ -1292,38 +1326,54 @@ export function SecretaryDetailEditor({
                         "对话文件超过设定上限时自动开启新会话并延续近期上下文（完整保留人格、记忆与历史记录）。",
                       )}
                     </p>
-                    {rotationEnabled && (
-                      <div className="wsc-rotation-threshold">
-                        <label htmlFor="sec-edit-rotate-mb" className="wsc-rotation-label">
-                          {t("written.sec.rotation.thresholdLabel", "单次会话记录上限")}
-                        </label>
-                        <input
-                          id="sec-edit-rotate-mb"
-                          type="number"
-                          min={1}
-                          max={1024}
-                          className="sp-input iw-num-input wsc-rotation-input"
-                          placeholder={String(DEFAULT_SECRETARY_ROTATION_MB)}
-                          value={rotationMbInput}
-                          onChange={(e) => {
-                            const nextVal = e.target.value;
-                            const trimmed = nextVal.trim();
-                            const parsed = Number.parseInt(trimmed, 10);
-                            if (/^\d+$/.test(trimmed) && parsed >= 1 && parsed <= 1024) {
-                              lastNonZeroRotationMbRef.current = parsed;
-                            }
-                            setRotationMbInput(nextVal);
-                            markBasicField("sessionRotation", rotationKey(true, nextVal), serverRotationKey(config));
-                          }}
-                        />
-                        <span className="wsc-rotation-unit">
-                          {t("written.sec.rotation.thresholdUnit", "MB（默认 20，范围 1～1024）")}
-                        </span>
-                      </div>
-                    )}
+                    {rotationEnabled && (() => {
+                      const rawMb = rotationMbInput.trim();
+                      const parsedMb = Number.parseInt(rawMb, 10);
+                      const rotationMbError =
+                        basicSubmitAttempted &&
+                        (!/^\d+$/.test(rawMb) || !Number.isSafeInteger(parsedMb) || parsedMb < 1 || parsedMb > 1024)
+                          ? t(
+                              "written.sec.err.sessionRotateMb",
+                              "单次会话记录上限需为 1～1024 的整数（如需关闭请取消勾选开关）。",
+                            )
+                          : undefined;
+                      return (
+                        <>
+                          <div className="wsc-rotation-threshold">
+                            <label htmlFor="sec-edit-rotate-mb" className="wsc-rotation-label">
+                              {t("written.sec.rotation.thresholdLabel", "单次会话记录上限")}
+                            </label>
+                            <input
+                              id="sec-edit-rotate-mb"
+                              type="number"
+                              min={1}
+                              max={1024}
+                              aria-invalid={rotationMbError ? "true" : undefined}
+                              className="sp-input iw-num-input wsc-rotation-input"
+                              placeholder={String(DEFAULT_SECRETARY_ROTATION_MB)}
+                              value={rotationMbInput}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                const trimmed = nextVal.trim();
+                                const parsed = Number.parseInt(trimmed, 10);
+                                if (/^\d+$/.test(trimmed) && parsed >= 1 && parsed <= 1024) {
+                                  lastNonZeroRotationMbRef.current = parsed;
+                                }
+                                setRotationMbInput(nextVal);
+                                markBasicField("sessionRotation", rotationKey(true, nextVal), serverRotationKey(config));
+                              }}
+                            />
+                            <span className="wsc-rotation-unit">
+                              {t("written.sec.rotation.thresholdUnit", "MB（默认 20，范围 1～1024）")}
+                            </span>
+                          </div>
+                          <div className="sp-field-slot" role={rotationMbError ? "alert" : undefined} aria-live="polite">
+                            {rotationMbError ? <span className="sp-field-error">{rotationMbError}</span> : null}
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
-
-                  {basicNotice && <Notice tone={basicNotice.tone} text={basicNotice.text} />}
                 </ConfigSectionCard>
               </div>
             </div>
@@ -1352,7 +1402,6 @@ export function SecretaryDetailEditor({
                         permissionsDirtyRef.current = false;
                         setPermissions(resolveSecretaryPermissions(config));
                         setApprovalMode(resolveSecretaryApprovalMode(config));
-                        setPermissionsNotice(null);
                       }}
                     />
                   }
@@ -1376,8 +1425,6 @@ export function SecretaryDetailEditor({
                   />
 
                   <BuiltinMcpCard scope="secretary" />
-
-                  {permissionsNotice && <Notice tone={permissionsNotice.tone} text={permissionsNotice.text} />}
                 </ConfigSectionCard>
               </div>
             </div>
@@ -1437,7 +1484,6 @@ export function SecretaryDetailEditor({
                       onReset={() => {
                         soulDirtyRef.current = false;
                         setSoul(state.soul ?? "");
-                        setSoulNotice(null);
                       }}
                     />
                   }
@@ -1450,11 +1496,9 @@ export function SecretaryDetailEditor({
                     placeholder={t("written.sec.cardSoul.ph", "描述这位秘书的性格底色、对你的称呼、说话风格、沟通节奏与边界…")}
                     onChange={(e) => {
                       soulDirtyRef.current = true;
-                      setSoulNotice(null);
                       setSoul(e.target.value);
                     }}
                   />
-                  {soulNotice && <Notice tone={soulNotice.tone} text={soulNotice.text} />}
                 </ConfigSectionCard>
               </div>
 
@@ -1493,7 +1537,6 @@ export function SecretaryDetailEditor({
                       onReset={() => {
                         memoryDirtyRef.current = false;
                         setMemory(state.memory ?? "");
-                        setMemoryNotice(null);
                       }}
                     />
                   }
@@ -1506,11 +1549,9 @@ export function SecretaryDetailEditor({
                     placeholder={t("written.sec.cardMemory.ph", "记录长期有效的个人偏好、常用项目背景、作息习惯与重要约定…")}
                     onChange={(e) => {
                       memoryDirtyRef.current = true;
-                      setMemoryNotice(null);
                       setMemory(e.target.value);
                     }}
                   />
-                  {memoryNotice && <Notice tone={memoryNotice.tone} text={memoryNotice.text} />}
                 </ConfigSectionCard>
               </div>
             </div>

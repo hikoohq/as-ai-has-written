@@ -336,7 +336,6 @@ export function SecretaryApprovals({
     return init;
   });
   const toast = usePaperToast();
-  const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [arrivedIds, setArrivedIds] = useState<Record<string, true>>({});
   const [stampedId, setStampedId] = useState<string | null>(null);
@@ -410,27 +409,12 @@ export function SecretaryApprovals({
       }
       return changed ? next : prev;
     });
-    setErrors((prev) => {
-      const next: Record<string, string> = {};
-      let changed = false;
-      for (const [k, v] of Object.entries(prev)) {
-        if (valid.has(k)) next[k] = v;
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
   }, [pendingKey, prefix, secretaryId]);
 
   if (pending.length === 0) return null;
 
   const runDecision = (item: SecretaryApproval, action: "approve" | "reject") => {
     setBusy((prev) => ({ ...prev, [item.id]: true }));
-    setErrors((prev) => {
-      if (!prev[item.id]) return prev;
-      const next = { ...prev };
-      delete next[item.id];
-      return next;
-    });
     const key = draftKey(item.id);
     const editedText = action === "approve" && item.kind === "group-message" ? persistedApprovalDrafts.get(key) : undefined;
     const promise = action === "approve" ? onApprove(item, editedText) : onReject(item);
@@ -466,7 +450,7 @@ export function SecretaryApprovals({
         );
       })
       .catch((err) => {
-        setErrors((prev) => ({ ...prev, [item.id]: formatVortexError(err) }));
+        toast.push({ tone: "error", text: formatVortexError(err) });
       })
       .finally(() => {
         setBusy((prev) => {
@@ -614,7 +598,6 @@ export function SecretaryApprovals({
                     : "";
                 const draftVal = Object.hasOwn(drafts, item.id) ? drafts[item.id] : (item.text ?? "");
                 const isBusy = Boolean(busy[item.id]);
-                const errMsg = errors[item.id];
                 const canJumpGroup = item.kind !== "create-group" && Boolean(item.workspaceId);
                 const cardTitle =
                   item.kind === "governed-action" && item.governedAction
@@ -683,11 +666,6 @@ export function SecretaryApprovals({
                           setDrafts((prev) => ({ ...prev, [item.id]: val }));
                         }}
                       />
-                    )}
-                    {errMsg && (
-                      <div className="written-sec-approval-error">
-                        <Notice tone="error" text={errMsg} />
-                      </div>
                     )}
                     <div className="written-sec-approval-actions">
                       <Button

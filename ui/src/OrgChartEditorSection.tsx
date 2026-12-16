@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
-  Button, CardSaveBar, ConfigSectionCard, Field, Notice, PaperSegmented, SaveBoundaryPill, Select,
-  useUiBridge, useUiEvent, useUiLocale, formatVortexError,
+  Button, CardSaveBar, ConfigSectionCard, Field, LightDialog, Notice, PaperSegmented, SaveBoundaryPill, Select,
+  usePaperToast, useUiBridge, useUiEvent, useUiLocale, formatVortexError,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { Icon, memberDisplayName, type Group } from "./types.js";
@@ -46,6 +46,7 @@ export function OrgChartEditorSection({
 }: OrgChartEditorSectionProps) {
   const locale = useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const configPanelId = useId();
   const [configExpanded, setConfigExpanded] = useState(false);
   const [tab, setTab] = useState<EditorTab>("structure");
@@ -106,7 +107,11 @@ export function OrgChartEditorSection({
     } catch (err) {
       if (seq === loadSeqRef.current) {
         const msg = formatVortexError(err);
-        setLoadError(msg);
+        if (loadedRef.current) {
+          toast.push({ tone: "error", text: msg });
+        } else {
+          setLoadError(msg);
+        }
         if (isForceReload) onStatusRef.current(msg, true);
       }
     } finally {
@@ -115,7 +120,7 @@ export function OrgChartEditorSection({
         setReloading(false);
       }
     }
-  }, [bridge, workspaceId, applyServer]);
+  }, [bridge, workspaceId, applyServer, toast]);
 
   useEffect(() => {
     loadedRef.current = false;
@@ -166,7 +171,9 @@ export function OrgChartEditorSection({
         setConflict(true);
         onStatus(t("written.org.conflictToast", "盘上组织架构图已被更新，已保留本地草稿。"), true);
       } else {
-        onStatus(formatVortexError(err), true);
+        const msg = formatVortexError(err);
+        toast.push({ tone: "error", text: msg });
+        onStatus(msg, true);
       }
     } finally { setSaving(false); }
   };
@@ -177,7 +184,11 @@ export function OrgChartEditorSection({
     try {
       applyServer(await bridge.invoke<OrgChartGetResult>("orgChart.generate", { workspaceId }));
       onStatus(t("written.org.generated", "已通过 AI 重新提炼并保存组织架构图。"));
-    } catch (err) { onStatus(formatVortexError(err), true); }
+    } catch (err) {
+      const msg = formatVortexError(err);
+      toast.push({ tone: "error", text: msg });
+      onStatus(msg, true);
+    }
     finally { setGenerating(false); }
   };
 
@@ -187,7 +198,11 @@ export function OrgChartEditorSection({
     try {
       applyServer(await bridge.invoke<OrgChartGetResult>("orgChart.reset", { workspaceId }));
       onStatus(t("written.org.resetDone", "已恢复自动推导的组织架构图。"));
-    } catch (err) { onStatus(formatVortexError(err), true); }
+    } catch (err) {
+      const msg = formatVortexError(err);
+      toast.push({ tone: "error", text: msg });
+      onStatus(msg, true);
+    }
     finally { setResetting(false); }
   };
 
@@ -318,27 +333,7 @@ export function OrgChartEditorSection({
           </div>
         ) : draft ? (
           <div className="woc-editor-body" inert={busyAny || undefined} aria-busy={busyAny || undefined}>
-            {loadError && <Notice tone="error" text={loadError} />}
             {warning && <Notice tone="warn" text={warning} />}
-            {conflict && (
-              <Notice
-                tone="warn"
-                text={t(
-                  "written.org.conflictNotice",
-                  "盘上组织架构图已被其他操作更新（ORG_CHART_CONFLICT），已完整保留你的本地草稿。",
-                )}
-                actions={
-                  <div className="woc-conflict-actions">
-                    <Button size="small" variant="quiet" data-org-conflict-reload="" onClick={() => void fetchChart({ force: true })}>
-                      {t("written.org.conflictReload", "重新载入最新图谱")}
-                    </Button>
-                    <Button size="small" variant="primary" busy={saving} data-org-conflict-overwrite="" onClick={() => void handleSave(true)}>
-                      {t("written.org.conflictOverwrite", "强制覆盖保存")}
-                    </Button>
-                  </div>
-                }
-              />
-            )}
 
             {/* Upper half: live embedded canvas sharing the single draft with fullscreen OrgChartModal */}
             <div className="woc-canvas-embed" data-org-embedded-canvas="">
@@ -729,6 +724,47 @@ export function OrgChartEditorSection({
           </div>
         ) : null}
       </ConfigSectionCard>
+
+      <LightDialog
+        open={conflict}
+        size="sm"
+        title={t("written.org.conflictTitle", "组织架构图存在新版本冲突")}
+        onClose={() => {
+          if (!saving) setConflict(false);
+        }}
+        footer={
+          <div className="woc-conflict-actions">
+            <Button size="small" variant="quiet" disabled={saving} onClick={() => setConflict(false)}>
+              {t("written.action.cancel", "取消")}
+            </Button>
+            <Button
+              size="small"
+              variant="quiet"
+              disabled={saving}
+              data-org-conflict-reload=""
+              onClick={() => void fetchChart({ force: true })}
+            >
+              {t("written.org.conflictReload", "重新载入最新图谱")}
+            </Button>
+            <Button
+              size="small"
+              variant="primary"
+              busy={saving}
+              data-org-conflict-overwrite=""
+              onClick={() => void handleSave(true)}
+            >
+              {t("written.org.conflictOverwrite", "强制覆盖保存")}
+            </Button>
+          </div>
+        }
+      >
+        <p style={{ margin: 0 }}>
+          {t(
+            "written.org.conflictNotice",
+            "盘上组织架构图已被其他操作更新（ORG_CHART_CONFLICT），已完整保留你的本地草稿。",
+          )}
+        </p>
+      </LightDialog>
 
       {previewOpen && draft && (
         <OrgChartModal

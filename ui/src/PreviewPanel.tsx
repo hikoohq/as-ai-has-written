@@ -3,9 +3,9 @@ import type { PreviewChangedEvent, PreviewState } from "@hikoo-core/ai-law-contr
 import {
   Button,
   EmptyState,
-  Notice,
   dialogStack,
   formatVortexError,
+  usePaperToast,
   useUiBridge,
   useUiEvent,
   useUiLocale,
@@ -66,12 +66,12 @@ export function PreviewPanel({
 }: PreviewPanelProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
 
   const [addressInput, setAddressInput] = useState(() => readStoredPreviewUrl(workspaceId));
   const [viewport, setViewport] = useState<PreviewViewportMode>(() => readStoredPreviewViewport(workspaceId));
   const [previewState, setPreviewState] = useState<PreviewState | null>(null);
   const [mountedPreviewId, setMountedPreviewId] = useState<string | null>(null);
-  const [validationError, setValidationError] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [overlayObscured, setOverlayObscured] = useState<boolean>(readOverlayObscured);
 
@@ -128,12 +128,11 @@ export function PreviewPanel({
             : parsed.reason === "credentials"
               ? t("written.preview.errCreds", "预览链接不支持携带用户名或密码。")
               : t("written.preview.errUrl", "请输入有效的 http(s):// 网址（如 http://localhost:3000）。");
-        setValidationError(message);
+        toast.push({ tone: "error", text: message });
         onStatus(message, true);
         return;
       }
 
-      setValidationError(null);
       const targetUrl = parsed.url;
       const targetWorkspace = workspaceIdRef.current;
       setAddressInput(targetUrl);
@@ -193,7 +192,7 @@ export function PreviewPanel({
       } catch (err) {
         if (epoch !== mountEpochRef.current) return;
         const msg = formatVortexError(err);
-        setValidationError(msg);
+        toast.push({ tone: "error", text: msg });
         setPreviewState((prev) => (prev ? { ...prev, loading: false, error: msg } : null));
         onStatus(msg, true);
       }
@@ -231,7 +230,6 @@ export function PreviewPanel({
     const storedViewport = readStoredPreviewViewport(workspaceId);
     setAddressInput(storedUrl);
     setViewport(storedViewport);
-    setValidationError(null);
     lastBoundsKeyRef.current = "";
 
     if (mountedWorkspaceRef.current && mountedWorkspaceRef.current !== workspaceId) {
@@ -323,7 +321,7 @@ export function PreviewPanel({
       ro?.disconnect();
       window.removeEventListener("resize", onWindowResize);
     };
-  }, [active, mountedPreviewId, viewport, detectedLinks.length, validationError, syncBounds]);
+  }, [active, mountedPreviewId, viewport, detectedLinks.length, syncBounds]);
 
   const handleSubmitUrl = (event: FormEvent) => {
     event.preventDefault();
@@ -444,7 +442,6 @@ export function PreviewPanel({
             aria-label={t("written.preview.addressAria", "预览网址")}
             onChange={(e) => {
               setAddressInput(e.target.value);
-              if (validationError) setValidationError(null);
             }}
           />
         </form>
@@ -526,12 +523,6 @@ export function PreviewPanel({
               <span>{t("written.preview.captureToChat", "截图发到群里")}</span>
             </Button>
           )}
-        </div>
-      )}
-
-      {validationError && (
-        <div className="written-preview-notice">
-          <Notice tone="error" text={validationError} />
         </div>
       )}
 

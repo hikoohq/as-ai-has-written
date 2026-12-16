@@ -15,6 +15,7 @@ import {
   formatVortexError,
   supportsTuiResume,
   useAnchoredPopover,
+  usePaperToast,
   useUiBridge,
   useUiEvent,
   useUiLocale,
@@ -205,7 +206,7 @@ export function MemberContextPanel({
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [syncNote, setSyncNote] = useState<string | null>(null);
+  const toast = usePaperToast();
   const [busyAction, setBusyAction] = useState<
     "start" | "stop" | "interrupt" | "reload-mcp" | "reopen-desktop" | "quota" | "fallback-apply" | "fallback-restore" | "enter-tui" | "exit-tui" | null
   >(null);
@@ -369,7 +370,6 @@ export function MemberContextPanel({
         liveTurnSessionIdRef.current = undefined;
         setRecentNotices([]);
         setError(null);
-        setSyncNote(null);
         messagesRef.current = [];
         oldestIdRef.current = undefined;
         truncatedRef.current = false;
@@ -397,7 +397,7 @@ export function MemberContextPanel({
         );
         setSnapshot(res);
         setError(null);
-        if (opts.note) setSyncNote(opts.note);
+        if (opts.note) toast.push({ tone: "info", text: opts.note });
         const merged = mergeContextMessages(resetMessages ? [] : messagesRef.current, res.messages ?? [], {
           prepend: false,
           prevOldestId: resetMessages ? undefined : oldestIdRef.current,
@@ -488,13 +488,17 @@ export function MemberContextPanel({
         inFlightRef.current = null;
         pendingUnknownRef.current = null;
         const msg = formatVortexError(err);
-        if (!opts.silent || !snapshotRef.current) setError(msg);
+        if (!snapshotRef.current) {
+          setError(msg);
+        } else if (!opts.silent) {
+          toast.push({ tone: "error", text: msg });
+        }
         if (!opts.silent) onStatus(msg, true);
       } finally {
         if (mountedRef.current && seq === loadSeqRef.current) setLoading(false);
       }
     },
-    [bridge, workspaceId, member.id, onStatus],
+    [bridge, workspaceId, member.id, onStatus, toast],
   );
 
   useEffect(() => {
@@ -668,10 +672,13 @@ export function MemberContextPanel({
     if (!text || sendingDirect || member.disabled === true) return;
     const sentWsId = workspaceId;
     const sentMemberId = member.id;
-    const prevDraft = draftRef.current;
-    draftRef.current = "";
-    setDraft("");
-    saveDirectDraft(sentWsId, sentMemberId, "");
+    const preserveDifferentDraft = draftRef.current.trim() !== text;
+    const prevDraft = preserveDifferentDraft ? "" : draftRef.current;
+    if (!preserveDifferentDraft) {
+      draftRef.current = "";
+      setDraft("");
+      saveDirectDraft(sentWsId, sentMemberId, "");
+    }
     setSendingDirect(true);
     try {
       const res = await onDirectSend(sentMemberId, text, commandMode);
@@ -1554,9 +1561,9 @@ export function MemberContextPanel({
           </div>
         ) : (
           <>
-            {(error || isQuotaExhausted || showOriginRecovered || reason || syncNote || latestNotice || latestDirectFailureText || (snapshot?.historyNote && messages.length > 0)) && (
+            {(error || isQuotaExhausted || showOriginRecovered || reason || latestNotice || latestDirectFailureText || (snapshot?.historyNote && messages.length > 0)) && (
               <div className="written-ctx-notices">
-                {error && <Notice tone="error" title="无法读取上下文" text={error} />}
+                {error && !snapshot && <Notice tone="error" title="无法读取上下文" text={error} />}
                 {isQuotaExhausted && (
                   <Notice
                     tone="warn"
@@ -1679,7 +1686,6 @@ export function MemberContextPanel({
                   />
                 )}
                 {snapshot?.historyNote && messages.length > 0 && <Notice tone="info" text={snapshot.historyNote} />}
-                {syncNote && <Notice tone="info" text={syncNote} actions={<Button size="small" variant="quiet" onClick={() => setSyncNote(null)}>知道了</Button>} />}
               </div>
             )}
 

@@ -7,6 +7,7 @@ export interface GroupFallbackPolicySectionProps {
   maxWaitHours: string;
   mode: GroupFallbackMode;
   scope?: "group" | "secretary";
+  maxWaitError?: string;
   onMaxWaitHoursChange: (value: string) => void;
   onModeChange: (mode: GroupFallbackMode) => void;
 }
@@ -16,6 +17,7 @@ export function GroupFallbackPolicySection({
   maxWaitHours,
   mode,
   scope = "group",
+  maxWaitError,
   onMaxWaitHoursChange,
   onModeChange,
 }: GroupFallbackPolicySectionProps) {
@@ -46,6 +48,8 @@ export function GroupFallbackPolicySection({
         <Field
           label={t("written.fallback.policy.maxWaitLabel", "最大等待恢复时长（小时）")}
           htmlFor={hoursId}
+          reserveMessageSlot
+          error={maxWaitError}
           hint={t(
             "written.fallback.policy.maxWaitHint",
             "默认 10 小时；设为 0 表示遇到阻断耗尽立即降级。",
@@ -56,6 +60,7 @@ export function GroupFallbackPolicySection({
             type="number"
             min={0}
             step="any"
+            aria-invalid={maxWaitError ? "true" : undefined}
             className="sp-input iw-num-input written-fallback-hours-input"
             placeholder="10"
             value={maxWaitHours}

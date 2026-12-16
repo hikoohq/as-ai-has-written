@@ -8,8 +8,12 @@ import {
   Field,
   LightDialog,
   Notice,
+  ResourceIdField,
   StatusBadge,
+  focusFormField,
+  usePaperToast,
   useUiLocale,
+  validateHikooIdInput,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AvatarPickerField } from "./AvatarPickerField.js";
 import { EffectiveToolsSection } from "./EffectiveToolsSection.js";
@@ -32,7 +36,10 @@ import {
   toIdentityOptions,
   useWrittenIdentityContext,
 } from "./v21-widgets.js";
-import { ErrorNotice, formatWrittenError } from "./written-errors.js";
+import { formatWrittenError } from "./written-errors.js";
+
+export const RESERVED_MEMBER_IDS_ALL = ["user", "system", "secretary"] as const;
+export const RESERVED_MEMBER_IDS_LEGACY = ["user", "system"] as const;
 
 export function LeadDispatchOnlySwitch({ id, checked, onChange }: { id: string; checked: boolean; onChange: (next: boolean) => void }) {
   return (
@@ -61,6 +68,8 @@ import {
 
 export interface MemberDraft {
   key: string;
+  /** Original member ID persisted on the server for an existing group (undefined for new/copied/template drafts). */
+  persistedId?: string;
   id: string;
   name: string;
   overrideName?: string;
@@ -94,6 +103,7 @@ export function makeMemberDraft(
   seed?: Partial<GroupMember>,
   fallbackRef = "",
   identities?: readonly IdentityOption[],
+  options?: { persistedId?: string },
 ): MemberDraft {
   const ref = encodeIdentityRef({ identity: seed?.identity, harness: seed?.harness }) || fallbackRef;
   const matchedIdentity = identities?.find((item) => encodeIdentityRef(item.ref) === ref);
@@ -105,6 +115,7 @@ export function makeMemberDraft(
 
   return {
     key: `member-${nextMemberKey++}`,
+    ...(options?.persistedId ? { persistedId: options.persistedId } : {}),
     id: seed?.id ?? "",
     name: seedName,
     overrideName: initialOverride,
@@ -188,6 +199,7 @@ export interface GroupMemberFieldsProps {
   onLeadDispatchOnlyChange?: (next: boolean) => void;
   openMemberId?: string;
   openMemberSeq?: number;
+  openMemberFocusId?: string;
   saveBusy?: boolean;
   onSaveMembers?: (nextMembers: MemberDraft[], leadDispatchOnly?: boolean, surfaceCardError?: boolean) => Promise<void>;
   patrolMemberId?: string;
@@ -219,6 +231,7 @@ export function GroupMemberFields({
   onLeadDispatchOnlyChange,
   openMemberId,
   openMemberSeq = 0,
+  openMemberFocusId,
   saveBusy = false,
   onSaveMembers,
   patrolMemberId,
@@ -241,12 +254,13 @@ export function GroupMemberFields({
   onRemove,
 }: GroupMemberFieldsProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const [modal, setModal] = useState<MemberModalState | null>(null);
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<MemberDraft | null>(null);
   const [removing, setRemoving] = useState(false);
   const [modalSaving, setModalSaving] = useState(false);
-  const [modalError, setModalError] = useState<{ text: string; seq: number }>({ text: "", seq: 0 });
+  const [modalSubmitAttempted, setModalSubmitAttempted] = useState(false);
   const [memberSearch, setMemberSearch] = useState("");
   const [avatarBusy, setAvatarBusy] = useState(false);
   const directSave = Boolean(onSaveMembers);
@@ -299,12 +313,14 @@ export function GroupMemberFields({
     );
   }, [members, query, identityByValue]);
 
-  const setModalErr = (text: string) => setModalError((prev) => ({ text, seq: text ? prev.seq + 1 : prev.seq }));
+  const setModalErr = (text: string) => {
+    if (text) toast.push({ tone: "error", text });
+  };
   const openModal = (mode: "edit" | "add", member: MemberDraft) => {
     const snap = cloneMemberDraft(member);
     setDiscardConfirmOpen(false);
     setRemoveTarget(null);
-    setModalErr("");
+    setModalSubmitAttempted(false);
     setModal({ mode, initial: snap, draft: cloneMemberDraft(snap), initialLeadDispatchOnly: leadDispatchOnly, leadDispatchOnly });
   };
   const openEditModal = (member: MemberDraft) => openModal("edit", member);
@@ -312,25 +328,47 @@ export function GroupMemberFields({
 
   useEffect(() => {
     if (!openMemberId || !openMemberSeq || consumedOpenSeqRef.current === openMemberSeq) return;
-    const target = members.find((m) => m.id.trim() === openMemberId);
+    const target = members.find((m) => m.key === openMemberId || m.id.trim() === openMemberId);
     if (!target) return;
     consumedOpenSeqRef.current = openMemberSeq;
     openModal("edit", target);
+    if (openMemberFocusId) {
+      setModalSubmitAttempted(true);
+      window.setTimeout(() => focusFormField(openMemberFocusId), 0);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openMemberId, openMemberSeq, members]);
+  }, [openMemberId, openMemberSeq, openMemberFocusId, members]);
 
   const modalDirty = Boolean(modal && (!deepEqualSlice(modal.draft, modal.initial) || modal.leadDispatchOnly !== modal.initialLeadDispatchOnly));
   const modalBusy = avatarBusy || modalSaving || saveBusy;
   const patchModalDraft = (patch: Partial<MemberDraft>) => {
-    setModalErr("");
     setModal((prev) => (prev ? { ...prev, draft: { ...prev.draft, ...patch }, conflictAckSig: undefined } : prev));
   };
-  const closeModalImmediate = () => { setDiscardConfirmOpen(false); setRemoveTarget(null); setModalErr(""); setModal(null); };
+  const closeModalImmediate = () => { setDiscardConfirmOpen(false); setRemoveTarget(null); setModalSubmitAttempted(false); setModal(null); };
   const requestCloseModal = () => { if (!modalBusy) modalDirty ? setDiscardConfirmOpen(true) : closeModalImmediate(); };
 
   const applyModalAndClose = async () => {
     if (!modal || modalBusy) return;
+    setModalSubmitAttempted(true);
     const nextItem = cloneMemberDraft(modal.draft);
+    const otherMemberIds = members
+      .filter((m) => m.key !== nextItem.key && (modal.mode === "add" || m.id.trim() !== modal.initial.id.trim()))
+      .map((m) => m.id.trim())
+      .filter(Boolean);
+    const reservedForModal =
+      modal.mode === "edit" && modal.initial.persistedId === "secretary"
+        ? RESERVED_MEMBER_IDS_LEGACY
+        : RESERVED_MEMBER_IDS_ALL;
+    const idCheck = validateHikooIdInput(nextItem.id, {
+      required: true,
+      existingIds: otherMemberIds,
+      reservedIds: reservedForModal,
+    });
+    if (!idCheck.valid) {
+      setModalErr(idCheck.message);
+      focusFormField("member-modal-id");
+      return;
+    }
     let nextMembers: MemberDraft[];
     let appliedItem = nextItem;
     let matchedKey = nextItem.key;
@@ -390,7 +428,6 @@ export function GroupMemberFields({
     const isEditingLead = Boolean(appliedItem.id.trim() && appliedItem.id.trim() === leadMemberId);
     if (onSaveMembers) {
       setModalSaving(true);
-      setModalErr("");
       try {
         await onSaveMembers(nextMembers, showLeadDispatchOnly && isEditingLead ? modal.leadDispatchOnly : undefined, false);
         closeModalImmediate();
@@ -541,7 +578,7 @@ export function GroupMemberFields({
             <div className="sp-form-row">
               <Field label={t("written.memberModal.fieldName", "成员名称")}>
                 <input
-                  data-drawer-autofocus=""
+                  data-drawer-autofocus={modalSubmitAttempted ? undefined : ""}
                   className="sp-input"
                   value={editingMember.overrideName ?? ""}
                   placeholder={inheritedName || t("written.memberModal.fieldNamePh", "输入成员名称")}
@@ -579,18 +616,32 @@ export function GroupMemberFields({
                   )}
                 </div>
               </Field>
-              <Field
+              <ResourceIdField
+                id="member-modal-id"
                 label={t("written.memberModal.fieldId", "成员 ID")}
+                value={editingMember.id}
+                onChange={(nextId) => patchModalDraft({ id: nextId })}
+                sourceName={
+                  modal?.mode === "add"
+                    ? (editingMember.overrideName?.trim() || inheritedName || "")
+                    : undefined
+                }
+                fallbackPrefix="member"
+                existingIds={members
+                  .filter((m) => m.key !== editingMember.key && (modal?.mode === "add" || m.id.trim() !== modal?.initial.id.trim()))
+                  .map((m) => m.id.trim())
+                  .filter(Boolean)}
+                reservedIds={
+                  modal?.mode === "edit" && modal.initial.persistedId === "secretary"
+                    ? RESERVED_MEMBER_IDS_LEGACY
+                    : RESERVED_MEMBER_IDS_ALL
+                }
                 required
-                hint={t("written.memberModal.fieldIdHint", "群聊 @ 与任务交办使用的唯一标识。")}
-              >
-                <input
-                  className="sp-input sp-input--mono"
-                  value={editingMember.id}
-                  placeholder={t("written.memberModal.fieldIdPh", "如 lead / dev1")}
-                  onChange={(e) => patchModalDraft({ id: e.target.value })}
-                />
-              </Field>
+                showEmptyError={modalSubmitAttempted}
+                resetKey={`${modal?.mode ?? "closed"}:${editingMember.key}`}
+                placeholder={t("written.memberModal.fieldIdPh", "如 lead / dev1")}
+                hint={t("written.memberModal.fieldIdHint", "群聊 @ 与任务交办使用的唯一标识（仅小写字母、数字和连字符 -）。")}
+              />
             </div>
 
             {/* 4. 覆盖型属性原地合一：单一头像控件 */}
@@ -662,7 +713,7 @@ export function GroupMemberFields({
             )}
 
             {!portable && showLeadDispatchOnly && isLead && modal && (
-              <LeadDispatchOnlySwitch id="member-modal-lead-dispatch-only" checked={modal.leadDispatchOnly} onChange={(v) => { setModalErr(""); setModal((prev) => (prev ? { ...prev, leadDispatchOnly: v } : prev)); }} />
+              <LeadDispatchOnlySwitch id="member-modal-lead-dispatch-only" checked={modal.leadDispatchOnly} onChange={(v) => { setModal((prev) => (prev ? { ...prev, leadDispatchOnly: v } : prev)); }} />
             )}
 
             {/* 5b. 席位备选身份链（纯项目组/模板维度，置于名称/ID与岗位/工作目录之后） */}
@@ -712,7 +763,6 @@ export function GroupMemberFields({
             />
 
             {saveBusy && !modalSaving && <Notice tone="info" text="另一项配置正在保存，请稍候完成后再保存当前改动（草稿已保留）。" />}
-            <ErrorNotice message={modalError.text} seq={modalError.seq} />
 
             <div className="written-member-drawer-foot">
               <div className="written-inline-actions">

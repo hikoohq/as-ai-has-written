@@ -108,14 +108,12 @@ export function HistorianJobsTab({
   const [relativePath, setRelativePath] = useState("");
   const [writeMode, setWriteMode] = useState<KnowledgeWriteMode>("create");
   const [draftContent, setDraftContent] = useState("");
-  const [saveError, setSaveError] = useState<string | null>(null);
 
   const loadSnapshot = useCallback(
     async (jobId: string) => {
       if (!bridge || !jobId) return;
       const seq = ++snapshotSeqRef.current;
       setLoadingSnapshot(true);
-      setSaveError(null);
       try {
         const next = await bridge.invoke<HistorianJobSnapshot>("historian.jobs.get", { jobId });
         if (seq !== snapshotSeqRef.current || selectedJobIdRef.current !== jobId) return;
@@ -265,7 +263,6 @@ export function HistorianJobsTab({
     if (!rawPath) return;
     const finalPath = /\.md$/i.test(rawPath) ? rawPath : `${rawPath}.md`;
     setSavingDraft(true);
-    setSaveError(null);
     try {
       const saved = await bridge.invoke<KnowledgeEntryDetail>("historian.jobs.saveDraft", {
         jobId: snapshot.jobId,
@@ -289,7 +286,7 @@ export function HistorianJobsTab({
       onStatus(`${t("written.historian.savedDraftToast", "草稿已入库")}：${saved.relativePath}`);
     } catch (err) {
       const msg = formatVortexError(err);
-      setSaveError(msg);
+      toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingDraft(false);
@@ -446,8 +443,6 @@ export function HistorianJobsTab({
 
         {snapshot.state === "ready" && snapshot.draft && (
           <>
-            {saveError && <Notice tone="error" text={saveError} />}
-
             <ConfigSectionCard
               title={t("written.historian.draftTargetCard", "落盘层级与文件名")}
               subtitle={t("written.historian.draftTargetSub", "确认目标知识层、相对路径（.md）与写入模式，保存前不会修改磁盘文件。")}

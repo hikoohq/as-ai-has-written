@@ -10,6 +10,7 @@ import {
   EMPTY_FILTER_STATE,
   Field,
   FilterBar,
+  focusFormField,
   LightDialog,
   ListDetailLayout,
   Notice,
@@ -146,7 +147,7 @@ export function GroupsConfigPage({
   const [tplTarget, setTplTarget] = useState<GroupSummary | null>(null);
   const [tplName, setTplName] = useState("");
   const [tplDesc, setTplDesc] = useState("");
-  const [tplError, setTplError] = useState("");
+  const [tplSubmitAttempted, setTplSubmitAttempted] = useState(false);
   const [savingTpl, setSavingTpl] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<GroupSummary | null>(null);
   const [deletingGroup, setDeletingGroup] = useState(false);
@@ -406,7 +407,9 @@ export function GroupsConfigPage({
       } catch (err) {
         if (seq !== loadSeqRef.current) return;
         detailDirtyRef.current = true;
-        setDetailError(formatVortexError(err));
+        const msg = formatVortexError(err);
+        setDetailError(msg);
+        toast.push({ tone: "error", text: msg });
       } finally {
         if (seq === loadSeqRef.current) {
           inFlightWsRef.current = null;
@@ -414,7 +417,7 @@ export function GroupsConfigPage({
         }
       }
     },
-    [bridge],
+    [bridge, toast],
   );
 
   const filterFields = useMemo<FilterField[]>(() => {
@@ -635,18 +638,19 @@ export function GroupsConfigPage({
     setTplTarget(item);
     setTplName(item.name);
     setTplDesc("");
-    setTplError("");
+    setTplSubmitAttempted(false);
   }, []);
 
   const handleSaveAsTemplate = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!bridge || !tplTarget || savingTpl) return;
+    setTplSubmitAttempted(true);
     const trimmedName = tplName.trim();
     if (!trimmedName) {
-      setTplError("请填写模板名称。");
+      toast.push({ tone: "error", text: "请填写模板名称。" });
+      focusFormField("grp-save-tpl-name");
       return;
     }
-    setTplError("");
     setSavingTpl(true);
     try {
       const res = await bridge.invoke<{ id: string; template?: { name?: string } }>("templates.extract", {
@@ -655,9 +659,11 @@ export function GroupsConfigPage({
         ...(tplDesc.trim() ? { description: tplDesc.trim() } : {}),
       });
       setTplTarget(null);
-      onStatus(`已保存项目组模板「${res.template?.name ?? trimmedName}」（${res.id}），可在「项目组模板」书签查看。`);
+      const okMsg = `已保存项目组模板「${res.template?.name ?? trimmedName}」（${res.id}），可在「项目组模板」书签查看。`;
+      toast.push({ tone: "ok", text: okMsg, sound: "stamp" });
+      onStatus(okMsg);
     } catch (err) {
-      setTplError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setSavingTpl(false);
     }
@@ -690,20 +696,24 @@ export function GroupsConfigPage({
               try {
                 await bridge.invoke("listPrefs.setMany", { items: undoItems });
                 await onRefreshCatalog();
-                onStatus(
-                  t("written.groups.archiveCompletedUndone", "已撤销归档，恢复 {count} 个已完成项目组。", {
-                    count: archived.length,
-                  }),
-                );
+                const undoneMsg = t("written.groups.archiveCompletedUndone", "已撤销归档，恢复 {count} 个已完成项目组。", {
+                  count: archived.length,
+                });
+                onStatus(undoneMsg);
+                toast.push({ tone: "ok", text: undoneMsg, sound: "knock" });
               } catch (err) {
-                onStatus(formatVortexError(err), true);
+                const msg = formatVortexError(err);
+                onStatus(msg, true);
+                toast.push({ tone: "error", text: msg });
               }
             })();
           },
         },
       });
     } catch (err) {
-      onStatus(formatVortexError(err), true);
+      const msg = formatVortexError(err);
+      onStatus(msg, true);
+      toast.push({ tone: "error", text: msg });
     } finally {
       setArchivingCompleted(false);
     }
@@ -1075,7 +1085,6 @@ export function GroupsConfigPage({
                   initialFocusMemberId={initialMemberId ?? undefined}
                   initialFocusSeq={initialWorkspaceSeq}
                   justCreated={justCreatedWsId === selectedSummary.workspaceId}
-                  headerNotice={detailError ? <Notice tone="error" text={detailError} /> : undefined}
                   editing={selectedSummary}
                   editingGroup={detail.group}
                   orgChartDirty={orgChartDirty}
@@ -1201,16 +1210,23 @@ export function GroupsConfigPage({
           if (!savingTpl) setTplTarget(null);
         }}
       >
-        <form className="sp-form" onSubmit={(e) => void handleSaveAsTemplate(e)}>
+        <form className="sp-form" noValidate onSubmit={(e) => void handleSaveAsTemplate(e)}>
           <Notice
             tone="info"
             text="将按该组已保存的成员岗位、共享工具与组规矩生成独立模板蓝图（~/.hikoo/templates/groups/），不绑定当前工作区目录，后续与本项目组双向独立演进。"
           />
-          <Field label="模板名称" required htmlFor="grp-save-tpl-name">
+          <Field
+            label="模板名称"
+            required
+            htmlFor="grp-save-tpl-name"
+            reserveMessageSlot
+            error={tplSubmitAttempted && !tplName.trim() ? "请填写模板名称。" : undefined}
+          >
             <input
               id="grp-save-tpl-name"
               data-drawer-autofocus=""
               className="sp-input"
+              aria-invalid={tplSubmitAttempted && !tplName.trim() ? "true" : undefined}
               value={tplName}
               placeholder="例如：多线研发标准团队"
               onChange={(e) => setTplName(e.target.value)}
@@ -1225,7 +1241,6 @@ export function GroupsConfigPage({
               onChange={(e) => setTplDesc(e.target.value)}
             />
           </Field>
-          {tplError && <Notice tone="error" text={tplError} />}
           <div className="sp-form-actions written-sticky-actions">
             <Button size="small" disabled={savingTpl} onClick={() => setTplTarget(null)}>
               取消
@@ -1257,10 +1272,14 @@ export function GroupsConfigPage({
             setDeleteTarget(null);
             if (activeWsId === target.workspaceId) setDetail(null);
             await onRefreshCatalog();
-            onStatus(`已解绑项目组「${target.name}」（保留工作区目录、文档与代码仓库）。`);
+            const okMsg = `已解绑项目组「${target.name}」（保留工作区目录、文档与代码仓库）。`;
+            onStatus(okMsg);
+            toast.push({ tone: "ok", text: okMsg, sound: "thud" });
           } catch (err) {
+            const msg = formatVortexError(err);
             setDeleteTarget(null);
-            onStatus(formatVortexError(err), true);
+            onStatus(msg, true);
+            toast.push({ tone: "error", text: msg });
           } finally {
             setDeletingGroup(false);
           }

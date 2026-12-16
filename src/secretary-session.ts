@@ -1125,6 +1125,10 @@ export class SecretarySlot {
     return this.turns.cancelEscalations(workspaceId);
   }
 
+  beginIntentionalRestart() {
+    return this.turns.beginIntentionalRestart();
+  }
+
   private async unreadGroupCc(project: Project, upToSeq?: number) {
     try {
       const { events } = await this.store.history(project);
@@ -1139,7 +1143,8 @@ export class SecretarySlot {
     if (!this.disposed) await this.item.advanceCcCursors(sequences).catch(error => this.log(error));
   }
 
-  async enqueuePatrol(patrolWorkspaceIds: string[], displayText: string, buildPrompt: (mode: SecretaryApprovalMode) => string) {
+  async enqueuePatrol(patrolWorkspaceIds: string[], displayText: string, buildPrompt: (mode: SecretaryApprovalMode) => string,
+    { requireUnreadCc = false }: { requireUnreadCc?: boolean } = {}) {
     const epoch = this.sessionEpoch;
     const canEnqueue = () => this.current(epoch) && this.openingEpoch !== this.sessionEpoch &&
       !this.turns.busy && !this.turnRunning && !this.privateCommand && !this.tui.isInTui(this.id);
@@ -1157,6 +1162,7 @@ export class SecretarySlot {
       })));
       if (!canEnqueue()) return false;
       const withCopies = groups.filter(({ copies }) => copies.length);
+      if (requireUnreadCc && !withCopies.length) return false;
       const prompt = buildPrompt(resolveApprovalMode(config)) +
         withCopies.map(({ workspaceId, copies }) => `\n\n项目组（${workspaceId}）${ccPrompt(copies)}`).join('');
       await this.turns.enqueue({ role: 'system', kind: 'patrol', text: displayText }, prompt, epoch, { patrolWorkspaceIds });
@@ -1344,7 +1350,12 @@ export class SecretarySlot {
     this.cancelPendingHandoffs();
     this.ephemeralActionParams.clear();
     try { await this.tui.onMemberStop(this.id); }
-    finally { await this.store.queue.run(async () => this.clearLocal(true)); }
+    finally {
+      await this.store.queue.run(async () => {
+        try { await this.turns.settleRestartOnDispose(); }
+        finally { this.clearLocal(true); }
+      });
+    }
   }
 
   private log(error: unknown) {

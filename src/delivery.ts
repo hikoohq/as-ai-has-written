@@ -133,6 +133,8 @@ export class DeliveryQueue {
       onFallbackCheck?: (workspaceId: string, memberId: string, trigger?: FallbackTrigger) => Promise<boolean | void>;
       liveTurns?: LiveTurnTracker } = {}) {}
 
+  get liveTurns() { return this.options.liveTurns; }
+
   reconcileFallback(workspaceId: string, memberId: string, trigger?: FallbackTrigger) {
     return this.options.onFallbackCheck?.(workspaceId, memberId, trigger);
   }

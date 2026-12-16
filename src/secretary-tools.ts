@@ -27,6 +27,7 @@ import {
 import { hasGroupSecretary, id, text as requiredText, type Project } from './store.js';
 import type { Tasks } from './tasks.js';
 import type { GroupTemplates } from './templates.js';
+import type { RestartIntentHandle } from './secretary-turns.js';
 
 export interface SecretaryToolsDeps {
   readonly chat: Chat;
@@ -39,6 +40,7 @@ export interface SecretaryToolsDeps {
   readonly isDisposed: () => boolean;
   readonly runningEscalation: () => SecretaryMessage['escalation'];
   readonly runningPatrol: () => boolean;
+  readonly beginIntentionalRestart?: () => RestartIntentHandle | undefined;
   readonly ephemeralActionParams: Map<string, Record<string, unknown>>;
   readonly actions: SecretaryActionServices;
   readonly append: (entry: SecretaryChatEntry) => Promise<SecretaryMessage>;
@@ -106,7 +108,7 @@ async function prepareRestart(deps: SecretaryToolsDeps, input: SecretaryToolInpu
   const { handoffNote, resumeWorkspaces: rawWorkspaces, restartNow } = input;
   const resumeWorkspaces = rawWorkspaces ? [...new Set(rawWorkspaces)] : undefined;
   const { store } = deps.chat;
-  const autonomous = await store.queue.run(async () => {
+  const { autonomous, restartIntent } = await store.queue.run(async () => {
     const { config, isChief } = await deps.requireToolSession(recordId);
     if (restartNow === true && !isChief) throw chiefSecretaryRequired('prepare_restart');
     requireSecretaryPermission(config, 'groupOperations');
@@ -125,13 +127,19 @@ async function prepareRestart(deps: SecretaryToolsDeps, input: SecretaryToolInpu
       ? (isAutonomous ? '已保存恢复上下文，正在重启应用…' : '已保存恢复上下文。您可以在需要时手动重启应用。')
       : '已保存恢复上下文，下次重启应用后将继续处理。';
     await deps.append({ role: 'system', kind: 'action-result', text: notice });
-    return isAutonomous;
+    return { autonomous: isAutonomous, restartIntent: restartNow && isAutonomous ? deps.beginIntentionalRestart?.() : undefined };
   });
   if (!restartNow) return { saved: true, restarted: false };
   if (!autonomous) {
     return { saved: true, restarted: false, requiresApproval: true, message: '恢复上下文已保存，请由用户确认重启。' };
   }
-  await store.host.callCapability('hikoo.core', 'app.restart', {});
+  try {
+    await store.host.callCapability('hikoo.core', 'app.restart', {});
+  } catch (error) {
+    await restartIntent?.rollback();
+    throw error;
+  }
+  await restartIntent?.commit();
   return { saved: true, restarted: true };
 }
 

@@ -62,6 +62,13 @@ export function messageMemberIds(value: string[] | undefined, members: MessageMe
   return ids;
 }
 
+function hasLeadingMentions(text: string, memberIds: string[]): boolean {
+  const mention = /@([A-Za-z0-9_-]+)(?=$|[^A-Za-z0-9_-])(?:(?!@)[\s\p{P}])*/uy;
+  const leading = new Set<string>();
+  for (let match = mention.exec(text); match; match = mention.exec(text)) leading.add(match[1]);
+  return memberIds.every(id => leading.has(id));
+}
+
 export function composeMessage(p: { text?: string; parts?: MessagePart[]; quotes?: MessageQuote[]; attachments?: ChatImageAttachment[] }, members: MessageMembers): {
   content: string; preamble?: string; parts?: MessagePart[]; partTargets: string[]; xQuoteOnly?: true; xAttachmentOnly?: true;
 } {
@@ -74,7 +81,10 @@ export function composeMessage(p: { text?: string; parts?: MessagePart[]; quotes
   const parts = p.parts.map(part => ({ to: messageMemberIds(part.to, members, 'parts'), text: part.text }));
   const content = [
     preamble,
-    ...parts.map(part => `${part.to.map(memberId => '@' + memberId).join(' ')} ${part.text}`),
+    ...parts.map(part => {
+      const leading = part.text.trimStart();
+      return hasLeadingMentions(leading, part.to) ? leading : `${part.to.map(memberId => '@' + memberId).join(' ')} ${part.text}`;
+    }),
   ].filter(Boolean).join('\n\n');
   return { content, preamble, parts, partTargets: [...new Set(parts.flatMap(part => part.to))] };
 }
@@ -252,6 +262,8 @@ const secretaryContactRestriction = (leadMemberId: string) =>
   `本组未开放普通成员直接联系秘书，汇报进展或升级请 @ 本组负责人（${leadMemberId}）。`;
 export const NO_BLOCKING_QUESTION_TOOL_RULE =
   '【对话交互约束】当前对话经由 Hikoo 转发，用户看不到原生客户端的交互式弹窗。严禁调用 ask_question、AskUserQuestion 等阻塞式提问工具；如需用户确认、选择或补充信息，请一律以纯文本列出选项并结束本轮，等待用户回复。';
+export const GROUP_CHAT_CHANNEL_RULE =
+  '【群聊通道约束】普通文本输出群聊与组长不可见；任何汇报、交棒或收到确认必须调用 hikoo-group-chat 的 send_message 或 ack_message。';
 export const INTERACTIVE_ASK_USER_RULE =
   '【对话交互约束】不要调用 ask_question、AskUserQuestion 等引擎原生弹窗工具。Hikoo 桌面对话需要用户确认、选择或补充信息时，使用已挂载的 ask_user。外部渠道、后台回合、工具未挂载或返回不可用时，如需提问，请以纯文本列出选项并结束本轮，等待用户回复。';
 export const WORKSPACE_SANDBOX_PREVIEW_RULE =
@@ -290,7 +302,7 @@ export function teamPrompt(group: Group, memberId: string, worktrees?: string, i
   lines.push(WORKSPACE_SERVICES_MCP_RULE);
   lines.push(TEAM_TOOL_REQUEST_RULE);
   if (sandboxEnabled) lines.push(WORKSPACE_SANDBOX_PREVIEW_RULE);
-  lines.push(NO_BLOCKING_QUESTION_TOOL_RULE);
+  lines.push(NO_BLOCKING_QUESTION_TOOL_RULE, GROUP_CHAT_CHANNEL_RULE);
   return lines.join('\n');
 }
 
@@ -299,12 +311,14 @@ export function normalizePromptForResume(prompt: string | undefined, identityPro
   if (!prompt?.startsWith(identityPrefix)) return prompt;
   let team = prompt.slice(identityPrefix.length);
   const contextStart = team.lastIndexOf('\n\n' + ROTATION_CONTEXT_HEADER + '\n');
-  if (contextStart >= 0 && team.slice(0, contextStart).endsWith('\n' + NO_BLOCKING_QUESTION_TOOL_RULE))
+  if (contextStart >= 0 && [GROUP_CHAT_CHANNEL_RULE, NO_BLOCKING_QUESTION_TOOL_RULE]
+    .some(rule => team.slice(0, contextStart).endsWith('\n' + rule)))
     team = team.slice(0, contextStart);
-  if (team.endsWith('\n' + NO_BLOCKING_QUESTION_TOOL_RULE)) team = team.slice(0, -NO_BLOCKING_QUESTION_TOOL_RULE.length - 1);
-  if (team.endsWith('\n' + WORKSPACE_SANDBOX_PREVIEW_RULE)) team = team.slice(0, -WORKSPACE_SANDBOX_PREVIEW_RULE.length - 1);
-  if (team.endsWith('\n' + TEAM_TOOL_REQUEST_RULE)) team = team.slice(0, -TEAM_TOOL_REQUEST_RULE.length - 1);
-  if (team.endsWith('\n' + WORKSPACE_SERVICES_MCP_RULE)) team = team.slice(0, -WORKSPACE_SERVICES_MCP_RULE.length - 1);
+  for (const rule of [
+    GROUP_CHAT_CHANNEL_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, WORKSPACE_SANDBOX_PREVIEW_RULE, TEAM_TOOL_REQUEST_RULE, WORKSPACE_SERVICES_MCP_RULE,
+  ]) {
+    if (team.endsWith('\n' + rule)) team = team.slice(0, -rule.length - 1);
+  }
   const guidance = [LEGACY_SECRETARY_MENTION_GUIDANCE, SECRETARY_CONTACT_GUIDANCE, secretaryContactRestriction(group.leadMemberId)]
     .find(rule => team.endsWith('\n' + rule));
   if (guidance) team = team.slice(0, -guidance.length - 1);

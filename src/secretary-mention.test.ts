@@ -353,7 +353,9 @@ test('1B-T4 secretary CC stays silent and is consumed once on wake or group-cont
   assert.deepEqual(JSON.parse(await readFile(cursorFile, 'utf8')), { main: wake.seq, side: rows.at(-1)!.seq });
 });
 
-test('1B-T4 polling stays quiet for copies and includes them in a real patrol or escalation', async t => {
+test('1B-T4 periodic patrol consumes unread copies once and stays quiet without them', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   const f = await fixture(t), note = await deliverPrimaryKickoff(f);
   const configure = t.mock.method(Secretary.prototype, 'configure');
   await f.secretary('primary', 'configure', { patrolIntervalMinutes: 1 });
@@ -365,26 +367,42 @@ test('1B-T4 polling stays quiet for copies and includes them in a real patrol or
   const cursorFile = join(f.dir, 'items', 'primary', 'cc-cursors.json');
   assert.equal(await scan(), false);
   const beforePatrol = await copy('Copy before patrol');
-  assert.equal(await scan(), false);
   assert.deepEqual(sent(), []);
   await assert.rejects(stat(cursorFile), { code: 'ENOENT' });
-  await f.rpc('progress.set', { workspaceId: 'main', progress: { title: 'Project', status: 'blocked', summary: 'Independent issue' } });
   assert.equal(await scan(), true);
   await until(async () => sent().length === 1 && !(await f.state('primary')).session.busy);
-  assert.match(sent()[0], /Independent issue[\s\S]*Copy before patrol/);
+  assert.match(sent()[0], /\[巡检 mode=auto-routine\][\s\S]*（Project）[\s\S]*本组未读抄送[\s\S]*Copy before patrol/);
   assert.deepEqual(JSON.parse(await readFile(cursorFile, 'utf8')), { main: beforePatrol.seq });
+  assert.equal(await scan(), false);
+  assert.equal(sent().length, 1);
+
+  await f.rpc('progress.set', { workspaceId: 'main', progress: { title: 'Project', status: 'blocked', summary: 'Independent issue' } });
+  assert.equal(await scan(), true);
+  await until(async () => sent().length === 2 && !(await f.state('primary')).session.busy);
+  now += 30 * 60_000;
+  const duringCooldown = await copy('Copy during cooldown');
+  assert.equal(sent().length, 2);
+  assert.equal(await scan(), true);
+  await until(async () => sent().length === 3 && !(await f.state('primary')).session.busy);
+  assert.match(sent()[2], /Independent issue[\s\S]*Copy during cooldown/);
+  assert.deepEqual(JSON.parse(await readFile(cursorFile, 'utf8')), { main: duringCooldown.seq });
+  assert.equal(await scan(), false);
+  now += 30 * 60_000;
+  assert.equal(await scan(), true);
+  await until(async () => sent().length === 4 && !(await f.state('primary')).session.busy);
+  assert.doesNotMatch(sent()[3], /Copy during cooldown/);
 
   const beforeEscalation = await copy('Copy before escalation');
-  assert.equal(await scan(), false);
+  assert.equal(sent().length, 4);
   t.mock.method(IdleWatcher.prototype, 'isActiveSecretaryEscalation', async () => true);
   const escalation = await service.prepareEscalation({
     workspaceId: 'main', groupName: 'Project', escalatedId: 'idle-cycle', idleSinceMs: 0, escalateMinutes: 5, secretaryId: 'primary',
   });
   assert.ok(escalation.accepted);
   escalation.start();
-  await until(async () => sent().length === 2 && !(await f.state('primary')).session.busy);
-  assert.match(sent()[1], /超时空闲提醒元信息[\s\S]*Copy before escalation/);
-  assert.doesNotMatch(sent()[1], /Copy before patrol/);
+  await until(async () => sent().length === 5 && !(await f.state('primary')).session.busy);
+  assert.match(sent()[4], /超时空闲提醒元信息[\s\S]*Copy before escalation/);
+  assert.doesNotMatch(sent()[4], /Copy before patrol|Copy during cooldown/);
   assert.deepEqual(JSON.parse(await readFile(cursorFile, 'utf8')), { main: beforeEscalation.seq });
 });
 

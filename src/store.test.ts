@@ -13,7 +13,7 @@ import { readDoc, writeDoc } from './docs.js';
 import { clearProgress, MAX_STEPS, readProgress, updateProgress } from './progress.js';
 import { PLUGIN_ID } from './contract.js';
 import { Members } from './members.js';
-import { deliveries, LEAD_DISPATCH_ONLY_RULE, memberDisplayName, NO_BLOCKING_QUESTION_TOOL_RULE, normalizePromptForResume, pair,
+import { composeMessage, deliveries, GROUP_CHAT_CHANNEL_RULE, LEAD_DISPATCH_ONLY_RULE, memberDisplayName, NO_BLOCKING_QUESTION_TOOL_RULE, normalizePromptForResume, pair,
   ROTATION_CONTEXT_HEADER, TEAM_TOOL_REQUEST_RULE, teamPrompt, WORKSPACE_SANDBOX_PREVIEW_RULE, WORKSPACE_SERVICES_MCP_RULE, type Message } from './rules.js';
 import { buildRotationContext } from './session-rotation.js';
 import { GroupStore, type EventInput, type ProjectGroup } from './store.js';
@@ -107,15 +107,41 @@ test('rotation context is bounded, projects private segments and is ignored for 
   const long = events.map(row => ({ ...row, preamble: '长'.repeat(300) }));
   assert.ok(Array.from(buildRotationContext(long, null, worker, 'lead')!).length <= 1800);
   const prompt = teamPrompt(group, worker);
-  assert.equal(normalizePromptForResume(prompt + '\n\n' + ROTATION_CONTEXT_HEADER + '\n' + context, '', group, worker),
-    normalizePromptForResume(prompt, '', group, worker));
+  const normalized = normalizePromptForResume(prompt, '', group, worker);
+  const previous = prompt.replace('\n' + GROUP_CHAT_CHANNEL_RULE, '');
+  for (const version of [prompt, previous]) {
+    assert.equal(normalizePromptForResume(version, '', group, worker), normalized);
+    assert.equal(normalizePromptForResume(version + '\n\n' + ROTATION_CONTEXT_HEADER + '\n' + context, '', group, worker), normalized);
+  }
 });
+
+test('combined message prefixes include every target without repeating complete leading mentions', () => {
+  const members = ['t1', 't2', 't1-track-lead'].map(id => ({ ...group.members[0], id }));
+  for (const [to, text, expected] of [
+    [['t1'], '  @t1，确认', '@t1，确认'],
+    [['t1', 't2'], '@t2,\n@t1：检查', '@t2,\n@t1：检查'],
+    [['t1', 't2'], '@t1 确认', '@t1 @t2 @t1 确认'],
+    [['t1'], '@t1-track-lead 确认', '@t1 @t1-track-lead 确认'],
+  ] as [string[], string, string][]) {
+    const message = composeMessage({ parts: [{ to, text }] }, members);
+    assert.deepEqual([message.content, message.partTargets], [expected, to]);
+  }
+});
+
 test('documents reject traversal and symlinks that escape the workspace', async t => {
   const f = await groupFixture(t), { name } = await writeDoc(f.root, group, 'lead', { title: 'Decision', content: 'Approved.' });
   assert.match((await readDoc(f.root, group, name)).content, /Approved/);
   const outside = join(f.base, 'outside.md'), alias = '002-lead-worker-outside.md';
   await writeFile(outside, 'Outside'); await symlink(outside, join(f.root, 'docs', alias));
   for (const path of ['../outside.md', alias]) await assert.rejects(readDoc(f.root, group, path));
+});
+
+test('document numbering continues from older two-digit filenames', async t => {
+  const f = await groupFixture(t), docs = join(f.root, 'docs');
+  await mkdir(docs, { recursive: true });
+  await Promise.all(['00', '01', '02'].map(seq => writeFile(join(docs, seq + '-lead-worker-previous.md'), 'Previous note')));
+  const saved = await writeDoc(f.root, group, 'lead', { title: 'Decision', content: 'Approved.' });
+  assert.equal(saved.name, '003-lead-lead-Decision.md');
 });
 test('tasks use the progress bar and preserve it on failed assignment or startup', async t => {
   const f = await groupFixture(t, { ...group, members: [...group.members.slice(0, 2), { ...group.members[2], disabled: true }] });
@@ -178,7 +204,7 @@ test('member sessions compare configuration and write handoffs outside the promp
   assert.equal(normalizePromptForResume(beforeToolRequests, '', project, member.id), normalized);
   assert.ok(normalized.endsWith('本岗位说明：Check\n你名下挂载的 Git worktree：原文。\n本组规矩：Rule one\nRule two'));
   const previewPrompt = teamPrompt(project, member.id, 'repo：branch', undefined, true);
-  assert.ok(previewPrompt.endsWith(WORKSPACE_SANDBOX_PREVIEW_RULE + '\n' + NO_BLOCKING_QUESTION_TOOL_RULE));
+  assert.ok(previewPrompt.endsWith([WORKSPACE_SANDBOX_PREVIEW_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, GROUP_CHAT_CHANNEL_RULE].join('\n')));
   assert.equal(normalizePromptForResume(previewPrompt + '\n\n' + ROTATION_CONTEXT_HEADER + '\nContext', '', project, member.id), normalized);
   const saveRecord = (routeAndTools: Document, prompt = systemPrompt) => writeSessionIndex(f.root, member.id, { specVersion: '1', current: 'record', records: [{
     id: 'record', identity: member.identity, harnessDir: f.root, harnessId: 'test-cli', targetId: 'test-cli', nativeSessionId: 'thread', createdAt: stamp,
@@ -189,8 +215,9 @@ test('member sessions compare configuration and write handoffs outside the promp
     if (failResume && method === 'sessions.resume') throw resumeError;
     return (method.startsWith('sessions.') ? { id: method, recordId: 'new-record', status: { state: 'idle' } } : []) as T;
   });
-  const legacyPrompt = beforeToolRequests.replace('\n' + WORKSPACE_SERVICES_MCP_RULE, '');
-  await saveRecord({}, legacyPrompt.slice(0, -1 - NO_BLOCKING_QUESTION_TOOL_RULE.length));
+  const legacyPrompt = beforeToolRequests
+    .replace('\n' + WORKSPACE_SERVICES_MCP_RULE, '').replace('\n' + NO_BLOCKING_QUESTION_TOOL_RULE, '').replace('\n' + GROUP_CHAT_CHANNEL_RULE, '');
+  await saveRecord({}, legacyPrompt);
   await assert.rejects(f.members.start(input), error => error === resumeError);
   assert.equal(calls.mock.calls.some(call => call.arguments[1] === 'workspace.services.list'), false);
   failResume = false;

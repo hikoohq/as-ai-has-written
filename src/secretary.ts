@@ -18,7 +18,8 @@ import type { DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
 import { stripSessionSpeed, type SessionSummary } from './members.js';
 import { parseFallbackIdentityHints } from './market-identity-match.js';
-import { deliveries, idleWatchNotice, memberDisplayName, memberRef, pendingBatch, resolveMemberIdentityName, SECRETARY_MENTION_PREFIX, type GroupReplyVia, type Message } from './rules.js';
+import { deliveries, displayLine, idleWatchNotice, memberDisplayName, memberRef, pendingBatch, resolveMemberIdentityName, SECRETARY_MENTION_PREFIX, type GroupReplyVia, type Message } from './rules.js';
+import { patrolDeliveryIssueLine, patrolDeliveryIssues } from './patrol.js';
 import { readProgress } from './progress.js';
 import { bucketedTargetsFromAdapters, isSameQuotaAlertCycle, quotaAlertCooldownMs, quotaBucketLabel, quotaScopeOf, quotaWarning,
   type GatewayQuota, type QuotaAlertMeta } from './quota.js';
@@ -78,20 +79,6 @@ function marketSecretaryRevision(config: SecretaryConfig, soul: string, memory: 
   });
 }
 
-function singleGroupPatrolPrompt(pulse: string, summary: string) {
-  const prompt = summary ? `${pulse} ${summary}` : pulse;
-  if (Buffer.byteLength(prompt, 'utf8') <= 300) return prompt;
-  let remaining = 300 - Buffer.byteLength(pulse + ' …', 'utf8');
-  let clipped = '';
-  for (const char of summary) {
-    const bytes = Buffer.byteLength(char, 'utf8');
-    if (bytes > remaining) break;
-    clipped += char;
-    remaining -= bytes;
-  }
-  return clipped ? `${pulse} ${clipped}…` : pulse;
-}
-
 function profileLabels(config: SecretaryConfig, tags: UserTagsStoreFile) {
   const market = config[MARKET_MARKER];
   return {
@@ -110,7 +97,7 @@ export class Secretary {
   private readonly slots = new Map<string, SecretarySlot>();
   private readonly attachQueue = new SerialQueue();
   private readonly patrolTimers = new Map<string, NodeJS.Timeout>();
-  private readonly lastPatrol = new Map<string, { digest: string; sentAt?: number }>();
+  private readonly lastPatrol = new Map<string, { digest: string; sentAt: number }>();
   private readonly patrolling = new Set<string>();
   private readonly pendingCleanups = new Set<() => Promise<void>>();
   private adoption?: Promise<SessionSummary[]>;
@@ -924,15 +911,20 @@ export class Secretary {
           await this.idleWatch.finishCompletedGroup(workspaceId);
           return;
         }
-        const { events } = await this.store.history(project);
+        const [{ events }, idleAlerts] = await Promise.all([
+          this.store.history(project),
+          this.idleWatch.alerts([{ workspaceId, name: project.group.name, rootPath: project.root }]),
+        ]);
         const messages = events.filter((event): event is Message => {
           if (event.type !== 'message' || idleWatchNotice(event)) return false;
           const message: Message = event;
           return !(message.xSecretaryCc?.length && !message.mentions.length && !message.xSecretaryMentions?.length && !message.replyTo);
         });
         const messageIds = new Set(messages.map(event => event.id)), queuedByMember = new Map<string, number>();
-        for (const row of deliveries(events).values()) if (row.status === 'queued' && messageIds.has(row.messageId))
+        const latest = deliveries(events);
+        for (const row of latest.values()) if (row.status === 'queued' && messageIds.has(row.messageId))
           queuedByMember.set(row.to, (queuedByMember.get(row.to) ?? 0) + 1);
+        const failedDeliveries = patrolDeliveryIssues({ ...project, events }, this.chat.delivery, latest);
         const problems = states.flatMap(({ memberId, status }) => {
           const member = project.group.members.find(item => item.id === memberId), pending = queuedByMember.get(memberId) ?? 0;
           return (pending && (member?.disabled || status.state === 'stopped')) ||
@@ -940,7 +932,6 @@ export class Secretary {
             ? [{ memberId, status: member?.disabled ? 'disabled' : status.state, pending, reason: status.reason }] : [];
         });
         const blocked = progress?.steps.filter(step => step.status === 'blocked').map(step => step.title) ?? [];
-        const hasIssue = Boolean(error || problems.length || blocked.length || progress?.status === 'blocked');
         const queued = [...queuedByMember.values()].reduce((sum, count) => sum + count, 0);
         const running = states.filter(row => row.status.state === 'running').length;
         const quotaWarnings = catalog && this.quota ? states.flatMap(({ memberId, session, status }) => {
@@ -950,43 +941,45 @@ export class Secretary {
           const warning = quotaWarning(snapshot, status.state === 'running' || (queuedByMember.get(memberId) ?? 0) > 0, this.now());
           return warning ? [{ memberId, ...warning }] : [];
         }) : [];
+        const hasIssue = Boolean(error || problems.length || failedDeliveries.length || blocked.length || progress?.status === 'blocked'
+          || idleAlerts.length || quotaWarnings.length);
         const st = progress?.status ?? 'active';
-        const pulse = `- ${workspaceId} st=${st} seq=${messages.at(-1)?.seq ?? 0} run=${running} q=${queued}`;
+        const pulse = `- ${workspaceId} st=${st} seq=${messages.at(-1)?.seq ?? 0} run=${running} q=${queued}（${displayLine(project.group.name)}）`;
         const summary = Array.from(progress?.summary?.replace(/\s+/gu, ' ').trim() ?? '').slice(0, 80).join('');
-        return { workspaceId, pulse, summary, problems, blocked, error, hasIssue, quotaWarnings };
+        const blockedProject = progress?.status === 'blocked' ? summary || progress.title : undefined;
+        return { workspaceId, pulse, summary, problems, failedDeliveries, blocked, blockedProject, error, idleAlerts, hasIssue, quotaWarnings };
       }));
       const groups = rows.filter(row => row !== undefined).sort((a, b) => a.workspaceId.localeCompare(b.workspaceId));
       if (this.disposed) return false;
-      const digest = configDigest(groups.map(({ quotaWarnings, ...row }) => row)), prior = this.lastPatrol.get(id);
-      if (!groups.length) {
-        this.lastPatrol.set(id, { digest });
-        return false;
-      }
-      const issueCount = groups.filter(row => row.hasIssue).length;
-      if (!issueCount && !prior) {
-        this.lastPatrol.set(id, { digest });
-        return false;
-      }
-      if (prior?.digest === digest && (!issueCount || (prior.sentAt !== undefined && this.now() - prior.sentAt < patrolCooldownMs))) return false;
+      const issues = groups.filter(row => row.hasIssue), issueCount = issues.length;
+      if (!issueCount) this.lastPatrol.delete(id);
+      if (!groups.length) return false;
+      const digest = issueCount ? configDigest(issues.map(({ workspaceId, problems, failedDeliveries, blocked, blockedProject, error, idleAlerts, quotaWarnings }) => ({
+        workspaceId, problems, failedDeliveries, blocked, blockedProject, error, idleAlerts,
+        quotaWarnings: quotaWarnings.map(({ memberId, bucket, windowKey, state, priority }) => ({ memberId, bucket, windowKey, state, priority })),
+      }))) : undefined;
+      const prior = this.lastPatrol.get(id);
+      const coolingDown = prior !== undefined && prior.digest === digest && this.now() - prior.sentAt < patrolCooldownMs;
       const displayText = issueCount === 0 ? `定时巡检 · ${groups.length} 个活跃组正常`
         : issueCount === groups.length ? `定时巡检 · ${issueCount} 组异常/阻塞`
           : `定时巡检 · ${groups.length} 组中 ${issueCount} 组异常/阻塞`;
       const queued = await slot.enqueuePatrol(groups.map(group => group.workspaceId), Array.from(displayText).slice(0, 30).join(''), mode => {
         const head = `[巡检 mode=${mode}] 深查用 read_group_context：\n`;
-        if (groups.length === 1 && !issueCount && !groups[0].quotaWarnings.length)
-          return singleGroupPatrolPrompt(head + groups[0].pulse, groups[0].summary);
-        return head + groups.flatMap(({ pulse, summary, problems, blocked, error, quotaWarnings }) => [
+        return head + groups.flatMap(({ pulse, summary, problems, failedDeliveries, blocked, error, idleAlerts, quotaWarnings }) => [
           summary ? `${pulse} ${summary}` : pulse,
           ...problems.map(({ memberId, status, pending, reason }) => `  ! ${memberId} st=${status} q=${pending}${reason ? ` ${reason}` : ''}`),
+          ...failedDeliveries.map(issue => '  ! ' + patrolDeliveryIssueLine(issue)),
           ...blocked.map(title => `  ! blocked: ${title}`),
+          ...idleAlerts.map(({ escalateMinutes, summary, blockedSummary }) =>
+            `  ! 空闲告警（${escalateMinutes} 分钟）${blockedSummary || summary ? ' ' + (blockedSummary || summary) : ''}`),
           ...quotaWarnings.map(({ memberId, bucket, state, priority, windowKey, remainingPercent, resetsAt }) => {
             const amount = state === 'exhausted' ? '已耗尽' : remainingPercent === undefined ? '余额偏低' : `剩余 ${Math.round(remainingPercent)}%`;
             return `  ${priority === 'high' ? '! ' : ''}${memberId} ${bucket ? quotaBucketLabel(bucket) + ' ' : ''}额度 ${windowKey} ${amount}${resetsAt ? '，重置 ' + resetsAt : ''}`;
           }),
           ...(error ? [`  ! error: ${error}`] : []),
         ]).join('\n');
-      });
-      if (queued) this.lastPatrol.set(id, { digest, sentAt: this.now() });
+      }, { requireUnreadCc: issueCount === 0 || coolingDown });
+      if (queued && digest !== undefined && !coolingDown) this.lastPatrol.set(id, { digest, sentAt: this.now() });
       return queued;
     } finally { this.patrolling.delete(id); }
   }
@@ -1070,6 +1063,7 @@ export class Secretary {
       isDisposed: () => slot.isDisposed,
       runningEscalation: () => slot.runningEscalation,
       runningPatrol: () => slot.runningPatrol,
+      beginIntentionalRestart: () => slot.beginIntentionalRestart(),
       ephemeralActionParams: slot.ephemeralActionParams,
       actions: {
         host: this.store.host,

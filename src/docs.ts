@@ -10,7 +10,7 @@ export { isDocName };
 
 const READ_LIMIT = 2 * 1024 * 1024;
 const WRITE_LIMIT = 512 * 1024;
-const NUMBERED_NAME = /^(\d{3,})(re)?-(.+)\.md$/u;
+const NUMBERED_NAME = /^(\d{2,})(re)?-(.+)\.md$/u;
 const label = (seq: number) => String(seq).padStart(3, '0');
 const code = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
 

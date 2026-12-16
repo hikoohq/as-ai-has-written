@@ -10,9 +10,13 @@ import { resolveSecretaryPermissions } from './secretary-permissions.js';
 import { escalationChannelNotice, type PersistedTurn, type SecretaryChatEntry, type SecretaryItemStore, type SecretaryMessage } from './secretary-store.js';
 import { hasGroupSecretary } from './store.js';
 
-type Turn = PersistedTurn & { epoch: number; foreground?: boolean; timer?: NodeJS.Timeout; sentAttachmentPaths?: Set<string> };
+type Turn = PersistedTurn & {
+  epoch: number; foreground?: boolean; timer?: NodeJS.Timeout; sentAttachmentPaths?: Set<string>; restartIntent?: RestartIntent;
+};
 type Running = { turn: Turn; sessionId: string; adopted?: boolean; questionsClosed?: true };
 type Reply = { entry?: SecretaryChatEntry; attachments?: ChannelAttachment[]; failure?: { message: string; outcome: DeliveryOutcome } };
+type RestartIntent = { confirmed?: boolean; deferred?: Reply };
+export type RestartIntentHandle = { commit: () => Promise<void>; rollback: () => Promise<void> };
 type TerminalEvent = Extract<HarnessTurnEvent, { type: 'turn-completed' | 'turn-failed' | 'session-closed' }>;
 type AdoptionCompletion = { turn: PersistedTurn; reply: Reply };
 type Session = { id: string; warnings: { code: string }[] };
@@ -38,14 +42,15 @@ const isTerminal = (event: HarnessTurnEvent): event is TerminalEvent =>
   event.type === 'turn-completed' || event.type === 'turn-failed' || event.type === 'session-closed';
 const terminalId = (event: TerminalEvent) => event.type === 'turn-completed' ? event.result.messageId
   : event.type === 'turn-failed' ? event.messageId : undefined;
-const terminalReply = (event: TerminalEvent) => event.type === 'turn-completed' ? turnReply(event.result)
-  : failedReply(deliveryUnverifiedMessage);
+const terminalReply = (event: TerminalEvent) => event.type === 'turn-completed'
+  ? turnReply(event.result) : failedReply(deliveryUnverifiedMessage);
 
 export class SecretaryTurns {
   private readonly pending = new Map<string, Turn>();
   private readonly adoptionEvents: HarnessTurnEvent[] = [];
   private readonly seenAsyncReplies = new Set<string>();
   private running?: Running;
+  private restartTurn?: Turn;
   private unknownSessionId?: string;
   private pumping = false;
   private checkingDispatch = false;
@@ -60,11 +65,33 @@ export class SecretaryTurns {
 
   private get queue() { return this.chat.store.queue; }
   get busy() { return this.pending.size > 0 || !!this.unknownSessionId; }
-  get dispatching() { return this.pumping || !!this.running || !!this.unknownSessionId; }
+  get dispatching() { return this.pumping || !!this.running || !!this.unknownSessionId || !!this.restartTurn; }
   get inFlight() { return this.pumping && !this.checkingDispatch || !!this.running || !!this.unknownSessionId; }
   get firstPendingSeq() { return this.pending.values().next().value?.chatSeq; }
   get escalation() { return this.running?.turn.escalation; }
   get isPatrol() { return this.running?.turn.patrol === true; }
+  beginIntentionalRestart(): RestartIntentHandle | undefined {
+    if (this.restartTurn) throw failedPrecondition('应用已收到重启请求。');
+    const turn = this.running?.turn;
+    if (!turn) return;
+    const intent: RestartIntent = {};
+    turn.restartIntent = intent;
+    this.restartTurn = turn;
+    const settle = async (confirmed: boolean) => {
+      intent.confirmed = confirmed;
+      if (!confirmed && this.restartTurn === turn) this.restartTurn = undefined;
+      const reply = intent.deferred ?? (confirmed && this.isDisposed() ? {} : undefined);
+      if (reply) await this.finish(turn, reply).catch(this.log);
+      if (!confirmed) this.kick();
+    };
+    return { commit: () => settle(true), rollback: () => settle(false) };
+  }
+
+  async settleRestartOnDispose() {
+    const turn = this.restartTurn;
+    if (turn?.restartIntent?.confirmed) await this.finalize(turn, {});
+  }
+
   runningAnchor(sessionId?: string) {
     const running = this.running;
     if (running && running.sessionId === sessionId && running.turn.chatSeq !== undefined)
@@ -179,6 +206,7 @@ export class SecretaryTurns {
     for (const turn of this.pending.values()) clearTimeout(turn.timer);
     this.pending.clear();
     this.running = undefined;
+    this.restartTurn = undefined;
     this.unknownSessionId = undefined;
   }
 
@@ -303,7 +331,7 @@ export class SecretaryTurns {
       const reply = await this.send(turn);
       if (reply) await this.finish(turn, reply);
     } finally {
-      if (this.running?.turn === turn && !this.running.adopted) this.running = undefined;
+      if (this.running?.turn === turn && !this.running.adopted && !turn.restartIntent?.deferred) this.running = undefined;
     }
   }
 
@@ -345,18 +373,34 @@ export class SecretaryTurns {
   }
 
   private async finalize(turn: Turn, reply: Reply) {
-    if (this.isDisposed() || !this.pending.has(turn.messageId)) return;
+    const intent = turn.restartIntent;
+    const confirmedRestart = intent?.confirmed === true;
+    if (!confirmedRestart && (this.isDisposed() || !this.pending.has(turn.messageId))) return;
+    if (intent && reply.failure) {
+      const failure = intent.deferred ?? failedReply(reply.failure.message, reply.failure.outcome);
+      if (intent.confirmed === undefined) {
+        intent.deferred = failure;
+        return;
+      }
+      reply = confirmedRestart ? {} : failure;
+    }
     try {
       return await this.item.withWriteLock(async () => {
+        if (this.isDisposed() && !confirmedRestart) return;
         const pending = await this.item.readPendingTurns();
         const rest = pending.filter(row => row.messageId !== turn.messageId);
         if (rest.length === pending.length) return;
-        const prepared = await this.prepareReply(reply, turn);
+        let prepared = this.isDisposed() ? {} : await this.prepareReply(reply, turn);
+        if (this.isDisposed()) {
+          if (!confirmedRestart) return;
+          prepared = {};
+        }
         if (prepared.entry) await this.item.appendChat(this.replyEntry(turn, prepared.entry));
         await this.item.savePendingTurns(rest);
         return prepared;
       });
     } finally {
+      if (this.running?.turn === turn) this.running = undefined;
       this.pending.delete(turn.messageId);
       clearTimeout(turn.timer);
       this.changed();
@@ -471,19 +515,20 @@ export class SecretaryTurns {
 
   onSessionEvent(sessionId: string, event: HarnessTurnEvent) {
     if (!isTerminal(event)) return;
-    if (this.running?.sessionId === sessionId && (event.type === 'session-closed' || terminalId(event) === this.running.turn.messageId))
-      this.stopQuestions('session_closed');
+    const running = this.running;
+    const matches = running?.sessionId === sessionId && (event.type === 'session-closed' || terminalId(event) === running.turn.messageId);
+    if (matches) this.stopQuestions('session_closed');
     void this.queue.run(async () => {
       if (this.unknownSessionId === sessionId) {
         this.unknownSessionId = undefined;
         this.changed();
       }
-      const running = this.running;
-      if (!running?.adopted || running.sessionId !== sessionId) return;
+      if (!running || !matches || this.running !== running) return;
       const turn = running.turn;
-      if (event.type !== 'session-closed' && terminalId(event) !== turn.messageId) return;
-      this.running = undefined;
-      const reply = await this.finalize(turn, terminalReply(event));
+      if (!running.adopted && !turn.restartIntent) return;
+      const terminal = terminalReply(event);
+      if (!running.adopted && !terminal.failure) return;
+      const reply = await this.finalize(turn, terminal);
       if (reply) return { turn, reply };
     }).then(result => {
       if (result) return this.publishReply(result.turn, result.reply);

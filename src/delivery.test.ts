@@ -703,7 +703,8 @@ test('quota alert scan failure keeps an unindexed session and retries on the nex
 });
 
 test('disabling a member blocks delivery and patrol falls back quietly without altering the saved target', async t => {
-  const f = await groupFixture(t, { ...group, patrol: { enabled: true, memberId: 'worker' } });
+  t.mock.timers.enable({ apis: ['Date'] });
+  const f = await groupFixture(t, { ...group, patrol: { enabled: true, memberId: 'worker', intervalMinutes: 1 } });
   f.states.set('lead', 'idle'); const queued = await f.send({ text: 'Worker task', mentions: ['worker'] });
   await assert.rejects(f.chat.tool('stop_member', { memberId: 'lead' }, f.caller('worker')), { code: 'FORBIDDEN' });
   assert.deepEqual(await f.chat.tool('stop_member', { memberId: 'worker', disable: true }, f.caller('lead')),
@@ -713,9 +714,12 @@ test('disabling a member blocks delivery and patrol falls back quietly without a
   await assert.rejects(f.members.start({ workspaceId: f.workspaceId, memberId: 'worker' }), { details: { code: 'MEMBER_DISABLED', memberId: 'worker' } });
   await assert.rejects(f.send({ text: 'Denied', mentions: ['worker'] }), /disabled/);
   await assert.rejects(f.chat.tool('list_members', {}, f.caller('worker')), { code: 'FORBIDDEN' });
-  await f.patrol!.onGroupChanged(f.workspaceId); await f.send({ text: 'Observer task', mentions: ['reader'] });
+  await f.patrol!.onGroupChanged(f.workspaceId);
+  await f.send({ text: 'Observer task', mentions: ['reader'] });
   const { events: before } = await f.snapshot();
-  await until(() => f.sent.length > 0); assert.equal(f.sent[0].sessionId, 'lead');
+  t.mock.timers.tick(60_000);
+  assert.equal(await f.patrol!.trigger(f.workspaceId, '定时巡检', true), true);
+  assert.equal(f.sent[0].sessionId, 'lead');
   assert.match(f.sent[0].text, /静默巡检[\s\S]*此通知未写入群聊。/); assert.doesNotMatch(f.sent[0].text, /无需处理|无需向群里回复/);
   assert.deepEqual((await f.snapshot()).events, before);
 });

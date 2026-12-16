@@ -343,7 +343,6 @@ export function HistorianJobsTab({
     } catch (err) {
       const msg = formatVortexError(err);
       setSaveError(msg);
-      toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingDraft(false);

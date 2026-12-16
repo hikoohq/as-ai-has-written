@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ActionMenu,
   AvatarBadge,
@@ -86,7 +86,7 @@ export interface ChannelDetailPaneProps {
   onStatus: (text: string, error?: boolean) => void;
 }
 
-interface ChannelPageDraft {
+export interface ChannelPageDraft {
   label: string;
   secretaryId: string;
   egressNodeId: string;
@@ -96,7 +96,7 @@ interface ChannelPageDraft {
   secrets: Record<string, string | null>;
 }
 
-function normalizeSecretDrafts(
+export function normalizeSecretDrafts(
   secrets: Readonly<Record<string, string | null>>,
 ): Record<string, string | null> {
   const out: Record<string, string | null> = {};
@@ -119,6 +119,77 @@ function equalChannelDraft(a: ChannelPageDraft, b: ChannelPageDraft): boolean {
     deepEqualSlice(a.fields, b.fields) &&
     deepEqualSlice(normalizeSecretDrafts(a.secrets), normalizeSecretDrafts(b.secrets))
   );
+}
+
+/**
+ * 3-way server refresh merge: fields untouched by the user (draft === prevBaseline)
+ * absorb server updates (e.g. QR login auto-enabling account) without clobbering on save.
+ */
+export function mergeChannelServerRefresh(
+  draft: ChannelPageDraft,
+  prevBaseline: ChannelPageDraft,
+  nextBaseline: ChannelPageDraft,
+): ChannelPageDraft {
+  const mergedFields: Record<string, string | boolean> = {};
+  const allKeys = new Set([
+    ...Object.keys(draft.fields),
+    ...Object.keys(prevBaseline.fields),
+    ...Object.keys(nextBaseline.fields),
+  ]);
+  for (const key of allKeys) {
+    const val =
+      draft.fields[key] === prevBaseline.fields[key] ? nextBaseline.fields[key] : draft.fields[key];
+    if (val !== undefined) mergedFields[key] = val;
+  }
+  return {
+    label: draft.label === prevBaseline.label ? nextBaseline.label : draft.label,
+    secretaryId: draft.secretaryId === prevBaseline.secretaryId ? nextBaseline.secretaryId : draft.secretaryId,
+    egressNodeId: draft.egressNodeId === prevBaseline.egressNodeId ? nextBaseline.egressNodeId : draft.egressNodeId,
+    enabled: draft.enabled === prevBaseline.enabled ? nextBaseline.enabled : draft.enabled,
+    fields: mergedFields,
+    secrets: draft.secrets,
+  };
+}
+
+export interface ChannelValidationError {
+  tab: "secrets" | "params";
+  fieldKey: string;
+  label: string;
+  kind: "secret" | "required" | "number";
+}
+
+export function validateChannelSaveDraft(params: {
+  enabled: boolean;
+  secretFields: readonly ChannelConfigField[];
+  regularFields: readonly ChannelConfigField[];
+  fields: Readonly<Record<string, string | boolean>>;
+  normalizedSecrets: Readonly<Record<string, string | null>>;
+}): ChannelValidationError | null {
+  const { enabled, secretFields, regularFields, fields, normalizedSecrets } = params;
+  if (enabled) {
+    for (const field of secretFields) {
+      if (!field.required) continue;
+      const pending = normalizedSecrets[field.key];
+      const willExist = pending === null ? false : typeof pending === "string" || Boolean(field.configured);
+      if (!willExist) {
+        return { tab: "secrets", fieldKey: field.key, label: field.label, kind: "secret" };
+      }
+    }
+    for (const field of regularFields) {
+      if (field.readOnly || !field.required || field.kind === "boolean") continue;
+      if (String(fields[field.key] ?? "").trim() === "") {
+        return { tab: "params", fieldKey: field.key, label: field.label, kind: "required" };
+      }
+    }
+  }
+  for (const field of regularFields) {
+    if (field.readOnly || field.kind !== "number") continue;
+    const text = String(fields[field.key] ?? "").trim();
+    if (text !== "" && !Number.isFinite(Number(text))) {
+      return { tab: "params", fieldKey: field.key, label: field.label, kind: "number" };
+    }
+  }
+  return null;
 }
 
 export function ChannelDetailPane({
@@ -164,6 +235,25 @@ export function ChannelDetailPane({
     entityKey: accountKey,
     isEqual: equalChannelDraft,
   });
+  const syncedBaselineRef = useRef<{ key: string; snapshot: ChannelPageDraft }>({
+    key: accountKey,
+    snapshot: serverDraft,
+  });
+  useLayoutEffect(() => {
+    const prev = syncedBaselineRef.current;
+    if (prev.key !== accountKey) {
+      syncedBaselineRef.current = { key: accountKey, snapshot: serverDraft };
+      return;
+    }
+    if (!equalChannelDraft(prev.snapshot, serverDraft)) {
+      const prevBase = prev.snapshot;
+      syncedBaselineRef.current = { key: accountKey, snapshot: serverDraft };
+      pageDraft.setDraft((cur) => {
+        const merged = mergeChannelServerRefresh(cur, prevBase, serverDraft);
+        return equalChannelDraft(cur, merged) ? cur : merged;
+      });
+    }
+  }, [accountKey, serverDraft, pageDraft.setDraft]);
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, string>>({});
   const [revealingKey, setRevealingKey] = useState<string | null>(null);
   const revealEpochRef = useRef(0);
@@ -321,7 +411,7 @@ export function ChannelDetailPane({
       const notice = !account.enabled
         ? {
             tone: "info" as const,
-            text: "扫码/设备关联成功，当前渠道处于停用状态，如需启用请点击右上角「启用」。",
+            text: "扫码/设备关联成功，当前渠道处于停用状态，如需启用请勾选「启用此渠道账号」并保存。",
           }
         : wasDisabled
           ? { tone: "ok" as const, text: "扫码/设备关联成功，渠道已自动启用。" }
@@ -397,12 +487,44 @@ export function ChannelDetailPane({
     [pageDraft.draft.fields, pageDraft.baseline.fields],
   );
 
+  const validateBeforeSave = (
+    submitted: ChannelPageDraft,
+    submittedSecrets: Record<string, string | null>,
+  ): boolean => {
+    const issue = validateChannelSaveDraft({
+      enabled: submitted.enabled,
+      secretFields,
+      regularFields,
+      fields: submitted.fields,
+      normalizedSecrets: submittedSecrets,
+    });
+    if (!issue) return true;
+    const msg =
+      issue.kind === "secret"
+        ? t(
+            "written.channels.requiredSecret",
+            "启用此渠道前必须配置必填凭据「{label}」（如需清除请先取消启用）。",
+            { label: issue.label },
+          )
+        : issue.kind === "required"
+          ? t("written.channels.requiredField", "启用此渠道前必须填写必填参数「{label}」。", {
+              label: issue.label,
+            })
+          : t("written.channels.invalidNumber", "参数「{label}」请输入有效数字。", { label: issue.label });
+    setSubTab(issue.tab);
+    setSaveError(msg);
+    onStatus(msg, true);
+    return false;
+  };
+
   const performSavePage = async () => {
     if (!bridge || savingPage) return;
     const submittedKey = accountKey;
     const submitted = pageDraft.draft;
     const submittedLabel = submitted.label.trim();
     const submittedSecrets = normalizeSecretDrafts(submitted.secrets);
+
+    if (!validateBeforeSave(submitted, submittedSecrets)) return;
 
     const payloadFields: Record<string, unknown> = {};
     const savedFields: Record<string, string | boolean> = { ...submitted.fields };
@@ -414,12 +536,6 @@ export function ChannelDetailPane({
           const text = String(val ?? "").trim();
           if (text !== "") {
             const num = Number(text);
-            if (!Number.isFinite(num)) {
-              const msg = t("written.channels.invalidNumber", "参数「{label}」请输入有效数字。", { label: f.label });
-              setSaveError(msg);
-              onStatus(msg, true);
-              return;
-            }
             payloadFields[f.key] = num;
             savedFields[f.key] = String(num);
           }
@@ -468,6 +584,7 @@ export function ChannelDetailPane({
         fields: savedFields,
         secrets: {},
       };
+      syncedBaselineRef.current = { key: submittedKey, snapshot: committedSnapshot };
       pageDraft.setDraft((cur) => (equalChannelDraft(cur, submitted) ? committedSnapshot : cur));
       pageDraft.commit(committedSnapshot, submittedKey);
       await onRefresh();
@@ -476,7 +593,6 @@ export function ChannelDetailPane({
     } catch (err) {
       const msg = formatVortexError(err);
       setSaveError(msg);
-      pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingPage(false);
@@ -485,8 +601,11 @@ export function ChannelDetailPane({
 
   const handleSavePage = async () => {
     if (!bridge || savingPage) return;
+    const submitted = pageDraft.draft;
+    const submittedSecrets = normalizeSecretDrafts(submitted.secrets);
+    if (!validateBeforeSave(submitted, submittedSecrets)) return;
     const prevSecId = account.secretaryId ?? "";
-    const nextSecId = pageDraft.draft.secretaryId;
+    const nextSecId = submitted.secretaryId;
     if (prevSecId && nextSecId && prevSecId !== nextSecId) {
       setConfirmRebindSave(true);
       return;

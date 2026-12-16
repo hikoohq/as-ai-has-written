@@ -436,16 +436,20 @@ export function TemplatesPage({
         }, 550);
         if (mode === "list") setMode("split");
         setMobileView("detail");
-        onStatus(`模板「${payload.group.name}」已创建。`);
+        onStatus(
+          t("written.templates.createdStatus", "模板「{name}」已创建。", { name: payload.group.name }),
+        );
         toast.push({
           tone: "ok",
-          title: "模板已创建",
-          text: `「${payload.group.name}」已落盘，可随时一键实例化项目组`,
+          title: t("written.templates.createdTitle", "模板已创建"),
+          text: t("written.templates.createdText", "「{name}」已落盘，可随时一键实例化项目组", {
+            name: payload.group.name,
+          }),
         });
         return;
       }
       setSelectedId(saved.id);
-      onStatus(`模板「${payload.group.name}」已保存。`);
+      onStatus(t("written.templates.savedStatus", "模板「{name}」已保存。", { name: payload.group.name }));
     } finally {
       if (isCreate) setCreateSubmitting(false);
     }

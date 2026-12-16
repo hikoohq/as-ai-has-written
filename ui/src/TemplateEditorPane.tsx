@@ -152,12 +152,23 @@ export interface TemplateSavePayload {
     name: string;
     avatar?: string;
     leadMemberId: string;
+    leadDispatchOnly?: boolean;
+    allowNonLeadSecretaryContact?: boolean;
     rules: string;
     sharedTools?: ToolSelection[];
     idleWatch?: GroupTemplateItem["idleWatch"];
     patrol?: GroupTemplateItem["patrol"];
     fallback?: GroupFallbackConfig;
     members: GroupMember[];
+  };
+}
+
+export function pickPreservedTemplateGroupFlags(
+  existing: Pick<GroupTemplateItem, "leadDispatchOnly" | "allowNonLeadSecretaryContact"> | null | undefined,
+): { leadDispatchOnly?: true; allowNonLeadSecretaryContact?: true } {
+  return {
+    ...(existing?.leadDispatchOnly === true ? { leadDispatchOnly: true as const } : {}),
+    ...(existing?.allowNonLeadSecretaryContact === true ? { allowNonLeadSecretaryContact: true as const } : {}),
   };
 }
 
@@ -315,7 +326,6 @@ export function TemplateEditorPane({
     (msg: string, opts?: { fieldId?: string; tab?: TemplateSubTab }) => {
       if (!msg) return;
       setSaveError(msg);
-      toast.push({ tone: "error", text: msg });
       if (!isNew && opts?.tab) setSubTab(opts.tab);
       if (opts?.fieldId) {
         if (!focusFormField(opts.fieldId)) {
@@ -323,7 +333,7 @@ export function TemplateEditorPane({
         }
       }
     },
-    [isNew, toast],
+    [isNew],
   );
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const savingRef = useRef(false);
@@ -528,6 +538,7 @@ export function TemplateEditorPane({
         name: trimmedName,
         ...(trimmedAvatar ? { avatar: trimmedAvatar } : {}),
         leadMemberId: submittedLead,
+        ...(!isNew ? pickPreservedTemplateGroupFlags(latest) : {}),
         rules: submitted.collab.rules,
         ...(nextShared.length > 0 ? { sharedTools: nextShared } : {}),
         ...(nextIdleWatch ? { idleWatch: nextIdleWatch } : {}),

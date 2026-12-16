@@ -602,14 +602,13 @@ export function GroupEditorForm({
       );
       if (needsAdvanced) setAdvancedOpen(true);
       if (!isCreate && opts?.tab) setSubTab(opts.tab);
-      toast.push({ tone: "error", text });
       if (fieldId) {
         if (needsAdvanced || !focusFormField(fieldId)) {
           window.setTimeout(() => focusFormField(fieldId), 0);
         }
       }
     },
-    [isCreate, toast],
+    [isCreate],
   );
   const genRef = useRef(0);
 
@@ -1019,34 +1018,29 @@ export function GroupEditorForm({
     [adapterCapabilities, identityByValue, toolsCatalog],
   );
 
-  const membersSkillGuard = useMemo(
+  const skillGuard = useMemo(
     () => computeUnsupportedSkillGuard(pageDraft.draft.members, pageDraft.draft.collab.sharedTools),
     [computeUnsupportedSkillGuard, pageDraft.draft.members, pageDraft.draft.collab.sharedTools],
   );
 
-  const collabSkillGuard = useMemo(
-    () => (isCreate ? null : computeUnsupportedSkillGuard(pageDraft.draft.members, pageDraft.draft.collab.sharedTools)),
-    [computeUnsupportedSkillGuard, isCreate, pageDraft.draft.members, pageDraft.draft.collab.sharedTools],
-  );
-
   useEffect(() => {
-    if (isCreate && (collabSkillGuard || membersSkillGuard?.hasRemovableShared)) {
+    if (isCreate && skillGuard?.hasRemovableShared) {
       setAdvancedOpen(true);
     }
-  }, [isCreate, collabSkillGuard, membersSkillGuard]);
+  }, [isCreate, skillGuard]);
 
   const handleQuickRemoveMemberSkills = () => {
-    if (!membersSkillGuard || saving || savingRef.current) return;
-    if (membersSkillGuard.removableKeys.size > 0) {
+    if (!skillGuard || saving || savingRef.current) return;
+    if (skillGuard.removableKeys.size > 0) {
       setMembersDraft((prev) =>
         prev.map((m) =>
-          membersSkillGuard.removableKeys.has(m.key)
+          skillGuard.removableKeys.has(m.key)
             ? { ...m, tools: m.tools.filter((sel) => sel.kind !== "skill") }
             : m,
         ),
       );
     }
-    if (membersSkillGuard.hasRemovableShared) {
+    if (skillGuard.hasRemovableShared) {
       setCollabDraft((prev) => ({
         ...prev,
         sharedTools: prev.sharedTools.filter((sel) => sel.kind !== "skill"),
@@ -1055,7 +1049,7 @@ export function GroupEditorForm({
   };
 
   const handleQuickRemoveSharedSkills = () => {
-    if (!collabSkillGuard?.hasRemovableShared) return;
+    if (!skillGuard?.hasRemovableShared) return;
     setCollabDraft((prev) => ({
       ...prev,
       sharedTools: prev.sharedTools.filter((sel) => sel.kind !== "skill"),
@@ -1410,7 +1404,10 @@ export function GroupEditorForm({
     if (!parsedCollab.patrol) delete nextGroup.patrol;
     if (!parsedCollab.sessionRotation) delete nextGroup.sessionRotation;
 
-    const orgChartPayload = orgChartCtrl.buildUpdatePayload(opts?.forceOrgOverwrite);
+    const orgChartPayload = orgChartCtrl.buildUpdatePayload({
+      forceOverwrite: opts?.forceOrgOverwrite,
+      candidateGroup: nextGroup,
+    });
 
     const reqId = ++genRef.current;
     const submittedKey = entityKey;
@@ -1601,7 +1598,7 @@ export function GroupEditorForm({
   };
 
   const renderSkillGuardBanner = (
-    guard: NonNullable<typeof membersSkillGuard> | null,
+    guard: NonNullable<typeof skillGuard> | null,
     onQuickRemove: () => void,
   ) =>
     guard ? (
@@ -2004,7 +2001,7 @@ export function GroupEditorForm({
       dirty={!isCreate && membersDirty}
       footerNotice={
         <>
-          {renderSkillGuardBanner(membersSkillGuard, handleQuickRemoveMemberSkills)}
+          {renderSkillGuardBanner(skillGuard, handleQuickRemoveMemberSkills)}
         </>
       }
       createDraft={() =>
@@ -2108,7 +2105,7 @@ export function GroupEditorForm({
 
       <BuiltinMcpCard scope="member" />
 
-      {!isCreate && renderSkillGuardBanner(collabSkillGuard, handleQuickRemoveSharedSkills)}
+      {!isCreate && renderSkillGuardBanner(skillGuard, handleQuickRemoveSharedSkills)}
 
       <IdleWatchSection
         enabled={pageDraft.draft.collab.idleEnabled}

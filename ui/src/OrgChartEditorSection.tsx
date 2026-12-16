@@ -24,6 +24,22 @@ export type GroupOrgChartUpdateInput =
     }
   | { action: "reset" };
 
+export function buildOrgChartSavePayload(
+  draft: OrgChartDocument,
+  candidateGroup: Group | null | undefined,
+  opts?: { baseUpdatedAt?: string; forceOverwrite?: boolean },
+): Extract<GroupOrgChartUpdateInput, { action: "save" }> {
+  const sanitized = candidateGroup ? pruneOrgChartDraftForGroup(draft, candidateGroup) : draft;
+  return {
+    action: "save",
+    chart: toOrgChartSavePayload(sanitized),
+    source: draft.source === "ai" ? "ai" : "manual",
+    ...(!opts?.forceOverwrite && opts?.baseUpdatedAt !== undefined
+      ? { baseUpdatedAt: opts.baseUpdatedAt }
+      : {}),
+  };
+}
+
 export function isOrgChartConflictError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const record = err as { code?: string; details?: { code?: string }; message?: string };
@@ -67,7 +83,10 @@ export interface OrgChartDraftController {
   markResetAuto: () => void;
   cancelResetAuto: () => void;
   generateDraft: () => Promise<void>;
-  buildUpdatePayload: (forceOverwrite?: boolean) => GroupOrgChartUpdateInput | undefined;
+  buildUpdatePayload: (opts?: {
+    forceOverwrite?: boolean;
+    candidateGroup?: Group | null;
+  }) => GroupOrgChartUpdateInput | undefined;
 }
 
 export function useOrgChartDraft({
@@ -252,17 +271,18 @@ export function useOrgChartDraft({
   }, [enabled, bridge, workspaceId, generating, toast]);
 
   const buildUpdatePayload = useCallback(
-    (forceOverwrite = false): GroupOrgChartUpdateInput | undefined => {
+    (opts?: {
+      forceOverwrite?: boolean;
+      candidateGroup?: Group | null;
+    }): GroupOrgChartUpdateInput | undefined => {
       if (!enabled || !loaded || !draft || !isDirty) return undefined;
       if (pendingReset) return { action: "reset" };
-      return {
-        action: "save",
-        chart: toOrgChartSavePayload(draft),
-        source: draft.source === "ai" ? "ai" : "manual",
-        ...(!forceOverwrite && baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
-      };
+      return buildOrgChartSavePayload(draft, opts?.candidateGroup ?? group, {
+        baseUpdatedAt,
+        forceOverwrite: opts?.forceOverwrite,
+      });
     },
-    [enabled, loaded, draft, isDirty, pendingReset, baseUpdatedAt],
+    [enabled, loaded, draft, isDirty, pendingReset, baseUpdatedAt, group],
   );
 
   return {

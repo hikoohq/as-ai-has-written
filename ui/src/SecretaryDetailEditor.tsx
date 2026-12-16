@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ActionMenu,
   AiContextIndicator,
@@ -97,7 +97,7 @@ type DetailSubTab = "basic" | "persona" | "bindings";
 
 const DEFAULT_SECRETARY_ROTATION_MB = 20;
 
-interface SecretaryPageDraft {
+export interface SecretaryPageDraft {
   name: string;
   avatar: string;
   bio: string;
@@ -242,6 +242,60 @@ function equalSecretaryDraft(a: SecretaryPageDraft, b: SecretaryPageDraft): bool
   );
 }
 
+/**
+ * 3-way server refresh merge: fields/slices untouched by the user (draft === prevBaseline)
+ * absorb fresh server values so partial edits never clobber concurrent memory/binding updates.
+ */
+export function mergeSecretaryServerRefresh(
+  draft: SecretaryPageDraft,
+  prevBaseline: SecretaryPageDraft,
+  nextBaseline: SecretaryPageDraft,
+): SecretaryPageDraft {
+  const rotationUnchanged =
+    rotationKey(draft.rotationEnabled, draft.rotationMbInput) ===
+    rotationKey(prevBaseline.rotationEnabled, prevBaseline.rotationMbInput);
+  const fallbackPolicyUnchanged =
+    fallbackPolicyKey(draft.fallbackMaxWaitHours, draft.fallbackMode) ===
+    fallbackPolicyKey(prevBaseline.fallbackMaxWaitHours, prevBaseline.fallbackMode);
+  const groupsUnchanged =
+    groupBindingsKey(draft.primaryGroupIds, draft.coGroupIds) ===
+    groupBindingsKey(prevBaseline.primaryGroupIds, prevBaseline.coGroupIds);
+  return {
+    name: draft.name === prevBaseline.name ? nextBaseline.name : draft.name,
+    avatar: draft.avatar === prevBaseline.avatar ? nextBaseline.avatar : draft.avatar,
+    bio: draft.bio === prevBaseline.bio ? nextBaseline.bio : draft.bio,
+    identity: draft.identity === prevBaseline.identity ? nextBaseline.identity : draft.identity,
+    enabled: draft.enabled === prevBaseline.enabled ? nextBaseline.enabled : draft.enabled,
+    dispatchOnly: draft.dispatchOnly === prevBaseline.dispatchOnly ? nextBaseline.dispatchOnly : draft.dispatchOnly,
+    autoEscalateIdle:
+      draft.autoEscalateIdle === prevBaseline.autoEscalateIdle
+        ? nextBaseline.autoEscalateIdle
+        : draft.autoEscalateIdle,
+    autoStart: draft.autoStart === prevBaseline.autoStart ? nextBaseline.autoStart : draft.autoStart,
+    patrolIntervalMinutes:
+      draft.patrolIntervalMinutes === prevBaseline.patrolIntervalMinutes
+        ? nextBaseline.patrolIntervalMinutes
+        : draft.patrolIntervalMinutes,
+    rotationEnabled: rotationUnchanged ? nextBaseline.rotationEnabled : draft.rotationEnabled,
+    rotationMbInput: rotationUnchanged ? nextBaseline.rotationMbInput : draft.rotationMbInput,
+    fallbackIdentities:
+      fallbackChainKey(draft.fallbackIdentities) === fallbackChainKey(prevBaseline.fallbackIdentities)
+        ? nextBaseline.fallbackIdentities
+        : draft.fallbackIdentities,
+    fallbackMaxWaitHours: fallbackPolicyUnchanged ? nextBaseline.fallbackMaxWaitHours : draft.fallbackMaxWaitHours,
+    fallbackMode: fallbackPolicyUnchanged ? nextBaseline.fallbackMode : draft.fallbackMode,
+    permissions: secretaryPermissionsEqual(draft.permissions, prevBaseline.permissions)
+      ? nextBaseline.permissions
+      : draft.permissions,
+    approvalMode: draft.approvalMode === prevBaseline.approvalMode ? nextBaseline.approvalMode : draft.approvalMode,
+    userTags: deepEqualSlice(draft.userTags, prevBaseline.userTags) ? nextBaseline.userTags : draft.userTags,
+    soul: draft.soul === prevBaseline.soul ? nextBaseline.soul : draft.soul,
+    memory: draft.memory === prevBaseline.memory ? nextBaseline.memory : draft.memory,
+    primaryGroupIds: groupsUnchanged ? nextBaseline.primaryGroupIds : draft.primaryGroupIds,
+    coGroupIds: groupsUnchanged ? nextBaseline.coGroupIds : draft.coGroupIds,
+  };
+}
+
 export interface SecretaryDetailEditorProps {
   secretaryId: string;
   groups: GroupSummary[];
@@ -267,7 +321,7 @@ export function useSecretaryDetailLoader(params: {
   secretaryId: string;
   refreshSignal: number;
   onHydrateReset: () => void;
-  onLoaded: (next: SecretaryStateResponse, opts: { hydrate?: boolean; preserveDirty?: boolean }) => void;
+  onLoaded: (next: SecretaryStateResponse, opts: { hydrate?: boolean }) => void;
   onDeleted: (secretaryId: string) => void;
 }) {
   const { bridge, secretaryId, refreshSignal, onHydrateReset, onLoaded, onDeleted } = params;
@@ -283,7 +337,7 @@ export function useSecretaryDetailLoader(params: {
   onDeletedRef.current = onDeleted;
 
   const loadDetail = useCallback(
-    async (opts: { hydrate?: boolean; preserveDirty?: boolean } = {}) => {
+    async (opts: { hydrate?: boolean } = {}) => {
       if (!bridge) return;
       const seq = ++loadSeqRef.current;
       if (opts.hydrate) setLoading(true);
@@ -392,6 +446,25 @@ export function SecretaryDetailEditor({
     entityKey: draftEntityKey,
     isEqual: equalSecretaryDraft,
   });
+  const syncedBaselineRef = useRef<{ key: string | null; snapshot: SecretaryPageDraft }>({
+    key: draftEntityKey,
+    snapshot: serverDraft,
+  });
+  useLayoutEffect(() => {
+    const prev = syncedBaselineRef.current;
+    if (prev.key !== draftEntityKey) {
+      syncedBaselineRef.current = { key: draftEntityKey, snapshot: serverDraft };
+      return;
+    }
+    if (!equalSecretaryDraft(prev.snapshot, serverDraft)) {
+      const prevBase = prev.snapshot;
+      syncedBaselineRef.current = { key: draftEntityKey, snapshot: serverDraft };
+      pageDraft.setDraft((cur) => {
+        const merged = mergeSecretaryServerRefresh(cur, prevBase, serverDraft);
+        return equalSecretaryDraft(cur, merged) ? cur : merged;
+      });
+    }
+  }, [draftEntityKey, serverDraft, pageDraft.setDraft]);
   const isHydrated = Boolean(state && state.config.id === secretaryId);
   const d = pageDraft.draft;
   const b = pageDraft.baseline;
@@ -538,7 +611,6 @@ export function SecretaryDetailEditor({
 
   const reportSaveError = (msg: string, opts?: { tab?: DetailSubTab; focusTarget?: string | HTMLElement | null }) => {
     setSaveError(msg);
-    toast.push({ tone: "error", text: msg });
     onStatus(msg, true);
     if (opts?.tab) setSubTab(opts.tab);
     if (opts?.focusTarget) {
@@ -756,10 +828,10 @@ export function SecretaryDetailEditor({
     return { payload, savedDraft, widenedWithPending };
   };
 
-  const performSaveAll = async () => {
+  const performSaveAll = async (preValidated?: ReturnType<typeof buildValidatedSaveRequest>) => {
     if (!bridge || savingAll || avatarBusy) return;
     setSubmitAttempted(true);
-    const validated = buildValidatedSaveRequest();
+    const validated = preValidated ?? buildValidatedSaveRequest();
     if (!validated) return;
     const submittedSnapshot = pageDraft.draft;
     const submittedKey = draftEntityKey;
@@ -771,6 +843,7 @@ export function SecretaryDetailEditor({
         await bridge.invoke("secretary.configure", validated.payload);
       }
       setConfirmReassignSave(false);
+      syncedBaselineRef.current = { key: submittedKey, snapshot: validated.savedDraft };
       pageDraft.setDraft((cur) => (equalSecretaryDraft(cur, submittedSnapshot) ? validated.savedDraft : cur));
       pageDraft.commit(validated.savedDraft, submittedKey);
       await Promise.all([loadDetail(), onRefreshAll()]);
@@ -786,7 +859,6 @@ export function SecretaryDetailEditor({
     } catch (err) {
       const msg = formatVortexError(err);
       setSaveError(msg);
-      toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingAll(false);
@@ -802,7 +874,7 @@ export function SecretaryDetailEditor({
       setConfirmReassignSave(true);
       return;
     }
-    await performSaveAll();
+    await performSaveAll(validated);
   };
 
   const handleResetAll = () => {
@@ -817,7 +889,7 @@ export function SecretaryDetailEditor({
     setHeaderBusy(action);
     try {
       if (action === "refresh") {
-        await Promise.all([loadDetail({ hydrate: true, preserveDirty: true }), onRefreshAll()]);
+        await Promise.all([loadDetail({ hydrate: true }), onRefreshAll()]);
       } else if (action === "start") {
         await bridge.invoke("secretary.session.start", { secretaryId });
         await Promise.all([loadDetail(), onRefreshAll()]);

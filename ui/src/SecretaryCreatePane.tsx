@@ -10,7 +10,6 @@ import {
   PageSaveBar,
   ResourceIdField,
   focusFormField,
-  usePaperToast,
   useUiBridge,
   useUiLocale,
   validateHikooIdInput,
@@ -119,7 +118,6 @@ export function SecretaryCreatePane({
 }: SecretaryCreatePaneProps) {
   const bridge = useUiBridge();
   const locale = useUiLocale();
-  const toast = usePaperToast();
   const { quotaMap, adapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
   const effectiveCatalogSeq = catalogSuccessSeq ?? (catalogLoaded ? 1 : 0);
   const requiredCatalogSeq = preferredHarnessRequest?.requiredCatalogSeq ?? 1;
@@ -272,7 +270,6 @@ export function SecretaryCreatePane({
   const [saveError, setSaveError] = useState("");
   const fail = (msg: string, focusTarget?: string | HTMLElement | null, openAdv = false) => {
     setSaveError(msg);
-    toast.push({ tone: "error", text: msg });
     if (openAdv) setAdvancedOpen(true);
     if (focusTarget) {
       if (openAdv || !focusFormField(focusTarget)) {

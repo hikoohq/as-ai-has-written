@@ -11,7 +11,7 @@ import { fallbackConfigSchema, fallbackIdentitiesSchema, initialTaskSchema, mark
   type GroupFallbackConfig, type GroupSessionRotationConfig, type TeamPlanMemberSpec } from './contract.js';
 import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun, type MemberFallbackStatus } from './fallback.js';
 import { jsonlFields, jsonlRows, withJsonlFile } from './jsonl.js';
-import { parseFallbackIdentityHints, type MarketIdentityHint } from './market-identity-match.js';
+import { parseFallbackIdentityHints, parseMarketIdentityHint, type MarketIdentityHint } from './market-identity-match.js';
 import { hasQuoteNotes, messageQuotesSchema, type MessageQuote } from './quotes.js';
 import { resolveMemberIdentityName, secretaryCcContext, type GroupReplyVia } from './rules.js';
 import { SECRETARY_PERMISSION_DOMAINS, secretaryPermissionsPatchSchema, type SecretaryPermissionDomain, type SecretaryPermissions } from './secretary-permissions.js';
@@ -51,6 +51,14 @@ export const escalationChannelNotice = (groupName: string, summary: string) =>
   `[需您关注 · 超时空闲提醒] 「${groupName}」：${summary.replace(/(?:[。.]\s*)+$/u, '')}。请在 Hikoo 中确认处理。`;
 export const secretaryApprovalModeSchema = z.enum(['manual', 'auto-routine', 'auto-all']);
 export type SecretaryApprovalMode = z.infer<typeof secretaryApprovalModeSchema>;
+export const secretaryMarketGovernanceSchema = z.strictObject({
+  approvalMode: secretaryApprovalModeSchema.optional(),
+  permissions: secretaryPermissionsPatchSchema.pick({ workspaceAndRepos: true, groupOperations: true, channelsAndPlugins: true }).optional(),
+});
+const secretaryMarketRecommendations = {
+  identityHint: z.unknown().transform(parseMarketIdentityHint).optional(),
+  recommendedGovernance: secretaryMarketGovernanceSchema.optional(),
+};
 export const resolveApprovalMode = (config: Pick<SecretaryConfig, 'approvalMode' | 'autonomousGroupControl'>): SecretaryApprovalMode =>
   config.approvalMode ?? (config.autonomousGroupControl === true ? 'auto-all' : 'manual');
 export const resolveSecretaryDispatchOnly = (config: Pick<SecretaryConfig, 'dispatchOnly'>) => config.dispatchOnly !== false;
@@ -77,6 +85,8 @@ export interface SecretaryConfig {
   enabled: boolean;
   identity?: string;
   harness?: string;
+  identityHint?: MarketIdentityHint;
+  recommendedGovernance?: z.output<typeof secretaryMarketGovernanceSchema>;
   name?: string;
   avatar?: string;
   bio?: string;
@@ -128,6 +138,9 @@ export interface SecretarySummary {
   isChief: boolean;
   enabled: boolean;
   configured: boolean;
+  pendingSetup: boolean;
+  identityHint?: MarketIdentityHint;
+  recommendedGovernance?: SecretaryConfig['recommendedGovernance'];
   name: string;
   avatar?: string;
   bio?: string;
@@ -330,6 +343,7 @@ const storedSettings = {
   enabled: z.boolean().default(false),
   identity: z.string().optional(),
   harness: hikooIdSchema.optional(),
+  ...secretaryMarketRecommendations,
   name: z.string().optional(),
   avatar: avatarSchema.optional(),
   bio: bioSchema.optional(),
@@ -439,6 +453,7 @@ export const secretarySettingsSchema = z.object({
   enabled: z.boolean().optional(),
   identity: z.union([hikooIdSchema, z.literal(''), z.null()]).optional(),
   harness: z.union([hikooIdSchema, z.literal(''), z.null()]).optional(),
+  ...secretaryMarketRecommendations,
   name: z.string().optional(),
   avatar: z.union([z.null(), z.literal(''), avatarSchema]).optional(),
   bio: bioSchema.nullish(),

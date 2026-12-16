@@ -90,6 +90,8 @@ export function extractPortableSeed(group: PortableGroupSeed, appendCopySuffix =
         name: m.name,
         role: m.role,
         ...baseBinding,
+        ...(m.identityHint ? { identityHint: { ...m.identityHint } } : {}),
+        ...(m.recommendedHarness ? { recommendedHarness: m.recommendedHarness } : {}),
         ...(m.fallbackIdentities?.length ? { fallbackIdentities: [...m.fallbackIdentities] } : {}),
         ...(keptHints && Object.keys(keptHints).length > 0 ? { fallbackIdentityHints: keptHints } : {}),
         ...(m.overrideName === undefined ? {} : { overrideName: m.overrideName }),

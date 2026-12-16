@@ -11,7 +11,9 @@ import {
   ResourceIdField,
   StatusBadge,
   focusFormField,
+  targetLabel,
   usePaperToast,
+  useUiBridge,
   useUiLocale,
   validateHikooIdInput,
 } from "@hikoo-core/ai-weaver-ui/react";
@@ -21,6 +23,7 @@ import { t } from "./i18n.js";
 import { IdentityEffectiveSummary } from "./IdentityEffectiveSummary.js";
 import { MemberFallbackChainField } from "./MemberFallbackChainField.js";
 import type { MarketIdentityHint } from "./market-identity-replace.js";
+import { formatMarketIdentityHintSummary, inspectMemberSeatSetup } from "./pending-setup.js";
 import {
   findMemberIndexByKeyOrId,
   memberDraftContentSignature,
@@ -75,6 +78,8 @@ export interface MemberDraft {
   overrideName?: string;
   overrideAvatar?: string;
   identityRef: string;
+  identityHint?: MarketIdentityHint;
+  recommendedHarness?: string;
   fallbackIdentities: string[];
   fallbackIdentityHints?: Record<string, MarketIdentityHint>;
   fallbackOrigin?: MemberFallbackOrigin;
@@ -121,6 +126,8 @@ export function makeMemberDraft(
     overrideName: initialOverride,
     overrideAvatar: seed?.overrideAvatar ?? "",
     identityRef: ref,
+    ...(seed?.identityHint ? { identityHint: { ...seed.identityHint } } : {}),
+    ...(seed?.recommendedHarness ? { recommendedHarness: seed.recommendedHarness } : {}),
     fallbackIdentities: Array.isArray(seed?.fallbackIdentities) ? [...seed.fallbackIdentities] : [],
     ...(seed?.fallbackIdentityHints ? { fallbackIdentityHints: { ...seed.fallbackIdentityHints } } : {}),
     ...(seed?.fallbackOrigin ? { fallbackOrigin: { ...seed.fallbackOrigin } } : {}),
@@ -175,6 +182,7 @@ export function resolveMemberNamesForSave(
 function cloneMemberDraft(draft: MemberDraft): MemberDraft {
   return {
     ...draft,
+    ...(draft.identityHint ? { identityHint: { ...draft.identityHint } } : {}),
     fallbackIdentities: [...draft.fallbackIdentities],
     ...(draft.fallbackIdentityHints ? { fallbackIdentityHints: { ...draft.fallbackIdentityHints } } : {}),
     ...(draft.fallbackOrigin ? { fallbackOrigin: { ...draft.fallbackOrigin } } : {}),
@@ -254,6 +262,7 @@ export function GroupMemberFields({
   onRemove,
 }: GroupMemberFieldsProps) {
   useUiLocale();
+  const bridge = useUiBridge();
   const toast = usePaperToast();
   const [modal, setModal] = useState<MemberModalState | null>(null);
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
@@ -477,10 +486,32 @@ export function GroupMemberFields({
     }
   };
 
+  const openIdentityInPath = (identityId: string) => {
+    if (!bridge || !identityId.trim()) return;
+    void bridge
+      .invoke("shell.navigate", { pageId: "plugin-hikoo-path-of-ai", itemId: identityId.trim() })
+      .catch(() => {
+        toast.push({
+          tone: "info",
+          text: t("written.pendingSetup.openPathFallback", "请前往左侧「命途」为该身份配置 AI 引擎。"),
+        });
+      });
+  };
+
   const renderEditDialog = () => {
     const editingMember = modal?.draft ?? null;
+    const seatSetup = editingMember ? inspectMemberSeatSetup(editingMember, identities) : { pending: false };
     const matchedIdentity = editingMember ? identityByValue.get(editingMember.identityRef) : undefined;
     const missingIdentity = Boolean(editingMember?.identityRef && !matchedIdentity);
+    const pendingLocalIdentity = Boolean(
+      seatSetup.pending &&
+      seatSetup.identityId &&
+      seatSetup.matchedIdentity &&
+      (seatSetup.reason === "pending-identity" || seatSetup.reason === "missing-harness"),
+    );
+    const hintSummary = editingMember
+      ? formatMarketIdentityHintSummary(editingMember.identityHint, editingMember.recommendedHarness, targetLabel)
+      : "";
     const isLead = Boolean(editingMember?.id.trim() && editingMember.id.trim() === leadMemberId);
     const customName = editingMember?.overrideName?.trim() ?? "";
     const inheritedName = matchedIdentity?.name.trim() ?? "";
@@ -546,11 +577,47 @@ export function GroupMemberFields({
                 }}
               />
               <EmptyEngineScanBar visible={richIdentityOptions.length === 0} onScan={handleScanForModal} />
+              {hintSummary && (
+                <div className="written-rec-hint" data-member-identity-hint="">
+                  <span className="written-rec-hint-label">{t("written.pendingSetup.recPrefix", "模板推荐：")}</span>
+                  <span className="written-rec-hint-value">{hintSummary}</span>
+                </div>
+              )}
             </Field>
+
+            {pendingLocalIdentity && seatSetup.identityId && (
+              <div className="written-pending-banner" role="status" data-member-pending-identity="true">
+                <div className="written-pending-banner-copy">
+                  <span className="written-pending-banner-pill">{t("written.pendingSetup.badge", "待配置")}</span>
+                  <span>
+                    {seatSetup.reason === "missing-harness"
+                      ? t(
+                          "written.memberModal.missingHarnessIdentity",
+                          "当前绑定的身份「{name}」所指向的 AI 引擎已失效或未登记；请前往「命途」重新绑定引擎，或在此改选其他已就绪身份。",
+                          { name: matchedIdentity?.name || seatSetup.identityId },
+                        )
+                      : t(
+                          "written.memberModal.pendingSetupIdentity",
+                          "当前绑定的身份「{name}」尚未在「命途」配置 AI 引擎；可直接保存稍后配齐，或前往「命途」绑定引擎。",
+                          { name: matchedIdentity?.name || seatSetup.identityId },
+                        )}
+                  </span>
+                </div>
+                {bridge && (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    onClick={() => openIdentityInPath(seatSetup.identityId!)}
+                  >
+                    {t("written.pendingSetup.openInPath", "前往命途配置该身份")}
+                  </Button>
+                )}
+              </div>
+            )}
 
             {missingIdentity && (
               <Notice
-                tone={editingMember.identityRef.startsWith("identity:") ? "warn" : "error"}
+                tone={portable || editingMember.identityRef.startsWith("identity:") ? "info" : "warn"}
                 text={
                   editingMember.identityRef.startsWith("identity:")
                     ? t(
@@ -558,11 +625,17 @@ export function GroupMemberFields({
                         "原绑定的身份「{ref}」本机暂未安装（待配）；可直接保存稍后配齐，或立即改选其他可用身份。",
                         { ref: editingMember.identityRef.slice("identity:".length) },
                       )
-                    : t(
-                        "written.memberModal.missingIdentity",
-                        "原绑定的身份「{ref}」已不存在，请重新选择可用身份后再保存。",
-                        { ref: editingMember.identityRef },
-                      )
+                    : portable
+                      ? t(
+                          "written.memberModal.pendingHarnessTemplate",
+                          "原模板记录的引擎「{ref}」本机暂未登记（待配置）；请改选本机已就绪身份或先扫描登记引擎。",
+                          { ref: editingMember.identityRef.slice("harness:".length) || editingMember.identityRef },
+                        )
+                      : t(
+                          "written.memberModal.missingIdentity",
+                          "原绑定的身份「{ref}」已不存在，请重新选择可用身份后再保存。",
+                          { ref: editingMember.identityRef },
+                        )
                 }
               />
             )}
@@ -852,8 +925,16 @@ export function GroupMemberFields({
       <div className="written-member-summary-grid">
         {filteredMembers.map((member, index) => {
           const matchedIdentity = identityByValue.get(member.identityRef);
+          const seatSetup = inspectMemberSeatSetup(member, identities);
           const displayName = memberDraftDisplayName(member, identityByValue, `成员 ${index + 1}`);
           const missingIdentity = Boolean(member.identityRef && !matchedIdentity);
+          const isPendingTone = seatSetup.pending && (
+            portable ||
+            seatSetup.reason === "pending-identity" ||
+            seatSetup.reason === "missing-identity" ||
+            Boolean(seatSetup.reason === "missing-harness" && seatSetup.matchedIdentity)
+          );
+          const isHardError = !isPendingTone && missingIdentity;
           const isLead = Boolean(member.id.trim() && member.id.trim() === leadMemberId);
           const isPatrol = Boolean(patrolMemberId && member.id.trim() && member.id.trim() === patrolMemberId);
           const effectiveToolCount =
@@ -861,11 +942,17 @@ export function GroupMemberFields({
             sharedTools.length +
             member.tools.length;
           const hasManual = Boolean(member.instructions.trim());
+          const tileHintSummary = formatMarketIdentityHintSummary(
+            member.identityHint,
+            member.recommendedHarness,
+            targetLabel,
+          );
 
           return (
             <div
               key={member.key}
-              className={`written-member-tile${member.disabled ? " is-disabled" : ""}${missingIdentity ? " is-error" : ""}`}
+              className={`written-member-tile${member.disabled ? " is-disabled" : ""}${isHardError ? " is-error" : isPendingTone ? " is-pending" : ""}`}
+              data-member-pending={seatSetup.pending ? "true" : undefined}
             >
               <button
                 type="button"
@@ -885,15 +972,33 @@ export function GroupMemberFields({
                       {member.id.trim() || t("written.memberModal.noId", "未设 ID")}
                     </span>
                   </div>
-                  <StatusBadge tone={missingIdentity ? "error" : !portable && member.disabled ? "idle" : "ok"} plain>
-                    {missingIdentity
+                  <StatusBadge
+                    tone={
+                      isHardError
+                        ? "error"
+                        : isPendingTone
+                          ? "waiting"
+                          : !portable && member.disabled
+                            ? "idle"
+                            : "ok"
+                    }
+                    plain
+                  >
+                    {isHardError
                       ? t("written.memberModal.stateMissingId", "身份缺失")
-                      : !portable && member.disabled
-                        ? t("written.memberModal.stateDisabled", "已停用")
-                        : t("written.memberModal.stateActive", "在岗")}
+                      : isPendingTone
+                        ? t("written.pendingSetup.badge", "待配置")
+                        : !portable && member.disabled
+                          ? t("written.memberModal.stateDisabled", "已停用")
+                          : t("written.memberModal.stateActive", "在岗")}
                   </StatusBadge>
                 </div>
                 {member.role && <div className="written-member-tile-role">{member.role}</div>}
+                {tileHintSummary && seatSetup.pending && (
+                  <div className="written-member-tile-rec" title={`${t("written.pendingSetup.recPrefix", "模板推荐：")}${tileHintSummary}`}>
+                    {t("written.pendingSetup.recInline", "模板推荐：{summary}", { summary: tileHintSummary })}
+                  </div>
+                )}
                 <div className="written-member-tile-tags">
                   {isLead && <span className="written-tile-tag is-lead">{t("written.memberModal.tagLead", "负责人")}</span>}
                   {isPatrol && <span className="written-tile-tag">{t("written.memberModal.tagPatrol", "巡检")}</span>}

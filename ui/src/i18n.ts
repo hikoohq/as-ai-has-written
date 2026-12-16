@@ -3059,6 +3059,90 @@ const WRITTEN_MESSAGES: MessageBundle = {
   },
   "written.sec.previewFallback": { "zh-CN": "新建秘书", en: "New Secretary" },
   "written.sec.previewNoIdentity": { "zh-CN": "未选身份", en: "No identity" },
+
+  // Download-first pending setup & template recommendations
+  "written.err.harnessUnconfigured": {
+    "zh-CN": "所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」绑定引擎或改选已就绪身份后再试。",
+    en: "The bound identity has no AI engine configured yet. Configure an engine in Path of AI or pick a ready identity first.",
+  },
+  "written.identity.pendingSetupTag": { "zh-CN": "待配置引擎", en: "Engine Pending" },
+  "written.pendingSetup.badge": { "zh-CN": "待配置", en: "Pending Setup" },
+  "written.pendingSetup.recPrefix": { "zh-CN": "模板推荐：", en: "Template recommends: " },
+  "written.pendingSetup.recInline": { "zh-CN": "模板推荐：{summary}", en: "Template recommends: {summary}" },
+  "written.pendingSetup.openInPath": { "zh-CN": "前往命途配置该身份", en: "Configure in Path of AI" },
+  "written.pendingSetup.openInPathShort": { "zh-CN": "前往命途配置身份", en: "Open in Path of AI" },
+  "written.pendingSetup.openPathFallback": {
+    "zh-CN": "请前往左侧「命途」为该身份配置 AI 引擎。",
+    en: "Open Path of AI from the sidebar to configure an AI engine for this identity.",
+  },
+  "written.memberModal.pendingSetupIdentity": {
+    "zh-CN": "当前绑定的身份「{name}」尚未在「命途」配置 AI 引擎；可直接保存稍后配齐，或前往「命途」绑定引擎。",
+    en: "Identity \"{name}\" has no AI engine configured yet. You can save now and finish setup in Path of AI later.",
+  },
+  "written.memberModal.missingHarnessIdentity": {
+    "zh-CN": "当前绑定的身份「{name}」所指向的 AI 引擎已失效或未登记；请前往「命途」重新绑定引擎，或在此改选其他已就绪身份。",
+    en: "The AI engine bound to identity \"{name}\" is missing or unregistered. Re-bind it in Path of AI or pick another ready identity.",
+  },
+  "written.memberModal.pendingHarnessTemplate": {
+    "zh-CN": "原模板记录的引擎「{ref}」本机暂未登记（待配置）；请改选本机已就绪身份或先扫描登记引擎。",
+    en: "Engine \"{ref}\" referenced by this template is not registered locally yet. Pick a ready identity or scan local engines first.",
+  },
+  "written.templates.statusPending": { "zh-CN": "待配置 · {n} 席", en: "Pending · {n}" },
+  "written.templates.pendingSetupBanner": {
+    "zh-CN": "本模板有 {n} 个成员席位尚未绑定可用的本机身份或引擎；请先在「成员蓝图」调整绑定，或前往「命途」为已下载身份配置引擎。",
+    en: "{n} seat(s) in this template still need a configured local identity or engine. Review Members or finish engine setup in Path of AI.",
+  },
+  "written.templates.goMembersTab": { "zh-CN": "查看成员蓝图", en: "Review Members" },
+  "written.templates.postInstallConfigure": { "zh-CN": "前往模板页查看与配置", en: "View & Configure in Templates" },
+  "written.sec.statusPending": { "zh-CN": "待配置", en: "Pending Setup" },
+  "written.sec.statusDisabled": { "zh-CN": "已停用", en: "Disabled" },
+  "written.sec.statusNotEnabled": { "zh-CN": "未启用", en: "Not Enabled" },
+  "written.sec.postInstallConfigure": { "zh-CN": "前往秘书页配置并启用", en: "Configure & Enable Secretary" },
+  "written.sec.postInstallChannel": { "zh-CN": "前往外部渠道配置", en: "Configure External Channel" },
+  "written.sec.pendingBannerIdentity": {
+    "zh-CN": "当前绑定的身份「{name}」尚未配置 AI 引擎（待配置）。请先前往「命途」为该身份绑定引擎，或在下方改选已就绪身份后再启用秘书。",
+    en: "Bound identity \"{name}\" has no AI engine configured yet. Configure it in Path of AI or select a ready identity below before enabling.",
+  },
+  "written.sec.pendingBannerMissingHarness": {
+    "zh-CN": "当前绑定的身份「{name}」所指向的 AI 引擎已失效或未登记。请先前往「命途」重新绑定引擎，或在下方改选已就绪身份后再启用秘书。",
+    en: "The AI engine bound to identity \"{name}\" is missing or unregistered. Re-bind it in Path of AI or pick a ready identity below before enabling.",
+  },
+  "written.sec.pendingBannerUnbound": {
+    "zh-CN": "该秘书尚未绑定可用的本机身份或引擎（待配置）。请先在「基础信息与运行」中绑定已就绪身份后再启用。",
+    en: "This secretary does not have a ready local identity bound yet. Bind a ready identity in Basic Settings before enabling.",
+  },
+  "written.sec.goSelectIdentity": { "zh-CN": "去绑定身份", en: "Bind Identity" },
+  "written.sec.draftIdentityPending": {
+    "zh-CN": "当前所选身份尚未在「命途」配置 AI 引擎，配齐前暂不可启用秘书。",
+    en: "The selected identity has no AI engine configured in Path of AI yet and cannot be enabled until configured.",
+  },
+  "written.sec.draftIdentityMissingHarness": {
+    "zh-CN": "所选身份绑定的 AI 引擎已失效或未登记，重新绑定前暂不可启用秘书。",
+    en: "The AI engine bound to this identity is missing or unregistered and cannot be enabled until re-bound.",
+  },
+  "written.sec.err.identityPendingSetup": {
+    "zh-CN": "当前所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」配齐引擎或改选已就绪身份后再启用秘书。",
+    en: "The selected identity still needs an AI engine in Path of AI. Configure it or pick a ready identity before enabling.",
+  },
+  "written.sec.err.identityHarnessMissing": {
+    "zh-CN": "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「命途」重新绑定引擎或改选已就绪身份后再启用秘书。",
+    en: "The AI engine bound to the selected identity is missing or unregistered. Re-bind it in Path of AI or pick a ready identity before enabling.",
+  },
+  "written.sec.enableBlockedHint": {
+    "zh-CN": "请先前往「命途」为绑定身份配置 AI 引擎，或改选已就绪身份后再启用。",
+    en: "Configure an AI engine for the bound identity in Path of AI, or select a ready identity to enable.",
+  },
+  "written.sec.enableBlockedMissingHarness": {
+    "zh-CN": "绑定身份指向的 AI 引擎已失效，请前往「命途」重新绑定引擎或改选已就绪身份后再启用。",
+    en: "The AI engine bound to this identity is missing. Re-bind it in Path of AI or select a ready identity to enable.",
+  },
+  "written.sec.recGov.prefix": { "zh-CN": "模板推荐治理：", en: "Template recommends governance: " },
+  "written.sec.recGov.manual": { "zh-CN": "人工审批", en: "Manual approval" },
+  "written.sec.recGov.autoRoutine": { "zh-CN": "常规操作自动审批", en: "Auto-approve routine actions" },
+  "written.sec.recGov.autoAll": { "zh-CN": "全自动审批", en: "Auto-approve all" },
+  "written.sec.recGov.permWorkspace": { "zh-CN": "工作区与仓库", en: "Workspaces & repos" },
+  "written.sec.recGov.permGroups": { "zh-CN": "项目组协作", en: "Group operations" },
+  "written.sec.recGov.permChannels": { "zh-CN": "外部渠道与插件", en: "Channels & plugins" },
 };
 
 i18n.register(WRITTEN_MESSAGES);

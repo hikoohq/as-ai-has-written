@@ -36,6 +36,11 @@ const WRITTEN_ERROR_OVERRIDES: VortexErrorOverrides = {
   MEMBER_TURN_BUSY: "该成员当前回合正在执行中，暂不打断；待本轮空闲后再切回原身份。",
   RESEND_CONFIRMATION_REQUIRED: "该消息送达状态不明，请先确认成员上下文未重复收到后再重新发送。",
   TOOL_NOT_FOUND: "配置中引用的工具或组合已不存在，请刷新目录后重新选择。",
+  HARNESS_UNCONFIGURED: () =>
+    t(
+      "written.err.harnessUnconfigured",
+      "所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」绑定引擎或改选已就绪身份后再试。",
+    ),
   DISPATCH_ONLY_UNSUPPORTED: () =>
     t(
       "written.err.dispatchOnlyUnsupported",

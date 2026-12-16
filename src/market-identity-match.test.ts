@@ -122,6 +122,8 @@ test('offline scanning uses registered harnesses and gateways without credential
   const home = await mkdtemp(join(tmpdir(), 'written-market-offline-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   await writeResource(home, 'harness', 'local', { id: 'local', targetId: 'fixture', entryPath: process.execPath });
+  await writeResource(home, 'identity', 'remote', { name: 'Downloaded', model: 'chat' });
+  await writeResource(home, 'identity', 'spare', { name: 'Unavailable', harness: 'unknown', model: 'chat' });
   const provider = { protocol: 'openai-chat', upstreamUrl: 'https://example.invalid', defaultModel: 'chat' };
   await writeResource(home, 'gateway', 'open', { ...provider, authMode: 'none' });
   await writeResource(home, 'gateway', 'missing-key', provider);

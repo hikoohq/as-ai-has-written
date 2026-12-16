@@ -276,7 +276,9 @@ export class Members {
   }
 
   async requireInteractiveResource(resource: Identity | Harness) {
-    const harness = resource.kind === 'harness' ? resource : await readResource(this.store.home, 'harness', resource.harness);
+    const harnessId = resource.kind === 'harness' ? resource.id : resource.harness;
+    if (!harnessId) throw failedPrecondition('请先为该身份配置引擎。', { code: 'HARNESS_UNCONFIGURED' });
+    const harness = resource.kind === 'harness' ? resource : await readResource(this.store.home, 'harness', harnessId);
     if (harness.kind === 'harness') await this.requireInteractiveHarness(harness.targetId);
     return resource;
   }

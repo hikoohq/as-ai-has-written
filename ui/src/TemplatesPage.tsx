@@ -40,6 +40,7 @@ import { extractPortableSeed } from "./GroupSourceBar.js";
 import { resolveTemplatesTabNav } from "./identity-options.js";
 import { t } from "./i18n.js";
 import { resolveBrowseTemplatesTarget } from "./onboarding-nav.js";
+import { inspectTemplatePendingSetup } from "./pending-setup.js";
 import { TemplateEditorPane, type TemplateDraftPreview, type TemplateSavePayload } from "./TemplateEditorPane.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
@@ -577,11 +578,18 @@ export function TemplatesPage({
     const hasUserTags = (tpl.userTags?.length ?? 0) > 0;
     const leadMember = tpl.members.find((m) => m.id === tpl.leadMemberId);
     const leadLabel = leadMember ? memberDisplayName(leadMember, catalog.identities) || tpl.leadMemberId : tpl.leadMemberId;
+    const pendingSetup = inspectTemplatePendingSetup(tpl.members, catalog.identities);
     return {
       title: tpl.name,
       leading: <AvatarBadge src={tpl.avatar} name={tpl.name} tone="ink" />,
       meta: t("written.templates.cardMeta", "{n} 个岗位 · 负责人 {lead}", { n: tpl.members.length, lead: leadLabel }),
       badge: originBadgeLabel({ fromMarket: isMarket }),
+      status: pendingSetup.hasPending
+        ? {
+            tone: "waiting",
+            label: t("written.templates.statusPending", "待配置 · {n} 席", { n: pendingSetup.pendingCount }),
+          }
+        : undefined,
       summary: tpl.description || tpl.members.map((m) => memberDisplayName(m, catalog.identities)).join(" · "),
       tags: hasUserTags ? undefined : tpl.members.slice(0, 4).map((m) => m.role || memberDisplayName(m, catalog.identities)),
       footer: hasUserTags ? (
@@ -930,6 +938,15 @@ export function TemplatesPage({
   );
 
 
+  const openLocalTemplate = (templateId: string) => {
+    setCreatingNew(false);
+    setCreateExiting(false);
+    setActiveTab("mine");
+    setSelectedId(templateId);
+    if (mode === "list") setMode("split");
+    setMobileView("detail");
+  };
+
   const unifiedMarketContent = (
     <MarketPanel
       bookmark="templates"
@@ -952,35 +969,14 @@ export function TemplatesPage({
               key={`handoff-tpl-${row.id}`}
               size="small"
               variant="primary"
-              onClick={() => {
-                const matched = templates.find((item) => item.id === row.id);
-                pendingFirstTaskRef.current = defaultGroupFirstTask(pkg.name);
-                setCreatingNew(false);
-                setCreateExiting(false);
-                setActiveTab("mine");
-                setSelectedId(row.id);
-                if (mode === "list") setMode("split");
-                setMobileView("detail");
-                if (matched) {
-                  setInstantiateTarget(matched);
-                } else {
-                  void loadTemplates([row.id]);
-                }
-              }}
+              onClick={() => openLocalTemplate(row.id)}
             >
-              去创建项目组并试用
+              {t("written.templates.postInstallConfigure", "前往模板页查看与配置")}
             </Button>
           ))
       }
       onViewLocal={(target) => {
-        if (target.kind === "group-template") {
-          setCreatingNew(false);
-          setCreateExiting(false);
-          setActiveTab("mine");
-          setSelectedId(target.id);
-          if (mode === "list") setMode("split");
-          setMobileView("detail");
-        }
+        if (target.kind === "group-template") openLocalTemplate(target.id);
       }}
       onUninstallLocal={async (target) => {
         if (!bridge || target.kind !== "group-template") return;

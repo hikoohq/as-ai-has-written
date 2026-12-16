@@ -6400,3 +6400,121 @@ b .written-mention-inline {
 :root[data-sp-reduced-motion="true"] .written-fb-op-btn {
   transition: none;
 }
+
+/* Download-first pending setup & template recommendation hints */
+.written-member-tile.is-pending {
+  border-style: dashed;
+  border-color: var(--sp-tone-waiting-border);
+  background: color-mix(in srgb, var(--sp-tone-waiting-soft) 36%, var(--sp-paper-raised));
+}
+
+.written-member-tile-rec {
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.written-pending-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: var(--sp-radius-m);
+  border: 1px dashed var(--sp-tone-waiting-border);
+  background: color-mix(in srgb, var(--sp-tone-waiting-soft) 55%, var(--sp-paper-raised));
+  color: var(--sp-ink);
+  font-size: var(--sp-text-data-small);
+  line-height: 1.45;
+}
+
+.written-pending-banner-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.written-pending-banner-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--sp-tone-waiting-border);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-tone-waiting-ink);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.written-pending-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.written-rec-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: var(--sp-radius-s, 6px);
+  border: 1px solid var(--sp-line);
+  background: var(--sp-pane-tint);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.45;
+}
+
+.written-rec-hint.is-pending {
+  border-color: var(--sp-tone-waiting-border);
+  background: color-mix(in srgb, var(--sp-tone-waiting-soft) 45%, var(--sp-paper-raised));
+  color: var(--sp-ink);
+}
+
+.written-rec-hint-label {
+  color: var(--sp-ink-3);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.written-rec-hint-value {
+  color: var(--sp-ink);
+  word-break: break-word;
+}
+
+.written-sec-pending-hint {
+  margin-top: -4px;
+  padding-left: 24px;
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-tone-waiting-ink);
+  line-height: 1.45;
+}
+
+:root[data-sp-theme="night"] .written-pending-banner-pill,
+:root[data-sp-theme="night"] .written-sec-pending-hint {
+  color: var(--sp-tone-waiting);
+}
+
+@media (max-width: 639px) {
+  .written-pending-banner {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .written-pending-banner-actions {
+    justify-content: flex-end;
+  }
+}

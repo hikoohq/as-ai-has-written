@@ -3,11 +3,12 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { RpcCallContext } from '@hikoo-core/ai-law-contracts';
-import type { Document } from '@hikoo-core/ai-scroll-spec';
+import { writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { secretaryFixture as fixture, secretaryGroup as group } from '../testing/groups.js';
 import { SECRETARY_DISPATCH_ONLY_RULE } from './rules.js';
 import { SecretarySlot } from './secretary-session.js';
-import { SecretaryStore } from './secretary-store.js';
+import { SecretaryStore, type SecretarySummary } from './secretary-store.js';
+import type { ListedTemplate } from './templates.js';
 
 const forbidden = { code: 'FORBIDDEN' };
 const marketCaller: RpcCallContext = { callerKind: 'plugin', callerId: 'hikoo.market', callerPrivileges: ['market'] };
@@ -18,6 +19,58 @@ const exportSecretary = (f: Awaited<ReturnType<typeof fixture>>, id: string) =>
 const applySecretary = (f: Awaited<ReturnType<typeof fixture>>, id: string, before: Exported, patch: Document) =>
   f.rpc<{ revision: string; warning?: string }>('market.secretaries.apply', { id, expectedRevision: before.revision,
     document: { ...before.document, ...patch } }, marketCaller);
+
+test('Market secretary persists setup recommendations while activation requires a bound Harness', async t => {
+  const f = await fixture(t), id = 'downloaded', home = dirname(f.dir);
+  await writeResource(home, 'identity', 'pending', { name: 'Pending' });
+  await writeResource(home, 'identity', 'pending-fallback', { name: 'Pending fallback' });
+  const identityHint = { name: 'Pending', harness: 'test-cli', model: 'market-model' };
+  const recommendedGovernance = { approvalMode: 'auto-all', permissions: { workspaceAndRepos: true } };
+  await f.rpc('market.secretaries.apply', { id, expectedRevision: null,
+    document: { identity: 'pending', identityHint, recommendedGovernance, fallbackIdentities: ['pending-fallback'] } }, marketCaller);
+  await f.secretary(id, 'configure', { bio: 'Local edit' });
+  const { secretaries } = await f.rpc<{ secretaries: SecretarySummary[] }>('secretary.list');
+  const summary = secretaries.find(row => row.id === id)!;
+  assert.equal(summary.pendingSetup, true);
+  assert.equal(summary.enabled, false);
+  assert.deepEqual(summary.identityHint, identityHint);
+  assert.deepEqual(summary.recommendedGovernance, recommendedGovernance);
+  assert.equal(summary.approvalMode, 'manual');
+  assert.equal(summary.permissions.workspaceAndRepos, false);
+  assert.equal((await f.state(id)).pendingSetup, true);
+  await assert.rejects(f.secretary(id, 'configure', { enabled: true }), { code: 'FAILED_PRECONDITION', details: { code: 'HARNESS_UNCONFIGURED' } });
+  await writeResource(home, 'identity', 'pending', { harness: 'test-cli' });
+  await f.secretary(id, 'configure', { enabled: true });
+  assert.equal((await f.state(id)).pendingSetup, false);
+});
+
+test('Market group templates retain direct seat recommendations and local bindings', async t => {
+  const f = await fixture(t), id = 'downloaded-team';
+  const identityHint = { name: 'Worker', harness: 'test-cli', model: 'market-model' };
+  const lead = { ...group.members[0], identityHint };
+  const direct = { id: 'direct', name: 'Direct', role: '' };
+  const bundled = { id: 'bundled', name: 'Bundled', role: '', harness: 'bundled-cli' };
+  const mapped = { id: 'mapped', name: 'Mapped', role: '' };
+  const document = { ...group, members: [lead, direct, bundled, mapped] };
+  await f.rpc('market.templates.apply', { id, document, expectedRevision: null,
+    initialMemberHarnesses: { mapped: 'test-cli' }, recommendedMemberHarnesses: { direct: 'new-cli', mapped: 'other-cli' } }, marketCaller);
+  const list = async () => (await f.rpc<{ templates: ListedTemplate[] }>('templates.list')).templates.find(row => row.id === id)!.members;
+  assert.deepEqual((await list()).map(row => [row.id, row.harness, row.recommendedHarness, row.identityHint]), [
+    ['lead', undefined, undefined, identityHint], ['direct', 'new-cli', 'new-cli', undefined],
+    ['bundled', 'bundled-cli', 'bundled-cli', undefined], ['mapped', 'test-cli', undefined, undefined],
+  ]);
+  await f.rpc('templates.save', { id, group: { ...group, members: [group.members[0],
+    { ...direct, harness: 'test-cli' }, bundled, { ...mapped, harness: 'test-cli' }] } });
+  const saved = await list();
+  assert.deepEqual(saved.find(row => row.id === 'lead')?.identityHint, identityHint);
+  assert.equal(saved.find(row => row.id === 'direct')?.recommendedHarness, 'new-cli');
+  const { revision, document: exported } = await f.rpc<Exported>('market.templates.export', { id }, marketCaller);
+  const exportedDirect = (exported.members as Document[]).find(row => row.id === 'direct')!;
+  assert.equal(Object.hasOwn(exportedDirect, 'harness'), false);
+  assert.equal(Object.hasOwn(exportedDirect, 'recommendedHarness'), false);
+  await f.rpc('market.templates.apply', { id, document, expectedRevision: revision, recommendedMemberHarnesses: { direct: 'other-cli' } }, marketCaller);
+  assert.equal((await list()).find(row => row.id === 'direct')?.harness, 'test-cli');
+});
 
 test('Market secretary fallback and dispatch settings round-trip without changing runtime memory', async t => {
   const f = await fixture(t), id = 'market-fields';

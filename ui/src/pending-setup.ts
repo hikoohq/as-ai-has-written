@@ -1,0 +1,302 @@
+import { t } from "./i18n.js";
+import type { MarketIdentityHint } from "./market-identity-replace.js";
+import type { IdentityOption, SecretaryConfig, StandardIdentityItem } from "./types.js";
+
+export type IdentitySetupItem = {
+  id?: string;
+  ref?: { identity?: string; harness?: string };
+  name?: string;
+  default?: boolean;
+  harnessId?: string;
+  targetId?: string;
+  pendingSetup?: boolean;
+  issues?: readonly unknown[];
+};
+
+export type SeatPendingReason =
+  | "unbound"
+  | "pending-identity"
+  | "missing-identity"
+  | "missing-harness";
+
+export interface SeatSetupInspection<T extends IdentitySetupItem = IdentitySetupItem> {
+  pending: boolean;
+  reason?: SeatPendingReason;
+  identityId?: string;
+  harnessId?: string;
+  matchedIdentity?: T;
+}
+
+export interface TemplatePendingSetupSummary {
+  pendingCount: number;
+  hasPending: boolean;
+  pendingIdentityIds: string[];
+}
+
+function decodeRef(ref: string): { identity?: string; harness?: string } {
+  const trimmed = ref.trim();
+  if (trimmed.startsWith("identity:") && trimmed.length > "identity:".length) {
+    return { identity: trimmed.slice("identity:".length).trim() || undefined };
+  }
+  if (trimmed.startsWith("harness:") && trimmed.length > "harness:".length) {
+    return { harness: trimmed.slice("harness:".length).trim() || undefined };
+  }
+  return {};
+}
+
+function hasIssueCode(issues: readonly unknown[] | undefined, code: string): boolean {
+  if (!Array.isArray(issues) || issues.length === 0) return false;
+  return issues.some(
+    (issue) =>
+      typeof issue === "object" &&
+      issue !== null &&
+      "code" in issue &&
+      (issue as { code?: unknown }).code === code,
+  );
+}
+
+/**
+ * Checks whether a local identity item is in the downloaded-but-unconfigured
+ * `pendingSetup` state (no engine bound yet).
+ */
+export function isIdentityItemPendingSetup(
+  item?: Pick<IdentitySetupItem, "pendingSetup" | "harnessId" | "targetId" | "default" | "issues"> | null,
+): boolean {
+  if (!item) return false;
+  if (item.pendingSetup === true) return true;
+  if (hasIssueCode(item.issues, "HARNESS_UNCONFIGURED")) return true;
+  if (!item.default && !item.harnessId?.trim() && !item.targetId?.trim()) return true;
+  return false;
+}
+
+/**
+ * Checks whether an identity's bound engine has been removed / unregistered (`HARNESS_NOT_FOUND`).
+ */
+export function isIdentityItemHarnessMissing(
+  item?: Pick<IdentitySetupItem, "issues"> | null,
+): boolean {
+  return Boolean(item && hasIssueCode(item.issues, "HARNESS_NOT_FOUND"));
+}
+
+function findMatchingIdentity<T extends IdentitySetupItem>(
+  identities: readonly T[],
+  ref: { identity?: string; harness?: string },
+): T | undefined {
+  if (ref.identity) {
+    const key = `identity:${ref.identity}`;
+    return identities.find((item) => item.ref?.identity === ref.identity || item.id === key);
+  }
+  if (ref.harness) {
+    const key = `harness:${ref.harness}`;
+    return identities.find(
+      (item) => (!item.ref?.identity && item.ref?.harness === ref.harness) || item.id === key,
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Inspects a group/template member seat to determine whether it needs local
+ * identity/engine setup or re-binding before running.
+ */
+export function inspectMemberSeatSetup<T extends IdentitySetupItem>(
+  seat: {
+    identityRef?: string;
+    identity?: string | null;
+    harness?: string | null;
+    disabled?: boolean;
+  },
+  identities: readonly T[],
+): SeatSetupInspection<T> {
+  if (seat.disabled === true) return { pending: false };
+  const ref =
+    seat.identityRef !== undefined
+      ? decodeRef(seat.identityRef)
+      : {
+          identity: seat.identity?.trim() || undefined,
+          harness: seat.identity?.trim() ? undefined : seat.harness?.trim() || undefined,
+        };
+
+  if (!ref.identity && !ref.harness) {
+    return { pending: true, reason: "unbound" };
+  }
+
+  const matched = findMatchingIdentity(identities, ref);
+  if (ref.identity) {
+    if (!matched) {
+      return { pending: true, reason: "missing-identity", identityId: ref.identity };
+    }
+    if (isIdentityItemPendingSetup(matched)) {
+      return {
+        pending: true,
+        reason: "pending-identity",
+        identityId: ref.identity,
+        matchedIdentity: matched,
+      };
+    }
+    if (isIdentityItemHarnessMissing(matched)) {
+      return {
+        pending: true,
+        reason: "missing-harness",
+        identityId: ref.identity,
+        harnessId: matched.harnessId,
+        matchedIdentity: matched,
+      };
+    }
+    return { pending: false, identityId: ref.identity, matchedIdentity: matched };
+  }
+
+  if (!matched || isIdentityItemHarnessMissing(matched)) {
+    return { pending: true, reason: "missing-harness", harnessId: ref.harness, ...(matched ? { matchedIdentity: matched } : {}) };
+  }
+  return { pending: false, harnessId: ref.harness, matchedIdentity: matched };
+}
+
+/**
+ * Summarizes pending/broken setup seats across a template's (or group's) member list.
+ */
+export function inspectTemplatePendingSetup(
+  members: readonly {
+    identityRef?: string;
+    identity?: string | null;
+    harness?: string | null;
+    disabled?: boolean;
+  }[],
+  identities: readonly (IdentityOption | StandardIdentityItem)[],
+): TemplatePendingSetupSummary {
+  let pendingCount = 0;
+  const pendingIdentityIds: string[] = [];
+  const seenIdentityIds = new Set<string>();
+
+  for (const member of members) {
+    const res = inspectMemberSeatSetup(member, identities);
+    if (!res.pending) continue;
+    pendingCount += 1;
+    if (
+      (res.reason === "pending-identity" || res.reason === "missing-harness") &&
+      res.identityId &&
+      res.matchedIdentity &&
+      !seenIdentityIds.has(res.identityId)
+    ) {
+      seenIdentityIds.add(res.identityId);
+      pendingIdentityIds.push(res.identityId);
+    }
+  }
+
+  return {
+    pendingCount,
+    hasPending: pendingCount > 0,
+    pendingIdentityIds,
+  };
+}
+
+/**
+ * Inspects a secretary's bound identity/harness state, preferring live catalog
+ * identities when loaded and falling back to server-computed `pendingSetup`.
+ */
+export function inspectSecretarySetup<T extends IdentitySetupItem>(
+  secretary: {
+    identity?: string | null;
+    harness?: string | null;
+    pendingSetup?: boolean;
+  },
+  identities: readonly T[],
+): SeatSetupInspection<T> {
+  const identity = secretary.identity?.trim() || undefined;
+  const harness = identity ? undefined : secretary.harness?.trim() || undefined;
+  if (!identity && !harness) {
+    return { pending: true, reason: "unbound" };
+  }
+
+  const matched = findMatchingIdentity(identities, { identity, harness });
+  if (matched) {
+    if (isIdentityItemPendingSetup(matched)) {
+      return {
+        pending: true,
+        reason: "pending-identity",
+        identityId: identity,
+        matchedIdentity: matched,
+      };
+    }
+    if (isIdentityItemHarnessMissing(matched)) {
+      return {
+        pending: true,
+        reason: "missing-harness",
+        identityId: identity,
+        harnessId: matched.harnessId ?? harness,
+        matchedIdentity: matched,
+      };
+    }
+    return { pending: false, identityId: identity, harnessId: harness, matchedIdentity: matched };
+  }
+
+  if (identities.length > 0) {
+    return identity
+      ? { pending: true, reason: "missing-identity", identityId: identity }
+      : { pending: true, reason: "missing-harness", harnessId: harness };
+  }
+
+  if (secretary.pendingSetup === true) {
+    return identity
+      ? { pending: true, reason: "pending-identity", identityId: identity }
+      : { pending: true, reason: "missing-harness", harnessId: harness };
+  }
+
+  return { pending: false, identityId: identity, harnessId: harness };
+}
+
+/**
+ * Formats a concise human-readable «模板推荐：…» summary from `identityHint`
+ * and optional seat-level `recommendedHarness`.
+ */
+export function formatMarketIdentityHintSummary(
+  hint?: MarketIdentityHint | null,
+  recommendedHarness?: string | null,
+  formatHarness: (id: string) => string = (id) => id,
+): string {
+  const parts: string[] = [];
+  const name = hint?.name?.trim();
+  const harnessId = hint?.harness?.trim() || recommendedHarness?.trim() || "";
+  const model = hint?.model?.trim();
+  const effort = hint?.reasoningEffort?.trim();
+
+  if (name) parts.push(name);
+  if (harnessId) parts.push(formatHarness(harnessId));
+  if (model) {
+    parts.push(effort ? `${model} (${effort})` : model);
+  } else if (effort) {
+    parts.push(effort);
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * Formats optional market-recommended secretary governance hints.
+ */
+export function formatRecommendedGovernanceSummary(
+  gov?: SecretaryConfig["recommendedGovernance"] | null,
+): string {
+  if (!gov) return "";
+  const parts: string[] = [];
+  if (gov.approvalMode === "manual") {
+    parts.push(t("written.sec.recGov.manual", "人工审批"));
+  } else if (gov.approvalMode === "auto-routine") {
+    parts.push(t("written.sec.recGov.autoRoutine", "常规操作自动审批"));
+  } else if (gov.approvalMode === "auto-all") {
+    parts.push(t("written.sec.recGov.autoAll", "全自动审批"));
+  }
+  const perms: string[] = [];
+  if (gov.permissions?.workspaceAndRepos) {
+    perms.push(t("written.sec.recGov.permWorkspace", "工作区与仓库"));
+  }
+  if (gov.permissions?.groupOperations) {
+    perms.push(t("written.sec.recGov.permGroups", "项目组协作"));
+  }
+  if (gov.permissions?.channelsAndPlugins) {
+    perms.push(t("written.sec.recGov.permChannels", "外部渠道与插件"));
+  }
+  if (perms.length > 0) {
+    parts.push(perms.join(" / "));
+  }
+  return parts.join(" · ");
+}

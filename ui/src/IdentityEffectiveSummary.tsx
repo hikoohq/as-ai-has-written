@@ -1,5 +1,6 @@
-import { targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { StatusBadge, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { isIdentityItemPendingSetup } from "./pending-setup.js";
 import type { IdentityOption } from "./types.js";
 
 function resolveEffectiveCwd(workspaceRoot?: string, memberCwd?: string): string | null {
@@ -25,6 +26,8 @@ export interface IdentityEffectiveSummaryProps {
         | "reasoningEffort"
         | "systemPrompt"
         | "resolvedTools"
+        | "pendingSetup"
+        | "default"
         | "issues"
       >
     | null
@@ -44,6 +47,7 @@ export function IdentityEffectiveSummary({
   if (!identity) return null;
 
   const rawHarnessId = identity.targetId || identity.harnessId;
+  const pendingSetup = isIdentityItemPendingSetup(identity);
   const harnessLabel = rawHarnessId
     ? targetLabel(rawHarnessId)
     : t("written.idSummary.harnessNone", "未指定引擎");
@@ -65,6 +69,11 @@ export function IdentityEffectiveSummary({
           <span className="written-id-summary-v" title={rawHarnessId && rawHarnessId !== harnessLabel ? rawHarnessId : undefined}>
             {harnessLabel}
           </span>
+          {pendingSetup && (
+            <StatusBadge tone="waiting" plain>
+              {t("written.pendingSetup.badge", "待配置")}
+            </StatusBadge>
+          )}
         </span>
         <span className="written-id-summary-item">
           <span className="written-id-summary-k">{t("written.idSummary.model", "模型")}</span>

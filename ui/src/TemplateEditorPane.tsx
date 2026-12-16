@@ -16,8 +16,10 @@ import {
   Notice,
   SaveBoundaryPill,
   Select,
+  StatusBadge,
   usePaperToast,
   useSectionCardState,
+  useUiBridge,
   UserTagEditor,
   useUiLocale,
   type ActionMenuItem,
@@ -25,6 +27,7 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AvatarPickerField } from "./AvatarPickerField.js";
 import { t } from "./i18n.js";
+import { inspectTemplatePendingSetup, isIdentityItemPendingSetup } from "./pending-setup.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import {
   decodeIdentityRef,
@@ -236,8 +239,10 @@ export function TemplateEditorPane({
   onCancelNew,
 }: TemplateEditorPaneProps) {
   useUiLocale();
+  const bridge = useUiBridge();
   const defaultIdentityRef = useMemo(() => {
-    const found = identities.find((i) => i.issues.length === 0) ?? identities[0];
+    const found =
+      identities.find((i) => i.issues.length === 0 && !isIdentityItemPendingSetup(i)) ?? identities[0];
     return found ? encodeIdentityRef(found.ref) : "";
   }, [identities]);
   const identityByValue = useMemo(
@@ -420,6 +425,8 @@ export function TemplateEditorPane({
         ...(m.overrideAvatar?.trim() ? { overrideAvatar: m.overrideAvatar.trim() } : {}),
         role: m.role.trim(),
         ...decoded,
+        ...(m.identityHint ? { identityHint: { ...m.identityHint } } : {}),
+        ...(m.recommendedHarness ? { recommendedHarness: m.recommendedHarness } : {}),
         ...(fbCheck.ids.length > 0 ? { fallbackIdentities: fbCheck.ids } : {}),
         ...(keptHints && Object.keys(keptHints).length > 0 ? { fallbackIdentityHints: keptHints } : {}),
         ...(m.instructions.trim() ? { instructions: m.instructions } : {}),
@@ -953,6 +960,11 @@ export function TemplateEditorPane({
     </ConfigSectionCard>
   );
 
+  const templateSetup = useMemo(
+    () => (isNew ? null : inspectTemplatePendingSetup(membersCard.draft, identities)),
+    [isNew, membersCard.draft, identities],
+  );
+
   const subTabItems: ConfigSubTabItem<TemplateSubTab>[] = [
     { id: "basic", label: t("written.templates.tab.basic", "蓝图与标签"), dirty: basicCard.dirty },
     { id: "members", label: t("written.templates.tab.members", "成员蓝图"), dirty: membersCard.dirty },
@@ -988,6 +1000,13 @@ export function TemplateEditorPane({
             : template
               ? `${template.id} · ${formatDocTime(template.updatedAt)}`
               : undefined
+        }
+        meta={
+          !isNew && templateSetup?.hasPending ? (
+            <StatusBadge tone="waiting">
+              {t("written.templates.statusPending", "待配置 · {n} 席", { n: templateSetup.pendingCount })}
+            </StatusBadge>
+          ) : undefined
         }
         actions={
           isNew ? (
@@ -1032,6 +1051,49 @@ export function TemplateEditorPane({
 
       <div className={`paper-scroll-body written-config-scroll${justCreated ? " spc-unlock-enter" : ""}`}>
         <div className="sp-form">
+          {!isNew && templateSetup?.hasPending && (
+            <div className="written-pending-banner" role="status" data-template-pending-notice="true">
+              <div className="written-pending-banner-copy">
+                <span className="written-pending-banner-pill">{t("written.pendingSetup.badge", "待配置")}</span>
+                <span>
+                  {t(
+                    "written.templates.pendingSetupBanner",
+                    "本模板有 {n} 个成员席位尚未绑定可用的本机身份或引擎；请先在「成员蓝图」调整绑定，或前往「命途」为已下载身份配置引擎。",
+                    { n: templateSetup.pendingCount },
+                  )}
+                </span>
+              </div>
+              <div className="written-pending-banner-actions">
+                {subTab !== "members" && (
+                  <Button size="small" variant="quiet" onClick={() => setSubTab("members")}>
+                    {t("written.templates.goMembersTab", "查看成员蓝图")}
+                  </Button>
+                )}
+                {bridge && templateSetup.pendingIdentityIds.length > 0 && (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    onClick={() => {
+                      void bridge
+                        .invoke("shell.navigate", {
+                          pageId: "plugin-hikoo-path-of-ai",
+                          itemId: templateSetup.pendingIdentityIds[0],
+                        })
+                        .catch(() => {
+                          toast.push({
+                            tone: "info",
+                            text: t("written.pendingSetup.openPathFallback", "请前往左侧「命途」为该身份配置 AI 引擎。"),
+                          });
+                        });
+                    }}
+                  >
+                    {t("written.pendingSetup.openInPathShort", "前往命途配置身份")}
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+
           <Notice
             tone="info"
             text={t(

@@ -183,7 +183,7 @@ export class EvalScenarioDistiller {
     const availableIds = new Set(reg.harnesses.filter(h => h.available).map(h => h.id));
     if (config?.identityId) {
       const idRow = catalog.resources.find(r => r.kind === 'identity' && r.id === config.identityId);
-      if (idRow?.kind === 'identity' && availableIds.has(idRow.harness)) {
+      if (idRow?.kind === 'identity' && idRow.harness && availableIds.has(idRow.harness)) {
         return { identity: idRow.id };
       }
     }
@@ -191,7 +191,7 @@ export class EvalScenarioDistiller {
       return { harness: config.harnessId };
     }
     const firstIdentity = catalog.resources.find(
-      r => r.kind === 'identity' && availableIds.has(r.harness),
+      r => r.kind === 'identity' && r.harness && availableIds.has(r.harness),
     );
     if (firstIdentity) return { identity: firstIdentity.id };
     const firstHarness = reg.harnesses.find(h => h.available && h.granted) ?? reg.harnesses.find(h => h.available);

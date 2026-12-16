@@ -2,6 +2,7 @@ import type { GatewayQuotaSnapshot, QuotaScopeRef, UnifiedQuotaSnapshot } from "
 import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import type { IdentityOption as RichIdentityOption } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { isIdentityItemPendingSetup } from "./pending-setup.js";
 
 export type InteractiveAdapterCapabilitiesMap = Record<string, { dispatchOnly?: boolean }>;
 
@@ -41,6 +42,7 @@ export interface IdentityOptionSource {
   accountLabel?: string;
   tools?: readonly { kind: string; id: string }[];
   resolvedTools?: readonly { kind: string; id: string }[];
+  pendingSetup?: boolean;
   issues?: readonly unknown[];
 }
 
@@ -116,20 +118,24 @@ export function toIdentityOption(item: IdentityOptionSource, quotaMap?: QuotaSna
   const mcps = resolved.filter((x) => x.kind === "mcp").length;
   const skills = resolved.filter((x) => x.kind === "skill").length;
   const toolSummary = [combo, mcps ? `${mcps} MCP` : "", skills ? `${skills} Skill` : ""].filter(Boolean).join(" · ") || undefined;
+  const pendingSetup = isIdentityItemPendingSetup(item);
   return {
     id: idOverride ?? item.id ?? encodeIdentityKey(item.ref),
     name: stripHarnessDisplaySuffix(item.name),
     avatar: item.avatar,
     description: item.description,
     userTags: item.userTags,
-    harness: item.targetId || item.harness,
+    harness:
+      item.targetId ||
+      item.harness ||
+      (pendingSetup ? t("written.identity.pendingSetupTag", "待配置引擎") : undefined),
     model: item.model,
     reasoningEffort: item.reasoningEffort,
     gateway: item.gatewayName || item.gateway,
     accountLabel: item.accountLabel || (item.accountId ? t("written.quota.scopeAccount", "官方账号") : undefined),
     toolSummary,
     isNativeDefault: Boolean(item.default),
-    hasIssue: Boolean(item.issues?.length),
+    hasIssue: Boolean(item.issues?.length || pendingSetup),
     quotaState,
     quotaText,
   };
@@ -224,7 +230,7 @@ export function pickPreferredInteractiveIdentity<T extends IdentityOptionSource>
   if (suggestedKey && interactive.some((item) => keyOf(item) === suggestedKey)) {
     return suggestedKey;
   }
-  const isHealthy = (item: T) => !item.issues?.length;
+  const isHealthy = (item: T) => !item.issues?.length && !isIdentityItemPendingSetup(item);
   const tag = options?.preferredTag?.trim();
   const picked =
     (tag ? interactive.find((item) => isHealthy(item) && item.userTags?.includes(tag)) : undefined) ??

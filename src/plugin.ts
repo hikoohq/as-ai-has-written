@@ -99,7 +99,10 @@ const marketApplyAccess = { kind: 'plugin', allowPrivileges: ['market'] } as con
 const marketApplySchema = marketIdSchema.extend({
   expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).nullable(), document: z.record(z.string(), z.unknown()),
 });
-const marketTemplateApply = marketApplySchema.extend({ initialMemberHarnesses: z.record(hikooIdSchema, hikooIdSchema).optional() });
+const marketTemplateApply = marketApplySchema.extend({
+  initialMemberHarnesses: z.record(hikooIdSchema, hikooIdSchema).optional(),
+  recommendedMemberHarnesses: z.record(hikooIdSchema, hikooIdSchema).optional(),
+});
 const marketSecretaryApply = marketApplySchema.extend({ initialLocalOptions: secretaryMarketLocalOptions.optional() });
 const templateExtractInput = templateInput.extend({ workspaceId: hikooIdSchema, name: nonEmptyStringSchema.optional() });
 const channelInput = z.object({ pluginId: nonEmptyStringSchema, accountId: hikooIdSchema.optional() });

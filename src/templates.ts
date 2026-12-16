@@ -9,7 +9,7 @@ import { marketProvenanceSchema } from './contract.js';
 import { sanitizePortableOrgChart, type OrgChartDocument } from './org-chart.js';
 import { memberRef } from './rules.js';
 import { groupDocument, type ProjectGroup } from './store.js';
-import { parseFallbackIdentityHints } from './market-identity-match.js';
+import { parseFallbackIdentityHints, parseMarketIdentityHint } from './market-identity-match.js';
 
 const portableTools = (tools: Selection[]) => tools.map(({ kind, id, version }) =>
   ({ kind, id, ...(version === undefined ? {} : { version }) }));
@@ -31,10 +31,13 @@ export function extractPortableGroupTemplate(group: ProjectGroup) {
     ...(idleWatch && { idleWatch }),
     ...(fallback && { fallback: { ...fallback } }),
     members: group.members.filter(member => member.disabled !== true).map(member => {
-      const { id, name, role, overrideName, overrideAvatar, instructions, tools, fallbackIdentities, fallbackOrigin } = member;
+      const { id, name, role, overrideName, overrideAvatar, instructions, tools, identityHint, recommendedHarness,
+        fallbackIdentities, fallbackOrigin } = member;
       const fallbackIdentityHints = parseFallbackIdentityHints(member.fallbackIdentityHints, fallbackIdentities ?? []);
       return {
         id, name, role, ...(fallbackOrigin ?? memberRef(member)),
+        ...(identityHint && { identityHint }),
+        ...(recommendedHarness && { recommendedHarness }),
         ...(fallbackIdentities && { fallbackIdentities: [...fallbackIdentities] }),
         ...(fallbackIdentityHints && { fallbackIdentityHints }),
         ...(overrideName === undefined ? {} : { overrideName }),
@@ -98,7 +101,7 @@ function readTemplate(value: unknown): GroupTemplateRecord {
   };
 }
 
-const excludedFields = ['members[].harness'] as const;
+const excludedFields = ['members[].harness', 'members[].recommendedHarness'] as const;
 
 function marketTemplateFields(document: Document) {
   const portable = { ...document };
@@ -201,11 +204,16 @@ export class GroupTemplates {
       if (Array.isArray(prior?.members)) {
         const previousMembers = new Map((prior.members as ProjectGroup['members']).map(member => [member.id, member]));
         group.members = group.members.map(member => {
+          const previous = previousMembers.get(member.id);
+          const identityHint = member.identityHint ?? parseMarketIdentityHint(previous?.identityHint);
+          const recommendedHarness = member.recommendedHarness ?? previous?.recommendedHarness;
           const fallbackIdentityHints = parseFallbackIdentityHints(
-            member.fallbackIdentityHints ?? previousMembers.get(member.id)?.fallbackIdentityHints,
+            member.fallbackIdentityHints ?? previous?.fallbackIdentityHints,
             member.fallbackIdentities ?? [],
           );
-          return fallbackIdentityHints ? { ...member, fallbackIdentityHints } : member;
+          return { ...member, ...(identityHint && { identityHint }),
+            ...(isValidHikooId(recommendedHarness) && { recommendedHarness }),
+            ...(fallbackIdentityHints && { fallbackIdentityHints }) };
         });
       }
       const market = previous?.[MARKET_MARKER];
@@ -256,12 +264,13 @@ export class GroupTemplates {
     const dir = await this.directory();
     const current = dir ? await this.marketSnapshot(join(dir, checkId(id) + '.json')) : undefined;
     if (!current) return { exists: false, revision: null, document: null, excludedFields };
-    const members = (current.document.members as Document[]).map(({ harness: _harness, ...member }) => member);
+    const members = (current.document.members as Document[]).map(({ harness: _harness, recommendedHarness: _recommendation, ...member }) => member);
     return { exists: true, revision: current.revision, document: { ...marketTemplateFields(current.document), members }, excludedFields };
   }
 
-  marketApply({ id, document, expectedRevision, initialMemberHarnesses }: {
+  marketApply({ id, document, expectedRevision, initialMemberHarnesses, recommendedMemberHarnesses }: {
     id: string; document: Document; expectedRevision: string | null; initialMemberHarnesses?: Record<string, string>;
+    recommendedMemberHarnesses?: Record<string, string>;
   }) {
     return this.queue.run(async () => {
       const filename = checkId(id) + '.json';
@@ -269,14 +278,20 @@ export class GroupTemplates {
       const previous = dir ? await this.marketSnapshot(join(dir, filename)) : undefined;
       if ((previous?.revision ?? null) !== expectedRevision) throw conflict('Group template changed after preview.');
       if (!Array.isArray(document.members)) throw invalidArgument('Group template members must be an array.');
-      const bindings = new Map((previous?.document.members as Document[] | undefined)?.map(member => [member.id, member.harness]));
+      const previousMembers = new Map((previous?.document.members as Document[] | undefined)?.map(member => [member.id, member]));
       const members = document.members.map(value => {
-        const { harness: _fromPackage, ...member } = object(value, 'template member');
+        const { harness: packageHarness, recommendedHarness: _fromPackage, ...member } = object(value, 'template member');
         const memberId = checkId(member.id);
-        const harness = bindings.has(memberId) ? bindings.get(memberId) : initialMemberHarnesses?.[memberId];
-        if (harness === undefined) return member;
-        delete member.identity;
-        return { ...member, harness };
+        const previous = previousMembers.get(memberId);
+        const harness = previous ? previous.harness : initialMemberHarnesses?.[memberId];
+        if (harness !== undefined) {
+          delete member.identity;
+          return { ...member, harness, recommendedHarness: previous?.recommendedHarness };
+        }
+        if (member.identity !== undefined) return member;
+        if (previous?.identity !== undefined) return { ...member, identity: previous.identity };
+        const targetId = recommendedMemberHarnesses?.[memberId] ?? packageHarness;
+        return targetId === undefined ? member : { ...member, harness: targetId, recommendedHarness: targetId };
       });
       const draft = { ...marketTemplateFields(document), members };
       const group = groupDocument(draft);

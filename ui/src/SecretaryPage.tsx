@@ -32,9 +32,9 @@ import {
   type PaperTabItem,
   type WorkbenchCardProps,
 } from "@hikoo-core/ai-weaver-ui/react";
-import { defaultSecretaryFirstTask } from "./composer-drafts.js";
 import { ExternalChannelsTab } from "./ExternalChannelsTab.js";
 import { t } from "./i18n.js";
+import { inspectSecretarySetup } from "./pending-setup.js";
 import { approvalModeBadge } from "./SecretaryApprovalModeField.js";
 import {
   SecretaryCreatePane,
@@ -748,11 +748,16 @@ export function SecretaryPage({
 
   const renderSecretaryCard = (sec: SecretarySummary): WorkbenchCardProps => {
     const displayName = secretaryDisplayName(sec, standardIdentities);
-    const tone = sec.enabled ? toneForSecretaryState(sec.state, sec.busy) : "idle";
-    const statusText = !sec.configured
-      ? "待选身份"
+    const setup = inspectSecretarySetup(sec, standardIdentities);
+    const tone = setup.pending
+      ? "waiting"
+      : sec.enabled
+        ? toneForSecretaryState(sec.state, sec.busy)
+        : "idle";
+    const statusText = setup.pending
+      ? t("written.sec.statusPending", "待配置")
       : !sec.enabled
-        ? "已停用"
+        ? t("written.sec.statusDisabled", "已停用")
         : labelForSecretaryState(sec.state, sec.busy);
 
     const modeBadge = approvalModeBadge(sec);
@@ -1205,6 +1210,19 @@ export function SecretaryPage({
   );
 
 
+  const openLocalSecretary = (secId: string) => {
+    setSelectedSecId(secId);
+    setActiveTab("mine");
+    if (mode === "list") setMode("split");
+    setMobileView("detail");
+  };
+
+  const openLocalChannel = (pluginId?: string) => {
+    if (pluginId) setFocusChannel({ key: pluginId, seq: ++focusChannelSeqRef.current });
+    setActiveTab("channels");
+    void loadChannels();
+  };
+
   const unifiedMarketContent = (
     <MarketPanel
       bookmark="secretary"
@@ -1235,8 +1253,8 @@ export function SecretaryPage({
       renderPostInstallActions={(pkg) => {
         if (pkg.type === "channel") {
           return (
-            <Button size="small" variant="primary" onClick={() => setActiveTab("channels")}>
-              前往外部渠道配置
+            <Button size="small" variant="primary" onClick={() => openLocalChannel(pkg.pluginRelease?.pluginId)}>
+              {t("written.sec.postInstallChannel", "前往外部渠道配置")}
             </Button>
           );
         }
@@ -1246,27 +1264,15 @@ export function SecretaryPage({
             key={`handoff-${row.id}`}
             size="small"
             variant="primary"
-            onClick={() =>
-              onNavigateSection({
-                pageId: "written-chat",
-                section: "chat",
-                secretaryId: row.id,
-                action: "enable-and-chat",
-                firstTask: defaultSecretaryFirstTask(pkg.name),
-              })
-            }
+            onClick={() => openLocalSecretary(row.id)}
           >
-            去启用并发送首条任务
+            {t("written.sec.postInstallConfigure", "前往秘书页配置并启用")}
           </Button>
         ));
       }}
       onViewLocal={(target) => {
-        if (target.kind === "secretary") {
-          setSelectedSecId(target.id);
-          setActiveTab("mine");
-          if (mode === "list") setMode("split");
-          setMobileView("detail");
-        }
+        if (target.kind === "secretary") openLocalSecretary(target.id);
+        else if (target.kind === "plugin") openLocalChannel(target.id);
       }}
       onUninstallLocal={async (target) => {
         if (!bridge || target.kind !== "secretary") return;

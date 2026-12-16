@@ -8,7 +8,7 @@ import {
   type HistorianFeatureMode, type PluginLogger, type QuotaScopeRef,
   type TerminalMode, type TerminalTuiExitedEvent, type UnifiedQuotaSnapshot, type UserTagsStoreFile,
 } from '@hikoo-core/ai-law-contracts';
-import { configDigest, normalizeUserTags, readCatalog, readMarketAdoptedIds, readUserTagsFile, resolveIdentity, resolveResourceUserTags, resolveSessionRoute, type Catalog, type Document } from '@hikoo-core/ai-scroll-spec';
+import { configDigest, issueCodes, normalizeUserTags, readCatalog, readMarketAdoptedIds, readUserTagsFile, resolveIdentity, resolveResourceUserTags, resolveSessionRoute, type Catalog, type Document } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema, SerialQueue, type KeyedSerialQueue, type z } from '@hikoo-core/ai-tide-core';
 import type { Chat } from './chat.js';
 import { askUserUnavailable, type AskUserCoordinator } from './ask-user.js';
@@ -28,10 +28,11 @@ import { SecretarySlot, type ChannelSecretarySend } from './secretary-session.js
 import type { PrivateCommandMode } from './native-command-policy.js';
 import { isSecretaryApprovalVisible, type AfterSecretaryReceipt, type LocalSecretaryActionCaller } from './secretary-actions.js';
 import { prepareTeamPlan } from './secretary-h5.js';
-import { resolveSecretaryPermissions, secretaryMetaLocked, secretaryPermissionsPatchSchema } from './secretary-permissions.js';
+import { resolveSecretaryPermissions, secretaryMetaLocked } from './secretary-permissions.js';
 import {
   archiveSessionRecord, clearActiveSession, pendingApprovalCount, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly,
-  secretaryDisplayName, secretaryNameOf, secretaryPrimaryIdentity, secretarySelfSettingsSchema, secretarySettingsSchema, SecretaryStore,
+  secretaryDisplayName, secretaryMarketGovernanceSchema, secretaryNameOf, secretaryPrimaryIdentity,
+  secretarySelfSettingsSchema, secretarySettingsSchema, SecretaryStore,
   type SecretaryApproval, type SecretaryConfig, type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySettings, type SecretarySummary,
 } from './secretary-store.js';
 import { decideSecretaryApproval, notifyPendingApproval, runSecretaryTool, savePendingApproval, type SecretaryToolsDeps } from './secretary-tools.js';
@@ -51,8 +52,8 @@ const patrolCooldownMs = 60 * 60_000;
 
 const missing = (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; };
 const secretaryMarketExclusions = ['memory', 'harness', 'approvalMode', 'permissions'] as const;
-export const secretaryMarketLocalOptions = secretarySettingsSchema.pick({ memory: true, approvalMode: true }).strict().extend({
-  permissions: secretaryPermissionsPatchSchema.pick({ workspaceAndRepos: true, groupOperations: true, channelsAndPlugins: true }).optional(),
+export const secretaryMarketLocalOptions = secretaryMarketGovernanceSchema.extend({
+  memory: secretarySettingsSchema.shape.memory,
 });
 const marketSecretarySettings = secretarySettingsSchema.omit({
   memory: true, harness: true, approvalMode: true, permissions: true, enabled: true, autonomousGroupControl: true, userTags: true,
@@ -97,6 +98,11 @@ function profileLabels(config: SecretaryConfig, tags: UserTagsStoreFile) {
     userTags: resolveResourceUserTags(tags, 'secretary', config.id),
     ...(market && { market, marketCategories: market.marketCategories }),
   };
+}
+
+function secretaryPendingSetup(config: SecretaryConfig, catalog: Catalog) {
+  const ref = config.identity ? { identity: config.identity } : config.harness ? { harness: config.harness } : undefined;
+  return !ref || !resolveIdentity(catalog.resources, ref, {}, true).harness;
 }
 
 export class Secretary {
@@ -194,8 +200,8 @@ export class Secretary {
       .map(group => group.workspaceId);
   }
 
-  private quotaCatalog() {
-    return this.quota && readCatalog(this.store.home, ['identity', 'harness', 'gateway']);
+  private bindingCatalog() {
+    return readCatalog(this.store.home, this.quota ? ['identity', 'harness', 'gateway'] : ['identity', 'harness']);
   }
 
   private fallbackContext(configs: SecretaryConfig[], catalog?: Catalog, adapters?: AdapterList) {
@@ -205,23 +211,20 @@ export class Secretary {
   async list(groups?: GroupBinding[]) {
     const [{ items: configs, chiefSecretaryId }, bindings, tags, catalog, adopted] = await Promise.all([
       this.registry.readRegistry(), groups ?? this.store.list().then(result => result.groups),
-      readUserTagsFile(this.store.home), this.quotaCatalog(), readMarketAdoptedIds(this.store.home),
+      readUserTagsFile(this.store.home), this.bindingCatalog(), readMarketAdoptedIds(this.store.home),
     ]);
     const counts = new Map<string, number>();
     for (const { secretaryId, coSecretaryIds } of bindings) {
       for (const id of new Set([...(coSecretaryIds ?? []), ...(secretaryId ? [secretaryId] : [])]))
         counts.set(id, (counts.get(id) ?? 0) + 1);
     }
-    const identityCatalog = catalog ?? (configs.some(config => secretaryNameOf(config).includes('{identity}'))
-      ? await readCatalog(this.store.home, ['identity', 'harness']).catch(() => undefined)
-      : undefined);
     const [channelCounts, fallback] = await Promise.all([this.countChannelBindings?.(configs), this.fallbackContext(configs, catalog)]);
     return { chiefSecretaryId, secretaries: await Promise.all(configs.map(config =>
-      this.summary(config, config.id === chiefSecretaryId, counts.get(config.id) ?? 0, channelCounts?.get(config.id) ?? 0, tags, catalog, fallback, identityCatalog, adopted.secretary))) };
+      this.summary(config, config.id === chiefSecretaryId, counts.get(config.id) ?? 0, channelCounts?.get(config.id) ?? 0, tags, catalog, fallback, adopted.secretary))) };
   }
 
   private async summary(config: SecretaryConfig, isChief: boolean, groupCount: number, channelCount: number, tags: UserTagsStoreFile,
-    catalog?: Catalog, fallback?: Awaited<ReturnType<Secretary['fallbackContext']>>, identityCatalog?: Catalog, adoptedSecretaries?: ReadonlySet<string>): Promise<SecretarySummary> {
+    catalog: Catalog, fallback: Awaited<ReturnType<Secretary['fallbackContext']>>, adoptedSecretaries: ReadonlySet<string>): Promise<SecretarySummary> {
     const slot = this.slot(config.id);
     const { info: session } = slot.sessionInfoSnapshot();
     slot.scheduleStatusRefresh();
@@ -233,15 +236,17 @@ export class Secretary {
     const busy = config.enabled && session.busy;
     const metrics = config.enabled ? session.metrics : stripSessionSpeed(session.metrics);
     const activeSince = busy ? slot.activeSince : undefined, lastActivityAt = activity?.lastActivityAt ?? config.updatedAt;
-    const quota = catalog && this.quota?.getScope(quotaScopeOf(config, catalog, slot.quotaSession(config), this.quota.bucketedTargets()));
+    const quota = this.quota?.getScope(quotaScopeOf(config, catalog, slot.quotaSession(config), this.quota.bucketedTargets()));
     const fallbackStatus = fallback && this.fallback?.status(config, slot, fallback);
     return {
       id: config.id, isChief, enabled: config.enabled, configured: Boolean(config.identity || config.harness),
+      pendingSetup: secretaryPendingSetup(config, catalog),
       identity: config.identity, harness: config.harness,
-      name: secretaryDisplayName(config, identityCatalog ? resolveMemberIdentityName(config, identityCatalog.resources) : undefined),
+      identityHint: config.identityHint, recommendedGovernance: config.recommendedGovernance,
+      name: secretaryDisplayName(config, resolveMemberIdentityName(config, catalog.resources)),
       ...(config.avatar ? { avatar: config.avatar } : {}),
       bio: config.bio, tags: config.tags, hasSoul: Boolean(soul), hasMemory: Boolean(memory), channelCount,
-      fromMarket: Boolean(config[MARKET_MARKER] || adoptedSecretaries?.has(config.id)),
+      fromMarket: Boolean(config[MARKET_MARKER] || adoptedSecretaries.has(config.id)),
       ...profileLabels(config, tags),
       pendingApprovals: pendingApprovalCount(approvals.filter(row => isSecretaryApprovalVisible(row, this.historianMode))),
       groupCount, state: config.enabled ? session.state : 'disabled',
@@ -266,7 +271,7 @@ export class Secretary {
       tags, catalog, adopted, adapters] = await Promise.all([
       slot.item.readPage(Math.min(limit, 200), Infinity),
       slot.item.readMarkdown('SOUL.md'), slot.item.readMarkdown('MEMORY.md'), this.store.secretaryGroupBindings(id),
-      readUserTagsFile(this.store.home), this.quotaCatalog(), readMarketAdoptedIds(this.store.home),
+      readUserTagsFile(this.store.home), this.bindingCatalog(), readMarketAdoptedIds(this.store.home),
       this.chat.delivery.members.adapters().catch(() => undefined),
     ]);
     const approvals = storedApprovals.filter(row => isSecretaryApprovalVisible(row, this.historianMode));
@@ -279,12 +284,12 @@ export class Secretary {
     const tuiHistory = slot.historySupplement(session.recordId ?? config.sessionRecordId);
     const approvalMode = resolveApprovalMode(config), autonomousGroupControl = approvalMode === 'auto-all';
     const permissions = resolveSecretaryPermissions(config);
-    const quotaScope = catalog && quotaScopeOf(config, catalog, slot.quotaSession(config), this.quota?.bucketedTargets());
+    const quotaScope = this.quota && quotaScopeOf(config, catalog, slot.quotaSession(config), this.quota.bucketedTargets());
     const quota = this.quota?.getScope(quotaScope);
     const fallbackStatus = fallback && this.fallback?.status(config, slot, fallback);
     return { config: { ...config, dispatchOnly: resolveSecretaryDispatchOnly(config),
       patrolIntervalMinutes: config.patrolIntervalMinutes ?? 0, approvalMode, autonomousGroupControl, permissions },
-      isChief, approvalMode, autonomousGroupControl, permissions,
+      isChief, approvalMode, autonomousGroupControl, permissions, pendingSetup: secretaryPendingSetup(config, catalog),
       session, soul, memory, chat, hasMore, oldestSeq: chat[0]?.seq ?? null, approvals, pendingApprovals: pendingApprovalCount(approvals),
       ...(nativeCommands && { nativeCommands }), ...(tuiHistory && { tuiHistory }),
       managedGroupIds, coManagedGroupIds, fromMarket: Boolean(config[MARKET_MARKER] || adopted.secretary.has(id)), ...profileLabels(config, tags), nodeId: 'local' as const,
@@ -406,6 +411,8 @@ export class Secretary {
       enabled: settings.enabled ?? old.enabled,
       identity: identityTouched ? settings.identity || undefined : old.identity,
       harness: identityTouched ? settings.harness || undefined : old.harness,
+      identityHint: settings.identityHint ?? old.identityHint,
+      recommendedGovernance: settings.recommendedGovernance ?? old.recommendedGovernance,
       name: settings.name === undefined ? old.name : settings.name.trim() || undefined,
       avatar: settings.avatar === undefined ? old.avatar : settings.avatar || undefined,
       bio: settings.bio === undefined ? old.bio : settings.bio || undefined,
@@ -448,7 +455,7 @@ export class Secretary {
     const catalog = await readCatalog(this.store.home, ['identity', 'harness']);
     const targets = new Map(catalog.resources.flatMap(row => row.kind === 'harness' ? [[row.id, row.targetId] as const] : []));
     const ids = new Set(config.fallbackIdentities);
-    const known = catalog.resources.flatMap(row => row.kind === 'identity' && ids.has(row.id) ? [targets.get(row.harness)] : []);
+    const known = catalog.resources.flatMap(row => row.kind === 'identity' && row.harness && ids.has(row.id) ? [targets.get(row.harness)] : []);
     if (!known.length) return;
     const members = this.chat.delivery.members, adapters = await members.adapters();
     for (const targetId of known) await members.requireInteractiveHarness(targetId, adapters);
@@ -457,7 +464,8 @@ export class Secretary {
   private async validateConfiguredBinding(config: SecretaryConfig) {
     try { await this.requireInteractiveBinding(config); }
     catch (error) {
-      if (config.enabled || !config.identity || !isVortexError(error) || error.details?.code !== 'IDENTITY_NOT_FOUND') throw error;
+      if (config.enabled || !isVortexError(error) ||
+        (error.details?.code !== 'IDENTITY_NOT_FOUND' && error.details?.code !== issueCodes.HARNESS_UNCONFIGURED)) throw error;
     }
   }
 
@@ -896,7 +904,7 @@ export class Secretary {
       if (!config.enabled || !config.patrolIntervalMinutes || !(config.identity || config.harness) || !resolveSecretaryPermissions(config).groupOperations) return false;
       const slot = this.slot(id), session = await slot.sessionInfo();
       if (session.busy || session.state === 'running' || session.state === 'starting') return false;
-      const [{ resources }, catalog] = await Promise.all([readCatalog(this.store.home, ['workspace']), this.quotaCatalog()]);
+      const [{ resources }, catalog] = await Promise.all([readCatalog(this.store.home, ['workspace']), this.quota && this.bindingCatalog()]);
       const rows = await Promise.all(resources.map(async ({ id: workspaceId }) => {
         const project = await this.store.workspaceGroup(workspaceId).catch(() => undefined);
         if (!project || project.group.secretaryId !== id || (project.group.lifecycle ?? 'active') !== 'active') return;

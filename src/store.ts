@@ -13,7 +13,7 @@ import { ChatEventLog, ChatEventReader, type ChatWindowInput, type InspectChatEv
 import { fallbackConfigSchema, fallbackIdentitiesSchema, idleWatchConfigSchema, sessionRotationConfigSchema,
   workspaceTargetFields, type GroupFallbackConfig, type GroupSessionRotationConfig } from './contract.js';
 import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun } from './fallback.js';
-import { parseFallbackIdentityHints, type MarketIdentityHint } from './market-identity-match.js';
+import { parseFallbackIdentityHints, parseMarketIdentityHint, type MarketIdentityHint } from './market-identity-match.js';
 import { removeOrgChartFile } from './org-chart.js';
 import { readProgress, writeProgressPatch } from './progress.js';
 import { RelayStore } from './relay-store.js';
@@ -59,6 +59,8 @@ export type EventInput = DeliveryIntent | {
 } | { type: 'ack'; from: string; messageId: string };
 export interface ProjectGroupMember extends GroupMember {
   disabled?: boolean;
+  identityHint?: MarketIdentityHint;
+  recommendedHarness?: string;
   fallbackIdentities?: string[];
   fallbackIdentityHints?: Record<string, MarketIdentityHint>;
   fallbackOrigin?: CoreIdentityRef;
@@ -256,6 +258,11 @@ export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored'
     const hints = parseFallbackIdentityHints(member.fallbackIdentityHints ?? old?.fallbackIdentityHints, identities ?? []);
     if (hints) normalized.fallbackIdentityHints = hints;
     else delete normalized.fallbackIdentityHints;
+    const identityHint = parseMarketIdentityHint(member.identityHint ?? old?.identityHint);
+    if (identityHint) normalized.identityHint = identityHint;
+    else delete normalized.identityHint;
+    const recommendedHarness = member.recommendedHarness ?? old?.recommendedHarness;
+    if (recommendedHarness !== undefined) normalized.recommendedHarness = checkId(recommendedHarness);
     if (fallbackOrigin) normalized.fallbackOrigin = fallbackOrigin;
     if (fallbackRun) normalized.fallbackRun = fallbackRun;
     if (!normalized.instructions?.trim()) delete normalized.instructions;

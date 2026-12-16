@@ -112,11 +112,11 @@ export function parseFallbackIdentityHints(raw: unknown, allowedIds?: readonly s
 }
 
 export function extractIdentityHint(
-  identity: { name?: string; harness: string; model?: string; reasoningEffort?: string },
+  identity: { name?: string; harness?: string; model?: string; reasoningEffort?: string },
   harnesses: ReadonlyMap<string, { targetId: string }>,
 ) {
-  const { name, model, reasoningEffort } = identity;
-  return parseMarketIdentityHint({ name, harness: harnesses.get(identity.harness)?.targetId, model, reasoningEffort });
+  const { name, harness, model, reasoningEffort } = identity;
+  return parseMarketIdentityHint({ name, harness: harness && harnesses.get(harness)?.targetId, model, reasoningEffort });
 }
 
 export function normalizeModelKey(raw?: string) {
@@ -316,7 +316,7 @@ function marketTargetUsable(inventory: Awaited<ReturnType<typeof readMarketHarne
 
 function usableNamedIdentities(identities: CoreIdentityItem[], harnesses: readonly MatchHarness[], usable: (targetId?: string) => boolean) {
   const targets = new Map(harnesses.map(({ id, targetId }) => [id, targetId]));
-  return identities.filter(row => !row.default && row.issues.length === 0 &&
+  return identities.filter(row => !row.default && !row.pendingSetup && row.issues.length === 0 &&
     usable(row.targetId ?? targets.get(row.harnessId ?? '')));
 }
 
@@ -335,8 +335,10 @@ export async function readFallbackInventory(home: string, host: PluginHostBridge
   ]);
   const usable = marketTargetUsable(inventory, interactiveOnly);
   const localTargets = new Map(resources.flatMap(row => row.kind === 'harness' ? [[row.id, row.targetId] as const] : []));
-  const exact = new Map(resources.flatMap(row =>
-    row.kind === 'identity' && usable(localTargets.get(row.harness)) ? [[row.id, { name: row.name }] as const] : []));
+  const exact = new Map(resources.flatMap(row => {
+    const target = row.kind === 'identity' && row.harness ? localTargets.get(row.harness) : undefined;
+    return target && usable(target) ? [[row.id, { name: row.name }] as const] : [];
+  }));
   return { exact, existing: usableNamedIdentities(identities, inventory.harnesses, usable),
     harnesses: inventory.harnesses.filter(row => usable(row.targetId)), capabilities: inventory.capabilities };
 }
@@ -480,6 +482,7 @@ export async function preflightIdentityResolutions(home: string, host: PluginHos
       const identity = resources.find(row => row.kind === 'identity' && row.id === resolution.identityId);
       if (identity?.kind !== 'identity') throw notFound('Replacement identity not found.', { slotKey: slot.slotKey });
       if (!interactiveOnly) continue;
+      if (!identity.harness) throw failedPrecondition('请先为该身份配置引擎。', { code: 'HARNESS_UNCONFIGURED', slotKey: slot.slotKey });
       harnessId = identity.harness;
     } else harnessId = resolution.harnessId;
     const harness = resources.find(row => row.kind === 'harness' && row.id === harnessId);

@@ -1146,6 +1146,7 @@ export interface SecretaryStateResponse {
   config: SecretaryConfig;
   isChief?: boolean;
   permissions?: SecretaryPermissions;
+  pendingSetup?: boolean;
   session: SecretarySessionInfo;
   quotaScope?: QuotaScopeRef;
   quota?: UnifiedQuotaSnapshot;

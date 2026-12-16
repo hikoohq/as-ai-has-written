@@ -14,6 +14,7 @@ import {
   MarketCategoryList,
   SaveBoundaryPill,
   StatusBadge,
+  targetLabel,
   UserTagEditor,
   focusFormField,
   formatVortexError,
@@ -24,6 +25,11 @@ import {
   type ActionMenuItem,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import {
+  formatMarketIdentityHintSummary,
+  formatRecommendedGovernanceSummary,
+  inspectSecretarySetup,
+} from "./pending-setup.js";
 import { AvatarPickerField } from "./AvatarPickerField.js";
 import { BuiltinMcpCard } from "./BuiltinMcpCard.js";
 import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
@@ -520,10 +526,29 @@ export function SecretaryDetailEditor({
       return;
     }
     const decoded = decodeSecretaryIdentityKey(identity);
-    if ((include("enabled") || include("identity")) && enabled && !decoded.identity && !decoded.harness) {
+    const saveSetup = inspectSecretarySetup(
+      {
+        identity: decoded.identity,
+        harness: decoded.harness,
+        pendingSetup: identity === persistedIdentityKey ? state?.pendingSetup : undefined,
+      },
+      identities,
+    );
+    if ((include("enabled") || include("identity")) && enabled && saveSetup.pending) {
       toast.push({
         tone: "error",
-        text: t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。"),
+        text:
+          saveSetup.reason === "unbound"
+            ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
+            : saveSetup.reason === "missing-harness"
+              ? t(
+                  "written.sec.err.identityHarnessMissing",
+                  "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「命途」重新绑定引擎或改选已就绪身份后再启用秘书。",
+                )
+              : t(
+                  "written.sec.err.identityPendingSetup",
+                  "当前所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」配齐引擎或改选已就绪身份后再启用秘书。",
+                ),
       });
       focusFormField(identityFieldRef.current);
       return;
@@ -884,8 +909,41 @@ export function SecretaryDetailEditor({
   const marketProvenance = state.market ?? config["x-hikoo-market"];
   const marketCategories = state.marketCategories ?? marketProvenance?.marketCategories ?? [];
   const running = ["idle", "running", "starting", "unknown"].includes(session.state);
-  const tone = config.enabled ? toneForSecretaryState(session.state, session.busy) : "idle";
-  const stateLabel = config.enabled ? labelForSecretaryState(session.state, session.busy) : "未启用";
+  const savedSetup = inspectSecretarySetup(
+    { identity: config.identity, harness: config.harness, pendingSetup: state.pendingSetup },
+    identities,
+  );
+  const draftSetup = inspectSecretarySetup(
+    {
+      identity: decodedDraftIdentity.identity,
+      harness: decodedDraftIdentity.harness,
+      pendingSetup: identity === persistedIdentityKey ? state.pendingSetup : undefined,
+    },
+    identities,
+  );
+  const identityHintSummary = formatMarketIdentityHintSummary(config.identityHint, undefined, targetLabel);
+  const govHintSummary = formatRecommendedGovernanceSummary(config.recommendedGovernance);
+  const tone = savedSetup.pending
+    ? "waiting"
+    : config.enabled
+      ? toneForSecretaryState(session.state, session.busy)
+      : "idle";
+  const stateLabel = savedSetup.pending
+    ? t("written.sec.statusPending", "待配置")
+    : config.enabled
+      ? labelForSecretaryState(session.state, session.busy)
+      : t("written.sec.statusNotEnabled", "未启用");
+  const openIdentityInPath = (identityId: string) => {
+    if (!bridge || !identityId.trim()) return;
+    void bridge
+      .invoke("shell.navigate", { pageId: "plugin-hikoo-path-of-ai", itemId: identityId.trim() })
+      .catch(() => {
+        toast.push({
+          tone: "info",
+          text: t("written.pendingSetup.openPathFallback", "请前往左侧「命途」为该身份配置 AI 引擎。"),
+        });
+      });
+  };
   const fallbackStatus = state.fallbackStatus;
   const fallbackOriginLabel = fallbackOriginDisplayLabel(fallbackStatus);
 
@@ -1012,6 +1070,50 @@ export function SecretaryDetailEditor({
 
       <div className={`paper-scroll-body written-config-scroll${justCreated ? " spc-unlock-enter" : ""}`}>
         <div className="sp-form">
+          {savedSetup.pending && (
+            <div className="written-pending-banner" role="status" data-secretary-pending-notice="true">
+              <div className="written-pending-banner-copy">
+                <span className="written-pending-banner-pill">{t("written.pendingSetup.badge", "待配置")}</span>
+                <span>
+                  {savedSetup.reason === "pending-identity"
+                    ? t(
+                        "written.sec.pendingBannerIdentity",
+                        "当前绑定的身份「{name}」尚未配置 AI 引擎（待配置）。请先前往「命途」为该身份绑定引擎，或在下方改选已就绪身份后再启用秘书。",
+                        { name: savedSetup.matchedIdentity?.name || savedSetup.identityId || "" },
+                      )
+                    : savedSetup.reason === "missing-harness" && savedSetup.identityId
+                      ? t(
+                          "written.sec.pendingBannerMissingHarness",
+                          "当前绑定的身份「{name}」所指向的 AI 引擎已失效或未登记。请先前往「命途」重新绑定引擎，或在下方改选已就绪身份后再启用秘书。",
+                          { name: savedSetup.matchedIdentity?.name || savedSetup.identityId },
+                        )
+                      : t(
+                          "written.sec.pendingBannerUnbound",
+                          "该秘书尚未绑定可用的本机身份或引擎（待配置）。请先在「基础信息与运行」中绑定已就绪身份后再启用。",
+                        )}
+                </span>
+              </div>
+              <div className="written-pending-banner-actions">
+                {bridge &&
+                  (savedSetup.reason === "pending-identity" || savedSetup.reason === "missing-harness") &&
+                  savedSetup.identityId && (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    onClick={() => openIdentityInPath(savedSetup.identityId!)}
+                  >
+                    {t("written.pendingSetup.openInPathShort", "前往命途配置身份")}
+                  </Button>
+                )}
+                {subTab !== "basic" && (
+                  <Button size="small" variant="quiet" onClick={focusIdentityField}>
+                    {t("written.sec.goSelectIdentity", "去绑定身份")}
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+
           <SecretaryFallbackBanner
             variant="config"
             secretaryName={secretaryDisplayName}
@@ -1106,6 +1208,38 @@ export function SecretaryDetailEditor({
                               }}
                             />
                             <EmptyEngineScanBar visible={richIdentityOptions.length === 0} onScan={handleScanIdentity} />
+                            {identityHintSummary && (
+                              <div className="written-rec-hint" data-secretary-identity-hint="">
+                                <span className="written-rec-hint-label">{t("written.pendingSetup.recPrefix", "模板推荐：")}</span>
+                                <span className="written-rec-hint-value">{identityHintSummary}</span>
+                              </div>
+                            )}
+                            {identity !== persistedIdentityKey &&
+                              (draftSetup.reason === "pending-identity" || draftSetup.reason === "missing-harness") &&
+                              draftSetup.identityId && (
+                              <div className="written-rec-hint is-pending" data-secretary-draft-pending="">
+                                <span>
+                                  {draftSetup.reason === "missing-harness"
+                                    ? t(
+                                        "written.sec.draftIdentityMissingHarness",
+                                        "所选身份绑定的 AI 引擎已失效或未登记，重新绑定前暂不可启用秘书。",
+                                      )
+                                    : t(
+                                        "written.sec.draftIdentityPending",
+                                        "当前所选身份尚未在「命途」配置 AI 引擎，配齐前暂不可启用秘书。",
+                                      )}
+                                </span>
+                                {bridge && (
+                                  <button
+                                    type="button"
+                                    className="written-inherit-reset"
+                                    onClick={() => openIdentityInPath(draftSetup.identityId!)}
+                                  >
+                                    {t("written.pendingSetup.openInPath", "前往命途配置该身份")}
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </>
                         );
                       })()}
@@ -1265,14 +1399,28 @@ export function SecretaryDetailEditor({
                     <input
                       type="checkbox"
                       checked={enabled}
+                      disabled={draftSetup.pending && !enabled}
                       onChange={(e) => {
                         const nextVal = e.target.checked;
                         markBasicField("enabled", nextVal, Boolean(config.enabled));
                         setEnabled(nextVal);
                       }}
                     />
-                    <span>启用该秘书（停用会立即关闭会话并保留历史与项目组绑定）</span>
+                    <span>{t("written.sec.field.enabledToggle", "启用该秘书（停用会立即关闭会话并保留历史与项目组绑定）")}</span>
                   </label>
+                  {draftSetup.pending && !enabled && (
+                    <div className="written-sec-pending-hint" role="status">
+                      {draftSetup.reason === "missing-harness"
+                        ? t(
+                            "written.sec.enableBlockedMissingHarness",
+                            "绑定身份指向的 AI 引擎已失效，请前往「命途」重新绑定引擎或改选已就绪身份后再启用。",
+                          )
+                        : t(
+                            "written.sec.enableBlockedHint",
+                            "请先前往「命途」为绑定身份配置 AI 引擎，或改选已就绪身份后再启用。",
+                          )}
+                    </div>
+                  )}
                   <label className="written-sec-checkbox">
                     <input
                       type="checkbox"
@@ -1406,6 +1554,12 @@ export function SecretaryDetailEditor({
                     />
                   }
                 >
+                  {govHintSummary && (
+                    <div className="written-rec-hint" data-secretary-gov-hint="">
+                      <span className="written-rec-hint-label">{t("written.sec.recGov.prefix", "模板推荐治理：")}</span>
+                      <span className="written-rec-hint-value">{govHintSummary}</span>
+                    </div>
+                  )}
                   <SecretaryPermissionsField
                     value={permissions}
                     approvalMode={approvalMode}

@@ -438,7 +438,8 @@ export class SecretarySlot {
         const fingerprint = secretaryIdentityFingerprint(identity, soul, dispatchOnly), active = this.active;
         const route = resolveSessionRoute(identity.kind === 'identity' ? identity : undefined);
         const configuredModel = identity.kind === 'identity' ? identity.model : undefined;
-        const quotaScope = quotaScopeForRoute(route, identity.kind === 'identity' ? identity.harness : identity.id);
+        const harnessId = identity.kind === 'identity' ? identity.harness : identity.id;
+        const quotaScope = harnessId ? quotaScopeForRoute(route, harnessId) : undefined;
         if (handoff && !fallback && (active !== (handoff.temporary ? undefined : handoff.previous) || handoff.previous?.fingerprint !== fingerprint))
           throw failedPrecondition(sessionChangedMessage);
         if (!attachment && !handoff && active?.fingerprint === fingerprint) return active;

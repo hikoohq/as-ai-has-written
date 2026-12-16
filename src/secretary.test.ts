@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { internalError, notFound, timeoutError, unavailable, type HarnessNativeCommand, type HarnessSessionStatus } from '@hikoo-core/ai-law-contracts';
+import { internalError, notFound, timeoutError, unavailable, type HarnessNativeCommand, type HarnessSessionStatus,
+  type WorkspaceInspectTargetsInput, type WorkspaceInspectTargetsResult } from '@hikoo-core/ai-law-contracts';
 import { appendEvent, createWorkspace, readGroup, readResource, workspacePaths, writeGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { ChannelBridge } from './channel-bridge.js';
@@ -263,7 +264,18 @@ test('own UI workspace proxies pin Library and return only the cleanup summary f
   const calls: Array<{ method: string; params: Document; pluginId?: string }> = [];
   const summary = { workspaceId: 'project', totalBytes: 40, totalBytesPartial: false, ownership: 'managed',
     recommendedReclaimBytes: 10, hikooManagedReclaimBytes: 10, groupCompleted: true, archived: true };
-  const inspection = { normalizedTargets: [], warnings: ['duplicate'], errors: [] };
+  const volumeRoot = join(base, 'external');
+  const sourcePath = join(volumeRoot, 'project'), storageParentDir = join(base, 'managed');
+  const suggestedStorageParentDir = join(volumeRoot, 'hikoo-workspaces');
+  const targetInput = { paths: [sourcePath], mode: 'isolated-copy', storageParentDir } satisfies WorkspaceInspectTargetsInput;
+  const inspection: WorkspaceInspectTargetsResult = {
+    normalizedTargets: [{ sourcePath, suggestedName: 'project', isGitRepo: true, relation: 'standalone', crossVolume: true }],
+    warnings: [], errors: [],
+    crossVolume: {
+      storageParentDir, suggestedStorageParentDir, crossVolumeSourcePaths: [sourcePath], multipleSourceVolumes: false,
+      volumes: [{ volumeRoot, suggestedStorageParentDir, sourcePaths: [sourcePath], matchesStorage: false }],
+    },
+  };
   const host = fixtureHost(async (method, params, capability, pluginId) => {
     if (capability !== 'workspaces') return [];
     calls.push({ method, params, pluginId });
@@ -281,7 +293,6 @@ test('own UI workspace proxies pin Library and return only the cleanup summary f
   await assert.rejects(rpc('workspaceFiles.trash', params, { callerKind: 'plugin', callerId: 'example.other' }), forbidden);
   assert.equal(calls.length, 0);
   assert.deepEqual(await rpc('workspaceFiles.trash', params), params);
-  const targetInput = { paths: [join(base, 'project')], mode: 'in-place' };
   assert.deepEqual(await rpc('workspaces.inspectTargets', targetInput), inspection);
   assert.deepEqual(calls.at(-1)?.params, targetInput);
   assert.deepEqual(await rpc('workspaceFiles.cleanupSummary', { workspaceId: 'project' }), summary);

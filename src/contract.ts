@@ -125,7 +125,9 @@ export const teamPlanMemberSchema = z.strictObject({
 export type TeamPlanMemberSpec = z.output<typeof teamPlanMemberSchema>;
 const workspaceTargetModeSchema = z.enum(['isolated-copy', 'in-place']);
 export const workspaceInspectTargetsSchema = z.strictObject({
-  paths: z.array(z.string()).max(MAX_WORKSPACE_CLONED_PATHS), mode: workspaceTargetModeSchema.optional(),
+  paths: z.array(z.string()).max(MAX_WORKSPACE_CLONED_PATHS),
+  mode: workspaceTargetModeSchema.optional(),
+  storageParentDir: z.string().optional(),
 });
 export const workspaceTargetFields = z.object({
   targets: z.array(z.strictObject({ sourcePath: nonEmptyStringSchema, targetName: hikooIdSchema.optional() })).max(MAX_WORKSPACE_CLONED_PATHS).optional(),

@@ -2,7 +2,6 @@ import { useState } from "react";
 import {
   Button,
   ConfigSectionCard,
-  SaveBoundaryPill,
   formatVortexError,
   useUiBridge,
   useUiLocale,
@@ -137,7 +136,6 @@ export function ChannelAccessSections({
         <ConfigSectionCard
           title={t("written.channels.secPairing.title", "私聊配对与白名单")}
           count={account.pairing.allowlist.length}
-          badge={<SaveBoundaryPill state="instant" />}
           subtitle={t("written.channels.secPairing.sub", "生成配对码或增删白名单发件人立即生效，无需额外保存。")}
         >
           <div className="written-inline-actions">
@@ -222,7 +220,6 @@ export function ChannelAccessSections({
       <ConfigSectionCard
         title={t("written.channels.secBindings.title", "本账号关联会话")}
         count={account.bindings.length}
-        badge={<SaveBoundaryPill state="instant" />}
         subtitle={t("written.channels.secBindings.sub", "增删外部会话路由与测试发送均即时生效。")}
       >
         <p className="written-field-hint">

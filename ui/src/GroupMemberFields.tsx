@@ -897,7 +897,7 @@ export function GroupMemberFields({
       count={members.length}
       dirty={dirty}
       badge={badge}
-      subtitle={subtitle ?? t("written.groups.secMembers.sub", "维护各席位身份、职责短称、员工手册与岗位工具；点击「保存」仅更新成员列表。")}
+      subtitle={subtitle ?? t("written.groups.secMembers.sub", "维护各席位身份、职责短称、员工手册与岗位工具，修改后随页面底部「保存」统一生效。")}
       footHint={footHint}
       footActions={footActions}
       actions={

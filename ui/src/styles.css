@@ -4515,6 +4515,20 @@ b .written-mention-inline {
   background: var(--sp-paper-raised);
 }
 
+.written-root .sp-page-save-bar {
+  flex: none;
+}
+
+.written-drawer-form .sp-page-save-bar {
+  bottom: -16px;
+  width: auto;
+  margin-top: var(--sp-space-4);
+  margin-inline: -20px;
+  margin-bottom: -16px;
+  padding: 10px 20px;
+  background: var(--sp-paper-raised);
+}
+
 @media (max-width: 639px) {
   .written-ctx-modal-backdrop {
     padding: 0;
@@ -4533,6 +4547,12 @@ b .written-mention-inline {
     padding: 10px var(--sp-space-3) 12px;
   }
   .written-drawer-form .written-sticky-actions {
+    bottom: -12px;
+    margin-inline: -14px;
+    margin-bottom: -12px;
+    padding: 10px 14px;
+  }
+  .written-drawer-form .sp-page-save-bar {
     bottom: -12px;
     margin-inline: -14px;
     margin-bottom: -12px;

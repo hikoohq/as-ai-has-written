@@ -2,21 +2,24 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import {
   Button,
   ConfigSectionCard,
+  ConfirmDialog,
   DetailBar,
   EmptyState,
   Field,
   ListDetailLayout,
   Notice,
+  PageSaveBar,
   PaperSegmented,
-  SaveBoundaryPill,
   Select,
   StatusBadge,
   formatVortexError,
+  usePageDraftState,
   usePaperToast,
   useUiBridge,
   useUiLocale,
   useViewportTier,
   type ListDetailMode,
+  type PageSaveBarDirtySection,
   type PaperSegmentedOption,
   type SelectOptionItem,
   type StatusTone,
@@ -62,6 +65,28 @@ interface TargetOption {
   pathPrefix: string;
 }
 
+interface HistorianJobDraft {
+  targetKey: string;
+  relativePath: string;
+  writeMode: KnowledgeWriteMode;
+  draftContent: string;
+}
+
+function buildJobDraft(snapshot: HistorianJobSnapshot | null): HistorianJobDraft {
+  if (!snapshot) {
+    return { targetKey: "global::", relativePath: "", writeMode: "create", draftContent: "" };
+  }
+  const wsId = snapshot.workspaceId ?? "";
+  const repoId = snapshot.repoId ?? "";
+  const initTier = snapshot.targetTier ?? "global";
+  return {
+    targetKey: `${initTier}:${initTier === "global" ? "" : wsId}:${initTier === "repo" ? repoId : ""}`,
+    relativePath: snapshot.draft?.suggestedFileName || "historian.md",
+    writeMode: "create",
+    draftContent: snapshot.draft?.markdown ?? "",
+  };
+}
+
 export interface HistorianJobsTabProps {
   jobs: readonly HistorianJobSummary[];
   workspaceNames: Readonly<Record<string, string>>;
@@ -101,13 +126,24 @@ export function HistorianJobsTab({
   const [loadingSnapshot, setLoadingSnapshot] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [pendingJobId, setPendingJobId] = useState<string | null>(null);
   const [desktopMode, setDesktopMode] = useState<ListDetailMode>("split");
   const [mobileView, setMobileView] = useState<"list" | "detail">("list");
 
-  const [targetKey, setTargetKey] = useState("global::");
-  const [relativePath, setRelativePath] = useState("");
-  const [writeMode, setWriteMode] = useState<KnowledgeWriteMode>("create");
-  const [draftContent, setDraftContent] = useState("");
+  const snapshotMatchesSelection = Boolean(snapshot && snapshot.jobId === selectedJobId);
+  const serverDraft = useMemo(
+    () => buildJobDraft(snapshotMatchesSelection ? snapshot : null),
+    [snapshot, snapshotMatchesSelection],
+  );
+  const draftState = usePageDraftState<HistorianJobDraft>(serverDraft, {
+    entityKey: snapshotMatchesSelection && snapshot?.state === "ready" && snapshot.draft ? snapshot.jobId : "",
+  });
+  const { targetKey, relativePath, writeMode, draftContent } = draftState.draft;
+
+  useEffect(() => {
+    setSaveError("");
+  }, [selectedJobId]);
 
   const loadSnapshot = useCallback(
     async (jobId: string) => {
@@ -118,14 +154,6 @@ export function HistorianJobsTab({
         const next = await bridge.invoke<HistorianJobSnapshot>("historian.jobs.get", { jobId });
         if (seq !== snapshotSeqRef.current || selectedJobIdRef.current !== jobId) return;
         setSnapshot(next);
-        const wsId = next.workspaceId ?? "";
-        const repoId = next.repoId ?? "";
-        const initTier = next.targetTier ?? "global";
-        setTargetKey(`${initTier}:${initTier === "global" ? "" : wsId}:${initTier === "repo" ? repoId : ""}`);
-        if (next.draft) {
-          setRelativePath(next.draft.suggestedFileName || "historian.md");
-          setDraftContent(next.draft.markdown);
-        }
       } catch (err) {
         if (seq === snapshotSeqRef.current && selectedJobIdRef.current === jobId) {
           onStatus(formatVortexError(err), true);
@@ -209,7 +237,6 @@ export function HistorianJobsTab({
     () => targetOptions.find((opt) => opt.key === targetKey) ?? null,
     [targetKey, targetOptions],
   );
-  const snapshotMatchesSelection = Boolean(snapshot && snapshot.jobId === selectedJobId);
   const targetInvalid = Boolean(snapshotMatchesSelection && snapshot?.state === "ready" && snapshot.draft && !selectedTarget);
   const canSaveDraft = Boolean(
     snapshotMatchesSelection &&
@@ -219,6 +246,17 @@ export function HistorianJobsTab({
       selectedTarget &&
       relativePath.trim(),
   );
+  const targetMetaDirty =
+    draftState.draft.targetKey !== draftState.baseline.targetKey ||
+    draftState.draft.relativePath !== draftState.baseline.relativePath ||
+    draftState.draft.writeMode !== draftState.baseline.writeMode;
+  const bodyDirty = draftState.draft.draftContent !== draftState.baseline.draftContent;
+  const dirtySections = useMemo<PageSaveBarDirtySection[]>(() => {
+    const out: PageSaveBarDirtySection[] = [];
+    if (targetMetaDirty) out.push({ id: "target", label: t("written.historian.draftTargetCard", "落盘层级与文件名") });
+    if (bodyDirty) out.push({ id: "body", label: t("written.historian.draftBodyCard", "草稿审阅与微调") });
+    return out;
+  }, [bodyDirty, locale, targetMetaDirty]);
 
   const writeModeOptions = useMemo<PaperSegmentedOption<KnowledgeWriteMode>[]>(
     () => [
@@ -229,14 +267,30 @@ export function HistorianJobsTab({
     [locale],
   );
 
-  const handleSelectJob = useCallback(
+  const applySelectJob = useCallback(
     (jobId: string) => {
+      setPendingJobId(null);
       selectedJobIdRef.current = jobId;
       setSelectedJobId(jobId);
       if (tier === "mobile") setMobileView("detail");
       void loadSnapshot(jobId);
     },
     [loadSnapshot, tier],
+  );
+
+  const handleSelectJob = useCallback(
+    (jobId: string) => {
+      if (jobId === selectedJobId) {
+        if (tier === "mobile") setMobileView("detail");
+        return;
+      }
+      if (draftState.dirty) {
+        setPendingJobId(jobId);
+        return;
+      }
+      applySelectJob(jobId);
+    },
+    [applySelectJob, draftState.dirty, selectedJobId, tier],
   );
 
   const handleCancelJob = useCallback(
@@ -263,6 +317,7 @@ export function HistorianJobsTab({
     if (!rawPath) return;
     const finalPath = /\.md$/i.test(rawPath) ? rawPath : `${rawPath}.md`;
     setSavingDraft(true);
+    setSaveError("");
     try {
       const saved = await bridge.invoke<KnowledgeEntryDetail>("historian.jobs.saveDraft", {
         jobId: snapshot.jobId,
@@ -273,6 +328,7 @@ export function HistorianJobsTab({
         content: draftContent,
         mode: writeMode,
       });
+      draftState.commit(draftState.draft, snapshot.jobId);
       toast.push({
         tone: "ok",
         title: t("written.historian.savedDraftToast", "草稿已入库"),
@@ -286,12 +342,13 @@ export function HistorianJobsTab({
       onStatus(`${t("written.historian.savedDraftToast", "草稿已入库")}：${saved.relativePath}`);
     } catch (err) {
       const msg = formatVortexError(err);
+      setSaveError(msg);
       toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
       setSavingDraft(false);
     }
-  }, [bridge, draftContent, onDraftSaved, onStatus, relativePath, savingDraft, selectedTarget, snapshot, toast, writeMode]);
+  }, [bridge, draftContent, draftState, onDraftSaved, onStatus, relativePath, savingDraft, selectedTarget, snapshot, toast, writeMode]);
 
   const listPane =
     jobs.length === 0 ? (
@@ -376,16 +433,6 @@ export function HistorianJobsTab({
             >
               {t("written.historian.cancelJob", "取消任务")}
             </Button>
-          ) : snapshot.state === "ready" && snapshot.draft ? (
-            <Button
-              size="small"
-              variant="primary"
-              busy={savingDraft}
-              disabled={!canSaveDraft}
-              onClick={() => void handleSaveDraft()}
-            >
-              {t("written.historian.saveDraft", "保存入库")}
-            </Button>
           ) : undefined
         }
       />
@@ -446,7 +493,7 @@ export function HistorianJobsTab({
             <ConfigSectionCard
               title={t("written.historian.draftTargetCard", "落盘层级与文件名")}
               subtitle={t("written.historian.draftTargetSub", "确认目标知识层、相对路径（.md）与写入模式，保存前不会修改磁盘文件。")}
-              badge={<SaveBoundaryPill state="pending" />}
+              dirty={targetMetaDirty}
             >
               {targetInvalid && (
                 <Notice
@@ -461,7 +508,10 @@ export function HistorianJobsTab({
                     options={targetSelectOptions}
                     value={selectedTarget ? selectedTarget.key : ""}
                     placeholder={t("written.historian.targetSelectPh", "请选择落盘层级…")}
-                    onChange={setTargetKey}
+                    onChange={(nextKey) => {
+                      setSaveError("");
+                      draftState.patchDraft({ targetKey: nextKey });
+                    }}
                   />
                 </Field>
                 <Field
@@ -473,7 +523,10 @@ export function HistorianJobsTab({
                     id={`${fieldId}-path`}
                     className="sp-input sp-input--mono"
                     value={relativePath}
-                    onChange={(e) => setRelativePath(e.target.value)}
+                    onChange={(e) => {
+                      setSaveError("");
+                      draftState.patchDraft({ relativePath: e.target.value });
+                    }}
                   />
                 </Field>
               </div>
@@ -484,35 +537,54 @@ export function HistorianJobsTab({
                 ariaLabel={t("written.historian.draftTargetCard", "落盘层级与文件名")}
                 options={writeModeOptions}
                 value={writeMode}
-                onChange={setWriteMode}
+                onChange={(nextMode) => {
+                  setSaveError("");
+                  draftState.patchDraft({ writeMode: nextMode });
+                }}
               />
             </ConfigSectionCard>
 
             <ConfigSectionCard
               title={t("written.historian.draftBodyCard", "草稿审阅与微调")}
-              subtitle={t("written.historian.draftBodySub", "可直接编辑 Markdown 正文与 frontmatter，再点击「保存入库」落盘。")}
-              footActions={
-                <Button
-                  size="small"
-                  variant="primary"
-                  busy={savingDraft}
-                  disabled={!canSaveDraft}
-                  onClick={() => void handleSaveDraft()}
-                >
-                  {t("written.historian.saveDraft", "保存入库")}
-                </Button>
-              }
+              subtitle={t("written.historian.draftBodySub", "可直接编辑 Markdown 正文与 frontmatter，确认后在底部点击「保存入库」落盘。")}
+              dirty={bodyDirty}
             >
               <textarea
                 className="sp-textarea written-historian-draft-editor"
                 rows={16}
                 value={draftContent}
-                onChange={(e) => setDraftContent(e.target.value)}
+                onChange={(e) => {
+                  setSaveError("");
+                  draftState.patchDraft({ draftContent: e.target.value });
+                }}
               />
             </ConfigSectionCard>
           </>
         )}
       </div>
+      {snapshot.state === "ready" && snapshot.draft && (
+        <PageSaveBar
+          mode="create"
+          dirty={draftState.dirty}
+          saving={savingDraft}
+          canSave={canSaveDraft}
+          dirtySections={dirtySections}
+          statusText={t("written.historian.draftPendingStatus", "草稿尚未入库，确认后点击「保存入库」写入知识库")}
+          errorText={saveError || undefined}
+          saveLabel={t("written.historian.saveDraft", "保存入库")}
+          cancelLabel={t("written.historian.resetDraft", "还原草稿")}
+          changeToken={draftState.changeToken}
+          onSave={handleSaveDraft}
+          onCancel={
+            draftState.dirty
+              ? () => {
+                  setSaveError("");
+                  draftState.reset();
+                }
+              : undefined
+          }
+        />
+      )}
     </>
   );
 
@@ -541,6 +613,19 @@ export function HistorianJobsTab({
         list={listPane}
         detailSwapKey={selectedJobId || "empty"}
         detail={detailPane}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingJobId)}
+        title={t("written.historian.unsavedDraftTitle", "放弃未入库的草稿修改？")}
+        text={t("written.historian.unsavedDraftText", "当前草稿存在未入库的手动修改，切换任务将丢失这些编辑。")}
+        confirmLabel={t("written.historian.discardSwitch", "放弃并切换")}
+        cancelLabel={t("written.historian.stayHere", "留在当前")}
+        danger
+        onCancel={() => setPendingJobId(null)}
+        onConfirm={() => {
+          if (pendingJobId) applySelectJob(pendingJobId);
+        }}
       />
     </div>
   );

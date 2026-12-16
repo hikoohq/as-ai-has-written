@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
-  Button, CardSaveBar, ConfigSectionCard, Field, LightDialog, Notice, PaperSegmented, SaveBoundaryPill, Select,
+  Button, ConfigSectionCard, Field, LightDialog, Notice, PaperSegmented, Select,
   usePaperToast, useUiBridge, useUiEvent, useUiLocale, formatVortexError,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { Icon, memberDisplayName, type Group } from "./types.js";
 import { t } from "./i18n.js";
 import {
-  orgRelationKindOptions, orgRoleToneOptions, orgSourceLabel,
+  orgRelationKindOptions, orgRoleToneOptions,
   pruneOrgChartDraftForGroup, toOrgChartSavePayload,
   type LiveMemberStatus, type OrgChartDocument, type OrgChartGetResult,
   type OrgChartRelationKind, type OrgChartRoleTone,
@@ -15,22 +15,20 @@ import {
 import { OrgChartCanvas } from "./OrgChartCanvas.js";
 import { OrgChartModal } from "./OrgChartModal.js";
 
-export interface OrgChartEditorSectionProps {
-  active?: boolean;
-  workspaceId: string;
-  group: Group;
-  statuses: ReadonlyMap<string, LiveMemberStatus>;
-  memberAvatars?: ReadonlyMap<string, string>;
-  onDirtyChange: (dirty: boolean) => void;
-  onStatus: (text: string, error?: boolean) => void;
-}
+export type GroupOrgChartUpdateInput =
+  | {
+      action: "save";
+      chart: ReturnType<typeof toOrgChartSavePayload>;
+      baseUpdatedAt?: string;
+      source?: "manual" | "ai";
+    }
+  | { action: "reset" };
 
-type EditorTab = "structure" | "relations";
-
-function isConflictError(err: unknown): boolean {
+export function isOrgChartConflictError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
-  if ((err as { details?: { code?: string } }).details?.code === "ORG_CHART_CONFLICT") return true;
-  const msg = (err as { message?: string }).message ?? "";
+  const record = err as { code?: string; details?: { code?: string }; message?: string };
+  if (record.code === "ORG_CHART_CONFLICT" || record.details?.code === "ORG_CHART_CONFLICT") return true;
+  const msg = record.message ?? "";
   return msg.includes("ORG_CHART_CONFLICT") || msg.includes("已被更新");
 }
 
@@ -41,30 +39,60 @@ function nextId(prefix: string, existing: Iterable<string>): string {
   return `${prefix}-${i}`;
 }
 
-export function OrgChartEditorSection({
-  active = true, workspaceId, group, statuses, memberAvatars, onDirtyChange, onStatus,
-}: OrgChartEditorSectionProps) {
-  const locale = useUiLocale();
+export interface UseOrgChartDraftParams {
+  enabled: boolean;
+  workspaceId: string;
+  group: Group | null;
+  onStatus?: (text: string, error?: boolean) => void;
+}
+
+export interface OrgChartDraftController {
+  loaded: boolean;
+  loading: boolean;
+  reloading: boolean;
+  loadError: string;
+  draft: OrgChartDocument | null;
+  stale: boolean;
+  warning: string | undefined;
+  conflict: boolean;
+  generating: boolean;
+  pendingReset: boolean;
+  isDirty: boolean;
+  changeToken: number;
+  setConflict: (open: boolean) => void;
+  updateDraft: (fn: (prev: OrgChartDocument) => OrgChartDocument) => void;
+  fetchChart: (opts?: { force?: boolean }) => Promise<void>;
+  applyServer: (res: OrgChartGetResult) => void;
+  resetDraft: () => void;
+  markResetAuto: () => void;
+  cancelResetAuto: () => void;
+  generateDraft: () => Promise<void>;
+  buildUpdatePayload: (forceOverwrite?: boolean) => GroupOrgChartUpdateInput | undefined;
+}
+
+export function useOrgChartDraft({
+  enabled,
+  workspaceId,
+  group,
+  onStatus,
+}: UseOrgChartDraftParams): OrgChartDraftController {
   const bridge = useUiBridge();
   const toast = usePaperToast();
-  const configPanelId = useId();
-  const [configExpanded, setConfigExpanded] = useState(false);
-  const [tab, setTab] = useState<EditorTab>("structure");
   const [loaded, setLoaded] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(enabled);
   const [reloading, setReloading] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const [serverChart, setServerChart] = useState<OrgChartDocument | null>(null);
   const [draft, setDraft] = useState<OrgChartDocument | null>(null);
   const [baselineJson, setBaselineJson] = useState("");
   const [baseUpdatedAt, setBaseUpdatedAt] = useState<string | undefined>(undefined);
   const [stale, setStale] = useState(false);
   const [warning, setWarning] = useState<string | undefined>(undefined);
   const [conflict, setConflict] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
-  const [resetting, setResetting] = useState(false);
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const previewBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [pendingReset, setPendingReset] = useState(false);
+  const [changeToken, setChangeToken] = useState(0);
+
   const loadSeqRef = useRef(0);
   const dirtyRef = useRef(false);
   const loadedRef = useRef(loaded);
@@ -73,77 +101,246 @@ export function OrgChartEditorSection({
   onStatusRef.current = onStatus;
 
   const isDirty = useMemo(
-    () => (loaded && draft ? JSON.stringify(toOrgChartSavePayload(draft)) !== baselineJson : false),
-    [loaded, draft, baselineJson],
+    () =>
+      enabled && loaded && draft
+        ? pendingReset || JSON.stringify(toOrgChartSavePayload(draft)) !== baselineJson
+        : false,
+    [enabled, loaded, draft, pendingReset, baselineJson],
   );
   dirtyRef.current = isDirty;
 
-  useEffect(() => { onDirtyChange(isDirty); }, [isDirty, onDirtyChange]);
-  useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
-
   const applyServer = useCallback((res: OrgChartGetResult) => {
+    setServerChart(res.chart);
     setDraft(res.chart);
     setBaselineJson(JSON.stringify(toOrgChartSavePayload(res.chart)));
     setBaseUpdatedAt(res.chart.updatedAt);
     setStale(res.stale);
     setWarning(res.warning);
     setConflict(false);
+    setPendingReset(false);
     setLoaded(true);
     setLoadError("");
+    setChangeToken((n) => n + 1);
   }, []);
 
-  const fetchChart = useCallback(async (opts?: { force?: boolean }) => {
-    if (!bridge || !workspaceId) return;
-    if (!opts?.force && dirtyRef.current) return;
-    const seq = ++loadSeqRef.current;
-    const isForceReload = Boolean(opts?.force && loadedRef.current);
-    setLoading(true);
-    if (isForceReload) setReloading(true);
-    setLoadError("");
-    try {
-      const res = await bridge.invoke<OrgChartGetResult>("orgChart.get", { workspaceId });
-      if (seq !== loadSeqRef.current || (!opts?.force && dirtyRef.current)) return;
-      applyServer(res);
-    } catch (err) {
-      if (seq === loadSeqRef.current) {
-        const msg = formatVortexError(err);
-        if (loadedRef.current) {
-          toast.push({ tone: "error", text: msg });
-        } else {
-          setLoadError(msg);
+  const fetchChart = useCallback(
+    async (opts?: { force?: boolean }) => {
+      if (!enabled || !bridge || !workspaceId) return;
+      if (!opts?.force && dirtyRef.current) return;
+      const seq = ++loadSeqRef.current;
+      const isForceReload = Boolean(opts?.force && loadedRef.current);
+      setLoading(true);
+      if (isForceReload) setReloading(true);
+      setLoadError("");
+      try {
+        const res = await bridge.invoke<OrgChartGetResult>("orgChart.get", { workspaceId });
+        if (seq !== loadSeqRef.current || (!opts?.force && dirtyRef.current)) return;
+        applyServer(res);
+      } catch (err) {
+        if (seq === loadSeqRef.current) {
+          const msg = formatVortexError(err);
+          if (loadedRef.current) {
+            toast.push({ tone: "error", text: msg });
+          } else {
+            setLoadError(msg);
+          }
+          if (isForceReload) onStatusRef.current?.(msg, true);
         }
-        if (isForceReload) onStatusRef.current(msg, true);
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+          setReloading(false);
+        }
       }
-    } finally {
-      if (seq === loadSeqRef.current) {
-        setLoading(false);
-        setReloading(false);
-      }
-    }
-  }, [bridge, workspaceId, applyServer, toast]);
+    },
+    [enabled, bridge, workspaceId, applyServer, toast],
+  );
 
   useEffect(() => {
+    loadSeqRef.current += 1;
     loadedRef.current = false;
-    setLoaded(false); setDraft(null); setBaselineJson(""); setBaseUpdatedAt(undefined); setConflict(false); setReloading(false); setPreviewOpen(false);
-    void fetchChart({ force: true });
-  }, [workspaceId, fetchChart]);
+    setLoaded(false);
+    setServerChart(null);
+    setDraft(null);
+    setBaselineJson("");
+    setBaseUpdatedAt(undefined);
+    setConflict(false);
+    setPendingReset(false);
+    setReloading(false);
+    if (enabled && workspaceId) {
+      void fetchChart({ force: true });
+    } else {
+      setLoading(false);
+    }
+  }, [enabled, workspaceId, fetchChart]);
 
   useUiEvent<{ workspaceId?: string; orgChartChanged?: boolean; groupChanged?: boolean }>(
     "hikoo.as-ai-has-written.changed",
     (p) => {
-      if (!p || (p.workspaceId && p.workspaceId !== workspaceId)) return;
+      if (!enabled || !p || (p.workspaceId && p.workspaceId !== workspaceId)) return;
       if (p.orgChartChanged || p.groupChanged) void fetchChart();
     },
   );
 
-  // F4: Prune/migrate dirty draft when group membership or disabled flags change.
-  const memberSig = useMemo(() => group.members.map((m) => `${m.id}:${m.disabled === true ? 1 : 0}`).join("|"), [group.members]);
+  // Prune/migrate dirty draft when live group membership or disabled flags change.
+  const memberSig = useMemo(
+    () => (group ? group.members.map((m) => `${m.id}:${m.disabled === true ? 1 : 0}`).join("|") : ""),
+    [group],
+  );
   const prevSigRef = useRef(memberSig);
   useEffect(() => {
     if (prevSigRef.current === memberSig) return;
     prevSigRef.current = memberSig;
-    if (dirtyRef.current) setDraft((prev) => (prev ? pruneOrgChartDraftForGroup(prev, group) : prev));
-  }, [memberSig, group]);
+    if (enabled && group && dirtyRef.current) {
+      setDraft((prev) => (prev ? pruneOrgChartDraftForGroup(prev, group) : prev));
+    }
+  }, [enabled, memberSig, group]);
+
+  const updateDraft = useCallback((fn: (prev: OrgChartDocument) => OrgChartDocument) => {
+    setPendingReset(false);
+    setDraft((prev) => (prev ? fn(prev) : prev));
+    setChangeToken((n) => n + 1);
+  }, []);
+
+  const resetDraft = useCallback(() => {
+    setPendingReset(false);
+    setConflict(false);
+    if (serverChart) {
+      setDraft(serverChart);
+    }
+    setChangeToken((n) => n + 1);
+  }, [serverChart]);
+
+  const markResetAuto = useCallback(() => {
+    setPendingReset(true);
+    setConflict(false);
+    setChangeToken((n) => n + 1);
+  }, []);
+
+  const cancelResetAuto = useCallback(() => {
+    setPendingReset(false);
+    setChangeToken((n) => n + 1);
+  }, []);
+
+  const generateDraft = useCallback(async () => {
+    if (!enabled || !bridge || !workspaceId || generating) return;
+    setGenerating(true);
+    setConflict(false);
+    try {
+      const res = await bridge.invoke<OrgChartGetResult>("orgChart.generate", {
+        workspaceId,
+        draftOnly: true,
+      });
+      setDraft(res.chart);
+      setStale(res.stale);
+      setWarning(res.warning);
+      setPendingReset(false);
+      setChangeToken((n) => n + 1);
+      const msg = t(
+        "written.org.generatedDraft",
+        "已通过 AI 生成组织架构图草稿，请确认后点击页面底部「保存」落盘。",
+      );
+      toast.push({ tone: "ok", text: msg, sound: "knock" });
+      onStatusRef.current?.(msg);
+    } catch (err) {
+      const msg = formatVortexError(err);
+      toast.push({ tone: "error", text: msg });
+      onStatusRef.current?.(msg, true);
+    } finally {
+      setGenerating(false);
+    }
+  }, [enabled, bridge, workspaceId, generating, toast]);
+
+  const buildUpdatePayload = useCallback(
+    (forceOverwrite = false): GroupOrgChartUpdateInput | undefined => {
+      if (!enabled || !loaded || !draft || !isDirty) return undefined;
+      if (pendingReset) return { action: "reset" };
+      return {
+        action: "save",
+        chart: toOrgChartSavePayload(draft),
+        source: draft.source === "ai" ? "ai" : "manual",
+        ...(!forceOverwrite && baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
+      };
+    },
+    [enabled, loaded, draft, isDirty, pendingReset, baseUpdatedAt],
+  );
+
+  return {
+    loaded,
+    loading,
+    reloading,
+    loadError,
+    draft,
+    stale,
+    warning,
+    conflict,
+    generating,
+    pendingReset,
+    isDirty,
+    changeToken,
+    setConflict,
+    updateDraft,
+    fetchChart,
+    applyServer,
+    resetDraft,
+    markResetAuto,
+    cancelResetAuto,
+    generateDraft,
+    buildUpdatePayload,
+  };
+}
+
+export interface OrgChartEditorSectionProps {
+  workspaceId: string;
+  group: Group;
+  controller: OrgChartDraftController;
+  statuses: ReadonlyMap<string, LiveMemberStatus>;
+  memberAvatars?: ReadonlyMap<string, string>;
+  saving?: boolean;
+  onForceOverwriteSave?: () => void | Promise<void>;
+}
+
+type EditorTab = "structure" | "relations";
+
+export function OrgChartEditorSection({
+  workspaceId,
+  group,
+  controller,
+  statuses,
+  memberAvatars,
+  saving = false,
+  onForceOverwriteSave,
+}: OrgChartEditorSectionProps) {
+  const locale = useUiLocale();
+  const configPanelId = useId();
+  const [configExpanded, setConfigExpanded] = useState(false);
+  const [tab, setTab] = useState<EditorTab>("structure");
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const previewBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setPreviewOpen(false);
+  }, [workspaceId]);
+
+  const {
+    loaded,
+    loading,
+    reloading,
+    loadError,
+    draft,
+    stale,
+    warning,
+    conflict,
+    generating,
+    pendingReset,
+    isDirty,
+    setConflict,
+    updateDraft,
+    fetchChart,
+    markResetAuto,
+    cancelResetAuto,
+    generateDraft,
+  } = controller;
 
   const { identities } = useWrittenIdentityContext();
   const activeMembers = useMemo(() => group.members.filter((m) => m.disabled !== true), [group.members]);
@@ -154,59 +351,6 @@ export function OrgChartEditorSection({
   );
   const toneOpts = useMemo(() => orgRoleToneOptions(), [locale]);
   const relationKindOpts = useMemo(() => orgRelationKindOptions(), [locale]);
-
-  const handleSave = async (forceOverwrite = false) => {
-    if (!bridge || !draft || saving) return;
-    setSaving(true); setConflict(false);
-    try {
-      const res = await bridge.invoke<OrgChartGetResult>("orgChart.save", {
-        workspaceId,
-        chart: toOrgChartSavePayload(draft),
-        ...(!forceOverwrite && baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
-      });
-      applyServer(res);
-      onStatus(t("written.org.saved", "组织架构图已独立保存（不影响项目组配置与活会话）。"));
-    } catch (err) {
-      if (isConflictError(err)) {
-        setConflict(true);
-        onStatus(t("written.org.conflictToast", "盘上组织架构图已被更新，已保留本地草稿。"), true);
-      } else {
-        const msg = formatVortexError(err);
-        toast.push({ tone: "error", text: msg });
-        onStatus(msg, true);
-      }
-    } finally { setSaving(false); }
-  };
-
-  const handleGenerate = async () => {
-    if (!bridge || generating) return;
-    setGenerating(true); setConflict(false);
-    try {
-      applyServer(await bridge.invoke<OrgChartGetResult>("orgChart.generate", { workspaceId }));
-      onStatus(t("written.org.generated", "已通过 AI 重新提炼并保存组织架构图。"));
-    } catch (err) {
-      const msg = formatVortexError(err);
-      toast.push({ tone: "error", text: msg });
-      onStatus(msg, true);
-    }
-    finally { setGenerating(false); }
-  };
-
-  const handleReset = async () => {
-    if (!bridge || resetting) return;
-    setResetting(true); setConflict(false);
-    try {
-      applyServer(await bridge.invoke<OrgChartGetResult>("orgChart.reset", { workspaceId }));
-      onStatus(t("written.org.resetDone", "已恢复自动推导的组织架构图。"));
-    } catch (err) {
-      const msg = formatVortexError(err);
-      toast.push({ tone: "error", text: msg });
-      onStatus(msg, true);
-    }
-    finally { setResetting(false); }
-  };
-
-  const updateDraft = (fn: (prev: OrgChartDocument) => OrgChartDocument) => setDraft((p) => (p ? fn(p) : p));
 
   const moveActiveMember = (memberId: string, target: string) => {
     updateDraft((prev) => {
@@ -234,18 +378,13 @@ export function OrgChartEditorSection({
     doc.top.leadId === id ? "__lead__" : doc.top.staffIds.includes(id) ? "__staff__"
       : (doc.squads.find((s) => s.memberIds.includes(id))?.id ?? "");
 
-  const busyAny = saving || generating || resetting || reloading;
+  const busyAny = saving || generating || reloading;
   const countText = standbyMembers.length
     ? t("written.org.countWithStandby", "{active} 在岗 · {standby} 待命", {
         active: activeMembers.length,
         standby: standbyMembers.length,
       })
     : t("written.org.countActive", "{active} 在岗", { active: activeMembers.length });
-  const badge = !loaded
-    ? <SaveBoundaryPill state="locked" label={t("written.org.reading", "读取中")} />
-    : isDirty
-      ? <SaveBoundaryPill state="dirty" />
-      : <SaveBoundaryPill state="active" label={orgSourceLabel(draft?.source ?? "auto")} />;
 
   const placementOpts = useMemo(() => [
     { value: "__lead__", label: t("written.org.placeLead", "顶层 · 统筹") },
@@ -270,9 +409,8 @@ export function OrgChartEditorSection({
         count={countText}
         subtitle={t(
           "written.org.subtitle",
-          "上方实时预览组织架构，需要微调分组、岗位或连线时展开下方配置；独立保存，不影响项目组配置与活会话。",
+          "上方实时预览组织架构，需要微调分组、岗位或连线时展开下方配置；改动与 AI 生成草稿均随页面底部「保存」统一生效。",
         )}
-        badge={badge}
         dirty={isDirty}
         actions={
           <>
@@ -281,7 +419,7 @@ export function OrgChartEditorSection({
               variant="quiet"
               busy={generating}
               disabled={!loaded || busyAny || !activeMembers.length}
-              onClick={() => void handleGenerate()}
+              onClick={() => void generateDraft()}
             >
               <span>{t("written.org.aiGenerate", "AI 生成")}</span>
             </Button>
@@ -293,31 +431,12 @@ export function OrgChartEditorSection({
             >
               <Icon name="maximize" /><span>{t("written.org.fullscreen", "全屏放大")}</span>
             </Button>
-            {loaded && draft && draft.source !== "auto" && (
-              <Button size="small" variant="quiet" busy={resetting} disabled={busyAny} onClick={() => void handleReset()}>
+            {loaded && draft && draft.source !== "auto" && !pendingReset && (
+              <Button size="small" variant="quiet" disabled={busyAny} onClick={markResetAuto}>
                 <span>{t("written.org.resetAuto", "恢复自动")}</span>
               </Button>
             )}
           </>
-        }
-        footHint={
-          !loaded
-            ? t("written.org.footLoading", "首读完成前保持只读，防止覆盖已有架构图。")
-            : stale
-              ? t("written.org.footStale", "检测到成员变动，已自动对齐；可微调后保存。")
-              : t("written.org.footReady", "保存后即时同步到群聊右侧架构树与全屏画布。")
-        }
-        footActions={
-          <div data-org-save-btn="">
-            <CardSaveBar
-              dirty={loaded && isDirty}
-              saving={saving}
-              canSave={loaded && Boolean(draft) && !busyAny}
-              changeToken={draft}
-              onSave={() => handleSave(false)}
-              onReset={() => void fetchChart({ force: true })}
-            />
-          </div>
         }
       >
         {!loaded ? (
@@ -333,6 +452,20 @@ export function OrgChartEditorSection({
           </div>
         ) : draft ? (
           <div className="woc-editor-body" inert={busyAny || undefined} aria-busy={busyAny || undefined}>
+            {pendingReset && (
+              <Notice
+                tone="info"
+                text={t(
+                  "written.org.pendingResetNotice",
+                  "已标记恢复自动推导：点击页面底部「保存」后将清除自定义组织架构并恢复自动推导。",
+                )}
+                actions={
+                  <Button size="small" variant="quiet" onClick={cancelResetAuto}>
+                    {t("written.org.cancelResetAuto", "撤销恢复自动")}
+                  </Button>
+                }
+              />
+            )}
             {warning && <Notice tone="warn" text={warning} />}
 
             {/* Upper half: live embedded canvas sharing the single draft with fullscreen OrgChartModal */}
@@ -751,7 +884,7 @@ export function OrgChartEditorSection({
               variant="primary"
               busy={saving}
               data-org-conflict-overwrite=""
-              onClick={() => void handleSave(true)}
+              onClick={() => void onForceOverwriteSave?.()}
             >
               {t("written.org.conflictOverwrite", "强制覆盖保存")}
             </Button>

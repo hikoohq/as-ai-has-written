@@ -1,5 +1,6 @@
 import { LightDialog } from "@hikoo-core/ai-weaver-ui/react";
-import { GroupEditorForm } from "./GroupEditorForm.js";
+import { GroupEditorForm, type GroupUpdateResult } from "./GroupEditorForm.js";
+import type { GroupOrgChartUpdateInput } from "./OrgChartEditorSection.js";
 import type { PortableGroupSeed } from "./GroupSourceBar.js";
 import type {
   AdapterCapabilitiesMap,
@@ -30,7 +31,11 @@ export interface GroupFormDrawerProps {
   onClose: () => void;
   onRefreshCatalog?: () => Promise<void> | void;
   onSubmitCreate: (payload: Record<string, unknown>) => Promise<string>;
-  onSubmitUpdate: (workspaceId: string, group: Group) => Promise<void>;
+  onSubmitUpdate: (
+    workspaceId: string,
+    group: Group,
+    orgChart?: GroupOrgChartUpdateInput,
+  ) => Promise<GroupUpdateResult | void>;
   onStatus?: (text: string, error?: boolean) => void;
 }
 

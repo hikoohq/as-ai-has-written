@@ -15,7 +15,6 @@ import {
   ListDetailLayout,
   Notice,
   PaperDraftCard,
-  SaveBoundaryPill,
   StatusBadge,
   useCardDensity,
   usePaperToast,
@@ -31,7 +30,11 @@ import {
   type WorkbenchCardProps,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { prefillChatDraft } from "./composer-drafts.js";
-import { GroupEditorForm, type GroupDraftPreview } from "./GroupEditorForm.js";
+import {
+  GroupEditorForm,
+  type GroupDraftPreview,
+  type GroupUpdateResult,
+} from "./GroupEditorForm.js";
 import {
   buildArchiveCompletedPlan,
   buildUndoArchivedCompletedItems,
@@ -43,7 +46,7 @@ import {
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { useHistorianClosePrompt } from "./HistorianPrompt.js";
 import { t } from "./i18n.js";
-import { OrgChartEditorSection } from "./OrgChartEditorSection.js";
+import type { GroupOrgChartUpdateInput } from "./OrgChartEditorSection.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   groupCoSecretaryIds,
@@ -155,20 +158,14 @@ export function GroupsConfigPage({
   const { maybePromptHistorian, historianDialog } = useHistorianClosePrompt(onStatus, onNavigateSection);
 
   const [editorDirty, setEditorDirty] = useState(false);
-  const [orgChartDirty, setOrgChartDirty] = useState(false);
   const [createSubmitting, setCreateSubmitting] = useState(false);
   const loadSeqRef = useRef(0);
   const inFlightWsRef = useRef<string | null>(null);
   const detailDirtyRef = useRef(false);
   const editorDirtyRef = useRef(false);
-  const orgChartDirtyRef = useRef(false);
   const handleEditorDirtyChange = useCallback((dirty: boolean) => {
     editorDirtyRef.current = dirty;
     setEditorDirty(dirty);
-  }, []);
-  const handleOrgChartDirtyChange = useCallback((dirty: boolean) => {
-    orgChartDirtyRef.current = dirty;
-    setOrgChartDirty(dirty);
   }, []);
   const createSubmittingRef = useRef(createSubmitting);
   createSubmittingRef.current = createSubmitting;
@@ -317,13 +314,10 @@ export function GroupsConfigPage({
         });
         return;
       }
-      if (!createOpen && (editorDirtyRef.current || orgChartDirtyRef.current)) {
-        const onlyOrgChart = !editorDirtyRef.current && orgChartDirtyRef.current;
+      if (!createOpen && editorDirtyRef.current) {
         setDiscardConfirm({
-          title: onlyOrgChart ? "放弃未保存的组织架构修改？" : "放弃未保存修改？",
-          text: onlyOrgChart
-            ? "当前组织架构图存在未保存草稿，切换将放弃修改，确定继续吗？"
-            : "当前项目组存在未保存改动，切换将放弃草稿，确定继续吗？",
+          title: "放弃未保存修改？",
+          text: "当前项目组存在未保存改动，切换将放弃草稿，确定继续吗？",
           confirmLabel: "放弃并切换",
           action,
         });
@@ -486,19 +480,19 @@ export function GroupsConfigPage({
     if (selectedWsId) {
       const hit = filteredGroups.find((g) => g.workspaceId === selectedWsId);
       if (hit) return hit;
-      if (editorDirty || orgChartDirty) {
+      if (editorDirty) {
         const dirtyHit = catalog.groups.find((g) => g.workspaceId === selectedWsId);
         if (dirtyHit) return dirtyHit;
       }
     }
     return filteredGroups[0] ?? null;
-  }, [filteredGroups, selectedWsId, editorDirty, orgChartDirty, catalog.groups]);
+  }, [filteredGroups, selectedWsId, editorDirty, catalog.groups]);
 
   const activeWsId = selectedSummary?.workspaceId ?? null;
 
   useEffect(() => {
-    setSelectedWsId((prev) => reconcileLatchedWorkspaceId(prev, activeWsId, editorDirty || orgChartDirty));
-  }, [activeWsId, editorDirty, orgChartDirty]);
+    setSelectedWsId((prev) => reconcileLatchedWorkspaceId(prev, activeWsId, editorDirty));
+  }, [activeWsId, editorDirty]);
 
   useEffect(() => {
     if (!activeWsId) {
@@ -591,14 +585,22 @@ export function GroupsConfigPage({
     }
   };
 
-  const handleUpdateGroup = async (workspaceId: string, group: Group) => {
+  const handleUpdateGroup = async (
+    workspaceId: string,
+    group: Group,
+    orgChart?: GroupOrgChartUpdateInput,
+  ): Promise<GroupUpdateResult> => {
     if (!bridge) throw new Error("暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。");
     const prevLifecycle =
       detail && detail.workspaceId === workspaceId
         ? groupLifecycle(detail.group)
         : groupLifecycle(catalog.groups.find((g) => g.workspaceId === workspaceId));
     const nextLifecycle = groupLifecycle(group);
-    await bridge.invoke("groups.update", { workspaceId, group });
+    const res = await bridge.invoke<GroupUpdateResult>("groups.update", {
+      workspaceId,
+      group,
+      ...(orgChart ? { orgChart } : {}),
+    });
     await Promise.all([onRefreshCatalog(), loadGroupDetail(workspaceId)]);
     onStatus(`已保存项目组「${group.name}」长期配置。`);
     if (prevLifecycle === "active" && (nextLifecycle === "paused" || nextLifecycle === "completed")) {
@@ -632,6 +634,7 @@ export function GroupsConfigPage({
         })
         .catch(() => undefined);
     }
+    return res ?? {};
   };
 
   const openSaveTemplateDrawer = useCallback((item: GroupSummary) => {
@@ -939,12 +942,7 @@ export function GroupsConfigPage({
                     tone="seal"
                   />
                 }
-                title={
-                  <span className="written-bar-title-with-avatar">
-                    <span className="wsc-bar-title">{t("written.groups.new", "新建项目组")}</span>
-                    <SaveBoundaryPill state="pending" />
-                  </span>
-                }
+                title={t("written.groups.new", "新建项目组")}
                 subtitle={t("written.groups.createSubtitle", "配置工作区、成员岗位与协作规矩后创建")}
                 actions={
                   <Button size="small" variant="quiet" disabled={createExiting || createSubmitting} onClick={requestCancelCreate}>
@@ -952,40 +950,39 @@ export function GroupsConfigPage({
                   </Button>
                 }
               />
-              <div className="paper-scroll-body written-config-scroll">
-                <GroupEditorForm
-                  key={`create-${createSessionKey}`}
-                  active
-                  mode="create"
-                  closeOnCreate={false}
-                  initialRootPath={stagedCreatePrefill?.rootPath}
-                  initialPrefillSeq={stagedCreatePrefill?.seq ?? 0}
-                  prefillBanner={
-                    stagedCreatePrefill?.firstTask
-                      ? t(
-                          "written.sec.handoff.createBanner",
-                          "已暂存秘书转出的原任务，完成项目组创建后将自动带入群聊输入框（也可从左侧点选已有项目组）。",
-                        )
-                      : undefined
-                  }
-                  editing={null}
-                  editingGroup={null}
-                  groups={catalog.groups}
-                  workspaces={catalog.workspaces}
-                  identities={catalog.identities}
-                  onRefreshCatalog={onRefreshCatalog}
-                  toolsCatalog={catalog.tools}
-                  adapterCapabilities={catalog.adapterCapabilities}
-                  defaultRules={catalog.defaultRules}
-                  secretaries={secretaries}
-                  onCancel={requestCancelCreate}
-                  onDirtyChange={handleEditorDirtyChange}
-                  onPreviewChange={setCreateDraftPreview}
-                  onSubmitCreate={handleCreateGroup}
-                  onSubmitUpdate={handleUpdateGroup}
-                  onStatus={onStatus}
-                />
-              </div>
+              <GroupEditorForm
+                key={`create-${createSessionKey}`}
+                active
+                mode="create"
+                framedScroll
+                closeOnCreate={false}
+                initialRootPath={stagedCreatePrefill?.rootPath}
+                initialPrefillSeq={stagedCreatePrefill?.seq ?? 0}
+                prefillBanner={
+                  stagedCreatePrefill?.firstTask
+                    ? t(
+                        "written.sec.handoff.createBanner",
+                        "已暂存秘书转出的原任务，完成项目组创建后将自动带入群聊输入框（也可从左侧点选已有项目组）。",
+                      )
+                    : undefined
+                }
+                editing={null}
+                editingGroup={null}
+                groups={catalog.groups}
+                workspaces={catalog.workspaces}
+                identities={catalog.identities}
+                onRefreshCatalog={onRefreshCatalog}
+                toolsCatalog={catalog.tools}
+                adapterCapabilities={catalog.adapterCapabilities}
+                defaultRules={catalog.defaultRules}
+                secretaries={secretaries}
+                onCancel={requestCancelCreate}
+                onDirtyChange={handleEditorDirtyChange}
+                onPreviewChange={setCreateDraftPreview}
+                onSubmitCreate={handleCreateGroup}
+                onSubmitUpdate={handleUpdateGroup}
+                onStatus={onStatus}
+              />
             </div>
           ) : selectedSummary ? (
             <>
@@ -1087,19 +1084,8 @@ export function GroupsConfigPage({
                   justCreated={justCreatedWsId === selectedSummary.workspaceId}
                   editing={selectedSummary}
                   editingGroup={detail.group}
-                  orgChartDirty={orgChartDirty}
-                  orgChartSlot={
-                    <OrgChartEditorSection
-                      key={`org-${selectedSummary.workspaceId}`}
-                      active={active}
-                      workspaceId={selectedSummary.workspaceId}
-                      group={detail.group}
-                      statuses={statuses}
-                      memberAvatars={detailMemberAvatars}
-                      onDirtyChange={handleOrgChartDirtyChange}
-                      onStatus={onStatus}
-                    />
-                  }
+                  enableOrgChart
+                  memberAvatars={detailMemberAvatars}
                   statuses={statuses}
                   groups={catalog.groups}
                   workspaces={catalog.workspaces}

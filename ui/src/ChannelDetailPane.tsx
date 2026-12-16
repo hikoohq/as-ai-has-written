@@ -3,7 +3,6 @@ import {
   ActionMenu,
   AvatarBadge,
   Button,
-  CardSaveBar,
   ConfigSectionCard,
   ConfigSubTabPanel,
   ConfigSubTabs,
@@ -12,16 +11,17 @@ import {
   DetailBar,
   Field,
   Notice,
-  SaveBoundaryPill,
+  PageSaveBar,
   Select,
   StatusBadge,
+  usePageDraftState,
   usePaperToast,
-  useSectionCardState,
   formatVortexError,
   useUiBridge,
   useUiLocale,
   type ActionMenuItem,
   type ConfigSubTabItem,
+  type PageSaveBarDirtySection,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { ChannelAccessSections } from "./ChannelAccessSections.js";
 import {
@@ -86,6 +86,41 @@ export interface ChannelDetailPaneProps {
   onStatus: (text: string, error?: boolean) => void;
 }
 
+interface ChannelPageDraft {
+  label: string;
+  secretaryId: string;
+  egressNodeId: string;
+  enabled: boolean;
+  fields: Record<string, string | boolean>;
+  /** Pending Vault mutations: non-empty string = set/overwrite, null = clear, absent = unchanged. */
+  secrets: Record<string, string | null>;
+}
+
+function normalizeSecretDrafts(
+  secrets: Readonly<Record<string, string | null>>,
+): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (const [key, val] of Object.entries(secrets)) {
+    if (val === null) {
+      out[key] = null;
+    } else if (val.trim().length > 0) {
+      out[key] = val.trim();
+    }
+  }
+  return out;
+}
+
+function equalChannelDraft(a: ChannelPageDraft, b: ChannelPageDraft): boolean {
+  return (
+    a.label === b.label &&
+    a.secretaryId === b.secretaryId &&
+    a.egressNodeId === b.egressNodeId &&
+    a.enabled === b.enabled &&
+    deepEqualSlice(a.fields, b.fields) &&
+    deepEqualSlice(normalizeSecretDrafts(a.secrets), normalizeSecretDrafts(b.secrets))
+  );
+}
+
 export function ChannelDetailPane({
   account,
   networkRouting,
@@ -106,7 +141,6 @@ export function ChannelDetailPane({
   const stateMeta = channelStateMeta(account.state, account.authFlow);
 
   const [subTab, setSubTab] = useState<"connection" | "secrets" | "params">("connection");
-  const serverLabel = account.label ?? "";
   const serverFields = useMemo(() => {
     const next: Record<string, string | boolean> = {};
     for (const f of account.fields) {
@@ -115,17 +149,30 @@ export function ChannelDetailPane({
     }
     return next;
   }, [account.fields]);
-  const labelCard = useSectionCardState(serverLabel, { entityKey: accountKey });
-  const fieldsCard = useSectionCardState(serverFields, { entityKey: accountKey });
-  const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
+  const serverDraft = useMemo<ChannelPageDraft>(
+    () => ({
+      label: account.label ?? "",
+      secretaryId: account.secretaryId ?? "",
+      egressNodeId: account.egressNodeId ?? "",
+      enabled: account.enabled,
+      fields: serverFields,
+      secrets: {},
+    }),
+    [account.label, account.secretaryId, account.egressNodeId, account.enabled, serverFields],
+  );
+  const pageDraft = usePageDraftState<ChannelPageDraft>(serverDraft, {
+    entityKey: accountKey,
+    isEqual: equalChannelDraft,
+  });
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, string>>({});
   const [revealingKey, setRevealingKey] = useState<string | null>(null);
   const revealEpochRef = useRef(0);
-  const [savingFields, setSavingFields] = useState(false);
+  const [savingPage, setSavingPage] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [phoneNumber, setPhoneNumber] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [pendingRebindSecId, setPendingRebindSecId] = useState<string | null>(null);
+  const [confirmRebindSave, setConfirmRebindSave] = useState(false);
   const toast = usePaperToast();
   const pushActionNotice = (notice: ChannelActionNoticeInput | null) => {
     if (!notice || !notice.text) return;
@@ -164,10 +211,10 @@ export function ChannelDetailPane({
     setSubTab("connection");
     setRevealedSecrets({});
     setRevealingKey(null);
-    setSecretDrafts({});
+    setSaveError("");
     setPhoneNumber("");
     setConfirmDelete(false);
-    setPendingRebindSecId(null);
+    setConfirmRebindSave(false);
   }, [accountKey]);
 
   useEffect(() => {
@@ -227,14 +274,14 @@ export function ChannelDetailPane({
   }, [locale, networkRouting, account.egressNodeId]);
 
   const egressHint = useMemo(() => {
-    if (account.egressNodeId) {
+    if (pageDraft.draft.egressNodeId) {
       return t(
         "written.channels.egressPinnedHint",
         "已为该账号固定出站节点；清空或切回「跟随出口路由规则」后将按「万径通 → 网络代理」顺序自动裁决。",
       );
     }
     return describeChannelMatchedEgress(pluginId, networkRouting, account.fields);
-  }, [locale, account.egressNodeId, account.fields, pluginId, networkRouting]);
+  }, [locale, pageDraft.draft.egressNodeId, account.fields, pluginId, networkRouting]);
 
   const secretFields = useMemo(
     () => account.fields.filter((f): f is Extract<ChannelConfigField, { kind: "secret" }> => f.kind === "secret"),
@@ -309,104 +356,148 @@ export function ChannelDetailPane({
     }
   };
 
-  const handleToggleEnabled = async () => {
-    if (!bridge || busyAction) return;
-    if (account.enabled) {
-      linkingRef.current = { accountKey, active: false, wasDisabled: false };
-    }
-    setBusyAction("toggle");
-    try {
-      await bridge.invoke("channels.save", { pluginId, accountId, enabled: !account.enabled });
-      await onRefresh();
-      onStatus(`${displayTitle} 已${account.enabled ? "停用" : "启用"}。`);
-    } catch (err) {
-      const msg = formatVortexError(err);
-      pushActionNotice({ tone: "error", text: msg });
-      onStatus(msg, true);
-    } finally {
-      setBusyAction(null);
-    }
+  const setSecretInput = (key: string, value: string) => {
+    setSaveError("");
+    pageDraft.setDraft((prev) => {
+      const nextSecrets = { ...prev.secrets };
+      if (value.length === 0) {
+        delete nextSecrets[key];
+      } else {
+        nextSecrets[key] = value;
+      }
+      return { ...prev, secrets: nextSecrets };
+    });
   };
 
-  const handleChangeEgressNode = async (nextNodeId: string) => {
-    const current = account.egressNodeId ?? "";
-    if (!bridge || busyAction || nextNodeId === current) return;
-    setBusyAction("egress");
-    try {
-      await bridge.invoke("channels.save", {
-        pluginId,
-        accountId,
-        egressNodeId: nextNodeId || null,
-      });
-      await onRefresh();
-      const targetLabel = egressNodeOptions.find((o) => o.value === nextNodeId)?.label ?? nextNodeId;
-      const msg = nextNodeId
-        ? `已将「${displayTitle}」出口节点设为「${targetLabel}」。`
-        : `已将「${displayTitle}」切回跟随出口路由规则。`;
-      pushActionNotice({ tone: "ok", text: msg });
-      onStatus(msg);
-    } catch (err) {
-      const msg = formatVortexError(err);
-      pushActionNotice({ tone: "error", text: msg });
-      onStatus(msg, true);
-    } finally {
-      setBusyAction(null);
-    }
+  const toggleClearSecret = (key: string) => {
+    setSaveError("");
+    pageDraft.setDraft((prev) => {
+      const nextSecrets = { ...prev.secrets };
+      if (nextSecrets[key] === null) {
+        delete nextSecrets[key];
+      } else {
+        nextSecrets[key] = null;
+      }
+      return { ...prev, secrets: nextSecrets };
+    });
   };
 
-  const handleSaveLabel = async () => {
-    if (!bridge || busyAction) return;
-    const submitted = labelCard.draft.trim();
+  const labelDirty = pageDraft.draft.label !== pageDraft.baseline.label;
+  const secretaryDirty = pageDraft.draft.secretaryId !== pageDraft.baseline.secretaryId;
+  const egressDirty = pageDraft.draft.egressNodeId !== pageDraft.baseline.egressNodeId;
+  const enabledDirty = pageDraft.draft.enabled !== pageDraft.baseline.enabled;
+  const connectionDirty = labelDirty || secretaryDirty || egressDirty || enabledDirty;
+  const normalizedSecrets = useMemo(
+    () => normalizeSecretDrafts(pageDraft.draft.secrets),
+    [pageDraft.draft.secrets],
+  );
+  const secretsDirty = Object.keys(normalizedSecrets).length > 0;
+  const fieldsDirty = useMemo(
+    () => !deepEqualSlice(pageDraft.draft.fields, pageDraft.baseline.fields),
+    [pageDraft.draft.fields, pageDraft.baseline.fields],
+  );
+
+  const performSavePage = async () => {
+    if (!bridge || savingPage) return;
     const submittedKey = accountKey;
-    setBusyAction("label");
+    const submitted = pageDraft.draft;
+    const submittedLabel = submitted.label.trim();
+    const submittedSecrets = normalizeSecretDrafts(submitted.secrets);
+
+    const payloadFields: Record<string, unknown> = {};
+    const savedFields: Record<string, string | boolean> = { ...submitted.fields };
+    if (fieldsDirty && hasEditableRegular) {
+      for (const f of regularFields) {
+        if (f.readOnly) continue;
+        const val = submitted.fields[f.key];
+        if (f.kind === "number") {
+          const text = String(val ?? "").trim();
+          if (text !== "") {
+            const num = Number(text);
+            if (!Number.isFinite(num)) {
+              const msg = t("written.channels.invalidNumber", "参数「{label}」请输入有效数字。", { label: f.label });
+              setSaveError(msg);
+              onStatus(msg, true);
+              return;
+            }
+            payloadFields[f.key] = num;
+            savedFields[f.key] = String(num);
+          }
+        } else {
+          payloadFields[f.key] = val;
+        }
+      }
+    }
+
+    const payload: Record<string, unknown> = { pluginId, accountId };
+    if (submitted.label !== pageDraft.baseline.label) payload.label = submittedLabel;
+    if (submitted.secretaryId !== pageDraft.baseline.secretaryId) payload.secretaryId = submitted.secretaryId || null;
+    if (submitted.egressNodeId !== pageDraft.baseline.egressNodeId) payload.egressNodeId = submitted.egressNodeId || null;
+    if (submitted.enabled !== pageDraft.baseline.enabled) {
+      payload.enabled = submitted.enabled;
+      if (!submitted.enabled) {
+        linkingRef.current = { accountKey, active: false, wasDisabled: false };
+      }
+    }
+    if (fieldsDirty && hasEditableRegular) payload.fields = payloadFields;
+    if (Object.keys(submittedSecrets).length > 0) payload.secrets = submittedSecrets;
+
+    setSavingPage(true);
+    setSaveError("");
     try {
-      await bridge.invoke("channels.save", { pluginId, accountId, label: submitted });
-      labelCard.setDraft((cur) => (cur.trim() === submitted ? submitted : cur));
-      labelCard.commit(submitted, submittedKey);
+      if (Object.keys(submittedSecrets).length > 0) {
+        revealEpochRef.current += 1;
+        setRevealingKey(null);
+      }
+      await bridge.invoke("channels.save", payload);
+      setConfirmRebindSave(false);
+      if (Object.keys(submittedSecrets).length > 0) {
+        revealEpochRef.current += 1;
+        setRevealingKey(null);
+        setRevealedSecrets((prev) => {
+          const next = { ...prev };
+          for (const key of Object.keys(submittedSecrets)) delete next[key];
+          return next;
+        });
+      }
+      const committedSnapshot: ChannelPageDraft = {
+        label: submittedLabel,
+        secretaryId: submitted.secretaryId,
+        egressNodeId: submitted.egressNodeId,
+        enabled: submitted.enabled,
+        fields: savedFields,
+        secrets: {},
+      };
+      pageDraft.setDraft((cur) => (equalChannelDraft(cur, submitted) ? committedSnapshot : cur));
+      pageDraft.commit(committedSnapshot, submittedKey);
       await onRefresh();
-      pushActionNotice({ tone: "ok", text: "账号备注名已保存。" });
-      onStatus(`${platformName} 账号备注名已更新。`);
+      pushActionNotice({ tone: "ok", text: t("written.channels.savedAll", "渠道账号配置已保存。") });
+      onStatus(`${displayTitle}：${t("written.channels.savedAll", "渠道账号配置已保存。")}`);
     } catch (err) {
       const msg = formatVortexError(err);
+      setSaveError(msg);
       pushActionNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
-      setBusyAction(null);
+      setSavingPage(false);
     }
   };
 
-  const handleSelectSecretary = (nextSecId: string) => {
-    const currentId = account.secretaryId ?? "";
-    if (nextSecId === currentId || busyAction) return;
-    if (currentId && nextSecId) {
-      setPendingRebindSecId(nextSecId);
+  const handleSavePage = async () => {
+    if (!bridge || savingPage) return;
+    const prevSecId = account.secretaryId ?? "";
+    const nextSecId = pageDraft.draft.secretaryId;
+    if (prevSecId && nextSecId && prevSecId !== nextSecId) {
+      setConfirmRebindSave(true);
       return;
     }
-    void handleBindSecretary(nextSecId);
+    await performSavePage();
   };
 
-  const handleBindSecretary = async (nextSecId: string) => {
-    if (!bridge || busyAction) return;
-    setBusyAction("bind-secretary");
-    try {
-      await bridge.invoke("channels.account.bindSecretary", {
-        pluginId,
-        accountId,
-        secretaryId: nextSecId || null,
-      });
-      setPendingRebindSecId(null);
-      await onRefresh();
-      const targetName = nextSecId ? (secretaries.find((s) => s.id === nextSecId)?.name ?? nextSecId) : "";
-      const msg = nextSecId ? `已将「${displayTitle}」专属绑定至秘书「${targetName}」。` : `已解除「${displayTitle}」的秘书绑定。`;
-      pushActionNotice({ tone: "ok", text: msg });
-      onStatus(msg);
-    } catch (err) {
-      const msg = formatVortexError(err);
-      pushActionNotice({ tone: "error", text: msg });
-      onStatus(msg, true);
-    } finally {
-      setBusyAction(null);
-    }
+  const handleResetPage = () => {
+    setSaveError("");
+    setConfirmRebindSave(false);
+    pageDraft.reset();
   };
 
   const handleDeleteAccount = async () => {
@@ -427,101 +518,6 @@ export function ChannelDetailPane({
     }
   };
 
-  const handleSaveRegularFields = async () => {
-    if (!bridge || savingFields) return;
-    const submittedSnapshot = { ...fieldsCard.draft };
-    const submittedKey = accountKey;
-    setSavingFields(true);
-    try {
-      const payloadFields: Record<string, unknown> = {};
-      const savedSnapshot: Record<string, string | boolean> = { ...submittedSnapshot };
-      for (const f of regularFields) {
-        if (f.readOnly) continue;
-        const val = submittedSnapshot[f.key];
-        if (f.kind === "number") {
-          const text = String(val ?? "").trim();
-          if (text !== "") {
-            const num = Number(text);
-            payloadFields[f.key] = num;
-            if (Number.isFinite(num)) savedSnapshot[f.key] = String(num);
-          }
-        } else {
-          payloadFields[f.key] = val;
-        }
-      }
-      await bridge.invoke("channels.save", { pluginId, accountId, fields: payloadFields });
-      fieldsCard.setDraft((cur) => (deepEqualSlice(cur, submittedSnapshot) ? savedSnapshot : cur));
-      fieldsCard.commit(savedSnapshot, submittedKey);
-      await onRefresh();
-      pushActionNotice({ tone: "ok", text: "账号参数已保存。" });
-      onStatus(`${displayTitle} 参数已保存。`);
-    } catch (err) {
-      const msg = formatVortexError(err);
-      pushActionNotice({ tone: "error", text: msg });
-      onStatus(msg, true);
-    } finally {
-      setSavingFields(false);
-    }
-  };
-
-  const handleSaveSecret = async (key: string) => {
-    if (!bridge || busyAction) return;
-    const raw = (secretDrafts[key] ?? "").trim();
-    if (!raw) {
-      pushActionNotice({ tone: "warn", text: "请先输入新的凭据值。" });
-      return;
-    }
-    setBusyAction(`secret:${key}`);
-    try {
-      revealEpochRef.current += 1;
-      setRevealingKey(null);
-      await bridge.invoke("channels.save", { pluginId, accountId, secrets: { [key]: raw } });
-      revealEpochRef.current += 1;
-      setRevealingKey(null);
-      setSecretDrafts((prev) => ({ ...prev, [key]: "" }));
-      setRevealedSecrets((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-      await onRefresh();
-      pushActionNotice({ tone: "ok", text: `凭据已加密写入本地 Vault（账号 ${accountId} 独立隔离）。` });
-      onStatus(`${displayTitle} 凭据已保存至 Vault。`);
-    } catch (err) {
-      const msg = formatVortexError(err);
-      pushActionNotice({ tone: "error", text: msg });
-      onStatus(msg, true);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleClearSecret = async (key: string) => {
-    if (!bridge || busyAction) return;
-    setBusyAction(`clear:${key}`);
-    try {
-      revealEpochRef.current += 1;
-      setRevealingKey(null);
-      await bridge.invoke("channels.save", { pluginId, accountId, secrets: { [key]: null } });
-      revealEpochRef.current += 1;
-      setRevealingKey(null);
-      setRevealedSecrets((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-      await onRefresh();
-      pushActionNotice({ tone: "info", text: "已从本地 Vault 清除该账号的对应凭据。" });
-      onStatus(`已清除 ${displayTitle} 凭据。`);
-    } catch (err) {
-      const msg = formatVortexError(err);
-      pushActionNotice({ tone: "error", text: msg });
-      onStatus(msg, true);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   const handleToggleReveal = async (key: string) => {
     if (key in revealedSecrets) {
       revealEpochRef.current += 1;
@@ -533,7 +529,7 @@ export function ChannelDetailPane({
       });
       return;
     }
-    if (!bridge || !active || revealingKey || busyAction === `secret:${key}` || busyAction === `clear:${key}`) return;
+    if (!bridge || !active || revealingKey || savingPage) return;
     const epoch = revealEpochRef.current;
     setRevealingKey(key);
     try {
@@ -653,33 +649,52 @@ export function ChannelDetailPane({
     authBannerVisible: effectiveSubTab === "connection" && hasAuthFlowSection,
   });
 
-  const hasSecretDraft = Object.values(secretDrafts).some((v) => v.trim().length > 0);
-  const dirtyLabels = useMemo(() => {
-    const labels: string[] = [];
-    if (labelCard.dirty) labels.push(t("written.channels.tab.connection", "归属与连接"));
-    if (hasSecretDraft) labels.push(t("written.channels.tab.secrets", "加密凭据"));
-    if (fieldsCard.dirty) labels.push(t("written.channels.tab.params", "参数配置"));
-    return labels;
-  }, [locale, labelCard.dirty, hasSecretDraft, fieldsCard.dirty]);
+  const dirtySections = useMemo<PageSaveBarDirtySection[]>(() => {
+    const out: PageSaveBarDirtySection[] = [];
+    if (connectionDirty) {
+      out.push({
+        id: "connection",
+        label: t("written.channels.tab.connection", "归属与连接"),
+        onJump: () => setSubTab("connection"),
+      });
+    }
+    if (secretsDirty && secretFields.length > 0) {
+      out.push({
+        id: "secrets",
+        label: t("written.channels.tab.secrets", "加密凭据"),
+        onJump: () => setSubTab("secrets"),
+      });
+    }
+    if (fieldsDirty && regularFields.length > 0) {
+      out.push({
+        id: "params",
+        label: t("written.channels.tab.params", "参数配置"),
+        onJump: () => setSubTab("params"),
+      });
+    }
+    return out;
+  }, [locale, connectionDirty, secretsDirty, secretFields.length, fieldsDirty, regularFields.length]);
+
+  const dirtyLabels = useMemo(() => dirtySections.map((s) => s.label), [dirtySections]);
 
   useEffect(() => {
-    onDirtyChange?.(dirtyLabels.length > 0, dirtyLabels);
-  }, [dirtyLabels, onDirtyChange]);
+    onDirtyChange?.(pageDraft.dirty, dirtyLabels);
+  }, [pageDraft.dirty, dirtyLabels, onDirtyChange]);
 
   useEffect(() => () => onDirtyChange?.(false, []), [onDirtyChange]);
 
   const subTabItems: ConfigSubTabItem<"connection" | "secrets" | "params">[] = [
-    { id: "connection", label: t("written.channels.tab.connection", "归属与连接"), dirty: labelCard.dirty },
+    { id: "connection", label: t("written.channels.tab.connection", "归属与连接"), dirty: connectionDirty },
     {
       id: "secrets",
       label: t("written.channels.tab.secrets", "加密凭据"),
-      dirty: hasSecretDraft,
+      dirty: secretsDirty,
       hidden: secretFields.length === 0,
     },
     {
       id: "params",
       label: t("written.channels.tab.params", "参数配置"),
-      dirty: fieldsCard.dirty,
+      dirty: fieldsDirty,
       hidden: regularFields.length === 0,
     },
   ];
@@ -726,20 +741,10 @@ export function ChannelDetailPane({
         title={displayTitle}
         subtitle={`${accountId}${account.accountLabel ? ` · ${account.accountLabel}` : ""}`}
         actions={
-          <>
-            <Button
-              size="small"
-              variant={account.enabled ? "quiet" : "primary"}
-              busy={busyAction === "toggle"}
-              onClick={() => void handleToggleEnabled()}
-            >
-              {account.enabled ? t("written.action.disable", "停用") : t("written.action.enable", "启用")}
-            </Button>
-            <ActionMenu
-              ariaLabel={t("written.channels.moreActions", "更多渠道操作")}
-              items={channelMoreItems}
-            />
-          </>
+          <ActionMenu
+            ariaLabel={t("written.channels.moreActions", "更多渠道操作")}
+            items={channelMoreItems}
+          />
         }
         meta={<StatusBadge tone={stateMeta.tone}>{stateMeta.label}</StatusBadge>}
       />
@@ -777,25 +782,20 @@ export function ChannelDetailPane({
           <ConfigSubTabPanel id="connection" activeValue={effectiveSubTab} idPrefix="wch" keepMounted>
             <ConfigSectionCard
               title={t("written.channels.secOwner.title", "账号归属、出口与专属秘书")}
-              dirty={labelCard.dirty}
-              badge={<SaveBoundaryPill state={labelCard.dirty ? "dirty" : "active"} />}
-              subtitle={t("written.channels.secOwner.sub", "严格 N:1 归属（1 账号 ≤ 1 秘书）；切换秘书或出口节点立即生效，账号显示名独立保存。")}
-              footHint={
-                labelCard.dirty
-                  ? t("written.pill.unsavedChanges", "有未保存改动")
-                  : t("written.channels.secOwner.sub", "严格 N:1 归属（1 账号 ≤ 1 秘书）；切换秘书或出口节点立即生效，账号显示名独立保存。")
-              }
-              footActions={
-                <CardSaveBar
-                  dirty={labelCard.dirty}
-                  saving={busyAction === "label"}
-                  saveLabel={t("written.channels.saveLabel", "保存名称")}
-                  changeToken={labelCard.changeToken}
-                  onSave={handleSaveLabel}
-                  onReset={labelCard.reset}
-                />
-              }
+              dirty={connectionDirty}
+              subtitle={t("written.channels.secOwner.sub", "严格 N:1 归属（1 账号 ≤ 1 秘书）；修改启停状态、归属秘书、名称或出口节点后随底部保存统一生效。")}
             >
+              <label className="written-checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={pageDraft.draft.enabled}
+                  onChange={(e) => {
+                    setSaveError("");
+                    pageDraft.patchDraft({ enabled: e.target.checked });
+                  }}
+                />
+                <span>{t("written.channels.field.enabled", "启用此渠道账号")}</span>
+              </label>
               <div className="sp-form-row">
                 <Field
                   label={t("written.channels.field.secretary", "归属秘书（独占防串线）")}
@@ -803,9 +803,11 @@ export function ChannelDetailPane({
                 >
                   <Select
                     options={secretaryOptions}
-                    value={account.secretaryId ?? ""}
-                    disabled={busyAction === "bind-secretary"}
-                    onChange={handleSelectSecretary}
+                    value={pageDraft.draft.secretaryId}
+                    onChange={(nextSecId) => {
+                      setSaveError("");
+                      pageDraft.patchDraft({ secretaryId: nextSecId });
+                    }}
                   />
                 </Field>
                 <Field
@@ -817,18 +819,23 @@ export function ChannelDetailPane({
                 >
                   <input
                     className="sp-input"
-                    value={labelCard.draft}
+                    value={pageDraft.draft.label}
                     placeholder={t("written.channels.field.labelPh", "例如：研发主号 / 个人分身")}
-                    onChange={(e) => labelCard.setDraft(e.target.value)}
+                    onChange={(e) => {
+                      setSaveError("");
+                      pageDraft.patchDraft({ label: e.target.value });
+                    }}
                   />
                 </Field>
               </div>
               <Field label={t("written.channels.field.egress", "出口节点（网络代理）")} hint={egressHint} className="written-half-field">
                 <Select
                   options={egressNodeOptions}
-                  value={account.egressNodeId ?? ""}
-                  disabled={busyAction === "egress"}
-                  onChange={(val) => void handleChangeEgressNode(val)}
+                  value={pageDraft.draft.egressNodeId}
+                  onChange={(val) => {
+                    setSaveError("");
+                    pageDraft.patchDraft({ egressNodeId: val });
+                  }}
                 />
               </Field>
             </ConfigSectionCard>
@@ -836,7 +843,6 @@ export function ChannelDetailPane({
             {hasAuthFlowSection && (
               <ConfigSectionCard
                 title={t("written.channels.secAuth.title", "扫码与设备关联")}
-                badge={<SaveBoundaryPill state="instant" />}
                 subtitle={t("written.channels.secAuth.sub", "按需刷新二维码或配对码完成设备关联，所有登录操作即时同步。")}
               >
                 <div className="written-channel-auth-box">
@@ -935,20 +941,17 @@ export function ChannelDetailPane({
               <ConfigSectionCard
                 title={`${t("written.channels.secVault.title", "加密凭据")} · ${accountId}`}
                 count={secretFields.length}
-                dirty={hasSecretDraft}
-                badge={
-                  hasSecretDraft ? (
-                    <SaveBoundaryPill state="dirty" />
-                  ) : (
-                    <SaveBoundaryPill state="locked" label={t("written.pill.vaultIsolated", "独立加密落盘 Vault")} />
-                  )
-                }
-                subtitle={t("written.channels.secVault.sub", "明文凭据仅加密写入本机 Vault，各账号物理隔离，点击对应「保存凭据」即刻生效。")}
+                dirty={secretsDirty}
+                subtitle={t("written.channels.secVault.sub", "明文凭据仅加密写入本机 Vault（各账号物理隔离），新增、覆盖或标记清除均随页面底部「保存」一次落盘。")}
               >
                 <div className="written-secret-list">
                   {secretFields.map((field) => {
                     const revealed = revealedSecrets[field.key];
                     const isRevealed = revealed !== undefined;
+                    const draftSecret = pageDraft.draft.secrets[field.key];
+                    const markedClear = draftSecret === null;
+                    const inputVal = typeof draftSecret === "string" ? draftSecret : "";
+                    const hasNewInput = inputVal.trim().length > 0;
                     return (
                       <div key={field.key} className="written-secret-row">
                         <div className="written-secret-head">
@@ -956,10 +959,16 @@ export function ChannelDetailPane({
                             {field.label}
                             {field.required && <span aria-hidden="true"> *</span>}
                           </span>
-                          <StatusBadge tone={field.configured ? "ok" : "idle"}>
-                            {field.configured
-                              ? t("written.channels.vaultStored", "已存入 Vault")
-                              : t("written.channels.vaultMissing", "未配置")}
+                          <StatusBadge
+                            tone={markedClear ? "waiting" : hasNewInput ? "working" : field.configured ? "ok" : "idle"}
+                          >
+                            {markedClear
+                              ? t("written.channels.vaultPendingClear", "待清除")
+                              : hasNewInput
+                                ? t("written.channels.vaultPendingWrite", "待写入 Vault")
+                                : field.configured
+                                  ? t("written.channels.vaultStored", "已存入 Vault")
+                                  : t("written.channels.vaultMissing", "未配置")}
                           </StatusBadge>
                         </div>
                         {field.description && <p className="written-field-hint">{field.description}</p>}
@@ -973,7 +982,7 @@ export function ChannelDetailPane({
                               size="small"
                               variant="quiet"
                               busy={revealingKey === field.key}
-                              disabled={busyAction === `secret:${field.key}` || busyAction === `clear:${field.key}`}
+                              disabled={savingPage}
                               onClick={() => void handleToggleReveal(field.key)}
                             >
                               <Icon name={isRevealed ? "eye-off" : "eye"} />
@@ -990,11 +999,13 @@ export function ChannelDetailPane({
                             )}
                             <Button
                               size="small"
-                              variant="danger"
-                              busy={busyAction === `clear:${field.key}`}
-                              onClick={() => void handleClearSecret(field.key)}
+                              variant={markedClear ? "quiet" : "danger"}
+                              disabled={savingPage}
+                              onClick={() => toggleClearSecret(field.key)}
                             >
-                              {t("written.action.clear", "清除")}
+                              {markedClear
+                                ? t("written.channels.vaultUndoClear", "撤销清除")
+                                : t("written.action.clear", "清除")}
                             </Button>
                           </div>
                         )}
@@ -1003,23 +1014,17 @@ export function ChannelDetailPane({
                           <input
                             type="password"
                             className="sp-input sp-input--mono"
-                            value={secretDrafts[field.key] ?? ""}
+                            value={inputVal}
                             placeholder={
-                              field.configured
-                                ? t("written.channels.vaultOverwritePh", "输入新值覆盖该账号 Vault 凭据…")
-                                : (field.placeholder ?? field.label)
+                              markedClear
+                                ? t("written.channels.vaultMarkedClearPh", "已标记清除（点击底部保存生效，或输入新值覆盖）…")
+                                : field.configured
+                                  ? t("written.channels.vaultOverwritePh", "输入新值覆盖该账号 Vault 凭据…")
+                                  : (field.placeholder ?? field.label)
                             }
                             autoComplete="off"
-                            onChange={(e) => setSecretDrafts((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                            onChange={(e) => setSecretInput(field.key, e.target.value)}
                           />
-                          <Button
-                            size="small"
-                            variant="primary"
-                            busy={busyAction === `secret:${field.key}`}
-                            onClick={() => void handleSaveSecret(field.key)}
-                          >
-                            {t("written.channels.vaultSave", "保存凭据")}
-                          </Button>
                         </div>
                       </div>
                     );
@@ -1033,31 +1038,11 @@ export function ChannelDetailPane({
             <ConfigSubTabPanel id="params" activeValue={effectiveSubTab} idPrefix="wch" keepMounted>
               <ConfigSectionCard
                 title={t("written.channels.secParams.title", "账号参数配置")}
-                dirty={fieldsCard.dirty}
-                badge={<SaveBoundaryPill state={fieldsCard.dirty ? "dirty" : "active"} />}
-                subtitle={t("written.channels.secParams.sub", "调整平台连接参数后点击底部「保存账号参数」生效。")}
-                footHint={
-                  hasEditableRegular
-                    ? fieldsCard.dirty
-                      ? t("written.channels.paramsDirty", "账号参数有未保存改动，点击保存后写入配置。")
-                      : t("written.channels.paramsClean", "当前账号参数已保存。")
-                    : undefined
-                }
-                footActions={
-                  hasEditableRegular ? (
-                    <CardSaveBar
-                      dirty={fieldsCard.dirty}
-                      saving={savingFields}
-                      saveLabel={t("written.channels.saveParams", "保存账号参数")}
-                      changeToken={fieldsCard.changeToken}
-                      onSave={handleSaveRegularFields}
-                      onReset={fieldsCard.reset}
-                    />
-                  ) : undefined
-                }
+                dirty={fieldsDirty}
+                subtitle={t("written.channels.secParams.sub", "调整平台连接参数后随页面底部「保存」统一生效。")}
               >
                 {regularFields.map((field) => {
-                  const val = fieldsCard.draft[field.key];
+                  const val = pageDraft.draft.fields[field.key];
                   if (field.readOnly) {
                     const textVal = String(val ?? "");
                     return (
@@ -1077,7 +1062,13 @@ export function ChannelDetailPane({
                         <input
                           type="checkbox"
                           checked={Boolean(val)}
-                          onChange={(e) => fieldsCard.patchDraft({ [field.key]: e.target.checked })}
+                          onChange={(e) => {
+                            setSaveError("");
+                            pageDraft.setDraft((prev) => ({
+                              ...prev,
+                              fields: { ...prev.fields, [field.key]: e.target.checked },
+                            }));
+                          }}
                         />
                         <span>{field.label}</span>
                       </label>
@@ -1089,7 +1080,13 @@ export function ChannelDetailPane({
                         <Select
                           options={field.options}
                           value={String(val ?? "")}
-                          onChange={(next) => fieldsCard.patchDraft({ [field.key]: next })}
+                          onChange={(next) => {
+                            setSaveError("");
+                            pageDraft.setDraft((prev) => ({
+                              ...prev,
+                              fields: { ...prev.fields, [field.key]: next },
+                            }));
+                          }}
                         />
                       </Field>
                     );
@@ -1101,7 +1098,13 @@ export function ChannelDetailPane({
                         className="sp-input sp-input--mono"
                         value={String(val ?? "")}
                         placeholder={field.placeholder}
-                        onChange={(e) => fieldsCard.patchDraft({ [field.key]: e.target.value })}
+                        onChange={(e) => {
+                          setSaveError("");
+                          pageDraft.setDraft((prev) => ({
+                            ...prev,
+                            fields: { ...prev.fields, [field.key]: e.target.value },
+                          }));
+                        }}
                       />
                     </Field>
                   );
@@ -1112,21 +1115,31 @@ export function ChannelDetailPane({
         </div>
       </div>
 
+      <PageSaveBar
+        dirty={pageDraft.dirty}
+        saving={savingPage}
+        dirtySections={dirtySections}
+        errorText={saveError || undefined}
+        changeToken={pageDraft.changeToken}
+        onSave={handleSavePage}
+        onReset={handleResetPage}
+      />
+
       <ConfirmDialog
-        open={pendingRebindSecId !== null}
+        open={confirmRebindSave}
         title="确认改绑外部渠道账号？"
         text={
-          pendingRebindSecId
-            ? `账号「${displayTitle}」当前已专属绑定给秘书「${boundSecretaryName ?? account.secretaryId}」。确认改绑给「${secretaries.find((s) => s.id === pendingRebindSecId)?.name ?? pendingRebindSecId}」后，该账号将从原秘书解绑，后续外部消息统一路由至新秘书。`
+          confirmRebindSave
+            ? `账号「${displayTitle}」当前已专属绑定给秘书「${boundSecretaryName ?? account.secretaryId}」。确认改绑给「${secretaries.find((s) => s.id === pageDraft.draft.secretaryId)?.name ?? pageDraft.draft.secretaryId}」后，该账号将从原秘书解绑，后续外部消息统一路由至新秘书。`
             : ""
         }
-        confirmLabel="确认改绑"
-        busy={busyAction === "bind-secretary"}
+        confirmLabel="确认改绑并保存"
+        busy={savingPage}
         onCancel={() => {
-          if (busyAction !== "bind-secretary") setPendingRebindSecId(null);
+          if (!savingPage) setConfirmRebindSave(false);
         }}
         onConfirm={() => {
-          if (pendingRebindSecId) void handleBindSecretary(pendingRebindSecId);
+          void performSavePage();
         }}
       />
 

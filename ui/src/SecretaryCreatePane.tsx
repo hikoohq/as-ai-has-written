@@ -2,14 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AvatarBadge,
   Button,
-  CardSaveBar,
   ConfigSectionCard,
   CreateGuideBanner,
   DetailBar,
   Field,
   LockedPreviewGrid,
+  PageSaveBar,
   ResourceIdField,
-  SaveBoundaryPill,
   focusFormField,
   usePaperToast,
   useUiBridge,
@@ -270,7 +269,9 @@ export function SecretaryCreatePane({
   const [fallbackMode, setFallbackMode] = useState<GroupFallbackMode>(DEFAULT_FALLBACK_MODE);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [submitAttempted, setSubmitAttempted] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const fail = (msg: string, focusTarget?: string | HTMLElement | null, openAdv = false) => {
+    setSaveError(msg);
     toast.push({ tone: "error", text: msg });
     if (openAdv) setAdvancedOpen(true);
     if (focusTarget) {
@@ -459,6 +460,7 @@ export function SecretaryCreatePane({
       parsedFallback.config.mode !== DEFAULT_FALLBACK_MODE ||
       parsedFallback.config.maxWaitHours !== DEFAULT_FALLBACK_MAX_WAIT_HOURS;
     setSaving(true);
+    setSaveError("");
     try {
       const sourceRect = basicCardRef.current?.getBoundingClientRect() ?? null;
       await onCreate(
@@ -557,12 +559,7 @@ export function SecretaryCreatePane({
             tone="gold"
           />
         }
-        title={
-          <span className="written-bar-title-with-avatar">
-            <span className="wsc-bar-title">{t("written.sec.createTitle", "新建秘书")}</span>
-            <SaveBoundaryPill state="pending" />
-          </span>
-        }
+        title={t("written.sec.createTitle", "新建秘书")}
         subtitle={
           matchedIdentity
             ? t("written.sec.createSubtitleBound", "绑定身份：{name}", { name: matchedIdentity.name })
@@ -577,27 +574,12 @@ export function SecretaryCreatePane({
 
       <div className="paper-scroll-body written-config-scroll">
         <div className="sp-form">
-          <form className="sp-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
-            <div ref={basicCardRef} data-wsc-create-basic="">
-              <ConfigSectionCard
-                title={t("written.sec.cardBasic.title", "基础信息与权限")}
-                tone="highlight"
-                badge={<SaveBoundaryPill state="pending" label={t("written.pill.step1", "基础必填")} />}
-                ariaLabel={t("written.sec.createBasicAria", "新建秘书基础信息")}
-                footHint={t("written.sec.createFootHint", "创建后将自动定位到新秘书并解锁扩展配置。")}
-                footActions={
-                  <CardSaveBar
-                    mode="create"
-                    dirty
-                    saving={saving}
-                    canSave={!((busyAny && !saving) || exiting || pendingOnboardingResolve)}
-                    saveLabel={t("written.sec.createSubmit", "保存并创建")}
-                    cancelLabel={t("written.action.cancel", "取消")}
-                    onSave={() => handleSubmit()}
-                    onCancel={onCancel}
-                  />
-                }
-              >
+          <div ref={basicCardRef} data-wsc-create-basic="">
+            <ConfigSectionCard
+              title={t("written.sec.cardBasic.title", "基础信息与权限")}
+              tone="highlight"
+              ariaLabel={t("written.sec.createBasicAria", "新建秘书基础信息")}
+            >
                 <CreateGuideBanner>
                   {willBeChief
                     ? t(
@@ -818,7 +800,6 @@ export function SecretaryCreatePane({
                 </AdvancedConfigDisclosure>
               </ConfigSectionCard>
             </div>
-          </form>
 
           <div data-wsc-locked-preview="">
             <LockedPreviewGrid
@@ -829,6 +810,19 @@ export function SecretaryCreatePane({
           </div>
         </div>
       </div>
+
+      <PageSaveBar
+        mode="create"
+        dirty={dirty}
+        saving={saving}
+        canSave={!((busyAny && !saving) || exiting || pendingOnboardingResolve)}
+        statusText={t("written.sec.createFootHint", "创建后将自动定位到新秘书并解锁扩展配置。")}
+        errorText={saveError || undefined}
+        saveLabel={t("written.sec.createSubmit", "保存并创建")}
+        cancelLabel={t("written.action.cancel", "取消")}
+        onSave={() => handleSubmit()}
+        onCancel={onCancel}
+      />
     </div>
   );
 }

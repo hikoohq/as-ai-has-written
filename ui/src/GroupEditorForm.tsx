@@ -3,23 +3,22 @@ import { isValidHikooId } from "@hikoo-core/ai-law-contracts";
 import {
   AiContextIndicator,
   Button,
-  CardSaveBar,
   ConfigSectionCard,
   ConfigSubTabPanel,
   ConfigSubTabs,
   deepEqualSlice,
   Field,
   focusFormField,
-  mergeCardPatch,
   Notice,
-  SaveBoundaryPill,
+  PageSaveBar,
   Select,
+  usePageDraftState,
   usePaperToast,
-  useSectionCardState,
   useUiBridge,
   useUiLocale,
   validateHikooIdInput,
   type ConfigSubTabItem,
+  type PageSaveBarDirtySection,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
   readRecentWorkspaceIds,
@@ -39,7 +38,13 @@ function normalizePathForMatch(raw: string): string {
   return trimmed.replace(/[/\\]+$/g, "");
 }
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
-import { reconcileSavedDraft } from "./system-notice-pref.js";
+import {
+  isOrgChartConflictError,
+  OrgChartEditorSection,
+  useOrgChartDraft,
+  type GroupOrgChartUpdateInput,
+} from "./OrgChartEditorSection.js";
+import type { OrgChartGetResult } from "./org-chart-types.js";
 import {
   decodeIdentityRef,
   encodeIdentityRef,
@@ -90,6 +95,11 @@ import {
 } from "./types.js";
 
 const OFFICIAL_LEAD_SKILL_ID = "hikoo-group-lead";
+const EMPTY_STATUS_MAP: ReadonlyMap<string, MemberStatusItem> = new Map();
+
+export interface GroupUpdateResult {
+  orgChart?: OrgChartGetResult;
+}
 
 function pickDefaultAvailableWorkspace(list: readonly WorkspaceItem[]): string {
   const active = list.filter((w) => !w.archived);
@@ -101,7 +111,6 @@ function pickDefaultAvailableWorkspace(list: readonly WorkspaceItem[]): string {
 }
 
 type GroupSubTab = "basic" | "members" | "collab" | "org";
-type GroupCardKey = "basic" | "members" | "collab";
 
 interface GroupBasicSlice {
   groupName: string;
@@ -171,10 +180,24 @@ function stripLaneKeys(list: readonly IdleWatchLaneDraft[]): IdleWatchLane[] {
   return list.map(({ id, name, memberIds }) => ({ id, name, memberIds: [...memberIds] }));
 }
 
+interface GroupPageDraft {
+  basic: GroupBasicSlice;
+  members: MemberDraft[];
+  collab: GroupCollabSlice;
+}
+
 function equalCollabSlice(a: GroupCollabSlice, b: GroupCollabSlice): boolean {
   const { idleLanes: lanesA, ...restA } = a;
   const { idleLanes: lanesB, ...restB } = b;
   return deepEqualSlice(restA, restB) && deepEqualSlice(stripLaneKeys(lanesA), stripLaneKeys(lanesB));
+}
+
+function equalGroupDraft(a: GroupPageDraft, b: GroupPageDraft): boolean {
+  return (
+    deepEqualSlice(a.basic, b.basic) &&
+    equalMemberDrafts(a.members, b.members) &&
+    equalCollabSlice(a.collab, b.collab)
+  );
 }
 
 function groupToBasicSlice(g: Group | null, fallbackLead = "lead"): GroupBasicSlice {
@@ -268,8 +291,9 @@ export interface GroupEditorFormProps {
   initialFocusSeq?: number;
   justCreated?: boolean;
   headerNotice?: ReactNode;
-  orgChartDirty?: boolean;
-  orgChartSlot?: ReactNode;
+  /** When true in edit mode, mounts the Org Chart sub-tab unified with the bottom PageSaveBar. */
+  enableOrgChart?: boolean;
+  memberAvatars?: ReadonlyMap<string, string>;
   statuses?: ReadonlyMap<string, MemberStatusItem>;
   groups: GroupSummary[];
   workspaces: WorkspaceItem[];
@@ -284,7 +308,11 @@ export interface GroupEditorFormProps {
   onOpenWorkspace?: (workspaceId: string) => void;
   onRefreshCatalog?: () => Promise<void> | void;
   onSubmitCreate: (payload: Record<string, unknown>) => Promise<string>;
-  onSubmitUpdate: (workspaceId: string, group: Group) => Promise<void>;
+  onSubmitUpdate: (
+    workspaceId: string,
+    group: Group,
+    orgChart?: GroupOrgChartUpdateInput,
+  ) => Promise<GroupUpdateResult | void>;
   onStatus?: (text: string, error?: boolean) => void;
 }
 
@@ -305,8 +333,8 @@ export function GroupEditorForm({
   initialFocusSeq = 0,
   justCreated = false,
   headerNotice,
-  orgChartDirty = false,
-  orgChartSlot,
+  enableOrgChart = false,
+  memberAvatars,
   statuses,
   groups,
   workspaces,
@@ -466,9 +494,19 @@ export function GroupEditorForm({
     return groupToCollabSlice(null, defaultRules);
   }, [mode, editingGroup, initialSeed, defaultRules]);
 
-  const basicCard = useSectionCardState(serverBasic, { entityKey });
-  const membersCard = useSectionCardState(serverMembers, { entityKey, isEqual: equalMemberDrafts });
-  const collabCard = useSectionCardState(serverCollab, { entityKey, isEqual: equalCollabSlice });
+  const serverDraft = useMemo<GroupPageDraft>(
+    () => ({
+      basic: serverBasic,
+      members: serverMembers,
+      collab: serverCollab,
+    }),
+    [serverBasic, serverMembers, serverCollab],
+  );
+
+  const pageDraft = usePageDraftState<GroupPageDraft>(serverDraft, {
+    entityKey,
+    isEqual: equalGroupDraft,
+  });
 
   // Create-mode workspace selection state
   const initWsChoice = initialSeed ? "" : pickDefaultAvailableWorkspace(availableWorkspaces);
@@ -480,9 +518,13 @@ export function GroupEditorForm({
   const [subTab, setSubTab] = useState<GroupSubTab>("basic");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
-  const [savingCard, setSavingCard] = useState<GroupCardKey | "create" | null>(null);
-  const savingCardRef = useRef<GroupCardKey | "create" | null>(null);
-  const setSaving = (next: GroupCardKey | "create" | null) => { savingCardRef.current = next; setSavingCard(next); };
+  const [saving, setSavingState] = useState(false);
+  const savingRef = useRef(false);
+  const setSaving = (next: boolean) => {
+    savingRef.current = next;
+    setSavingState(next);
+  };
+  const [saveError, setSaveError] = useState("");
   const toast = usePaperToast();
   const [basicSubmitAttempted, setBasicSubmitAttempted] = useState(false);
   const [collabSubmitAttempted, setCollabSubmitAttempted] = useState(false);
@@ -492,40 +534,92 @@ export function GroupEditorForm({
     seq: number;
     focusId?: string;
   } | null>(null);
-  const reportCardError = useCallback((_key: GroupCardKey | "create", text: string, fieldId?: string) => {
-    if (!text) return;
-    const needsAdvanced = Boolean(
-      isCreate &&
-        fieldId &&
-        (fieldId === "grp-lifecycle" ||
-          fieldId === "grp-secretary" ||
-          fieldId === "grp-lead-full-control" ||
-          fieldId === "grp-lead-dispatch-only" ||
-          fieldId === "grp-session-rotate-mb" ||
-          fieldId === "grp-rules" ||
-          fieldId.startsWith("grp-idle") ||
-          fieldId.startsWith("grp-lane") ||
-          fieldId.startsWith("grp-patrol") ||
-          fieldId.startsWith("grp-fallback")),
-    );
-    if (needsAdvanced) setAdvancedOpen(true);
-    toast.push({ tone: "error", text });
-    if (fieldId) {
-      if (needsAdvanced || !focusFormField(fieldId)) {
-        window.setTimeout(() => focusFormField(fieldId), 0);
-      }
-    }
-  }, [isCreate, toast]);
-  const genRef = useRef(0);
 
-  const clearCardNotice = useCallback((_card: GroupCardKey) => {}, []);
+  const clearSaveError = useCallback(() => setSaveError(""), []);
+  const patchBasic = useCallback(
+    (patch: Partial<GroupBasicSlice>) => {
+      setSaveError("");
+      pageDraft.setDraft((prev) => ({ ...prev, basic: { ...prev.basic, ...patch } }));
+    },
+    [pageDraft],
+  );
+  const setBasicDraft = useCallback(
+    (updater: GroupBasicSlice | ((prev: GroupBasicSlice) => GroupBasicSlice)) => {
+      setSaveError("");
+      pageDraft.setDraft((prev) => ({
+        ...prev,
+        basic: typeof updater === "function" ? updater(prev.basic) : updater,
+      }));
+    },
+    [pageDraft],
+  );
+  const setMembersDraft = useCallback(
+    (updater: MemberDraft[] | ((prev: MemberDraft[]) => MemberDraft[])) => {
+      setSaveError("");
+      pageDraft.setDraft((prev) => ({
+        ...prev,
+        members: typeof updater === "function" ? updater(prev.members) : updater,
+      }));
+    },
+    [pageDraft],
+  );
+  const patchCollab = useCallback(
+    (patch: Partial<GroupCollabSlice>) => {
+      setSaveError("");
+      pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, ...patch } }));
+    },
+    [pageDraft],
+  );
+  const setCollabDraft = useCallback(
+    (updater: GroupCollabSlice | ((prev: GroupCollabSlice) => GroupCollabSlice)) => {
+      setSaveError("");
+      pageDraft.setDraft((prev) => ({
+        ...prev,
+        collab: typeof updater === "function" ? updater(prev.collab) : updater,
+      }));
+    },
+    [pageDraft],
+  );
+
+  const reportSaveError = useCallback(
+    (text: string, opts?: { fieldId?: string; tab?: GroupSubTab }) => {
+      if (!text) return;
+      setSaveError(text);
+      const fieldId = opts?.fieldId;
+      const needsAdvanced = Boolean(
+        isCreate &&
+          fieldId &&
+          (fieldId === "grp-lifecycle" ||
+            fieldId === "grp-secretary" ||
+            fieldId === "grp-lead-full-control" ||
+            fieldId === "grp-lead-dispatch-only" ||
+            fieldId === "grp-session-rotate-mb" ||
+            fieldId === "grp-rules" ||
+            fieldId.startsWith("grp-idle") ||
+            fieldId.startsWith("grp-lane") ||
+            fieldId.startsWith("grp-patrol") ||
+            fieldId.startsWith("grp-fallback")),
+      );
+      if (needsAdvanced) setAdvancedOpen(true);
+      if (!isCreate && opts?.tab) setSubTab(opts.tab);
+      toast.push({ tone: "error", text });
+      if (fieldId) {
+        if (needsAdvanced || !focusFormField(fieldId)) {
+          window.setTimeout(() => focusFormField(fieldId), 0);
+        }
+      }
+    },
+    [isCreate, toast],
+  );
+  const genRef = useRef(0);
 
   useEffect(() => {
     genRef.current += 1;
     setSubTab("basic");
     setAdvancedOpen(false);
     setAvatarBusy(false);
-    setSaving(null);
+    setSaving(false);
+    setSaveError("");
     setBasicSubmitAttempted(false);
     setCollabSubmitAttempted(false);
     setMemberModalRequest(null);
@@ -550,8 +644,8 @@ export function GroupEditorForm({
     if (matchedWs) {
       setWorkspaceChoice(matchedWs.id);
       setPrefillCreateRoot("");
-      if (!basicCard.draft.groupName.trim()) {
-        basicCard.patchDraft({ groupName: matchedWs.name });
+      if (!pageDraft.draft.basic.groupName.trim()) {
+        patchBasic({ groupName: matchedWs.name });
       }
       return;
     }
@@ -559,8 +653,8 @@ export function GroupEditorForm({
     setWorkspaceChoice("");
     setPrefillCreateRoot(rawRoot);
     setOpenCreateSeq((prev) => prev + 1);
-    if (seg && !basicCard.draft.groupName.trim()) {
-      basicCard.patchDraft({ groupName: seg });
+    if (seg && !pageDraft.draft.basic.groupName.trim()) {
+      patchBasic({ groupName: seg });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isCreate, initialPrefillSeq, initialRootPath, availableWorkspaces]);
@@ -579,60 +673,120 @@ export function GroupEditorForm({
     const initWs = pickDefaultAvailableWorkspace(availableWorkspaces);
     setWorkspaceChoice(initWs);
     setPrefillCreateRoot("");
-    basicCard.setDraft(groupToBasicSlice(null));
-    membersCard.setDraft(makeBlankLeadMembers());
-    collabCard.setDraft(groupToCollabSlice(null, defaultRules));
+    setSaveError("");
+    pageDraft.setDraft({
+      basic: groupToBasicSlice(null),
+      members: makeBlankLeadMembers(),
+      collab: groupToCollabSlice(null, defaultRules),
+    });
     setBasicSubmitAttempted(false);
     setCollabSubmitAttempted(false);
-  }, [availableWorkspaces, basicCard, collabCard, defaultRules, makeBlankLeadMembers, membersCard]);
+  }, [availableWorkspaces, defaultRules, makeBlankLeadMembers, pageDraft]);
 
   const applySeed = useCallback(
     (seed: PortableGroupSeed) => {
       setWorkspaceChoice("");
       setPrefillCreateRoot("");
-      basicCard.setDraft({
-        groupName: seed.name,
-        avatar: seed.avatar ?? "",
-        leadMemberId: seed.leadMemberId,
-        lifecycle: "active",
-        secretaryId: "",
-        coSecretaryIds: [],
-        leadFullControl: true,
-        leadDispatchOnly: seed.leadDispatchOnly === true,
-        allowNonLeadSecretaryContact: groupAllowsNonLeadSecretaryContact(seed),
-      });
-      membersCard.setDraft(
-        seed.members.length > 0
-          ? seed.members.map((m) => makeMemberDraft(m, "", identities))
-          : makeBlankLeadMembers(),
-      );
+      setSaveError("");
       const seedFb = resolveFallbackDraftValues(seed.fallback);
-      collabCard.setDraft({
-        sharedTools: seed.sharedTools ? seed.sharedTools.map((item) => ({ ...item })) : [],
-        idleEnabled: seed.idleWatch?.enabled !== false,
-        idleMode: seed.idleWatch?.mode === "lanes" ? "lanes" : "team",
-        idleMinutes: String(seed.idleWatch?.leadMinutes ?? 2),
-        escalateMinutes: String(seed.idleWatch?.escalateMinutes ?? 10),
-        laneRepeatMinutes:
-          seed.idleWatch?.laneRepeatMinutes !== undefined ? String(seed.idleWatch.laneRepeatMinutes) : "",
-        idleLanes: (seed.idleWatch?.lanes ?? []).map((lane) => makeLaneDraft(lane)),
-        patrolEnabled: seed.patrol?.enabled === true,
-        patrolInterval: String(seed.patrol?.intervalMinutes ?? 2),
-        patrolMemberId: seed.patrol?.memberId ?? "",
-        sessionRotationMb: "20",
-        fallbackMaxWaitHours: seedFb.maxWaitHours,
-        fallbackMode: seedFb.mode,
-        rules: seed.rules ?? "",
+      pageDraft.setDraft({
+        basic: {
+          groupName: seed.name,
+          avatar: seed.avatar ?? "",
+          leadMemberId: seed.leadMemberId,
+          lifecycle: "active",
+          secretaryId: "",
+          coSecretaryIds: [],
+          leadFullControl: true,
+          leadDispatchOnly: seed.leadDispatchOnly === true,
+          allowNonLeadSecretaryContact: groupAllowsNonLeadSecretaryContact(seed),
+        },
+        members:
+          seed.members.length > 0
+            ? seed.members.map((m) => makeMemberDraft(m, "", identities))
+            : makeBlankLeadMembers(),
+        collab: {
+          sharedTools: seed.sharedTools ? seed.sharedTools.map((item) => ({ ...item })) : [],
+          idleEnabled: seed.idleWatch?.enabled !== false,
+          idleMode: seed.idleWatch?.mode === "lanes" ? "lanes" : "team",
+          idleMinutes: String(seed.idleWatch?.leadMinutes ?? 2),
+          escalateMinutes: String(seed.idleWatch?.escalateMinutes ?? 10),
+          laneRepeatMinutes:
+            seed.idleWatch?.laneRepeatMinutes !== undefined ? String(seed.idleWatch.laneRepeatMinutes) : "",
+          idleLanes: (seed.idleWatch?.lanes ?? []).map((lane) => makeLaneDraft(lane)),
+          patrolEnabled: seed.patrol?.enabled === true,
+          patrolInterval: String(seed.patrol?.intervalMinutes ?? 2),
+          patrolMemberId: seed.patrol?.memberId ?? "",
+          sessionRotationMb: "20",
+          fallbackMaxWaitHours: seedFb.maxWaitHours,
+          fallbackMode: seedFb.mode,
+          rules: seed.rules ?? "",
+        },
       });
       setBasicSubmitAttempted(false);
       setCollabSubmitAttempted(false);
     },
-    [basicCard, collabCard, identities, makeBlankLeadMembers, membersCard],
+    [identities, makeBlankLeadMembers, pageDraft],
   );
 
-  const wsDirty = isCreate && workspaceChoice !== createWsBaselineRef.current.workspaceChoice;
+  // Live preview group for OrgChartEditorSection so adding/disabling members in Tab 2
+  // immediately propagates to Tab 4 before the single unified groups.update save.
+  const liveGroupForOrgChart = useMemo<Group | null>(() => {
+    if (isCreate || !editingGroup) return null;
+    const seen = new Set<string>();
+    const draftMembers: GroupMember[] = [];
+    for (const m of pageDraft.draft.members) {
+      const mId = m.id.trim();
+      if (!mId || seen.has(mId)) continue;
+      seen.add(mId);
+      const decoded = decodeIdentityRef(m.identityRef);
+      const matchedIdentity = identityByValue.get(m.identityRef);
+      const resolvedNames = resolveMemberNamesForSave(m, matchedIdentity?.name);
+      draftMembers.push({
+        id: mId,
+        name: resolvedNames.name || mId,
+        ...(resolvedNames.overrideName ? { overrideName: resolvedNames.overrideName } : {}),
+        ...(m.overrideAvatar?.trim() ? { overrideAvatar: m.overrideAvatar.trim() } : {}),
+        role: m.role.trim(),
+        ...decoded,
+        ...(m.disabled ? { disabled: true } : {}),
+      });
+    }
+    const membersToUse = draftMembers.length > 0 ? draftMembers : editingGroup.members;
+    const activeIds = membersToUse.filter((m) => !m.disabled).map((m) => m.id);
+    const leadId = activeIds.includes(pageDraft.draft.basic.leadMemberId)
+      ? pageDraft.draft.basic.leadMemberId
+      : (activeIds[0] ?? editingGroup.leadMemberId);
+    return {
+      ...editingGroup,
+      name: pageDraft.draft.basic.groupName.trim() || editingGroup.name,
+      leadMemberId: leadId,
+      members: membersToUse,
+    };
+  }, [isCreate, editingGroup, pageDraft.draft.members, pageDraft.draft.basic.groupName, pageDraft.draft.basic.leadMemberId, identityByValue]);
 
-  const anyDirty = Boolean(active && entityKey && (wsDirty || basicCard.dirty || membersCard.dirty || collabCard.dirty));
+  const showOrgChartTab = Boolean(!isCreate && enableOrgChart && editing && liveGroupForOrgChart);
+  const orgChartCtrl = useOrgChartDraft({
+    enabled: showOrgChartTab,
+    workspaceId: editing?.workspaceId ?? "",
+    group: liveGroupForOrgChart,
+    onStatus,
+  });
+
+  const basicDirty = useMemo(
+    () => !deepEqualSlice(pageDraft.draft.basic, pageDraft.baseline.basic),
+    [pageDraft.draft.basic, pageDraft.baseline.basic],
+  );
+  const membersDirty = useMemo(
+    () => !equalMemberDrafts(pageDraft.draft.members, pageDraft.baseline.members),
+    [pageDraft.draft.members, pageDraft.baseline.members],
+  );
+  const collabDirty = useMemo(
+    () => !equalCollabSlice(pageDraft.draft.collab, pageDraft.baseline.collab),
+    [pageDraft.draft.collab, pageDraft.baseline.collab],
+  );
+  const wsDirty = isCreate && workspaceChoice !== createWsBaselineRef.current.workspaceChoice;
+  const anyDirty = Boolean(active && entityKey && (wsDirty || pageDraft.dirty || orgChartCtrl.isDirty));
 
   useEffect(() => {
     onDirtyChange?.(anyDirty);
@@ -641,17 +795,15 @@ export function GroupEditorForm({
   useEffect(() => {
     if (!active || !isCreate || !onPreviewChange) return;
     onPreviewChange({
-      name: basicCard.draft.groupName.trim() || "新建项目组",
-      avatar: basicCard.draft.avatar.trim() || undefined,
-      memberCount: membersCard.draft.length,
+      name: pageDraft.draft.basic.groupName.trim() || "新建项目组",
+      avatar: pageDraft.draft.basic.avatar.trim() || undefined,
+      memberCount: pageDraft.draft.members.length,
     });
-  }, [active, isCreate, basicCard.draft.groupName, basicCard.draft.avatar, membersCard.draft.length, onPreviewChange]);
+  }, [active, isCreate, pageDraft.draft.basic.groupName, pageDraft.draft.basic.avatar, pageDraft.draft.members.length, onPreviewChange]);
 
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
-  // In edit mode, Card 1 (basic) and Card 3 (collab) read saved members (baseline) so saving Card 1/3
-  // never references unsaved member drafts from Card 2. In create mode, all cards read live draft.
-  const referenceMembers = isCreate ? membersCard.draft : membersCard.baseline;
+  const referenceMembers = pageDraft.draft.members;
 
   const availableWorkspaceOptions = useMemo<WorkspaceOption[]>(
     () => availableWorkspaces.map(toWorkspaceSelectOption),
@@ -677,13 +829,13 @@ export function GroupEditorForm({
       });
       setLocalCreatedWorkspaces((prev) => [created, ...prev.filter((w) => w.id !== created.id)]);
       setWorkspaceChoice(created.id);
-      if (!basicCard.draft.groupName.trim()) {
-        basicCard.patchDraft({ groupName: created.name });
+      if (!pageDraft.draft.basic.groupName.trim()) {
+        patchBasic({ groupName: created.name });
       }
       void Promise.resolve(onRefreshCatalog?.()).catch(() => undefined);
       return toWorkspaceSelectOption(created);
     },
-    [basicCard, bridge, onRefreshCatalog],
+    [bridge, onRefreshCatalog, pageDraft.draft.basic.groupName, patchBasic],
   );
 
   const handleUnarchiveWorkspace = useCallback(
@@ -697,7 +849,7 @@ export function GroupEditorForm({
   );
 
   const secretaryOptions = useMemo(() => {
-    const curSec = basicCard.draft.secretaryId;
+    const curSec = pageDraft.draft.basic.secretaryId;
     const secDesc = (s: (typeof secretaries)[number]) => {
       const refKey = s.identity ? `identity:${s.identity}` : s.harness ? `harness:${s.harness}` : "";
       const idObj = refKey ? identityByValue.get(refKey) : undefined;
@@ -719,7 +871,7 @@ export function GroupEditorForm({
       opts.push({ value: curSec, label: "原绑定秘书（已不存在，请重新选择）" });
     }
     return opts;
-  }, [secretaries, basicCard.draft.secretaryId, identityByValue]);
+  }, [secretaries, pageDraft.draft.basic.secretaryId, identityByValue]);
 
   const enabledMemberOptions = useMemo(
     () =>
@@ -734,19 +886,15 @@ export function GroupEditorForm({
   const isSingleEnabled = enabledMemberOptions.length === 1;
   const effectiveLeadId = isSingleEnabled
     ? enabledMemberOptions[0].value
-    : enabledMemberOptions.some((o) => o.value === basicCard.draft.leadMemberId)
-      ? basicCard.draft.leadMemberId
+    : enabledMemberOptions.some((o) => o.value === pageDraft.draft.basic.leadMemberId)
+      ? pageDraft.draft.basic.leadMemberId
       : (enabledMemberOptions[0]?.value ?? "");
-
-  // In edit mode, the persisted lead ID (from latestServerGroup) governs Member Card conflict display.
-  const activeSavedLeadId = isCreate ? effectiveLeadId : (editingGroup?.leadMemberId ?? effectiveLeadId);
 
   const handleLeadChange = (nextLeadId: string) => {
     const prevLeadId = effectiveLeadId;
-    clearCardNotice("basic");
-    basicCard.patchDraft({ leadMemberId: nextLeadId });
+    patchBasic({ leadMemberId: nextLeadId });
     if (!isCreate || initialSeed || !nextLeadId || nextLeadId === prevLeadId) return;
-    membersCard.setDraft((prev) => {
+    setMembersDraft((prev) => {
       const prevLead = prev.find((m) => m.id.trim() === prevLeadId);
       const nextLead = prev.find((m) => m.id.trim() === nextLeadId);
       if (!prevLead || !nextLead) return prev;
@@ -769,7 +917,7 @@ export function GroupEditorForm({
 
   const patrolTargetOptions = useMemo(() => {
     const options = [{ value: "", label: "跟随现任负责人（默认）" }, ...enabledMemberOptions];
-    const pmId = collabCard.draft.patrolMemberId;
+    const pmId = pageDraft.draft.collab.patrolMemberId;
     const assigned = pmId && referenceMembers.find((m) => m.disabled && m.id.trim() === pmId);
     if (assigned) {
       const assignedLabel = memberDraftDisplayName(assigned, identityByValue, pmId);
@@ -779,19 +927,19 @@ export function GroupEditorForm({
       });
     }
     return options;
-  }, [enabledMemberOptions, referenceMembers, collabCard.draft.patrolMemberId, identityByValue]);
+  }, [enabledMemberOptions, referenceMembers, pageDraft.draft.collab.patrolMemberId, identityByValue]);
 
   const patrolTargetNotice = useMemo(() => {
-    if (isCreate || !collabCard.draft.patrolEnabled || enabledMemberOptions.length <= 1 || !statuses) return null;
-    const pmId = collabCard.draft.patrolMemberId;
-    const targetId = pmId && enabledMemberOptions.some((o) => o.value === pmId) ? pmId : activeSavedLeadId;
+    if (isCreate || !pageDraft.draft.collab.patrolEnabled || enabledMemberOptions.length <= 1 || !statuses) return null;
+    const pmId = pageDraft.draft.collab.patrolMemberId;
+    const targetId = pmId && enabledMemberOptions.some((o) => o.value === pmId) ? pmId : effectiveLeadId;
     const state = statuses.get(targetId)?.status.state;
     if (state === "stopped") return "持续巡检已开启 · 目标未启动（不会自动冷启动，请先启动该成员会话）";
     if (state === "error" || state === "exited" || state === "unknown") {
       return "持续巡检已开启 · 目标异常（请检查或重启该成员会话）";
     }
     return null;
-  }, [isCreate, collabCard.draft.patrolEnabled, collabCard.draft.patrolMemberId, enabledMemberOptions, statuses, activeSavedLeadId]);
+  }, [isCreate, pageDraft.draft.collab.patrolEnabled, pageDraft.draft.collab.patrolMemberId, enabledMemberOptions, statuses, effectiveLeadId]);
 
   const idleWatchMembers = useMemo<IdleWatchMemberItem[]>(
     () =>
@@ -804,10 +952,10 @@ export function GroupEditorForm({
             label: memberDraftDisplayName(m, identityByValue, memberId),
             role: m.role.trim() || undefined,
             disabled: m.disabled === true,
-            isLead: memberId === activeSavedLeadId,
+            isLead: memberId === effectiveLeadId,
           };
         }),
-    [referenceMembers, identityByValue, activeSavedLeadId],
+    [referenceMembers, identityByValue, effectiveLeadId],
   );
 
   const computeUnsupportedSkillGuard = useCallback(
@@ -872,13 +1020,13 @@ export function GroupEditorForm({
   );
 
   const membersSkillGuard = useMemo(
-    () => computeUnsupportedSkillGuard(membersCard.draft, isCreate ? collabCard.draft.sharedTools : collabCard.baseline.sharedTools),
-    [computeUnsupportedSkillGuard, membersCard.draft, isCreate, collabCard.draft.sharedTools, collabCard.baseline.sharedTools],
+    () => computeUnsupportedSkillGuard(pageDraft.draft.members, pageDraft.draft.collab.sharedTools),
+    [computeUnsupportedSkillGuard, pageDraft.draft.members, pageDraft.draft.collab.sharedTools],
   );
 
   const collabSkillGuard = useMemo(
-    () => (isCreate ? null : computeUnsupportedSkillGuard(membersCard.baseline, collabCard.draft.sharedTools)),
-    [computeUnsupportedSkillGuard, isCreate, membersCard.baseline, collabCard.draft.sharedTools],
+    () => (isCreate ? null : computeUnsupportedSkillGuard(pageDraft.draft.members, pageDraft.draft.collab.sharedTools)),
+    [computeUnsupportedSkillGuard, isCreate, pageDraft.draft.members, pageDraft.draft.collab.sharedTools],
   );
 
   useEffect(() => {
@@ -888,10 +1036,9 @@ export function GroupEditorForm({
   }, [isCreate, collabSkillGuard, membersSkillGuard]);
 
   const handleQuickRemoveMemberSkills = () => {
-    if (!membersSkillGuard || savingCard || savingCardRef.current) return;
+    if (!membersSkillGuard || saving || savingRef.current) return;
     if (membersSkillGuard.removableKeys.size > 0) {
-      clearCardNotice("members");
-      membersCard.setDraft((prev) =>
+      setMembersDraft((prev) =>
         prev.map((m) =>
           membersSkillGuard.removableKeys.has(m.key)
             ? { ...m, tools: m.tools.filter((sel) => sel.kind !== "skill") }
@@ -899,15 +1046,20 @@ export function GroupEditorForm({
         ),
       );
     }
-    if (isCreate && membersSkillGuard.hasRemovableShared) {
-      collabCard.patchDraft({ sharedTools: collabCard.draft.sharedTools.filter((sel) => sel.kind !== "skill") });
+    if (membersSkillGuard.hasRemovableShared) {
+      setCollabDraft((prev) => ({
+        ...prev,
+        sharedTools: prev.sharedTools.filter((sel) => sel.kind !== "skill"),
+      }));
     }
   };
 
   const handleQuickRemoveSharedSkills = () => {
     if (!collabSkillGuard?.hasRemovableShared) return;
-    clearCardNotice("collab");
-    collabCard.patchDraft({ sharedTools: collabCard.draft.sharedTools.filter((sel) => sel.kind !== "skill") });
+    setCollabDraft((prev) => ({
+      ...prev,
+      sharedTools: prev.sharedTools.filter((sel) => sel.kind !== "skill"),
+    }));
   };
 
   // Validators for each slice
@@ -1181,221 +1333,24 @@ export function GroupEditorForm({
     };
   };
 
-  // Independent partial-merge save handlers (edit mode)
-  const handleSaveBasic = async () => {
-    if (!editing || !latestServerGroupRef.current || savingCard || savingCardRef.current || avatarBusy) return;
-    const latest = latestServerGroupRef.current;
-    const trimmedName = basicCard.draft.groupName.trim();
-    if (!trimmedName) {
-      setBasicSubmitAttempted(true);
-      reportCardError("basic", t("written.groups.err.nameRequired", "请填写项目组名称。"), "grp-name");
-      return;
-    }
-    const resolvedAvatar = basicCard.draft.avatar.trim() || undefined;
-    const enabledSaved = latest.members.filter((m) => !m.disabled);
-    const resolvedLead =
-      enabledSaved.length === 1
-        ? enabledSaved[0].id
-        : enabledSaved.some((m) => m.id === basicCard.draft.leadMemberId.trim())
-          ? basicCard.draft.leadMemberId.trim()
-          : (enabledSaved[0]?.id ?? latest.leadMemberId);
-    const resolvedSecretaryId = basicCard.draft.secretaryId.trim() || undefined;
-    const resolvedCoSecretaryIds = normalizeCoSecretaries(
-      basicCard.draft.coSecretaryIds,
-      resolvedSecretaryId ?? "",
-    );
-
-    const merged = applyAllowNonLeadSecretaryContact(
-      mergeCardPatch(latest as Group & Record<string, unknown>, {
-        name: trimmedName,
-        avatar: resolvedAvatar,
-        leadMemberId: resolvedLead,
-        lifecycle: basicCard.draft.lifecycle,
-        secretaryId: resolvedSecretaryId,
-        coSecretaryIds: resolvedCoSecretaryIds,
-        leadFullControl: basicCard.draft.leadFullControl,
-        leadDispatchOnly: basicCard.draft.leadDispatchOnly ? true : undefined,
-      }) as Group,
-      basicCard.draft.allowNonLeadSecretaryContact,
-    );
-    if (!resolvedAvatar) delete merged.avatar;
-    if (!resolvedSecretaryId) delete merged.secretaryId;
-    if (!basicCard.draft.leadDispatchOnly) delete merged.leadDispatchOnly;
-
-    const reqId = ++genRef.current;
-    const submittedKey = entityKey;
-    const submittedDraft = basicCard.draft;
-    const savedSlice: GroupBasicSlice = {
-      groupName: trimmedName,
-      avatar: resolvedAvatar ?? "",
-      leadMemberId: resolvedLead,
-      lifecycle: basicCard.draft.lifecycle,
-      secretaryId: resolvedSecretaryId ?? "",
-      coSecretaryIds: resolvedCoSecretaryIds,
-      leadFullControl: basicCard.draft.leadFullControl,
-      leadDispatchOnly: basicCard.draft.leadDispatchOnly,
-      allowNonLeadSecretaryContact: basicCard.draft.allowNonLeadSecretaryContact,
-    };
-    setSaving("basic");
-    clearCardNotice("basic");
-    try {
-      await onSubmitUpdate(editing.workspaceId, merged);
-      if (reqId !== genRef.current) return;
-      latestServerGroupRef.current = merged;
-      basicCard.setDraft((cur) => (deepEqualSlice(cur, submittedDraft) ? savedSlice : cur));
-      basicCard.commit(savedSlice, submittedKey);
-      const msg = t("written.groups.savedBasic", "已保存项目组基础与归属配置。");
-      setBasicSubmitAttempted(false);
-      toast.push({ tone: "ok", text: msg, sound: "knock" });
-      onStatus?.(msg);
-    } catch (err) {
-      if (reqId !== genRef.current) return;
-      reportCardError("basic", formatVortexError(err));
-    } finally {
-      if (reqId === genRef.current) setSaving(null);
-    }
-  };
-
-  const saveMembersDirect = async (submittedDrafts: MemberDraft[], nextLeadDispatchOnly?: boolean, surfaceCardError = false): Promise<void> => {
-    if (!editing || !latestServerGroupRef.current) {
-      throw new Error(t("written.groups.err.configLoading", "项目组配置尚未加载完成，请稍后再试。"));
-    }
-    if (savingCard || savingCardRef.current) {
-      const msg = t("written.groups.err.anotherSaving", "当前有其他配置正在保存，请等待完成后再重试。");
-      if (surfaceCardError) reportCardError("members", msg);
-      throw new Error(msg);
-    }
-    const latest = latestServerGroupRef.current;
-    const parsed = parseMembersSlice(submittedDrafts);
-    if (!Array.isArray(parsed)) {
-      if (surfaceCardError) {
-        reportCardError("members", parsed.error);
-        if (parsed.memberKey) {
-          setMemberModalRequest({
-            target: parsed.memberKey,
-            seq: ++memberOpenSeqRef.current,
-            focusId: parsed.focusId,
-          });
-        }
-      }
-      throw new Error(parsed.error);
-    }
-    if (!parsed.some((m) => m.id === latest.leadMemberId && !m.disabled)) {
-      const msg = t("written.groups.leadConflict", "请先在「基础与归属」更换负责人后再移除或停用当前负责人。");
-      if (surfaceCardError) reportCardError("members", msg);
-      throw new Error(msg);
-    }
-    const patch: Record<string, unknown> = { members: parsed, ...(nextLeadDispatchOnly !== undefined ? { leadDispatchOnly: nextLeadDispatchOnly || undefined } : {}) };
-    const merged = mergeCardPatch(latest as Group & Record<string, unknown>, patch) as Group;
-    if (nextLeadDispatchOnly === false) delete merged.leadDispatchOnly;
-    const reqId = ++genRef.current;
-    const submittedKey = entityKey;
-    const baseDraft = membersCard.draft;
-    const savedDrafts = parsed.map((m) =>
-      makeMemberDraft(m, defaultIdentityRef, identities, { persistedId: m.id }),
-    );
-    setSaving("members");
-    clearCardNotice("members");
-    try {
-      await onSubmitUpdate(editing.workspaceId, merged);
-      if (reqId !== genRef.current) return;
-      latestServerGroupRef.current = merged;
-      const keyed = savedDrafts.map((item, idx) => ({ ...item, key: submittedDrafts[idx]?.key ?? item.key }));
-      membersCard.setDraft((cur) => reconcileSavedDraft(cur, baseDraft, keyed, equalMemberDrafts));
-      membersCard.commit(keyed, submittedKey);
-      if (nextLeadDispatchOnly !== undefined) {
-        basicCard.setDraft((cur) => ({ ...cur, leadDispatchOnly: nextLeadDispatchOnly }));
-        basicCard.commit({ ...basicCard.baseline, leadDispatchOnly: nextLeadDispatchOnly }, submittedKey);
-      }
-      const msg = t("written.groups.savedMembers", "已保存项目组成员配置。");
-      toast.push({ tone: "ok", text: msg, sound: "knock" });
-      onStatus?.(msg);
-    } catch (err) {
-      if (reqId !== genRef.current) return;
-      const msg = formatVortexError(err);
-      if (surfaceCardError) reportCardError("members", msg);
-      throw new Error(msg);
-    } finally {
-      if (reqId === genRef.current) setSaving(null);
-    }
-  };
-  const handleSaveMembers = () => saveMembersDirect(membersCard.draft, undefined, true).catch(() => undefined);
-
-  const handleSaveCollab = async () => {
-    if (!editing || !latestServerGroupRef.current || savingCard || savingCardRef.current) return;
-    setCollabSubmitAttempted(true);
-    const latest = latestServerGroupRef.current;
-    const validIds = new Set(latest.members.map((m) => m.id));
-    const submittedDraft = collabCard.draft;
-    const parsed = parseCollabSlice(submittedDraft, validIds);
-    if ("error" in parsed) {
-      reportCardError("collab", parsed.error, parsed.fieldId);
-      return;
-    }
-
-    const merged = mergeCardPatch(latest as Group & Record<string, unknown>, parsed) as Group;
-    if (!parsed.sharedTools?.length) delete merged.sharedTools;
-    if (!parsed.patrol) delete merged.patrol;
-    if (!parsed.sessionRotation) delete merged.sessionRotation;
-
-    const reqId = ++genRef.current;
-    const submittedKey = entityKey;
-    const savedSlice = groupToCollabSlice(merged, defaultRules);
-    setSaving("collab");
-    clearCardNotice("collab");
-    try {
-      await onSubmitUpdate(editing.workspaceId, merged);
-      if (reqId !== genRef.current) return;
-      latestServerGroupRef.current = merged;
-      collabCard.setDraft((cur) =>
-        equalCollabSlice(cur, submittedDraft)
-          ? {
-              ...savedSlice,
-              idleLanes: savedSlice.idleLanes.map((lane, idx) => ({ ...lane, key: cur.idleLanes[idx]?.key ?? lane.key })),
-            }
-          : cur,
-      );
-      collabCard.commit(savedSlice, submittedKey);
-      setCollabSubmitAttempted(false);
-      const msg = t("written.groups.savedCollab", "已保存共享工具、协作与规矩配置。");
-      toast.push({ tone: "ok", text: msg, sound: "knock" });
-      onStatus?.(msg);
-    } catch (err) {
-      if (reqId !== genRef.current) return;
-      reportCardError("collab", formatVortexError(err));
-    } finally {
-      if (reqId === genRef.current) setSaving(null);
-    }
-  };
-
-  // Single-submit handler (create mode)
-  const handleCreateSubmit = async () => {
-    if (savingCard || savingCardRef.current || avatarBusy) return;
+  // Unified single-submit handler (edit mode: Basic + Members + Collab + OrgChart in one groups.update)
+  const handleSaveEdit = async (opts?: { forceOrgOverwrite?: boolean }) => {
+    if (!editing || !latestServerGroupRef.current || saving || savingRef.current || avatarBusy) return;
     setBasicSubmitAttempted(true);
     setCollabSubmitAttempted(true);
-    const pendingInlineCreate = !workspaceChoice && Boolean(workspaceSelectRef.current?.isCreateOpen());
-    if (!workspaceChoice && !pendingInlineCreate) {
-      reportCardError(
-        "create",
-        t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"),
-        "grp-ws-select",
-      );
-      return;
-    }
-    if (pendingInlineCreate) {
-      const wsErr = workspaceSelectRef.current?.validatePendingCreate();
-      if (wsErr) {
-        return;
-      }
-    }
-    const trimmedName = basicCard.draft.groupName.trim();
+    const latest = latestServerGroupRef.current;
+    const submitted = pageDraft.draft;
+    const trimmedName = submitted.basic.groupName.trim();
     if (!trimmedName) {
-      reportCardError("create", t("written.groups.err.nameRequired", "请填写项目组名称。"), "grp-name");
+      reportSaveError(t("written.groups.err.nameRequired", "请填写项目组名称。"), {
+        fieldId: "grp-name",
+        tab: "basic",
+      });
       return;
     }
-    const parsedMembers = parseMembersSlice(membersCard.draft);
+    const parsedMembers = parseMembersSlice(submitted.members);
     if (!Array.isArray(parsedMembers)) {
-      reportCardError("create", parsedMembers.error);
+      reportSaveError(parsedMembers.error, { tab: "members" });
       if (parsedMembers.memberKey) {
         setMemberModalRequest({
           target: parsedMembers.memberKey,
@@ -1409,20 +1364,186 @@ export function GroupEditorForm({
     const resolvedLead =
       enabledList.length === 1
         ? enabledList[0].id
-        : enabledList.some((m) => m.id === basicCard.draft.leadMemberId.trim())
-          ? basicCard.draft.leadMemberId.trim()
+        : enabledList.some((m) => m.id === submitted.basic.leadMemberId.trim())
+          ? submitted.basic.leadMemberId.trim()
           : enabledList[0].id;
     const validIds = new Set(parsedMembers.map((m) => m.id));
-    const parsedCollab = parseCollabSlice(collabCard.draft, validIds);
+    const parsedCollab = parseCollabSlice(submitted.collab, validIds);
     if ("error" in parsedCollab) {
-      setAdvancedOpen(true);
-      reportCardError("create", parsedCollab.error, parsedCollab.fieldId);
+      reportSaveError(parsedCollab.error, { fieldId: parsedCollab.fieldId, tab: "collab" });
       return;
     }
-    const resolvedAvatar = basicCard.draft.avatar.trim() || undefined;
-    const resolvedSecretaryId = basicCard.draft.secretaryId.trim() || undefined;
+
+    const resolvedAvatar = submitted.basic.avatar.trim() || undefined;
+    const resolvedSecretaryId = submitted.basic.secretaryId.trim() || undefined;
     const resolvedCoSecretaryIds = normalizeCoSecretaries(
-      basicCard.draft.coSecretaryIds,
+      submitted.basic.coSecretaryIds,
+      resolvedSecretaryId ?? "",
+    );
+
+    const nextGroup = applyAllowNonLeadSecretaryContact(
+      {
+        ...latest,
+        specVersion: "1" as const,
+        name: trimmedName,
+        avatar: resolvedAvatar,
+        leadMemberId: resolvedLead,
+        lifecycle: submitted.basic.lifecycle,
+        secretaryId: resolvedSecretaryId,
+        coSecretaryIds: resolvedCoSecretaryIds,
+        leadFullControl: submitted.basic.leadFullControl,
+        leadDispatchOnly: submitted.basic.leadDispatchOnly ? true : undefined,
+        rules: parsedCollab.rules,
+        sharedTools: parsedCollab.sharedTools,
+        idleWatch: parsedCollab.idleWatch,
+        patrol: parsedCollab.patrol,
+        sessionRotation: parsedCollab.sessionRotation,
+        fallback: parsedCollab.fallback,
+        members: parsedMembers,
+      } as Group,
+      submitted.basic.allowNonLeadSecretaryContact,
+    );
+    if (!resolvedAvatar) delete nextGroup.avatar;
+    if (!resolvedSecretaryId) delete nextGroup.secretaryId;
+    if (!submitted.basic.leadDispatchOnly) delete nextGroup.leadDispatchOnly;
+    if (!parsedCollab.sharedTools?.length) delete nextGroup.sharedTools;
+    if (!parsedCollab.patrol) delete nextGroup.patrol;
+    if (!parsedCollab.sessionRotation) delete nextGroup.sessionRotation;
+
+    const orgChartPayload = orgChartCtrl.buildUpdatePayload(opts?.forceOrgOverwrite);
+
+    const reqId = ++genRef.current;
+    const submittedKey = entityKey;
+    const savedMembers = parsedMembers.map((m) =>
+      makeMemberDraft(m, defaultIdentityRef, identities, { persistedId: m.id }),
+    );
+    const savedDraft: GroupPageDraft = {
+      basic: {
+        groupName: trimmedName,
+        avatar: resolvedAvatar ?? "",
+        leadMemberId: resolvedLead,
+        lifecycle: submitted.basic.lifecycle,
+        secretaryId: resolvedSecretaryId ?? "",
+        coSecretaryIds: resolvedCoSecretaryIds,
+        leadFullControl: submitted.basic.leadFullControl,
+        leadDispatchOnly: submitted.basic.leadDispatchOnly,
+        allowNonLeadSecretaryContact: submitted.basic.allowNonLeadSecretaryContact,
+      },
+      members: savedMembers,
+      collab: groupToCollabSlice(nextGroup, defaultRules),
+    };
+
+    setSaving(true);
+    setSaveError("");
+    try {
+      const res = await onSubmitUpdate(editing.workspaceId, nextGroup, orgChartPayload);
+      if (reqId !== genRef.current) return;
+      latestServerGroupRef.current = nextGroup;
+      const keyedMembers = savedMembers.map((item, idx) => ({
+        ...item,
+        key: submitted.members[idx]?.key ?? item.key,
+      }));
+      const keyedDraft: GroupPageDraft = {
+        ...savedDraft,
+        members: keyedMembers,
+        collab: {
+          ...savedDraft.collab,
+          idleLanes: savedDraft.collab.idleLanes.map((lane, idx) => ({
+            ...lane,
+            key: submitted.collab.idleLanes[idx]?.key ?? lane.key,
+          })),
+        },
+      };
+      pageDraft.setDraft((cur) => (equalGroupDraft(cur, submitted) ? keyedDraft : cur));
+      pageDraft.commit(keyedDraft, submittedKey);
+      if (res && res.orgChart) {
+        orgChartCtrl.applyServer(res.orgChart);
+      } else if (orgChartPayload) {
+        void orgChartCtrl.fetchChart({ force: true });
+      }
+      setBasicSubmitAttempted(false);
+      setCollabSubmitAttempted(false);
+      const msg = t("written.groups.savedAll", "项目组配置已保存。");
+      toast.push({ tone: "ok", text: msg, sound: "knock" });
+      onStatus?.(msg);
+    } catch (err) {
+      if (reqId !== genRef.current) return;
+      if (isOrgChartConflictError(err)) {
+        orgChartCtrl.setConflict(true);
+        setSubTab("org");
+        const conflictMsg = t("written.org.conflictToast", "盘上组织架构图已被更新，已保留本地草稿。");
+        setSaveError(conflictMsg);
+        onStatus?.(conflictMsg, true);
+      } else {
+        reportSaveError(formatVortexError(err));
+      }
+    } finally {
+      if (reqId === genRef.current) setSaving(false);
+    }
+  };
+
+  const handleResetEdit = () => {
+    setSaveError("");
+    setBasicSubmitAttempted(false);
+    setCollabSubmitAttempted(false);
+    pageDraft.reset();
+    orgChartCtrl.resetDraft();
+  };
+
+  // Single-submit handler (create mode)
+  const handleCreateSubmit = async () => {
+    if (saving || savingRef.current || avatarBusy) return;
+    setBasicSubmitAttempted(true);
+    setCollabSubmitAttempted(true);
+    const pendingInlineCreate = !workspaceChoice && Boolean(workspaceSelectRef.current?.isCreateOpen());
+    if (!workspaceChoice && !pendingInlineCreate) {
+      reportSaveError(
+        t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"),
+        { fieldId: "grp-ws-select" },
+      );
+      return;
+    }
+    if (pendingInlineCreate) {
+      const wsErr = workspaceSelectRef.current?.validatePendingCreate();
+      if (wsErr) {
+        return;
+      }
+    }
+    const trimmedName = pageDraft.draft.basic.groupName.trim();
+    if (!trimmedName) {
+      reportSaveError(t("written.groups.err.nameRequired", "请填写项目组名称。"), { fieldId: "grp-name" });
+      return;
+    }
+    const parsedMembers = parseMembersSlice(pageDraft.draft.members);
+    if (!Array.isArray(parsedMembers)) {
+      reportSaveError(parsedMembers.error);
+      if (parsedMembers.memberKey) {
+        setMemberModalRequest({
+          target: parsedMembers.memberKey,
+          seq: ++memberOpenSeqRef.current,
+          focusId: parsedMembers.focusId,
+        });
+      }
+      return;
+    }
+    const enabledList = parsedMembers.filter((m) => !m.disabled);
+    const resolvedLead =
+      enabledList.length === 1
+        ? enabledList[0].id
+        : enabledList.some((m) => m.id === pageDraft.draft.basic.leadMemberId.trim())
+          ? pageDraft.draft.basic.leadMemberId.trim()
+          : enabledList[0].id;
+    const validIds = new Set(parsedMembers.map((m) => m.id));
+    const parsedCollab = parseCollabSlice(pageDraft.draft.collab, validIds);
+    if ("error" in parsedCollab) {
+      setAdvancedOpen(true);
+      reportSaveError(parsedCollab.error, { fieldId: parsedCollab.fieldId });
+      return;
+    }
+    const resolvedAvatar = pageDraft.draft.basic.avatar.trim() || undefined;
+    const resolvedSecretaryId = pageDraft.draft.basic.secretaryId.trim() || undefined;
+    const resolvedCoSecretaryIds = normalizeCoSecretaries(
+      pageDraft.draft.basic.coSecretaryIds,
       resolvedSecretaryId ?? "",
     );
     const built = applyAllowNonLeadSecretaryContact(
@@ -1433,22 +1554,23 @@ export function GroupEditorForm({
         leadMemberId: resolvedLead,
         rules: parsedCollab.rules,
         ...(parsedCollab.sharedTools?.length ? { sharedTools: parsedCollab.sharedTools } : {}),
-        lifecycle: basicCard.draft.lifecycle,
+        lifecycle: pageDraft.draft.basic.lifecycle,
         ...(resolvedSecretaryId ? { secretaryId: resolvedSecretaryId } : {}),
         ...(resolvedCoSecretaryIds.length ? { coSecretaryIds: resolvedCoSecretaryIds } : {}),
-        leadFullControl: basicCard.draft.leadFullControl,
-        ...(basicCard.draft.leadDispatchOnly ? { leadDispatchOnly: true } : {}),
+        leadFullControl: pageDraft.draft.basic.leadFullControl,
+        ...(pageDraft.draft.basic.leadDispatchOnly ? { leadDispatchOnly: true } : {}),
         idleWatch: parsedCollab.idleWatch,
         ...(parsedCollab.patrol ? { patrol: parsedCollab.patrol } : {}),
         ...(parsedCollab.sessionRotation ? { sessionRotation: parsedCollab.sessionRotation } : {}),
         ...(parsedCollab.fallback ? { fallback: parsedCollab.fallback } : {}),
         members: parsedMembers,
       } as Group,
-      basicCard.draft.allowNonLeadSecretaryContact,
+      pageDraft.draft.basic.allowNonLeadSecretaryContact,
     );
 
     const reqId = ++genRef.current;
-    setSaving("create");
+    setSaving(true);
+    setSaveError("");
     try {
       let resolvedWorkspaceId = workspaceChoice;
       if (!resolvedWorkspaceId && workspaceSelectRef.current?.isCreateOpen()) {
@@ -1458,10 +1580,9 @@ export function GroupEditorForm({
         resolvedWorkspaceId = createdId;
       }
       if (!resolvedWorkspaceId) {
-        reportCardError(
-          "create",
+        reportSaveError(
           t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"),
-          "grp-ws-select",
+          { fieldId: "grp-ws-select" },
         );
         return;
       }
@@ -1473,9 +1594,9 @@ export function GroupEditorForm({
       if (closeOnCreate) onCancel?.();
     } catch (err) {
       if (reqId !== genRef.current) return;
-      reportCardError("create", formatVortexError(err));
+      reportSaveError(formatVortexError(err));
     } finally {
-      if (reqId === genRef.current) setSaving(null);
+      if (reqId === genRef.current) setSaving(false);
     }
   };
 
@@ -1514,11 +1635,8 @@ export function GroupEditorForm({
         <Select
           id="grp-lifecycle"
           options={lifecycleOptions}
-          value={basicCard.draft.lifecycle}
-          onChange={(val) => {
-            clearCardNotice("basic");
-            basicCard.patchDraft({ lifecycle: val as "active" | "paused" | "completed" });
-          }}
+          value={pageDraft.draft.basic.lifecycle}
+          onChange={(val) => patchBasic({ lifecycle: val as "active" | "paused" | "completed" })}
         />
       </Field>
 
@@ -1533,27 +1651,25 @@ export function GroupEditorForm({
         <Select
           id="grp-secretary"
           options={secretaryOptions}
-          value={basicCard.draft.secretaryId}
-          onChange={(val) => {
-            clearCardNotice("basic");
-            basicCard.setDraft((prev) => ({
+          value={pageDraft.draft.basic.secretaryId}
+          onChange={(val) =>
+            setBasicDraft((prev) => ({
               ...prev,
               secretaryId: val,
               coSecretaryIds: normalizeCoSecretaries(prev.coSecretaryIds, val),
-            }));
-          }}
+            }))
+          }
         />
       </Field>
 
       {(() => {
-        const primaryId = basicCard.draft.secretaryId.trim();
+        const primaryId = pageDraft.draft.basic.secretaryId.trim();
         const availableCo = secretaries.filter((s) => s.id !== primaryId);
         const knownIds = new Set(secretaries.map((s) => s.id));
-        const missingCo = basicCard.draft.coSecretaryIds.filter((id) => id !== primaryId && !knownIds.has(id));
-        const selectedSet = new Set(basicCard.draft.coSecretaryIds);
+        const missingCo = pageDraft.draft.basic.coSecretaryIds.filter((id) => id !== primaryId && !knownIds.has(id));
+        const selectedSet = new Set(pageDraft.draft.basic.coSecretaryIds);
         const toggleCoSecretary = (secId: string) => {
-          clearCardNotice("basic");
-          basicCard.setDraft((prev) => {
+          setBasicDraft((prev) => {
             const exists = prev.coSecretaryIds.includes(secId);
             const next = exists
               ? prev.coSecretaryIds.filter((id) => id !== secId)
@@ -1652,8 +1768,8 @@ export function GroupEditorForm({
 
       <div className="written-lead-control-box">
         <label
-          className={`written-lead-control-tile${basicCard.draft.leadFullControl ? " is-on" : ""}`}
-          data-lead-full-control={basicCard.draft.leadFullControl ? "true" : "false"}
+          className={`written-lead-control-tile${pageDraft.draft.basic.leadFullControl ? " is-on" : ""}`}
+          data-lead-full-control={pageDraft.draft.basic.leadFullControl ? "true" : "false"}
         >
           <span className="wsc-perm-switch">
             <input
@@ -1661,11 +1777,8 @@ export function GroupEditorForm({
               type="checkbox"
               role="switch"
               className="wsc-perm-switch-input"
-              checked={basicCard.draft.leadFullControl}
-              onChange={(e) => {
-                clearCardNotice("basic");
-                basicCard.patchDraft({ leadFullControl: e.target.checked });
-              }}
+              checked={pageDraft.draft.basic.leadFullControl}
+              onChange={(e) => patchBasic({ leadFullControl: e.target.checked })}
             />
             <span className="wsc-perm-switch-track" aria-hidden="true">
               <span className="wsc-perm-switch-thumb" />
@@ -1692,13 +1805,13 @@ export function GroupEditorForm({
         {!isSingleEnabled && (
           <LeadDispatchOnlySwitch
             id="grp-lead-dispatch-only"
-            checked={basicCard.draft.leadDispatchOnly}
-            onChange={(leadDispatchOnly) => { clearCardNotice("basic"); basicCard.patchDraft({ leadDispatchOnly }); }}
+            checked={pageDraft.draft.basic.leadDispatchOnly}
+            onChange={(leadDispatchOnly) => patchBasic({ leadDispatchOnly })}
           />
         )}
         <label
-          className={`written-lead-control-tile${basicCard.draft.allowNonLeadSecretaryContact ? " is-on" : ""}`}
-          data-allow-non-lead-secretary-contact={basicCard.draft.allowNonLeadSecretaryContact ? "true" : "false"}
+          className={`written-lead-control-tile${pageDraft.draft.basic.allowNonLeadSecretaryContact ? " is-on" : ""}`}
+          data-allow-non-lead-secretary-contact={pageDraft.draft.basic.allowNonLeadSecretaryContact ? "true" : "false"}
         >
           <span className="wsc-perm-switch">
             <input
@@ -1706,11 +1819,8 @@ export function GroupEditorForm({
               type="checkbox"
               role="switch"
               className="wsc-perm-switch-input"
-              checked={basicCard.draft.allowNonLeadSecretaryContact}
-              onChange={(e) => {
-                clearCardNotice("basic");
-                basicCard.patchDraft({ allowNonLeadSecretaryContact: e.target.checked });
-              }}
+              checked={pageDraft.draft.basic.allowNonLeadSecretaryContact}
+              onChange={(e) => patchBasic({ allowNonLeadSecretaryContact: e.target.checked })}
             />
             <span className="wsc-perm-switch-track" aria-hidden="true">
               <span className="wsc-perm-switch-thumb" />
@@ -1735,36 +1845,12 @@ export function GroupEditorForm({
   const basicSection = (
     <ConfigSectionCard
       title={t("written.groups.secBasic.title", "基本信息与归属")}
-      dirty={!isCreate && basicCard.dirty}
+      dirty={!isCreate && basicDirty}
       tone={isCreate ? "highlight" : "default"}
-      badge={isCreate ? <SaveBoundaryPill state="pending" /> : <SaveBoundaryPill state={basicCard.dirty ? "dirty" : "active"} />}
       subtitle={
         isCreate
           ? t("written.groups.secBasic.subCreate", "先选定工作区并填写组名，再配置成员席位即可创建。")
-          : t("written.groups.secBasic.subEdit", "调整名称、负责人、项目状态、负责秘书与负责人整组权限；独立保存，不影响其他卡片草稿。")
-      }
-      footHint={
-        !isCreate
-          ? basicCard.dirty
-            ? t("written.groups.footDirty", "当前表单存在未保存改动，保存后同步写入工作区 .hikoo/group.json。")
-            : t("written.groups.footClean", "当前配置已与工作区 .hikoo/group.json 一致，独立保存不影响其他页签草稿。")
-          : undefined
-      }
-      footActions={
-        !isCreate ? (
-          <CardSaveBar
-            dirty={basicCard.dirty}
-            saving={savingCard === "basic"}
-            canSave={!avatarBusy}
-            confirmBeforeSave={false}
-            changeToken={basicCard.changeToken}
-            onSave={handleSaveBasic}
-            onReset={() => {
-              basicCard.reset();
-              clearCardNotice("basic");
-            }}
-          />
-        ) : undefined
+          : t("written.groups.secBasic.subEdit", "调整名称、负责人、项目状态、负责秘书与负责人整组权限；所有页签改动随页面底部「保存」统一生效。")
       }
     >
       {isCreate ? (
@@ -1802,6 +1888,7 @@ export function GroupEditorForm({
                   )
             }
             onChange={(nextId) => {
+              clearSaveError();
               setWorkspaceChoice(nextId);
               if (nextId) recordRecentWorkspace(nextId);
             }}
@@ -1850,7 +1937,7 @@ export function GroupEditorForm({
         htmlFor="grp-name"
         reserveMessageSlot
         error={
-          basicSubmitAttempted && !basicCard.draft.groupName.trim()
+          basicSubmitAttempted && !pageDraft.draft.basic.groupName.trim()
             ? t("written.groups.err.nameRequired", "请填写项目组名称。")
             : undefined
         }
@@ -1859,26 +1946,20 @@ export function GroupEditorForm({
           id="grp-name"
           data-drawer-autofocus=""
           className="sp-input"
-          aria-invalid={basicSubmitAttempted && !basicCard.draft.groupName.trim() ? "true" : undefined}
-          value={basicCard.draft.groupName}
+          aria-invalid={basicSubmitAttempted && !pageDraft.draft.basic.groupName.trim() ? "true" : undefined}
+          value={pageDraft.draft.basic.groupName}
           placeholder={t("written.groups.field.namePh", "例如：核心研发组")}
-          onChange={(e) => {
-            clearCardNotice("basic");
-            basicCard.patchDraft({ groupName: e.target.value });
-          }}
+          onChange={(e) => patchBasic({ groupName: e.target.value })}
         />
       </Field>
 
       <AvatarPickerField
         key={entityKey ?? "create"}
         label={t("written.groups.field.avatar", "项目组头像（选填）")}
-        value={basicCard.draft.avatar}
-        fallbackName={basicCard.draft.groupName.trim() || t("written.groups.new", "新建项目组")}
+        value={pageDraft.draft.basic.avatar}
+        fallbackName={pageDraft.draft.basic.groupName.trim() || t("written.groups.new", "新建项目组")}
         tone="seal"
-        onChange={(nextAvatar) => {
-          clearCardNotice("basic");
-          basicCard.patchDraft({ avatar: nextAvatar });
-        }}
+        onChange={(nextAvatar) => patchBasic({ avatar: nextAvatar })}
         onBusyChange={setAvatarBusy}
       />
 
@@ -1901,50 +1982,26 @@ export function GroupEditorForm({
 
   const membersSection = (
     <GroupMemberFields
-      members={membersCard.draft}
-      leadMemberId={activeSavedLeadId}
-      leadDispatchOnly={basicCard.draft.leadDispatchOnly}
+      members={pageDraft.draft.members}
+      leadMemberId={effectiveLeadId}
+      leadDispatchOnly={pageDraft.draft.basic.leadDispatchOnly}
       showLeadDispatchOnly={!isSingleEnabled}
-      onLeadDispatchOnlyChange={isCreate ? (leadDispatchOnly) => { clearCardNotice("basic"); basicCard.patchDraft({ leadDispatchOnly }); } : undefined}
+      onLeadDispatchOnlyChange={(leadDispatchOnly) => patchBasic({ leadDispatchOnly })}
       openMemberId={memberModalRequest?.target}
       openMemberSeq={memberModalRequest?.seq ?? 0}
       openMemberFocusId={memberModalRequest?.focusId}
-      saveBusy={savingCard !== null}
-      onSaveMembers={!isCreate ? saveMembersDirect : undefined}
-      patrolMemberId={collabCard.baseline.patrolEnabled ? collabCard.baseline.patrolMemberId : undefined}
+      saveBusy={saving}
+      patrolMemberId={pageDraft.draft.collab.patrolEnabled ? pageDraft.draft.collab.patrolMemberId : undefined}
       workspaceRoot={
         !isCreate
           ? editing?.rootPath
           : effectiveWorkspaces.find((w) => w.id === workspaceChoice)?.rootPath
       }
       identities={identities}
-      sharedTools={isCreate ? collabCard.draft.sharedTools : collabCard.baseline.sharedTools}
+      sharedTools={pageDraft.draft.collab.sharedTools}
       toolsCatalog={toolsCatalog}
       adapterCapabilities={adapterCapabilities}
-      dirty={!isCreate && membersCard.dirty}
-      badge={isCreate ? <SaveBoundaryPill state="pending" /> : <SaveBoundaryPill state={membersCard.dirty ? "dirty" : "active"} />}
-      footHint={
-        !isCreate
-          ? membersCard.dirty
-            ? t("written.groups.footDirty", "当前表单存在未保存改动，保存后同步写入工作区 .hikoo/group.json。")
-            : t("written.groups.footClean", "当前配置已与工作区 .hikoo/group.json 一致，独立保存不影响其他页签草稿。")
-          : undefined
-      }
-      footActions={
-        !isCreate ? (
-          <CardSaveBar
-            dirty={membersCard.dirty}
-            saving={savingCard === "members"}
-            confirmBeforeSave={false}
-            changeToken={membersCard.changeToken}
-            onSave={handleSaveMembers}
-            onReset={() => {
-              membersCard.reset();
-              clearCardNotice("members");
-            }}
-          />
-        ) : undefined
-      }
+      dirty={!isCreate && membersDirty}
       footerNotice={
         <>
           {renderSkillGuardBanner(membersSkillGuard, handleQuickRemoveMemberSkills)}
@@ -1953,18 +2010,9 @@ export function GroupEditorForm({
       createDraft={() =>
         makeMemberDraft({ id: "", name: "", role: "" }, defaultIdentityRef, identities)
       }
-      onCommitAdd={(draft) => {
-        clearCardNotice("members");
-        membersCard.setDraft((prev) => [...prev, draft]);
-      }}
-      onUpdate={(key, patch) => {
-        clearCardNotice("members");
-        membersCard.setDraft((prev) => prev.map((m) => (m.key === key ? { ...m, ...patch } : m)));
-      }}
-      onRemove={(key) => {
-        clearCardNotice("members");
-        membersCard.setDraft((prev) => (prev.length <= 1 ? prev : prev.filter((m) => m.key !== key)));
-      }}
+      onCommitAdd={(draft) => setMembersDraft((prev) => [...prev, draft])}
+      onUpdate={(key, patch) => setMembersDraft((prev) => prev.map((m) => (m.key === key ? { ...m, ...patch } : m)))}
+      onRemove={(key) => setMembersDraft((prev) => (prev.length <= 1 ? prev : prev.filter((m) => m.key !== key)))}
     />
   );
 
@@ -1980,7 +2028,7 @@ export function GroupEditorForm({
         sessionRotateMbError: undefined as string | undefined,
       };
     }
-    const slice = collabCard.draft;
+    const slice = pageDraft.draft.collab;
     const idleMinNum = Number.parseInt(slice.idleMinutes, 10);
     const escalateMinNum = Number.parseInt(slice.escalateMinutes, 10);
     const idleLeadError =
@@ -2039,37 +2087,13 @@ export function GroupEditorForm({
       patrolIntervalError,
       sessionRotateMbError,
     };
-  }, [collabSubmitAttempted, collabCard.draft, locale]);
+  }, [collabSubmitAttempted, pageDraft.draft.collab, locale]);
 
   const collabSection = (
     <ConfigSectionCard
       title={t("written.groups.secCollab.title", "共享工具、协作与规矩")}
-      dirty={!isCreate && collabCard.dirty}
-      badge={isCreate ? <SaveBoundaryPill state="pending" /> : <SaveBoundaryPill state={collabCard.dirty ? "dirty" : "active"} />}
-      subtitle={t("written.groups.secCollab.sub", "配置全组共享工具、超时空闲监控、持续巡检与组规矩；独立保存，不影响其他卡片草稿。")}
-      footHint={
-        isCreate
-          ? t("written.groups.footCreate", "创建后立即落盘 .hikoo/group.json 并解锁右侧组织架构图配置。")
-          : collabCard.dirty
-            ? t("written.groups.footDirty", "当前表单存在未保存改动，保存后同步写入工作区 .hikoo/group.json。")
-            : t("written.groups.footClean", "当前配置已与工作区 .hikoo/group.json 一致，独立保存不影响其他页签草稿。")
-      }
-      footActions={
-        !isCreate ? (
-          <CardSaveBar
-            dirty={collabCard.dirty}
-            saving={savingCard === "collab"}
-            confirmBeforeSave={false}
-            changeToken={collabCard.changeToken}
-            onSave={handleSaveCollab}
-            onReset={() => {
-              collabCard.reset();
-              setCollabSubmitAttempted(false);
-              clearCardNotice("collab");
-            }}
-          />
-        ) : undefined
-      }
+      dirty={!isCreate && collabDirty}
+      subtitle={t("written.groups.secCollab.sub", "配置全组共享工具、超时空闲监控、持续巡检与组规矩；所有改动随页面底部「保存」统一生效。")}
     >
       <ToolSelectionField
         label={t("written.groups.field.sharedTools", "全组共享工具（选填）")}
@@ -2078,11 +2102,8 @@ export function GroupEditorForm({
           "注入本组所有成员会话；若组内混用不支持普通 MCP/Skill 的引擎，可改配到支持该能力的成员岗位层。",
         )}
         toolsCatalog={toolsCatalog}
-        value={collabCard.draft.sharedTools}
-        onChange={(sharedTools) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ sharedTools });
-        }}
+        value={pageDraft.draft.collab.sharedTools}
+        onChange={(sharedTools) => patchCollab({ sharedTools })}
       />
 
       <BuiltinMcpCard scope="member" />
@@ -2090,41 +2111,23 @@ export function GroupEditorForm({
       {!isCreate && renderSkillGuardBanner(collabSkillGuard, handleQuickRemoveSharedSkills)}
 
       <IdleWatchSection
-        enabled={collabCard.draft.idleEnabled}
-        mode={collabCard.draft.idleMode}
-        leadMinutes={collabCard.draft.idleMinutes}
-        escalateMinutes={collabCard.draft.escalateMinutes}
-        laneRepeatMinutes={collabCard.draft.laneRepeatMinutes}
-        lanes={collabCard.draft.idleLanes}
+        enabled={pageDraft.draft.collab.idleEnabled}
+        mode={pageDraft.draft.collab.idleMode}
+        leadMinutes={pageDraft.draft.collab.idleMinutes}
+        escalateMinutes={pageDraft.draft.collab.escalateMinutes}
+        laneRepeatMinutes={pageDraft.draft.collab.laneRepeatMinutes}
+        lanes={pageDraft.draft.collab.idleLanes}
         members={idleWatchMembers}
         leadMinutesError={collabFieldErrors.idleLeadError}
         escalateMinutesError={collabFieldErrors.idleEscalateError}
         laneRepeatError={collabFieldErrors.laneRepeatError}
         laneNameErrors={collabFieldErrors.laneNameErrors}
-        onEnabledChange={(idleEnabled) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ idleEnabled });
-        }}
-        onModeChange={(idleMode) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ idleMode });
-        }}
-        onLeadMinutesChange={(idleMinutes) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ idleMinutes });
-        }}
-        onEscalateMinutesChange={(escalateMinutes) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ escalateMinutes });
-        }}
-        onLaneRepeatMinutesChange={(laneRepeatMinutes) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ laneRepeatMinutes });
-        }}
-        onLanesChange={(idleLanes) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ idleLanes });
-        }}
+        onEnabledChange={(idleEnabled) => patchCollab({ idleEnabled })}
+        onModeChange={(idleMode) => patchCollab({ idleMode })}
+        onLeadMinutesChange={(idleMinutes) => patchCollab({ idleMinutes })}
+        onEscalateMinutesChange={(escalateMinutes) => patchCollab({ escalateMinutes })}
+        onLaneRepeatMinutesChange={(laneRepeatMinutes) => patchCollab({ laneRepeatMinutes })}
+        onLanesChange={(idleLanes) => patchCollab({ idleLanes })}
       />
 
       {!isSingleEnabled && (
@@ -2132,11 +2135,8 @@ export function GroupEditorForm({
           <label className="written-checkbox-field">
             <input
               type="checkbox"
-              checked={collabCard.draft.patrolEnabled}
-              onChange={(e) => {
-                clearCardNotice("collab");
-                collabCard.patchDraft({ patrolEnabled: e.target.checked });
-              }}
+              checked={pageDraft.draft.collab.patrolEnabled}
+              onChange={(e) => patchCollab({ patrolEnabled: e.target.checked })}
             />
             <span>
               {t(
@@ -2146,7 +2146,7 @@ export function GroupEditorForm({
             </span>
           </label>
 
-          {collabCard.draft.patrolEnabled && (
+          {pageDraft.draft.collab.patrolEnabled && (
             <>
               <div className="sp-form-row written-patrol-row">
                 <Field
@@ -2162,11 +2162,8 @@ export function GroupEditorForm({
                     max={60}
                     aria-invalid={collabFieldErrors.patrolIntervalError ? "true" : undefined}
                     className="sp-input"
-                    value={collabCard.draft.patrolInterval}
-                    onChange={(e) => {
-                      clearCardNotice("collab");
-                      collabCard.patchDraft({ patrolInterval: e.target.value });
-                    }}
+                    value={pageDraft.draft.collab.patrolInterval}
+                    onChange={(e) => patchCollab({ patrolInterval: e.target.value })}
                   />
                 </Field>
                 <Field
@@ -2177,11 +2174,8 @@ export function GroupEditorForm({
                   <Select
                     id="grp-patrol-target"
                     options={patrolTargetOptions}
-                    value={patrolTargetOptions.some((o) => o.value === collabCard.draft.patrolMemberId) ? collabCard.draft.patrolMemberId : ""}
-                    onChange={(patrolMemberId) => {
-                      clearCardNotice("collab");
-                      collabCard.patchDraft({ patrolMemberId });
-                    }}
+                    value={patrolTargetOptions.some((o) => o.value === pageDraft.draft.collab.patrolMemberId) ? pageDraft.draft.collab.patrolMemberId : ""}
+                    onChange={(patrolMemberId) => patchCollab({ patrolMemberId })}
                   />
                 </Field>
               </div>
@@ -2209,34 +2203,25 @@ export function GroupEditorForm({
           aria-invalid={collabFieldErrors.sessionRotateMbError ? "true" : undefined}
           className="sp-input iw-num-input"
           placeholder="20"
-          value={collabCard.draft.sessionRotationMb}
-          onChange={(e) => {
-            clearCardNotice("collab");
-            collabCard.patchDraft({ sessionRotationMb: e.target.value });
-          }}
+          value={pageDraft.draft.collab.sessionRotationMb}
+          onChange={(e) => patchCollab({ sessionRotationMb: e.target.value })}
         />
       </Field>
 
       <GroupFallbackPolicySection
         idPrefix="grp"
-        maxWaitHours={collabCard.draft.fallbackMaxWaitHours}
-        mode={collabCard.draft.fallbackMode}
+        maxWaitHours={pageDraft.draft.collab.fallbackMaxWaitHours}
+        mode={pageDraft.draft.collab.fallbackMode}
         maxWaitError={
-          !parseGroupFallbackInput(collabCard.draft.fallbackMaxWaitHours, collabCard.draft.fallbackMode).ok
+          !parseGroupFallbackInput(pageDraft.draft.collab.fallbackMaxWaitHours, pageDraft.draft.collab.fallbackMode).ok
             ? t(
                 "written.fallback.err.maxWaitHours",
                 "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
               )
             : undefined
         }
-        onMaxWaitHoursChange={(fallbackMaxWaitHours) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ fallbackMaxWaitHours });
-        }}
-        onModeChange={(fallbackMode) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ fallbackMode });
-        }}
+        onMaxWaitHoursChange={(fallbackMaxWaitHours) => patchCollab({ fallbackMaxWaitHours })}
+        onModeChange={(fallbackMode) => patchCollab({ fallbackMode })}
       />
 
       <div className="written-rules-field">
@@ -2247,26 +2232,12 @@ export function GroupEditorForm({
           </label>
           <div className="written-rules-actions">
             {defaultRules && (
-              <Button
-                size="small"
-                variant="quiet"
-                onClick={() => {
-                  clearCardNotice("collab");
-                  collabCard.patchDraft({ rules: defaultRules });
-                }}
-              >
+              <Button size="small" variant="quiet" onClick={() => patchCollab({ rules: defaultRules })}>
                 {t("written.action.resetDefault", "恢复默认")}
               </Button>
             )}
-            {collabCard.draft.rules && (
-              <Button
-                size="small"
-                variant="quiet"
-                onClick={() => {
-                  clearCardNotice("collab");
-                  collabCard.patchDraft({ rules: "" });
-                }}
-              >
+            {pageDraft.draft.collab.rules && (
+              <Button size="small" variant="quiet" onClick={() => patchCollab({ rules: "" })}>
                 {t("written.action.clear", "清空")}
               </Button>
             )}
@@ -2276,28 +2247,18 @@ export function GroupEditorForm({
           id="grp-rules"
           className="sp-textarea"
           rows={5}
-          value={collabCard.draft.rules}
+          value={pageDraft.draft.collab.rules}
           placeholder={t("written.groups.field.rulesPh", "填写协作流程、仓库边界、交付与验收约定…")}
-          onChange={(e) => {
-            clearCardNotice("collab");
-            collabCard.patchDraft({ rules: e.target.value });
-          }}
+          onChange={(e) => patchCollab({ rules: e.target.value })}
         />
       </div>
     </ConfigSectionCard>
   );
 
-  // Create mode: single contiguous form without sub-tabs
+  // Create mode: single contiguous form with unified bottom PageSaveBar
   if (isCreate) {
-    return (
-      <form
-        className="sp-form written-editor-form"
-        noValidate
-        onSubmit={(e) => {
-          e.preventDefault();
-          void handleCreateSubmit();
-        }}
-      >
+    const createBody = (
+      <div className="sp-form written-editor-form">
         {prefillBanner && <Notice tone="info" text={prefillBanner} />}
         {initialSeed ? (
           <Notice
@@ -2343,36 +2304,85 @@ export function GroupEditorForm({
           </ConfigSectionCard>
           {collabSection}
         </AdvancedConfigDisclosure>
+      </div>
+    );
 
-        <div className="sp-form-actions written-sticky-actions">
-          <CardSaveBar
-            mode="create"
-            dirty
-            saving={savingCard === "create"}
-            canSave={!avatarBusy}
-            saveLabel={t("written.groups.createSubmit", "创建项目组")}
-            cancelLabel={t("written.action.cancel", "取消")}
-            onSave={handleCreateSubmit}
-            onCancel={onCancel}
-          />
-        </div>
-      </form>
+    const createBar = (
+      <PageSaveBar
+        mode="create"
+        dirty={anyDirty}
+        saving={saving}
+        canSave={!avatarBusy}
+        statusText={t("written.groups.footCreate", "创建后立即落盘 .hikoo/group.json 并解锁右侧组织架构图配置。")}
+        errorText={saveError || undefined}
+        saveLabel={t("written.groups.createSubmit", "创建项目组")}
+        cancelLabel={t("written.action.cancel", "取消")}
+        changeToken={pageDraft.changeToken}
+        onSave={handleCreateSubmit}
+        onCancel={onCancel}
+      />
+    );
+
+    if (framedScroll) {
+      return (
+        <>
+          <div className="paper-scroll-body written-config-scroll">{createBody}</div>
+          {createBar}
+        </>
+      );
+    }
+
+    return (
+      <>
+        {createBody}
+        {createBar}
+      </>
     );
   }
 
-  // Edit mode: 4 ConfigSubTabs with keepMounted panels & per-card independent save
-  const effectiveSubTab: GroupSubTab = subTab === "org" && !orgChartSlot ? "basic" : subTab;
+  // Edit mode: 4 ConfigSubTabs with keepMounted panels & unified bottom PageSaveBar
+  const effectiveSubTab: GroupSubTab = subTab === "org" && !showOrgChartTab ? "basic" : subTab;
   const subTabItems: ConfigSubTabItem<GroupSubTab>[] = [
-    { id: "basic", label: t("written.groups.tab.basic", "基础与归属"), dirty: basicCard.dirty },
-    { id: "members", label: t("written.groups.tab.members", "成员配置"), dirty: membersCard.dirty },
-    { id: "collab", label: t("written.groups.tab.collab", "工具与规矩"), dirty: collabCard.dirty },
+    { id: "basic", label: t("written.groups.tab.basic", "基础与归属"), dirty: basicDirty },
+    { id: "members", label: t("written.groups.tab.members", "成员配置"), dirty: membersDirty },
+    { id: "collab", label: t("written.groups.tab.collab", "工具与规矩"), dirty: collabDirty },
     {
       id: "org",
       label: t("written.groups.tab.org", "组织架构图"),
-      dirty: orgChartDirty,
-      hidden: !orgChartSlot,
+      dirty: orgChartCtrl.isDirty,
+      hidden: !showOrgChartTab,
     },
   ];
+
+  const dirtySections: PageSaveBarDirtySection[] = [];
+  if (basicDirty) {
+    dirtySections.push({
+      id: "basic",
+      label: t("written.groups.tab.basic", "基础与归属"),
+      onJump: () => setSubTab("basic"),
+    });
+  }
+  if (membersDirty) {
+    dirtySections.push({
+      id: "members",
+      label: t("written.groups.tab.members", "成员配置"),
+      onJump: () => setSubTab("members"),
+    });
+  }
+  if (collabDirty) {
+    dirtySections.push({
+      id: "collab",
+      label: t("written.groups.tab.collab", "工具与规矩"),
+      onJump: () => setSubTab("collab"),
+    });
+  }
+  if (showOrgChartTab && orgChartCtrl.isDirty) {
+    dirtySections.push({
+      id: "org",
+      label: t("written.groups.tab.org", "组织架构图"),
+      onJump: () => setSubTab("org"),
+    });
+  }
 
   const panels = (
     <div className="sp-form written-editor-form">
@@ -2386,12 +2396,33 @@ export function GroupEditorForm({
       <ConfigSubTabPanel id="collab" activeValue={effectiveSubTab} idPrefix="grp" keepMounted>
         {collabSection}
       </ConfigSubTabPanel>
-      {orgChartSlot && (
+      {showOrgChartTab && editing && liveGroupForOrgChart && (
         <ConfigSubTabPanel id="org" activeValue={effectiveSubTab} idPrefix="grp" keepMounted>
-          {orgChartSlot}
+          <OrgChartEditorSection
+            workspaceId={editing.workspaceId}
+            group={liveGroupForOrgChart}
+            controller={orgChartCtrl}
+            statuses={statuses ?? EMPTY_STATUS_MAP}
+            memberAvatars={memberAvatars}
+            saving={saving}
+            onForceOverwriteSave={() => handleSaveEdit({ forceOrgOverwrite: true })}
+          />
         </ConfigSubTabPanel>
       )}
     </div>
+  );
+
+  const editSaveBar = (
+    <PageSaveBar
+      dirty={anyDirty}
+      saving={saving}
+      canSave={!avatarBusy && !orgChartCtrl.generating}
+      dirtySections={dirtySections}
+      errorText={saveError || undefined}
+      changeToken={`${pageDraft.changeToken}:${orgChartCtrl.changeToken}`}
+      onSave={() => handleSaveEdit()}
+      onReset={handleResetEdit}
+    />
   );
 
   return (
@@ -2411,6 +2442,7 @@ export function GroupEditorForm({
       ) : (
         panels
       )}
+      {editSaveBar}
     </>
   );
 }

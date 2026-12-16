@@ -48,7 +48,6 @@ import {
   Icon,
   memberDisplayName,
   type CatalogResponse,
-  type GroupMember,
   type GroupTemplateItem,
   type MainSectionNavPayload,
   type OnboardingBrowseTemplatesRequest,
@@ -381,6 +380,7 @@ export function TemplatesPage({
     try {
       const saved = await bridge.invoke<{
         id: string;
+        userTags?: string[];
         template?: Partial<GroupTemplateItem> & { "x-hikoo-market"?: GroupTemplateItem["market"]; categories?: string[] };
       }>("templates.save", { ...payload });
       const savedRec = saved.template;
@@ -388,6 +388,12 @@ export function TemplatesPage({
         const existing = prev.find((item) => item.id === saved.id);
         const market = savedRec?.["x-hikoo-market"] ?? existing?.market;
         const marketCategories = market?.marketCategories ?? savedRec?.categories ?? existing?.marketCategories;
+        const nextUserTags =
+          Array.isArray(saved.userTags)
+            ? [...saved.userTags]
+            : payload.userTags !== undefined
+              ? [...payload.userTags]
+              : (existing?.userTags ?? []);
         const nextItem: GroupTemplateItem = {
           ...(existing ?? {}),
           ...(savedRec ?? {}),
@@ -402,7 +408,7 @@ export function TemplatesPage({
           description: savedRec ? savedRec.description : payload.description,
           updatedAt: savedRec?.updatedAt ?? new Date().toISOString(),
           source: savedRec?.source ?? existing?.source ?? "local",
-          userTags: payload.userTags !== undefined ? [...payload.userTags] : (existing?.userTags ?? []),
+          userTags: nextUserTags,
           ...(market ? { market } : {}),
           ...(marketCategories ? { marketCategories } : {}),
         };
@@ -443,14 +449,6 @@ export function TemplatesPage({
     } finally {
       if (isCreate) setCreateSubmitting(false);
     }
-  };
-
-  const handleSaveTemplateUserTags = async (templateId: string, tags: string[]) => {
-    if (!bridge) throw new Error("暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。");
-    const saved = await bridge.invoke<string[]>("templates.setUserTags", { id: templateId, tags });
-    const nextTags = Array.isArray(saved) ? saved : tags;
-    setTemplates((prev) => prev.map((t) => (t.id === templateId ? { ...t, userTags: nextTags } : t)));
-    onStatus("已更新模板「我的标签」（即时生效，仅本机生效）。");
   };
 
   const handleCloneTemplate = async (tpl: GroupTemplateItem) => {
@@ -743,7 +741,6 @@ export function TemplatesPage({
               userTagSuggestions={userTagSuggestions}
               onBack={creatingNew ? (tier === "mobile" ? requestCancelCreate : undefined) : mobileBack}
               onSave={handleSaveTemplate}
-              onSaveUserTags={handleSaveTemplateUserTags}
               onOpenEvaluate={
                 isEvaluationFeatureEnabled()
                   ? (tpl) => {

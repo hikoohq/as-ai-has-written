@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import {
   Button,
-  CardSaveBar,
   ConfigSectionCard,
   ConfirmDialog,
   DetailBar,
@@ -10,10 +9,11 @@ import {
   IdentitySelect,
   ListDetailLayout,
   Notice,
+  PageSaveBar,
   PaperSegmented,
-  SaveBoundaryPill,
   StatusBadge,
   formatVortexError,
+  usePageDraftState,
   useUiBridge,
   useUiLocale,
   useViewportTier,
@@ -99,10 +99,9 @@ function parseMinutes(raw: string): number {
   return num;
 }
 
-function sameDraft(a: GlobalDraft | WorkspaceDraft | null, b: GlobalDraft | WorkspaceDraft | null): boolean {
-  if (!a || !b) return true;
-  return JSON.stringify(a) === JSON.stringify(b);
-}
+type HistorianScopeDraft =
+  | { scope: "global"; data: GlobalDraft }
+  | { scope: "workspace"; data: WorkspaceDraft };
 
 export interface HistorianConfigTabProps {
   config: HistorianConfigStateResponse | null;
@@ -132,45 +131,61 @@ export function HistorianConfigTab({
   const [desktopMode, setDesktopMode] = useState<ListDetailMode>("split");
   const [mobileView, setMobileView] = useState<"list" | "detail">("list");
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [pendingSelectKey, setPendingSelectKey] = useState<string | null>(null);
-
-  const [globalDraft, setGlobalDraft] = useState<GlobalDraft | null>(null);
-  const [wsDraft, setWsDraft] = useState<WorkspaceDraft | null>(null);
 
   const selectedWorkspace = useMemo(
     () => (selectedKey === GLOBAL_KEY ? null : config?.workspaces.find((w) => w.workspaceId === selectedKey) ?? null),
     [config?.workspaces, selectedKey],
   );
 
-  const baseGlobalDraft = useMemo(() => (config ? buildGlobalDraft(config.global) : null), [config]);
-  const baseWsDraft = useMemo(() => (selectedWorkspace ? buildWorkspaceDraft(selectedWorkspace) : null), [selectedWorkspace]);
-
-  const isDirty = useMemo(() => {
-    if (selectedKey === GLOBAL_KEY) return !sameDraft(globalDraft, baseGlobalDraft);
-    return !sameDraft(wsDraft, baseWsDraft);
-  }, [baseGlobalDraft, baseWsDraft, globalDraft, selectedKey, wsDraft]);
-
-  const isDirtyRef = useRef(isDirty);
-  isDirtyRef.current = isDirty;
-  const hydratedKeyRef = useRef<string | null>(null);
+  const effectiveKey = config && selectedKey !== GLOBAL_KEY && !selectedWorkspace ? GLOBAL_KEY : selectedKey;
 
   useEffect(() => {
-    if (!config) return;
-    if (selectedKey !== GLOBAL_KEY && !selectedWorkspace) {
-      hydratedKeyRef.current = GLOBAL_KEY;
+    if (config && selectedKey !== GLOBAL_KEY && !selectedWorkspace) {
       setSelectedKey(GLOBAL_KEY);
-      setGlobalDraft(buildGlobalDraft(config.global));
-      return;
-    }
-    const switching = hydratedKeyRef.current !== selectedKey;
-    if (!switching && isDirtyRef.current) return;
-    hydratedKeyRef.current = selectedKey;
-    if (selectedKey === GLOBAL_KEY) {
-      setGlobalDraft(buildGlobalDraft(config.global));
-    } else if (selectedWorkspace) {
-      setWsDraft(buildWorkspaceDraft(selectedWorkspace));
     }
   }, [config, selectedKey, selectedWorkspace]);
+
+  const serverScopeDraft = useMemo<HistorianScopeDraft | null>(() => {
+    if (!config) return null;
+    if (effectiveKey === GLOBAL_KEY || !selectedWorkspace) {
+      return { scope: "global", data: buildGlobalDraft(config.global) };
+    }
+    return { scope: "workspace", data: buildWorkspaceDraft(selectedWorkspace) };
+  }, [config, effectiveKey, selectedWorkspace]);
+
+  const pageDraft = usePageDraftState<HistorianScopeDraft | null>(serverScopeDraft, {
+    entityKey: effectiveKey,
+  });
+
+  const isDirty = pageDraft.dirty;
+  const globalDraft = pageDraft.draft?.scope === "global" ? pageDraft.draft.data : null;
+  const wsDraft = pageDraft.draft?.scope === "workspace" ? pageDraft.draft.data : null;
+
+  useEffect(() => {
+    setSaveError("");
+  }, [effectiveKey]);
+
+  const updateGlobalDraft = useCallback(
+    (patch: Partial<GlobalDraft>) => {
+      setSaveError("");
+      pageDraft.setDraft((prev) =>
+        prev?.scope === "global" ? { scope: "global", data: { ...prev.data, ...patch } } : prev,
+      );
+    },
+    [pageDraft],
+  );
+
+  const updateWsDraft = useCallback(
+    (patch: Partial<WorkspaceDraft>) => {
+      setSaveError("");
+      pageDraft.setDraft((prev) =>
+        prev?.scope === "workspace" ? { scope: "workspace", data: { ...prev.data, ...patch } } : prev,
+      );
+    },
+    [pageDraft],
+  );
 
   useEffect(() => {
     if (!focusSeq) return;
@@ -222,10 +237,12 @@ export function HistorianConfigTab({
   const handleSaveGlobal = useCallback(async () => {
     if (!bridge || !globalDraft || saving) return;
     setSaving(true);
+    setSaveError("");
     try {
       const minutes = parseMinutes(globalDraft.autoIntervalMinutes);
       const ref = decodeSecretaryIdentityKey(globalDraft.identityKey);
-      const next = await bridge.invoke<HistorianConfigStateResponse>("historian.config.saveGlobal", {
+      const next = await bridge.invoke<HistorianConfigStateResponse>("historian.config.save", {
+        scope: "global",
         enabled: globalDraft.enabled,
         ...(ref.identity ? { identityId: ref.identity } : { identityId: "" }),
         ...(ref.harness ? { harnessId: ref.harness } : { harnessId: "" }),
@@ -237,74 +254,89 @@ export function HistorianConfigTab({
         defaultInstruction: globalDraft.defaultInstruction.trim(),
       });
       onConfigUpdated(next);
-      setGlobalDraft(buildGlobalDraft(next.global));
+      pageDraft.replace({ scope: "global", data: buildGlobalDraft(next.global) });
       onStatus(t("written.historian.savedGlobal", "已保存全局默认忆庭策略。"));
     } catch (err) {
-      onStatus(formatVortexError(err), true);
+      const msg = formatVortexError(err);
+      setSaveError(msg);
+      onStatus(msg, true);
     } finally {
       setSaving(false);
     }
-  }, [bridge, globalDraft, onConfigUpdated, onStatus, saving]);
+  }, [bridge, globalDraft, onConfigUpdated, onStatus, pageDraft, saving]);
 
-  const handleSaveWorkspace = useCallback(
-    async (forceInherit = false) => {
-      if (!bridge || !selectedWorkspace || !wsDraft || saving) return;
-      setSaving(true);
-      try {
-        const mode: HistorianConfigMode = forceInherit ? "inherit" : wsDraft.mode;
-        let payload: Record<string, unknown> = { workspaceId: selectedWorkspace.workspaceId, mode };
-        if (mode === "override") {
-          const base = baseWsDraft ?? buildWorkspaceDraft(selectedWorkspace);
-          const override: Record<string, unknown> = {};
-          if (wsDraft.enabled !== base.enabled || selectedWorkspace.effective.mode === "disabled") {
-            override.enabled = wsDraft.enabled;
-          }
-          if (wsDraft.identityKey !== base.identityKey) {
-            const ref = decodeSecretaryIdentityKey(wsDraft.identityKey);
-            if (ref.identity) override.identityId = ref.identity;
-            else if (ref.harness) override.harnessId = ref.harness;
-            else {
-              override.identityId = "";
-              override.harnessId = "";
-            }
-          }
-          if (wsDraft.overrideName.trim() !== base.overrideName.trim()) {
-            override.overrideName = wsDraft.overrideName.trim();
-          }
-          if (wsDraft.overrideAvatar.trim() !== base.overrideAvatar.trim()) {
-            override.overrideAvatar = wsDraft.overrideAvatar.trim();
-          }
-          if (wsDraft.promptOnClose !== base.promptOnClose) {
-            override.promptOnClose = wsDraft.promptOnClose;
-          }
-          if (wsDraft.autoIntervalMinutes.trim() !== base.autoIntervalMinutes.trim()) {
-            override.autoIntervalMinutes = parseMinutes(wsDraft.autoIntervalMinutes);
-          }
-          if (wsDraft.repoDocsRelPath.trim() !== base.repoDocsRelPath.trim()) {
-            override.repoDocsRelPath = wsDraft.repoDocsRelPath.trim();
-          }
-          if (wsDraft.defaultInstruction.trim() !== base.defaultInstruction.trim()) {
-            override.defaultInstruction = wsDraft.defaultInstruction.trim();
-          }
-          payload = {
-            workspaceId: selectedWorkspace.workspaceId,
-            mode: "override",
-            override,
-          };
+  const handleSaveWorkspace = useCallback(async () => {
+    if (!bridge || !selectedWorkspace || !wsDraft || saving) return;
+    setSaving(true);
+    setSaveError("");
+    try {
+      const mode: HistorianConfigMode = wsDraft.mode;
+      let payload: Record<string, unknown> = {
+        scope: "workspace",
+        workspaceId: selectedWorkspace.workspaceId,
+        mode,
+      };
+      if (mode === "override") {
+        const base =
+          pageDraft.baseline?.scope === "workspace"
+            ? pageDraft.baseline.data
+            : buildWorkspaceDraft(selectedWorkspace);
+        const override: Record<string, unknown> = {};
+        if (wsDraft.enabled !== base.enabled || selectedWorkspace.effective.mode === "disabled") {
+          override.enabled = wsDraft.enabled;
         }
-        const next = await bridge.invoke<HistorianConfigStateResponse>("historian.config.saveWorkspace", payload);
-        onConfigUpdated(next);
-        const updatedWs = next.workspaces.find((w) => w.workspaceId === selectedWorkspace.workspaceId);
-        if (updatedWs) setWsDraft(buildWorkspaceDraft(updatedWs));
-        onStatus(t("written.historian.savedWorkspace", "已保存工作区忆庭策略。"));
-      } catch (err) {
-        onStatus(formatVortexError(err), true);
-      } finally {
-        setSaving(false);
+        if (wsDraft.identityKey !== base.identityKey) {
+          const ref = decodeSecretaryIdentityKey(wsDraft.identityKey);
+          if (ref.identity) override.identityId = ref.identity;
+          else if (ref.harness) override.harnessId = ref.harness;
+          else {
+            override.identityId = "";
+            override.harnessId = "";
+          }
+        }
+        if (wsDraft.overrideName.trim() !== base.overrideName.trim()) {
+          override.overrideName = wsDraft.overrideName.trim();
+        }
+        if (wsDraft.overrideAvatar.trim() !== base.overrideAvatar.trim()) {
+          override.overrideAvatar = wsDraft.overrideAvatar.trim();
+        }
+        if (wsDraft.promptOnClose !== base.promptOnClose) {
+          override.promptOnClose = wsDraft.promptOnClose;
+        }
+        if (wsDraft.autoIntervalMinutes.trim() !== base.autoIntervalMinutes.trim()) {
+          override.autoIntervalMinutes = parseMinutes(wsDraft.autoIntervalMinutes);
+        }
+        if (wsDraft.repoDocsRelPath.trim() !== base.repoDocsRelPath.trim()) {
+          override.repoDocsRelPath = wsDraft.repoDocsRelPath.trim();
+        }
+        if (wsDraft.defaultInstruction.trim() !== base.defaultInstruction.trim()) {
+          override.defaultInstruction = wsDraft.defaultInstruction.trim();
+        }
+        payload = {
+          scope: "workspace",
+          workspaceId: selectedWorkspace.workspaceId,
+          mode: "override",
+          override,
+        };
       }
-    },
-    [baseWsDraft, bridge, onConfigUpdated, onStatus, saving, selectedWorkspace, wsDraft],
-  );
+      const next = await bridge.invoke<HistorianConfigStateResponse>("historian.config.save", payload);
+      onConfigUpdated(next);
+      const updatedWs = next.workspaces.find((w) => w.workspaceId === selectedWorkspace.workspaceId);
+      if (updatedWs) pageDraft.replace({ scope: "workspace", data: buildWorkspaceDraft(updatedWs) });
+      onStatus(t("written.historian.savedWorkspace", "已保存工作区忆庭策略。"));
+    } catch (err) {
+      const msg = formatVortexError(err);
+      setSaveError(msg);
+      onStatus(msg, true);
+    } finally {
+      setSaving(false);
+    }
+  }, [bridge, onConfigUpdated, onStatus, pageDraft, saving, selectedWorkspace, wsDraft]);
+
+  const handleReset = useCallback(() => {
+    setSaveError("");
+    pageDraft.reset();
+  }, [pageDraft]);
 
   const badgeForWorkspace = (item: HistorianWorkspaceConfigItem): { label: string; tone: StatusTone } => {
     if (item.effective.mode === "disabled") {
@@ -529,7 +561,7 @@ export function HistorianConfigTab({
         text={t("written.historian.globalSub", "存储于 ~/.hikoo/historian.json，所有选择「继承全局」的工作区与回响默认沿用此策略。")}
       />
     </div>
-  ) : selectedKey === GLOBAL_KEY && globalDraft ? (
+  ) : effectiveKey === GLOBAL_KEY && globalDraft ? (
     <>
       <DetailBar
         className="written-detail-bar"
@@ -551,29 +583,31 @@ export function HistorianConfigTab({
         )}
         <ConfigSectionCard
           title={t("written.historian.secPolicy.title", "忆庭身份与自动化策略")}
-          subtitle={t("written.historian.secPolicy.sub", "配置忆庭底层身份、启用状态、结项提醒、定时周期、L2 仓库知识目录与默认提炼提示词，统一保存。")}
+          subtitle={t("written.historian.secPolicy.sub", "配置忆庭底层身份、启用状态、结项提醒、定时周期、L2 仓库知识目录与默认提炼提示词。")}
           dirty={isDirty}
-          badge={<SaveBoundaryPill state={isDirty ? "dirty" : "active"} />}
-          footHint={isDirty ? t("written.pill.unsavedChanges", "有未保存改动") : undefined}
-          footActions={
-            <CardSaveBar
-              dirty={isDirty}
-              saving={saving}
-              saveLabel={t("written.historian.saveGlobal", "保存全局策略")}
-              changeToken={globalDraft}
-              onSave={handleSaveGlobal}
-              onReset={() => baseGlobalDraft && setGlobalDraft(baseGlobalDraft)}
-            />
-          }
         >
           {renderPolicyFieldGroups(
             globalDraft,
-            (patch) => setGlobalDraft((prev) => (prev ? { ...prev, ...patch } : prev)),
+            updateGlobalDraft,
             t("written.historian.enableGlobal", "启用全局默认忆庭"),
             !globalDraft.identityKey,
           )}
         </ConfigSectionCard>
       </div>
+      <PageSaveBar
+        dirty={isDirty}
+        saving={saving}
+        errorText={saveError || undefined}
+        dirtySections={
+          isDirty
+            ? [{ id: "global-policy", label: t("written.historian.secPolicy.title", "忆庭身份与自动化策略") }]
+            : undefined
+        }
+        saveLabel={t("written.historian.saveGlobal", "保存全局策略")}
+        changeToken={pageDraft.changeToken}
+        onSave={handleSaveGlobal}
+        onReset={handleReset}
+      />
     </>
   ) : selectedWorkspace && wsDraft ? (
     <>
@@ -595,20 +629,8 @@ export function HistorianConfigTab({
 
         <ConfigSectionCard
           title={t("written.historian.secMode.title", "工作区生效模式与策略")}
-          subtitle={t("written.historian.secMode.sub", "选择继承全局默认、按本工作区覆写参数，或在此工作区显式关闭忆庭；整卡统一保存。")}
+          subtitle={t("written.historian.secMode.sub", "选择继承全局默认、按本工作区覆写参数，或在此工作区显式关闭忆庭。")}
           dirty={isDirty}
-          badge={<SaveBoundaryPill state={isDirty ? "dirty" : "active"} />}
-          footHint={isDirty ? t("written.pill.unsavedChanges", "有未保存改动") : undefined}
-          footActions={
-            <CardSaveBar
-              dirty={isDirty}
-              saving={saving}
-              saveLabel={t("written.historian.saveWorkspace", "保存工作区策略")}
-              changeToken={wsDraft}
-              onSave={() => handleSaveWorkspace(wsDraft.mode === "inherit")}
-              onReset={() => baseWsDraft && setWsDraft(baseWsDraft)}
-            />
-          }
         >
           <PaperSegmented
             fullWidth
@@ -617,15 +639,10 @@ export function HistorianConfigTab({
             options={modeOptions}
             value={wsDraft.mode}
             onChange={(nextMode) =>
-              setWsDraft((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      mode: nextMode,
-                      ...(nextMode === "override" ? { enabled: true } : {}),
-                    }
-                  : prev,
-              )
+              updateWsDraft({
+                mode: nextMode,
+                ...(nextMode === "override" ? { enabled: true } : {}),
+              })
             }
           />
           {wsDraft.mode === "disabled" && (
@@ -634,7 +651,7 @@ export function HistorianConfigTab({
           {wsDraft.mode === "override" &&
             renderPolicyFieldGroups(
               wsDraft,
-              (patch) => setWsDraft((prev) => (prev ? { ...prev, ...patch } : prev)),
+              updateWsDraft,
               t("written.historian.enableWorkspace", "在本工作区启用忆庭"),
               !wsDraft.identityKey,
             )}
@@ -644,7 +661,6 @@ export function HistorianConfigTab({
           <ConfigSectionCard
             title={t("written.historian.secInherited.title", "当前继承生效参数")}
             subtitle={t("written.historian.secInherited.sub", "以下参数自动同步自「全局默认」，修改全局默认后立即生效。")}
-            badge={<SaveBoundaryPill state="locked" />}
             actions={
               <Button size="small" variant="quiet" onClick={() => requestSelection(GLOBAL_KEY)}>
                 {t("written.historian.goGlobalConfig", "前往全局默认配置 →")}
@@ -690,6 +706,20 @@ export function HistorianConfigTab({
           </ConfigSectionCard>
         )}
       </div>
+      <PageSaveBar
+        dirty={isDirty}
+        saving={saving}
+        errorText={saveError || undefined}
+        dirtySections={
+          isDirty
+            ? [{ id: "workspace-policy", label: t("written.historian.secMode.title", "工作区生效模式与策略") }]
+            : undefined
+        }
+        saveLabel={t("written.historian.saveWorkspace", "保存工作区策略")}
+        changeToken={pageDraft.changeToken}
+        onSave={handleSaveWorkspace}
+        onReset={handleReset}
+      />
     </>
   ) : null;
 

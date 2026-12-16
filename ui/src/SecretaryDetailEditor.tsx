@@ -3,26 +3,28 @@ import {
   ActionMenu,
   AiContextIndicator,
   Button,
-  CardSaveBar,
   ConfirmDialog,
   ConfigSectionCard,
   ConfigSubTabPanel,
   ConfigSubTabs,
+  deepEqualSlice,
   DetailBar,
   EmptyState,
   Field,
   MarketCategoryList,
-  SaveBoundaryPill,
+  PageSaveBar,
   StatusBadge,
   targetLabel,
   UserTagEditor,
   focusFormField,
   formatVortexError,
+  usePageDraftState,
   usePaperToast,
   useUiBridge,
   useUiEvent,
   useUiLocale,
   type ActionMenuItem,
+  type PageSaveBarDirtySection,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
@@ -52,7 +54,10 @@ import {
   SecretaryDispatchOnlyField,
   SecretaryPatrolIntervalField,
 } from "./SecretaryApprovalModeField.js";
-import { SecretaryBindingsSections } from "./SecretaryBindingsSections.js";
+import {
+  SecretaryBindingsSections,
+  type SecretaryGroupRoleValue,
+} from "./SecretaryBindingsSections.js";
 import { SecretaryPermissionsField, secretaryPermissionsEqual } from "./SecretaryPermissionsField.js";
 import { isSecretaryNotFoundError } from "./written-errors.js";
 import {
@@ -70,6 +75,7 @@ import {
   DEFAULT_SECRETARY_PERMISSIONS,
   decodeSecretaryIdentityKey,
   encodeSecretaryIdentityKey,
+  groupCoSecretaryIds,
   Icon,
   labelForSecretaryState,
   resolveSecretaryAvatar,
@@ -88,21 +94,32 @@ import {
 } from "./types.js";
 
 type DetailSubTab = "basic" | "persona" | "bindings";
-type BasicField =
-  | "name"
-  | "avatar"
-  | "bio"
-  | "identity"
-  | "enabled"
-  | "dispatchOnly"
-  | "autoEscalateIdle"
-  | "autoStart"
-  | "patrolIntervalMinutes"
-  | "sessionRotation"
-  | "fallbackIdentities"
-  | "fallback";
 
 const DEFAULT_SECRETARY_ROTATION_MB = 20;
+
+interface SecretaryPageDraft {
+  name: string;
+  avatar: string;
+  bio: string;
+  identity: string;
+  enabled: boolean;
+  dispatchOnly: boolean;
+  autoEscalateIdle: boolean;
+  autoStart: boolean;
+  patrolIntervalMinutes: number;
+  rotationEnabled: boolean;
+  rotationMbInput: string;
+  fallbackIdentities: string[];
+  fallbackMaxWaitHours: string;
+  fallbackMode: GroupFallbackMode;
+  permissions: SecretaryPermissions;
+  approvalMode: SecretaryApprovalMode;
+  userTags: string[];
+  soul: string;
+  memory: string;
+  primaryGroupIds: string[];
+  coGroupIds: string[];
+}
 
 function fallbackChainKey(ids?: readonly string[]): string {
   return Array.isArray(ids) && ids.length > 0 ? ids.join("\0") : "";
@@ -110,11 +127,6 @@ function fallbackChainKey(ids?: readonly string[]): string {
 
 function fallbackPolicyKey(maxWaitHours: string, mode: GroupFallbackMode): string {
   return `${mode}:${maxWaitHours.trim()}`;
-}
-
-function serverFallbackPolicyKey(cfg: SecretaryStateResponse["config"]): string {
-  const resolved = resolveFallbackDraftValues(cfg.fallback);
-  return fallbackPolicyKey(resolved.maxWaitHours, resolved.mode);
 }
 
 function resolveServerRotationMb(cfg: SecretaryStateResponse["config"]): number {
@@ -126,9 +138,108 @@ function rotationKey(enabled: boolean, mbInput: string): string {
   return enabled ? `on:${mbInput.trim()}` : "off";
 }
 
-function serverRotationKey(cfg: SecretaryStateResponse["config"]): string {
+function groupSetKey(ids: readonly string[]): string {
+  return [...new Set(ids)].sort().join("\0");
+}
+
+function groupBindingsKey(primaryIds: readonly string[], coIds: readonly string[]): string {
+  return `${groupSetKey(primaryIds)}\u0001${groupSetKey(coIds)}`;
+}
+
+function emptySecretaryDraft(): SecretaryPageDraft {
+  return {
+    name: "",
+    avatar: "",
+    bio: "",
+    identity: "",
+    enabled: false,
+    dispatchOnly: true,
+    autoEscalateIdle: true,
+    autoStart: false,
+    patrolIntervalMinutes: 0,
+    rotationEnabled: true,
+    rotationMbInput: String(DEFAULT_SECRETARY_ROTATION_MB),
+    fallbackIdentities: [],
+    fallbackMaxWaitHours: "10",
+    fallbackMode: "prompt",
+    permissions: { ...DEFAULT_SECRETARY_PERMISSIONS },
+    approvalMode: "manual",
+    userTags: [],
+    soul: "",
+    memory: "",
+    primaryGroupIds: [],
+    coGroupIds: [],
+  };
+}
+
+function buildServerSecretaryDraft(
+  state: SecretaryStateResponse | null,
+  groups: readonly GroupSummary[],
+): SecretaryPageDraft {
+  if (!state) return emptySecretaryDraft();
+  const cfg = state.config;
   const mb = resolveServerRotationMb(cfg);
-  return mb > 0 ? `on:${mb}` : "off";
+  const fb = resolveFallbackDraftValues(cfg.fallback);
+  const primaryGroupIds = [...new Set(state.managedGroupIds ?? [])];
+  const primarySet = new Set(primaryGroupIds);
+  const coSource =
+    state.coManagedGroupIds ??
+    groups.filter((g) => groupCoSecretaryIds(g).includes(cfg.id)).map((g) => g.workspaceId);
+  const coGroupIds = [...new Set(coSource)].filter((id) => !primarySet.has(id));
+  return {
+    name: cfg.name ?? "秘书",
+    avatar: cfg.avatar ?? "",
+    bio: cfg.bio ?? "",
+    identity: encodeSecretaryIdentityKey(cfg),
+    enabled: Boolean(cfg.enabled),
+    dispatchOnly: resolveSecretaryDispatchOnly(cfg),
+    autoEscalateIdle: cfg.autoEscalateIdle !== false,
+    autoStart: Boolean(cfg.autoStart),
+    patrolIntervalMinutes: cfg.patrolIntervalMinutes ?? 0,
+    rotationEnabled: mb > 0,
+    rotationMbInput: String(mb > 0 ? mb : DEFAULT_SECRETARY_ROTATION_MB),
+    fallbackIdentities: Array.isArray(cfg.fallbackIdentities) ? [...cfg.fallbackIdentities] : [],
+    fallbackMaxWaitHours: fb.maxWaitHours,
+    fallbackMode: fb.mode,
+    permissions: resolveSecretaryPermissions(cfg),
+    approvalMode: resolveSecretaryApprovalMode(cfg),
+    userTags: state.userTags ? [...state.userTags] : [],
+    soul: state.soul ?? "",
+    memory: state.memory ?? "",
+    primaryGroupIds,
+    coGroupIds,
+  };
+}
+
+function isBasicDraftDirty(draft: SecretaryPageDraft, baseline: SecretaryPageDraft): boolean {
+  return (
+    draft.name !== baseline.name ||
+    draft.avatar !== baseline.avatar ||
+    draft.bio !== baseline.bio ||
+    draft.identity !== baseline.identity ||
+    draft.enabled !== baseline.enabled ||
+    draft.dispatchOnly !== baseline.dispatchOnly ||
+    draft.autoEscalateIdle !== baseline.autoEscalateIdle ||
+    draft.autoStart !== baseline.autoStart ||
+    draft.patrolIntervalMinutes !== baseline.patrolIntervalMinutes ||
+    rotationKey(draft.rotationEnabled, draft.rotationMbInput) !==
+      rotationKey(baseline.rotationEnabled, baseline.rotationMbInput) ||
+    fallbackChainKey(draft.fallbackIdentities) !== fallbackChainKey(baseline.fallbackIdentities) ||
+    fallbackPolicyKey(draft.fallbackMaxWaitHours, draft.fallbackMode) !==
+      fallbackPolicyKey(baseline.fallbackMaxWaitHours, baseline.fallbackMode)
+  );
+}
+
+function equalSecretaryDraft(a: SecretaryPageDraft, b: SecretaryPageDraft): boolean {
+  return (
+    !isBasicDraftDirty(a, b) &&
+    a.approvalMode === b.approvalMode &&
+    secretaryPermissionsEqual(a.permissions, b.permissions) &&
+    deepEqualSlice(a.userTags, b.userTags) &&
+    a.soul === b.soul &&
+    a.memory === b.memory &&
+    groupBindingsKey(a.primaryGroupIds, a.coGroupIds) === groupBindingsKey(b.primaryGroupIds, b.coGroupIds)
+  );
 }
 
 export interface SecretaryDetailEditorProps {
@@ -241,157 +352,32 @@ export function SecretaryDetailEditor({
   const locale = useUiLocale();
   const [state, setState] = useState<SecretaryStateResponse | null>(null);
   const [subTab, setSubTab] = useState<DetailSubTab>("basic");
-
-  const [name, setName] = useState("");
-  const [avatar, setAvatar] = useState("");
-  const [bio, setBio] = useState("");
-  const [userTags, setUserTags] = useState<string[]>([]);
-  const [identity, setIdentity] = useState("");
-  const [enabled, setEnabled] = useState(false);
-  const [dispatchOnly, setDispatchOnly] = useState(true);
-  const [autoEscalateIdle, setAutoEscalateIdle] = useState(true);
-  const [autoStart, setAutoStart] = useState(false);
-  const [patrolIntervalMinutes, setPatrolIntervalMinutes] = useState(0);
-  const [rotationEnabled, setRotationEnabled] = useState(true);
-  const [rotationMbInput, setRotationMbInput] = useState(String(DEFAULT_SECRETARY_ROTATION_MB));
-  const [fallbackIdentities, setFallbackIdentities] = useState<string[]>([]);
-  const [fallbackMaxWaitHours, setFallbackMaxWaitHours] = useState("10");
-  const [fallbackMode, setFallbackMode] = useState<GroupFallbackMode>("prompt");
   const lastNonZeroRotationMbRef = useRef(DEFAULT_SECRETARY_ROTATION_MB);
   const identityFieldRef = useRef<HTMLDivElement | null>(null);
-  const [savingBasic, setSavingBasic] = useState(false);
+  const [savingAll, setSavingAll] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [avatarBusy, setAvatarBusy] = useState(false);
-  const [basicSubmitAttempted, setBasicSubmitAttempted] = useState(false);
+  const [submitAttempted, setSubmitAttempted] = useState(false);
+  const [confirmReassignSave, setConfirmReassignSave] = useState(false);
   const toast = usePaperToast();
-
-  const [permissions, setPermissions] = useState<SecretaryPermissions>(() => ({ ...DEFAULT_SECRETARY_PERMISSIONS }));
-  const [approvalMode, setApprovalMode] = useState<SecretaryApprovalMode>("manual");
-  const [savingPermissions, setSavingPermissions] = useState(false);
-
-  const [soul, setSoul] = useState("");
-  const [memory, setMemory] = useState("");
-  const [savingSoul, setSavingSoul] = useState(false);
-  const [savingMemory, setSavingMemory] = useState(false);
-  const [groupsDirty, setGroupsDirty] = useState(false);
   const [headerBusy, setHeaderBusy] = useState<string | null>(null);
   const [confirmSetChief, setConfirmSetChief] = useState(false);
   const [chiefBusy, setChiefBusy] = useState(false);
-
-  const basicTouchedRef = useRef<Set<BasicField>>(new Set());
-  const basicValuesRef = useRef({
-    name: "",
-    avatar: "",
-    bio: "",
-    identity: "",
-    enabled: false,
-    dispatchOnly: true,
-    autoEscalateIdle: true,
-    autoStart: false,
-    patrolIntervalMinutes: 0,
-    sessionRotation: `on:${DEFAULT_SECRETARY_ROTATION_MB}`,
-    fallbackIdentities: "",
-    fallback: "prompt:10",
-  });
-  basicValuesRef.current = {
-    name,
-    avatar,
-    bio,
-    identity,
-    enabled,
-    dispatchOnly,
-    autoEscalateIdle,
-    autoStart,
-    patrolIntervalMinutes,
-    sessionRotation: rotationKey(rotationEnabled, rotationMbInput),
-    fallbackIdentities: fallbackChainKey(fallbackIdentities),
-    fallback: fallbackPolicyKey(fallbackMaxWaitHours, fallbackMode),
-  };
-  const permissionsDirtyRef = useRef(false);
-  const soulDirtyRef = useRef(false);
-  const memoryDirtyRef = useRef(false);
-  const soulValRef = useRef("");
-  const memoryValRef = useRef("");
-  soulValRef.current = soul;
-  memoryValRef.current = memory;
-
-  const hydratedIdRef = useRef<string | null>(null);
-
-  const syncBasicFromConfig = useCallback((cfg: SecretaryStateResponse["config"], resetTouched: boolean) => {
-    if (resetTouched) basicTouchedRef.current.clear();
-    const touched = basicTouchedRef.current;
-    if (resetTouched || !touched.has("name")) setName(cfg.name ?? "秘书");
-    if (resetTouched || !touched.has("avatar")) setAvatar(cfg.avatar ?? "");
-    if (resetTouched || !touched.has("bio")) setBio(cfg.bio ?? "");
-    if (resetTouched || !touched.has("identity")) setIdentity(encodeSecretaryIdentityKey(cfg));
-    if (resetTouched || !touched.has("enabled")) setEnabled(Boolean(cfg.enabled));
-    if (resetTouched || !touched.has("dispatchOnly")) setDispatchOnly(resolveSecretaryDispatchOnly(cfg));
-    if (resetTouched || !touched.has("autoEscalateIdle")) setAutoEscalateIdle(cfg.autoEscalateIdle !== false);
-    if (resetTouched || !touched.has("autoStart")) setAutoStart(Boolean(cfg.autoStart));
-    if (resetTouched || !touched.has("patrolIntervalMinutes")) setPatrolIntervalMinutes(cfg.patrolIntervalMinutes ?? 0);
-    if (resetTouched || !touched.has("sessionRotation")) {
-      const mb = resolveServerRotationMb(cfg);
-      if (mb > 0) {
-        lastNonZeroRotationMbRef.current = mb;
-        setRotationEnabled(true);
-        setRotationMbInput(String(mb));
-      } else {
-        setRotationEnabled(false);
-        if (resetTouched) {
-          lastNonZeroRotationMbRef.current = DEFAULT_SECRETARY_ROTATION_MB;
-          setRotationMbInput(String(DEFAULT_SECRETARY_ROTATION_MB));
-        }
-      }
-    }
-    if (resetTouched || !touched.has("fallbackIdentities")) {
-      setFallbackIdentities(Array.isArray(cfg.fallbackIdentities) ? [...cfg.fallbackIdentities] : []);
-    }
-    if (resetTouched || !touched.has("fallback")) {
-      const fb = resolveFallbackDraftValues(cfg.fallback);
-      setFallbackMaxWaitHours(fb.maxWaitHours);
-      setFallbackMode(fb.mode);
-    }
-  }, []);
 
   const { loading, loadError, loadDetail } = useSecretaryDetailLoader({
     bridge,
     secretaryId,
     refreshSignal,
     onHydrateReset: () => {
-      hydratedIdRef.current = null;
       setSubTab("basic");
-      setGroupsDirty(false);
+      setSaveError("");
+      setSubmitAttempted(false);
+      setConfirmReassignSave(false);
     },
-    onLoaded: (next, opts) => {
+    onLoaded: (next) => {
+      const mb = resolveServerRotationMb(next.config);
+      if (mb > 0) lastNonZeroRotationMbRef.current = mb;
       setState(next);
-      const sameSecretary = hydratedIdRef.current === secretaryId;
-      if (opts.hydrate || !sameSecretary) {
-        const keepDirty = Boolean(opts.preserveDirty && sameSecretary);
-        hydratedIdRef.current = secretaryId;
-        syncBasicFromConfig(next.config, !keepDirty);
-        if (!keepDirty) setBasicSubmitAttempted(false);
-        if (!keepDirty || !permissionsDirtyRef.current) {
-          setPermissions(resolveSecretaryPermissions(next.config));
-          setApprovalMode(resolveSecretaryApprovalMode(next.config));
-        }
-        setUserTags(next.userTags ? [...next.userTags] : []);
-        if (!keepDirty || !soulDirtyRef.current) {
-          soulDirtyRef.current = false;
-          setSoul(next.soul ?? "");
-        }
-        if (!keepDirty || !memoryDirtyRef.current) {
-          memoryDirtyRef.current = false;
-          setMemory(next.memory ?? "");
-        }
-      } else {
-        syncBasicFromConfig(next.config, false);
-        if (!permissionsDirtyRef.current) {
-          setPermissions(resolveSecretaryPermissions(next.config));
-          setApprovalMode(resolveSecretaryApprovalMode(next.config));
-        }
-        setUserTags(next.userTags ? [...next.userTags] : []);
-        if (!soulDirtyRef.current) setSoul(next.soul ?? "");
-        if (!memoryDirtyRef.current) setMemory(next.memory ?? "");
-      }
     },
     onDeleted,
   });
@@ -400,84 +386,112 @@ export function SecretaryDetailEditor({
     void loadDetail();
   });
 
-  const isHydrated = Boolean(state && hydratedIdRef.current === secretaryId);
-  const basicDirty = useMemo(() => {
-    if (!state || !isHydrated) return false;
-    const cfg = state.config;
-    return (
-      name !== (cfg.name ?? "秘书") ||
-      avatar !== (cfg.avatar ?? "") ||
-      bio !== (cfg.bio ?? "") ||
-      identity !== encodeSecretaryIdentityKey(cfg) ||
-      enabled !== Boolean(cfg.enabled) ||
-      dispatchOnly !== resolveSecretaryDispatchOnly(cfg) ||
-      autoEscalateIdle !== (cfg.autoEscalateIdle !== false) ||
-      autoStart !== Boolean(cfg.autoStart) ||
-      patrolIntervalMinutes !== (cfg.patrolIntervalMinutes ?? 0) ||
-      rotationKey(rotationEnabled, rotationMbInput) !== serverRotationKey(cfg) ||
-      fallbackChainKey(fallbackIdentities) !== fallbackChainKey(cfg.fallbackIdentities) ||
-      fallbackPolicyKey(fallbackMaxWaitHours, fallbackMode) !== serverFallbackPolicyKey(cfg)
-    );
-  }, [
-    state,
-    isHydrated,
-    name,
-    avatar,
-    bio,
-    identity,
-    enabled,
-    dispatchOnly,
-    autoEscalateIdle,
-    autoStart,
-    patrolIntervalMinutes,
-    rotationEnabled,
-    rotationMbInput,
-    fallbackIdentities,
-    fallbackMaxWaitHours,
-    fallbackMode,
-  ]);
-  const permissionsDirty = useMemo(() => {
-    if (!state || !isHydrated) return false;
-    const cfg = state.config;
-    return (
-      approvalMode !== resolveSecretaryApprovalMode(cfg) ||
-      !secretaryPermissionsEqual(permissions, resolveSecretaryPermissions(cfg))
-    );
-  }, [state, isHydrated, approvalMode, permissions]);
-  const soulDirty = isHydrated && soul !== (state?.soul ?? "");
-  const memoryDirty = isHydrated && memory !== (state?.memory ?? "");
-  permissionsDirtyRef.current = permissionsDirty;
-  soulDirtyRef.current = soulDirty;
-  memoryDirtyRef.current = memoryDirty;
+  const serverDraft = useMemo(() => buildServerSecretaryDraft(state, groups), [state, groups]);
+  const draftEntityKey = state ? state.config.id : null;
+  const pageDraft = usePageDraftState<SecretaryPageDraft>(serverDraft, {
+    entityKey: draftEntityKey,
+    isEqual: equalSecretaryDraft,
+  });
+  const isHydrated = Boolean(state && state.config.id === secretaryId);
+  const d = pageDraft.draft;
+  const b = pageDraft.baseline;
 
-  const dirtyLabels = useMemo(() => {
-    const labels: string[] = [];
-    if (basicDirty) labels.push(t("written.sec.cardBasic.title", "基础信息与运行"));
-    if (permissionsDirty) labels.push(t("written.sec.cardPerms.title", "授权权限与审批"));
-    if (soulDirty) labels.push("SOUL.md");
-    if (memoryDirty) labels.push("MEMORY.md");
-    if (groupsDirty) labels.push("负责项目组");
-    return labels;
-  }, [locale, basicDirty, permissionsDirty, soulDirty, memoryDirty, groupsDirty]);
+  const patchDraft = useCallback(
+    (patch: Partial<SecretaryPageDraft>) => {
+      setSaveError("");
+      pageDraft.patchDraft(patch);
+    },
+    [pageDraft],
+  );
+
+  const basicDirty = useMemo(() => (isHydrated ? isBasicDraftDirty(d, b) : false), [isHydrated, d, b]);
+  const permissionsDirty = useMemo(
+    () =>
+      isHydrated &&
+      (d.approvalMode !== b.approvalMode || !secretaryPermissionsEqual(d.permissions, b.permissions)),
+    [isHydrated, d.approvalMode, b.approvalMode, d.permissions, b.permissions],
+  );
+  const tagsDirty = useMemo(
+    () => isHydrated && !deepEqualSlice(d.userTags, b.userTags),
+    [isHydrated, d.userTags, b.userTags],
+  );
+  const soulDirty = isHydrated && d.soul !== b.soul;
+  const memoryDirty = isHydrated && d.memory !== b.memory;
+  const groupsDirty = useMemo(
+    () =>
+      isHydrated &&
+      groupBindingsKey(d.primaryGroupIds, d.coGroupIds) !== groupBindingsKey(b.primaryGroupIds, b.coGroupIds),
+    [isHydrated, d.primaryGroupIds, d.coGroupIds, b.primaryGroupIds, b.coGroupIds],
+  );
+  const anyDirty = isHydrated && pageDraft.dirty;
+
+  const dirtySections = useMemo<PageSaveBarDirtySection[]>(() => {
+    const out: PageSaveBarDirtySection[] = [];
+    if (basicDirty) {
+      out.push({
+        id: "basic",
+        label: t("written.sec.cardBasic.title", "基础信息与运行"),
+        onJump: () => setSubTab("basic"),
+      });
+    }
+    if (permissionsDirty) {
+      out.push({
+        id: "permissions",
+        label: t("written.sec.cardPerms.title", "授权权限与审批"),
+        onJump: () => setSubTab("basic"),
+      });
+    }
+    if (tagsDirty) {
+      out.push({
+        id: "tags",
+        label: t("written.sec.cardTags.title", "我的标签"),
+        onJump: () => setSubTab("basic"),
+      });
+    }
+    if (soulDirty) {
+      out.push({
+        id: "soul",
+        label: "SOUL.md",
+        onJump: () => setSubTab("persona"),
+      });
+    }
+    if (memoryDirty) {
+      out.push({
+        id: "memory",
+        label: "MEMORY.md",
+        onJump: () => setSubTab("persona"),
+      });
+    }
+    if (groupsDirty) {
+      out.push({
+        id: "groups",
+        label: t("written.sec.cardGroups.title", "负责项目组"),
+        onJump: () => setSubTab("bindings"),
+      });
+    }
+    return out;
+  }, [locale, basicDirty, permissionsDirty, tagsDirty, soulDirty, memoryDirty, groupsDirty]);
+
+  const dirtyLabels = useMemo(() => dirtySections.map((s) => s.label), [dirtySections]);
 
   useEffect(() => {
-    onDirtyChange?.(dirtyLabels.length > 0, dirtyLabels);
-  }, [dirtyLabels, onDirtyChange]);
+    onDirtyChange?.(anyDirty, dirtyLabels);
+  }, [anyDirty, dirtyLabels, onDirtyChange]);
 
   useEffect(() => () => onDirtyChange?.(false, []), [onDirtyChange]);
 
   const subTabItems = useMemo(
     () => [
-      { id: "basic" as const, label: t("written.sec.subtabBasic", "基础与权限"), dirty: basicDirty || permissionsDirty },
+      { id: "basic" as const, label: t("written.sec.subtabBasic", "基础与权限"), dirty: basicDirty || permissionsDirty || tagsDirty },
       { id: "persona" as const, label: t("written.sec.subtabPersona", "人格与记忆"), dirty: soulDirty || memoryDirty },
       { id: "bindings" as const, label: t("written.sec.subtabBindings", "关联与高级"), dirty: groupsDirty },
     ],
-    [locale, basicDirty, permissionsDirty, soulDirty, memoryDirty, groupsDirty],
+    [locale, basicDirty, permissionsDirty, tagsDirty, soulDirty, memoryDirty, groupsDirty],
   );
 
   const matchedIdentity = useMemo(
-    () => (identity ? identities.find((item) => item.id === identity) ?? null : null),
-    [identities, identity],
+    () => (d.identity ? identities.find((item) => item.id === d.identity) ?? null : null),
+    [identities, d.identity],
   );
 
   const { quotaMap, adapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
@@ -486,7 +500,7 @@ export function SecretaryDetailEditor({
     () => toInteractiveIdentityOptions(identities, quotaMap, adapterCapabilities, persistedIdentityKey),
     [identities, quotaMap, adapterCapabilities, persistedIdentityKey],
   );
-  const isBoundDispatchOnly = Boolean(identity && incompatibleCurrentKeys.has(identity));
+  const isBoundDispatchOnly = Boolean(d.identity && incompatibleCurrentKeys.has(d.identity));
   const { knownNamedIdentityIds, dispatchOnlyNamedIds } = useMemo(() => {
     const known = new Set<string>();
     const dispatchOnly = new Set<string>();
@@ -501,293 +515,301 @@ export function SecretaryDetailEditor({
   }, [identities, adapterCapabilities]);
 
   const effectiveFallbackOrigin =
-    state?.config && identity === persistedIdentityKey ? state.config.fallbackOrigin : undefined;
+    state?.config && d.identity === persistedIdentityKey ? state.config.fallbackOrigin : undefined;
 
-  const markBasicField = <K extends BasicField>(
-    field: K,
-    nextValue: (typeof basicValuesRef.current)[K],
-    serverValue: (typeof basicValuesRef.current)[K],
-  ) => {
-    if (nextValue === serverValue) basicTouchedRef.current.delete(field);
-    else basicTouchedRef.current.add(field);
+  const reassigningGroups = useMemo(() => {
+    const primarySet = new Set(d.primaryGroupIds);
+    return groups.filter((g) => primarySet.has(g.workspaceId) && g.secretaryId && g.secretaryId !== secretaryId);
+  }, [groups, d.primaryGroupIds, secretaryId]);
+
+  const handleChangeGroupRole = useCallback(
+    (workspaceId: string, role: SecretaryGroupRoleValue) => {
+      setSaveError("");
+      pageDraft.setDraft((prev) => {
+        const nextPrimary = prev.primaryGroupIds.filter((id) => id !== workspaceId);
+        const nextCo = prev.coGroupIds.filter((id) => id !== workspaceId);
+        if (role === "primary") nextPrimary.push(workspaceId);
+        else if (role === "co") nextCo.push(workspaceId);
+        return { ...prev, primaryGroupIds: nextPrimary, coGroupIds: nextCo };
+      });
+    },
+    [pageDraft],
+  );
+
+  const reportSaveError = (msg: string, opts?: { tab?: DetailSubTab; focusTarget?: string | HTMLElement | null }) => {
+    setSaveError(msg);
+    toast.push({ tone: "error", text: msg });
+    onStatus(msg, true);
+    if (opts?.tab) setSubTab(opts.tab);
+    if (opts?.focusTarget) {
+      if (!focusFormField(opts.focusTarget)) {
+        window.setTimeout(() => focusFormField(opts.focusTarget!), 0);
+      }
+    }
   };
 
-  const handleSaveBasic = async (event?: React.FormEvent) => {
-    event?.preventDefault();
-    if (!bridge || savingBasic || avatarBusy) return;
-    setBasicSubmitAttempted(true);
-    const cfg = state?.config;
-    const touched = basicTouchedRef.current;
-    const include = (field: BasicField) => !cfg || touched.has(field);
-    const trimmedName = name.trim() || matchedIdentity?.name.trim() || "";
-    if (include("name") && !trimmedName) {
-      toast.push({ tone: "error", text: t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。") });
-      focusFormField("sec-edit-name");
-      return;
+  const buildValidatedSaveRequest = (): {
+    payload: Record<string, unknown>;
+    savedDraft: SecretaryPageDraft;
+    widenedWithPending: boolean;
+  } | null => {
+    const submitted = pageDraft.draft;
+    const base = pageDraft.baseline;
+    const payload: Record<string, unknown> = { secretaryId };
+    const savedDraft: SecretaryPageDraft = { ...submitted };
+
+    const nameChanged = submitted.name !== base.name;
+    const trimmedName = submitted.name.trim() || matchedIdentity?.name.trim() || "";
+    if (nameChanged) {
+      if (!trimmedName) {
+        reportSaveError(t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。"), {
+          tab: "basic",
+          focusTarget: "sec-edit-name",
+        });
+        return null;
+      }
+      payload.name = trimmedName;
+      savedDraft.name = trimmedName;
     }
-    const decoded = decodeSecretaryIdentityKey(identity);
+
+    if (submitted.avatar !== base.avatar) {
+      const trimmedAvatar = submitted.avatar.trim();
+      payload.avatar = trimmedAvatar || null;
+      savedDraft.avatar = trimmedAvatar;
+    }
+    if (submitted.bio !== base.bio) {
+      const trimmedBio = submitted.bio.trim();
+      payload.bio = trimmedBio || null;
+      savedDraft.bio = trimmedBio;
+    }
+
+    const identityChanged = submitted.identity !== base.identity;
+    const enabledChanged = submitted.enabled !== base.enabled;
+    const decoded = decodeSecretaryIdentityKey(submitted.identity);
     const saveSetup = inspectSecretarySetup(
       {
         identity: decoded.identity,
         harness: decoded.harness,
-        pendingSetup: identity === persistedIdentityKey ? state?.pendingSetup : undefined,
+        pendingSetup: submitted.identity === persistedIdentityKey ? state?.pendingSetup : undefined,
       },
       identities,
     );
-    if ((include("enabled") || include("identity")) && enabled && saveSetup.pending) {
-      toast.push({
-        tone: "error",
-        text:
-          saveSetup.reason === "unbound"
-            ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
-            : saveSetup.reason === "missing-harness"
-              ? t(
-                  "written.sec.err.identityHarnessMissing",
-                  "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「命途」重新绑定引擎或改选已就绪身份后再启用秘书。",
-                )
-              : t(
-                  "written.sec.err.identityPendingSetup",
-                  "当前所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」配齐引擎或改选已就绪身份后再启用秘书。",
-                ),
-      });
-      focusFormField(identityFieldRef.current);
-      return;
+    if ((enabledChanged || identityChanged) && submitted.enabled && saveSetup.pending) {
+      const msg =
+        saveSetup.reason === "unbound"
+          ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
+          : saveSetup.reason === "missing-harness"
+            ? t(
+                "written.sec.err.identityHarnessMissing",
+                "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「命途」重新绑定引擎或改选已就绪身份后再启用秘书。",
+              )
+            : t(
+                "written.sec.err.identityPendingSetup",
+                "当前所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」配齐引擎或改选已就绪身份后再启用秘书。",
+              );
+      reportSaveError(msg, { tab: "basic", focusTarget: identityFieldRef.current });
+      return null;
     }
-    const submittedName = name;
-    const submittedAvatar = avatar;
-    const submittedBio = bio;
-    const trimmedAvatar = submittedAvatar.trim();
-    const trimmedBio = submittedBio.trim();
-    const payload: Record<string, unknown> = { secretaryId };
-    const submitted: Partial<typeof basicValuesRef.current> = {};
-    if (include("name")) {
-      payload.name = trimmedName;
-      submitted.name = submittedName;
-    }
-    if (include("avatar")) {
-      payload.avatar = trimmedAvatar || null;
-      submitted.avatar = submittedAvatar;
-    }
-    if (include("bio")) {
-      payload.bio = trimmedBio || null;
-      submitted.bio = submittedBio;
-    }
-    if (include("identity")) {
+    if (identityChanged) {
       payload.identity = decoded.identity;
       payload.harness = decoded.harness;
-      submitted.identity = identity;
     }
-    if (include("enabled")) {
-      payload.enabled = enabled;
-      submitted.enabled = enabled;
+    if (enabledChanged) payload.enabled = submitted.enabled;
+    if (submitted.dispatchOnly !== base.dispatchOnly) payload.dispatchOnly = submitted.dispatchOnly;
+    if (submitted.autoEscalateIdle !== base.autoEscalateIdle) payload.autoEscalateIdle = submitted.autoEscalateIdle;
+    if (submitted.autoStart !== base.autoStart) payload.autoStart = submitted.autoStart;
+    if (submitted.patrolIntervalMinutes !== base.patrolIntervalMinutes) {
+      payload.patrolIntervalMinutes = submitted.patrolIntervalMinutes;
     }
-    if (include("dispatchOnly")) {
-      payload.dispatchOnly = dispatchOnly;
-      submitted.dispatchOnly = dispatchOnly;
-    }
-    if (include("autoEscalateIdle")) {
-      payload.autoEscalateIdle = autoEscalateIdle;
-      submitted.autoEscalateIdle = autoEscalateIdle;
-    }
-    if (include("autoStart")) {
-      payload.autoStart = autoStart;
-      submitted.autoStart = autoStart;
-    }
-    if (include("patrolIntervalMinutes")) {
-      payload.patrolIntervalMinutes = patrolIntervalMinutes;
-      submitted.patrolIntervalMinutes = patrolIntervalMinutes;
-    }
-    if (include("sessionRotation")) {
-      if (!rotationEnabled) {
+
+    if (
+      rotationKey(submitted.rotationEnabled, submitted.rotationMbInput) !==
+      rotationKey(base.rotationEnabled, base.rotationMbInput)
+    ) {
+      if (!submitted.rotationEnabled) {
         payload.sessionRotation = { maxFileSizeMb: 0 };
-        submitted.sessionRotation = "off";
       } else {
-        const rawMb = rotationMbInput.trim();
+        const rawMb = submitted.rotationMbInput.trim();
         const parsedMb = Number.parseInt(rawMb, 10);
         if (!/^\d+$/.test(rawMb) || !Number.isSafeInteger(parsedMb) || parsedMb < 1 || parsedMb > 1024) {
-          toast.push({
-            tone: "error",
-            text: t("written.sec.err.sessionRotateMb", "单次会话记录上限需为 1～1024 的整数（如需关闭请取消勾选开关）。"),
-          });
-          focusFormField("sec-edit-rotate-mb");
-          return;
+          reportSaveError(
+            t("written.sec.err.sessionRotateMb", "单次会话记录上限需为 1～1024 的整数（如需关闭请取消勾选开关）。"),
+            { tab: "basic", focusTarget: "sec-edit-rotate-mb" },
+          );
+          return null;
         }
         lastNonZeroRotationMbRef.current = parsedMb;
         payload.sessionRotation = { maxFileSizeMb: parsedMb };
-        submitted.sessionRotation = `on:${parsedMb}`;
+        savedDraft.rotationMbInput = String(parsedMb);
       }
     }
-    if (include("fallback")) {
-      const parsedFallback = parseGroupFallbackInput(fallbackMaxWaitHours, fallbackMode);
+
+    if (
+      fallbackPolicyKey(submitted.fallbackMaxWaitHours, submitted.fallbackMode) !==
+      fallbackPolicyKey(base.fallbackMaxWaitHours, base.fallbackMode)
+    ) {
+      const parsedFallback = parseGroupFallbackInput(submitted.fallbackMaxWaitHours, submitted.fallbackMode);
       if (!parsedFallback.ok) {
-        toast.push({
-          tone: "error",
-          text: t(
+        reportSaveError(
+          t(
             "written.fallback.err.maxWaitHours",
             "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
           ),
-        });
-        focusFormField(`sec-detail-${secretaryId}-fallback-hours`);
-        return;
+          { tab: "basic", focusTarget: `sec-detail-${secretaryId}-fallback-hours` },
+        );
+        return null;
       }
       payload.fallback = parsedFallback.config;
-      submitted.fallback = fallbackPolicyKey(fallbackMaxWaitHours, fallbackMode);
+      const savedFb = resolveFallbackDraftValues(parsedFallback.config);
+      savedDraft.fallbackMaxWaitHours = savedFb.maxWaitHours;
+      savedDraft.fallbackMode = savedFb.mode;
     }
-    if (include("fallbackIdentities") || include("identity")) {
+
+    const fallbackIdsChanged =
+      fallbackChainKey(submitted.fallbackIdentities) !== fallbackChainKey(base.fallbackIdentities);
+    if (fallbackIdsChanged || identityChanged) {
       const primaryId = resolvePrimaryIdentityId({
-        identityRef: identity,
+        identityRef: submitted.identity,
         fallbackOrigin: effectiveFallbackOrigin,
       });
       const fbCheck = validateMemberFallbackIdentities(
-        fallbackIdentities,
+        submitted.fallbackIdentities,
         primaryId,
         knownNamedIdentityIds,
         dispatchOnlyNamedIds,
       );
       if (!fbCheck.ok) {
-        if (fbCheck.code === "FALLBACK_SELF_IDENTITY") {
-          toast.push({
-            tone: "error",
-            text: t("written.fallback.err.secSelfIdentity", "秘书的备选身份链不能包含自身主身份。"),
-          });
-          return;
-        }
-        if (fbCheck.code === "FALLBACK_DISPATCH_ONLY") {
-          toast.push({
-            tone: "error",
-            text: t("written.fallback.err.secDispatchOnly", "备选身份「{id}」仅支持群聊派发，不可用于秘书，请移除后重试。", {
-              id: fbCheck.identityId ?? "",
-            }),
-          });
-          return;
-        }
-        if (fbCheck.code === "FALLBACK_INVALID_ID") {
-          toast.push({
-            tone: "error",
-            text: t("written.fallback.err.secInvalidId", "备选身份 ID「{id}」格式无效，请移除后重试。", {
-              id: fbCheck.identityId ?? "",
-            }),
-          });
-          return;
-        }
-        toast.push({
-          tone: "error",
-          text: t("written.fallback.err.secLimitExceeded", "秘书的备选身份最多可配置 8 项。"),
-        });
-        return;
+        const msg =
+          fbCheck.code === "FALLBACK_SELF_IDENTITY"
+            ? t("written.fallback.err.secSelfIdentity", "秘书的备选身份链不能包含自身主身份。")
+            : fbCheck.code === "FALLBACK_DISPATCH_ONLY"
+              ? t("written.fallback.err.secDispatchOnly", "备选身份「{id}」仅支持群聊派发，不可用于秘书，请移除后重试。", {
+                  id: fbCheck.identityId ?? "",
+                })
+              : fbCheck.code === "FALLBACK_INVALID_ID"
+                ? t("written.fallback.err.secInvalidId", "备选身份 ID「{id}」格式无效，请移除后重试。", {
+                    id: fbCheck.identityId ?? "",
+                  })
+                : t("written.fallback.err.secLimitExceeded", "秘书的备选身份最多可配置 8 项。");
+        reportSaveError(msg, { tab: "basic" });
+        return null;
       }
-      if (include("fallbackIdentities")) {
+      if (fallbackIdsChanged) {
         payload.fallbackIdentities = fbCheck.ids;
-        submitted.fallbackIdentities = fallbackChainKey(fallbackIdentities);
+        savedDraft.fallbackIdentities = [...fbCheck.ids];
       }
     }
 
-    setSavingBasic(true);
-    try {
-      if (Object.keys(payload).length > 1) {
-        await bridge.invoke("secretary.configure", payload);
-        if (Object.hasOwn(submitted, "name")) setName((cur) => (cur === submittedName ? trimmedName : cur));
-        if (Object.hasOwn(submitted, "avatar")) setAvatar((cur) => (cur === submittedAvatar ? trimmedAvatar : cur));
-        if (Object.hasOwn(submitted, "bio")) setBio((cur) => (cur === submittedBio ? trimmedBio : cur));
-        for (const field of Object.keys(submitted) as BasicField[]) {
-          if (basicValuesRef.current[field] === submitted[field]) {
-            basicTouchedRef.current.delete(field);
-          }
-        }
-      }
-      await Promise.all([loadDetail(), onRefreshAll()]);
-      setBasicSubmitAttempted(false);
-      const savedMsg = t("written.sec.cardBasic.saved", "基础信息与运行配置已保存。");
-      toast.push({ tone: "ok", text: savedMsg, sound: "knock" });
-      onStatus(savedMsg);
-    } catch (err) {
-      const msg = formatVortexError(err);
-      toast.push({ tone: "error", text: msg });
-      onStatus(msg, true);
-    } finally {
-      setSavingBasic(false);
+    let widenedWithPending = false;
+    if (permissionsDirty) {
+      const prevMode = state ? resolveSecretaryApprovalMode(state.config) : "manual";
+      widenedWithPending =
+        isWideningApprovalMode(prevMode, submitted.approvalMode) && (state?.pendingApprovals ?? 0) > 0;
+      payload.permissions = submitted.permissions;
+      payload.approvalMode = submitted.approvalMode;
+      payload.autonomousGroupControl = submitted.approvalMode === "auto-all";
     }
+
+    if (tagsDirty) {
+      if (submitted.userTags.length > 32) {
+        reportSaveError(t("written.tags.overLimit", "「我的标签」最多保存 32 项，请先删减至上限内。"), {
+          tab: "basic",
+        });
+        return null;
+      }
+      if (submitted.userTags.some((tag) => tag.length > 40)) {
+        reportSaveError(t("written.tags.tooLong", "「我的标签」存在超过 40 字的条目，请先移除。"), {
+          tab: "basic",
+        });
+        return null;
+      }
+      payload.userTags = [...submitted.userTags];
+    }
+
+    if (soulDirty) {
+      if (new TextEncoder().encode(submitted.soul).length > 32 * 1024) {
+        reportSaveError(t("written.sec.err.soulTooLarge", "SOUL.md 内容不能超过 32 KiB。"), {
+          tab: "persona",
+          focusTarget: "sec-soul-md",
+        });
+        return null;
+      }
+      payload.soul = submitted.soul;
+    }
+
+    if (memoryDirty) {
+      payload.memory = submitted.memory;
+    }
+
+    if (groupsDirty) {
+      const savedPrimary = [...new Set(submitted.primaryGroupIds)];
+      const primarySet = new Set(savedPrimary);
+      const savedCo = [...new Set(submitted.coGroupIds)].filter((id) => !primarySet.has(id));
+      payload.groupBindings = {
+        workspaceIds: savedPrimary,
+        coWorkspaceIds: savedCo,
+      };
+      savedDraft.primaryGroupIds = savedPrimary;
+      savedDraft.coGroupIds = savedCo;
+    }
+
+    return { payload, savedDraft, widenedWithPending };
   };
 
-  const handleSavePermissions = async (event?: React.FormEvent) => {
-    event?.preventDefault();
-    if (!bridge || savingPermissions) return;
-    setSavingPermissions(true);
+  const performSaveAll = async () => {
+    if (!bridge || savingAll || avatarBusy) return;
+    setSubmitAttempted(true);
+    const validated = buildValidatedSaveRequest();
+    if (!validated) return;
+    const submittedSnapshot = pageDraft.draft;
+    const submittedKey = draftEntityKey;
+
+    setSavingAll(true);
+    setSaveError("");
     try {
-      const prevMode = state ? resolveSecretaryApprovalMode(state.config) : "manual";
-      const widenedWithPending =
-        isWideningApprovalMode(prevMode, approvalMode) && (state?.pendingApprovals ?? 0) > 0;
-      await bridge.invoke("secretary.configure", {
-        secretaryId,
-        permissions,
-        approvalMode,
-        autonomousGroupControl: approvalMode === "auto-all",
-      });
-      permissionsDirtyRef.current = false;
+      if (Object.keys(validated.payload).length > 1) {
+        await bridge.invoke("secretary.configure", validated.payload);
+      }
+      setConfirmReassignSave(false);
+      pageDraft.setDraft((cur) => (equalSecretaryDraft(cur, submittedSnapshot) ? validated.savedDraft : cur));
+      pageDraft.commit(validated.savedDraft, submittedKey);
       await Promise.all([loadDetail(), onRefreshAll()]);
-      const savedMsg = widenedWithPending
+      setSubmitAttempted(false);
+      const savedMsg = validated.widenedWithPending
         ? t(
             "written.sec.cardPerms.savedWidened",
-            "授权权限与审批设置已保存（调宽审批模式仅对后续新提案生效，队列中历史草稿仍需手动确认）。",
+            "秘书配置已保存（调宽审批模式仅对后续新提案生效，队列中历史草稿仍需手动确认）。",
           )
-        : t("written.sec.cardPerms.saved", "授权权限与审批设置已保存。");
+        : t("written.sec.savedAll", "秘书配置已保存。");
       toast.push({ tone: "ok", text: savedMsg, sound: "knock" });
       onStatus(savedMsg);
     } catch (err) {
       const msg = formatVortexError(err);
+      setSaveError(msg);
       toast.push({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
-      setSavingPermissions(false);
+      setSavingAll(false);
     }
   };
 
-  const handleSaveSoul = async () => {
-    if (!bridge || savingSoul) return;
-    if (!soulDirty) {
-      toast.push({ tone: "info", text: "SOUL.md 当前无未保存改动。" });
+  const handleSaveAll = async () => {
+    if (!bridge || savingAll || avatarBusy) return;
+    setSubmitAttempted(true);
+    const validated = buildValidatedSaveRequest();
+    if (!validated) return;
+    if (groupsDirty && reassigningGroups.length > 0) {
+      setConfirmReassignSave(true);
       return;
     }
-    const savedSoul = soul;
-    setSavingSoul(true);
-    try {
-      await bridge.invoke("secretary.configure", { secretaryId, soul: savedSoul });
-      if (soulValRef.current === savedSoul) soulDirtyRef.current = false;
-      await Promise.all([loadDetail(), onRefreshAll()]);
-      const msg = "SOUL.md 已保存（下次新会话按新人格启动；若会话正在运行将自动重置）。";
-      toast.push({ tone: "ok", text: msg, sound: "knock" });
-      onStatus(msg);
-    } catch (err) {
-      const msg = formatVortexError(err);
-      toast.push({ tone: "error", text: msg });
-      onStatus(msg, true);
-    } finally {
-      setSavingSoul(false);
-    }
+    await performSaveAll();
   };
 
-  const handleSaveMemory = async () => {
-    if (!bridge || savingMemory) return;
-    if (!memoryDirty) {
-      toast.push({ tone: "info", text: "MEMORY.md 当前无未保存改动。" });
-      return;
-    }
-    const savedMemory = memory;
-    setSavingMemory(true);
-    try {
-      await bridge.invoke("secretary.configure", { secretaryId, memory: savedMemory });
-      if (memoryValRef.current === savedMemory) memoryDirtyRef.current = false;
-      await Promise.all([loadDetail(), onRefreshAll()]);
-      const msg = "MEMORY.md 已保存（立即生效，不打断当前活会话）。";
-      toast.push({ tone: "ok", text: msg, sound: "knock" });
-      onStatus(msg);
-    } catch (err) {
-      const msg = formatVortexError(err);
-      toast.push({ tone: "error", text: msg });
-      onStatus(msg, true);
-    } finally {
-      setSavingMemory(false);
-    }
+  const handleResetAll = () => {
+    setSaveError("");
+    setSubmitAttempted(false);
+    setConfirmReassignSave(false);
+    pageDraft.reset();
   };
 
   const handleHeaderAction = async (action: "start" | "stop" | "refresh") => {
@@ -810,18 +832,6 @@ export function SecretaryDetailEditor({
     } finally {
       setHeaderBusy(null);
     }
-  };
-
-  const handleSaveUserTags = async (next: string[]) => {
-    if (!bridge) throw new Error("暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。");
-    const saved = await bridge.invoke<string[]>("secretary.setUserTags", {
-      secretaryId,
-      tags: next,
-    });
-    const list = Array.isArray(saved) ? saved : next;
-    setUserTags(list);
-    await onRefreshAll();
-    onStatus("已更新秘书「我的标签」（即时生效，仅本机生效）。");
   };
 
   const handleConfirmSetChief = async () => {
@@ -899,10 +909,10 @@ export function SecretaryDetailEditor({
   const isChief = Boolean(state.isChief);
   const currentChief = secretaries.find((s) => s.isChief && s.id !== secretaryId);
   const secretaryDisplayName = formatSecretaryDisplayName(config, identities);
-  const decodedDraftIdentity = decodeSecretaryIdentityKey(identity);
-  const draftNamePreview = name.includes("{identity}")
+  const decodedDraftIdentity = decodeSecretaryIdentityKey(d.identity);
+  const draftNamePreview = d.name.includes("{identity}")
     ? formatSecretaryDisplayName(
-        { id: secretaryId, name, identity: decodedDraftIdentity.identity ?? undefined, harness: decodedDraftIdentity.harness ?? undefined },
+        { id: secretaryId, name: d.name, identity: decodedDraftIdentity.identity ?? undefined, harness: decodedDraftIdentity.harness ?? undefined },
         matchedIdentity?.name ?? identities,
       )
     : "";
@@ -917,7 +927,7 @@ export function SecretaryDetailEditor({
     {
       identity: decodedDraftIdentity.identity,
       harness: decodedDraftIdentity.harness,
-      pendingSetup: identity === persistedIdentityKey ? state.pendingSetup : undefined,
+      pendingSetup: d.identity === persistedIdentityKey ? state.pendingSetup : undefined,
     },
     identities,
   );
@@ -948,15 +958,15 @@ export function SecretaryDetailEditor({
   const fallbackOriginLabel = fallbackOriginDisplayLabel(fallbackStatus);
 
   const applyIdentityChange = (nextVal: string) => {
-    markBasicField("identity", nextVal, encodeSecretaryIdentityKey(config));
-    setIdentity(nextVal);
     const nextOrigin = nextVal === persistedIdentityKey ? config.fallbackOrigin : undefined;
     const nextPrimary = resolvePrimaryIdentityId({ identityRef: nextVal, fallbackOrigin: nextOrigin });
-    const nextChain = normalizeFallbackIdentities(fallbackIdentities, nextPrimary);
-    if (fallbackChainKey(nextChain) !== fallbackChainKey(fallbackIdentities)) {
-      markBasicField("fallbackIdentities", fallbackChainKey(nextChain), fallbackChainKey(config.fallbackIdentities));
-      setFallbackIdentities(nextChain);
-    }
+    const nextChain = normalizeFallbackIdentities(d.fallbackIdentities, nextPrimary);
+    patchDraft({
+      identity: nextVal,
+      ...(fallbackChainKey(nextChain) !== fallbackChainKey(d.fallbackIdentities)
+        ? { fallbackIdentities: nextChain }
+        : {}),
+    });
   };
 
   const detailMoreItems: ActionMenuItem[] = [
@@ -1118,7 +1128,7 @@ export function SecretaryDetailEditor({
             variant="config"
             secretaryName={secretaryDisplayName}
             enabled={Boolean(config.enabled)}
-            busy={Boolean(session.busy) || headerBusy !== null || savingBasic}
+            busy={Boolean(session.busy) || headerBusy !== null || savingAll}
             tuiActive={Boolean(session.tui)}
             fallbackStatus={fallbackStatus}
             onApplyFallback={handleApplyFallback}
@@ -1133,36 +1143,16 @@ export function SecretaryDetailEditor({
                 <ConfigSectionCard
                   title={t("written.sec.cardBasic.title", "基础信息与运行")}
                   dirty={basicDirty}
-                  badge={<SaveBoundaryPill state={basicDirty ? "dirty" : "active"} />}
-                  subtitle={t("written.sec.cardBasic.sub", "包含绑定身份、名称、头像、简介、巡检频率与运行开关，点击底部按钮统一保存。")}
+                  subtitle={t("written.sec.cardBasic.sub", "包含绑定身份、名称、头像、简介、巡检频率与运行开关，所有页签改动随页面底部「保存」统一生效。")}
                   ariaLabel={t("written.sec.cardBasic.title", "基础信息与运行")}
-                  footHint={
-                    basicDirty
-                      ? t("written.sec.cardBasic.footDirty", "本区有未保存改动，保存不影响下方权限草稿、人格记忆与项目组配置。")
-                      : t("written.sec.cardBasic.footClean", "当前基础与运行配置已是最新已保存状态。")
-                  }
-                  footActions={
-                    <CardSaveBar
-                      dirty={basicDirty}
-                      saving={savingBasic}
-                      canSave={!avatarBusy}
-                      saveLabel={t("written.sec.cardBasic.save", "保存基础信息")}
-                      changeToken={`${name}|${avatar}|${bio}|${identity}|${enabled}|${dispatchOnly}|${autoEscalateIdle}|${autoStart}|${patrolIntervalMinutes}|${rotationKey(rotationEnabled, rotationMbInput)}|${fallbackChainKey(fallbackIdentities)}|${fallbackPolicyKey(fallbackMaxWaitHours, fallbackMode)}`}
-                      onSave={() => handleSaveBasic()}
-                      onReset={() => {
-                        syncBasicFromConfig(config, true);
-                        setBasicSubmitAttempted(false);
-                      }}
-                    />
-                  }
                 >
                   <div ref={identityFieldRef}>
                     <Field
                       label="绑定标准 Hikoo 身份"
-                      required={enabled}
+                      required={d.enabled}
                       reserveMessageSlot
                       error={
-                        basicSubmitAttempted && enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness
+                        submitAttempted && d.enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness
                           ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
                           : undefined
                       }
@@ -1184,7 +1174,7 @@ export function SecretaryDetailEditor({
                           <>
                             <IdentitySelect
                               options={richIdentityOptions}
-                              value={identity}
+                              value={d.identity}
                               allowEmpty
                               emptyLabel="（暂不绑定身份）"
                               placeholder="请选择本机原生引擎或自定义身份"
@@ -1214,7 +1204,7 @@ export function SecretaryDetailEditor({
                                 <span className="written-rec-hint-value">{identityHintSummary}</span>
                               </div>
                             )}
-                            {identity !== persistedIdentityKey &&
+                            {d.identity !== persistedIdentityKey &&
                               (draftSetup.reason === "pending-identity" || draftSetup.reason === "missing-harness") &&
                               draftSetup.identityId && (
                               <div className="written-rec-hint is-pending" data-secretary-draft-pending="">
@@ -1249,40 +1239,31 @@ export function SecretaryDetailEditor({
                   <IdentityEffectiveSummary identity={matchedIdentity} showTools />
 
                   <MemberFallbackChainField
-                    identityRef={identity}
+                    identityRef={d.identity}
                     fallbackOrigin={effectiveFallbackOrigin}
-                    fallbackIdentities={fallbackIdentities}
+                    fallbackIdentities={d.fallbackIdentities}
                     fallbackIdentityHints={config.fallbackIdentityHints}
                     identities={identities}
                     interactiveOnly
-                    disabled={savingBasic}
-                    onChange={(next) => {
-                      markBasicField("fallbackIdentities", fallbackChainKey(next), fallbackChainKey(config.fallbackIdentities));
-                      setFallbackIdentities(next);
-                    }}
+                    disabled={savingAll}
+                    onChange={(next) => patchDraft({ fallbackIdentities: next })}
                   />
 
                   <GroupFallbackPolicySection
                     idPrefix={`sec-detail-${secretaryId}`}
                     scope="secretary"
-                    maxWaitHours={fallbackMaxWaitHours}
-                    mode={fallbackMode}
+                    maxWaitHours={d.fallbackMaxWaitHours}
+                    mode={d.fallbackMode}
                     maxWaitError={
-                      !parseGroupFallbackInput(fallbackMaxWaitHours, fallbackMode).ok
+                      !parseGroupFallbackInput(d.fallbackMaxWaitHours, d.fallbackMode).ok
                         ? t(
                             "written.fallback.err.maxWaitHours",
                             "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
                           )
                         : undefined
                     }
-                    onMaxWaitHoursChange={(nextHours) => {
-                      markBasicField("fallback", fallbackPolicyKey(nextHours, fallbackMode), serverFallbackPolicyKey(config));
-                      setFallbackMaxWaitHours(nextHours);
-                    }}
-                    onModeChange={(nextMode) => {
-                      markBasicField("fallback", fallbackPolicyKey(fallbackMaxWaitHours, nextMode), serverFallbackPolicyKey(config));
-                      setFallbackMode(nextMode);
-                    }}
+                    onMaxWaitHoursChange={(fallbackMaxWaitHours) => patchDraft({ fallbackMaxWaitHours })}
+                    onModeChange={(fallbackMode) => patchDraft({ fallbackMode })}
                   />
 
                   <Field
@@ -1291,7 +1272,7 @@ export function SecretaryDetailEditor({
                     className="written-compact-field"
                     reserveMessageSlot
                     error={
-                      basicSubmitAttempted && !(name.trim() || matchedIdentity?.name.trim())
+                      submitAttempted && !(d.name.trim() || matchedIdentity?.name.trim())
                         ? t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。")
                         : undefined
                     }
@@ -1299,23 +1280,19 @@ export function SecretaryDetailEditor({
                     <input
                       id="sec-edit-name"
                       className="sp-input"
-                      aria-invalid={basicSubmitAttempted && !(name.trim() || matchedIdentity?.name.trim()) ? "true" : undefined}
-                      value={name}
+                      aria-invalid={submitAttempted && !(d.name.trim() || matchedIdentity?.name.trim()) ? "true" : undefined}
+                      value={d.name}
                       placeholder={matchedIdentity?.name || "例如：主研发秘书"}
-                      onChange={(e) => {
-                        const nextVal = e.target.value;
-                        markBasicField("name", nextVal, config.name ?? "秘书");
-                        setName(nextVal);
-                      }}
+                      onChange={(e) => patchDraft({ name: e.target.value })}
                     />
                     <div className="written-inherit-status">
                       {matchedIdentity?.name ? (
-                        !name.trim() || name.trim() === matchedIdentity.name ? (
+                        !d.name.trim() || d.name.trim() === matchedIdentity.name ? (
                           <span className="written-inherit-pill">当前沿用身份名「{matchedIdentity.name}」</span>
                         ) : (
                           <>
                             <span className="written-inherit-pill is-overridden">已自定义秘书名</span>
-                            {name.includes("{identity}") && draftNamePreview && (
+                            {d.name.includes("{identity}") && draftNamePreview && (
                               <span className="written-inherit-pill">
                                 {t("written.memberModal.placeholderPreview", "当前渲染：{name}", { name: draftNamePreview })}
                               </span>
@@ -1323,16 +1300,13 @@ export function SecretaryDetailEditor({
                             <button
                               type="button"
                               className="written-inherit-reset"
-                              onClick={() => {
-                                markBasicField("name", "", config.name ?? "秘书");
-                                setName("");
-                              }}
+                              onClick={() => patchDraft({ name: "" })}
                             >
                               恢复默认（{matchedIdentity.name}）
                             </button>
                           </>
                         )
-                      ) : name.includes("{identity}") && draftNamePreview ? (
+                      ) : d.name.includes("{identity}") && draftNamePreview ? (
                         <span className="written-inherit-pill">
                           {t("written.memberModal.placeholderPreview", "当前渲染：{name}", { name: draftNamePreview })}
                         </span>
@@ -1346,17 +1320,14 @@ export function SecretaryDetailEditor({
                     key={secretaryId}
                     label="秘书头像"
                     hint={t("written.memberModal.fieldAvatarHint", "未覆写时直接沿用所选身份头像；支持本地上传（超 512KB 自动压缩，上限 20MB）或 https:// 链接。")}
-                    value={avatar}
+                    value={d.avatar}
                     inheritedSrc={matchedIdentity?.avatar ?? ""}
                     inheritedLabel="沿用身份头像"
                     overriddenLabel="已自定义头像"
                     resetLabel="恢复默认"
-                    fallbackName={draftNamePreview || name.trim() || matchedIdentity?.name || "秘书"}
+                    fallbackName={draftNamePreview || d.name.trim() || matchedIdentity?.name || "秘书"}
                     tone="gold"
-                    onChange={(nextVal) => {
-                      markBasicField("avatar", nextVal, config.avatar ?? "");
-                      setAvatar(nextVal);
-                    }}
+                    onChange={(nextVal) => patchDraft({ avatar: nextVal })}
                     onBusyChange={setAvatarBusy}
                   />
 
@@ -1364,51 +1335,37 @@ export function SecretaryDetailEditor({
                     <input
                       id="sec-edit-bio"
                       className="sp-input"
-                      value={bio}
+                      value={d.bio}
                       maxLength={160}
                       placeholder="例如：冷静务实的研发总管，偏爱结论先行"
-                      onChange={(e) => {
-                        const nextVal = e.target.value;
-                        markBasicField("bio", nextVal, config.bio ?? "");
-                        setBio(nextVal);
-                      }}
+                      onChange={(e) => patchDraft({ bio: e.target.value })}
                     />
                   </Field>
 
                   <SecretaryPatrolIntervalField
-                    value={patrolIntervalMinutes}
-                    approvalMode={approvalMode}
-                    onChange={(nextVal) => {
-                      markBasicField("patrolIntervalMinutes", nextVal, config.patrolIntervalMinutes ?? 0);
-                      setPatrolIntervalMinutes(nextVal);
-                    }}
+                    value={d.patrolIntervalMinutes}
+                    approvalMode={d.approvalMode}
+                    onChange={(patrolIntervalMinutes) => patchDraft({ patrolIntervalMinutes })}
                   />
 
                   <SecretaryDispatchOnlyField
                     id={`sec-edit-dispatch-only-${secretaryId}`}
-                    checked={dispatchOnly}
-                    disabled={savingBasic}
+                    checked={d.dispatchOnly}
+                    disabled={savingAll}
                     showSessionResetHint
-                    onChange={(nextVal) => {
-                      markBasicField("dispatchOnly", nextVal, resolveSecretaryDispatchOnly(config));
-                      setDispatchOnly(nextVal);
-                    }}
+                    onChange={(dispatchOnly) => patchDraft({ dispatchOnly })}
                   />
 
                   <label className="written-sec-checkbox">
                     <input
                       type="checkbox"
-                      checked={enabled}
-                      disabled={draftSetup.pending && !enabled}
-                      onChange={(e) => {
-                        const nextVal = e.target.checked;
-                        markBasicField("enabled", nextVal, Boolean(config.enabled));
-                        setEnabled(nextVal);
-                      }}
+                      checked={d.enabled}
+                      disabled={draftSetup.pending && !d.enabled}
+                      onChange={(e) => patchDraft({ enabled: e.target.checked })}
                     />
                     <span>{t("written.sec.field.enabledToggle", "启用该秘书（停用会立即关闭会话并保留历史与项目组绑定）")}</span>
                   </label>
-                  {draftSetup.pending && !enabled && (
+                  {draftSetup.pending && !d.enabled && (
                     <div className="written-sec-pending-hint" role="status">
                       {draftSetup.reason === "missing-harness"
                         ? t(
@@ -1424,24 +1381,16 @@ export function SecretaryDetailEditor({
                   <label className="written-sec-checkbox">
                     <input
                       type="checkbox"
-                      checked={autoEscalateIdle}
-                      onChange={(e) => {
-                        const nextVal = e.target.checked;
-                        markBasicField("autoEscalateIdle", nextVal, config.autoEscalateIdle !== false);
-                        setAutoEscalateIdle(nextVal);
-                      }}
+                      checked={d.autoEscalateIdle}
+                      onChange={(e) => patchDraft({ autoEscalateIdle: e.target.checked })}
                     />
                     <span>自动处理所负责项目组的超时空闲提醒</span>
                   </label>
                   <label className="written-sec-checkbox">
                     <input
                       type="checkbox"
-                      checked={autoStart}
-                      onChange={(e) => {
-                        const nextVal = e.target.checked;
-                        markBasicField("autoStart", nextVal, Boolean(config.autoStart));
-                        setAutoStart(nextVal);
-                      }}
+                      checked={d.autoStart}
+                      onChange={(e) => patchDraft({ autoStart: e.target.checked })}
                     />
                     <span>随应用启动自动拉起并续接原会话</span>
                   </label>
@@ -1451,19 +1400,20 @@ export function SecretaryDetailEditor({
                       <input
                         id="sec-edit-rotate-enabled"
                         type="checkbox"
-                        checked={rotationEnabled}
+                        checked={d.rotationEnabled}
                         onChange={(e) => {
                           const nextOn = e.target.checked;
-                          const trimmed = rotationMbInput.trim();
-                          const validCur = /^\d+$/.test(trimmed) && Number.parseInt(trimmed, 10) >= 1 && Number.parseInt(trimmed, 10) <= 1024;
+                          const trimmed = d.rotationMbInput.trim();
+                          const validCur =
+                            /^\d+$/.test(trimmed) &&
+                            Number.parseInt(trimmed, 10) >= 1 &&
+                            Number.parseInt(trimmed, 10) <= 1024;
                           const nextMbInput = nextOn
                             ? validCur
                               ? trimmed
                               : String(lastNonZeroRotationMbRef.current)
-                            : rotationMbInput;
-                          setRotationEnabled(nextOn);
-                          if (nextOn && nextMbInput !== rotationMbInput) setRotationMbInput(nextMbInput);
-                          markBasicField("sessionRotation", rotationKey(nextOn, nextMbInput), serverRotationKey(config));
+                            : d.rotationMbInput;
+                          patchDraft({ rotationEnabled: nextOn, rotationMbInput: nextMbInput });
                         }}
                       />
                       <span>{t("written.sec.rotation.toggle", "开启单次会话记录上限（超限自动开启新会话）")}</span>
@@ -1474,11 +1424,11 @@ export function SecretaryDetailEditor({
                         "对话文件超过设定上限时自动开启新会话并延续近期上下文（完整保留人格、记忆与历史记录）。",
                       )}
                     </p>
-                    {rotationEnabled && (() => {
-                      const rawMb = rotationMbInput.trim();
+                    {d.rotationEnabled && (() => {
+                      const rawMb = d.rotationMbInput.trim();
                       const parsedMb = Number.parseInt(rawMb, 10);
                       const rotationMbError =
-                        basicSubmitAttempted &&
+                        submitAttempted &&
                         (!/^\d+$/.test(rawMb) || !Number.isSafeInteger(parsedMb) || parsedMb < 1 || parsedMb > 1024)
                           ? t(
                               "written.sec.err.sessionRotateMb",
@@ -1499,7 +1449,7 @@ export function SecretaryDetailEditor({
                               aria-invalid={rotationMbError ? "true" : undefined}
                               className="sp-input iw-num-input wsc-rotation-input"
                               placeholder={String(DEFAULT_SECRETARY_ROTATION_MB)}
-                              value={rotationMbInput}
+                              value={d.rotationMbInput}
                               onChange={(e) => {
                                 const nextVal = e.target.value;
                                 const trimmed = nextVal.trim();
@@ -1507,8 +1457,7 @@ export function SecretaryDetailEditor({
                                 if (/^\d+$/.test(trimmed) && parsed >= 1 && parsed <= 1024) {
                                   lastNonZeroRotationMbRef.current = parsed;
                                 }
-                                setRotationMbInput(nextVal);
-                                markBasicField("sessionRotation", rotationKey(true, nextVal), serverRotationKey(config));
+                                patchDraft({ rotationMbInput: nextVal });
                               }}
                             />
                             <span className="wsc-rotation-unit">
@@ -1531,28 +1480,8 @@ export function SecretaryDetailEditor({
                 <ConfigSectionCard
                   title={t("written.sec.cardPerms.title", "授权权限与审批")}
                   dirty={permissionsDirty}
-                  badge={<SaveBoundaryPill state={permissionsDirty ? "dirty" : "active"} />}
-                  subtitle={t("written.sec.cardPerms.sub", "先选择秘书可触达的业务域，再设定写操作审批级别；与上方基础信息独立保存。")}
+                  subtitle={t("written.sec.cardPerms.sub", "先选择秘书可触达的业务域，再设定写操作审批级别；修改后随页面底部「保存」统一生效。")}
                   ariaLabel={t("written.sec.cardPerms.title", "授权权限与审批")}
-                  footHint={
-                    permissionsDirty
-                      ? t("written.sec.cardPerms.footDirty", "权限或审批级别有未保存改动，点击右侧按钮后生效。")
-                      : t("written.sec.cardPerms.footClean", "当前授权权限与审批配置已保存生效。")
-                  }
-                  footActions={
-                    <CardSaveBar
-                      dirty={permissionsDirty}
-                      saving={savingPermissions}
-                      saveLabel={t("written.sec.cardPerms.save", "保存权限设置")}
-                      changeToken={`${JSON.stringify(permissions)}|${approvalMode}`}
-                      onSave={() => handleSavePermissions()}
-                      onReset={() => {
-                        permissionsDirtyRef.current = false;
-                        setPermissions(resolveSecretaryPermissions(config));
-                        setApprovalMode(resolveSecretaryApprovalMode(config));
-                      }}
-                    />
-                  }
                 >
                   {govHintSummary && (
                     <div className="written-rec-hint" data-secretary-gov-hint="">
@@ -1561,20 +1490,20 @@ export function SecretaryDetailEditor({
                     </div>
                   )}
                   <SecretaryPermissionsField
-                    value={permissions}
-                    approvalMode={approvalMode}
-                    onChange={setPermissions}
-                    disabled={savingPermissions}
+                    value={d.permissions}
+                    approvalMode={d.approvalMode}
+                    onChange={(permissions) => patchDraft({ permissions })}
+                    disabled={savingAll}
                     isChief={isChief}
                     onPromoteToChief={!isChief ? () => setConfirmSetChief(true) : undefined}
                   />
 
                   <SecretaryApprovalModeField
-                    value={approvalMode}
+                    value={d.approvalMode}
                     effectiveValue={resolveSecretaryApprovalMode(config)}
                     isChief={isChief}
-                    onChange={setApprovalMode}
-                    disabled={savingPermissions}
+                    onChange={(approvalMode) => patchDraft({ approvalMode })}
+                    disabled={savingAll}
                     idPrefix={`sec-detail-approval-${secretaryId}`}
                   />
 
@@ -1585,8 +1514,8 @@ export function SecretaryDetailEditor({
 
             <ConfigSectionCard
               title={t("written.sec.cardTags.title", "我的标签")}
-              badge={<SaveBoundaryPill state="instant" />}
-              subtitle={t("written.sec.cardTags.sub", "仅用于本机归类与筛选，增删后立即保存生效，无需点击「保存基础与权限」。")}
+              dirty={tagsDirty}
+              subtitle={t("written.sec.cardTags.sub", "仅用于本机归类与筛选，增删改动随页面底部「保存」一并落盘本机。")}
               ariaLabel="我的标签"
             >
               {marketProvenance && (
@@ -1599,9 +1528,9 @@ export function SecretaryDetailEditor({
               )}
               <UserTagEditor
                 itemKey={secretaryId}
-                userTags={userTags}
+                userTags={d.userTags}
                 suggestions={userTagSuggestions}
-                onSave={handleSaveUserTags}
+                onChange={(userTags) => patchDraft({ userTags })}
               />
             </ConfigSectionCard>
           </ConfigSubTabPanel>
@@ -1620,38 +1549,20 @@ export function SecretaryDetailEditor({
                     </label>
                   }
                   dirty={soulDirty}
-                  badge={<SaveBoundaryPill state={soulDirty ? "dirty" : "active"} />}
                   subtitle={t(
                     "written.sec.cardSoul.sub",
                     "落盘于 ~/.hikoo/secretary/items/{id}/SOUL.md。保存后若当前会话在运行将自动重置，下次新会话按新人格启动。",
                     { id: secretaryId },
                   )}
                   ariaLabel="SOUL.md"
-                  footHint={t("written.sec.cardSoul.foot", "保存仅写入 SOUL.md，下次新会话生效。")}
-                  footActions={
-                    <CardSaveBar
-                      dirty={soulDirty}
-                      saving={savingSoul}
-                      saveLabel={t("written.sec.cardSoul.save", "保存 SOUL.md")}
-                      changeToken={soul}
-                      onSave={handleSaveSoul}
-                      onReset={() => {
-                        soulDirtyRef.current = false;
-                        setSoul(state.soul ?? "");
-                      }}
-                    />
-                  }
                 >
                   <textarea
                     id="sec-soul-md"
                     className="sp-textarea wsc-md-textarea"
                     rows={12}
-                    value={soul}
+                    value={d.soul}
                     placeholder={t("written.sec.cardSoul.ph", "描述这位秘书的性格底色、对你的称呼、说话风格、沟通节奏与边界…")}
-                    onChange={(e) => {
-                      soulDirtyRef.current = true;
-                      setSoul(e.target.value);
-                    }}
+                    onChange={(e) => patchDraft({ soul: e.target.value })}
                   />
                 </ConfigSectionCard>
               </div>
@@ -1667,44 +1578,20 @@ export function SecretaryDetailEditor({
                     </label>
                   }
                   dirty={memoryDirty}
-                  badge={
-                    memoryDirty ? (
-                      <SaveBoundaryPill state="dirty" />
-                    ) : (
-                      <SaveBoundaryPill state="active" label={t("written.pill.instantMemory", "立即生效 · 不打断活会话")} />
-                    )
-                  }
                   subtitle={t(
                     "written.sec.cardMemory.sub",
-                    "落盘于 ~/.hikoo/secretary/items/{id}/MEMORY.md。保存立即生效且绝不打断正在运行的会话，秘书亦可在私聊中读写记忆。",
+                    "落盘于 ~/.hikoo/secretary/items/{id}/MEMORY.md。仅改动记忆时保存不打断正在运行的会话，秘书亦可在私聊中读写记忆。",
                     { id: secretaryId },
                   )}
                   ariaLabel="MEMORY.md"
-                  footHint={t("written.sec.cardMemory.foot", "保存仅写入 MEMORY.md，立即生效不打断活会话。")}
-                  footActions={
-                    <CardSaveBar
-                      dirty={memoryDirty}
-                      saving={savingMemory}
-                      saveLabel={t("written.sec.cardMemory.save", "保存 MEMORY.md")}
-                      changeToken={memory}
-                      onSave={handleSaveMemory}
-                      onReset={() => {
-                        memoryDirtyRef.current = false;
-                        setMemory(state.memory ?? "");
-                      }}
-                    />
-                  }
                 >
                   <textarea
                     id="sec-memory-md"
                     className="sp-textarea wsc-md-textarea"
                     rows={12}
-                    value={memory}
+                    value={d.memory}
                     placeholder={t("written.sec.cardMemory.ph", "记录长期有效的个人偏好、常用项目背景、作息习惯与重要约定…")}
-                    onChange={(e) => {
-                      memoryDirtyRef.current = true;
-                      setMemory(e.target.value);
-                    }}
+                    onChange={(e) => patchDraft({ memory: e.target.value })}
                   />
                 </ConfigSectionCard>
               </div>
@@ -1718,21 +1605,54 @@ export function SecretaryDetailEditor({
               config={config}
               displayName={secretaryDisplayName}
               chiefDeleteBlocked={isChief && secretaries.length > 1}
-              managedGroupIds={state.managedGroupIds ?? []}
-              coManagedGroupIds={state.coManagedGroupIds}
+              selectedPrimaryGroups={d.primaryGroupIds}
+              selectedCoGroups={d.coGroupIds}
+              groupsDirty={groupsDirty}
+              savingAll={savingAll}
               groups={groups}
               secretaries={secretaries}
               channelGroups={channelGroups}
+              onChangeGroupRole={handleChangeGroupRole}
               onRefresh={() => Promise.all([loadDetail(), onRefreshAll()]).then(() => undefined)}
               onOpenChannelTab={onOpenChannelTab}
               onNavigateSection={onNavigateSection}
-              onGroupsDirtyChange={setGroupsDirty}
               onDeleted={onDeleted}
               onStatus={onStatus}
             />
           </ConfigSubTabPanel>
         </div>
       </div>
+
+      <PageSaveBar
+        dirty={anyDirty}
+        saving={savingAll}
+        canSave={!avatarBusy}
+        dirtySections={dirtySections}
+        errorText={saveError || undefined}
+        changeToken={pageDraft.changeToken}
+        onSave={handleSaveAll}
+        onReset={handleResetAll}
+      />
+
+      <ConfirmDialog
+        open={confirmReassignSave}
+        title={t("written.sec.cardGroups.reassignWarnTitle", "保存将改派项目组负责秘书")}
+        text={t(
+          "written.sec.cardGroups.reassignDialogText",
+          "以下项目组当前由其他秘书负责：{names}。确认后将一并保存本页全部修改并改派给「{target}」。",
+          {
+            names: reassigningGroups.map((g) => `「${g.name}」`).join("、"),
+            target: secretaryDisplayName,
+          },
+        )}
+        confirmLabel={t("written.sec.cardGroups.confirmReassign", "确认改派并保存")}
+        cancelLabel={t("written.action.cancel", "取消")}
+        busy={savingAll}
+        onConfirm={() => void performSaveAll()}
+        onCancel={() => {
+          if (!savingAll) setConfirmReassignSave(false);
+        }}
+      />
 
       <ConfirmDialog
         open={confirmSetChief}

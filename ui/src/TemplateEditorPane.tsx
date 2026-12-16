@@ -4,7 +4,6 @@ import {
   AiContextIndicator,
   AvatarBadge,
   Button,
-  CardSaveBar,
   ConfigSectionCard,
   ConfigSubTabPanel,
   ConfigSubTabs,
@@ -14,16 +13,17 @@ import {
   focusFormField,
   MarketCategoryList,
   Notice,
-  SaveBoundaryPill,
+  PageSaveBar,
   Select,
   StatusBadge,
+  usePageDraftState,
   usePaperToast,
-  useSectionCardState,
   useUiBridge,
   UserTagEditor,
   useUiLocale,
   type ActionMenuItem,
   type ConfigSubTabItem,
+  type PageSaveBarDirtySection,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AvatarPickerField } from "./AvatarPickerField.js";
 import { t } from "./i18n.js";
@@ -65,7 +65,6 @@ const INNER_LAYER_SELECTOR =
   '.paper-popover, .sp-confirm-backdrop, .sp-menu-list, .sp-drawer-backdrop, [role="dialog"]';
 
 type TemplateSubTab = "basic" | "members" | "collab";
-type TemplateCardKey = "basic" | "members" | "collab";
 
 interface TemplateBasicSlice {
   name: string;
@@ -81,6 +80,13 @@ interface TemplateCollabSlice {
   rules: string;
 }
 
+interface TemplatePageDraft {
+  basic: TemplateBasicSlice;
+  userTags: string[];
+  members: MemberDraft[];
+  collab: TemplateCollabSlice;
+}
+
 function stripMemberKey(m: MemberDraft) {
   const { key: _key, ...rest } = m;
   return rest;
@@ -92,6 +98,15 @@ function equalMemberDrafts(a: readonly MemberDraft[], b: readonly MemberDraft[])
     if (!deepEqualSlice(stripMemberKey(a[i]), stripMemberKey(b[i]))) return false;
   }
   return true;
+}
+
+function equalTemplateDraft(a: TemplatePageDraft, b: TemplatePageDraft): boolean {
+  return (
+    deepEqualSlice(a.basic, b.basic) &&
+    deepEqualSlice(a.userTags, b.userTags) &&
+    equalMemberDrafts(a.members, b.members) &&
+    deepEqualSlice(a.collab, b.collab)
+  );
 }
 
 function templateToBasic(tpl: GroupTemplateItem | null): TemplateBasicSlice {
@@ -159,7 +174,6 @@ export interface TemplateEditorPaneProps {
   userTagSuggestions?: readonly string[];
   onBack?: () => void;
   onSave: (payload: TemplateSavePayload) => Promise<void>;
-  onSaveUserTags?: (templateId: string, tags: string[]) => Promise<void>;
   onOpenEvaluate?: (template: GroupTemplateItem) => void;
   onOpenPublish?: (template: GroupTemplateItem) => void;
   onClone?: (template: GroupTemplateItem) => void;
@@ -228,7 +242,6 @@ export function TemplateEditorPane({
   userTagSuggestions = [],
   onBack,
   onSave,
-  onSaveUserTags,
   onOpenEvaluate,
   onOpenPublish,
   onClone,
@@ -277,58 +290,79 @@ export function TemplateEditorPane({
     () => (isNew ? templateToCollab(null, defaultRules) : templateToCollab(template, defaultRules)),
     [isNew, template, defaultRules],
   );
-
-  const basicCard = useSectionCardState(serverBasic, { entityKey });
-  const membersCard = useSectionCardState(serverMembers, { entityKey, isEqual: equalMemberDrafts });
-  const collabCard = useSectionCardState(serverCollab, { entityKey });
-
-  const [userTags, setUserTags] = useState<string[]>(() =>
-    !isNew && template?.userTags ? [...template.userTags] : [],
+  const serverDraft = useMemo<TemplatePageDraft>(
+    () => ({
+      basic: serverBasic,
+      userTags: !isNew && template?.userTags ? [...template.userTags] : [],
+      members: serverMembers,
+      collab: serverCollab,
+    }),
+    [isNew, template?.userTags, serverBasic, serverMembers, serverCollab],
   );
+
+  const pageDraft = usePageDraftState<TemplatePageDraft>(serverDraft, {
+    entityKey,
+    isEqual: equalTemplateDraft,
+  });
+
   const [subTab, setSubTab] = useState<TemplateSubTab>("basic");
   const [avatarBusy, setAvatarBusy] = useState(false);
-  const [savingCard, setSavingCard] = useState<TemplateCardKey | "create" | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [nameSubmitAttempted, setNameSubmitAttempted] = useState(false);
   const toast = usePaperToast();
-  const reportCardError = useCallback((_key: TemplateCardKey | "create", msg: string, fieldId?: string) => {
-    if (!msg) return;
-    toast.push({ tone: "error", text: msg });
-    if (fieldId) {
-      if (!focusFormField(fieldId)) {
-        window.setTimeout(() => focusFormField(fieldId), 0);
+  const reportSaveError = useCallback(
+    (msg: string, opts?: { fieldId?: string; tab?: TemplateSubTab }) => {
+      if (!msg) return;
+      setSaveError(msg);
+      toast.push({ tone: "error", text: msg });
+      if (!isNew && opts?.tab) setSubTab(opts.tab);
+      if (opts?.fieldId) {
+        if (!focusFormField(opts.fieldId)) {
+          window.setTimeout(() => focusFormField(opts.fieldId!), 0);
+        }
       }
-    }
-  }, [toast]);
+    },
+    [isNew, toast],
+  );
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const savingRef = useRef(false);
-  savingRef.current = savingCard !== null;
+  savingRef.current = saving;
   const onCancelNewRef = useRef(onCancelNew);
   onCancelNewRef.current = onCancelNew;
   const genRef = useRef(0);
 
-  const clearCardNotice = useCallback((_card: TemplateCardKey) => {}, []);
+  const clearSaveError = useCallback(() => setSaveError(""), []);
 
   useEffect(() => {
     genRef.current += 1;
     setSubTab("basic");
     setAvatarBusy(false);
-    setSavingCard(null);
+    setSaving(false);
+    setSaveError("");
     setNameSubmitAttempted(false);
     if (isNew) {
-      setUserTags([]);
       nameInputRef.current?.focus({ preventScroll: true });
     }
   }, [entityKey, isNew]);
 
-  useEffect(() => {
-    if (!isNew && template) {
-      setUserTags(template.userTags ? [...template.userTags] : []);
-    }
-  }, [isNew, template?.id, template?.userTags]);
-
-  const anyDirty = Boolean(
-    entityKey && (basicCard.dirty || membersCard.dirty || collabCard.dirty || (isNew && userTags.length > 0)),
+  const basicDirty = useMemo(
+    () => !deepEqualSlice(pageDraft.draft.basic, pageDraft.baseline.basic),
+    [pageDraft.draft.basic, pageDraft.baseline.basic],
   );
+  const tagsDirty = useMemo(
+    () => !deepEqualSlice(pageDraft.draft.userTags, pageDraft.baseline.userTags),
+    [pageDraft.draft.userTags, pageDraft.baseline.userTags],
+  );
+  const membersDirty = useMemo(
+    () => !equalMemberDrafts(pageDraft.draft.members, pageDraft.baseline.members),
+    [pageDraft.draft.members, pageDraft.baseline.members],
+  );
+  const collabDirty = useMemo(
+    () => !deepEqualSlice(pageDraft.draft.collab, pageDraft.baseline.collab),
+    [pageDraft.draft.collab, pageDraft.baseline.collab],
+  );
+  const anyDirty = Boolean(entityKey && pageDraft.dirty);
 
   useEffect(() => {
     onDirtyChange?.(anyDirty);
@@ -337,11 +371,11 @@ export function TemplateEditorPane({
   useEffect(() => {
     if (!isNew || !onPreviewChange) return;
     onPreviewChange({
-      name: basicCard.draft.name.trim() || "新建项目组模板",
-      avatar: basicCard.draft.avatar.trim() || undefined,
-      memberCount: membersCard.draft.length,
+      name: pageDraft.draft.basic.name.trim() || "新建项目组模板",
+      avatar: pageDraft.draft.basic.avatar.trim() || undefined,
+      memberCount: pageDraft.draft.members.length,
     });
-  }, [isNew, basicCard.draft.name, basicCard.draft.avatar, membersCard.draft.length, onPreviewChange]);
+  }, [isNew, pageDraft.draft.basic.name, pageDraft.draft.basic.avatar, pageDraft.draft.members.length, onPreviewChange]);
 
   useEffect(() => {
     if (!active || !isNew || exiting) return;
@@ -359,21 +393,19 @@ export function TemplateEditorPane({
 
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
-  const referenceMembers = isNew ? membersCard.draft : membersCard.baseline;
   const memberOptions = useMemo(
     () =>
-      referenceMembers
+      pageDraft.draft.members
         .filter((m) => m.id.trim() && !m.disabled)
         .map((m) => ({
           value: m.id.trim(),
           label: `${memberDraftDisplayName(m, identityByValue, m.id.trim())} (${m.id.trim()})`,
         })),
-    [referenceMembers, identityByValue],
+    [pageDraft.draft.members, identityByValue],
   );
-  const effectiveLead = memberOptions.some((o) => o.value === basicCard.draft.leadMemberId)
-    ? basicCard.draft.leadMemberId
+  const effectiveLead = memberOptions.some((o) => o.value === pageDraft.draft.basic.leadMemberId)
+    ? pageDraft.draft.basic.leadMemberId
     : (memberOptions[0]?.value ?? "");
-  const activeSavedLead = isNew ? effectiveLead : (template?.leadMemberId ?? effectiveLead);
 
   const parseMembersSlice = (list: readonly MemberDraft[]): GroupMember[] | string => {
     if (list.length === 0) return "模板至少需要 1 名成员岗位。";
@@ -436,232 +468,138 @@ export function TemplateEditorPane({
     return parsedMembers;
   };
 
-  const buildEditPayloadFromLatest = (
-    latest: GroupTemplateItem,
-    override: {
-      name?: string;
-      avatar?: string;
-      description?: string;
-      leadMemberId?: string;
-      members?: GroupMember[];
-      sharedTools?: ToolSelection[];
-      fallback?: GroupFallbackConfig;
-      rules?: string;
-    },
-  ): TemplateSavePayload => {
-    const nextAvatar = Object.hasOwn(override, "avatar") ? override.avatar : latest.avatar;
-    const nextDesc = override.description !== undefined ? override.description : (latest.description ?? "");
-    const nextShared = override.sharedTools !== undefined ? override.sharedTools : (latest.sharedTools ?? []);
-    const nextFallback = override.fallback !== undefined ? override.fallback : latest.fallback;
-    const nextMembers = override.members ?? latest.members;
-    const enabledIds = new Set(nextMembers.filter((m) => m.disabled !== true).map((m) => m.id));
-    const nextIdleWatch = clonePortableIdleWatch(latest.idleWatch, enabledIds);
-    return {
-      id: latest.id,
-      ...(nextDesc ? { description: nextDesc } : {}),
-      group: {
-        specVersion: "1",
-        name: override.name ?? latest.name,
-        ...(nextAvatar ? { avatar: nextAvatar } : {}),
-        leadMemberId: override.leadMemberId ?? latest.leadMemberId,
-        rules: override.rules !== undefined ? override.rules : (latest.rules ?? ""),
-        ...(nextShared.length > 0 ? { sharedTools: nextShared.map((item) => ({ ...item })) } : {}),
-        ...(nextIdleWatch ? { idleWatch: nextIdleWatch } : {}),
-        ...(latest.patrol && { patrol: { ...latest.patrol } }),
-        ...(nextFallback ? { fallback: { ...nextFallback } } : {}),
-        members: nextMembers,
-      },
-    };
-  };
-
-  const handleSaveBasic = async () => {
+  const handleSaveAll = async () => {
+    if (saving || avatarBusy) return;
     const latest = latestServerRef.current;
-    if (!latest || savingCard || avatarBusy) return;
-    const trimmedName = basicCard.draft.name.trim();
+    if (!isNew && !latest) return;
+
+    const submitted = pageDraft.draft;
+    const trimmedName = submitted.basic.name.trim();
     if (!trimmedName) {
       setNameSubmitAttempted(true);
-      reportCardError("basic", "请填写模板名称。", "tpl-edit-name");
+      reportSaveError("请填写模板名称。", { fieldId: "tpl-edit-name", tab: "basic" });
       return;
     }
-    const trimmedAvatar = basicCard.draft.avatar.trim();
-    const trimmedDesc = basicCard.draft.description.trim();
-    const submittedLead = effectiveLead || latest.leadMemberId;
-    const payload = buildEditPayloadFromLatest(latest, {
-      name: trimmedName,
-      avatar: trimmedAvatar || undefined,
-      description: trimmedDesc,
-      leadMemberId: submittedLead,
-    });
-    const reqId = ++genRef.current;
-    const submittedKey = entityKey;
-    const submittedDraft = basicCard.draft;
-    const savedSlice: TemplateBasicSlice = {
-      name: trimmedName,
-      avatar: trimmedAvatar,
-      description: trimmedDesc,
-      leadMemberId: submittedLead,
-    };
-    setSavingCard("basic");
-    clearCardNotice("basic");
-    try {
-      await onSave(payload);
-      if (reqId !== genRef.current) return;
-      latestServerRef.current = {
-        ...latest,
-        name: trimmedName,
-        avatar: trimmedAvatar || undefined,
-        description: trimmedDesc || undefined,
-        leadMemberId: submittedLead,
-      };
-      basicCard.setDraft((cur) => (deepEqualSlice(cur, submittedDraft) ? savedSlice : cur));
-      basicCard.commit(savedSlice, submittedKey);
-      setNameSubmitAttempted(false);
-      toast.push({ tone: "ok", text: t("written.templates.savedBasic", "已保存模板蓝图基础配置。"), sound: "knock" });
-    } catch (err) {
-      if (reqId !== genRef.current) return;
-      reportCardError("basic", formatVortexError(err));
-    } finally {
-      if (reqId === genRef.current) setSavingCard(null);
-    }
-  };
 
-  const handleSaveMembers = async () => {
-    const latest = latestServerRef.current;
-    if (!latest || savingCard) return;
-    const submittedDrafts = membersCard.draft;
-    const parsed = parseMembersSlice(submittedDrafts);
-    if (typeof parsed === "string") {
-      reportCardError("members", parsed);
-      return;
+    if (tagsDirty) {
+      if (submitted.userTags.length > 32) {
+        reportSaveError(t("written.tags.overLimit", "「我的标签」最多保存 32 项，请先删减至上限内。"), { tab: "basic" });
+        return;
+      }
+      if (submitted.userTags.some((tag) => tag.length > 40)) {
+        reportSaveError(t("written.tags.tooLong", "「我的标签」存在超过 40 字的条目，请先移除。"), { tab: "basic" });
+        return;
+      }
     }
-    const leadStillActive = parsed.some((m) => m.id === latest.leadMemberId);
-    if (!leadStillActive) {
-      reportCardError("members", t("written.templates.leadConflict", "请先在「蓝图与标签」更换默认负责人后再移除或停用该席位。"));
-      return;
-    }
-    const payload = buildEditPayloadFromLatest(latest, { members: parsed });
-    const reqId = ++genRef.current;
-    const submittedKey = entityKey;
-    const savedDrafts = parsed.map((m) => makeMemberDraft(m, defaultIdentityRef, identities));
-    setSavingCard("members");
-    clearCardNotice("members");
-    try {
-      await onSave(payload);
-      if (reqId !== genRef.current) return;
-      latestServerRef.current = { ...latest, members: parsed };
-      membersCard.setDraft((cur) =>
-        equalMemberDrafts(cur, submittedDrafts)
-          ? savedDrafts.map((item, idx) => ({ ...item, key: cur[idx]?.key ?? item.key }))
-          : cur,
-      );
-      membersCard.commit(savedDrafts, submittedKey);
-      toast.push({ tone: "ok", text: t("written.templates.savedMembers", "已保存模板默认成员席位。"), sound: "knock" });
-    } catch (err) {
-      if (reqId !== genRef.current) return;
-      reportCardError("members", formatVortexError(err));
-    } finally {
-      if (reqId === genRef.current) setSavingCard(null);
-    }
-  };
 
-  const handleSaveCollab = async () => {
-    const latest = latestServerRef.current;
-    if (!latest || savingCard) return;
-    const submittedDraft = collabCard.draft;
-    const parsedFallback = parseGroupFallbackInput(submittedDraft.fallbackMaxWaitHours, submittedDraft.fallbackMode);
+    const parsedMembers = parseMembersSlice(submitted.members);
+    if (typeof parsedMembers === "string") {
+      reportSaveError(parsedMembers, { tab: "members" });
+      return;
+    }
+
+    const parsedFallback = parseGroupFallbackInput(
+      submitted.collab.fallbackMaxWaitHours,
+      submitted.collab.fallbackMode,
+    );
     if (!parsedFallback.ok) {
-      reportCardError(
-        "collab",
+      reportSaveError(
         t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。"),
-        "tpl-fallback-hours",
+        { fieldId: "tpl-fallback-hours", tab: "collab" },
       );
       return;
     }
-    const nextShared = submittedDraft.sharedTools.map((item) => ({ ...item }));
-    const payload = buildEditPayloadFromLatest(latest, {
-      sharedTools: nextShared,
-      fallback: parsedFallback.config,
-      rules: submittedDraft.rules,
-    });
+
+    const trimmedAvatar = submitted.basic.avatar.trim();
+    const trimmedDesc = submitted.basic.description.trim();
+    const submittedLead =
+      parsedMembers.some((m) => m.id === effectiveLead) ? effectiveLead : parsedMembers[0].id;
+    const nextShared = submitted.collab.sharedTools.map((item) => ({ ...item }));
+    const enabledIds = new Set(parsedMembers.filter((m) => m.disabled !== true).map((m) => m.id));
+    const nextIdleWatch = latest ? clonePortableIdleWatch(latest.idleWatch, enabledIds) : undefined;
+    const includeUserTags = isNew ? submitted.userTags.length > 0 : tagsDirty;
+
+    const payload: TemplateSavePayload = {
+      ...(!isNew && latest ? { id: latest.id } : {}),
+      ...(trimmedDesc ? { description: trimmedDesc } : {}),
+      ...(includeUserTags ? { userTags: [...submitted.userTags] } : {}),
+      group: {
+        specVersion: "1",
+        name: trimmedName,
+        ...(trimmedAvatar ? { avatar: trimmedAvatar } : {}),
+        leadMemberId: submittedLead,
+        rules: submitted.collab.rules,
+        ...(nextShared.length > 0 ? { sharedTools: nextShared } : {}),
+        ...(nextIdleWatch ? { idleWatch: nextIdleWatch } : {}),
+        ...(latest?.patrol ? { patrol: { ...latest.patrol } } : {}),
+        fallback: parsedFallback.config,
+        members: parsedMembers,
+      },
+    };
+
     const reqId = ++genRef.current;
     const submittedKey = entityKey;
     const savedFb = resolveFallbackDraftValues(parsedFallback.config);
-    const savedSlice: TemplateCollabSlice = {
-      sharedTools: nextShared,
-      fallbackMaxWaitHours: savedFb.maxWaitHours,
-      fallbackMode: savedFb.mode,
-      rules: submittedDraft.rules,
+    const savedMembers = parsedMembers.map((m) => makeMemberDraft(m, defaultIdentityRef, identities));
+    const savedDraft: TemplatePageDraft = {
+      basic: {
+        name: trimmedName,
+        avatar: trimmedAvatar,
+        description: trimmedDesc,
+        leadMemberId: submittedLead,
+      },
+      userTags: [...submitted.userTags],
+      members: savedMembers,
+      collab: {
+        sharedTools: nextShared,
+        fallbackMaxWaitHours: savedFb.maxWaitHours,
+        fallbackMode: savedFb.mode,
+        rules: submitted.collab.rules,
+      },
     };
-    setSavingCard("collab");
-    clearCardNotice("collab");
+
+    setSaving(true);
+    setSaveError("");
     try {
       await onSave(payload);
       if (reqId !== genRef.current) return;
-      latestServerRef.current = {
-        ...latest,
-        sharedTools: nextShared.length > 0 ? nextShared : undefined,
-        fallback: parsedFallback.config,
-        rules: submittedDraft.rules,
-      };
-      collabCard.setDraft((cur) => (deepEqualSlice(cur, submittedDraft) ? savedSlice : cur));
-      collabCard.commit(savedSlice, submittedKey);
-      toast.push({ tone: "ok", text: t("written.templates.savedCollab", "已保存模板共享工具与默认组规矩。"), sound: "knock" });
+      if (!isNew && latest) {
+        latestServerRef.current = {
+          ...latest,
+          name: trimmedName,
+          avatar: trimmedAvatar || undefined,
+          description: trimmedDesc || undefined,
+          leadMemberId: submittedLead,
+          members: parsedMembers,
+          sharedTools: nextShared.length > 0 ? nextShared : undefined,
+          fallback: parsedFallback.config,
+          rules: submitted.collab.rules,
+          ...(includeUserTags ? { userTags: [...submitted.userTags] } : {}),
+        };
+        pageDraft.setDraft((cur) =>
+          equalTemplateDraft(cur, submitted)
+            ? {
+                ...savedDraft,
+                members: savedMembers.map((item, idx) => ({ ...item, key: cur.members[idx]?.key ?? item.key })),
+              }
+            : cur,
+        );
+        pageDraft.commit(savedDraft, submittedKey);
+        setNameSubmitAttempted(false);
+        toast.push({ tone: "ok", text: t("written.templates.savedAll", "模板配置已保存。"), sound: "knock" });
+      }
     } catch (err) {
       if (reqId !== genRef.current) return;
-      reportCardError("collab", formatVortexError(err));
+      reportSaveError(formatVortexError(err));
     } finally {
-      if (reqId === genRef.current) setSavingCard(null);
+      if (reqId === genRef.current) setSaving(false);
     }
   };
 
-  const handleCreateSubmit = async () => {
-    if (savingCard || avatarBusy) return;
-    setNameSubmitAttempted(true);
-    const trimmedName = basicCard.draft.name.trim();
-    if (!trimmedName) {
-      reportCardError("create", "请填写模板名称。", "tpl-edit-name");
-      return;
-    }
-    const parsedMembers = parseMembersSlice(membersCard.draft);
-    if (typeof parsedMembers === "string") {
-      reportCardError("create", parsedMembers);
-      return;
-    }
-    const parsedFallback = parseGroupFallbackInput(collabCard.draft.fallbackMaxWaitHours, collabCard.draft.fallbackMode);
-    if (!parsedFallback.ok) {
-      reportCardError(
-        "create",
-        t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。"),
-        "tpl-fallback-hours",
-      );
-      return;
-    }
-    const trimmedAvatar = basicCard.draft.avatar.trim();
-    const trimmedDesc = basicCard.draft.description.trim();
-    const submittedLead = effectiveLead || parsedMembers[0].id;
-    setSavingCard("create");
-    try {
-      await onSave({
-        ...(trimmedDesc ? { description: trimmedDesc } : {}),
-        ...(userTags.length > 0 ? { userTags } : {}),
-        group: {
-          specVersion: "1",
-          name: trimmedName,
-          ...(trimmedAvatar ? { avatar: trimmedAvatar } : {}),
-          leadMemberId: submittedLead,
-          rules: collabCard.draft.rules,
-          ...(collabCard.draft.sharedTools.length > 0
-            ? { sharedTools: collabCard.draft.sharedTools.map((item) => ({ ...item })) }
-            : {}),
-          fallback: parsedFallback.config,
-          members: parsedMembers,
-        },
-      });
-    } catch (err) {
-      reportCardError("create", formatVortexError(err));
-    } finally {
-      setSavingCard(null);
-    }
+  const handleResetAll = () => {
+    setSaveError("");
+    setNameSubmitAttempted(false);
+    pageDraft.reset();
   };
 
   const isMarketFork = !isNew && Boolean(template?.market || template?.source === "market");
@@ -670,35 +608,12 @@ export function TemplateEditorPane({
   const basicSection = (
     <ConfigSectionCard
       title={t("written.templates.secBlueprint.title", "蓝图配置")}
-      dirty={!isNew && basicCard.dirty}
+      dirty={!isNew && basicDirty}
       tone={isNew ? "highlight" : "default"}
-      badge={isNew ? <SaveBoundaryPill state="pending" /> : <SaveBoundaryPill state={basicCard.dirty ? "dirty" : "active"} />}
       subtitle={
         isNew
-          ? t("written.templates.secBlueprint.subCreate", "包含名称、说明、初始标签、成员岗位、共享工具与默认组规矩，点击「创建模板」统一落盘。")
-          : t("written.templates.secBlueprint.subEdit", "调整模板名称、说明与默认负责人；独立保存，不影响其他页签草稿；下方「我的标签」即时生效。")
-      }
-      footHint={
-        !isNew
-          ? basicCard.dirty
-            ? t("written.templates.footDirty", "蓝图存在未保存改动，保存不影响任何已有项目组。")
-            : t("written.templates.footClean", "蓝图配置已与本地模板文件同步。")
-          : undefined
-      }
-      footActions={
-        !isNew ? (
-          <CardSaveBar
-            dirty={basicCard.dirty}
-            saving={savingCard === "basic"}
-            canSave={!avatarBusy}
-            changeToken={basicCard.changeToken}
-            onSave={handleSaveBasic}
-            onReset={() => {
-              basicCard.reset();
-              clearCardNotice("basic");
-            }}
-          />
-        ) : undefined
+          ? t("written.templates.secBlueprint.subCreate", "填写名称、说明、初始标签、成员岗位、共享工具与默认组规矩后，在页面底部点击「创建模板」统一落盘。")
+          : t("written.templates.secBlueprint.subEdit", "调整模板名称、说明与默认负责人；所有页签改动与「我的标签」均随页面底部「保存」一次落盘。")
       }
     >
       <div className="sp-form-row">
@@ -707,18 +622,18 @@ export function TemplateEditorPane({
           required
           htmlFor="tpl-edit-name"
           reserveMessageSlot
-          error={nameSubmitAttempted && !basicCard.draft.name.trim() ? "请填写模板名称。" : undefined}
+          error={nameSubmitAttempted && !pageDraft.draft.basic.name.trim() ? "请填写模板名称。" : undefined}
         >
           <input
             ref={nameInputRef}
             id="tpl-edit-name"
             className="sp-input"
-            aria-invalid={nameSubmitAttempted && !basicCard.draft.name.trim() ? "true" : undefined}
-            value={basicCard.draft.name}
+            aria-invalid={nameSubmitAttempted && !pageDraft.draft.basic.name.trim() ? "true" : undefined}
+            value={pageDraft.draft.basic.name}
             placeholder={t("written.templates.field.namePh", "例如：多线研发标准团队")}
             onChange={(e) => {
-              clearCardNotice("basic");
-              basicCard.patchDraft({ name: e.target.value });
+              clearSaveError();
+              pageDraft.setDraft((prev) => ({ ...prev, basic: { ...prev.basic, name: e.target.value } }));
             }}
           />
         </Field>
@@ -728,8 +643,8 @@ export function TemplateEditorPane({
             options={memberOptions}
             value={effectiveLead}
             onChange={(leadMemberId) => {
-              clearCardNotice("basic");
-              basicCard.patchDraft({ leadMemberId });
+              clearSaveError();
+              pageDraft.setDraft((prev) => ({ ...prev, basic: { ...prev.basic, leadMemberId } }));
             }}
           />
         </Field>
@@ -738,32 +653,35 @@ export function TemplateEditorPane({
         <input
           id="tpl-edit-desc"
           className="sp-input"
-          value={basicCard.draft.description}
+          value={pageDraft.draft.basic.description}
           placeholder={t("written.templates.field.descPh", "简述该蓝图适用的研发或协作场景")}
           onChange={(e) => {
-            clearCardNotice("basic");
-            basicCard.patchDraft({ description: e.target.value });
+            clearSaveError();
+            pageDraft.setDraft((prev) => ({ ...prev, basic: { ...prev.basic, description: e.target.value } }));
           }}
         />
       </Field>
       <AvatarPickerField
         key={entityKey ?? "new"}
         label={t("written.templates.field.avatar", "模板头像（选填）")}
-        value={basicCard.draft.avatar}
-        fallbackName={basicCard.draft.name.trim() || t("written.templates.createTitle", "新建项目组模板")}
+        value={pageDraft.draft.basic.avatar}
+        fallbackName={pageDraft.draft.basic.name.trim() || t("written.templates.createTitle", "新建项目组模板")}
         tone="ink"
         onChange={(nextAvatar) => {
-          clearCardNotice("basic");
-          basicCard.patchDraft({ avatar: nextAvatar });
+          clearSaveError();
+          pageDraft.setDraft((prev) => ({ ...prev, basic: { ...prev.basic, avatar: nextAvatar } }));
         }}
         onBusyChange={setAvatarBusy}
       />
       {isNew && (
         <UserTagEditor
           itemKey="__new__"
-          userTags={userTags}
+          userTags={pageDraft.draft.userTags}
           suggestions={userTagSuggestions}
-          onChange={setUserTags}
+          onChange={(next) => {
+            clearSaveError();
+            pageDraft.patchDraft({ userTags: next });
+          }}
         />
       )}
     </ConfigSectionCard>
@@ -772,8 +690,8 @@ export function TemplateEditorPane({
   const tagsSection = !isNew && template ? (
     <ConfigSectionCard
       title={t("written.templates.secTags.title", "我的标签")}
-      badge={<SaveBoundaryPill state="instant" />}
-      subtitle={t("written.templates.secTags.sub", "仅用于本机归类与筛选，增删后立即保存生效，无需点击「保存模板」。")}
+      dirty={tagsDirty}
+      subtitle={t("written.templates.secTags.sub", "仅用于本机归类与筛选，增删改动随页面底部「保存」一并落盘本机。")}
       ariaLabel="我的标签"
     >
       {isMarketFork && (
@@ -786,16 +704,12 @@ export function TemplateEditorPane({
       )}
       <UserTagEditor
         itemKey={template.id}
-        userTags={userTags}
+        userTags={pageDraft.draft.userTags}
         suggestions={userTagSuggestions}
-        onSave={
-          onSaveUserTags
-            ? async (next) => {
-                await onSaveUserTags(template.id, next);
-                setUserTags(next);
-              }
-            : undefined
-        }
+        onChange={(next) => {
+          clearSaveError();
+          pageDraft.patchDraft({ userTags: next });
+        }}
       />
     </ConfigSectionCard>
   ) : null;
@@ -804,50 +718,34 @@ export function TemplateEditorPane({
     <GroupMemberFields
       portable
       title={t("written.templates.secMembers.title", "默认成员席位")}
-      subtitle={t("written.templates.secMembers.sub", "维护蓝图成员岗位、员工手册与岗位工具；独立保存，不影响其他卡片草稿。")}
-      members={membersCard.draft}
-      leadMemberId={activeSavedLead}
+      subtitle={t("written.templates.secMembers.sub", "维护蓝图成员岗位、员工手册与岗位工具，统一随页面底部「保存」落盘。")}
+      members={pageDraft.draft.members}
+      leadMemberId={effectiveLead}
       identities={identities}
-      sharedTools={isNew ? collabCard.draft.sharedTools : collabCard.baseline.sharedTools}
+      sharedTools={pageDraft.draft.collab.sharedTools}
       toolsCatalog={toolsCatalog}
       adapterCapabilities={adapterCapabilities}
-      dirty={!isNew && membersCard.dirty}
-      badge={isNew ? <SaveBoundaryPill state="pending" /> : <SaveBoundaryPill state={membersCard.dirty ? "dirty" : "active"} />}
-      footHint={
-        !isNew
-          ? membersCard.dirty
-            ? t("written.templates.footDirty", "蓝图存在未保存改动，保存不影响任何已有项目组。")
-            : t("written.templates.footClean", "蓝图配置已与本地模板文件同步。")
-          : undefined
-      }
-      footActions={
-        !isNew ? (
-          <CardSaveBar
-            dirty={membersCard.dirty}
-            saving={savingCard === "members"}
-            changeToken={membersCard.changeToken}
-            onSave={handleSaveMembers}
-            onReset={() => {
-              membersCard.reset();
-              clearCardNotice("members");
-            }}
-          />
-        ) : undefined
-      }
+      dirty={!isNew && membersDirty}
       createDraft={() =>
         makeMemberDraft({ id: "", name: "", role: "" }, defaultIdentityRef, identities)
       }
       onCommitAdd={(draft) => {
-        clearCardNotice("members");
-        membersCard.setDraft((prev) => [...prev, draft]);
+        clearSaveError();
+        pageDraft.setDraft((prev) => ({ ...prev, members: [...prev.members, draft] }));
       }}
       onUpdate={(key, patch) => {
-        clearCardNotice("members");
-        membersCard.setDraft((prev) => prev.map((m) => (m.key === key ? { ...m, ...patch } : m)));
+        clearSaveError();
+        pageDraft.setDraft((prev) => ({
+          ...prev,
+          members: prev.members.map((m) => (m.key === key ? { ...m, ...patch } : m)),
+        }));
       }}
       onRemove={(key) => {
-        clearCardNotice("members");
-        membersCard.setDraft((prev) => (prev.length <= 1 ? prev : prev.filter((m) => m.key !== key)));
+        clearSaveError();
+        pageDraft.setDraft((prev) => ({
+          ...prev,
+          members: prev.members.length <= 1 ? prev.members : prev.members.filter((m) => m.key !== key),
+        }));
       }}
     />
   );
@@ -855,46 +753,27 @@ export function TemplateEditorPane({
   const collabSection = (
     <ConfigSectionCard
       title={t("written.templates.secToolsRules.title", "共享工具与默认组规矩")}
-      dirty={!isNew && collabCard.dirty}
-      badge={isNew ? <SaveBoundaryPill state="pending" /> : <SaveBoundaryPill state={collabCard.dirty ? "dirty" : "active"} />}
-      subtitle={t("written.templates.secToolsRules.sub", "按此蓝图实例化新建项目组时自动带入；独立保存，不影响其他卡片草稿。")}
-      footHint={
-        isNew
-          ? undefined
-          : collabCard.dirty
-            ? t("written.templates.footDirty", "蓝图存在未保存改动，保存不影响任何已有项目组。")
-            : t("written.templates.footClean", "蓝图配置已与本地模板文件同步。")
-      }
-      footActions={
-        !isNew ? (
-          <CardSaveBar
-            dirty={collabCard.dirty}
-            saving={savingCard === "collab"}
-            changeToken={collabCard.changeToken}
-            onSave={handleSaveCollab}
-            onReset={() => {
-              collabCard.reset();
-              clearCardNotice("collab");
-            }}
-          />
-        ) : undefined
-      }
+      dirty={!isNew && collabDirty}
+      subtitle={t("written.templates.secToolsRules.sub", "按此蓝图实例化新建项目组时自动带入，统一随页面底部「保存」落盘。")}
     >
       <ToolSelectionField
         label={t("written.templates.field.sharedTools", "全组共享工具（选填）")}
         toolsCatalog={toolsCatalog}
-        value={collabCard.draft.sharedTools}
+        value={pageDraft.draft.collab.sharedTools}
         onChange={(sharedTools) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ sharedTools });
+          clearSaveError();
+          pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, sharedTools } }));
         }}
       />
       <GroupFallbackPolicySection
         idPrefix="tpl"
-        maxWaitHours={collabCard.draft.fallbackMaxWaitHours}
-        mode={collabCard.draft.fallbackMode}
+        maxWaitHours={pageDraft.draft.collab.fallbackMaxWaitHours}
+        mode={pageDraft.draft.collab.fallbackMode}
         maxWaitError={
-          !parseGroupFallbackInput(collabCard.draft.fallbackMaxWaitHours, collabCard.draft.fallbackMode).ok
+          !parseGroupFallbackInput(
+            pageDraft.draft.collab.fallbackMaxWaitHours,
+            pageDraft.draft.collab.fallbackMode,
+          ).ok
             ? t(
                 "written.fallback.err.maxWaitHours",
                 "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
@@ -902,12 +781,12 @@ export function TemplateEditorPane({
             : undefined
         }
         onMaxWaitHoursChange={(fallbackMaxWaitHours) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ fallbackMaxWaitHours });
+          clearSaveError();
+          pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, fallbackMaxWaitHours } }));
         }}
         onModeChange={(fallbackMode) => {
-          clearCardNotice("collab");
-          collabCard.patchDraft({ fallbackMode });
+          clearSaveError();
+          pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, fallbackMode } }));
         }}
       />
       <div className="written-rules-field">
@@ -924,20 +803,20 @@ export function TemplateEditorPane({
                 size="small"
                 variant="quiet"
                 onClick={() => {
-                  clearCardNotice("collab");
-                  collabCard.patchDraft({ rules: defaultRules });
+                  clearSaveError();
+                  pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: defaultRules } }));
                 }}
               >
                 {t("written.action.resetDefault", "恢复默认")}
               </Button>
             )}
-            {collabCard.draft.rules && (
+            {pageDraft.draft.collab.rules && (
               <Button
                 size="small"
                 variant="quiet"
                 onClick={() => {
-                  clearCardNotice("collab");
-                  collabCard.patchDraft({ rules: "" });
+                  clearSaveError();
+                  pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: "" } }));
                 }}
               >
                 {t("written.action.clear", "清空")}
@@ -949,11 +828,11 @@ export function TemplateEditorPane({
           id="tpl-edit-rules"
           className="sp-textarea"
           rows={5}
-          value={collabCard.draft.rules}
+          value={pageDraft.draft.collab.rules}
           placeholder={t("written.templates.field.rulesPh", "填写实例化后默认带入的协作规矩…")}
           onChange={(e) => {
-            clearCardNotice("collab");
-            collabCard.patchDraft({ rules: e.target.value });
+            clearSaveError();
+            pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: e.target.value } }));
           }}
         />
       </div>
@@ -961,15 +840,49 @@ export function TemplateEditorPane({
   );
 
   const templateSetup = useMemo(
-    () => (isNew ? null : inspectTemplatePendingSetup(membersCard.draft, identities)),
-    [isNew, membersCard.draft, identities],
+    () => (isNew ? null : inspectTemplatePendingSetup(pageDraft.draft.members, identities)),
+    [isNew, pageDraft.draft.members, identities],
   );
 
   const subTabItems: ConfigSubTabItem<TemplateSubTab>[] = [
-    { id: "basic", label: t("written.templates.tab.basic", "蓝图与标签"), dirty: basicCard.dirty },
-    { id: "members", label: t("written.templates.tab.members", "成员蓝图"), dirty: membersCard.dirty },
-    { id: "collab", label: t("written.templates.tab.collab", "工具与规矩"), dirty: collabCard.dirty },
+    { id: "basic", label: t("written.templates.tab.basic", "蓝图与标签"), dirty: basicDirty || tagsDirty },
+    { id: "members", label: t("written.templates.tab.members", "成员蓝图"), dirty: membersDirty },
+    { id: "collab", label: t("written.templates.tab.collab", "工具与规矩"), dirty: collabDirty },
   ];
+
+  const dirtySections = useMemo<PageSaveBarDirtySection[]>(() => {
+    if (isNew) return [];
+    const out: PageSaveBarDirtySection[] = [];
+    if (basicDirty) {
+      out.push({
+        id: "basic",
+        label: t("written.templates.secBlueprint.title", "蓝图配置"),
+        onJump: () => setSubTab("basic"),
+      });
+    }
+    if (tagsDirty) {
+      out.push({
+        id: "tags",
+        label: t("written.templates.secTags.title", "我的标签"),
+        onJump: () => setSubTab("basic"),
+      });
+    }
+    if (membersDirty) {
+      out.push({
+        id: "members",
+        label: t("written.templates.tab.members", "成员蓝图"),
+        onJump: () => setSubTab("members"),
+      });
+    }
+    if (collabDirty) {
+      out.push({
+        id: "collab",
+        label: t("written.templates.tab.collab", "工具与规矩"),
+        onJump: () => setSubTab("collab"),
+      });
+    }
+    return out;
+  }, [isNew, basicDirty, tagsDirty, membersDirty, collabDirty]);
 
   const innerContent = (
     <>
@@ -979,20 +892,19 @@ export function TemplateEditorPane({
         backLabel={t("written.action.back", "返回")}
         leading={
           <AvatarBadge
-            src={isNew ? (basicCard.draft.avatar.trim() || undefined) : template?.avatar}
-            name={isNew ? (basicCard.draft.name.trim() || t("written.templates.createTitle", "新建项目组模板")) : (template?.name ?? "模板")}
+            src={isNew ? (pageDraft.draft.basic.avatar.trim() || undefined) : template?.avatar}
+            name={
+              isNew
+                ? (pageDraft.draft.basic.name.trim() || t("written.templates.createTitle", "新建项目组模板"))
+                : (template?.name ?? "模板")
+            }
             tone="ink"
           />
         }
         title={
-          isNew ? (
-            <span className="written-bar-title-with-avatar">
-              <span className="wsc-bar-title">{t("written.templates.createTitle", "新建项目组模板")}</span>
-              <SaveBoundaryPill state="pending" />
-            </span>
-          ) : (
-            template?.name ?? t("written.templates.listTitle", "我的项目组模板")
-          )
+          isNew
+            ? t("written.templates.createTitle", "新建项目组模板")
+            : (template?.name ?? t("written.templates.listTitle", "我的项目组模板"))
         }
         subtitle={
           isNew
@@ -1011,7 +923,7 @@ export function TemplateEditorPane({
         actions={
           isNew ? (
             onCancelNew ? (
-              <Button size="small" variant="quiet" disabled={savingCard !== null || exiting} onClick={onCancelNew}>
+              <Button size="small" variant="quiet" disabled={saving || exiting} onClick={onCancelNew}>
                 {t("written.action.cancel", "取消")}
               </Button>
             ) : null
@@ -1103,30 +1015,11 @@ export function TemplateEditorPane({
           />
 
           {isNew ? (
-            <form
-              className="sp-form"
-              noValidate
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleCreateSubmit();
-              }}
-            >
+            <>
               {basicSection}
               {membersSection}
               {collabSection}
-              <div className="sp-form-actions written-sticky-actions">
-                <CardSaveBar
-                  mode="create"
-                  dirty
-                  saving={savingCard === "create"}
-                  canSave={!exiting && !avatarBusy}
-                  saveLabel={t("written.templates.createSubmit", "创建模板")}
-                  cancelLabel={t("written.action.cancel", "取消")}
-                  onSave={handleCreateSubmit}
-                  onCancel={onCancelNew}
-                />
-              </div>
-            </form>
+            </>
           ) : (
             <>
               <ConfigSubTabPanel id="basic" activeValue={subTab} idPrefix="tpl" keepMounted>
@@ -1143,6 +1036,32 @@ export function TemplateEditorPane({
           )}
         </div>
       </div>
+
+      {isNew ? (
+        <PageSaveBar
+          mode="create"
+          dirty={pageDraft.dirty}
+          saving={saving}
+          canSave={!exiting && !avatarBusy}
+          errorText={saveError || undefined}
+          saveLabel={t("written.templates.createSubmit", "创建模板")}
+          cancelLabel={t("written.action.cancel", "取消")}
+          changeToken={pageDraft.changeToken}
+          onSave={handleSaveAll}
+          onCancel={onCancelNew}
+        />
+      ) : (
+        <PageSaveBar
+          dirty={pageDraft.dirty}
+          saving={saving}
+          canSave={!avatarBusy}
+          dirtySections={dirtySections}
+          errorText={saveError || undefined}
+          changeToken={pageDraft.changeToken}
+          onSave={handleSaveAll}
+          onReset={handleResetAll}
+        />
+      )}
     </>
   );
 

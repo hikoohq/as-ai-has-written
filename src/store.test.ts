@@ -723,6 +723,39 @@ test('AI uses a tool-free session, handles fenced JSON and preserves the origina
   assert.deepEqual([await readFile(path, 'utf8'), closed, ...events], [original, 3, workspaceId]);
 });
 
+for (const draftOnly of [true, false]) {
+  test(`group and chart saves can finish during ${draftOnly ? 'draft-only' : 'legacy'} AI generation`, { timeout: 5000 }, async t => {
+    const { base, home, workspaceId, store: { host } } = await groupFixture(t);
+    const sent = deferred(), reply = deferred();
+    t.signal.addEventListener('abort', () => reply.resolve(), { once: true });
+    const call = host.callCapability.bind(host);
+    const draft = inferAutoOrgChart(group);
+    host.callCapability = capabilityStub(async (method, params, capability, pluginId) => {
+      if (method === 'sessions.open') return { id: 'chart-session' };
+      if (method === 'harness.send' && params.sessionId === 'chart-session') {
+        sent.resolve();
+        await reply.promise;
+        return { accepted: true, complete: true, text: JSON.stringify(draft) };
+      }
+      return call(capability, method, params, pluginId ? { pluginId } : undefined);
+    });
+    const { rpc } = await fixturePlugin(t, fixtureContext(home, host, base));
+    const generation = rpc<OrgChartGetResult>('orgChart.generate', { workspaceId, harness: 'test-cli', draftOnly });
+    const chart = { ...draft, summary: 'Reviewed' };
+    try {
+      await Promise.race([sent.promise, generation]);
+      await rpc('groups.update', { workspaceId, group, orgChart: { action: 'save', chart } });
+      if (draftOnly) await rpc('orgChart.save', { workspaceId, chart });
+    } finally {
+      reply.resolve();
+    }
+    if (draftOnly) assert.equal((await generation).chart.source, 'ai');
+    else await assert.rejects(generation, { details: { code: 'ORG_CHART_CONFLICT' } });
+    const saved = await rpc<OrgChartGetResult>('orgChart.get', { workspaceId });
+    assert.deepEqual([saved.chart.source, saved.chart.summary], ['manual', chart.summary]);
+  });
+}
+
 test('late sessions.open is closed once after the 60-second timeout', async t => {
   let expire!: () => void;
   const opened = deferred(), pending = deferred<unknown>(), closed: unknown[] = [];

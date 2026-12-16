@@ -513,21 +513,26 @@ export class OrgChartService {
 
   async generate(workspaceId: string, input: GenerateInput = {}): Promise<OrgChartGetResult> {
     if (this.generating.has(workspaceId)) throw failedPrecondition('该项目组正在生成组织架构图。');
-    const { draftOnly, ...selection } = parseWithSchema(orgChartGenerateInput, input, 'orgChart.generate');
+    const selection = parseWithSchema(orgChartGenerateInput, input, 'orgChart.generate');
+    const { draftOnly } = selection;
+    const generate = async () => {
+      const { project, prompt, text, baseUpdatedAt } = await this.requestDraft(workspaceId, selection);
+      const draft = parseAiChart(text, project.group);
+      return this.store.queue.run(workspaceId, async () => {
+        const current = await this.store.project(workspaceId);
+        if (current.root !== project.root) throw failedPrecondition('生成期间工作区位置发生变化，请重试。');
+        if (chartPrompt(current.group) !== prompt) throw failedPrecondition('生成期间项目组资料已变化，请重试。');
+        const previous = draftOnly ? undefined : await readVersion(current.root);
+        if (!draftOnly && previous !== baseUpdatedAt) {
+          throw failedPrecondition('生成期间组织架构图已更新，请重新载入。', { code: 'ORG_CHART_CONFLICT' });
+        }
+        const { chart } = reconcileOrgChart(document(draft, 'ai', previous), current.group);
+        return draftOnly ? { workspaceId, chart, stale: false } : this.persist(current, chart);
+      });
+    };
     this.generating.add(workspaceId);
     try {
-      return await this.writes.run(workspaceId, async () => {
-        const { project, prompt, text } = await this.requestDraft(workspaceId, selection);
-        const draft = parseAiChart(text, project.group);
-        return this.store.queue.run(workspaceId, async () => {
-          const current = await this.store.project(workspaceId);
-          if (current.root !== project.root) throw failedPrecondition('生成期间工作区位置发生变化，请重试。');
-          if (chartPrompt(current.group) !== prompt) throw failedPrecondition('生成期间项目组资料已变化，请重试。');
-          const previous = draftOnly ? undefined : await readVersion(current.root);
-          const { chart } = reconcileOrgChart(document(draft, 'ai', previous), current.group);
-          return draftOnly ? { workspaceId, chart, stale: false } : this.persist(current, chart);
-        });
-      });
+      return await (draftOnly ? generate() : this.writes.run(workspaceId, generate));
     } finally {
       this.generating.delete(workspaceId);
     }
@@ -589,6 +594,7 @@ export class OrgChartService {
     });
     const run = async () => {
       const project = await this.store.project(workspaceId);
+      const baseUpdatedAt = selection.draftOnly ? undefined : await readVersion(project.root);
       if (timedOut) throw timeout;
       const ref = await this.identity(project.group, selection);
       if (timedOut) throw timeout;
@@ -606,7 +612,7 @@ export class OrgChartService {
         if (!reply.accepted || !reply.complete || reply.error || !reply.text?.trim()) {
           throw failedPrecondition('AI 未返回完整的组织架构图。');
         }
-        return { project, prompt, text: reply.text };
+        return { project, prompt, text: reply.text, baseUpdatedAt };
       } finally {
         await close(id);
       }

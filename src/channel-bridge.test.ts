@@ -19,17 +19,21 @@ test('channels.save validates the secretary and refreshes routing for old and ne
   const account = { pluginId, accountId, nodeId: 'local', secretaryId: 'primary' as string | null, label: 'Before',
     enabled: true, state: 'connected', fields: [], bindings: [{ externalChatId: 'private', target: { kind: 'secretary' } }] };
   let legacy = true;
+  let bindFailure: 'ignore' | 'throw' | undefined;
   const f = await secretaryFixture(t, { primary: {}, deputy: {} }, {
     id: pluginId,
     call(method, params) {
       if (method === 'channel.status') return { pluginId, accounts: [structuredClone(account)] };
+      if (method === 'channel.config.get') return structuredClone(account);
       if (method === 'channel.config.save') {
         if (typeof params.label === 'string') account.label = params.label;
         if (!legacy && params.secretaryId !== undefined) account.secretaryId = params.secretaryId as string | null;
         return structuredClone(account);
       }
       if (method === 'channel.account.bindSecretary') {
+        if (bindFailure === 'ignore') return {};
         account.secretaryId = params.secretaryId as string | null;
+        if (bindFailure === 'throw') throw unavailable('Binding response unavailable');
         return legacy ? {} : { accountId, secretaryId: account.secretaryId };
       }
       assert.fail(method);
@@ -42,15 +46,29 @@ test('channels.save validates the secretary and refreshes routing for old and ne
     { details: { code: 'SECRETARY_NOT_FOUND' } });
   assert.deepEqual(f.called('channel.config.save'), []);
 
-  const saved = await f.rpc<typeof account>('channels.save', { pluginId, accountId, label: 'After', secretaryId: 'deputy' });
+  const saved = await f.rpc<typeof account>('channels.save', { pluginId, label: 'After', secretaryId: 'deputy' });
   assert.deepEqual([saved.label, saved.secretaryId], ['After', 'deputy']);
   assert.deepEqual(f.called('channel.account.bindSecretary'), [{ accountId, secretaryId: 'deputy' }]);
+  assert.deepEqual(f.called('channel.config.get'), [{ accountId }]);
   assert.deepEqual(await counts(), { primary: 0, deputy: 1 });
 
+  const partialSave = { code: 'FAILED_PRECONDITION', message: /账号配置已保存但绑定秘书失败/ };
+  for (const failure of ['ignore', 'throw'] as const) {
+    bindFailure = failure;
+    const statusReads = f.called('channel.status').length;
+    const label = `Saved before ${failure}`;
+    await assert.rejects(f.rpc('channels.save', { pluginId, accountId, label, secretaryId: 'primary' }), partialSave);
+    const confirmed = await f.rpc<typeof account>('channels.get', { pluginId, accountId });
+    assert.deepEqual([confirmed.label, confirmed.secretaryId], [label, failure === 'ignore' ? 'deputy' : 'primary']);
+    assert.deepEqual(await counts(), failure === 'ignore' ? { primary: 0, deputy: 1 } : { primary: 1, deputy: 0 });
+    assert.ok(f.called('channel.status').length > statusReads);
+  }
+  bindFailure = undefined;
   legacy = false;
+  const binds = f.called('channel.account.bindSecretary').length;
   const cleared = await f.rpc<typeof account>('channels.save', { pluginId, accountId, secretaryId: null });
   assert.equal(cleared.secretaryId, null);
-  assert.equal(f.called('channel.account.bindSecretary').length, 1);
+  assert.equal(f.called('channel.account.bindSecretary').length, binds);
   assert.deepEqual(await counts(), { primary: 0, deputy: 0 });
   const bound = await f.rpc('channels.account.bindSecretary', { pluginId, accountId, secretaryId: 'primary' });
   assert.deepEqual(bound, { accountId, secretaryId: 'primary' });

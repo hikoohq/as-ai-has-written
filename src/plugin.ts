@@ -457,8 +457,7 @@ export const createAsAiHasWrittenPlugin = (
     );
   };
 
-  const withGroupSettings = <T>(workspaceId: string, run: () => Promise<T>) => kit.queue.run('group-settings:' + workspaceId, run);
-  const updateGroupSettings = (p: z.infer<typeof groupsUpdateInput>, actor?: SecretaryActionContext) => withGroupSettings(p.workspaceId, async () => {
+  const updateGroupSettings = (p: z.infer<typeof groupsUpdateInput>, actor?: SecretaryActionContext) => kit.queue.run('group-settings:' + p.workspaceId, async () => {
     let bindingChanges: string[] = [];
     const { idleActivity, idleActivityMembers, newlyDisabled: _newlyDisabled, ...result } = await store.updateGroup(
       p.workspaceId,
@@ -558,14 +557,21 @@ export const createAsAiHasWrittenPlugin = (
       input: channelSaveInput,
       handler: ({ pluginId, ...params }) => withChannelSettings(pluginId, params.secretaryId, async () => {
         const saved = await channelBridge.callProvider<ChannelAccountItem>(pluginId, 'channel.config.save', params);
-        const { accountId, secretaryId } = params;
+        const { secretaryId } = params;
+        const accountId = params.accountId ?? saved?.accountId;
         try {
           if (secretaryId === undefined || saved?.secretaryId === secretaryId) return saved;
           const binding = await bindChannelSecretary(pluginId, { accountId, secretaryId });
-          return binding?.secretaryId === undefined ? { ...saved, secretaryId } : { ...saved, ...binding };
+          const confirmed = binding?.secretaryId === undefined
+            ? await channelBridge.callProvider<ChannelAccountItem>(pluginId, 'channel.config.get', { accountId })
+            : { ...saved, ...binding };
+          if (confirmed?.secretaryId === secretaryId) return confirmed;
+        } catch {
+          // The account configuration is already saved, even if binding or readback fails.
         } finally {
           channelBridge.refresh(pluginId, accountId);
         }
+        throw failedPrecondition('账号配置已保存但绑定秘书失败，请刷新后重试。', { pluginId, accountId });
       }),
     }),
     'channels.accounts.create': ownUi({
@@ -786,13 +792,12 @@ export const createAsAiHasWrittenPlugin = (
     'orgChart.get': ownUi({ input: workspaceInput, handler: ({ workspaceId }) => orgChart.get(workspaceId) }),
     'orgChart.save': ownUi({
       input: workspaceInput.extend({ chart: z.unknown(), baseUpdatedAt: z.string().optional() }),
-      handler: ({ workspaceId, chart, baseUpdatedAt }) => withGroupSettings(workspaceId, () => orgChart.save(workspaceId, chart, baseUpdatedAt)),
+      handler: ({ workspaceId, chart, baseUpdatedAt }) => orgChart.save(workspaceId, chart, baseUpdatedAt),
     }),
-    'orgChart.reset': ownUi({ input: workspaceInput, handler: ({ workspaceId }) => withGroupSettings(workspaceId, () => orgChart.reset(workspaceId)) }),
+    'orgChart.reset': ownUi({ input: workspaceInput, handler: ({ workspaceId }) => orgChart.reset(workspaceId) }),
     'orgChart.generate': ownUi({
       input: workspaceInput.extend(orgChartGenerateInput.shape),
-      handler: ({ workspaceId, ...selection }) => selection.draftOnly ? orgChart.generate(workspaceId, selection)
-        : withGroupSettings(workspaceId, () => orgChart.generate(workspaceId, selection)),
+      handler: ({ workspaceId, ...selection }) => orgChart.generate(workspaceId, selection),
     }),
     'templates.list': ownUi({ handler: () => templates.list() }),
     'templates.save': ownUi({

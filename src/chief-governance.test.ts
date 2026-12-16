@@ -482,7 +482,8 @@ test('T5 ordinary boundaries, permanent denials and live chief checks are enforc
   }
   for (const invoke of [asChief, asDeputy]) {
     for (const settings of [
-      { approvalMode: 'auto-all' }, { permissions: { channelsAndPlugins: true } }, { fallbackIdentities: ['worker'] }, { dispatchOnly: false },
+      { approvalMode: 'auto-all' }, { permissions: { channelsAndPlugins: true } }, { groupBindings: { workspaceIds: ['main'] } },
+      { fallbackIdentities: ['worker'] }, { dispatchOnly: false },
     ]) {
       await assert.rejects(invoke('self.configure', settings), forbidden('SECRETARY_META_LOCKED'));
     }
@@ -499,6 +500,9 @@ test('T5 ordinary boundaries, permanent denials and live chief checks are enforc
   await assert.rejects(asDeputy('groups.update', { ...main, group: { ...group, secretaryId: 'chief' } }), forbidden('SECRETARY_ACTION_DENIED', 'groups.update'));
   await f.workspace('outside', { secretaryId: 'chief' });
   await assert.rejects(asDeputy('docs.list', { workspaceId: 'outside' }), forbidden('CHIEF_SECRETARY_REQUIRED', 'docs.list'));
+  await assert.rejects(asDeputy('groups.update', {
+    workspaceId: 'outside', group: await groupAt(f, 'outside'), orgChart: { action: 'reset' },
+  }), forbidden('CHIEF_SECRETARY_REQUIRED', 'groups.update'));
 
   await f.bind('chief', 'main');
   await f.secretary('chief', 'configure', { approvalMode: 'auto-all' });

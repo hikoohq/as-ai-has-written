@@ -1164,6 +1164,40 @@ test('one binding update reconciles primary and deputy groups and legacy calls p
   assert.equal(Object.hasOwn(JSON.parse(await readFile(workspacePaths(f.root).group, 'utf8')), 'coSecretaryIds'), false);
   await check(['main', 'support'], []);
 });
+
+test('secretary create and configure preflight group bindings before changing the profile', async t => {
+  const f = await fixture(t, { owner: {} });
+  const support = await f.workspace('support', { secretaryId: 'owner' });
+  await f.bind('owner', 'main');
+  const secretaryId = 'writer';
+  const groupBindings = { workspaceIds: ['main'], coWorkspaceIds: ['support'] };
+  const profile = { name: 'Writer', soul: 'Original SOUL', memory: 'Original memory', userTags: [' writing ', 'writing'], groupBindings };
+  const missingCoGroup = { ...groupBindings, coWorkspaceIds: ['support', 'missing'] };
+  type SaveResult = { userTags: string[]; groupBindings: typeof groupBindings & { reassigned: string[] } };
+  const create = (p: Document) => f.rpc<SaveResult>('secretary.create', { id: secretaryId, ...p });
+  const configure = (p: Document) => f.secretary<SaveResult>(secretaryId, 'configure', p);
+  await assert.rejects(create({ ...profile, groupBindings: missingCoGroup }), { code: 'NOT_FOUND' });
+  await assert.rejects(f.state(secretaryId), { details: { code: 'SECRETARY_NOT_FOUND' } });
+  assert.equal((await readGroup(f.root))?.secretaryId, 'owner');
+  const created = await create(profile);
+  assert.deepEqual(created.userTags, ['writing']);
+  assert.deepEqual(created.groupBindings.reassigned, ['main']);
+
+  const changes = { name: 'Edited', soul: 'Edited SOUL', memory: 'Edited memory', userTags: ['revision'],
+    groupBindings: { workspaceIds: ['support'], coWorkspaceIds: [] } };
+  await assert.rejects(configure({ ...changes, groupBindings: missingCoGroup }), { code: 'NOT_FOUND' });
+  await assert.rejects(configure({ ...changes, userTags: ['x'.repeat(41)] }), { code: 'INVALID_ARGUMENT' });
+  const original = await f.state(secretaryId);
+  assert.deepEqual([original.config.name, original.soul, original.memory, original.userTags, original.managedGroupIds, original.coManagedGroupIds],
+    [profile.name, profile.soul, profile.memory, ['writing'], ['main'], ['support']]);
+  const saved = await configure(changes);
+  assert.deepEqual([saved.userTags, saved.groupBindings.workspaceIds, saved.groupBindings.coWorkspaceIds], [['revision'], ['support'], []]);
+  const edited = await f.state(secretaryId);
+  assert.deepEqual([edited.config.name, edited.soul, edited.memory, edited.userTags, edited.managedGroupIds, edited.coManagedGroupIds],
+    [changes.name, changes.soul, changes.memory, ['revision'], ['support'], []]);
+  assert.deepEqual([(await readGroup(f.root))?.secretaryId, (await readGroup(support))?.secretaryId], [undefined, secretaryId]);
+});
+
 test('secretary Markdown is persisted and Soul changes invalidate the live session', async t => {
   const f = await fixture(t, { profile: { soul: 'Soul', memory: 'Memory', userTags: ['focus', 'focus'] }, plain: {} });
   const configure = (settings: Document) => f.secretary('profile', 'configure', settings);

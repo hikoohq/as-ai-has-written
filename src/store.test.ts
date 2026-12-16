@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { mkdir, mkdtemp, readFile, realpath, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import type { CoreIdentityItem, UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
@@ -18,7 +18,7 @@ import { deliveries, LEAD_DISPATCH_ONLY_RULE, memberDisplayName, NO_BLOCKING_QUE
 import { buildRotationContext } from './session-rotation.js';
 import { GroupStore, type EventInput, type ProjectGroup } from './store.js';
 import { extractPortableGroupTemplate, GroupTemplates } from './templates.js';
-import { inferAutoOrgChart, orgChartPath, OrgChartService, reconcileOrgChart } from './org-chart.js';
+import { inferAutoOrgChart, orgChartPath, OrgChartService, reconcileOrgChart, type OrgChartGetResult } from './org-chart.js';
 import { Tasks } from './tasks.js';
 import { capabilityStub, deferred, fixtureContext, fixtureHost, fixturePlugin, group, groupFixture, secretaryFixture, secretaryGroup, stamp, until } from '../testing/groups.js';
 
@@ -465,6 +465,25 @@ test('templates keep portable settings and isolate bad files and links', async t
   assert.deepEqual([listed, issues.map(issue => issue.id)], [[{ id, ...template, userTags: ['Local review'] }], ['alias', 'broken']]);
 });
 
+test('templates.save returns normalized tags and restores the template if tags cannot be written', async t => {
+  const { dir, rpc } = await secretaryFixture(t), home = dirname(dir);
+  const id = 'delivery', path = join(home, 'templates', 'groups', id + '.json'), tagsPath = join(home, 'user-tags.json');
+  const save = (name: string, userTags: string[], target = id) => rpc<{ userTags: string[] }>('templates.save', {
+    id: target, group: { ...secretaryGroup, name }, userTags,
+  });
+  assert.deepEqual((await save('First', [' delivery ', 'delivery'])).userTags, ['delivery']);
+  assert.deepEqual((await save('Edited', [])).userTags, []);
+  assert.deepEqual(await rpc('templates.setUserTags', { id, tags: ['local'] }), ['local']);
+  const original = await readFile(path, 'utf8');
+  await assert.rejects(save('Invalid', ['a'.repeat(41)]), { code: 'INVALID_ARGUMENT' });
+  assert.equal(await readFile(path, 'utf8'), original);
+  await writeFile(tagsPath, '{');
+  await assert.rejects(save('Should roll back', ['new']), SyntaxError);
+  await assert.rejects(save('Should not exist', ['new'], 'new-template'), SyntaxError);
+  assert.equal(await readFile(path, 'utf8'), original);
+  await assert.rejects(stat(join(dirname(path), 'new-template.json')), { code: 'ENOENT' });
+});
+
 test('list preferences read 1.x and persist mutually exclusive flags and removal', async t => {
   const { home, store } = await groupFixture(t), key = 'group:team';
   const file = join(home, 'data', PLUGIN_ID, 'list-prefs.json'), prefs = new ListPrefsStore(store, '');
@@ -656,6 +675,33 @@ test('versioned saves preserve the winner, repair invalid files, and clean up on
   await store.delete(workspaceId, async () => {}, async () => {}); await assert.rejects(readFile(path), { code: 'ENOENT' });
 });
 
+test('groups.update preflights a chart against candidate members and commits the group and chart together', async t => {
+  const { rpc, root } = await secretaryFixture(t), workspaceId = 'main';
+  const paths = [workspacePaths(root).group, orgChartPath(root)];
+  const readSettings = () => Promise.all(paths.map(path => readFile(path, 'utf8')));
+  const auto = await rpc<OrgChartGetResult>('orgChart.get', { workspaceId });
+  const initial = await rpc<OrgChartGetResult>('orgChart.save', { workspaceId, chart: auto.chart, baseUpdatedAt: auto.chart.updatedAt });
+  const before = await readSettings();
+  const next = { ...secretaryGroup, name: 'Release', members: [...secretaryGroup.members, { ...secretaryGroup.members[0], id: 'reviewer', name: 'Reviewer' }] };
+  const chart = { ...inferAutoOrgChart(next), summary: 'Release team' };
+  const save = { action: 'save', source: 'ai', baseUpdatedAt: initial.chart.updatedAt, chart };
+  const update = (orgChart: Document) => rpc<{ group: ProjectGroup; orgChart: OrgChartGetResult }>('groups.update', {
+    workspaceId, group: next, orgChart,
+  });
+  await assert.rejects(update({ ...save, chart: { ...chart, nodes: { ...chart.nodes, missing: { duty: 'Review' } } } }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(update({ ...save, baseUpdatedAt: auto.chart.updatedAt }), { details: { code: 'ORG_CHART_CONFLICT' } });
+  assert.deepEqual(await readSettings(), before);
+
+  const saved = await update(save);
+  assert.deepEqual(await readGroup(root), saved.group);
+  assert.deepEqual(await rpc('orgChart.get', { workspaceId }), saved.orgChart);
+  assert.equal(saved.orgChart.chart.source, 'ai');
+  assert.ok(saved.orgChart.chart.nodes.reviewer);
+  const reset = await update({ action: 'reset' });
+  assert.deepEqual(reset.orgChart.chart, inferAutoOrgChart(reset.group));
+  await assert.rejects(stat(paths[1]), { code: 'ENOENT' });
+});
+
 test('AI uses a tool-free session, handles fenced JSON and preserves the original on prompt drift', async t => {
   let drift = false, closed = 0;
   const { root, store, workspaceId, path, service, events } = await fixture(t, async (method, params) => {
@@ -666,11 +712,15 @@ test('AI uses a tool-free session, handles fenced JSON and preserves the origina
     }
     assert.equal(method, 'harness.closeSession'); assert.deepEqual(params, { sessionId: 'draft' }); closed++;
   });
+  const draft = await service.generate(workspaceId, { harness: 'local', draftOnly: true });
+  assert.equal(draft.chart.source, 'ai');
+  await assert.rejects(stat(path), { code: 'ENOENT' });
+  assert.deepEqual(events, []);
   assert.equal((await service.generate(workspaceId, { harness: 'local' })).chart.source, 'ai');
   const original = await readFile(path, 'utf8');
   drift = true;
   await assert.rejects(service.generate(workspaceId, { harness: 'local' }), /生成期间项目组资料已变化/);
-  assert.deepEqual([await readFile(path, 'utf8'), closed, ...events], [original, 2, workspaceId]);
+  assert.deepEqual([await readFile(path, 'utf8'), closed, ...events], [original, 3, workspaceId]);
 });
 
 test('late sessions.open is closed once after the 60-second timeout', async t => {

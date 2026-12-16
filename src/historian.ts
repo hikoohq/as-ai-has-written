@@ -65,9 +65,15 @@ const startFields = { ...scopeFields, ...identityFields, instruction: optionalTe
 const jobsStart = z.strictObject({
   ...startFields, targetTier: tier, maxMessages: z.number().int().nonnegative().optional(), sources: z.array(source).min(1).optional(),
 }).refine(onlyOne, identityMessage);
+const saveGlobal = z.strictObject({ ...configFields, specVersion: z.literal('1').optional() }).refine(onlyOne, identityMessage);
+const saveWorkspace = z.strictObject({ workspaceId, mode: z.enum(['inherit', 'override', 'disabled']), override: workspaceConfig.optional() });
 export const historianInputs = {
-  saveGlobal: z.strictObject({ ...configFields, specVersion: z.literal('1').optional() }).refine(onlyOne, identityMessage),
-  saveWorkspace: z.strictObject({ workspaceId, mode: z.enum(['inherit', 'override', 'disabled']), override: workspaceConfig.optional() }),
+  saveGlobal,
+  saveWorkspace,
+  save: z.discriminatedUnion('scope', [
+    saveGlobal.safeExtend({ scope: z.literal('global') }),
+    saveWorkspace.extend({ scope: z.literal('workspace') }),
+  ]),
   listEntries: z.strictObject({ ...scopeFields, tier: tier.optional(), query: optionalText }),
   readEntry,
   saveEntry: readEntry.extend({ content: z.string(), mode }),
@@ -280,16 +286,21 @@ export class HistorianService {
     };
   }
 
-  async configSaveGlobal(input: z.infer<typeof historianInputs.saveGlobal>) {
+  configSave(input: z.infer<typeof historianInputs.save>, workspaceIds?: ReadonlySet<string>) {
     this.requireFeatureEnabled();
+    if (input.scope === 'workspace') return this.configSaveWorkspace(input, workspaceIds);
+    const { scope: _scope, ...global } = input;
+    return this.configSaveGlobal(global);
+  }
+
+  private async configSaveGlobal(input: z.infer<typeof saveGlobal>) {
     await writeGlobalHistorianConfig(this.store.home, { ...DEFAULT_GLOBAL_HISTORIAN_CONFIG, ...input, specVersion: '1' });
     await this.syncSchedules();
     this.changed({ historianChanged: true });
     return this.configGet();
   }
 
-  async configSaveWorkspace({ workspaceId, mode, override }: z.infer<typeof historianInputs.saveWorkspace>, workspaceIds?: ReadonlySet<string>) {
-    this.requireFeatureEnabled();
+  private async configSaveWorkspace({ workspaceId, mode, override }: z.infer<typeof saveWorkspace>, workspaceIds?: ReadonlySet<string>) {
     const [{ root, workspace }, { config: global }] = await Promise.all([this.store.location(workspaceId), this.global()]);
     const { historian: previous, ...document } = workspace;
     let historian: WorkspaceHistorianConfig | undefined;

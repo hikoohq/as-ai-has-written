@@ -64,10 +64,17 @@ const chartInput = z.object({
 const storedChart = chartInput.extend({
   specVersion: z.literal('1'), source: z.enum(['auto', 'ai', 'manual']), updatedAt: line(64),
 });
-const generationInput = z.strictObject({ identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional() })
+export const orgChartChangeInput = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('save'), chart: z.unknown(), baseUpdatedAt: z.string().optional(), source: z.enum(['manual', 'ai']).optional() }),
+  z.strictObject({ action: z.literal('reset') }),
+]);
+export const orgChartGenerateInput = z.strictObject({
+  identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional(), draftOnly: z.boolean().optional(),
+})
   .refine(p => !(p.identity && p.harness), 'Choose an identity or a harness.');
+export type OrgChartChange = z.output<typeof orgChartChangeInput>;
 type ChartInput = z.output<typeof chartInput>;
-type GenerateInput = z.input<typeof generationInput>;
+type GenerateInput = z.input<typeof orgChartGenerateInput>;
 type FilledSquad = OrgChartSquad & { standbyIds: string[] };
 
 const isActive = (member: ProjectGroupMember | undefined) => Boolean(member && member.disabled !== true);
@@ -376,6 +383,34 @@ function document(content: ChartInput, source: OrgChartSource, previous: string 
   return { ...content, source, specVersion: '1', updatedAt: (nextVersion > now ? nextVersion : now).toISOString() };
 }
 
+function checkChartSize(chart: OrgChartDocument) {
+  checkSize(Buffer.byteLength(JSON.stringify(chart, null, 2) + '\n'));
+}
+
+// Preflight against the candidate group. Callers hold the workspace write queue through commit.
+export async function prepareOrgChartChange({ workspaceId, root, group }: Project, change: OrgChartChange) {
+  if (change.action === 'reset') {
+    await resolveChartFile(root);
+    const result = automaticResult(workspaceId, group);
+    return async () => {
+      await removeOrgChartFile(root);
+      return result;
+    };
+  }
+  const contents = parseWithSchema(chartInput, change.chart, 'orgChart.save');
+  const current = await readVersion(root);
+  if (change.baseUpdatedAt !== undefined && current !== undefined && current !== change.baseUpdatedAt) {
+    throw failedPrecondition('组织架构图已被更新，请重新载入后再保存。', { code: 'ORG_CHART_CONFLICT' });
+  }
+  checkManualReferences(contents, group);
+  const { chart } = reconcileOrgChart(document(contents, change.source ?? 'manual', current), group);
+  checkChartSize(chart);
+  return async (): Promise<OrgChartGetResult> => {
+    await writeJsonAtomic(await resolveChartFile(root, true), chart, { mode: 0o600 });
+    return { workspaceId, chart, stale: false };
+  };
+}
+
 // Extract complete objects in source order, including objects inside Markdown fences.
 function* jsonObjects(text: string): Generator<unknown> {
   const starts: number[] = [], spans: Array<[number, number]> = [];
@@ -460,30 +495,25 @@ export class OrgChartService {
   }
 
   save(workspaceId: string, input: unknown, baseUpdatedAt?: string): Promise<OrgChartGetResult> {
-    return this.writes.run(workspaceId, () => this.store.queue.run(workspaceId, async () => {
-      const project = await this.store.project(workspaceId);
-      const contents = parseWithSchema(chartInput, input, 'orgChart.save');
-      const current = await readVersion(project.root);
-      if (baseUpdatedAt !== undefined && current !== undefined && current !== baseUpdatedAt) {
-        throw failedPrecondition('组织架构图已被更新，请重新载入后再保存。', { code: 'ORG_CHART_CONFLICT' });
-      }
-      checkManualReferences(contents, project.group);
-      return this.persist(project, reconcileOrgChart(document(contents, 'manual', current), project.group).chart);
-    }));
+    return this.change(workspaceId, { action: 'save', chart: input, baseUpdatedAt });
   }
 
   reset(workspaceId: string): Promise<OrgChartGetResult> {
+    return this.change(workspaceId, { action: 'reset' });
+  }
+
+  private change(workspaceId: string, change: OrgChartChange): Promise<OrgChartGetResult> {
     return this.writes.run(workspaceId, () => this.store.queue.run(workspaceId, async () => {
-      const project = await this.store.project(workspaceId);
-      await removeOrgChartFile(project.root);
+      const commit = await prepareOrgChartChange(await this.store.project(workspaceId), change);
+      const result = await commit();
       this.emitChanged(workspaceId);
-      return automaticResult(workspaceId, project.group);
+      return result;
     }));
   }
 
   async generate(workspaceId: string, input: GenerateInput = {}): Promise<OrgChartGetResult> {
     if (this.generating.has(workspaceId)) throw failedPrecondition('该项目组正在生成组织架构图。');
-    const selection = parseWithSchema(generationInput, input, 'orgChart.generate');
+    const { draftOnly, ...selection } = parseWithSchema(orgChartGenerateInput, input, 'orgChart.generate');
     this.generating.add(workspaceId);
     try {
       return await this.writes.run(workspaceId, async () => {
@@ -493,8 +523,9 @@ export class OrgChartService {
           const current = await this.store.project(workspaceId);
           if (current.root !== project.root) throw failedPrecondition('生成期间工作区位置发生变化，请重试。');
           if (chartPrompt(current.group) !== prompt) throw failedPrecondition('生成期间项目组资料已变化，请重试。');
-          const previous = await readVersion(current.root);
-          return this.persist(current, reconcileOrgChart(document(draft, 'ai', previous), current.group).chart);
+          const previous = draftOnly ? undefined : await readVersion(current.root);
+          const { chart } = reconcileOrgChart(document(draft, 'ai', previous), current.group);
+          return draftOnly ? { workspaceId, chart, stale: false } : this.persist(current, chart);
         });
       });
     } finally {
@@ -523,7 +554,7 @@ export class OrgChartService {
   }
 
   private async persist({ workspaceId, root }: Project, chart: OrgChartDocument): Promise<OrgChartGetResult> {
-    checkSize(Buffer.byteLength(JSON.stringify(chart, null, 2) + '\n'));
+    checkChartSize(chart);
     await writeJsonAtomic(await resolveChartFile(root, true), chart, { mode: 0o600 });
     this.emitChanged(workspaceId);
     return { workspaceId, chart, stale: false };

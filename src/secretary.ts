@@ -33,7 +33,7 @@ import {
   archiveSessionRecord, clearActiveSession, pendingApprovalCount, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly,
   secretaryDisplayName, secretaryMarketGovernanceSchema, secretaryNameOf, secretaryPrimaryIdentity,
   secretarySelfSettingsSchema, secretarySettingsSchema, SecretaryStore,
-  type SecretaryApproval, type SecretaryConfig, type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySettings, type SecretarySummary,
+  type SecretaryApproval, type SecretaryConfig, type SecretaryGroupBindings, type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySettings, type SecretarySummary,
 } from './secretary-store.js';
 import { decideSecretaryApproval, notifyPendingApproval, runSecretaryTool, savePendingApproval, type SecretaryToolsDeps } from './secretary-tools.js';
 import { enabledMembers, hasGroupSecretary, type Project } from './store.js';
@@ -56,7 +56,7 @@ export const secretaryMarketLocalOptions = secretaryMarketGovernanceSchema.exten
   memory: secretarySettingsSchema.shape.memory,
 });
 const marketSecretarySettings = secretarySettingsSchema.omit({
-  memory: true, harness: true, approvalMode: true, permissions: true, enabled: true, autonomousGroupControl: true, userTags: true,
+  memory: true, harness: true, approvalMode: true, permissions: true, enabled: true, autonomousGroupControl: true, userTags: true, groupBindings: true,
 });
 
 function marketSecretaryFields(config: SecretaryConfig) {
@@ -400,6 +400,10 @@ export class Secretary {
 
   async setUserTags(id: string, tags: string[]) {
     await this.registry.requireConfig(id);
+    return this.writeUserTags(id, tags);
+  }
+
+  private writeUserTags(id: string, tags: string[]) {
     return this.store.host.callCapability<string[]>('hikoo.core', 'tags.set', { kind: 'secretary', id, tags });
   }
 
@@ -474,19 +478,19 @@ export class Secretary {
   }
 
   private async saveLabels(config: SecretaryConfig, { tags, userTags = tags }: SecretarySettings) {
-    if (userTags === undefined) return false;
-    await this.store.host.callCapability('hikoo.core', 'tags.set',
-      { kind: 'secretary', id: config.id, tags: normalizeUserTags(userTags) });
+    if (userTags === undefined) return;
+    const saved = await this.writeUserTags(config.id, normalizeUserTags(userTags));
     delete config.tags;
-    return true;
+    return saved;
   }
 
-  private createConfig({ id, ...settings }: SecretarySettings & { id?: string }, fromMarket = false) {
+  private createConfig({ id, groupBindings, ...settings }: SecretarySettings & { id?: string }, fromMarket = false) {
     return this.store.queue.run(async () => {
       const { items, chiefSecretaryId } = await this.registry.readRegistry();
       const secretaryId = id ?? 'secretary-' + randomUUID();
       if (items.some(item => item.id === secretaryId)) throw alreadyExists('秘书 ID 已存在。');
       const config = await this.applySettings({ id: secretaryId, enabled: false }, settings);
+      const saveBindings = groupBindings && await this.prepareBindings(secretaryId, groupBindings);
       const { item } = this.slot(secretaryId);
       if (fromMarket) {
         await mkdir(dirname(item.dir), { recursive: true, mode: 0o700 });
@@ -496,29 +500,30 @@ export class Secretary {
         });
         config.marketTemplateTags = settings.tags;
       }
-      let savedLabels = false;
+      let userTags: string[] | undefined;
       const revision = fromMarket ? marketSecretaryRevision(config, settings.soul ?? '', settings.memory ?? '') : undefined;
       try {
-        if (!fromMarket) savedLabels = await this.saveLabels(config, settings);
+        if (!fromMarket) userTags = await this.saveLabels(config, settings);
         if (settings.memory !== undefined) await item.writeMarkdown('MEMORY.md', settings.memory);
         if (settings.soul !== undefined) await item.writeMarkdown('SOUL.md', settings.soul);
         await this.registry.saveConfigs([...items, config], chiefSecretaryId);
       } catch (error) {
         if (fromMarket) await rm(item.dir, { recursive: true, force: true });
-        if (savedLabels) await this.store.host.callCapability('hikoo.core', 'tags.remove', { kind: 'secretary', id: secretaryId })
+        if (userTags !== undefined) await this.store.host.callCapability('hikoo.core', 'tags.remove', { kind: 'secretary', id: secretaryId })
           .catch(cleanupError => this.logger.warn('Failed to clear private tags after secretary creation.', { secretaryId, error: String(cleanupError) }));
         throw error;
       }
+      const bindings = await saveBindings?.();
       this.schedulePatrol(config);
-      return { config, revision };
+      return { config, revision, ...(userTags !== undefined && { userTags }), ...(bindings && { groupBindings: bindings }) };
     });
   }
 
   async create(settings: SecretarySettings & { id?: string }) {
-    const { config } = await this.createConfig(settings);
+    const { config, revision: _revision, ...saved } = await this.createConfig(settings);
     const slot = this.slot(config.id);
     slot.changed();
-    return { config, session: await slot.sessionInfo() };
+    return { config, session: await slot.sessionInfo(), ...saved };
   }
 
   private async marketProfile(id: string) {
@@ -626,10 +631,10 @@ export class Secretary {
     if (options?.actor === 'secretary' && Object.entries(settings).some(([key, value]) =>
       value !== undefined && !Object.hasOwn(secretarySelfSettingsSchema.shape, key))) throw secretaryMetaLocked();
     const deferStop = options?.deferStop;
-    const { slot, config, stopped, reconcileFallback } = await this.store.queue.run(async () => {
+    const { slot, config, stopped, reconcileFallback, ...saved } = await this.store.queue.run(async () => {
       const old = await this.registry.requireConfig(id);
       const slot = this.slot(id), config = await this.applySettings(old, settings);
-      await this.saveLabels(config, settings);
+      const saveBindings = settings.groupBindings && await this.prepareBindings(id, settings.groupBindings);
       const disabled = old.enabled && !config.enabled;
       const groupOperationsDisabled = resolveSecretaryPermissions(old).groupOperations && !resolveSecretaryPermissions(config).groupOperations;
       const identityChanged = old.identity !== config.identity || old.harness !== config.harness;
@@ -639,10 +644,12 @@ export class Secretary {
         archiveSessionRecord(config, await slot.item.chatSequence());
         clearActiveSession(config, { clearNative: identityChanged });
       }
+      const userTags = await this.saveLabels(config, settings);
       if (identityChanged) await slot.item.clearRecovery();
       if (settings.memory !== undefined) await slot.item.writeMarkdown('MEMORY.md', settings.memory);
       if (soulChanged) await slot.item.writeMarkdown('SOUL.md', settings.soul!);
       await this.registry.saveConfig(config);
+      const bindings = await saveBindings?.();
       slot.syncFallbackPause(config);
       this.schedulePatrol(config);
       const stopped = disabled || identityChanged || promptChanged
@@ -663,13 +670,13 @@ export class Secretary {
         await this.idleWatch.handoffSecretaryCycles(groups, reason + '，原空闲提醒已转交您处理。');
       }
       slot.changed();
-      return { slot, config, stopped, reconcileFallback };
+      return { slot, config, stopped, reconcileFallback, ...(userTags !== undefined && { userTags }), ...(bindings && { groupBindings: bindings }) };
     });
     if (!stopped || !deferStop) {
       if (stopped) await slot.finishStop(stopped);
       reconcileFallback();
     }
-    return { config, session: await slot.sessionInfo(config) };
+    return { config, session: await slot.sessionInfo(config), ...saved };
   }
 
   // Called from the workspace store queue after either side changes a binding.
@@ -679,37 +686,38 @@ export class Secretary {
     await this.idleWatch.handoffSecretaryCycles([workspaceId], '项目组负责秘书已调整，原空闲提醒已转交您处理。');
   }
 
-  private async writeBindings(secretaryId: string, ids: readonly string[], coIds?: readonly string[]) {
-    const desired = new Set(ids), coDesired = coIds && new Set(coIds.filter(id => !desired.has(id)));
-    const { groups } = await this.store.list();
-    const unbound = groups.filter(group => group.secretaryId === secretaryId && !desired.has(group.workspaceId))
-      .map(group => group.workspaceId);
-    const formerCo = coDesired ? groups.filter(group => group.coSecretaryIds?.includes(secretaryId)).map(group => group.workspaceId) : [];
-    const affected = new Set([...desired, ...unbound, ...(coDesired ?? []), ...formerCo]);
+  private async prepareBindings(secretaryId: string, { workspaceIds, coWorkspaceIds }: SecretaryGroupBindings) {
+    const desired = new Set(workspaceIds), coDesired = coWorkspaceIds && new Set(coWorkspaceIds.filter(id => !desired.has(id)));
+    const { managedGroupIds, coManagedGroupIds } = await this.store.secretaryGroupBindings(secretaryId);
+    const unbound = managedGroupIds.filter(id => !desired.has(id));
+    const affected = new Set([...desired, ...unbound, ...(coDesired ?? []), ...(coDesired ? coManagedGroupIds : [])]);
     const projects = await Promise.all([...affected].map(id => this.store.project(id)));
-    const reassigned: string[] = [];
-    const primaryChanges: Array<{ id: string; previous?: string }> = [];
-    for (const project of projects) {
-      const id = project.workspaceId, previous = project.group.secretaryId;
-      const next = desired.has(id) ? secretaryId : previous === secretaryId ? undefined : previous;
-      const currentCo = project.group.coSecretaryIds ?? [];
-      const addCo = coDesired?.has(id);
-      const coChanged = addCo !== undefined && addCo !== currentCo.includes(secretaryId);
-      if (previous === next && !coChanged) continue;
-      const coSecretaryIds = coChanged ? addCo ? [...currentCo, secretaryId] : currentCo.filter(id => id !== secretaryId) : currentCo;
-      await this.store.setSecretaryBindings(project, { secretaryId: next, coSecretaryIds });
-      if (previous !== next) {
-        primaryChanges.push({ id, previous });
-        if (previous && next) reassigned.push(id);
+    return async () => {
+      const reassigned: string[] = [];
+      const primaryChanges: Array<{ id: string; previous?: string }> = [];
+      for (const project of projects) {
+        const id = project.workspaceId, previous = project.group.secretaryId;
+        const next = desired.has(id) ? secretaryId : previous === secretaryId ? undefined : previous;
+        const currentCo = project.group.coSecretaryIds ?? [];
+        const addCo = coDesired?.has(id);
+        const coChanged = addCo !== undefined && addCo !== currentCo.includes(secretaryId);
+        if (previous === next && !coChanged) continue;
+        const coSecretaryIds = coChanged ? addCo ? [...currentCo, secretaryId] : currentCo.filter(id => id !== secretaryId) : currentCo;
+        await this.store.setSecretaryBindings(project, { secretaryId: next, coSecretaryIds });
+        if (previous !== next) {
+          primaryChanges.push({ id, previous });
+          if (previous && next) reassigned.push(id);
+        }
       }
-    }
-    for (const { id, previous } of primaryChanges) await this.groupBindingChanged(id, previous);
-    return { secretaryId, workspaceIds: [...desired], unbound, reassigned, ...(coDesired && { coWorkspaceIds: [...coDesired] }) };
+      for (const { id, previous } of primaryChanges) await this.groupBindingChanged(id, previous);
+      return { secretaryId, workspaceIds: [...desired], unbound, reassigned, ...(coDesired && { coWorkspaceIds: [...coDesired] }) };
+    };
   }
 
-  setGroups(id: string, workspaceIds: readonly string[], coWorkspaceIds?: readonly string[]) {
+  setGroups(id: string, bindings: SecretaryGroupBindings) {
     return this.store.queue.run(async () => {
-      const config = await this.registry.requireConfig(id), result = await this.writeBindings(id, workspaceIds, coWorkspaceIds);
+      const config = await this.registry.requireConfig(id), saveBindings = await this.prepareBindings(id, bindings);
+      const result = await saveBindings();
       this.schedulePatrol(config);
       return result;
     });
@@ -769,7 +777,8 @@ export class Secretary {
       const finishStop = () => slot.finishStop(stopped);
       this.stopPatrol(id);
       try {
-        await this.writeBindings(id, [], []);
+        const clearBindings = await this.prepareBindings(id, { workspaceIds: [], coWorkspaceIds: [] });
+        await clearBindings();
         await this.registry.saveConfigs(items.filter(item => item.id !== id), nextChiefId);
         await this.registry.removeItem(id).catch(error => {
           this.logger.error('Could not remove deleted secretary data.', { secretaryId: id, message: String(error) });

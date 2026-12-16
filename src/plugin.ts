@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type QuotaScopeRef, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
+import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type ChannelAccountBindSecretaryInput, type ChannelAccountBindSecretaryResponse, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type QuotaScopeRef, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { configDigest, object, readCatalog, resolveHikooHome, resolveWorkspaceArchived, workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
@@ -19,7 +19,7 @@ import {
   evalScenarioRedactInputSchema,
   evalScenarioSaveInputSchema,
 } from './eval-scenario-distill.js';
-import { OrgChartService } from './org-chart.js';
+import { orgChartChangeInput, orgChartGenerateInput, OrgChartService } from './org-chart.js';
 import { extractPortableGroupTemplate, GroupTemplates, templateMetadataSchema } from './templates.js';
 import { Members, type SessionSummary } from './members.js';
 import { MemberFallback } from './member-fallback.js';
@@ -39,7 +39,7 @@ import { callEchoes, memberContextInputSchema, readMemberContextView } from './c
 import { LiveTurnTracker } from './live-turns.js';
 import { RelayService } from './relay-runner.js';
 import { relayInputs } from './relay-types.js';
-import { ChannelBridge, channelBindingInputSchema, channelBridgeAccess, channelBridgeInboundInputSchema } from './channel-bridge.js';
+import { ChannelBridge, channelBindingInputSchema, channelBridgeAccess, channelBridgeInboundInputSchema, type ChannelAccountItem } from './channel-bridge.js';
 import { GatewayQuota, quotaScopeOf } from './quota.js';
 import { Tasks, taskAssignSchema, taskReassignSchema, taskSetStatusSchema, type TaskActor } from './tasks.js';
 import { memberDisplayName, memberRef, resolveMemberIdentityName } from './rules.js';
@@ -85,7 +85,7 @@ const groupsCreateInput = z.object({
   group: z.unknown(),
   orgChart: z.unknown().optional(),
 });
-const groupsUpdateInput = z.object({ workspaceId: hikooIdSchema, group: z.unknown() });
+const groupsUpdateInput = workspaceInput.extend({ group: z.unknown(), orgChart: orgChartChangeInput.optional() });
 const labelValues = z.array(z.string());
 const secretarySetUserTagsInput = secretaryTargetInputSchema.extend({ tags: labelValues });
 const templateTarget = z.object({ id: hikooIdSchema });
@@ -111,6 +111,9 @@ const channelSettings = channelInput.extend({
   label: z.string().trim().max(120).optional(), secretaryId: channelOwner.optional(), egressNodeId: hikooIdSchema.nullable().optional(),
 });
 const channelFields = z.record(z.string(), z.unknown());
+const channelSaveInput = channelSettings.extend({
+  enabled: z.boolean().optional(), fields: channelFields.optional(), secrets: z.record(z.string(), z.string().nullable()).optional(),
+});
 const chatListInput = workspaceInput.extend({
   afterSeq: z.number().int().nonnegative().optional(),
   beforeSeq: z.number().int().nonnegative().optional(),
@@ -408,10 +411,14 @@ export const createAsAiHasWrittenPlugin = (
     if (!(await secretary.has(id))) throw notFound('秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
   };
   const withChannelOwner = <T>(secretaryId: string | null | undefined, run: () => Promise<T>) =>
-    secretaryId ? store.queue.run(async () => {
-      await requireSecretary(secretaryId);
+    secretaryId !== undefined ? store.queue.run(async () => {
+      if (secretaryId !== null) await requireSecretary(secretaryId);
       return run();
     }) : run();
+  const withChannelSettings = <T>(pluginId: string, secretaryId: string | null | undefined, run: () => Promise<T>) =>
+    kit.queue.run('channel-settings:' + pluginId, () => withChannelOwner(secretaryId, run));
+  const bindChannelSecretary = (pluginId: string, params: ChannelAccountBindSecretaryInput) =>
+    channelBridge.callProvider<ChannelAccountBindSecretaryResponse>(pluginId, 'channel.account.bindSecretary', { ...params });
 
   const ownUi = <TInput, TResult>(
     spec: { input?: z.ZodType<TInput>; handler: (input: TInput, caller: RpcCallContext | undefined) => Promise<TResult> | TResult },
@@ -450,7 +457,8 @@ export const createAsAiHasWrittenPlugin = (
     );
   };
 
-  const updateGroupSettings = (p: z.infer<typeof groupsUpdateInput>, actor?: SecretaryActionContext) => kit.queue.run('group-settings:' + p.workspaceId, async () => {
+  const withGroupSettings = <T>(workspaceId: string, run: () => Promise<T>) => kit.queue.run('group-settings:' + workspaceId, run);
+  const updateGroupSettings = (p: z.infer<typeof groupsUpdateInput>, actor?: SecretaryActionContext) => withGroupSettings(p.workspaceId, async () => {
     let bindingChanges: string[] = [];
     const { idleActivity, idleActivityMembers, newlyDisabled: _newlyDisabled, ...result } = await store.updateGroup(
       p.workspaceId,
@@ -477,6 +485,7 @@ export const createAsAiHasWrittenPlugin = (
       {
         validateSecretary: requireSecretary,
         reclaimServices: reclaimWorkspaceServices,
+        orgChart: p.orgChart,
         async stageBindings(project, group, catalog) {
           const { memberIds, rollback } = await members.stageBindingChanges(project, group, catalog);
           bindingChanges = memberIds;
@@ -546,10 +555,18 @@ export const createAsAiHasWrittenPlugin = (
     'channels.list': ownUi({ handler: () => channelBridge.listChannels() }),
     'channels.get': ownUi({ input: channelInput, handler: ({ pluginId, ...params }) => channelBridge.callProvider(pluginId, 'channel.config.get', params) }),
     'channels.save': ownUi({
-      input: channelSettings.extend({
-        enabled: z.boolean().optional(), fields: channelFields.optional(), secrets: z.record(z.string(), z.string().nullable()).optional(),
+      input: channelSaveInput,
+      handler: ({ pluginId, ...params }) => withChannelSettings(pluginId, params.secretaryId, async () => {
+        const saved = await channelBridge.callProvider<ChannelAccountItem>(pluginId, 'channel.config.save', params);
+        const { accountId, secretaryId } = params;
+        try {
+          if (secretaryId === undefined || saved?.secretaryId === secretaryId) return saved;
+          const binding = await bindChannelSecretary(pluginId, { accountId, secretaryId });
+          return binding?.secretaryId === undefined ? { ...saved, secretaryId } : { ...saved, ...binding };
+        } finally {
+          channelBridge.refresh(pluginId, accountId);
+        }
       }),
-      handler: ({ pluginId, ...params }) => withChannelOwner(params.secretaryId, () => channelBridge.callProvider(pluginId, 'channel.config.save', params)),
     }),
     'channels.accounts.create': ownUi({
       input: channelSettings.extend({ enabled: z.boolean().optional() }),
@@ -561,8 +578,8 @@ export const createAsAiHasWrittenPlugin = (
     }),
     'channels.account.bindSecretary': ownUi({
       input: channelInput.extend({ secretaryId: channelOwner }),
-      handler: ({ pluginId, ...params }) => withChannelOwner(params.secretaryId, async () => {
-        const result = await channelBridge.callProvider(pluginId, 'channel.account.bindSecretary', params);
+      handler: ({ pluginId, ...params }) => withChannelSettings(pluginId, params.secretaryId, async () => {
+        const result = await bindChannelSecretary(pluginId, params);
         channelBridge.refresh(pluginId, params.accountId);
         return result;
       }),
@@ -703,8 +720,9 @@ export const createAsAiHasWrittenPlugin = (
     }),
     'groups.historian.run': ownUi({ input: historianInputs.run, handler: p => historian.groupRun(p) }),
     'historian.config.get': ownUi({ handler: () => historian.configGet() }),
-    'historian.config.saveGlobal': ownUi({ input: historianInputs.saveGlobal, handler: p => historian.configSaveGlobal(p) }, 'historian'),
-    'historian.config.saveWorkspace': ownUi({ input: historianInputs.saveWorkspace, handler: p => historian.configSaveWorkspace(p) }, 'historian'),
+    'historian.config.save': ownUi({ input: historianInputs.save, handler: p => historian.configSave(p) }, 'historian'),
+    'historian.config.saveGlobal': ownUi({ input: historianInputs.saveGlobal, handler: p => historian.configSave({ scope: 'global', ...p }) }, 'historian'),
+    'historian.config.saveWorkspace': ownUi({ input: historianInputs.saveWorkspace, handler: p => historian.configSave({ scope: 'workspace', ...p }) }, 'historian'),
     'historian.knowledge.list': ownUi({ input: historianInputs.listEntries, handler: p => historian.knowledgeList(p) }),
     'historian.knowledge.read': ownUi({ input: historianInputs.readEntry, handler: p => historian.knowledgeRead(p) }),
     'historian.knowledge.save': ownUi({ input: historianInputs.saveEntry, handler: p => historian.knowledgeSave(p) }),
@@ -768,12 +786,13 @@ export const createAsAiHasWrittenPlugin = (
     'orgChart.get': ownUi({ input: workspaceInput, handler: ({ workspaceId }) => orgChart.get(workspaceId) }),
     'orgChart.save': ownUi({
       input: workspaceInput.extend({ chart: z.unknown(), baseUpdatedAt: z.string().optional() }),
-      handler: ({ workspaceId, chart, baseUpdatedAt }) => orgChart.save(workspaceId, chart, baseUpdatedAt),
+      handler: ({ workspaceId, chart, baseUpdatedAt }) => withGroupSettings(workspaceId, () => orgChart.save(workspaceId, chart, baseUpdatedAt)),
     }),
-    'orgChart.reset': ownUi({ input: workspaceInput, handler: ({ workspaceId }) => orgChart.reset(workspaceId) }),
+    'orgChart.reset': ownUi({ input: workspaceInput, handler: ({ workspaceId }) => withGroupSettings(workspaceId, () => orgChart.reset(workspaceId)) }),
     'orgChart.generate': ownUi({
-      input: workspaceInput.extend({ identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional() }),
-      handler: ({ workspaceId, ...selection }) => orgChart.generate(workspaceId, selection),
+      input: workspaceInput.extend(orgChartGenerateInput.shape),
+      handler: ({ workspaceId, ...selection }) => selection.draftOnly ? orgChart.generate(workspaceId, selection)
+        : withGroupSettings(workspaceId, () => orgChart.generate(workspaceId, selection)),
     }),
     'templates.list': ownUi({ handler: () => templates.list() }),
     'templates.save': ownUi({
@@ -838,10 +857,7 @@ export const createAsAiHasWrittenPlugin = (
       }),
     }),
     'templates.setUserTags': ownUi({
-      input: templateTarget.extend({ tags: labelValues }), handler: async ({ id, tags }) => {
-        await templates.get(id);
-        return setTemplateUserTags(id, tags);
-      },
+      input: templateTarget.extend({ tags: labelValues }), handler: ({ id, tags }) => templates.setUserTags(id, tags),
     }, 'templates'),
     'templates.extract': ownUi({ input: templateExtractInput, handler: p => extractTemplate(p) }, 'templates'),
     'templates.delete': ownUi({
@@ -973,8 +989,8 @@ export const createAsAiHasWrittenPlugin = (
       input: secretarySetUserTagsInput, handler: ({ secretaryId, tags }) => secretary.setUserTags(secretaryId, tags),
     }, 'secretary-config'),
     'secretary.setGroups': ownUi({
-      input: secretarySetGroupsInputSchema, handler: p => secretary.setGroups(p.secretaryId, p.workspaceIds, p.coWorkspaceIds),
-    }),
+      input: secretarySetGroupsInputSchema, handler: ({ secretaryId, ...bindings }) => secretary.setGroups(secretaryId, bindings),
+    }, 'secretary-config'),
     'secretary.chat.send': ownUi({ input: secretarySendInputSchema,
       handler: p => secretary.send(p.secretaryId, p.text ?? '', p.quotes, p.attachments, undefined, p.commandMode) }),
     'secretary.openDesktop': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.openDesktop(p.secretaryId) }),
@@ -1114,7 +1130,7 @@ export const createAsAiHasWrittenPlugin = (
         !Object.hasOwn(methods, method)) throw secretaryActionDenied(method);
     if (!actor.isChief && (action.scope === 'chief' || method.startsWith('secretary.'))) throw chiefSecretaryRequired(action.action);
     if (method === 'secretary.configure' || method === 'secretary.delete' || method === 'secretary.setChief' ||
-        method === 'secretary.create' || method === 'secretary.setUserTags') {
+        method === 'secretary.create' || method === 'secretary.setUserTags' || method === 'secretary.setGroups') {
       return kit.queue.run('secretary-config', async () => {
         if (!(await secretary.activeGroupActor(secretaryId)).isChief) throw chiefSecretaryRequired(action.action);
         if (method === 'secretary.create') return secretary.create(parseWithSchema(secretaryCreateInputSchema, params, method));
@@ -1122,6 +1138,11 @@ export const createAsAiHasWrittenPlugin = (
         if (method === 'secretary.setUserTags') {
           const { secretaryId: targetId, tags } = parseWithSchema(secretarySetUserTagsInput, params, method);
           return secretary.setUserTags(targetId, tags);
+        }
+        if (method === 'secretary.setGroups') {
+          const { secretaryId: targetId, ...bindings } = parseWithSchema(secretarySetGroupsInputSchema, { ...params,
+            secretaryId: params.secretaryId === undefined ? secretaryId : params.secretaryId }, method);
+          return secretary.setGroups(targetId, bindings);
         }
         if (method === 'secretary.delete') {
           const input = parseWithSchema(secretaryDeleteInputSchema, params, method);
@@ -1196,7 +1217,7 @@ export const createAsAiHasWrittenPlugin = (
       const workspaceIds = new Set((await managedActionGroups(actor)).map(group => group.workspaceId));
       if (method === 'historian.config.get') return historian.configGet(workspaceIds);
       if (method === 'historian.config.saveWorkspace')
-        return kit.queue.run('historian', () => historian.configSaveWorkspace(parseWithSchema(historianInputs.saveWorkspace, params, method), workspaceIds));
+        return kit.queue.run('historian', () => historian.configSave({ scope: 'workspace', ...parseWithSchema(historianInputs.saveWorkspace, params, method) }, workspaceIds));
       if (method === 'historian.knowledge.read')
         return historian.knowledgeRead(parseWithSchema(historianInputs.readEntry, params, method), workspaceIds);
       if (method === 'historian.knowledge.list')
@@ -1226,8 +1247,7 @@ export const createAsAiHasWrittenPlugin = (
         return relay.list(input, (await managedActionGroups(actor)).map(group => group.workspaceId));
       }
     }
-    return methods[method](method === 'secretary.setGroups' ? { ...params, secretaryId: params.secretaryId === undefined ? secretaryId : params.secretaryId } : params,
-      { callerKind: 'host', callerId: 'secretary-action' });
+    return methods[method](params, { callerKind: 'host', callerId: 'secretary-action' });
   });
 
   kit.events.onTopic('harness.session.event', payload => {

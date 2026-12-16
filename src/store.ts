@@ -14,7 +14,7 @@ import { fallbackConfigSchema, fallbackIdentitiesSchema, idleWatchConfigSchema, 
   workspaceTargetFields, type GroupFallbackConfig, type GroupSessionRotationConfig } from './contract.js';
 import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun } from './fallback.js';
 import { parseFallbackIdentityHints, parseMarketIdentityHint, type MarketIdentityHint } from './market-identity-match.js';
-import { removeOrgChartFile } from './org-chart.js';
+import { prepareOrgChartChange, removeOrgChartFile, type OrgChartChange, type OrgChartGetResult } from './org-chart.js';
 import { readProgress, writeProgressPatch } from './progress.js';
 import { RelayStore } from './relay-store.js';
 export { canContactSecretary } from './rules.js';
@@ -825,6 +825,7 @@ export class GroupStore {
       stageBindings?: (project: Project, group: ProjectGroup, catalog?: Catalog) => Promise<() => void>;
       authorize?: (previous: ProjectGroup, next: ProjectGroup) => void | Promise<void>;
       reclaimServices?: (workspaceId: string) => Promise<void>;
+      orgChart?: OrgChartChange;
       when?: (project: Project) => Promise<boolean>; resumeProgressBy?: string; fallbackTransitionMemberId?: string },
   ) {
     const key = id(workspaceId);
@@ -879,10 +880,22 @@ export class GroupStore {
       const catalog = toolSourcesChanged ? await validateGroupToolConflicts(this.home, group) :
         options?.beforeWrite ? await readCatalog(this.home) : undefined;
       if (catalog) await options?.beforeWrite?.(catalog, group);
+      const saveOrgChart = options?.orgChart && await prepareOrgChartChange({ ...project, group }, options.orgChart);
       const rollbackBindings = await options?.stageBindings?.(project, group, catalog);
+      let orgChart: OrgChartGetResult | undefined;
       let progressChanged = false;
       let groupWritten = false;
       try {
+        await writeGroup(root, group);
+        if (saveOrgChart) {
+          try { orgChart = await saveOrgChart(); }
+          catch (error) {
+            await writeGroup(root, previous);
+            throw error;
+          }
+        }
+        this.invalidateGroupBindings();
+        groupWritten = true;
         const resumeBy = options?.resumeProgressBy ?? (previous.lifecycle && previous.lifecycle !== 'active' ? 'user' : undefined);
         if (group.lifecycle === 'active' && resumeBy) {
           const { progress } = await readProgress(root);
@@ -891,9 +904,6 @@ export class GroupStore {
             progressChanged = true;
           }
         }
-        await writeGroup(root, group);
-        this.invalidateGroupBindings();
-        groupWritten = true;
         const prevLc = previous.lifecycle ?? 'active';
         const nextLc = group.lifecycle ?? 'active';
         if (nextLc !== prevLc && (nextLc === 'completed' || prevLc === 'completed')) {
@@ -921,7 +931,8 @@ export class GroupStore {
         }
         throw error;
       }
-      this.changed(registeredId, { groupChanged: true, secretaryId: group.secretaryId, ...(progressChanged && { progressChanged }) });
+      this.changed(registeredId, { groupChanged: true, secretaryId: group.secretaryId,
+        ...(orgChart && { orgChartChanged: true }), ...(progressChanged && { progressChanged }) });
       const removed = previous.members.filter(m => !next.members.some(n => n.id === m.id)).map(m => m.id);
       const newlyDisabled = members
         .filter(m => m.disabled === true && previous.members.find(old => old.id === m.id)?.disabled !== true)
@@ -940,7 +951,7 @@ export class GroupStore {
       }).map(member => member.id);
       const idleActivityMembers = globalIdleActivity ? undefined : [...removed, ...changedMembers];
       const idleActivity = globalIdleActivity || removed.length > 0 || changedMembers.length > 0 || !isDeepStrictEqual(before.lanes, after.lanes);
-      return { workspaceId: registeredId, group, removed, newlyDisabled, idleActivity, idleActivityMembers };
+      return { workspaceId: registeredId, group, removed, newlyDisabled, idleActivity, idleActivityMembers, ...(orgChart && { orgChart }) };
     });
   }
   // Callers hold the store queue while changing secretary bindings.

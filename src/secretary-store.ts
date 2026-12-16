@@ -449,6 +449,12 @@ export const secretaryGetInputSchema = secretaryTargetInputSchema.extend({
   beforeSeq: z.number().int().min(1).optional(),
 });
 
+const groupBindingsSchema = z.object({
+  workspaceIds: z.array(hikooIdSchema),
+  coWorkspaceIds: z.array(hikooIdSchema).optional(),
+});
+export type SecretaryGroupBindings = z.output<typeof groupBindingsSchema>;
+
 export const secretarySettingsSchema = z.object({
   enabled: z.boolean().optional(),
   identity: z.union([hikooIdSchema, z.literal(''), z.null()]).optional(),
@@ -470,6 +476,7 @@ export const secretarySettingsSchema = z.object({
   approvalMode: secretaryApprovalModeSchema.optional(),
   autonomousGroupControl: z.boolean().optional(),
   permissions: secretaryPermissionsPatchSchema.optional(),
+  groupBindings: groupBindingsSchema.optional(),
 });
 export type SecretarySettings = z.output<typeof secretarySettingsSchema>;
 export const secretarySelfSettingsSchema = z.strictObject(secretarySettingsSchema.pick({
@@ -480,10 +487,7 @@ export const secretaryTemplateInputSchema = secretarySettingsSchema.pick({
 });
 export const secretaryCreateInputSchema = secretarySettingsSchema.extend({ id: hikooIdSchema.optional() }).refine(singleSecretaryIdentity, identityConflict);
 export const secretaryConfigureInputSchema = secretaryTargetInputSchema.extend(secretarySettingsSchema.shape).refine(singleSecretaryIdentity, identityConflict);
-export const secretarySetGroupsInputSchema = secretaryTargetInputSchema.extend({
-  workspaceIds: z.array(hikooIdSchema),
-  coWorkspaceIds: z.array(hikooIdSchema).optional(),
-});
+export const secretarySetGroupsInputSchema = secretaryTargetInputSchema.extend(groupBindingsSchema.shape);
 export const secretaryAttachInputSchema = secretaryTargetInputSchema.extend({ nativeSessionId: nativeSessionIdSchema, cwd: cwdSchema.optional() });
 
 export const secretarySendInputSchema = secretaryTargetInputSchema.extend({

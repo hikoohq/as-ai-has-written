@@ -40,9 +40,13 @@ test('historian RPCs share configuration, scope knowledge, and refuse late write
   const set = (mode: string, override?: { promptOnClose: boolean; repoDocsRelPath: string }) =>
     rpc('historian.config.saveWorkspace', { ...settings, mode, override });
   const get = () => rpc<GroupHistorianGetResponse>('groups.historian.get', settings);
-  assert.equal((await config(global)).global.repoDocsRelPath, global.repoDocsRelPath);
+  const save = (params: Record<string, unknown>) => rpc<HistorianConfigStateResponse>('historian.config.save', params);
+  assert.equal((await save({ scope: 'global', ...global })).global.repoDocsRelPath, global.repoDocsRelPath);
   assert.equal((await get()).mode, 'inherit');
-  await set('override', { promptOnClose: false, repoDocsRelPath: 'notes' });
+  await assert.rejects(save({ scope: 'global', ...global, identityId: 'conflicting' }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(save({ scope: 'workspace', ...settings, enabled: false }), { code: 'INVALID_ARGUMENT' });
+  assert.equal((await get()).mode, 'inherit');
+  await save({ scope: 'workspace', ...settings, mode: 'override', override: { promptOnClose: false, repoDocsRelPath: 'notes' } });
   const overridden = await get();
   assert.deepEqual([overridden.mode, overridden.promptOnClose, overridden.effectiveConfig.repoDocsRelPath], ['override', false, 'notes']);
   await set('disabled'); assert.equal((await get()).enabled, false);
@@ -165,6 +169,7 @@ test('the default historian mode blocks generation and writes and enabled mode r
     ['historian.jobs.start', { ...workspaceParams, targetTier: 'workspace' }],
     ['historian.jobs.saveDraft', { ...entry, jobId: 'old-job' }],
     ['historian.jobs.cancel', { jobId: 'old-job' }],
+    ['historian.config.save', { scope: 'global', enabled: false }],
     ['historian.config.saveGlobal', { enabled: false }],
     ['historian.config.saveWorkspace', { ...workspaceParams, mode: 'disabled' }],
     ['historian.knowledge.save', { ...entry, mode: 'overwrite', content: '# Replaced' }],

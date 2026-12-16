@@ -8,11 +8,54 @@ import { CHANNEL_PROVIDER_CAPABILITY, channelBindingsChangedTopic, failedPrecond
   type ChannelBinding, type PluginContext, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
 import { createEventBus, createRpcMethods, rpcMethod } from '@hikoo-core/ai-tide-core/plugin';
 import { ChannelBridge, channelBridgeAccess, channelBridgeInboundInputSchema, resolveTakeoverSecretaryId } from './channel-bridge.js';
-import { deferred, fixtureContext, fixtureHost, logger, until } from '../testing/groups.js';
+import { deferred, fixtureContext, fixtureHost, logger, secretaryFixture, until } from '../testing/groups.js';
 
 type ChannelPort = ConstructorParameters<typeof ChannelBridge>[2];
 const channelPort = (items: Awaited<ReturnType<ChannelPort['configs']>>, failed: ChannelPort['channelDeliveryFailed'] = async () => {}): ChannelPort =>
   ({ configs: async () => items, send: async () => ({ messageId: '', seq: 0 }), channelDeliveryFailed: failed, channelDeliveryWarning: async () => {} });
+
+test('channels.save validates the secretary and refreshes routing for old and new providers', async t => {
+  const pluginId = 'fixture-channel', accountId = 'default';
+  const account = { pluginId, accountId, nodeId: 'local', secretaryId: 'primary' as string | null, label: 'Before',
+    enabled: true, state: 'connected', fields: [], bindings: [{ externalChatId: 'private', target: { kind: 'secretary' } }] };
+  let legacy = true;
+  const f = await secretaryFixture(t, { primary: {}, deputy: {} }, {
+    id: pluginId,
+    call(method, params) {
+      if (method === 'channel.status') return { pluginId, accounts: [structuredClone(account)] };
+      if (method === 'channel.config.save') {
+        if (typeof params.label === 'string') account.label = params.label;
+        if (!legacy && params.secretaryId !== undefined) account.secretaryId = params.secretaryId as string | null;
+        return structuredClone(account);
+      }
+      if (method === 'channel.account.bindSecretary') {
+        account.secretaryId = params.secretaryId as string | null;
+        return legacy ? {} : { accountId, secretaryId: account.secretaryId };
+      }
+      assert.fail(method);
+    },
+  });
+  const counts = async () => Object.fromEntries((await f.rpc<{ secretaries: { id: string; channelCount: number }[] }>('secretary.list'))
+    .secretaries.map(({ id, channelCount }) => [id, channelCount]));
+  assert.deepEqual(await counts(), { primary: 1, deputy: 0 });
+  await assert.rejects(f.rpc('channels.save', { pluginId, accountId, label: 'Rejected', secretaryId: 'missing' }),
+    { details: { code: 'SECRETARY_NOT_FOUND' } });
+  assert.deepEqual(f.called('channel.config.save'), []);
+
+  const saved = await f.rpc<typeof account>('channels.save', { pluginId, accountId, label: 'After', secretaryId: 'deputy' });
+  assert.deepEqual([saved.label, saved.secretaryId], ['After', 'deputy']);
+  assert.deepEqual(f.called('channel.account.bindSecretary'), [{ accountId, secretaryId: 'deputy' }]);
+  assert.deepEqual(await counts(), { primary: 0, deputy: 1 });
+
+  legacy = false;
+  const cleared = await f.rpc<typeof account>('channels.save', { pluginId, accountId, secretaryId: null });
+  assert.equal(cleared.secretaryId, null);
+  assert.equal(f.called('channel.account.bindSecretary').length, 1);
+  assert.deepEqual(await counts(), { primary: 0, deputy: 0 });
+  const bound = await f.rpc('channels.account.bindSecretary', { pluginId, accountId, secretaryId: 'primary' });
+  assert.deepEqual(bound, { accountId, secretaryId: 'primary' });
+  assert.deepEqual(await counts(), { primary: 1, deputy: 0 });
+});
 
 test('channel routes isolate accounts and quote only the originating private chat', async t => {
   const group = { kind: 'group', workspaceId: 'team' }, target = { kind: 'secretary' };

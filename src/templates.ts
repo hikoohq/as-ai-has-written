@@ -112,7 +112,7 @@ function marketTemplateFields(document: Document) {
 
 export class GroupTemplates {
   private readonly queue = new SerialQueue();
-  constructor(readonly home: string, private readonly setUserTags?: (id: string, tags: string[]) => Promise<unknown>) {}
+  constructor(readonly home: string, private readonly writeUserTags?: (id: string, tags: string[]) => Promise<string[]>) {}
 
   private async directory(create = false) {
     const parent = join(this.home, 'templates'), dir = join(parent, 'groups');
@@ -139,6 +139,13 @@ export class GroupTemplates {
     const dir = await this.directory();
     if (!dir) throw notFound('Group template not found.');
     return this.read(dir, id);
+  }
+
+  setUserTags(id: string, tags: string[]) {
+    return this.queue.run(async () => {
+      await this.get(id);
+      return this.writeUserTags?.(id, normalizeUserTags(tags));
+    });
   }
 
   async has(id: string) {
@@ -195,7 +202,6 @@ export class GroupTemplates {
         do { id = 'tpl-' + randomUUID().slice(0, 8); } while (await statIfPresent(join(dir, id + '.json')));
       }
       const path = join(dir, checkId(id) + '.json'), info = await statIfPresent(path);
-      const created = !info;
       if (info && input.create) throw alreadyExists('Group template ID already exists.', { code: 'TEMPLATE_ID_EXISTS', id });
       if (info && onOverwrite) throw onOverwrite();
       if (info && !info.isFile()) throw failedPrecondition('Expected a regular group template file.');
@@ -239,15 +245,17 @@ export class GroupTemplates {
           throw error;
         }
       } else await writeJsonAtomic(path, template, { mode: 0o600 });
+      let savedUserTags: string[] | undefined;
       if (userTags !== undefined) {
         try {
-          await this.setUserTags?.(id, userTags);
+          savedUserTags = await this.writeUserTags?.(id, userTags);
         } catch (error) {
-          if (created) await unlink(path).catch(() => undefined);
+          if (prior) await writeJsonAtomic(path, prior, { mode: 0o600 });
+          else await unlink(path);
           throw error;
         }
       }
-      return { id, template };
+      return { id, template, ...(savedUserTags !== undefined && { userTags: savedUserTags }) };
     });
   }
 

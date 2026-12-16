@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent, type RefObject } from "react";
 import type { HarnessNativeCommand } from "@hikoo-core/ai-law-contracts";
-import { Button, ConfirmDialog, formatVortexError, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { i18n } from "@hikoo-core/ai-weaver-ui";
+import { Button, ConfirmDialog, formatVortexError, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
 import {
   classifyNativeCommand,
+  mergeSnapshotCommands,
   parsePrivateSlashCommand,
   type PrivateCommandAction,
   type PrivateCommandMode,
@@ -10,7 +12,8 @@ import {
   type PrivateNativeCommandsSnapshot,
 } from "../../src/native-command-policy.js";
 import { t } from "./i18n.js";
-import type { SlashMenuItem, SlashMenuSection } from "./SlashCommandMenu.js";
+import type { SlashMenuBadge, SlashMenuItem, SlashMenuSection } from "./SlashCommandMenu.js";
+import type { AdapterCapabilitiesMap } from "./types.js";
 
 export type PrivateSlashAlternativeHandlers = Partial<Record<Exclude<PrivateCommandAction, "handoff">, () => void>>;
 
@@ -42,25 +45,7 @@ export interface UsePrivateSlashOptions {
   onStatus?: (text: string, error?: boolean) => void;
 }
 
-const NATIVE_HINT_DEFAULTS: Record<string, string> = {
-  compact: "压缩当前会话上下文",
-  compress: "压缩当前会话上下文",
-  summarize: "总结当前会话上下文",
-  summary: "总结当前会话上下文",
-  cost: "查看当前会话消耗",
-  context: "查看当前上下文占用",
-  usage: "查看当前配额与用量",
-  diff: "查看当前工作区变更",
-  btw: "不打断主线附带提问",
-  review: "对当前变更进行代码审查",
-  plan: "进入方案规划模式",
-  init: "初始化项目上下文指引",
-  yolo: "切换自动放行权限模式",
-  afk: "切换无人值守执行模式",
-  "add-dir": "附加额外可读目录",
-  undo: "撤销最近一次变更",
-  revert: "回滚指定变更",
-};
+const CJK_RE = /[\u4e00-\u9fff]/;
 
 const ALTERNATIVE_I18N_KEYS: Record<string, string> = {
   新建或换代会话: "written.slash.alt.handoff",
@@ -75,13 +60,75 @@ const ALTERNATIVE_I18N_KEYS: Record<string, string> = {
   "对应 Hikoo 控制面板": "written.slash.alt.controlPanel",
 };
 
+function isChineseLocale(): boolean {
+  return i18n.get().toLowerCase().startsWith("zh");
+}
+
+function isProjectOrSkillCommand(cmd: Pick<HarnessNativeCommand, "name" | "source">): boolean {
+  const lower = cmd.name.toLowerCase();
+  return cmd.source === "project" || cmd.source === "skill" || lower.startsWith("skill:") || lower.startsWith("prompts:");
+}
+
 function localizeAlternative(alternative: string): string {
   const key = ALTERNATIVE_I18N_KEYS[alternative];
   return key ? t(key, alternative) : alternative;
 }
 
+export function describeNativeCommand(name: string, explicit?: string, isBuiltin = true): string | undefined {
+  const trimmed = explicit?.trim() || "";
+  if (!isBuiltin) return trimmed || undefined;
+  const lower = name.toLowerCase();
+  const localized = t(`written.slash.hint.${lower}`, "");
+  if (!isChineseLocale()) {
+    if (localized) return localized;
+    if (trimmed && !CJK_RE.test(trimmed)) return trimmed;
+    return undefined;
+  }
+  if (trimmed && CJK_RE.test(trimmed)) return trimmed;
+  return localized || trimmed || undefined;
+}
+
+export function localizeNativeArgHint(name: string, explicit?: string, isBuiltin = true): string | undefined {
+  const trimmed = explicit?.trim() || "";
+  if (!trimmed || !isBuiltin) return trimmed || undefined;
+  if (isChineseLocale() || !CJK_RE.test(trimmed)) return trimmed;
+  return t(`written.slash.argHint.${name.toLowerCase()}`, "") || undefined;
+}
+
 function parseCommandAction(raw: unknown): PrivateCommandAction | undefined {
   return raw === "handoff" || raw === "tui" || raw === "stop" || raw === "config" ? raw : undefined;
+}
+
+export function resolveEffectiveNativeCommands(
+  snapshot: PrivateNativeCommandsSnapshot | undefined,
+  targetId: string | undefined,
+  adapterCapabilities?: AdapterCapabilitiesMap,
+): PrivateNativeCommandsSnapshot | undefined {
+  const normalizedTarget = targetId?.trim() || undefined;
+  const resolvedTarget = normalizedTarget ?? snapshot?.targetId?.trim() ?? undefined;
+  const cap = resolvedTarget ? adapterCapabilities?.[resolvedTarget] : undefined;
+  const fallbackDisplayName = cap?.displayName?.trim() || undefined;
+
+  if (snapshot && (!normalizedTarget || snapshot.targetId === normalizedTarget)) {
+    if (!snapshot.displayName && fallbackDisplayName) {
+      return { ...snapshot, displayName: fallbackDisplayName };
+    }
+    return snapshot;
+  }
+
+  if (!normalizedTarget) return undefined;
+
+  return {
+    targetId: normalizedTarget,
+    ...(fallbackDisplayName ? { displayName: fallbackDisplayName } : {}),
+    sessionActive: false,
+    ...(cap?.openDesktop !== undefined ? { openDesktop: cap.openDesktop === true } : {}),
+    ...(cap?.openTui !== undefined ? { openTui: cap.openTui } : {}),
+    ...(cap?.tuiResume !== undefined ? { tuiResume: cap.tuiResume } : {}),
+    staticCommands: cap?.nativeCommands ?? [],
+    dynamicCommands: [],
+    dynamicCached: false,
+  };
 }
 
 export function patchDynamicCommands(
@@ -97,6 +144,71 @@ export function patchDynamicCommands(
   };
 }
 
+export function matchSlashQuery(name: string, query: string): 0 | 1 | 2 | 3 {
+  const cleanQuery = query.trim().toLowerCase();
+  if (!cleanQuery) return 3;
+  const cleanName = name.startsWith("/") ? name.slice(1).toLowerCase() : name.toLowerCase();
+  if (cleanName.startsWith(cleanQuery)) return 3;
+  const segments = cleanName.split(/[:._/-]+/);
+  if (segments.some((seg) => seg.length > 0 && seg.startsWith(cleanQuery))) return 2;
+  if (cleanName.includes(cleanQuery)) return 1;
+  return 0;
+}
+
+export function shouldSubmitExactSlashOnEnter(
+  draft: string,
+  scope: PrivateCommandScope,
+  snapshot: PrivateNativeCommandsSnapshot | undefined,
+  navigated: boolean,
+  sendShortcut: "enter" | "mod-enter" = "enter",
+): boolean {
+  if (navigated || sendShortcut !== "enter") return false;
+  const parsed = parsePrivateSlashCommand(draft);
+  if (!parsed || parsed.args) return false;
+  return classifyNativeCommand(parsed.name, scope, snapshot).kind !== "unknown";
+}
+
+export type SlashMenuKeyAction =
+  | { kind: "none" }
+  | { kind: "move"; nextIndex: number }
+  | { kind: "apply"; item: SlashMenuItem }
+  | { kind: "dismiss" };
+
+export function resolveSlashMenuKeyAction(input: {
+  key: string;
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  flatItems: readonly SlashMenuItem[];
+  activeIndex: number;
+  draft: string;
+  scope: PrivateCommandScope;
+  snapshot: PrivateNativeCommandsSnapshot | undefined;
+  navigated: boolean;
+  sendShortcut?: "enter" | "mod-enter";
+}): SlashMenuKeyAction {
+  const { key, shiftKey, ctrlKey, metaKey, altKey, flatItems, activeIndex, draft, scope, snapshot, navigated, sendShortcut = "enter" } = input;
+  if (flatItems.length === 0) return { kind: "none" };
+  if (key === "ArrowDown") return { kind: "move", nextIndex: (activeIndex + 1) % flatItems.length };
+  if (key === "ArrowUp") return { kind: "move", nextIndex: (activeIndex - 1 + flatItems.length) % flatItems.length };
+  if (((key === "Enter" && !shiftKey) || key === "Tab") && !ctrlKey && !metaKey && !altKey) {
+    if (key === "Enter" && shouldSubmitExactSlashOnEnter(draft, scope, snapshot, navigated, sendShortcut)) {
+      return { kind: "none" };
+    }
+    const safeIndex = Math.min(activeIndex, flatItems.length - 1);
+    const picked = flatItems[safeIndex];
+    return picked ? { kind: "apply", item: picked } : { kind: "none" };
+  }
+  if (key === "Escape") return { kind: "dismiss" };
+  return { kind: "none" };
+}
+
+function rankAndSort<T>(entries: ReadonlyArray<{ item: T; rank: 1 | 2 | 3 }>, hasQuery: boolean): T[] {
+  if (!hasQuery) return entries.map((entry) => entry.item);
+  return [...entries].sort((a, b) => b.rank - a.rank).map((entry) => entry.item);
+}
+
 function readErrorDetails(err: unknown): Record<string, unknown> | undefined {
   if (!err || typeof err !== "object") return undefined;
   const details = (err as { details?: unknown }).details;
@@ -106,6 +218,48 @@ function readErrorDetails(err: unknown): Record<string, unknown> | undefined {
 function readErrorCode(err: unknown): string | undefined {
   const code = readErrorDetails(err)?.code;
   return typeof code === "string" ? code : undefined;
+}
+
+const NATIVE_NOTICE_I18N_KEYS: Readonly<Record<string, string>> = {
+  "原生命令已完成。": "written.slash.noticeCompleted",
+  "原生命令未完成。": "written.slash.noticeIncomplete",
+  "接力命令未完成。": "written.slash.noticeIncomplete",
+  "请先让当前执笔身份续接并完成一个正常回合。": "written.slash.errRelayReuseRequired",
+  "当前原生会话与接力记录不一致。": "written.slash.errRelaySessionMismatch",
+};
+
+export function localizePrivateCommandNotice(notice?: string): string | undefined {
+  const trimmed = notice?.trim();
+  if (!trimmed) return undefined;
+  const key = NATIVE_NOTICE_I18N_KEYS[trimmed];
+  return key ? t(key, trimmed) : trimmed;
+}
+
+export function formatPrivateCommandError(err: unknown): string {
+  const code = readErrorCode(err);
+  const rawMsg =
+    err && typeof err === "object" && typeof (err as { message?: unknown }).message === "string"
+      ? (err as { message: string }).message
+      : "";
+  if (code === "COMMAND_RELAY_REUSE_REQUIRED") {
+    if (rawMsg.includes("不一致")) {
+      return t(
+        "written.slash.errRelaySessionMismatch",
+        "当前原生会话与接力记录不一致，请刷新或先发送一条普通消息重新同步后再执行原生命令。",
+      );
+    }
+    return t(
+      "written.slash.errRelayReuseRequired",
+      "请先让当前执笔身份续接并完成一个正常回合，再执行原生命令。",
+    );
+  }
+  if (code === "COMMAND_HAS_ATTACHMENTS") {
+    return t(
+      "written.slash.guardAttachments",
+      "执行斜杠命令时不能同时附带图片或引用，请先清空附件或引用后再试。",
+    );
+  }
+  return formatVortexError(err);
 }
 
 export function isPrivateCommandError(err: unknown): boolean {
@@ -118,12 +272,13 @@ export function buildPrivateSlashSections(
   scope: PrivateCommandScope,
   snapshot?: PrivateNativeCommandsSnapshot,
 ): SlashMenuSection[] {
-  if (!draft.startsWith("/") || /[\s\r\n]/.test(draft)) return [];
-  const prefix = draft.toLowerCase();
+  if (!draft.startsWith("/") || /[\s\r\n]/.test(draft) || draft.includes("/", 1)) return [];
+  const query = draft.slice(1).toLowerCase();
+  const hasQuery = query.length > 0;
 
-  const hikooItems: SlashMenuItem[] = [];
+  const hikooCandidates: SlashMenuItem[] = [];
   if (scope === "secretary") {
-    hikooItems.push({
+    hikooCandidates.push({
       name: "/status",
       usage: t("written.slash.statusUsage", "/status [项目或任务关键词]"),
       description: t("written.slash.statusDesc", "本地速览所管项目组进展（不发消息）"),
@@ -131,7 +286,7 @@ export function buildPrivateSlashSections(
       tier: "hikoo",
     });
   }
-  hikooItems.push({
+  hikooCandidates.push({
     name: "/handoff",
     usage: t("written.slash.handoffUsage", "/handoff [交接焦点]"),
     description: t("written.slash.handoffDesc", "总结当前上下文并无损换代开启新会话（全引擎通用）"),
@@ -139,57 +294,76 @@ export function buildPrivateSlashSections(
     tier: "hikoo",
   });
 
-  const matchedHikoo = hikooItems.filter((item) => item.name.startsWith(prefix));
+  const hikooMatches: Array<{ item: SlashMenuItem; rank: 1 | 2 | 3 }> = [];
+  for (const item of hikooCandidates) {
+    const rank = matchSlashQuery(item.name, query);
+    if (rank !== 0) hikooMatches.push({ item, rank });
+  }
+
   const sections: SlashMenuSection[] = [];
-  if (matchedHikoo.length > 0) {
+  if (hikooMatches.length > 0) {
     sections.push({
       id: "hikoo",
       title: t("written.slash.secHikoo", "Hikoo 指令"),
-      items: matchedHikoo,
+      items: rankAndSort(hikooMatches, hasQuery),
     });
   }
 
   if (snapshot) {
-    const staticNames = new Set(snapshot.staticCommands.map((c) => c.name.toLowerCase()));
-    const merged = new Map<string, { cmd: (typeof snapshot.staticCommands)[number]; fromDynamicOnly: boolean }>();
-    for (const cmd of snapshot.staticCommands) {
-      merged.set(cmd.name.toLowerCase(), { cmd, fromDynamicOnly: false });
-    }
-    for (const cmd of snapshot.dynamicCommands) {
-      const lower = cmd.name.toLowerCase();
-      merged.set(lower, { cmd, fromDynamicOnly: !staticNames.has(lower) });
-    }
+    const nativeMatches: Array<{ item: SlashMenuItem; rank: 1 | 2 | 3 }> = [];
+    const projectMatches: Array<{ item: SlashMenuItem; rank: 1 | 2 | 3 }> = [];
 
-    const nativeItems: SlashMenuItem[] = [];
-    for (const [lower, { cmd, fromDynamicOnly }] of merged) {
-      const token = `/${lower}`;
-      if (!token.startsWith(prefix)) continue;
-      const policy = classifyNativeCommand(lower, scope, snapshot);
+    for (const { command: cmd, fromDynamicOnly } of mergeSnapshotCommands(snapshot)) {
+      const lower = cmd.name.toLowerCase();
+      const rank = matchSlashQuery(lower, query);
+      if (rank === 0) continue;
+      const policy = classifyNativeCommand(lower, scope, snapshot, cmd);
       if (policy.kind !== "allowed" && policy.kind !== "confirm") continue;
-      const cached = Boolean(snapshot.dynamicCached && fromDynamicOnly);
-      const badges: string[] = [];
-      if (policy.kind === "confirm") badges.push(t("written.slash.badgeConfirm", "需确认"));
-      if (cached) badges.push(t("written.slash.badgeCached", "启动会话后生效"));
-      const fallbackHint = NATIVE_HINT_DEFAULTS[lower];
-      nativeItems.push({
-        name: `/${cmd.name}`,
-        usage: cmd.argHint ? `/${cmd.name} ${cmd.argHint}` : `/${cmd.name}`,
-        description: cmd.description?.trim() || (fallbackHint ? t(`written.slash.hint.${lower}`, fallbackHint) : ""),
-        insert: cmd.argHint ? `/${cmd.name} ` : `/${cmd.name}`,
+      const resolvedCmd = policy.command;
+      const isSkill = resolvedCmd.source === "skill" || lower.startsWith("skill:");
+      const isProject = !isSkill && (resolvedCmd.source === "project" || lower.startsWith("prompts:"));
+      const isBuiltin = !isSkill && !isProject;
+      const isColdRpcProject = !snapshot.sessionActive && (isSkill || isProject) && resolvedCmd.dispatch === "rpc";
+      const cached = Boolean((snapshot.dynamicCached && fromDynamicOnly) || isColdRpcProject);
+      const badges: SlashMenuBadge[] = [];
+      if (isSkill) badges.push({ label: t("written.slash.badgeSkill", "技能"), tone: "skill" });
+      else if (isProject) badges.push({ label: t("written.slash.badgeProject", "项目"), tone: "project" });
+      if (policy.kind === "confirm") badges.push({ label: t("written.slash.badgeConfirm", "需确认"), tone: "confirm" });
+      if (cached) badges.push({ label: t("written.slash.badgeCached", "启动会话后生效"), tone: "cached" });
+      const argHint = localizeNativeArgHint(lower, resolvedCmd.argHint, isBuiltin);
+      const description = describeNativeCommand(lower, resolvedCmd.description, isBuiltin) ?? "";
+      const item: SlashMenuItem = {
+        name: `/${resolvedCmd.name}`,
+        usage: argHint ? `/${resolvedCmd.name} ${argHint}` : `/${resolvedCmd.name}`,
+        description,
+        insert: resolvedCmd.argHint ? `/${resolvedCmd.name} ` : `/${resolvedCmd.name}`,
         tier: policy.kind,
         cached,
-        ...(badges.length > 0 ? { badge: badges.join(" · ") } : {}),
-      });
+        ...(badges.length > 0 ? { badges } : {}),
+      };
+      if (isSkill || isProject) {
+        projectMatches.push({ item, rank });
+      } else {
+        nativeMatches.push({ item, rank });
+      }
     }
 
-    if (nativeItems.length > 0) {
+    if (nativeMatches.length > 0) {
       const engineLabel = snapshot.displayName?.trim() || snapshot.targetId?.trim();
       sections.push({
         id: "native",
         title: engineLabel
-          ? t("written.slash.secNative", "当前引擎原生能力 · {engine}", { engine: engineLabel })
-          : t("written.slash.secNativePlain", "当前引擎原生能力"),
-        items: nativeItems,
+          ? t("written.slash.secNative", "当前引擎原生指令 · {engine}", { engine: engineLabel })
+          : t("written.slash.secNativePlain", "当前引擎原生指令"),
+        items: rankAndSort(nativeMatches, hasQuery),
+      });
+    }
+
+    if (projectMatches.length > 0) {
+      sections.push({
+        id: "project",
+        title: t("written.slash.secProject", "项目与技能指令"),
+        items: rankAndSort(projectMatches, hasQuery),
       });
     }
   }
@@ -213,8 +387,11 @@ export function usePrivateSlash({
   onStatus,
 }: UsePrivateSlashOptions) {
   useUiLocale();
+  const { preferences } = useUiPreferences();
+  const sendShortcut = preferences.sendShortcut ?? "enter";
   const [dismissed, setDismissed] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [navigated, setNavigated] = useState(false);
   const [alert, setAlert] = useState<PrivateSlashAlert | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PrivateSlashConfirm | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -223,9 +400,14 @@ export function usePrivateSlash({
   useEffect(() => {
     setDismissed(false);
     setActiveIndex(0);
+    setNavigated(false);
     setAlert(null);
     setPendingConfirm(null);
   }, [scopeKey]);
+
+  useEffect(() => {
+    setAlert((prev) => (prev?.kind === "unknown" ? null : prev));
+  }, [snapshot]);
 
   const insertText = useCallback(
     (nextText: string) => {
@@ -253,13 +435,20 @@ export function usePrivateSlash({
   const notifyDraftChanged = useCallback(() => {
     setDismissed(false);
     setActiveIndex(0);
+    setNavigated(false);
     setAlert(null);
+  }, []);
+
+  const selectMenuIndex = useCallback((index: number) => {
+    setNavigated(true);
+    setActiveIndex(index);
   }, []);
 
   const applyMenuItem = useCallback(
     (item: SlashMenuItem) => {
       insertText(item.insert);
       setDismissed(true);
+      setNavigated(false);
       setAlert(null);
     },
     [insertText],
@@ -267,31 +456,34 @@ export function usePrivateSlash({
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent): boolean => {
-      if (flatItems.length === 0) return false;
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setActiveIndex((i) => (i + 1) % flatItems.length);
-        return true;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setActiveIndex((i) => (i - 1 + flatItems.length) % flatItems.length);
-        return true;
-      }
-      if (((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        const picked = flatItems[safeIndex];
-        if (picked) applyMenuItem(picked);
-        return true;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
+      const action = resolveSlashMenuKeyAction({
+        key: e.key,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        flatItems,
+        activeIndex: safeIndex,
+        draft,
+        scope,
+        snapshot,
+        navigated,
+        sendShortcut,
+      });
+      if (action.kind === "none") return false;
+      e.preventDefault();
+      if (action.kind === "move") {
+        setNavigated(true);
+        setActiveIndex(action.nextIndex);
+      } else if (action.kind === "apply") {
+        applyMenuItem(action.item);
+      } else if (action.kind === "dismiss") {
         setDismissed(true);
-        return true;
+        setNavigated(false);
       }
-      return false;
+      return true;
     },
-    [flatItems, safeIndex, applyMenuItem],
+    [flatItems, safeIndex, applyMenuItem, draft, scope, snapshot, navigated, sendShortcut],
   );
 
   const runCommandWithFallback = useCallback(
@@ -304,7 +496,14 @@ export function usePrivateSlash({
         const details = readErrorDetails(err);
         const code = typeof details?.code === "string" ? details.code : undefined;
         if (code === "COMMAND_CONFIRM_REQUIRED" && parsed) {
-          setPendingConfirm({ command: `/${parsed.name}`, rawText });
+          const policy = classifyNativeCommand(parsed.name, scope, snapshot);
+          const cmd = policy.kind === "confirm" || policy.kind === "allowed" ? policy.command : undefined;
+          const isBuiltin = cmd ? !isProjectOrSkillCommand(cmd) : true;
+          setPendingConfirm({
+            command: `/${parsed.name}`,
+            description: describeNativeCommand(parsed.name, cmd?.description, isBuiltin),
+            rawText,
+          });
           return;
         }
         if (code === "COMMAND_DESKTOP_ONLY" && parsed) {
@@ -322,7 +521,7 @@ export function usePrivateSlash({
           setAlert({ kind: "blocked", command: `/${parsed.name}`, alternative, action });
           return;
         }
-        const msg = formatVortexError(err);
+        const msg = formatPrivateCommandError(err);
         setAlert({ kind: "guard", text: msg });
         onStatus?.(msg, true);
       }
@@ -334,6 +533,7 @@ export function usePrivateSlash({
     const parsed = parsePrivateSlashCommand(draft);
     if (!parsed) return false;
     setDismissed(true);
+    setNavigated(false);
 
     const policy = classifyNativeCommand(parsed.name, scope, snapshot);
     if (policy.kind === "local" && policy.command === "status") {
@@ -376,9 +576,10 @@ export function usePrivateSlash({
 
     if (policy.kind === "confirm") {
       setAlert(null);
+      const isBuiltin = !isProjectOrSkillCommand(policy.command);
       setPendingConfirm({
         command: `/${parsed.name}`,
-        description: policy.command.description,
+        description: describeNativeCommand(parsed.name, policy.command.description, isBuiltin),
         rawText: draft,
       });
       return true;
@@ -459,7 +660,7 @@ export function usePrivateSlash({
     sections,
     hasMenu: flatItems.length > 0,
     activeIndex: safeIndex,
-    setActiveIndex,
+    setActiveIndex: selectMenuIndex,
     isSlashDraft,
     alert,
     clearAlert: () => setAlert(null),

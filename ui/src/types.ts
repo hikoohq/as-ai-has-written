@@ -728,7 +728,10 @@ export type AdapterCapabilitiesEntry = Pick<
   | "reasoningEfforts"
   | "contextWindowOverride"
   | "supportedModelProtocols"
->;
+  | "nativeCommands"
+> & {
+  displayName?: string;
+};
 
 export type AdapterCapabilitiesMap = Record<string, AdapterCapabilitiesEntry>;
 export { resolveTuiCapabilities } from "./tui-capabilities.js";

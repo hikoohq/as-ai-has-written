@@ -42,6 +42,7 @@ const STEP_STATUS_SHORT: Record<ProgressStepStatus, string> = {
 
 export interface SecretaryComposerProps {
   secretaryId: string;
+  identityScopeKey?: string;
   canSend: boolean;
   busy?: boolean;
   sending: boolean;
@@ -69,6 +70,7 @@ export interface SecretaryComposerProps {
 
 export function SecretaryComposer({
   secretaryId,
+  identityScopeKey,
   canSend,
   busy = false,
   sending,
@@ -137,7 +139,7 @@ export function SecretaryComposer({
 
   const slash = usePrivateSlash({
     scope: "secretary",
-    scopeKey: secretaryId,
+    scopeKey: identityScopeKey ? `${secretaryId}:${identityScopeKey}` : secretaryId,
     draft,
     snapshot: nativeCommands,
     busy: busy || sending,

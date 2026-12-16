@@ -64,7 +64,9 @@ import { isSecretarySystemNotice } from "./system-notice-pref.js";
 import { useHideSystemNotices } from "./SystemNoticeToggle.js";
 import {
   isPrivateCommandError,
+  localizePrivateCommandNotice,
   patchDynamicCommands,
+  resolveEffectiveNativeCommands,
   type PrivateSlashAlternativeHandlers,
 } from "./usePrivateSlash.js";
 import { readChatScrollAnchor, useChatScrollAnchor } from "./useChatScrollAnchor.js";
@@ -985,10 +987,12 @@ export function SecretaryView({
       if (res?.commandResult) {
         const cr = res.commandResult;
         onStatus(
-          cr.notice ||
+          localizePrivateCommandNotice(cr.notice) ||
             (cr.kind === "handoff"
-              ? "已完成秘书会话无损换代。"
-              : `已执行 ${cr.command.startsWith("/") ? cr.command : `/${cr.command}`}。`),
+              ? t("written.slash.handoffDoneSecretary", "已完成秘书会话无损换代。")
+              : t("written.relay.commandExecuted", "已执行 {cmd}。", {
+                  cmd: cr.command.startsWith("/") ? cr.command : `/${cr.command}`,
+                })),
         );
       }
       scrollAnchor.scrollToBottom({ behavior: "auto" });
@@ -1319,7 +1323,12 @@ export function SecretaryView({
   const fallbackOriginLabel = fallbackOriginDisplayLabel(fallbackStatus);
 
   const matchedIdentity = resolveSecretaryIdentity(config, identities);
-  const secretaryTargetId = session.targetId ?? state.nativeCommands?.targetId ?? matchedIdentity?.targetId;
+  const secretaryTargetId = session.targetId ?? matchedIdentity?.targetId ?? state.nativeCommands?.targetId;
+  const effectiveNativeCommands = resolveEffectiveNativeCommands(
+    state.nativeCommands,
+    secretaryTargetId,
+    adapterCapabilities,
+  );
   const resolveSecretaryQuotaScope = (): { scope: "gateway" | "account" | "harness"; id: string } | null => {
     if (state.quotaScope) return { scope: state.quotaScope.scope, id: state.quotaScope.id };
     if (state.quota) return { scope: state.quota.scope, id: state.quota.scopeId };
@@ -1331,7 +1340,7 @@ export function SecretaryView({
   const secretaryTuiCaps = resolveTuiCapabilities(
     secretaryTargetId,
     adapterCapabilities,
-    state.nativeCommands,
+    effectiveNativeCommands,
   );
   const canEnterTui = Boolean(
     config.enabled && (config.identity || config.harness) && !tuiStatus && supportsTuiResume(secretaryTuiCaps),
@@ -1674,6 +1683,7 @@ export function SecretaryView({
               <SecretaryChatList
                 scrollRef={scrollRef}
                 secretaryId={secretaryId}
+                identityScopeKey={`${config.identity ?? config.harness ?? ""}:${secretaryTargetId ?? ""}`}
                 secretaryName={secretaryName}
                 secretaryAvatar={secretaryAvatar}
                 messages={visibleChatMessages}
@@ -1685,7 +1695,7 @@ export function SecretaryView({
                 activeBusy={Boolean(session.busy) || sending}
                 liveTurn={liveTurn}
                 tuiHistory={state.tuiHistory}
-                nativeCommands={state.nativeCommands}
+                nativeCommands={effectiveNativeCommands}
                 canSend={Boolean(config.enabled && (config.identity || config.harness))}
                 sending={sending}
                 draft={draft}

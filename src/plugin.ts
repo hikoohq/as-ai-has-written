@@ -617,8 +617,9 @@ export const createAsAiHasWrittenPlugin = (
           ),
         }));
         const groups = rows.map((row, index) => ({ ...row, ...memberSummaries.get(row.workspaceId), ...activities[index] }));
-        const adapterCapabilities = Object.fromEntries(adapters.map(({ targetId, capabilities }) => [
-          targetId, { mcp: capabilities?.mcp === true, skills: capabilities?.skills === true, dispatchOnly: capabilities?.dispatchOnly === true,
+        const adapterCapabilities = Object.fromEntries(adapters.map(({ targetId, displayName, capabilities }) => [
+          targetId, { displayName, nativeCommands: capabilities?.nativeCommands,
+            mcp: capabilities?.mcp === true, skills: capabilities?.skills === true, dispatchOnly: capabilities?.dispatchOnly === true,
             openTui: capabilities?.openTui, tuiResume: capabilities?.tuiResume, openDesktop: capabilities?.openDesktop,
             openDesktopDirectory: capabilities?.openDesktopDirectory, modelOverride: capabilities?.modelOverride,
             reasoningEfforts: capabilities?.reasoningEfforts, contextWindowOverride: capabilities?.contextWindowOverride,
@@ -984,6 +985,7 @@ export const createAsAiHasWrittenPlugin = (
     'relay.list': ownUi({ input: relayInputs.list, handler: p => relay.list(p) }),
     'relay.create': ownUi({ input: relayInputs.create, handler: p => relay.create(p) }),
     'relay.get': ownUi({ input: relayInputs.get, handler: p => relay.get(p) }),
+    'relay.nativeCommands': ownUi({ input: relayInputs.nativeCommands, handler: p => relay.nativeCommands(p) }),
     'relay.updatePolicy': ownUi({ input: relayInputs.updatePolicy, handler: p => relay.updatePolicy(p) }),
     'relay.delete': ownUi({
       input: relayInputs.delete,

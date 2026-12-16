@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { busy, failedPrecondition, isVortexError, notFound, type ChatImageAttachment, type CoreIdentityRef,
-  type HarnessTurnResult, type BuiltinMcpListResult, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
+  type HarnessNativeCommand, type HarnessTurnResult, type BuiltinMcpListResult, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
 import { createWorkspace, readWorkspaceFile, relayThreadPaths, worktreePath, writeWorkspaceFile, type Document } from '@hikoo-core/ai-scroll-spec';
 import { runSafeGit } from '@hikoo-core/ai-tide-core';
 import { PLUGIN_ID, type AskUserPendingItem, type RelaySubagentRun, type RelayThreadDetailResponse, type RelayThreadMeta, type RelayThreadSummary } from './contract.js';
@@ -652,19 +652,78 @@ test('native commands persist overrides only after the command succeeds', async 
   assert.deepEqual([next.syncMode, next.model], ['rebuild', model]);
 });
 
+test('relay dispatch prefers the live protocol and preserves the literal text escape', async t => {
+  const f = await relayFixture(t);
+  await f.turn('Establish context');
+  f.intercept(method => {
+    if (method === 'harness.status') return { state: 'idle', nativeSessionId: 'native',
+      availableCommands: [{ name: 'Compact', dispatch: 'prompt' }, { name: 'release-notes', dispatch: 'prompt' }] };
+  });
+  await f.send('/compact source');
+  assert.equal(f.sent(), '/Compact source');
+  assert.deepEqual(f.called('harness.command'), []);
+  await f.send('/release-notes');
+  assert.equal(f.sent(), '/release-notes');
+  await assert.rejects(f.send('/settings'), { details: { code: 'COMMAND_BLOCKED', alternative: '身份配置', action: 'config' } });
+  await f.rpc('relay.send', { ...f.key, text: '/settings', commandMode: 'text' });
+  await f.idle();
+  assert.equal(f.sent(), '消息正文\n/settings');
+});
+
+test('own UI previews a different relay identity without reading its thread events or starting a session', async t => {
+  const f = await relayFixture(t);
+  await f.turn('Establish context');
+  await rm(f.paths.events);
+  await mkdir(f.paths.events);
+  await mkdir(f.paths.subagents);
+  const directory = join(f.root, '.codex', 'prompts');
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'review.md'), '---\ndescription: Review changes\n---\n');
+  f.intercept(method => {
+    if (method === 'identities.list') return { identities: [
+      { ref: a, name: 'First', targetId: 'first-cli' }, { ref: b, name: 'Second', targetId: 'codex-cli' },
+    ] };
+    if (method === 'harness.listAdapters') return [
+      { targetId: 'first-cli', displayName: 'First engine' },
+      { targetId: 'codex-cli', displayName: 'Second engine', capabilities: { nativeCommands: [{ name: 'review', dispatch: 'rpc' }] } },
+    ];
+    if (method === 'harness.status') return { state: 'idle', nativeSessionId: 'native',
+      availableCommands: [{ name: 'live-only', dispatch: 'prompt' }] };
+  });
+  const method = 'relay.nativeCommands';
+  const preview = (identityRef?: CoreIdentityRef) => f.rpc<Pick<RelayThreadDetailResponse, 'nativeCommands'>>(method, { ...f.key, identityRef });
+  const opens = f.called('sessions.open').length, reads = f.called('harness.status').length;
+  const { nativeCommands: selected } = await preview(b);
+  assert.equal(selected?.displayName, 'Second engine');
+  assert.deepEqual([selected?.sessionActive, selected?.dynamicCommands], [false, []]);
+  assert.deepEqual(selected?.staticCommands, [{ name: 'review', dispatch: 'rpc' }]);
+  assert.deepEqual(selected?.projectCommands, [{ name: 'prompts:review', dispatch: 'rpc', source: 'project', description: 'Review changes' }]);
+  assert.equal(f.called('harness.status').length, reads);
+  const { nativeCommands: current } = await preview();
+  assert.deepEqual([current?.targetId, current?.sessionActive, current?.dynamicCommands],
+    ['first-cli', true, [{ name: 'live-only', dispatch: 'prompt' }]]);
+  assert.equal(f.called('sessions.open').length, opens);
+  await assert.rejects(f.rpc(method, f.key, { callerKind: 'ui', callerId: 'other.ui' }), { code: 'FORBIDDEN' });
+  await assert.rejects(f.rpc(method, { ...f.key, threadId: 'missing-thread' }), { code: 'NOT_FOUND' });
+});
+
 test('groups.list exposes adapter override capabilities', async t => {
   const f = await relayFixture(t);
-  const supported = { modelOverride: true, reasoningEfforts: ['low', 'high'], contextWindowOverride: true,
+  const displayName = 'First engine';
+  const nativeCommands: HarnessNativeCommand[] = [{ name: 'compact', dispatch: 'rpc' }];
+  const supported = { nativeCommands, modelOverride: true, reasoningEfforts: ['low', 'high'], contextWindowOverride: true,
     supportedModelProtocols: ['openai-responses'] };
   f.intercept(method => {
     if (method === 'harness.listAdapters') return [
-      { targetId: 'first-cli', capabilities: supported },
+      { targetId: 'first-cli', displayName, capabilities: supported },
       { targetId: 'second-cli', capabilities: { modelOverride: false } },
     ];
   });
-  const { adapterCapabilities } = await f.rpc<{ adapterCapabilities: Record<string, typeof supported> }>('groups.list');
-  const { modelOverride, reasoningEfforts, contextWindowOverride, supportedModelProtocols } = adapterCapabilities['first-cli'];
-  assert.deepEqual({ modelOverride, reasoningEfforts, contextWindowOverride, supportedModelProtocols }, supported);
+  const { adapterCapabilities } = await f.rpc<{ adapterCapabilities: Record<string, typeof supported & { displayName?: string }> }>('groups.list');
+  const { displayName: actualName, nativeCommands: actualCommands, modelOverride, reasoningEfforts,
+    contextWindowOverride, supportedModelProtocols } = adapterCapabilities['first-cli'];
+  assert.equal(actualName, displayName);
+  assert.deepEqual({ nativeCommands: actualCommands, modelOverride, reasoningEfforts, contextWindowOverride, supportedModelProtocols }, supported);
   assert.equal(adapterCapabilities['second-cli'].modelOverride, false);
   assert.equal(adapterCapabilities['second-cli'].contextWindowOverride, undefined);
 });

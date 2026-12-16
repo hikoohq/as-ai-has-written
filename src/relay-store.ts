@@ -97,18 +97,24 @@ export class RelayStore {
     return (await readdir(base, { withFileTypes: true })).filter(entry => entry.isDirectory() && isValidHikooId(entry.name)).map(entry => entry.name);
   }
 
-  async load(scope: RelayScope, { repairMeta = false } = {}): Promise<RelayThreadState> {
+  async readMeta(scope: RelayScope) {
     const paths = relayThreadPaths(scope.root, scope.threadId);
     if (!await this.base(scope.root) || !await directory(paths.dir, false)) throw notFound('接力线程不存在。');
-    const [raw, ledger] = await Promise.all([readJson(paths.meta), readJson(paths.subagents).catch(error => {
-      if (error instanceof SyntaxError) return null;
-      throw error;
-    })]);
+    const raw = await readJson(paths.meta);
     const saved = raw as (RelayThreadMeta & { subagentPolicy?: unknown }) | undefined;
     if (saved?.specVersion !== '1' || saved.id !== scope.threadId || saved.workspaceId !== scope.workspaceId)
       throw notFound('接力线程不存在。');
     const { subagentPolicy: _legacyPolicy, ...meta } = saved;
-    const savedSeq = meta.lastSeq, legacy = meta.lastCompletedSeq === undefined;
+    return { paths, meta };
+  }
+
+  async load(scope: RelayScope, { repairMeta = false } = {}): Promise<RelayThreadState> {
+    const { paths, meta } = await this.readMeta(scope);
+    const ledger = await readJson(paths.subagents).catch(error => {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    });
+    const savedSeq = meta.lastSeq, savedCheckpoint = meta.checkpoint, legacy = meta.lastCompletedSeq === undefined;
     if (meta.lastCompletedSeq === 0) delete meta.lastCompletedSeq;
     await withJsonlFile(paths.events, async (handle, { size }) => {
       let readCompletion = false;
@@ -138,7 +144,7 @@ export class RelayStore {
       if (run) state.subagents.push(run);
       else (state.omittedSubagents ??= []).push(row);
     }
-    if (repairMeta && (meta.lastSeq > savedSeq || meta.checkpoint !== saved.checkpoint || (legacy && meta.lastSeq > 0))) {
+    if (repairMeta && (meta.lastSeq > savedSeq || meta.checkpoint !== savedCheckpoint || (legacy && meta.lastSeq > 0))) {
       await this.saveMeta(state).catch(() => undefined);
     }
     return state;

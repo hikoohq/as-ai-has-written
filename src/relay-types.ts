@@ -157,6 +157,7 @@ export const relayInputs = {
   list: z.strictObject({ workspaceId: workspaceId.optional() }),
   create: z.strictObject({ workspaceId, title, identityRef: coreIdentityRefSchema.optional() }),
   get: threadInput.extend({ limit: z.number().int().min(1).max(500).optional() }),
+  nativeCommands: threadInput.extend({ identityRef: coreIdentityRefSchema.optional() }),
   updatePolicy: threadInput.extend({
     title, currentIdentityRef: coreIdentityRefSchema.optional(),
     identityOverride: z.strictObject({ identityRef: coreIdentityRefSchema.optional(), ...relayOverrideFields }).optional(),

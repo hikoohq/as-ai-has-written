@@ -67,6 +67,7 @@ function secretaryMessageAuthor(msg: SecretaryMessage, secretaryName: string): s
 export interface SecretaryChatListProps {
   scrollRef: RefObject<HTMLDivElement | null>;
   secretaryId: string;
+  identityScopeKey?: string;
   secretaryName: string;
   secretaryAvatar?: string;
   messages: SecretaryMessage[];
@@ -754,6 +755,7 @@ function groupChatItems(messages: readonly SecretaryMessage[]): RenderChatItem[]
 export function SecretaryChatList({
   scrollRef,
   secretaryId,
+  identityScopeKey,
   secretaryName,
   secretaryAvatar,
   messages,
@@ -1051,6 +1053,7 @@ export function SecretaryChatList({
 
       <SecretaryComposer
         secretaryId={secretaryId}
+        identityScopeKey={identityScopeKey}
         canSend={canSend}
         busy={activeBusy}
         sending={sending}

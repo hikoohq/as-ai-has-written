@@ -43,6 +43,7 @@
 @import "./styles/group-usage.css";
 @import "./styles/group-services.css";
 @import "./styles/usage-page.css";
+@import "./styles/slash-menu.css";
 @import "./ask-user.css";
 
 html,
@@ -3341,152 +3342,8 @@ b .written-mention-inline {
   color: var(--sp-ink-3);
 }
 
-/* Batch C (G-14): Slash commands, 3-group @ picker, inline task controls & secretary /status */
-.written-chat-grid:has(.written-mention-popover, .written-slash-menu),
-.written-chat-main:has(.written-mention-popover, .written-slash-menu) {
-  overflow: visible;
-}
-
-.written-slash-menu {
-  display: grid;
-  gap: 2px;
-  padding: 6px;
-  border-bottom: 1px solid var(--sp-line);
-  background: var(--sp-paper-raised);
-  max-height: 248px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-.written-slash-section {
-  display: grid;
-  gap: 2px;
-}
-
-.written-slash-section + .written-slash-section {
-  margin-top: 4px;
-  padding-top: 5px;
-  border-top: 1px solid var(--sp-line);
-}
-
-.written-slash-section-title {
-  padding: 2px 8px 3px;
-  font-size: var(--sp-text-data-tiny);
-  font-weight: 600;
-  color: var(--sp-ink-3);
-  letter-spacing: 0.02em;
-}
-
-.written-slash-item {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px 12px;
-  width: 100%;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: var(--sp-radius-s);
-  background: transparent;
-  color: var(--sp-ink);
-  text-align: left;
-  cursor: pointer;
-}
-
-.written-slash-item.is-cached {
-  opacity: 0.72;
-}
-
-.written-slash-item-head {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.written-slash-badge {
-  display: inline-block;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: var(--sp-tag-bg);
-  color: var(--sp-tag-ink);
-  font-size: 0.675rem;
-  font-weight: 500;
-  line-height: 1.45;
-  white-space: nowrap;
-}
-
-.written-slash-badge.is-confirm {
-  background: var(--sp-tone-waiting-soft);
-  color: color-mix(in srgb, var(--sp-tone-waiting) 68%, var(--sp-ink));
-}
-
-:root[data-sp-theme="night"] .written-slash-badge.is-confirm {
-  color: color-mix(in srgb, var(--sp-tone-waiting) 82%, var(--sp-ink));
-}
-
-.written-slash-badge.is-cached {
-  background: var(--sp-pane-tint);
-  color: var(--sp-ink-3);
-}
-
-.written-slash-item:hover,
-.written-slash-item.is-active {
-  background: var(--sp-selected);
-}
-
-.written-slash-usage {
-  font-family: var(--sp-font-mono);
-  font-size: var(--sp-text-data-small);
-  font-weight: 600;
-  color: var(--sp-ink);
-  overflow-wrap: anywhere;
-}
-
-.written-slash-desc {
-  font-size: var(--sp-text-data-tiny);
-  color: var(--sp-ink-3);
-}
-
-.written-slash-error {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 10px;
-  border-top: 1px solid var(--sp-line);
-  background: var(--sp-tone-error-soft);
-  color: color-mix(in srgb, var(--sp-tone-error) 76%, var(--sp-ink));
-  font-size: var(--sp-text-data-small);
-  overflow-wrap: anywhere;
-}
-
-:root[data-sp-theme="night"] .written-slash-error {
-  color: color-mix(in srgb, var(--sp-tone-error) 84%, var(--sp-ink));
-}
-
-.written-slash-error.is-info {
-  background: var(--sp-pane-tint);
-  color: var(--sp-ink);
-}
-
-.written-slash-error code {
-  padding: 0 4px;
-  border-radius: var(--sp-radius-s);
-  background: color-mix(in srgb, var(--sp-ink) 8%, transparent);
-  font-family: var(--sp-font-mono);
-  font-size: var(--sp-text-data-tiny);
-}
-
-.written-slash-alert-actions {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
+/* Batch C (G-14): 3-group @ picker, inline task controls & secretary /status
+   (SlashCommandMenu styles live in ./styles/slash-menu.css) */
 
 .written-mention-section {
   padding: 6px 8px 2px;
@@ -3683,20 +3540,6 @@ b .written-mention-inline {
   .written-root .sp-confirm--modal {
     inset-inline: auto !important;
     width: min(360px, 100%);
-  }
-
-  .written-composer-box {
-    position: relative;
-  }
-
-  .written-slash-menu {
-    position: absolute;
-    inset-inline: 0;
-    bottom: calc(100% + 6px);
-    z-index: 1200;
-    border: 1px solid var(--sp-line-strong);
-    border-radius: var(--sp-radius-m);
-    box-shadow: var(--sp-shadow-pop);
   }
 }
 
@@ -4433,12 +4276,6 @@ b .written-mention-inline {
   padding: 10px 14px 12px;
   border-top: 1px solid var(--sp-line);
   background: var(--sp-paper-raised);
-}
-
-.written-ctx-composer .written-slash-menu,
-.written-ctx-composer .written-slash-error {
-  border: 1px solid var(--sp-line);
-  border-radius: var(--sp-radius-m);
 }
 
 .written-ctx-input {

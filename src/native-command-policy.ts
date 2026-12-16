@@ -12,6 +12,7 @@ export interface PrivateNativeCommandsSnapshot {
   openTui?: boolean;
   tuiResume?: boolean;
   staticCommands: readonly HarnessNativeCommand[];
+  projectCommands?: readonly HarnessNativeCommand[];
   dynamicCommands: readonly HarnessNativeCommand[];
   dynamicCached: boolean;
 }
@@ -26,8 +27,7 @@ export interface PrivateCommandResult {
   metrics?: HarnessSessionMetrics;
 }
 
-const allowed = new Set(['compact', 'compress', 'summarize', 'summary', 'cost', 'context', 'usage', 'diff', 'btw', 'review', 'plan', 'init']);
-const confirmed = new Set(['yolo', 'afk', 'add-dir', 'undo', 'revert']);
+const confirmed = new Set(['yolo', 'afk', 'add-dir', 'undo', 'revert', 'drop']);
 const desktopOnly = new Set(['goal', 'plan', 'compact', 'boost', 'schedule', 'grill-me', 'teamwork', 'learn', 'browser']);
 
 const blocked = new Map<string, readonly [string, PrivateCommandAction?]>([
@@ -39,6 +39,9 @@ const blocked = new Map<string, readonly [string, PrivateCommandAction?]>([
   ['mcp', ['身份工具配置', 'config']], ['config', ['身份配置', 'config']], ['permissions', ['身份权限配置', 'config']],
   ['theme', ['原生 TUI', 'tui']], ['themes', ['原生 TUI', 'tui']], ['vim', ['原生 TUI', 'tui']], ['editor', ['原生 TUI', 'tui']],
   ['hooks', ['身份工具配置', 'config']], ['connect', ['身份配置', 'config']], ['share', ['会话历史']],
+  ['settings', ['身份配置', 'config']], ['auth', ['账号管理']], ['bye', ['关闭当前对话会话', 'stop']],
+  ['rewind', ['会话历史或绑定']], ['keybindings', ['原生 TUI', 'tui']], ['terminal-setup', ['原生 TUI', 'tui']],
+  ['statusline', ['原生 TUI', 'tui']], ['ide', ['原生 TUI', 'tui']],
 ]);
 
 export const isSlashCommandToken = (token: string) => token.startsWith('/') && !token.includes('/', 1);
@@ -57,8 +60,58 @@ export type PrivateNativeCommandPolicy =
   | { kind: 'desktop-only' }
   | { kind: 'unknown' };
 
+export function eligibleProjectCommands(snapshot: PrivateNativeCommandsSnapshot): readonly HarnessNativeCommand[] {
+  const { projectCommands = [], sessionActive } = snapshot;
+  if (!sessionActive || !projectCommands.length) return projectCommands;
+
+  const rpcNames = new Map<string, string>();
+  for (const { name, dispatch } of [...snapshot.staticCommands, ...snapshot.dynamicCommands]) {
+    if (dispatch === 'rpc') rpcNames.set(name.toLowerCase(), name);
+  }
+  return projectCommands.flatMap(command => {
+    if (command.dispatch !== 'rpc') return [command];
+    const name = rpcNames.get(command.name.toLowerCase());
+    if (name === undefined) return [];
+    return [name === command.name ? command : { ...command, name }];
+  });
+}
+
+function commandLayers(snapshot: PrivateNativeCommandsSnapshot) {
+  return [snapshot.dynamicCommands, eligibleProjectCommands(snapshot), snapshot.staticCommands] as const;
+}
+
+function fillCommandMetadata(command: HarnessNativeCommand, fallback: HarnessNativeCommand): HarnessNativeCommand {
+  return { ...command,
+    ...(!command.description && fallback.description && { description: fallback.description }),
+    ...(!command.argHint && fallback.argHint && { argHint: fallback.argHint }),
+    ...(!command.source && fallback.source && { source: fallback.source }),
+  };
+}
+
+export function mergeSnapshotCommands(snapshot: PrivateNativeCommandsSnapshot) {
+  const merged = new Map<string, { command: HarnessNativeCommand; fromDynamicOnly: boolean }>();
+  for (const [index, layer] of commandLayers(snapshot).entries()) {
+    const fromDynamicOnly = index === 0;
+    const seen = new Set<string>();
+    for (const command of layer) {
+      const name = command.name.toLowerCase();
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const current = merged.get(name);
+      if (!current) merged.set(name, { command, fromDynamicOnly });
+      else {
+        current.command = fillCommandMetadata(current.command, command);
+        current.fromDynamicOnly &&= fromDynamicOnly;
+      }
+    }
+  }
+  return [...merged.values()];
+}
+
+/** A resolved row comes from mergeSnapshotCommands for the same snapshot. */
 export function classifyNativeCommand(name: string, scope: PrivateCommandScope,
-  snapshot?: PrivateNativeCommandsSnapshot): PrivateNativeCommandPolicy {
+  snapshot?: PrivateNativeCommandsSnapshot, resolved?: HarnessNativeCommand): PrivateNativeCommandPolicy {
+  name = name.toLowerCase();
   if (name === 'handoff' || (name === 'status' && scope === 'secretary')) return { kind: 'local', command: name };
   const replacement = blocked.get(name);
   if (replacement) {
@@ -66,12 +119,12 @@ export function classifyNativeCommand(name: string, scope: PrivateCommandScope,
     return { kind: 'blocked', alternative, ...(action && { action }) };
   }
   if (snapshot?.targetId === 'antigravity-desktop' && desktopOnly.has(name)) return { kind: 'desktop-only' };
-  const command = snapshot?.dynamicCommands.find(row => row.name.toLowerCase() === name) ??
-    snapshot?.staticCommands.find(row => row.name.toLowerCase() === name);
-  if (command) {
-    if (confirmed.has(name)) return { kind: 'confirm', command };
-    if (allowed.has(name) || command.source === 'project' || command.source === 'skill' || name.startsWith('skill:'))
-      return { kind: 'allowed', command };
+  let command = resolved?.name.toLowerCase() === name ? resolved : undefined;
+  if (!command && snapshot) {
+    for (const layer of commandLayers(snapshot)) {
+      const match = layer.find(row => row.name.toLowerCase() === name);
+      if (match) command = command ? fillCommandMetadata(command, match) : match;
+    }
   }
-  return { kind: 'unknown' };
+  return command ? { kind: confirmed.has(name) ? 'confirm' : 'allowed', command } : { kind: 'unknown' };
 }

@@ -86,8 +86,10 @@ import { SlashCommandMenu } from "./SlashCommandMenu.js";
 import { TuiHistoryCard } from "./TuiHistoryCard.js";
 import {
   isPrivateCommandError,
+  localizePrivateCommandNotice,
   patchDynamicCommands,
   PrivateSlashFeedback,
+  resolveEffectiveNativeCommands,
   usePrivateSlash,
 } from "./usePrivateSlash.js";
 import { useChatScrollAnchor } from "./useChatScrollAnchor.js";
@@ -228,9 +230,14 @@ export function RelayWorkspaceView({
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [deriveCatalog, setDeriveCatalog] = useState<DeriveCatalogResponse | null>(null);
   const [overrideRollbackSeq, setOverrideRollbackSeq] = useState(0);
+  const [switchedNativeCommands, setSwitchedNativeCommands] = useState<{
+    key: string;
+    snapshot: PrivateNativeCommandsSnapshot;
+  } | null>(null);
   const overrideSaveQueueRef = useRef(createRelayOverrideSaveQueue());
   const overrideBeforeSendRef = useRef<(() => RelayOverrideBeforeSendResult) | null>(null);
   const rightPreviewSeqRef = useRef(0);
+  const nativeCommandsSeqRef = useRef(0);
   const previewSplitRef = useRef<HTMLDivElement | null>(null);
 
   const mountedRef = useRef(true);
@@ -334,10 +341,13 @@ export function RelayWorkspaceView({
     setDeleteError(null);
     setHandoffPending(false);
     setComposerExpanded(false);
+    setSwitchedNativeCommands(null);
+    nativeCommandsSeqRef.current++;
     overrideSaveQueueRef.current.reset();
     clearTransientQuoteHighlight();
     return () => {
       mountedRef.current = false;
+      nativeCommandsSeqRef.current++;
       liveTurnBuf.cancel();
       clearTransientQuoteHighlight();
       if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
@@ -755,7 +765,7 @@ export function RelayWorkspaceView({
         onStatus(
           cr.kind === "handoff"
             ? t("written.relay.handoff.success", "已生成交接检查点并切换至新会话。")
-            : cr.notice ||
+            : localizePrivateCommandNotice(cr.notice) ||
               t("written.relay.commandExecuted", "已执行 {cmd}。", {
                 cmd: cr.command.startsWith("/") ? cr.command : `/${cr.command}`,
               }),
@@ -935,14 +945,56 @@ export function RelayWorkspaceView({
     [persistIdentityOverride],
   );
 
-  const effectiveNativeCommands = useMemo<PrivateNativeCommandsSnapshot | undefined>(() => {
-    const snap = detail?.nativeCommands;
-    const selTarget = selectedIdentityForHooks?.targetId;
-    if (selTarget && snap?.targetId && selTarget !== snap.targetId) {
-      return undefined;
+  const relayNativeCommandsKey = selectedIdentityKey
+    ? `${workspaceId}:${threadId}:${selectedIdentityKey}`
+    : "";
+  const matchesPersistedDetail = Boolean(
+    detail?.nativeCommands && (!selectedIdentityKey || selectedIdentityKey === persistedIdentityKey),
+  );
+
+  useEffect(() => {
+    if (!bridge || !threadReady || !selectedIdentityKey || matchesPersistedDetail) {
+      nativeCommandsSeqRef.current++;
+      return;
     }
-    return snap;
-  }, [detail?.nativeCommands, selectedIdentityForHooks]);
+    const identityRef = refFromKey(selectedIdentityKey);
+    if (!identityRef) return;
+    const seq = ++nativeCommandsSeqRef.current;
+    const requestKey = `${workspaceId}:${threadId}:${selectedIdentityKey}`;
+    void bridge
+      .invoke<{ nativeCommands?: PrivateNativeCommandsSnapshot }>("relay.nativeCommands", {
+        workspaceId,
+        threadId,
+        identityRef,
+      })
+      .then((res) => {
+        if (!mountedRef.current || seq !== nativeCommandsSeqRef.current) return;
+        if (res?.nativeCommands) {
+          setSwitchedNativeCommands({ key: requestKey, snapshot: res.nativeCommands });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      nativeCommandsSeqRef.current++;
+    };
+  }, [bridge, threadReady, workspaceId, threadId, selectedIdentityKey, matchesPersistedDetail, refreshSignal]);
+
+  const effectiveNativeCommands = useMemo<PrivateNativeCommandsSnapshot | undefined>(() => {
+    const selTarget = selectedIdentityForHooks?.targetId;
+    const fetched =
+      switchedNativeCommands && switchedNativeCommands.key === relayNativeCommandsKey
+        ? switchedNativeCommands.snapshot
+        : undefined;
+    const primary = matchesPersistedDetail ? detail?.nativeCommands : fetched;
+    return resolveEffectiveNativeCommands(primary, selTarget, effectiveAdapterCapabilities);
+  }, [
+    detail?.nativeCommands,
+    effectiveAdapterCapabilities,
+    matchesPersistedDetail,
+    relayNativeCommandsKey,
+    selectedIdentityForHooks?.targetId,
+    switchedNativeCommands,
+  ]);
 
   const relayTargetId = selectedIdentityForHooks?.targetId ?? effectiveNativeCommands?.targetId;
   const relayTuiCaps = resolveTuiCapabilities(
@@ -1265,7 +1317,7 @@ export function RelayWorkspaceView({
                   {lastReceipt.command.startsWith("/") ? lastReceipt.command : `/${lastReceipt.command}`}
                 </code>
                 <span className="relay-command-receipt-text sp-selectable">
-                  {lastReceipt.notice ||
+                  {localizePrivateCommandNotice(lastReceipt.notice) ||
                     lastReceipt.text ||
                     (lastReceipt.status === "ok"
                       ? t("written.relay.receipt.done", "执行完成。")

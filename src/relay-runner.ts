@@ -309,6 +309,31 @@ export class RelayService {
       liveTurn: this.live.snapshot(activeSessionId, turn && { messageId: turn.id, seq: turn.anchorSeq }).liveTurn };
   }
 
+  async nativeCommands({ workspaceId, threadId, identityRef }: RelayInput<'nativeCommands'>):
+      Promise<Pick<RelayThreadDetailResponse, 'nativeCommands'>> {
+    this.requireRunning();
+    const { root } = await this.members.store.location(workspaceId);
+    const scope = { workspaceId, threadId, root };
+    const { meta } = await this.disk.readMeta(scope);
+    const ref = identityRef ?? meta.currentIdentityRef;
+    if (!ref) return {};
+    const key = threadKey(scope), participantKey = identityKey(ref);
+    const held = this.sessions.get(key), participant = meta.participantSessions[participantKey];
+    const session = held?.identityKey === participantKey && held.session.recordId === participant?.recordId ? held.session : undefined;
+    const command = session && this.commandThreads.get(key);
+    const [identities, adapters, status] = await Promise.all([
+      this.identities(),
+      this.members.adapters(),
+      command ? command.status : session && this.members.call<HarnessSessionStatus>('harness.status', {
+        sessionId: session.id,
+      }).catch(() => undefined),
+    ]);
+    const identity = this.identity(identities, ref);
+    const nativeCommands = await this.members.privateCommands.snapshot(session?.targetId ?? identity.targetId, root, status,
+      resolveSessionRoute(identity).mode === 'native', adapters, 'read-only');
+    return { nativeCommands };
+  }
+
   async updatePolicy(p: RelayInput<'updatePolicy'>) {
     const scope = await this.scope(p);
     return this.disk.withThread(scope, async () => {

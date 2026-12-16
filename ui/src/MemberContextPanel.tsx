@@ -30,8 +30,10 @@ import { ScrollToBottomButton } from "./ScrollToBottomButton.js";
 import { SlashCommandMenu } from "./SlashCommandMenu.js";
 import {
   isPrivateCommandError,
+  localizePrivateCommandNotice,
   patchDynamicCommands,
   PrivateSlashFeedback,
+  resolveEffectiveNativeCommands,
   usePrivateSlash,
 } from "./usePrivateSlash.js";
 import { useChatScrollAnchor, type UseChatScrollAnchorResult } from "./useChatScrollAnchor.js";
@@ -678,10 +680,12 @@ export function MemberContextPanel({
       if (res.commandResult) {
         const cr = res.commandResult;
         onStatus(
-          cr.notice ||
+          localizePrivateCommandNotice(cr.notice) ||
             (cr.kind === "handoff"
-              ? `已完成「${displayName}」会话无损换代。`
-              : `已执行 ${cr.command.startsWith("/") ? cr.command : `/${cr.command}`}。`),
+              ? t("written.slash.handoffDoneMember", "已完成「{name}」会话无损换代。", { name: displayName })
+              : t("written.relay.commandExecuted", "已执行 {cmd}。", {
+                  cmd: cr.command.startsWith("/") ? cr.command : `/${cr.command}`,
+                })),
         );
         if (cr.kind === "handoff") {
           setSelectedRecord(null);
@@ -916,12 +920,30 @@ export function MemberContextPanel({
     }
   };
 
-  const memberTargetId = snapshot?.targetId ?? snapshot?.nativeCommands?.targetId;
+  const scopedSnapshot =
+    snapshot && snapshot.workspaceId === workspaceId && snapshot.memberId === member.id
+      ? snapshot
+      : null;
+  const matchedMemberIdentity = useMemo(
+    () =>
+      identities?.find(
+        (item) =>
+          (member.identity && item.ref.identity === member.identity) ||
+          (!member.identity && member.harness && item.ref.harness === member.harness),
+      ),
+    [identities, member.identity, member.harness],
+  );
+  const memberTargetId =
+    scopedSnapshot?.targetId ?? scopedSnapshot?.nativeCommands?.targetId ?? matchedMemberIdentity?.targetId;
+  const effectiveNativeCommands = useMemo(
+    () => resolveEffectiveNativeCommands(scopedSnapshot?.nativeCommands, memberTargetId, adapterCapabilities),
+    [scopedSnapshot?.nativeCommands, memberTargetId, adapterCapabilities],
+  );
   const memberTuiCaps = resolveTuiCapabilities(
     memberTargetId,
     adapterCapabilities,
     liveStatus?.capabilities,
-    snapshot?.nativeCommands,
+    effectiveNativeCommands,
   );
   const canEnterMemberTui = Boolean(
     canOperateMember && onEnterTui && !tuiStatus && supportsTuiResume(memberTuiCaps),
@@ -929,18 +951,19 @@ export function MemberContextPanel({
 
   const slash = usePrivateSlash({
     scope: "member",
-    scopeKey: memberKey,
+    scopeKey: `${memberKey}:${member.identity ?? member.harness ?? ""}:${memberTargetId ?? ""}`,
     draft,
-    snapshot: snapshot?.nativeCommands,
+    snapshot: effectiveNativeCommands,
     busy: state === "running" || sendingDirect || Boolean(tuiStatus),
     hasQuotesOrAttachments: false,
     onDraftChange: updateDraft,
     textareaRef: directTextareaRef,
     onExecuteCommand: executeDirectCommand,
-    onOpenDesktop: (canDesktop || snapshot?.nativeCommands?.openDesktop) && onOpenDesktop ? () => onOpenDesktop(member.id) : undefined,
+    onOpenDesktop: (canDesktop || effectiveNativeCommands?.openDesktop) && onOpenDesktop ? () => onOpenDesktop(member.id) : undefined,
     alternativeActions: {
       ...(canEnterMemberTui ? { tui: () => void handleEnterTui(false) } : {}),
       ...(canOperateMember && isOnline ? { stop: () => void runMemberAction("stop") } : {}),
+      ...(onEditMemberIdentity ? { config: () => onEditMemberIdentity(member.id) } : {}),
     },
     onStatus,
   });

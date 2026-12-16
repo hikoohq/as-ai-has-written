@@ -1,4 +1,4 @@
-import { invalidArgument, type ChatImageAttachment } from '@hikoo-core/ai-law-contracts';
+import { invalidArgument, resolveIdentityNameTemplate, type ChatImageAttachment } from '@hikoo-core/ai-law-contracts';
 import type { Group, GroupEvent, GroupMember, Resource } from '@hikoo-core/ai-scroll-spec';
 import { chatBody, type MessageQuote } from './quotes.js';
 import type { ProjectGroup } from './store.js';
@@ -228,10 +228,7 @@ export function canDispatch(state: string): boolean { return state === 'idle'; }
 export const memberRef = (member: GroupMember) => member.identity ? { identity: member.identity } : { harness: member.harness! };
 export function memberDisplayName(member: GroupMember, identityName?: string) {
   const raw = member.overrideName?.trim() || member.name;
-  if (!raw.includes('{identity}')) return raw;
-  const name = identityName?.replaceAll('{identity}', '').trim();
-  const rendered = name ? raw.replaceAll('{identity}', () => name).trim() : raw.replaceAll('{identity}', '').replace(/\s+/gu, ' ').trim();
-  return rendered || member.identity || member.harness || member.id;
+  return resolveIdentityNameTemplate(raw, identityName, [member.identity, member.harness, member.id]);
 }
 export function resolveMemberIdentityName(member: Pick<GroupMember, 'identity' | 'harness'>, resources: readonly Resource[]) {
   if (member.identity) return resources.find(resource => resource.kind === 'identity' && resource.id === member.identity)?.name;

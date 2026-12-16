@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { isValidQuotaBucket, MARKET_MARKER, notFound, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
+import { hasIdentityNamePlaceholder, isValidQuotaBucket, MARKET_MARKER, notFound, resolveIdentityNameTemplate, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
   type QuotaAlertLevel, type QuotaScopeKind, type QuotaScopeRef, type QuotaUnit, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readResource, validateAvatarUri, type GroupEvent, type Harness, type Identity, type Resource } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, readJsonFile, readJsonValidated, hikooIdSchema, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
@@ -27,12 +27,7 @@ export function secretaryDisplayName(
   identityName?: string,
 ): string {
   const raw = secretaryNameOf(config);
-  if (!raw.includes('{identity}')) return raw;
-  const name = identityName?.replaceAll('{identity}', '').trim();
-  const rendered = name
-    ? raw.replaceAll('{identity}', () => name).trim()
-    : raw.replaceAll('{identity}', '').replace(/\s+/gu, ' ').trim();
-  return rendered || config.identity?.trim() || config.harness?.trim() || config.id?.trim() || '秘书';
+  return resolveIdentityNameTemplate(raw, identityName, [config.identity, config.harness, config.id, '秘书']);
 }
 export async function resolveSecretaryDisplayName(
   home: string,
@@ -40,7 +35,7 @@ export async function resolveSecretaryDisplayName(
   resources?: readonly Resource[],
 ): Promise<string> {
   const raw = secretaryNameOf(config);
-  if (!raw.includes('{identity}')) return raw;
+  if (!hasIdentityNamePlaceholder(raw)) return raw;
   if (resources) {
     return secretaryDisplayName(config, resolveMemberIdentityName(config, resources));
   }

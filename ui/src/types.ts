@@ -5,7 +5,9 @@ import type { MarketIdentityHint } from "./market-identity-replace.js";
 import {
   PROXY_NODE_DIRECT,
   PROXY_NODE_SYSTEM,
+  hasIdentityNamePlaceholder,
   isValidHikooId,
+  resolveIdentityNameTemplate,
   type BuiltinMcpListResult,
   type BuiltinMcpServerInfo,
   type BuiltinMcpToolInfo,
@@ -755,18 +757,14 @@ export function memberDisplayName(
   identityOrList?: string | readonly IdentityOption[] | null,
 ): string {
   const raw = member.overrideName?.trim() || stripHarnessDisplaySuffix(member.name);
-  if (!raw.includes("{identity}")) return raw;
+  if (!hasIdentityNamePlaceholder(raw)) return raw;
   const resolved =
     typeof identityOrList === "string"
       ? stripHarnessDisplaySuffix(identityOrList)
       : Array.isArray(identityOrList)
         ? resolveMemberIdentityName(member, identityOrList)
         : "";
-  const identityName = resolved.replaceAll("{identity}", "").trim();
-  const rendered = identityName
-    ? raw.replaceAll("{identity}", () => identityName).trim()
-    : raw.replaceAll("{identity}", "").replace(/\s+/gu, " ").trim();
-  return rendered || member.identity?.trim() || member.harness?.trim() || member.id?.trim() || "";
+  return resolveIdentityNameTemplate(raw, resolved, [member.identity, member.harness, member.id]);
 }
 
 const MEMBER_TONES = ["gold", "ink", "seal"] as const;
@@ -851,18 +849,14 @@ export function secretaryDisplayName(
   fallback = "秘书",
 ): string {
   const raw = secretary?.name?.trim() || fallback;
-  if (!raw.includes("{identity}")) return raw;
+  if (!hasIdentityNamePlaceholder(raw)) return raw;
   const resolved =
     typeof identityOrList === "string"
       ? stripHarnessDisplaySuffix(identityOrList)
       : Array.isArray(identityOrList)
         ? stripHarnessDisplaySuffix(resolveSecretaryIdentity(secretary, identityOrList)?.name ?? "")
         : "";
-  const identityName = resolved.replaceAll("{identity}", "").trim();
-  const rendered = identityName
-    ? raw.replaceAll("{identity}", () => identityName).trim()
-    : raw.replaceAll("{identity}", "").replace(/\s+/gu, " ").trim();
-  return rendered || secretary?.identity?.trim() || secretary?.harness?.trim() || secretary?.id?.trim() || fallback;
+  return resolveIdentityNameTemplate(raw, resolved, [secretary?.identity, secretary?.harness, secretary?.id, fallback]);
 }
 
 export function resolveSecretaryAvatar(

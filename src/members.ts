@@ -30,6 +30,7 @@ type TakeoverTarget = { workspaceId: string; memberId: string; title: string; re
 type TakeoverDelivery = { busy(key: string): boolean; rotating?(workspaceId: string, memberId: string): boolean;
   fallbackBeforeStart?(workspaceId: string, memberId: string): Promise<boolean | void> | undefined; kick(workspaceId: string, memberId: string): void };
 interface SessionProblem { state: 'exited' | 'error'; reason?: string; warnings?: { code: string }[] }
+interface AutoRecovery { attempts: number; timer?: NodeJS.Timeout; stableTimer?: NodeJS.Timeout }
 export interface DirectFailure { messageId: string; error: string; ts: string; outcome?: DeliveryOutcome }
 const directMessageSchema = z.object({ messageId: z.string(), text: z.string(), createdAt: z.string() });
 const directQueueSchema = z.object({
@@ -53,6 +54,13 @@ const worktreesUnavailable = '暂时无法读取';
 const tuiUnsupported = 'This member Harness does not support TUI takeover.';
 const directFailureFallback = '成员未能接收该条直发消息。';
 const cancelledDirectMessage = '成员会话已停止或变更，排队中的消息已取消。';
+export const AUTO_RECOVER_DELAYS_MS = [3_000, 10_000, 30_000] as const;
+export const AUTO_RECOVER_STABLE_MS = 60_000;
+const permanentRecoveryErrors = new Set([
+  'MEMBER_DISABLED', 'MEMBER_NOT_FOUND', 'QUOTA_EXHAUSTED', 'LOGIN_REQUIRED', 'FORBIDDEN', 'NOT_FOUND', 'FAILED_PRECONDITION',
+]);
+const isNormalExitReason = (reason?: string) => reason !== undefined &&
+  (/^\s*(?:normal|completed|stopped|user-stopped)\s*$/i.test(reason) || /\(code=0,\s*signal=null\)/i.test(reason));
 function directReceiptIssue(receipt: HarnessTurnResult): DirectIssue | undefined {
   if (!receipt.accepted) return { reason: safeFailureReason({ code: receipt.error }, directFailureFallback), outcome: 'not-sent' };
   if (receipt.complete === false || receipt.error) return { reason: deliveryInterruptedMessage, outcome: 'follow-up-failed' };
@@ -145,6 +153,7 @@ export class Members {
   private readonly membersWithQueuedMessages = new Set<string>();
   private readonly directQueueWrites = new Set<Promise<void>>();
   private readonly intentionalCloses = new Set<string>();
+  private readonly autoRecoveries = new Map<string, AutoRecovery>();
   private readonly lifecycle = new Map<string, { queue: SerialQueue; pending: number }>();
   private readonly starting = new Map<string, number>();
   private readonly bindingChanges = new Map<string, 'changing' | 'retry'>();
@@ -158,7 +167,8 @@ export class Members {
     private readonly liveTurns?: LiveTurnTracker, private readonly quota?: GatewayQuota,
     private readonly onDirectFailure?: (failure: DirectFailure & { workspaceId: string; memberId: string }) => void,
     private readonly takeoverDelivery?: TakeoverDelivery, private readonly logger: Pick<PluginLogger, 'warn'> = console,
-    private readonly dataDir = join(store.home, 'data', pluginId)) {
+    private readonly dataDir = join(store.home, 'data', pluginId),
+    private readonly autoRecover?: { delaysMs?: readonly number[]; stableMs?: number }) {
     this.workspaceServices = new WorkspaceServices(host, logger);
     const remote = remoteTui(host);
     const target = (key: string) => this.takeoverTargets.get(key)!;
@@ -459,6 +469,8 @@ export class Members {
     if (closed) {
       this.sessions.delete(key);
       if (!intentional) this.problems.set(key, { state: 'exited', reason: event.reason });
+      if (intentional || isNormalExitReason(event.reason)) this.cancelAutoRecovery(key);
+      else this.scheduleAutoRecovery(workspaceId, memberId);
     } else if (current && event.type === 'turn-started') {
       current.status = { ...current.status, state: 'running', reason: undefined };
       if (!hard) this.problems.delete(key);
@@ -593,6 +605,73 @@ export class Members {
     finally { if (--lane.pending === 0) this.lifecycle.delete(key); }
   }
 
+  private cancelAutoRecovery(key: string) {
+    const state = this.autoRecoveries.get(key);
+    if (!state) return;
+    clearTimeout(state.timer);
+    clearTimeout(state.stableTimer);
+    this.autoRecoveries.delete(key);
+  }
+
+  private scheduleAutoRecovery(workspaceId: string, memberId: string) {
+    if (this.disposed) return;
+    const key = this.key(workspaceId, memberId);
+    const state: AutoRecovery = this.autoRecoveries.get(key) ?? { attempts: 0 };
+    if (state.timer) return;
+    clearTimeout(state.stableTimer);
+    state.stableTimer = undefined;
+    const delays = this.autoRecover?.delaysMs ?? AUTO_RECOVER_DELAYS_MS;
+    if (state.attempts >= delays.length) {
+      this.logger.warn('Member automatic recovery attempts exhausted.', { workspaceId, memberId, attempts: state.attempts });
+      return;
+    }
+    state.timer = setTimeout(() => {
+      void this.change(key, () => this.runAutoRecovery(workspaceId, memberId, key, state)).then(recovered => {
+        if (recovered) this.takeoverDelivery?.kick(workspaceId, memberId);
+      }).catch(error => this.logger.warn('Member automatic recovery failed.', { workspaceId, memberId, reason: problemReason(error) }));
+    }, delays[state.attempts++]).unref();
+    this.autoRecoveries.set(key, state);
+  }
+
+  private canAutoRecover(workspaceId: string, memberId: string, key: string, state: AutoRecovery) {
+    return !this.disposed && this.autoRecoveries.get(key) === state &&
+      !this.store.isDeleting(workspaceId) && !this.store.isArchiving(workspaceId) &&
+      !this.tui.isInTui(key) && !this.bindingChanges.has(key) && !this.takeoverDelivery?.rotating?.(workspaceId, memberId) &&
+      this.problems.get(key)?.state === 'exited';
+  }
+
+  private async runAutoRecovery(workspaceId: string, memberId: string, key: string, state: AutoRecovery) {
+    if (this.autoRecoveries.get(key) !== state) return;
+    state.timer = undefined;
+    if (!this.canAutoRecover(workspaceId, memberId, key, state)) {
+      this.cancelAutoRecovery(key);
+      return;
+    }
+    let opened: Opened;
+    try {
+      opened = await this.ensureStarted(workspaceId, memberId, key, state);
+    } catch (error) {
+      if (this.autoRecoveries.get(key) !== state) return;
+      if (permanentRecoveryErrors.has(problemCode(error) ?? '') ||
+          (isVortexError(error) && permanentRecoveryErrors.has(error.code))) {
+        this.cancelAutoRecovery(key);
+      } else {
+        this.problems.set(key, { state: 'exited', reason: problemReason(error) });
+        this.scheduleAutoRecovery(workspaceId, memberId);
+        this.store.changed(workspaceId);
+      }
+      return;
+    }
+    if (this.autoRecoveries.get(key) !== state || state.timer || this.problems.has(key)) return;
+    state.stableTimer = setTimeout(() => {
+      state.stableTimer = undefined;
+      const current = this.sessions.get(key);
+      if (this.autoRecoveries.get(key) === state && current?.id === opened.id &&
+          isOnline(current.status.state) && !this.problems.has(key)) this.autoRecoveries.delete(key);
+    }, this.autoRecover?.stableMs ?? AUTO_RECOVER_STABLE_MS).unref();
+    return true;
+  }
+
   private async currentRecord(root: string, memberId: string) {
     const index = await readSessionIndex(root, memberId);
     return index?.records.find(record => record.id === index.current);
@@ -635,8 +714,10 @@ export class Members {
         return { ...known, ...live };
       }
       this.forgetSession(key);
-      if (!this.intentionalCloses.has(known.id) && !this.closedSessions.has(known.id) && !this.problems.has(key)) {
+      if (!this.intentionalCloses.has(known.id) && !this.closedSessions.has(known.id) &&
+          this.problems.get(key)?.state !== 'exited') {
         this.problems.set(key, { state: 'exited', reason: '会话意外退出' });
+        this.scheduleAutoRecovery(workspaceId, memberId);
       }
     }
     if (!sessions.length) return;
@@ -652,6 +733,7 @@ export class Members {
   }
   async start(p: Document, { announceColdStart = false } = {}): Promise<Opened> {
     const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.key(workspaceId, memberId);
+    this.cancelAutoRecovery(key);
     const finish = announceColdStart ? this.beginStarting(workspaceId, memberId) : undefined;
     try {
       if (this.bindingChanges.get(key) === 'retry') await this.rebind(workspaceId, memberId, { startIfStopped: true });
@@ -664,23 +746,29 @@ export class Members {
     }
   }
 
-  private async ensureStarted(workspaceId: string, memberId: string, key: string) {
+  private async ensureStarted(workspaceId: string, memberId: string, key: string, recovery?: AutoRecovery) {
     if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
     if (this.tui.isInTui(key)) throw busy('Member is in TUI takeover.');
     this.store.requireGroupAvailable(workspaceId);
     const project = await this.store.project(workspaceId), member = requireEnabledMember(project.group, memberId);
     if (project.workspaceArchived) throw failedPrecondition('请先恢复已归档的工作区。');
+    if (recovery && ((project.group.lifecycle ?? 'active') !== 'active' || member.fallbackRun?.stopped))
+      throw failedPrecondition('Member is no longer eligible for automatic recovery.');
     if (member.fallbackRun?.stopped) await this.clearQuotaStop(workspaceId, memberId);
     const existing = await this.find(workspaceId, memberId, undefined, project.root);
+    if (recovery && !this.canAutoRecover(workspaceId, memberId, key, recovery))
+      throw failedPrecondition('Member is no longer eligible for automatic recovery.');
     if (existing) {
       if (existing.status.state === 'exited' || existing.status.state === 'error') {
         await this.closeSession(existing.id);
         this.forgetSession(key);
       } else {
+        if (recovery) this.cancelAutoRecovery(key);
         this.problems.delete(key);
         return existing;
       }
     }
+    if (!recovery) this.cancelAutoRecovery(key);
     const finish = this.beginStarting(workspaceId, memberId);
     try { return await this.open(project, member); }
     finally { finish(); }
@@ -1182,6 +1270,7 @@ export class Members {
       let verifiedOldSession = false;
       try {
         const running = await this.find(workspaceId, memberId, undefined, project.root);
+        this.cancelAutoRecovery(key);
         const takeover = this.isInTui(workspaceId, memberId);
         if (retry && (takeover || this.takeoverDelivery?.busy(key) ||
           (running && (isRunning(running.status.state) || running.status.state === 'unknown')))) {
@@ -1283,6 +1372,7 @@ export class Members {
       if (automatic && (!running || (expectedSessionId !== undefined && running.id !== expectedSessionId)
         || !sessionRotationSettings(project.group).enabled))
         throw failedPrecondition('Member is no longer eligible for session rotation.');
+      this.cancelAutoRecovery(key);
       const predecessorRecordId = rotate ? (automatic ? running?.recordId : record?.id) : undefined;
       const previous = predecessorRecordId ? `\n（前任会话记录 recordId=${predecessorRecordId}，可用 read_member_context 回看）` : '';
       const handoffText = handoffNote && `[换代交接] ${handoffNote}${previous}`;
@@ -1346,6 +1436,7 @@ export class Members {
         if (mappedKey === key) this.markIntentionalClose(sid);
       }
       this.forgetSession(key);
+      this.cancelAutoRecovery(key);
       this.bindingChanges.delete(key);
       this.problems.delete(key);
       this.directFailures.delete(key);
@@ -1417,6 +1508,7 @@ export class Members {
       if (liveRecordId && record?.id !== liveRecordId)
         record = (await this.ownedRecords(project.root, memberId)).records.find(row => row.id === liveRecordId);
       if (!record?.nativeSessionId) throw failedPrecondition('The member has no native session to take over.');
+      this.cancelAutoRecovery(key);
       this.takeoverTargets.set(key, { workspaceId, memberId, title: memberDisplayName(member, resolveMemberIdentityName(member, catalog.resources)), record, live, capabilities });
       return this.tui.enterTui(key, { interruptIfRunning });
     });
@@ -1431,6 +1523,7 @@ export class Members {
   }
   async dispose() {
     this.disposed = true;
+    for (const key of this.autoRecoveries.keys()) this.cancelAutoRecovery(key);
     this.directTurns.clear();
     for (const key of this.cancelHandoffs.keys()) this.cancelMemberHandoff(key);
     await Promise.allSettled(this.directQueueWrites);

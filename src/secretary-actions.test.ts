@@ -107,6 +107,36 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   assert.deepEqual(Object.keys((await invoke<{ workspaceNames: Document }>('historian.knowledge.list')).result.workspaceNames), [ws.workspaceId]);
 });
 
+test('patrol and idle checks can manage members within their approved group', { timeout: 5000 }, async t => {
+  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' }, beryl: {} });
+  const recordId = (await f.start('aster')).session.recordId!;
+  await f.bind('aster', 'main');
+  await f.workspace('other', { secretaryId: 'beryl' });
+  assert.equal((await f.state('aster')).isChief, true);
+  let patrol = true, idle = false;
+  t.mock.getter(SecretarySlot.prototype, 'runningPatrol', () => patrol);
+  t.mock.getter(SecretarySlot.prototype, 'runningEscalation', () => idle
+    ? { workspaceId: 'main', groupName: 'Project', escalatedId: 'cycle', escalateMinutes: 1 } : undefined);
+  const manage = (workspaceId: string, action: 'start' | 'stop' = 'start') =>
+    f.tool<{ sessionId?: string; stopped?: boolean }>(recordId, 'manage_group_member', { workspaceId, memberId: 'lead', action });
+
+  assert.ok((await manage('main')).sessionId);
+  assert.equal((await manage('main', 'stop')).stopped, true);
+  await assert.rejects(manage('other'), { code: 'FORBIDDEN', message: 'Patrol is limited to the primary secretary.' });
+
+  patrol = false;
+  idle = true;
+  assert.ok((await manage('main')).sessionId);
+  await assert.rejects(manage('other'), { code: 'FORBIDDEN', message: 'Idle checks are scoped to the triggering group.' });
+
+  for (const [approvalMode, isPatrol] of [['manual', true], ['auto-routine', false]] as const) {
+    await f.secretary('aster', 'configure', { approvalMode });
+    patrol = isPatrol;
+    idle = !isPatrol;
+    await assert.rejects(manage('main', 'stop'), { code: 'FORBIDDEN', message: 'Autonomous group control is required.' });
+  }
+});
+
 test('market actions preview and install through secretary governance', async t => {
   const pin = { id: 'skills/notes', version: '1.2.3', commit: 'a'.repeat(40) };
   const previewId = 'b'.repeat(64);

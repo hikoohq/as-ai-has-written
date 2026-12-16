@@ -139,10 +139,9 @@ async function manageGroupMember(deps: SecretaryToolsDeps, input: SecretaryToolI
   const { workspaceId, memberId, action } = input;
   const { store, delivery } = deps.chat;
   const { config, isChief } = await deps.requireToolSession(recordId);
-  requireForegroundAction(inBackground(deps));
   if (resolveApprovalMode(config) !== 'auto-all') throw forbidden('Autonomous group control is required.');
   assertIdleScope(deps.runningEscalation()?.workspaceId, workspaceId);
-  const { group } = assertManagedGroup(config.id, await store.project(workspaceId), isChief, 'manage_group_member');
+  const { group } = assertManagedGroup(config.id, await store.project(workspaceId), isChief, 'manage_group_member', deps.runningPatrol());
   const member = group.members.find(member => member.id === memberId);
   if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
   const target = { workspaceId, memberId };

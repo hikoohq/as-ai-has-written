@@ -7,6 +7,7 @@ import { asAiHasWrittenPlugin, createAsAiHasWrittenPlugin } from './plugin.js';
 import { Secretary, type SecretaryApproval, type SecretarySummary } from './secretary.js';
 import { ACTION_REGISTRY, executeSecretaryAction } from './secretary-actions.js';
 import { SecretarySlot } from './secretary-session.js';
+import { IdleWatcher } from './idle-watch.js';
 import { GroupStore } from './store.js';
 import { fixtureHost, secretaryFixture, secretaryGroup } from '../testing/groups.js';
 
@@ -107,7 +108,7 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   assert.deepEqual(Object.keys((await invoke<{ workspaceNames: Document }>('historian.knowledge.list')).result.workspaceNames), [ws.workspaceId]);
 });
 
-test('patrol and idle checks can manage members within their approved group', { timeout: 5000 }, async t => {
+test('patrol and idle checks manage only eligible members within their approved group', { timeout: 8000 }, async t => {
   const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' }, beryl: {} });
   const recordId = (await f.start('aster')).session.recordId!;
   await f.bind('aster', 'main');
@@ -117,15 +118,55 @@ test('patrol and idle checks can manage members within their approved group', { 
   t.mock.getter(SecretarySlot.prototype, 'runningPatrol', () => patrol);
   t.mock.getter(SecretarySlot.prototype, 'runningEscalation', () => idle
     ? { workspaceId: 'main', groupName: 'Project', escalatedId: 'cycle', escalateMinutes: 1 } : undefined);
+  const helper = { ...secretaryGroup.members[0], id: 'helper', name: 'Helper' };
+  const updateHelper = (disabled: boolean) => f.rpc('groups.update', { workspaceId: 'main',
+    group: { ...secretaryGroup, secretaryId: 'aster', members: [...secretaryGroup.members, { ...helper, disabled }] } });
+  await updateHelper(false);
+  const target = { workspaceId: 'main', memberId: helper.id };
   const manage = (workspaceId: string, action: 'start' | 'stop' = 'start') =>
-    f.tool<{ sessionId?: string; stopped?: boolean }>(recordId, 'manage_group_member', { workspaceId, memberId: 'lead', action });
+    f.tool<{ sessionId?: string; stopped?: boolean }>(recordId, 'manage_group_member', { ...target, workspaceId, action });
+  const notify = t.mock.method(IdleWatcher.prototype, 'notifyActivity');
+  const effects = () => [notify.mock.callCount(), f.called('sessions.openMember').length, f.called('harness.closeSession').length];
+  const refused = async (action: 'start' | 'stop' = 'start') => {
+    const before = effects();
+    await assert.rejects(manage('main', action), {
+      code: 'FORBIDDEN', message: 'Background group control requires an enabled member with an unexpected exit or queued delivery in an active group.',
+    });
+    assert.deepEqual(effects(), before);
+  };
+  const start = async () => (await f.rpc<{ id: string }>('members.start', target)).id;
+  const exit = (id: string, reason: string) => {
+    assert.equal(f.live.delete(id), true);
+    f.emit(id, { type: 'session-closed', reason });
+  };
 
-  assert.ok((await manage('main')).sessionId);
-  assert.equal((await manage('main', 'stop')).stopped, true);
+  const healthy = await start();
+  await refused('stop');
+  exit(healthy, 'Claude Code process exited (code=0, signal=null)');
+  await refused();
+  await start();
+  await f.rpc('members.stop', target);
+  await refused();
+  await updateHelper(true);
+  await refused();
+  await updateHelper(false);
+  exit(await start(), 'Adapter process exited.');
+  const recovered = (await manage('main')).sessionId;
+  assert.ok(recovered);
   await assert.rejects(manage('other'), { code: 'FORBIDDEN', message: 'Patrol is limited to the primary secretary.' });
 
   patrol = false;
   idle = true;
+  exit(recovered, 'Adapter process exited.');
+  assert.equal((await manage('main', 'stop')).stopped, true);
+  await f.rpc('chat.send', { workspaceId: 'main', text: 'Queued for helper', mentions: [helper.id] });
+  const context = await f.tool<{ members: { memberId: string; state: string; queued: number }[] }>(
+    recordId, 'read_group_context', { workspaceId: 'main' });
+  const waiting = context.members.find(member => member.memberId === helper.id);
+  assert.deepEqual([waiting?.state, waiting?.queued], ['stopped', 1]);
+  await f.rpc('groups.setLifecycle', { workspaceId: 'main', lifecycle: 'paused' });
+  await refused();
+  await f.rpc('groups.setLifecycle', { workspaceId: 'main', lifecycle: 'active' });
   assert.ok((await manage('main')).sessionId);
   await assert.rejects(manage('other'), { code: 'FORBIDDEN', message: 'Idle checks are scoped to the triggering group.' });
 

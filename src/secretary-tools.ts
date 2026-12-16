@@ -141,9 +141,19 @@ async function manageGroupMember(deps: SecretaryToolsDeps, input: SecretaryToolI
   const { config, isChief } = await deps.requireToolSession(recordId);
   if (resolveApprovalMode(config) !== 'auto-all') throw forbidden('Autonomous group control is required.');
   assertIdleScope(deps.runningEscalation()?.workspaceId, workspaceId);
-  const { group } = assertManagedGroup(config.id, await store.project(workspaceId), isChief, 'manage_group_member', deps.runningPatrol());
+  const patrol = deps.runningPatrol(), background = inBackground(deps);
+  const project = assertManagedGroup(config.id, await store.project(workspaceId), isChief, 'manage_group_member', patrol);
+  const snapshot = background
+    ? assertManagedGroup(config.id, await store.snapshot(workspaceId), isChief, 'manage_group_member', patrol)
+    : undefined;
+  const { group } = snapshot ?? project;
   const member = group.members.find(member => member.id === memberId);
   if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+  if (snapshot && (snapshot.workspaceArchived || (group.lifecycle ?? 'active') !== 'active' || member.disabled === true ||
+      (!pendingBatch(snapshot.events, memberId, snapshot.cursors[memberId] ?? 0).pending.length &&
+        !await delivery.members.hasUnexpectedExit(workspaceId, memberId, snapshot.root)))) {
+    throw forbidden('Background group control requires an enabled member with an unexpected exit or queued delivery in an active group.');
+  }
   const target = { workspaceId, memberId };
   let result;
   if (action === 'start') {

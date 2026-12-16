@@ -1079,7 +1079,10 @@ export const createAsAiHasWrittenPlugin = (
           failed.push({ memberId, memberName, message: safeFailureReason(error, '停用未能完成') });
         };
         try {
-          for (const memberId of await members.liveMemberIds(workspaceId, group, onFailure)) {
+          await members.cancelWorkspaceAutoRecoveries(workspaceId);
+          const live = await members.liveMemberIds(workspaceId, group, onFailure)
+            .finally(() => members.cancelWorkspaceAutoRecoveries(workspaceId));
+          for (const memberId of live) {
             try {
               if ((await delivery.stop({ workspaceId, memberId })).stopped) stopped.push(memberId);
             } catch (error) {

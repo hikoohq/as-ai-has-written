@@ -3,7 +3,7 @@ import { rm } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { busy, failedPrecondition, forbidden, HARNESS_STEER_REASONS, HOST_MCP_BY_SCOPE, invalidArgument, isValidQuotaBucket, isVortexError, notFound, notSupported, supportsTuiLaunch, supportsTuiResume, VortexError, type HarnessCapabilities, type HarnessOpenDesktopResult, type HarnessRecoverResult, type HarnessRecoveryAction, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessSteerResult, type HarnessTargetKind, type HarnessTurnEvent, type HarnessTurnResult, type PluginHostBridge, type PluginLogger, type QuotaScopeRef, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
+import { busy, failedPrecondition, forbidden, HARNESS_STEER_REASONS, HOST_MCP_BY_SCOPE, invalidArgument, isValidQuotaBucket, isVortexError, notFound, notSupported, supportsTuiLaunch, supportsTuiResume, unavailable, VortexError, type HarnessCapabilities, type HarnessOpenDesktopResult, type HarnessRecoverResult, type HarnessRecoveryAction, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessSteerResult, type HarnessTargetKind, type HarnessTurnEvent, type HarnessTurnResult, type PluginHostBridge, type PluginLogger, type QuotaScopeRef, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { parseSessionRoute, readCatalog, readResource, readSessionIndex, resolveIdentity, resolveSessionRoute, sameSessionRoute, type Catalog, type Document, type Group, type GroupMember, type Harness, type Identity, type SessionRecord } from '@hikoo-core/ai-scroll-spec';
 import { readJsonValidated, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { GroupStore, id, requireLeadFullControl, sessionRotationSettings, type Project, type ProjectGroup, type ProjectGroupMember } from './store.js';
@@ -31,6 +31,7 @@ type TakeoverDelivery = { busy(key: string): boolean; rotating?(workspaceId: str
   fallbackBeforeStart?(workspaceId: string, memberId: string): Promise<boolean | void> | undefined; kick(workspaceId: string, memberId: string): void };
 interface SessionProblem { state: 'exited' | 'error'; reason?: string; warnings?: { code: string }[] }
 interface AutoRecovery { attempts: number; timer?: NodeJS.Timeout; stableTimer?: NodeJS.Timeout }
+interface EarlySessionClose { intentional: boolean; normal: boolean; reason?: string }
 export interface DirectFailure { messageId: string; error: string; ts: string; outcome?: DeliveryOutcome }
 const directMessageSchema = z.object({ messageId: z.string(), text: z.string(), createdAt: z.string() });
 const directQueueSchema = z.object({
@@ -54,13 +55,10 @@ const worktreesUnavailable = '暂时无法读取';
 const tuiUnsupported = 'This member Harness does not support TUI takeover.';
 const directFailureFallback = '成员未能接收该条直发消息。';
 const cancelledDirectMessage = '成员会话已停止或变更，排队中的消息已取消。';
-export const AUTO_RECOVER_DELAYS_MS = [3_000, 10_000, 30_000] as const;
-export const AUTO_RECOVER_STABLE_MS = 60_000;
-const permanentRecoveryErrors = new Set([
-  'MEMBER_DISABLED', 'MEMBER_NOT_FOUND', 'QUOTA_EXHAUSTED', 'LOGIN_REQUIRED', 'FORBIDDEN', 'NOT_FOUND', 'FAILED_PRECONDITION',
-]);
-const isNormalExitReason = (reason?: string) => reason !== undefined &&
-  (/^\s*(?:normal|completed|stopped|user-stopped)\s*$/i.test(reason) || /\(code=0,\s*signal=null\)/i.test(reason));
+const AUTO_RECOVER_DELAYS_MS = [3_000, 10_000, 30_000] as const;
+const AUTO_RECOVER_STABLE_MS = 60_000;
+const permanentRecoveryErrors = new Set(['FORBIDDEN', 'NOT_FOUND', 'FAILED_PRECONDITION']);
+const isNormalExitReason = (reason?: string) => reason !== undefined && /\(code=0,\s*signal=null\)/i.test(reason);
 function directReceiptIssue(receipt: HarnessTurnResult): DirectIssue | undefined {
   if (!receipt.accepted) return { reason: safeFailureReason({ code: receipt.error }, directFailureFallback), outcome: 'not-sent' };
   if (receipt.complete === false || receipt.error) return { reason: deliveryInterruptedMessage, outcome: 'follow-up-failed' };
@@ -143,7 +141,7 @@ export class Members {
   private readonly memberMetrics = new Map<string, HarnessSessionMetrics>();
   private readonly sessionVersions = new Map<string, number>();
   private readonly sessionOwners = new Map<string, string>();
-  private readonly closedSessions = new Set<string>();
+  private readonly closedSessions = new Map<string, EarlySessionClose | undefined>();
   private readonly nonMemberSessions = new Set<string>();
   private readonly problems = new Map<string, SessionProblem>();
   private readonly deliveryErrors = new Map<string, { sessionId: string; reason: string; hard: boolean; recoverableOnMcp?: boolean; attemptId?: string }>();
@@ -154,6 +152,7 @@ export class Members {
   private readonly directQueueWrites = new Set<Promise<void>>();
   private readonly intentionalCloses = new Set<string>();
   private readonly autoRecoveries = new Map<string, AutoRecovery>();
+  private readonly autoRecoveryRuns = new Map<string, Promise<void>>();
   private readonly lifecycle = new Map<string, { queue: SerialQueue; pending: number }>();
   private readonly starting = new Map<string, number>();
   private readonly bindingChanges = new Map<string, 'changing' | 'retry'>();
@@ -167,8 +166,7 @@ export class Members {
     private readonly liveTurns?: LiveTurnTracker, private readonly quota?: GatewayQuota,
     private readonly onDirectFailure?: (failure: DirectFailure & { workspaceId: string; memberId: string }) => void,
     private readonly takeoverDelivery?: TakeoverDelivery, private readonly logger: Pick<PluginLogger, 'warn'> = console,
-    private readonly dataDir = join(store.home, 'data', pluginId),
-    private readonly autoRecover?: { delaysMs?: readonly number[]; stableMs?: number }) {
+    private readonly dataDir = join(store.home, 'data', pluginId)) {
     this.workspaceServices = new WorkspaceServices(host, logger);
     const remote = remoteTui(host);
     const target = (key: string) => this.takeoverTargets.get(key)!;
@@ -200,8 +198,11 @@ export class Members {
         requireEnabledMember(group, memberId);
         if (mode === 'attach' && await remote.canAttach(live?.id)) return;
         if (mode === 'attach' && live) await this.closeSession(live.id);
-        try { this.remember(workspaceId, memberId, await this.resume(workspaceId, memberId, record)); }
-        catch (error) { this.recordError(workspaceId, memberId, error); throw error; }
+        const resumed = await this.resume(workspaceId, memberId, record).catch(error => {
+          this.recordError(workspaceId, memberId, error);
+          throw error;
+        });
+        this.remember(workspaceId, memberId, resumed);
       },
       changed,
       drainQueue: (key, stopped) => {
@@ -297,11 +298,11 @@ export class Members {
     this.bumpVersion(key);
   }
 
-  private rememberClosed(sessionId: string) {
+  private rememberClosed(sessionId: string, earlyClose?: EarlySessionClose) {
     this.nonMemberSessions.delete(sessionId);
-    this.closedSessions.add(sessionId);
+    if (!this.closedSessions.has(sessionId)) this.closedSessions.set(sessionId, earlyClose);
     if (this.closedSessions.size > 512) {
-      const oldest = this.closedSessions.values().next().value;
+      const oldest = this.closedSessions.keys().next().value;
       if (oldest) this.closedSessions.delete(oldest);
     }
   }
@@ -426,10 +427,12 @@ export class Members {
     const closed = event.type === 'session-closed';
     if (closed) this.liveTurns?.excludeGroupTurn(sessionId);
     else if (event.type === 'turn-failed' || event.type === 'turn-cancelled') this.liveTurns?.excludeGroupTurn(sessionId, event.messageId);
-    if (closed) this.rememberClosed(sessionId);
     const intentional = closed && this.intentionalCloses.delete(sessionId);
     const key = this.sessionOwners.get(sessionId);
-    if (closed) this.sessionOwners.delete(sessionId);
+    if (closed) {
+      this.rememberClosed(sessionId, key ? undefined : { intentional, normal: isNormalExitReason(event.reason), reason: event.reason });
+      this.sessionOwners.delete(sessionId);
+    }
     if (!key) return;
     const current = this.sessions.get(key);
     if (current && current.id !== sessionId) return;
@@ -505,7 +508,7 @@ export class Members {
           }
           const [match] = matches;
           if (!match || !unaccounted.delete(match.id) || this.sessions.has(key) || this.closedSessions.has(match.id) ||
-            this.versionChanged(key, versionSnapshot)) continue;
+            this.versionChanged(key, versionSnapshot) || this.isOpeningAutoRecovery(key)) continue;
           this.trackSession(key, { ...match, recordId: record.id, ...recordQuotaBinding(record), warnings: [] });
         } catch { /* An unreadable index does not stop the remaining member lookups. */ }
       }
@@ -613,6 +616,14 @@ export class Members {
     this.autoRecoveries.delete(key);
   }
 
+  async cancelWorkspaceAutoRecoveries(workspaceId: string) {
+    const prefix = workspaceId + '/';
+    for (const key of this.autoRecoveries.keys()) {
+      if (key.startsWith(prefix)) this.cancelAutoRecovery(key);
+    }
+    await Promise.allSettled([...this.autoRecoveryRuns].filter(([key]) => key.startsWith(prefix)).map(([, run]) => run));
+  }
+
   private scheduleAutoRecovery(workspaceId: string, memberId: string) {
     if (this.disposed) return;
     const key = this.key(workspaceId, memberId);
@@ -620,17 +631,22 @@ export class Members {
     if (state.timer) return;
     clearTimeout(state.stableTimer);
     state.stableTimer = undefined;
-    const delays = this.autoRecover?.delaysMs ?? AUTO_RECOVER_DELAYS_MS;
-    if (state.attempts >= delays.length) {
+    if (state.attempts >= AUTO_RECOVER_DELAYS_MS.length) {
       this.logger.warn('Member automatic recovery attempts exhausted.', { workspaceId, memberId, attempts: state.attempts });
       return;
     }
     state.timer = setTimeout(() => {
-      void this.change(key, () => this.runAutoRecovery(workspaceId, memberId, key, state)).then(recovered => {
-        if (recovered) this.takeoverDelivery?.kick(workspaceId, memberId);
-      }).catch(error => this.logger.warn('Member automatic recovery failed.', { workspaceId, memberId, reason: problemReason(error) }));
-    }, delays[state.attempts++]).unref();
+      const run = this.change(key, () => this.runAutoRecovery(workspaceId, memberId, key, state)).then(recovered => {
+        if (recovered && this.autoRecoveries.get(key) === state) this.takeoverDelivery?.kick(workspaceId, memberId);
+      }).catch(error => this.logger.warn('Member automatic recovery failed.', { workspaceId, memberId, reason: problemReason(error) }))
+        .finally(() => { if (this.autoRecoveryRuns.get(key) === run) this.autoRecoveryRuns.delete(key); });
+      this.autoRecoveryRuns.set(key, run);
+    }, AUTO_RECOVER_DELAYS_MS[state.attempts++]).unref();
     this.autoRecoveries.set(key, state);
+  }
+
+  private isOpeningAutoRecovery(key: string) {
+    return this.autoRecoveryRuns.has(key) && this.starting.has(key);
   }
 
   private canAutoRecover(workspaceId: string, memberId: string, key: string, state: AutoRecovery) {
@@ -638,6 +654,16 @@ export class Members {
       !this.store.isDeleting(workspaceId) && !this.store.isArchiving(workspaceId) &&
       !this.tui.isInTui(key) && !this.bindingChanges.has(key) && !this.takeoverDelivery?.rotating?.(workspaceId, memberId) &&
       this.problems.get(key)?.state === 'exited';
+  }
+
+  private requireAutoRecoveryTarget(workspaceId: string, memberId: string, project: Project | undefined, state: AutoRecovery) {
+    const member = project?.group.members.find(row => row.id === memberId);
+    if (!project || project.workspaceArchived || (project.group.lifecycle ?? 'active') !== 'active' ||
+        !member || member.disabled === true || member.fallbackRun?.stopped ||
+        !this.canAutoRecover(workspaceId, memberId, this.key(workspaceId, memberId), state)) {
+      throw failedPrecondition('Member is no longer eligible for automatic recovery.');
+    }
+    return { project, member };
   }
 
   private async runAutoRecovery(workspaceId: string, memberId: string, key: string, state: AutoRecovery) {
@@ -652,8 +678,7 @@ export class Members {
       opened = await this.ensureStarted(workspaceId, memberId, key, state);
     } catch (error) {
       if (this.autoRecoveries.get(key) !== state) return;
-      if (permanentRecoveryErrors.has(problemCode(error) ?? '') ||
-          (isVortexError(error) && permanentRecoveryErrors.has(error.code))) {
+      if (isVortexError(error) && permanentRecoveryErrors.has(error.code)) {
         this.cancelAutoRecovery(key);
       } else {
         this.problems.set(key, { state: 'exited', reason: problemReason(error) });
@@ -668,7 +693,7 @@ export class Members {
       const current = this.sessions.get(key);
       if (this.autoRecoveries.get(key) === state && current?.id === opened.id &&
           isOnline(current.status.state) && !this.problems.has(key)) this.autoRecoveries.delete(key);
-    }, this.autoRecover?.stableMs ?? AUTO_RECOVER_STABLE_MS).unref();
+    }, AUTO_RECOVER_STABLE_MS).unref();
     return true;
   }
 
@@ -727,7 +752,7 @@ export class Members {
     if (!record) return;
     const matches = sessions.filter(s => !this.closedSessions.has(s.id) && s.targetId === record.targetId && s.nativeSessionId === record.nativeSessionId);
     if (matches.length > 1) throw failedPrecondition('Multiple sessions match this member record.');
-    if (!matches.length) return;
+    if (!matches.length || this.isOpeningAutoRecovery(key)) return;
     const opened = { ...matches[0], recordId: record.id, ...recordQuotaBinding(record), warnings: [] };
     this.trackSession(key, opened); return opened;
   }
@@ -752,12 +777,12 @@ export class Members {
     this.store.requireGroupAvailable(workspaceId);
     const project = await this.store.project(workspaceId), member = requireEnabledMember(project.group, memberId);
     if (project.workspaceArchived) throw failedPrecondition('请先恢复已归档的工作区。');
-    if (recovery && ((project.group.lifecycle ?? 'active') !== 'active' || member.fallbackRun?.stopped))
-      throw failedPrecondition('Member is no longer eligible for automatic recovery.');
+    if (recovery) this.requireAutoRecoveryTarget(workspaceId, memberId, project, recovery);
     if (member.fallbackRun?.stopped) await this.clearQuotaStop(workspaceId, memberId);
     const existing = await this.find(workspaceId, memberId, undefined, project.root);
-    if (recovery && !this.canAutoRecover(workspaceId, memberId, key, recovery))
-      throw failedPrecondition('Member is no longer eligible for automatic recovery.');
+    const current = recovery
+      ? this.requireAutoRecoveryTarget(workspaceId, memberId, await this.store.workspaceGroup(workspaceId), recovery)
+      : { project, member };
     if (existing) {
       if (existing.status.state === 'exited' || existing.status.state === 'error') {
         await this.closeSession(existing.id);
@@ -770,7 +795,7 @@ export class Members {
     }
     if (!recovery) this.cancelAutoRecovery(key);
     const finish = this.beginStarting(workspaceId, memberId);
-    try { return await this.open(project, member); }
+    try { return await this.open(current.project, current.member, false, undefined, { recovery }); }
     finally { finish(); }
   }
 
@@ -1030,13 +1055,40 @@ export class Members {
     return this.directFailures.get(this.key(workspaceId, memberId))?.slice() ?? [];
   }
 
-  private remember(workspaceId: string, memberId: string, opened: Opened) {
+  private remember(workspaceId: string, memberId: string, opened: Opened, recovery?: AutoRecovery) {
     const key = this.key(workspaceId, memberId);
+    if (this.closedSessions.has(opened.id)) {
+      const closed = this.closedSessions.get(opened.id);
+      this.closedSessions.set(opened.id, undefined);
+      const message = closed?.reason || 'Member session closed before it could be registered.';
+      if (closed && !closed.intentional && !closed.normal) {
+        this.problems.set(key, { state: 'exited', reason: closed.reason });
+        if (!recovery) this.scheduleAutoRecovery(workspaceId, memberId);
+        this.bumpVersion(key);
+        this.store.changed(workspaceId);
+        throw unavailable(message);
+      }
+      this.cancelAutoRecovery(key);
+      if (!this.sessions.has(key)) this.problems.delete(key);
+      throw failedPrecondition(message);
+    }
     this.problems.delete(key);
     this.trackSession(key, opened);
     this.reconcileGroupActivity(workspaceId);
     this.store.changed(workspaceId);
     return opened;
+  }
+
+  private async rememberStarted(workspaceId: string, memberId: string, opened: Opened, recovery?: AutoRecovery) {
+    if (recovery) {
+      try {
+        this.requireAutoRecoveryTarget(workspaceId, memberId, await this.store.workspaceGroup(workspaceId), recovery);
+      } catch (error) {
+        await this.closeSession(opened.id).catch(() => undefined);
+        throw error;
+      }
+    }
+    return this.remember(workspaceId, memberId, opened, recovery);
   }
 
   private recordError(workspaceId: string, memberId: string, error: unknown) {
@@ -1060,9 +1112,7 @@ export class Members {
   private async resumeForStart(project: Project, memberId: string, record: SessionRecord) {
     const { workspaceId } = project;
     try {
-      const opened = await this.resume(workspaceId, memberId, record);
-      this.autoStartWorkspaceServices(project);
-      return opened;
+      return await this.resume(workspaceId, memberId, record);
     } catch (error) {
       const code = isVortexError(error) && problemCode(error);
       if (!code || !unrecoverableResumeCodes.has(code)) throw error;
@@ -1099,18 +1149,24 @@ export class Members {
   }
 
   private async open(project: Project, member: GroupMember, newSession = false, catalog?: Catalog,
-    { handoff, includeRecentContext, predecessorRecordId }: {
+    { handoff, includeRecentContext, predecessorRecordId, recovery }: {
       handoff?: { previous: Pick<Opened, 'id' | 'recordId'>; prompt: string; requireCurrent(): void };
       includeRecentContext?: boolean; predecessorRecordId?: string;
+      recovery?: AutoRecovery;
     } = {}) {
     const { workspaceId, group, root } = project, memberId = member.id;
+    let opened: Opened | undefined;
     try {
       const existing = await this.currentRecord(root, memberId);
       const ownedExisting = existing && binding(existing)?.ownerPluginId === this.pluginId ? existing : undefined;
       catalog ??= await readCatalog(this.store.home);
       if (!newSession && ownedExisting && this.canResumeRecord(ownedExisting, project, member, catalog)) {
-        const resumed = await this.resumeForStart(project, memberId, ownedExisting);
-        if (resumed) return this.remember(workspaceId, memberId, resumed);
+        opened = await this.resumeForStart(project, memberId, ownedExisting);
+        if (opened) {
+          const remembered = await this.rememberStarted(workspaceId, memberId, opened, recovery);
+          this.autoStartWorkspaceServices(project);
+          return remembered;
+        }
       }
       if (!handoff) this.memberMetrics.delete(this.key(workspaceId, memberId));
       const identity = catalog.resources.find((r): r is Identity => r.kind === 'identity' && r.id === member.identity);
@@ -1138,7 +1194,7 @@ export class Members {
         await this.cancelDirectQueue(workspaceId, memberId);
         handoff?.requireCurrent();
       }
-      const opened = await this.call<Opened>('sessions.openMember', {
+      opened = await this.call<Opened>('sessions.openMember', {
         workspaceId, memberId, extra: { systemPrompt, title },
         hostMcp: [{ name: HOST_MCP_BY_SCOPE.member }],
         ...(handoff && { handoff: { previousRecordId: handoff.previous.recordId, prompt: handoff.prompt } }),
@@ -1155,12 +1211,12 @@ export class Members {
       const scope = quotaScopeOf(memberRef(member), catalog, opened, this.quota?.bucketedTargets());
       const session = { ...opened, ...quotaBinding(opened.quotaScope ?? scope) };
       this.liveBindings.set(session, resolvedBinding(member, catalog));
-      const remembered = this.remember(workspaceId, memberId, session);
+      const remembered = await this.rememberStarted(workspaceId, memberId, session, recovery);
       if (handoff) await this.closeSession(handoff.previous.id).catch(() => undefined);
       this.autoStartWorkspaceServices(project);
       return remembered;
     } catch (error) {
-      if (!handoff) this.recordError(workspaceId, memberId, error);
+      if (!handoff && (!opened || (!recovery && !this.closedSessions.has(opened.id)))) this.recordError(workspaceId, memberId, error);
       throw error;
     }
   }
@@ -1388,10 +1444,14 @@ export class Members {
       const catalog = await readCatalog(this.store.home);
       let opened: Opened | undefined;
       if (!rotate && record && (!running || record.id === running.recordId) && this.canResumeRecord(record, project, member, catalog)) {
-        try {
-          const session = await this.resumeForStart(project, memberId, record);
-          if (session) opened = this.remember(workspaceId, memberId, session);
-        } catch (error) { this.recordError(workspaceId, memberId, error); throw error; }
+        const session = await this.resumeForStart(project, memberId, record).catch(error => {
+          this.recordError(workspaceId, memberId, error);
+          throw error;
+        });
+        if (session) {
+          opened = this.remember(workspaceId, memberId, session);
+          this.autoStartWorkspaceServices(project);
+        }
       }
       const resumed = Boolean(opened);
       if (resumed) await this.cancelDirectQueue(workspaceId, memberId);
@@ -1526,7 +1586,7 @@ export class Members {
     for (const key of this.autoRecoveries.keys()) this.cancelAutoRecovery(key);
     this.directTurns.clear();
     for (const key of this.cancelHandoffs.keys()) this.cancelMemberHandoff(key);
-    await Promise.allSettled(this.directQueueWrites);
+    await Promise.allSettled([...this.directQueueWrites, ...this.autoRecoveryRuns.values()]);
     await Promise.allSettled(this.tui.listActive().map(({ key }) => this.tui.onMemberStop(key)));
   }
   async openDesktop(p: Document) {
@@ -1549,6 +1609,11 @@ export class Members {
     return { warnings: problem?.warnings ?? [],
       status: problem ? { state: problem.state, ...(problem.reason ? { reason: problem.reason } : {}) } : { state: 'stopped' } };
   }
+  async hasUnexpectedExit(workspaceId: string, memberId: string, root: string) {
+    const { status } = await this.liveStatus(workspaceId, memberId, undefined, root);
+    return status.state === 'exited' && !isNormalExitReason(status.reason);
+  }
+
   async liveStatuses(snapshot: Project, members = snapshot.group.members, liveSessions?: SessionSummary[],
     versionSnapshot: ReadonlyMap<string, number> = this.captureVersions()) {
     const sessions = liveSessions ?? await this.listSessions();

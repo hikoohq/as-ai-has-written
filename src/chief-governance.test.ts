@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { lstat, mkdir, readFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, readlink, symlink, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
@@ -27,6 +27,7 @@ const registryFile = (f: Fixture) => join(f.dir, 'secretaries.json');
 const main = { workspaceId: 'main' };
 const chief = { secretaryId: 'chief' };
 const deputy = { secretaryId: 'deputy' };
+const marketCaller = { callerKind: 'plugin', callerId: 'hikoo.market', callerPrivileges: ['market'] } as const;
 
 function ownedChannel(secretaryId: string) {
   const account = { accountId: 'default', enabled: true, state: 'connected', label: 'Support',
@@ -38,8 +39,12 @@ function ownedChannel(secretaryId: string) {
     call(method, params) {
       if (method === 'channel.status') return { accounts: [structuredClone(account)] };
       if (method === 'channel.config.get') return structuredClone(account);
-      if (method === 'channel.account.bindSecretary') account.secretaryId = params.secretaryId as string | null;
-      else if (method === 'channel.bindings.set') account.bindings = params.bindings as ChannelBinding[];
+      if (method === 'channel.account.bindSecretary') {
+        if (account.secretaryId !== params.secretaryId) {
+          account.secretaryId = params.secretaryId as string | null;
+          account.bindings = account.bindings.map(binding => ({ ...binding, target: { kind: 'secretary' } }));
+        }
+      } else if (method === 'channel.bindings.set') account.bindings = params.bindings as ChannelBinding[];
       else if (method === 'channel.deliver') return { delivered: true };
       else assert.fail(method);
       return {};
@@ -434,14 +439,15 @@ test('T4 chief handoff validates before touching channels and keeps the session 
   const f = await secretaryFixture(t, { chief: {}, deputy: {} }, channel);
   await f.bind('chief', 'main');
   const { session } = await f.start('chief');
-  const before = await readFile(registryFile(f), 'utf8');
+  const readRegistry = async () => JSON.parse(await readFile(registryFile(f), 'utf8'));
+  const before = await readRegistry();
   const request = (handoffToSecretaryId?: string) => f.rpc('secretary.delete', { ...chief, handoffToSecretaryId });
   await assert.rejects(request(), { code: 'CONFLICT', details: { code: 'CHIEF_SECRETARY_HANDOFF_REQUIRED' } });
   await assert.rejects(request('chief'), { code: 'INVALID_ARGUMENT' });
   await assert.rejects(request('missing'), { code: 'NOT_FOUND', details: { code: 'SECRETARY_NOT_FOUND' } });
   assert.deepEqual(f.called('channel.account.bindSecretary'), []);
   assert.deepEqual(f.called('channel.bindings.set'), []);
-  assert.equal(await readFile(registryFile(f), 'utf8'), before);
+  assert.deepEqual(await readRegistry(), before);
   assert.equal((await groupAt(f)).secretaryId, 'chief');
 
   const original = channel.call;
@@ -450,7 +456,7 @@ test('T4 chief handoff validates before touching channels and keeps the session 
     return original(...args);
   });
   await assert.rejects(request('deputy'), { code: 'UNAVAILABLE' });
-  assert.equal(await readFile(registryFile(f), 'utf8'), before);
+  assert.deepEqual(await readRegistry(), before);
   assert.equal((await groupAt(f)).secretaryId, 'chief');
   assert.equal(f.live.has(session.sessionId!), true);
   assert.equal(account.secretaryId, 'chief');
@@ -460,13 +466,98 @@ test('T4 chief handoff validates before touching channels and keeps the session 
   assert.equal((await inbound(f)).routedTo?.secretaryId, 'deputy');
 });
 
+test('Market secretary deletion restores files and bindings when a write fails', async t => {
+  const id = 'default', soul = '# 仍在使用', { channel, account } = ownedChannel(id);
+  const f = await secretaryFixture(t, { chief: {}, [id]: { soul } }, channel);
+  await f.workspace('support', { secretaryId: 'chief' });
+  await f.secretary(id, 'setGroups', { workspaceIds: ['main'], coWorkspaceIds: ['support'] });
+  const { session } = await f.start(id);
+  const savedAccount = structuredClone(account), registry = JSON.parse(await readFile(registryFile(f), 'utf8'));
+  const workspace = join(f.dir, 'items', id, 'workspace'), link = join(f.dir, 'workspace'), archive = join(f.dir, 'archived');
+  await mkdir(workspace, { recursive: true });
+  await symlink(workspace, link, 'junction');
+  const remove = () => f.rpc('market.secretaries.delete', { id }, marketCaller);
+  const assertLocalState = async () => {
+    assert.deepEqual(JSON.parse(await readFile(registryFile(f), 'utf8')), registry);
+    assert.equal(await readlink(link), workspace);
+    assert.equal((await groupAt(f)).secretaryId, id);
+    assert.deepEqual((await groupAt(f, 'support')).coSecretaryIds, [id]);
+    const active = await f.state(id);
+    assert.equal(active.soul, soul);
+    assert.equal(active.session.sessionId, session.sessionId);
+    assert.ok(f.live.has(session.sessionId!));
+  };
+
+  await writeFile(archive, 'Archive path unavailable');
+  await assert.rejects(remove(), { code: 'EEXIST' });
+  await assertLocalState();
+  assert.deepEqual(account, savedAccount);
+  await unlink(archive);
+
+  const failedSave = t.mock.method(SecretaryStore.prototype, 'saveConfigs', async () => { throw new Error('Registry write failed'); });
+  await assert.rejects(remove(), /Registry write failed/);
+  failedSave.mock.restore();
+  await assertLocalState();
+  assert.deepEqual(account, savedAccount);
+  assert.deepEqual(await readdir(archive), []);
+  assert.deepEqual(f.called('channel.account.bindSecretary'), []);
+
+  const original = channel.call;
+  let failWrite = true, failRestore = false;
+  t.mock.method(channel, 'call', (...args: Parameters<typeof original>) => {
+    const [method, params] = args;
+    if (failWrite && method === 'channel.bindings.set' && account.secretaryId === 'chief') throw unavailable('Channel bindings write failed.');
+    if (failRestore && method === 'channel.account.bindSecretary' && params.secretaryId === id) throw unavailable('Channel owner restore failed.');
+    return original(...args);
+  });
+  await assert.rejects(remove(), { code: 'UNAVAILABLE' });
+  await assertLocalState();
+  assert.deepEqual(account, savedAccount);
+  assert.deepEqual(await readdir(archive), []);
+
+  const channels = join(dirname(f.dir), 'channels'), diskPath = join(channels, 'lark.json'), unreadablePath = join(channels, 'line.json');
+  const disk = { specVersion: '1', accounts: [{ accountId: 'default', secretaryId: id,
+    config: { enabled: false, bindings: savedAccount.bindings } }] };
+  failWrite = false;
+  await mkdir(channels, { recursive: true });
+  await writeFile(diskPath, JSON.stringify(disk));
+  await writeFile(unreadablePath, 'Invalid channel config');
+  await assert.rejects(remove(), { code: 'UNAVAILABLE', details: { code: 'CHANNEL_ROUTES_UNAVAILABLE', deliveryUncertain: false } });
+  await assertLocalState();
+  assert.deepEqual(account, savedAccount);
+  assert.deepEqual(JSON.parse(await readFile(diskPath, 'utf8')), disk);
+  await unlink(unreadablePath);
+
+  failWrite = true;
+  failRestore = true;
+  await assert.rejects(remove(), { code: 'FAILED_PRECONDITION', details: {
+    secretaryId: id, failedRollbackTargets: [`channel:${channel.id}/${account.accountId}`],
+  } });
+  await assertLocalState();
+  assert.deepEqual(await readdir(archive), []);
+  assert.equal(account.secretaryId, 'chief');
+});
+
 test('the chief tool deletes a channel-bound deputy and handles the existing account', { timeout: 5000 }, async t => {
   const { channel, account, inbound, receipt } = ownedChannel('deputy');
   const f = await secretaryFixture(t, { chief: { approvalMode: 'auto-all' }, deputy: {} }, channel);
   const { session } = await f.start('chief'), invoke = invokeFrom(f, session.recordId!);
+  const projects = t.mock.method(GroupStore.prototype, 'project');
+  await groupAt(f);
+  const { host } = projects.mock.calls[0].this as GroupStore, call = host.callCapability;
+  t.mock.method(host, 'callCapability', async (capability: string, method: string, params?: Document, options?: Parameters<typeof call>[3]) => {
+    const result = await call(capability, method, params, options);
+    if (capability === 'market' && method === 'market.adopted.forget') {
+      await f.secretary('chief', 'configure', { bio: 'Receipt cleanup reentered the write queue.' });
+      throw unavailable('Receipt service failed.');
+    }
+    return result;
+  });
   assert.deepEqual(applied(await invoke('secretary.delete', deputy)), {
     deleted: true, chiefSecretaryId: 'chief', unboundChannels: [receipt('chief')],
   });
+  assert.deepEqual(f.called('market.adopted.forget'), [{ type: 'secretary_template', localId: 'deputy' }]);
+  assert.equal((await f.state('chief')).config.bio, 'Receipt cleanup reentered the write queue.');
   await assert.rejects(f.state('deputy'), { details: { code: 'SECRETARY_NOT_FOUND' } });
   assert.equal(account.secretaryId, 'chief');
   assert.equal((await inbound(f)).routedTo?.secretaryId, 'chief');

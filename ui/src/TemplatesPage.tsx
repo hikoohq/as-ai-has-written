@@ -72,7 +72,7 @@ export interface TemplatesPageProps {
   sectionEpoch: number;
   active: boolean;
   onNavigateSection: (payload: MainSectionNavPayload) => void;
-  onRefreshCatalog: () => Promise<void>;
+  onRefreshCatalog: (options?: { throwOnError?: boolean }) => Promise<void>;
   onStatus: (text: string, error?: boolean) => void;
 }
 
@@ -158,9 +158,11 @@ export function TemplatesPage({
   const view: ListDetailMode = tier === "mobile" ? mobileView : mode;
   const { density, setDensity } = useCardDensity(view);
 
-  const loadTemplates = useCallback(async (expectedIds?: string[]) => {
+  const loadTemplates = useCallback(async (options?: string[] | { expectedIds?: string[]; throwOnError?: boolean }) => {
+    const expectedIds = Array.isArray(options) ? options : options?.expectedIds;
+    const throwOnError = Boolean(expectedIds) || (!Array.isArray(options) && Boolean(options?.throwOnError));
     if (!bridge) {
-      if (expectedIds) throw new Error("未连接到宿主。");
+      if (throwOnError) throw new Error("未连接到宿主。");
       return;
     }
     const seq = ++loadSeqRef.current;
@@ -176,7 +178,7 @@ export function TemplatesPage({
       setSelectedId((prev) => (prev && list.some((t) => t.id === prev) ? prev : (list[0]?.id ?? null)));
       templatesDirtyRef.current = false;
     } catch (err) {
-      if (expectedIds) throw err;
+      if (throwOnError) throw err;
       if (seq !== loadSeqRef.current) return;
       templatesDirtyRef.current = true;
       onStatus(formatVortexError(err), true);
@@ -623,6 +625,14 @@ export function TemplatesPage({
           <>
             <Button
               size="small"
+              data-action="open-templates-market"
+              onClick={() => switchTemplatesTab("market")}
+            >
+              <Icon name="globe" />
+              <span>{t("written.market.installFromMarket", "从市场安装")}</span>
+            </Button>
+            <Button
+              size="small"
               variant="quiet"
               disabled={catalog.groups.length === 0}
               onClick={() => {
@@ -717,11 +727,32 @@ export function TemplatesPage({
                 ) : (
                   <EmptyState
                     inline
-                    title={loading ? "正在加载模板…" : templates.length ? "没有匹配的模板" : "还没有项目组模板"}
+                    title={
+                      loading
+                        ? t("written.templates.list.loadingTitle", "正在加载模板…")
+                        : templates.length
+                          ? t("written.templates.list.noMatchTitle", "没有匹配的模板")
+                          : t("written.templates.list.emptyTitle", "还没有项目组模板")
+                    }
                     text={
                       templates.length
-                        ? "调整关键词试试。"
-                        : "点「新建模板」手写蓝图，或点「从组提取」把现有成熟项目组沉淀为可复用模板。"
+                        ? t("written.templates.list.noMatchText", "调整关键词试试。")
+                        : t(
+                            "written.templates.list.emptyText",
+                            "点「新建模板」手写蓝图、点「从组提取」沉淀现有项目组，或直接从市场安装现成模板。",
+                          )
+                    }
+                    actions={
+                      !loading && !templates.length ? (
+                        <Button
+                          size="small"
+                          data-action="open-templates-market"
+                          onClick={() => switchTemplatesTab("market")}
+                        >
+                          <Icon name="globe" />
+                          <span>{t("written.market.installFromMarket", "从市场安装")}</span>
+                        </Button>
+                      ) : undefined
                     }
                   />
                 )
@@ -793,9 +824,9 @@ export function TemplatesPage({
                 )}
                 actions={
                   <>
-                    <Button variant="primary" onClick={() => switchTemplatesTab("market")}>
+                    <Button variant="primary" data-action="open-templates-market" onClick={() => switchTemplatesTab("market")}>
                       <Icon name="globe" />
-                      <span>{t("written.templates.empty.browseMarket", "逛模板市场")}</span>
+                      <span>{t("written.market.installFromMarket", "从市场安装")}</span>
                     </Button>
                     <Button onClick={openCreatePane}>
                       <Icon name="plus" />
@@ -952,14 +983,21 @@ export function TemplatesPage({
     <MarketPanel
       bookmark="templates"
       active={active && activeTab === "market"}
+      onBack={() => switchTemplatesTab("mine")}
+      backLabel={t("written.templates.backToMine", "← 返回我的模板")}
       onInstalled={async ({ target }) => {
         const ids = target.targets.filter((row) => row.kind === "group-template").map((row) => row.id);
         if (!ids.length) throw new Error("安装结果缺少本机项目组模板 ID。");
         await loadTemplates(ids);
         try {
-          await onRefreshCatalog();
+          await onRefreshCatalog({ throwOnError: true });
         } catch {
-          onStatus("项目组模板已安装，但全局目录刷新失败，请稍后手动刷新。", true);
+          const warnText = t(
+            "written.templates.installedRefreshWarn",
+            "项目组模板已安装，但全局目录刷新失败，请稍后手动刷新。",
+          );
+          onStatus(warnText, true);
+          toast.push({ tone: "warn", text: warnText });
         }
       }}
       renderPostInstallActions={(pkg) =>
@@ -981,15 +1019,21 @@ export function TemplatesPage({
       }}
       onUninstallLocal={async (target) => {
         if (!bridge || target.kind !== "group-template") return;
-        await bridge.invoke("templates.delete", { id: target.id });
-        const settled = await Promise.allSettled([loadTemplates(), onRefreshCatalog()]);
-        const failed = settled.some((entry) => entry.status === "rejected");
-        onStatus(
-          failed
-            ? `已卸载模板「${target.id}」，但列表刷新失败，请手动刷新。`
-            : `已卸载模板「${target.id}」（不影响已有项目组）。`,
-          failed,
-        );
+        await bridge.invoke("market.uninstall", { type: "group_template", localId: target.id });
+        setSelectedId((prev) => (prev === target.id ? null : prev));
+        const settled = await Promise.allSettled([
+          loadTemplates({ throwOnError: true }),
+          onRefreshCatalog({ throwOnError: true }),
+        ]);
+        if (settled.some((entry) => entry.status === "rejected")) {
+          const warnText = t(
+            "written.templates.uninstalledRefreshWarn",
+            "已卸载模板「{id}」，但列表刷新失败，请手动刷新。",
+            { id: target.id },
+          );
+          onStatus(warnText, true);
+          toast.push({ tone: "warn", text: warnText });
+        }
       }}
     />
   );

@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { hasIdentityNamePlaceholder, isValidQuotaBucket, MARKET_MARKER, notFound, resolveIdentityNameTemplate, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
-  type QuotaAlertLevel, type QuotaScopeKind, type QuotaScopeRef, type QuotaUnit, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { failedPrecondition, hasIdentityNamePlaceholder, isValidQuotaBucket, MARKET_MARKER, notFound, resolveIdentityNameTemplate, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
+  type QuotaAlertLevel, type QuotaScopeKind, type QuotaScopeRef, type QuotaUnit, type SecretarySoulSummary, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readResource, validateAvatarUri, type GroupEvent, type Harness, type Identity, type Resource } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, readJsonFile, readJsonValidated, hikooIdSchema, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { chatImagesSchema } from './attachments.js';
@@ -151,6 +151,7 @@ export interface SecretarySummary {
   marketCategories?: string[];
   hasSoul: boolean;
   hasMemory: boolean;
+  soulSummary?: SecretarySoulSummary;
   channelCount: number;
   identity?: string;
   harness?: string;
@@ -574,6 +575,8 @@ const exists = (path: string) => lstat(path).then(() => true, error => {
 });
 const ccCursorsSchema = z.record(hikooIdSchema, z.number().int().nonnegative());
 
+export type RegisterDeleteRollback = (target: string, restore: () => Promise<void>) => void;
+
 export class SecretaryStore {
   readonly dir: string;
   private readonly registryFile: string;
@@ -640,17 +643,39 @@ export class SecretaryStore {
     await this.saveConfigs(items.map(item => item.id === config.id ? config : item), chiefSecretaryId);
   }
 
+  private async removeLegacyWorkspaceLink(id: string) {
+    if (id !== 'default') return;
+    const legacyWorkspace = join(this.dir, 'workspace');
+    const target = await readlink(legacyWorkspace).catch(error => {
+      if (missing(error) || (error as NodeJS.ErrnoException).code === 'EINVAL') return;
+      throw error;
+    });
+    if (target !== join(this.dir, 'items', id, 'workspace')) return;
+    await unlink(legacyWorkspace);
+    return target;
+  }
+
+  async archiveItem(id: string, registerRollback: RegisterDeleteRollback) {
+    const source = join(this.dir, 'items', id), archiveDir = join(this.dir, 'archived');
+    await mkdir(archiveDir, { recursive: true, mode: 0o700 });
+    if (!(await lstat(archiveDir)).isDirectory()) throw failedPrecondition('秘书归档位置必须是本地目录。');
+    const archive = join(archiveDir, id + '-' + randomUUID());
+    const moved = await rename(source, archive).then(() => true, error => {
+      if (missing(error)) return false;
+      throw error;
+    });
+    let legacyTarget: string | undefined;
+    registerRollback('archive', async () => {
+      if (moved) await rename(archive, source);
+      if (legacyTarget) await symlink(legacyTarget, join(this.dir, 'workspace'), 'junction');
+    });
+    legacyTarget = await this.removeLegacyWorkspaceLink(id);
+    return moved ? readJsonFile<PersistedTurn[]>(join(archive, 'pending-turns.json'), []) : [];
+  }
+
   async removeItem(id: string) {
-    const dir = join(this.dir, 'items', id);
-    if (id === 'default') {
-      const legacyWorkspace = join(this.dir, 'workspace');
-      const target = await readlink(legacyWorkspace).catch(error => {
-        if (missing(error) || (error as NodeJS.ErrnoException).code === 'EINVAL') return;
-        throw error;
-      });
-      if (target === join(dir, 'workspace')) await unlink(legacyWorkspace);
-    }
-    await rm(dir, { recursive: true, force: true });
+    await this.removeLegacyWorkspaceLink(id);
+    await rm(join(this.dir, 'items', id), { recursive: true, force: true });
   }
 }
 

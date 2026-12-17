@@ -1,6 +1,7 @@
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import {
   CHANNEL_MANAGER_METHODS, CHANNEL_PROVIDER_CAPABILITY, DEFAULT_CHANNEL_ACCOUNT_ID, channelBindingsChangedTopic, channelStateChangedTopic,
   failedPrecondition, invalidArgument, isVortexError, notFound, unavailable, type ChannelAccountStatus, type ChannelConfigGetResponse,
@@ -12,7 +13,7 @@ import { KeyedSerialQueue, nonEmptyStringSchema, readJsonFile, SerialQueue, hiko
 import type { PluginEventBus } from '@hikoo-core/ai-tide-core/plugin';
 import { deliveryIssue, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import { resolveMemberIdentityName } from './rules.js';
-import { secretaryDisplayName, secretaryNameOf, type SecretaryConfig } from './secretary-store.js';
+import { secretaryDisplayName, secretaryNameOf, type RegisterDeleteRollback, type SecretaryConfig } from './secretary-store.js';
 import type { Secretary } from './secretary.js';
 
 const secretaryTarget = z.object({ kind: z.literal('secretary'), secretaryId: hikooIdSchema.optional() });
@@ -361,7 +362,8 @@ export class ChannelBridge {
       boundSecretary(account, defaultId) === id || account.bindings.some(({ target }) => target.secretaryId === id)));
   }
 
-  async unbindSecretary(id: string, configs: readonly SecretaryConfig[], nextChiefId?: string): Promise<UnboundChannelAccount[]> {
+  async unbindSecretary(id: string, configs: readonly SecretaryConfig[], nextChiefId?: string,
+    registerRollback?: RegisterDeleteRollback): Promise<UnboundChannelAccount[]> {
     const defaultId = defaultSecretary(configs)?.id;
     const takeoverId = resolveTakeoverSecretaryId(configs.filter(config => config.id !== id), nextChiefId);
     const registered = new Set(this.providerIds()), result: UnboundChannelAccount[] = [];
@@ -372,10 +374,11 @@ export class ChannelBridge {
       const disk = file && !this.providers.get(pluginId)?.running ? await readChannelDisk(file.path, file.chatId) : undefined;
       if (file && disk && (!hasProvider || (!disk.hasEnabled && !this.providers.get(pluginId)?.running))) {
         if (!disk.raw) continue;
+        const original = disk.raw, next = structuredClone(original);
         const affected: UnboundChannelAccount[] = [];
         for (const [index, account] of disk.accounts.entries()) {
           // The routing view filters legacy or invalid chats. Edit the original document to preserve all stored fields.
-          const rawAccount = disk.raw.accounts[index];
+          const rawAccount = next.accounts[index];
           const bindings = rawAccount.config.bindings?.filter(matches) ?? [];
           const reassign = boundSecretary(account, defaultId) === id;
           if (!reassign && !bindings.length) continue;
@@ -384,7 +387,11 @@ export class ChannelBridge {
           affected.push(unboundAccount(pluginId, account, reassign ? takeoverId : null));
         }
         if (affected.length) {
-          await writeJsonAtomic(file.path, disk.raw);
+          await writeJsonAtomic(file.path, next);
+          registerRollback?.('channel:' + pluginId, async () => {
+            await writeJsonAtomic(file.path, original);
+            this.refresh(pluginId);
+          });
           this.refresh(pluginId);
           result.push(...affected);
         }
@@ -398,16 +405,30 @@ export class ChannelBridge {
       try {
         for (const account of (await this.status(pluginId)).accounts) {
           const { accountId } = account, reassign = boundSecretary(account, defaultId) === id;
+          if (!reassign && !account.bindings.some(matches)) continue;
           // channel.status only guarantees routing fields. Use config.get before replacing bindings to preserve labels.
-          const bindings = account.bindings.some(matches)
-            ? (await this.callProvider<ChannelConfigGetResponse>(pluginId, 'channel.config.get', { accountId })).bindings
-            : undefined;
-          const nextBindings = bindings?.some(matches) ? bindings.map(binding => {
+          const { bindings, secretaryId } = await this.callProvider<ChannelConfigGetResponse>(pluginId, 'channel.config.get', { accountId });
+          const nextBindings = bindings.some(matches) ? bindings.map(binding => {
             if (!matches(binding)) return binding;
             const { secretaryId: _removed, ...target } = binding.target;
             return { ...binding, target };
           }) : undefined;
           if (!reassign && !nextBindings) continue;
+          registerRollback?.(`channel:${pluginId}/${accountId}`, async () => {
+            try {
+              const current = await this.callProvider<ChannelConfigGetResponse>(pluginId, 'channel.config.get', { accountId });
+              const ownerChanged = reassign && current.secretaryId !== secretaryId;
+              if (ownerChanged) await this.callProvider(pluginId, 'channel.account.bindSecretary', {
+                accountId, secretaryId: secretaryId === undefined ? id : secretaryId,
+              });
+              if (ownerChanged || !isDeepStrictEqual(current.bindings, bindings)) {
+                await this.callProvider(pluginId, 'channel.bindings.set', { accountId, bindings });
+              }
+              if (ownerChanged && secretaryId === undefined) throw new Error('The channel owner could only be restored as an explicit binding.');
+            } finally {
+              this.refresh(pluginId);
+            }
+          });
           changed = true;
           if (reassign) await this.callProvider(pluginId, 'channel.account.bindSecretary', { accountId, secretaryId: takeoverId });
           if (nextBindings) await this.callProvider(pluginId, 'channel.bindings.set', { accountId, bindings: nextBindings });

@@ -3,7 +3,7 @@ import { lstat, mkdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { resolveMediaAttachmentPath } from './attachments.js';
 import {
-  alreadyExists, conflict, failedPrecondition, forbidden, invalidArgument, isVortexError, MARKET_MARKER, notFound,
+  alreadyExists, conflict, failedPrecondition, forbidden, invalidArgument, isVortexError, MARKET_MARKER, notFound, summarizeSecretarySoul,
   type ChannelAttachment, type ChatImageAttachment, type HarnessAccountsListResult, type NativeSessionCandidates, type HarnessTurnEvent,
   type HistorianFeatureMode, type PluginLogger, type QuotaScopeRef,
   type TerminalMode, type TerminalTuiExitedEvent, type UnifiedQuotaSnapshot, type UserTagsStoreFile,
@@ -34,7 +34,8 @@ import {
   archiveSessionRecord, clearActiveSession, pendingApprovalCount, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly,
   secretaryDisplayName, secretaryMarketGovernanceSchema, secretaryNameOf, secretaryPrimaryIdentity,
   secretarySelfSettingsSchema, secretarySettingsSchema, SecretaryStore,
-  type SecretaryApproval, type SecretaryConfig, type SecretaryGroupBindings, type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySettings, type SecretarySummary,
+  type PersistedTurn, type RegisterDeleteRollback, type SecretaryApproval, type SecretaryConfig, type SecretaryGroupBindings,
+  type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySettings, type SecretarySummary,
 } from './secretary-store.js';
 import { decideSecretaryApproval, notifyPendingApproval, runSecretaryTool, savePendingApproval, type SecretaryToolsDeps } from './secretary-tools.js';
 import { enabledMembers, hasGroupSecretary, type Project } from './store.js';
@@ -114,7 +115,8 @@ export class Secretary {
     private readonly onChannelFailure?: (secretaryId: string, messageId: string, outcome: DeliveryOutcome) => void,
     private readonly countChannelBindings?: (configs: SecretaryConfig[]) => Promise<Map<string, number>>,
     private readonly hasExplicitChannelBindings?: (id: string) => Promise<boolean>,
-    private readonly unbindChannelBindings?: (id: string, configs: readonly SecretaryConfig[], nextChiefId?: string) => Promise<UnboundChannelAccount[]>,
+    private readonly unbindChannelBindings?: (id: string, configs: readonly SecretaryConfig[], nextChiefId: string | undefined,
+      registerRollback: RegisterDeleteRollback) => Promise<UnboundChannelAccount[]>,
     private readonly quota?: GatewayQuota, private readonly historianMode?: HistorianFeatureMode, private readonly now = () => Date.now()) {
     this.registry = new SecretaryStore(chat.store.home);
   }
@@ -219,6 +221,7 @@ export class Secretary {
       slot.item.readApprovals(), slot.item.readMarkdown('SOUL.md'), slot.item.readMarkdown('MEMORY.md'),
       slot.item.chatActivity(),
     ]);
+    const soulSummary = summarizeSecretarySoul(soul, memory);
     const approvalMode = resolveApprovalMode(config);
     const busy = config.enabled && session.busy;
     const metrics = config.enabled ? session.metrics : stripSessionSpeed(session.metrics);
@@ -233,6 +236,7 @@ export class Secretary {
       name: secretaryDisplayName(config, resolveMemberIdentityName(config, catalog.resources)),
       ...(config.avatar ? { avatar: config.avatar } : {}),
       bio: config.bio, tags: config.tags, hasSoul: Boolean(soul), hasMemory: Boolean(memory), channelCount,
+      ...(soulSummary && { soulSummary }),
       fromMarket: Boolean(config[MARKET_MARKER] || adoptedSecretaries.has(config.id)),
       ...profileLabels(config, tags),
       pendingApprovals: pendingApprovalCount(approvals.filter(row => isSecretaryApprovalVisible(row, this.historianMode))),
@@ -679,7 +683,7 @@ export class Secretary {
     const unbound = managedGroupIds.filter(id => !desired.has(id));
     const affected = new Set([...desired, ...unbound, ...(coDesired ?? []), ...(coDesired ? coManagedGroupIds : [])]);
     const projects = await Promise.all([...affected].map(id => this.store.project(id)));
-    return async () => {
+    return async (deletion?: { registerRollback: RegisterDeleteRollback; notify: (() => Promise<void>)[] }) => {
       const reassigned: string[] = [];
       const primaryChanges: Array<{ id: string; previous?: string }> = [];
       for (const project of projects) {
@@ -690,13 +694,19 @@ export class Secretary {
         const coChanged = addCo !== undefined && addCo !== currentCo.includes(secretaryId);
         if (previous === next && !coChanged) continue;
         const coSecretaryIds = coChanged ? addCo ? [...currentCo, secretaryId] : currentCo.filter(id => id !== secretaryId) : currentCo;
+        deletion?.registerRollback('group:' + id, () => this.store.setSecretaryBindings(project, {
+          secretaryId: previous, coSecretaryIds: project.group.coSecretaryIds,
+        }));
         await this.store.setSecretaryBindings(project, { secretaryId: next, coSecretaryIds });
         if (previous !== next) {
           primaryChanges.push({ id, previous });
           if (previous && next) reassigned.push(id);
         }
       }
-      for (const { id, previous } of primaryChanges) await this.groupBindingChanged(id, previous);
+      for (const { id, previous } of primaryChanges) {
+        if (deletion) deletion.notify.push(() => this.groupBindingChanged(id, previous));
+        else await this.groupBindingChanged(id, previous);
+      }
       return { secretaryId, workspaceIds: [...desired], unbound, reassigned, ...(coDesired && { coWorkspaceIds: [...coDesired] }) };
     };
   }
@@ -741,8 +751,8 @@ export class Secretary {
     }
   }
 
-  async delete(id: string, { handoffToSecretaryId, selfDelete, afterDelete }: {
-    handoffToSecretaryId?: string; selfDelete?: AfterSecretaryReceipt; afterDelete?: () => Promise<void>;
+  async delete(id: string, { handoffToSecretaryId, selfDelete, afterDelete, archiveData }: {
+    handoffToSecretaryId?: string; selfDelete?: AfterSecretaryReceipt; afterDelete?: () => Promise<void>; archiveData?: boolean;
   } = {}) {
     const { finishStop, nextChiefId, unboundChannels } = await this.store.queue.run(async () => {
       const { items, chiefSecretaryId } = await this.registry.readRegistry();
@@ -759,26 +769,42 @@ export class Secretary {
         throw conflict('请先将秘书长移交给其他秘书，或在删除时指定移交目标。', { code: 'CHIEF_SECRETARY_HANDOFF_REQUIRED' });
       }
       const nextChiefId = deletingChief ? handoffToSecretaryId : chiefSecretaryId;
-      const unboundChannels = await this.unbindChannelBindings?.(id, items, nextChiefId) ?? [];
-      const slot = this.slot(id), stopped = await slot.retire(config.sessionId, { deferClose: Boolean(selfDelete), emitChanged: false });
-      const finishStop = () => slot.finishStop(stopped);
-      this.stopPatrol(id);
+      const slot = this.slot(id), clearBindings = await this.prepareBindings(id, { workspaceIds: [], coWorkspaceIds: [] });
+      const undo: Array<{ target: string; restore: () => Promise<void> }> = [], notify: (() => Promise<void>)[] = [];
+      const registerRollback: RegisterDeleteRollback = (target, restore) => { undo.push({ target, restore }); };
+      let unboundChannels: UnboundChannelAccount[], cancelledTurns: PersistedTurn[];
       try {
-        const clearBindings = await this.prepareBindings(id, { workspaceIds: [], coWorkspaceIds: [] });
-        await clearBindings();
+        cancelledTurns = archiveData ? await this.registry.archiveItem(id, registerRollback) : await slot.item.readPendingTurns();
+        // An active legacy channel owner may be implicit. Complete the local disk changes before replacing it.
         await this.registry.saveConfigs(items.filter(item => item.id !== id), nextChiefId);
-        await this.registry.removeItem(id).catch(error => {
-          this.logger.error('Could not remove deleted secretary data.', { secretaryId: id, message: String(error) });
-        });
+        registerRollback('registry', () => this.registry.saveConfigs(items, chiefSecretaryId));
+        await clearBindings({ registerRollback, notify });
+        unboundChannels = await this.unbindChannelBindings?.(id, items, nextChiefId, registerRollback) ?? [];
       } catch (error) {
-        this.deferCleanup(id, selfDelete, finishStop);
+        const failedRollbackTargets: string[] = [];
+        for (const { target, restore } of undo.reverse()) {
+          try { await restore(); }
+          catch (rollbackError) {
+            failedRollbackTargets.push(target);
+            this.logger.error('Could not roll back secretary deletion.', { secretaryId: id, target, error: String(rollbackError) });
+          }
+        }
+        if (failedRollbackTargets.length) throw failedPrecondition('秘书删除失败，部分更改未能回滚。', { secretaryId: id, failedRollbackTargets });
         throw error;
-      } finally {
-        this.slots.delete(id);
-        slot.changed();
       }
+
+      const stopped = await slot.retire(config.sessionId, { deferClose: Boolean(selfDelete), emitChanged: false, cancelledTurns });
+      this.stopPatrol(id);
+      if (!archiveData) await this.registry.removeItem(id).catch(error => {
+        this.logger.error('Could not remove deleted secretary data.', { secretaryId: id, message: String(error) });
+      });
+      this.slots.delete(id);
+      slot.changed();
+      for (const notifyGroup of notify) await notifyGroup().catch(error => {
+        this.logger.error('Could not notify group after secretary deletion.', { secretaryId: id, message: String(error) });
+      });
       if (nextChiefId && nextChiefId !== chiefSecretaryId) this.slot(nextChiefId).changed();
-      return { finishStop, nextChiefId, unboundChannels };
+      return { finishStop: () => slot.finishStop(stopped), nextChiefId, unboundChannels };
     });
     if (selfDelete) {
       this.deferCleanup(id, selfDelete, finishStop);

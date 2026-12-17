@@ -1,9 +1,9 @@
 import { strict as assert } from 'node:assert';
-import { readFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { RpcCallContext } from '@hikoo-core/ai-law-contracts';
-import { writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
+import { readGroup, writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { secretaryFixture as fixture, secretaryGroup as group } from '../testing/groups.js';
 import { SECRETARY_DISPATCH_ONLY_RULE } from './rules.js';
 import { SecretarySlot } from './secretary-session.js';
@@ -26,8 +26,9 @@ test('Market secretary persists setup recommendations while activation requires 
   await writeResource(home, 'identity', 'pending-fallback', { name: 'Pending fallback' });
   const identityHint = { name: 'Pending', harness: 'test-cli', model: 'market-model' };
   const recommendedGovernance = { approvalMode: 'auto-all', permissions: { workspaceAndRepos: true } };
-  await f.rpc('market.secretaries.apply', { id, expectedRevision: null,
-    document: { identity: 'pending', identityHint, recommendedGovernance, fallbackIdentities: ['pending-fallback'] } }, marketCaller);
+  await f.rpc('market.secretaries.apply', { id, expectedRevision: null, initialLocalOptions: { memory: '- 留下决策依据' },
+    document: { identity: 'pending', identityHint, recommendedGovernance, fallbackIdentities: ['pending-fallback'],
+      soul: '# **守望**\n\n负责核对交付。\n\n- 先核对证据' } }, marketCaller);
   await f.secretary(id, 'configure', { bio: 'Local edit' });
   const { secretaries } = await f.rpc<{ secretaries: SecretarySummary[] }>('secretary.list');
   const summary = secretaries.find(row => row.id === id)!;
@@ -35,6 +36,7 @@ test('Market secretary persists setup recommendations while activation requires 
   assert.equal(summary.enabled, false);
   assert.deepEqual(summary.identityHint, identityHint);
   assert.deepEqual(summary.recommendedGovernance, recommendedGovernance);
+  assert.deepEqual(summary.soulSummary, { title: '守望', persona: '负责核对交付。', guidelines: ['先核对证据', '留下决策依据'] });
   assert.equal(summary.approvalMode, 'manual');
   assert.equal(summary.permissions.workspaceAndRepos, false);
   assert.equal((await f.state(id)).pendingSetup, true);
@@ -70,6 +72,61 @@ test('Market group templates retain direct seat recommendations and local bindin
   assert.equal(Object.hasOwn(exportedDirect, 'recommendedHarness'), false);
   await f.rpc('market.templates.apply', { id, document, expectedRevision: revision, recommendedMemberHarnesses: { direct: 'other-cli' } }, marketCaller);
   assert.equal((await list()).find(row => row.id === 'direct')?.harness, 'test-cli');
+});
+
+test('deleting a project template clears receipt only for native requests', async t => {
+  const f = await fixture(t), id = 'downloaded-team';
+  const seed = () => f.rpc('market.templates.apply', { id, document: group, expectedRevision: null }, marketCaller);
+  const inspect = () => f.rpc<{ exists: boolean }>('market.templates.export', { id }, marketCaller);
+  await seed();
+  await assert.rejects(f.rpc('market.templates.delete', { id }, { callerKind: 'ui', callerId: 'hikoo.as-ai-has-written' }), forbidden);
+  assert.deepEqual(await f.rpc('market.templates.delete', { id }, marketCaller), { deleted: true });
+  assert.equal((await inspect()).exists, false);
+  assert.deepEqual(f.called('market.adopted.forget'), []);
+  await assert.rejects(f.rpc('templates.delete', { id }), { code: 'NOT_FOUND' });
+  assert.deepEqual(f.called('market.adopted.forget'), []);
+  await seed();
+  assert.deepEqual(await f.rpc('templates.delete', { id }), { deleted: true });
+  assert.equal((await inspect()).exists, false);
+  assert.deepEqual(f.called('market.adopted.forget'), [{ type: 'group_template', localId: id }]);
+});
+
+test('Market secretary deletion archives private data and allows reinstalling the same ID', { timeout: 5000 }, async t => {
+  const soul = '# 守望', memory = '- 保留工作记录', id = 'default';
+  const f = await fixture(t, { [id]: { soul, memory }, deputy: {} });
+  const remove = () => f.rpc('market.secretaries.delete', { id }, marketCaller);
+  await assert.rejects(remove(), { code: 'CONFLICT', details: { code: 'CHIEF_SECRETARY_HANDOFF_REQUIRED' } });
+  await f.rpc('secretary.setChief', { secretaryId: 'deputy' });
+  const boundRoot = await f.workspace('bound', { secretaryId: id });
+  const { session } = await f.start(id);
+  await f.secretary(id, 'chat.send', { text: 'Conversation to keep' });
+  const item = join(f.dir, 'items', id), workspace = join(item, 'workspace'), legacyWorkspace = join(f.dir, 'workspace');
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, 'notes.md'), 'Work to keep');
+  await symlink(workspace, legacyWorkspace, 'junction');
+
+  assert.deepEqual(await remove(), { deleted: true, chiefSecretaryId: 'deputy' });
+  assert.equal(f.live.has(session.sessionId!), false);
+  assert.equal((await readGroup(boundRoot))?.secretaryId, undefined);
+  await assert.rejects(lstat(item), { code: 'ENOENT' });
+  await assert.rejects(lstat(legacyWorkspace), { code: 'ENOENT' });
+  await assert.rejects(f.state(id), { code: 'NOT_FOUND' });
+  assert.deepEqual(f.called('market.adopted.forget'), []);
+  const archived = join(f.dir, 'archived');
+  const entry = (await readdir(archived)).find(name => name.startsWith(id + '-'));
+  assert.ok(entry);
+  const saved = join(archived, entry);
+  assert.equal(await readFile(join(saved, 'SOUL.md'), 'utf8'), soul);
+  assert.equal(await readFile(join(saved, 'MEMORY.md'), 'utf8'), memory);
+  assert.match(await readFile(join(saved, 'chat.jsonl'), 'utf8'), /Conversation to keep/);
+  assert.equal(await readFile(join(saved, 'workspace', 'notes.md'), 'utf8'), 'Work to keep');
+
+  await f.rpc('market.secretaries.apply', { id, expectedRevision: null, document: { identity: 'worker' } }, marketCaller);
+  assert.deepEqual((await f.state(id)).chat, []);
+  await f.secretary(id, 'delete');
+  await assert.rejects(lstat(item), { code: 'ENOENT' });
+  assert.equal(await readFile(join(saved, 'workspace', 'notes.md'), 'utf8'), 'Work to keep');
+  assert.deepEqual(f.called('market.adopted.forget'), [{ type: 'secretary_template', localId: id }]);
 });
 
 test('Market secretary fallback and dispatch settings round-trip without changing runtime memory', async t => {

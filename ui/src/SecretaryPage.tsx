@@ -42,6 +42,7 @@ import {
   type SecretaryCreateDraftPreview,
 } from "./SecretaryCreatePane.js";
 import { SecretaryDetailEditor } from "./SecretaryDetailEditor.js";
+import { SecretarySoulPreview } from "./SecretarySoulPreview.js";
 import { reconcileSecretaryPageSelection } from "./secretary-convergence.js";
 import {
   affectedChannelAccountsForSecretary,
@@ -122,7 +123,7 @@ export interface SecretaryPageProps {
   sectionEpoch: number;
   active: boolean;
   onNavigateSection: (payload: MainSectionNavPayload) => void;
-  onRefreshCatalog: () => Promise<void>;
+  onRefreshCatalog: (options?: { throwOnError?: boolean }) => Promise<void>;
   onSessionDeleted?: (sessionKey: string) => void;
   onStatus: (text: string, error?: boolean) => void;
 }
@@ -151,17 +152,23 @@ export function SecretaryPage({
   const tier = useViewportTier();
   const toast = usePaperToast();
 
-  const [activeTab, setActiveTab] = useState(() =>
-    initialTab === "channels" || initialTab === "market" || initialTab === "cloudstone"
-      ? (initialTab === "cloudstone" ? "market" : initialTab)
-      : "mine",
+  const [activeTab, setActiveTab] = useState<"mine" | "channels">(() =>
+    initialTab === "channels" ? "channels" : "mine",
+  );
+  const [marketOpen, setMarketOpen] = useState<"mine" | "channels" | null>(() =>
+    initialTab === "market" || initialTab === "cloudstone" ? "mine" : null,
   );
   useEffect(() => {
     if (initialTabSeq <= 0) return;
     if (initialTab === "cloudstone" || initialTab === "market") {
-      setActiveTab("market");
-    } else if (initialTab === "mine" || initialTab === "channels") {
-      setActiveTab(initialTab);
+      setActiveTab("mine");
+      setMarketOpen("mine");
+    } else if (initialTab === "channels") {
+      setActiveTab("channels");
+      setMarketOpen(null);
+    } else if (initialTab === "mine") {
+      setActiveTab("mine");
+      setMarketOpen(null);
     }
   }, [initialTab, initialTabSeq]);
   const [mode, setMode] = useState<ListDetailMode>("split");
@@ -248,9 +255,11 @@ export function SecretaryPage({
   const view: ListDetailMode = tier === "mobile" ? mobileView : mode;
   const { density, setDensity } = useCardDensity(view);
 
-  const loadChannels = useCallback(async (expectedPluginId?: string) => {
+  const loadChannels = useCallback(async (options?: string | { expectedPluginId?: string; throwOnError?: boolean }) => {
+    const expectedPluginId = typeof options === "string" ? options : options?.expectedPluginId;
+    const throwOnError = Boolean(expectedPluginId) || (typeof options === "object" && Boolean(options?.throwOnError));
     if (!bridge) {
-      if (expectedPluginId) throw new Error("未连接到宿主。");
+      if (throwOnError) throw new Error("未连接到宿主。");
       return;
     }
     const seq = ++channelsSeqRef.current;
@@ -283,7 +292,7 @@ export function SecretaryPage({
         if (activeRef.current) void loadChannels();
       }
     } catch (error) {
-      if (expectedPluginId) throw error;
+      if (throwOnError) throw error;
       if (seq === channelsSeqRef.current) {
         channelsDirtyRef.current = true;
         if (!channelsLoadedRef.current) setChannelGroups([]);
@@ -382,6 +391,7 @@ export function SecretaryPage({
       setCreateOpen(false);
       setCreateExiting(false);
       setActiveTab("mine");
+      setMarketOpen(null);
       setSelectedSecId(initialSecretaryId);
       setMobileView("detail");
     }
@@ -509,6 +519,7 @@ export function SecretaryPage({
     const requiredCatalogSeq =
       effectiveSeq <= 0 ? 1 : harnessReadyInCatalog ? effectiveSeq : effectiveSeq + 1;
     setActiveTab("mine");
+    setMarketOpen(null);
     if (createOpen && !createExiting) {
       if (!createDirtyRef.current) {
         setCreatePreferredHarness({
@@ -714,6 +725,9 @@ export function SecretaryPage({
         sec.identity ?? "",
         sec.harness ?? "",
         sec.bio ?? "",
+        sec.soulSummary?.title ?? "",
+        sec.soulSummary?.persona ?? "",
+        ...(sec.soulSummary?.guidelines ?? []),
         ...(sec.marketCategories ?? []),
         ...(sec.userTags ?? []),
       ]
@@ -761,7 +775,10 @@ export function SecretaryPage({
         : labelForSecretaryState(sec.state, sec.busy);
 
     const modeBadge = approvalModeBadge(sec);
-    const patrolBadge = sec.patrolIntervalMinutes && sec.patrolIntervalMinutes > 0 ? `巡检 ${sec.patrolIntervalMinutes}m` : null;
+    const patrolBadge =
+      sec.patrolIntervalMinutes && sec.patrolIntervalMinutes > 0
+        ? t("written.sec.card.patrolTag", "巡检 {minutes}m", { minutes: sec.patrolIntervalMinutes })
+        : null;
     const hasUserTags = (sec.userTags?.length ?? 0) > 0;
     const isMarket = Boolean(sec.fromMarket || sec.market);
     const chiefBadge = t("written.sec.chief.badge", "秘书长");
@@ -771,13 +788,23 @@ export function SecretaryPage({
         ? t("written.fallback.sec.cardRecoveredTag", "原身份已恢复")
         : t("written.fallback.badge.active", "顶班中")
       : null;
+    const hasSoulPreview = Boolean(sec.soulSummary);
+    const soulComposition = hasSoulPreview ? <SecretarySoulPreview soul={sec.soulSummary} /> : undefined;
     const runtimeTags = [
       ...(fallbackTag ? [fallbackTag] : []),
-      ...(sec.hasSoul ? ["SOUL"] : []),
-      ...(sec.hasMemory ? ["记忆"] : []),
+      ...(sec.hasMemory ? [t("written.sec.card.memoryTag", "记忆")] : []),
       ...(modeBadge ? [modeBadge] : []),
       ...(patrolBadge ? [patrolBadge] : []),
     ];
+    const identityLabel =
+      sec.identity ||
+      (sec.harness
+        ? t("written.sec.card.defaultHarness", "{harness}（默认）", { harness: sec.harness })
+        : t("written.sec.card.noIdentity", "未选身份"));
+    const countsLabel = t("written.sec.card.counts", "{groups} 组 · {channels} 账号", {
+      groups: sec.groupCount,
+      channels: sec.channelCount ?? 0,
+    });
 
     return {
       title: displayName,
@@ -788,18 +815,36 @@ export function SecretaryPage({
           tone="gold"
         />
       ),
-      meta: `${sec.identity || (sec.harness ? `${sec.harness}（默认）` : "未选身份")}${fallbackTag ? ` · ${fallbackTag}` : ""} · ${sec.groupCount} 组 · ${sec.channelCount ?? 0} 账号${modeBadge ? ` · ${modeBadge}` : ""}${patrolBadge ? ` · ${patrolBadge}` : ""}`,
+      meta: `${identityLabel}${fallbackTag ? ` · ${fallbackTag}` : ""} · ${countsLabel}${modeBadge ? ` · ${modeBadge}` : ""}${patrolBadge ? ` · ${patrolBadge}` : ""}`,
       badge,
       status: { tone, label: statusText },
-      summary: sec.bio || "个人 AI 秘书 · 支持独立 Soul 人格、个人记忆与多外部渠道账号分身",
+      summary: sec.bio?.trim()
+        ? sec.bio
+        : hasSoulPreview
+          ? undefined
+          : t("written.sec.defaultSummary", "个人 AI 秘书 · 支持独立 Soul 人格、个人记忆与多外部渠道账号分身"),
+      composition: soulComposition,
       tags: hasUserTags ? undefined : runtimeTags,
       footer: hasUserTags ? (
         <DualTagStrip userTags={sec.userTags} max={5} />
       ) : undefined,
       metrics: [
-        { label: "负责项目组", value: `${sec.groupCount} 个` },
-        { label: "挂载渠道账号", value: `${sec.channelCount ?? 0} 个` },
-        ...(sec.pendingApprovals > 0 ? [{ label: "待批复", value: `${sec.pendingApprovals} 项` }] : []),
+        {
+          label: t("written.sec.card.metricGroupsLabel", "负责项目组"),
+          value: t("written.sec.card.countUnit", "{count} 个", { count: sec.groupCount }),
+        },
+        {
+          label: t("written.sec.card.metricChannelsLabel", "挂载渠道账号"),
+          value: t("written.sec.card.countUnit", "{count} 个", { count: sec.channelCount ?? 0 }),
+        },
+        ...(sec.pendingApprovals > 0
+          ? [
+              {
+                label: t("written.sec.card.metricApprovalsLabel", "待批复"),
+                value: t("written.sec.card.approvalUnit", "{count} 项", { count: sec.pendingApprovals }),
+              },
+            ]
+          : []),
       ],
     };
   };
@@ -862,6 +907,19 @@ export function SecretaryPage({
 
   const mobileBack = tier === "mobile" ? () => setMobileView("list") : undefined;
 
+  const openSecretaryMarket = useCallback(() => {
+    guardUnsavedThen(() => {
+      if (createOpen) {
+        createSeqRef.current += 1;
+        pendingFlipRef.current = null;
+        setCreateOpen(false);
+        setCreateExiting(false);
+        createDirtyRef.current = false;
+      }
+      setMarketOpen("mine");
+    });
+  }, [createOpen, guardUnsavedThen]);
+
   const mySecretariesContent = (
     <div className="sp-instrument written-instrument" id="written-secretaries">
       <ListDetailLayout
@@ -875,10 +933,16 @@ export function SecretaryPage({
         mobileView={mobileView}
         detailSwapKey={createOpen ? "create" : effectiveSelectedSecId ?? "empty"}
         listActions={
-          <Button size="small" variant="primary" onClick={openCreatePane}>
-            <Icon name="plus" />
-            <span>{t("written.sec.new", "新建秘书")}</span>
-          </Button>
+          <>
+            <Button size="small" data-action="open-secretary-market" onClick={openSecretaryMarket}>
+              <Icon name="globe" />
+              <span>{t("written.market.installFromMarket", "从市场安装")}</span>
+            </Button>
+            <Button size="small" variant="primary" onClick={openCreatePane}>
+              <Icon name="plus" />
+              <span>{t("written.sec.new", "新建秘书")}</span>
+            </Button>
+          </>
         }
         listToolbar={
           <FilterBar
@@ -945,8 +1009,27 @@ export function SecretaryPage({
                 createOpen ? <span hidden /> : (
                   <EmptyState
                     inline
-                    title={secretaries.length ? "没有匹配的秘书" : "还没有配置秘书"}
-                    text={secretaries.length ? "调整筛选条件或关键词试试。" : "点「新建秘书」，打造专属人格与手机渠道分身。"}
+                    title={
+                      secretaries.length
+                        ? t("written.sec.list.noMatchTitle", "没有匹配的秘书")
+                        : t("written.sec.list.emptyTitle", "还没有配置秘书")
+                    }
+                    text={
+                      secretaries.length
+                        ? t("written.sec.list.noMatchText", "调整筛选条件或关键词试试。")
+                        : t(
+                            "written.sec.list.emptyText",
+                            "点「新建秘书」，打造专属人格与手机渠道分身，或直接从市场安装现成秘书模板。",
+                          )
+                    }
+                    actions={
+                      !secretaries.length ? (
+                        <Button size="small" data-action="open-secretary-market" onClick={openSecretaryMarket}>
+                          <Icon name="globe" />
+                          <span>{t("written.market.installFromMarket", "从市场安装")}</span>
+                        </Button>
+                      ) : undefined
+                    }
                   />
                 )
               }
@@ -963,7 +1046,7 @@ export function SecretaryPage({
               catalogSuccessSeq={catalogSuccessSeq}
               preferredHarnessRequest={createPreferredHarness}
               onOnboardingNotice={handleOnboardingSecretaryNotice}
-              active={active && activeTab === "mine"}
+              active={active && activeTab === "mine" && marketOpen !== "mine"}
               exiting={createExiting}
               onBack={tier === "mobile" ? requestCancelCreate : undefined}
               onCancel={requestCancelCreate}
@@ -986,6 +1069,7 @@ export function SecretaryPage({
               onRefreshAll={refreshAll}
               onOpenChannelTab={(focusKey) => {
                 if (focusKey) setFocusChannel({ key: focusKey, seq: ++focusChannelSeqRef.current });
+                setMarketOpen(null);
                 setActiveTab("channels");
               }}
               onOpenEvaluate={
@@ -1050,9 +1134,9 @@ export function SecretaryPage({
                         <Icon name="plus" />
                         <span>{t("written.sec.new", "新建秘书")}</span>
                       </Button>
-                      <Button onClick={() => setActiveTab("market")}>
+                      <Button data-action="open-secretary-market" onClick={openSecretaryMarket}>
                         <Icon name="globe" />
-                        <span>{t("written.sec.empty.browseMarket", "逛秘书模板")}</span>
+                        <span>{t("written.market.installFromMarket", "从市场安装")}</span>
                       </Button>
                     </>
                   ) : (
@@ -1065,9 +1149,9 @@ export function SecretaryPage({
                         <Icon name="plus" />
                         <span>{t("written.sec.new", "新建秘书")}</span>
                       </Button>
-                      <Button onClick={() => setActiveTab("market")}>
+                      <Button data-action="open-secretary-market" onClick={openSecretaryMarket}>
                         <Icon name="globe" />
-                        <span>{t("written.sec.empty.browseMarket", "逛秘书模板")}</span>
+                        <span>{t("written.market.installFromMarket", "从市场安装")}</span>
                       </Button>
                     </>
                   )
@@ -1158,7 +1242,10 @@ export function SecretaryPage({
             deleteDialogOpenRef.current = false;
             setDeleteDialogOpen(false);
             onSessionDeleted?.(secretaryListKey(target.id));
-            const settled = await Promise.allSettled([onRefreshCatalog(), loadChannels()]);
+            const settled = await Promise.allSettled([
+              onRefreshCatalog({ throwOnError: true }),
+              loadChannels({ throwOnError: true }),
+            ]);
             const refreshFailed = settled.some((entry) => entry.status === "rejected");
             const statusText = formatSecretaryDeletedStatus(
               targetName,
@@ -1211,6 +1298,7 @@ export function SecretaryPage({
 
 
   const openLocalSecretary = (secId: string) => {
+    setMarketOpen(null);
     setSelectedSecId(secId);
     setActiveTab("mine");
     if (mode === "list") setMode("split");
@@ -1218,26 +1306,19 @@ export function SecretaryPage({
   };
 
   const openLocalChannel = (pluginId?: string) => {
+    setMarketOpen(null);
     if (pluginId) setFocusChannel({ key: pluginId, seq: ++focusChannelSeqRef.current });
     setActiveTab("channels");
     void loadChannels();
   };
 
-  const unifiedMarketContent = (
+  const secretaryMarketContent = (
     <MarketPanel
       bookmark="secretary"
-      active={active && activeTab === "market"}
+      active={active && activeTab === "mine" && marketOpen === "mine"}
+      onBack={() => setMarketOpen(null)}
+      backLabel={t("written.sec.backToMine", "← 返回我的秘书")}
       onInstalled={async ({ target }) => {
-        if (target.type === "channel") {
-          if (!target.pluginRelease) throw new Error("渠道回执缺少插件信息。");
-          await loadChannels(target.pluginRelease.pluginId);
-          try {
-            await onRefreshCatalog();
-          } catch {
-            onStatus("渠道已安装，但全局目录刷新失败，请稍后手动刷新。", true);
-          }
-          return;
-        }
         if (!bridge) throw new Error("未连接到宿主。");
         const ids = target.targets.filter((row) => row.kind === "secretary").map((row) => row.id);
         if (!ids.length) throw new Error("采用回执缺少本机秘书 ID。");
@@ -1245,19 +1326,14 @@ export function SecretaryPage({
         const missing = ids.find((id) => !listed?.some((row) => row.id === id));
         if (missing) throw new Error("本机秘书列表中未找到 " + missing);
         try {
-          await onRefreshCatalog();
+          await onRefreshCatalog({ throwOnError: true });
         } catch {
-          onStatus("秘书已安装，但全局目录刷新失败，请稍后手动刷新。", true);
+          const warnText = t("written.sec.installedRefreshWarn", "秘书已安装，但全局目录刷新失败，请稍后手动刷新。");
+          onStatus(warnText, true);
+          toast.push({ tone: "warn", text: warnText });
         }
       }}
       renderPostInstallActions={(pkg) => {
-        if (pkg.type === "channel") {
-          return (
-            <Button size="small" variant="primary" onClick={() => openLocalChannel(pkg.pluginRelease?.pluginId)}>
-              {t("written.sec.postInstallChannel", "前往外部渠道配置")}
-            </Button>
-          );
-        }
         const secTargets = pkg.targets.filter((row) => row.kind === "secretary");
         return secTargets.map((row) => (
           <Button
@@ -1272,36 +1348,104 @@ export function SecretaryPage({
       }}
       onViewLocal={(target) => {
         if (target.kind === "secretary") openLocalSecretary(target.id);
-        else if (target.kind === "plugin") openLocalChannel(target.id);
       }}
       onUninstallLocal={async (target) => {
         if (!bridge || target.kind !== "secretary") return;
         const summary = secretaries.find((s) => s.id === target.id);
         const targetName = summary?.name?.trim() || target.id;
-        const takeover = resolveDeleteTakeoverSecretary(secretaries, target.id);
-        const fallbackTakeover = takeover ? takeover.name?.trim() || takeover.id : null;
-        const res = await bridge.invoke<SecretaryDeleteResponse>("secretary.delete", { secretaryId: target.id });
+        const res = await bridge.invoke<{ unboundChannels?: SecretaryDeleteResponse["unboundChannels"] }>("market.uninstall", {
+          type: "secretary_template",
+          localId: target.id,
+        });
+        setSelectedSecId((prev) => (prev === target.id ? null : prev));
         onSessionDeleted?.(secretaryListKey(target.id));
-        const settled = await Promise.allSettled([onRefreshCatalog(), loadChannels()]);
+        const settled = await Promise.allSettled([
+          onRefreshCatalog({ throwOnError: true }),
+          loadChannels({ throwOnError: true }),
+        ]);
         const failed = settled.some((entry) => entry.status === "rejected");
-        const statusText = formatSecretaryDeletedStatus(
-          targetName,
-          res?.unboundChannels,
-          fallbackTakeover,
-          { action: "uninstall", refreshFailed: failed, secretaryNames },
-        );
-        onStatus(statusText, failed);
-        toast.push({ tone: failed ? "warn" : "ok", text: statusText });
+        const unboundChannels =
+          Array.isArray(res?.unboundChannels) && res.unboundChannels.length > 0 ? res.unboundChannels : undefined;
+        if (failed || unboundChannels) {
+          const takeover = unboundChannels ? resolveDeleteTakeoverSecretary(secretaries, target.id) : null;
+          const fallbackTakeover = takeover ? takeover.name?.trim() || takeover.id : null;
+          const statusText = formatSecretaryDeletedStatus(
+            targetName,
+            unboundChannels,
+            fallbackTakeover,
+            { action: "uninstall", refreshFailed: failed, secretaryNames },
+          );
+          onStatus(statusText, failed);
+          toast.push({ tone: failed ? "warn" : "info", text: statusText });
+        }
+      }}
+    />
+  );
+
+  const channelMarketContent = (
+    <MarketPanel
+      bookmark="channel"
+      active={active && activeTab === "channels" && marketOpen === "channels"}
+      onBack={() => setMarketOpen(null)}
+      backLabel={t("written.channels.backToList", "← 返回外部渠道")}
+      onInstalled={async ({ target }) => {
+        if (!target.pluginRelease) {
+          throw new Error(t("written.channels.missingPluginReceipt", "渠道回执缺少插件信息。"));
+        }
+        await loadChannels(target.pluginRelease.pluginId);
+        try {
+          await onRefreshCatalog({ throwOnError: true });
+        } catch {
+          const warnText = t("written.channels.installedRefreshWarn", "渠道已安装，但全局目录刷新失败，请稍后手动刷新。");
+          onStatus(warnText, true);
+          toast.push({ tone: "warn", text: warnText });
+        }
+      }}
+      renderPostInstallActions={(pkg) =>
+        pkg.type === "channel" ? (
+          <Button size="small" variant="primary" onClick={() => openLocalChannel(pkg.pluginRelease?.pluginId)}>
+            {t("written.sec.postInstallChannel", "前往外部渠道配置")}
+          </Button>
+        ) : null
+      }
+      onViewLocal={(target) => {
+        if (target.kind === "plugin") openLocalChannel(target.id);
+      }}
+      onUninstallLocal={async (target) => {
+        if (!bridge || target.kind !== "plugin") return;
+        await bridge.invoke("market.plugin.uninstall", {
+          pluginId: target.id,
+          expectedType: "channel",
+        });
+        const settled = await Promise.allSettled([
+          loadChannels({ throwOnError: true }),
+          onRefreshCatalog({ throwOnError: true }),
+        ]);
+        if (settled.some((entry) => entry.status === "rejected")) {
+          const statusText = t(
+            "written.channels.uninstalledRefreshWarn",
+            "已卸载渠道插件「{id}」，但列表刷新失败，请手动刷新。",
+            { id: target.id },
+          );
+          onStatus(statusText, true);
+          toast.push({ tone: "warn", text: statusText });
+        }
       }}
     />
   );
 
   const tabs: PaperTabItem[] = [
-    { id: "mine", label: t("written.sec.tabMine", "我的秘书"), content: mySecretariesContent },
+    {
+      id: "mine",
+      label: t("written.sec.tabMine", "我的秘书"),
+      content: marketOpen === "mine" ? secretaryMarketContent : mySecretariesContent,
+    },
     {
       id: "channels",
       label: `${t("written.sec.tabChannels", "外部渠道")}${totalAccounts ? ` (${totalAccounts})` : channelGroups.length ? ` (${channelGroups.length})` : ""}`,
-      content: (
+      content: marketOpen === "channels" ? (
+        channelMarketContent
+      ) : (
         <ExternalChannelsTab
           channelGroups={channelGroups}
           networkRouting={networkRouting}
@@ -1311,12 +1455,12 @@ export function SecretaryPage({
           focusChannelKey={focusChannel?.key ?? null}
           focusChannelSeq={focusChannel?.seq ?? 0}
           onDirtyChange={handleChannelDirtyChange}
+          onOpenMarket={() => setMarketOpen("channels")}
           onRefresh={loadChannels}
           onStatus={onStatus}
         />
       ),
     },
-    { id: "market", label: t("written.sec.tabMarket", "市场"), content: unifiedMarketContent },
   ];
 
   return (
@@ -1326,9 +1470,14 @@ export function SecretaryPage({
         surface="embedded"
         tabs={tabs}
         activeId={activeTab}
-        onChange={(next) => {
+        onChange={(nextRaw) => {
+          const next = nextRaw as "mine" | "channels";
           if (next === activeTab) return;
-          if (activeTab === "mine") {
+          const commitSwitch = () => {
+            setMarketOpen(null);
+            setActiveTab(next);
+          };
+          if (activeTab === "mine" && marketOpen !== "mine") {
             guardUnsavedThen(() => {
               if (createOpen) {
                 createSeqRef.current += 1;
@@ -1337,11 +1486,11 @@ export function SecretaryPage({
                 setCreateExiting(false);
                 createDirtyRef.current = false;
               }
-              setActiveTab(next);
+              commitSwitch();
             });
             return;
           }
-          if (activeTab === "channels" && channelDirtyRef.current.dirty) {
+          if (activeTab === "channels" && marketOpen !== "channels" && channelDirtyRef.current.dirty) {
             const areaText = channelDirtyRef.current.labels.length
               ? `（${channelDirtyRef.current.labels.join("、")}）`
               : "";
@@ -1349,11 +1498,11 @@ export function SecretaryPage({
               title: "放弃未保存修改？",
               text: `当前外部渠道账号存在未保存改动${areaText}，切换页签将放弃草稿，确定继续吗？`,
               confirmLabel: "放弃并切换",
-              action: () => setActiveTab(next),
+              action: commitSwitch,
             });
             return;
           }
-          setActiveTab(next);
+          commitSwitch();
         }}
         ariaLabel={t("written.sec.navAria", "秘书与外部渠道分区")}
       />

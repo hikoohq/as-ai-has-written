@@ -314,7 +314,6 @@ const WRITTEN_MESSAGES: MessageBundle = {
   // ExternalChannelsTab & ChannelDetailPane & ChannelAccessSections
   "written.channels.listTitle": { "zh-CN": "外部渠道账号", en: "Channel Accounts" },
   "written.channels.new": { "zh-CN": "新建账号", en: "New Account" },
-  "written.channels.openPluginManager": { "zh-CN": "去插件管理安装渠道", en: "Install Channels in Plugins" },
   "written.channels.search": { "zh-CN": "搜索渠道或账号…", en: "Search channels or accounts…" },
   "written.channels.testConn": { "zh-CN": "测试连接", en: "Test Connection" },
   "written.channels.syncWebhook": { "zh-CN": "同步 Webhook", en: "Sync Webhook" },
@@ -482,7 +481,6 @@ const WRITTEN_MESSAGES: MessageBundle = {
   // Secretary tabs & cards (migrated from .wsc-* to U0a .spc-*)
   "written.sec.tabMine": { "zh-CN": "我的秘书", en: "My Secretaries" },
   "written.sec.tabChannels": { "zh-CN": "外部渠道", en: "External Channels" },
-  "written.sec.tabMarket": { "zh-CN": "市场", en: "Market" },
   "written.sec.navAria": { "zh-CN": "秘书与外部渠道分区", en: "Secretary & Channels sections" },
   "written.sec.subtabBasic": { "zh-CN": "基础与权限", en: "Basics & Access" },
   "written.sec.subtabPersona": { "zh-CN": "人格与记忆", en: "Persona & Memory" },
@@ -1838,9 +1836,94 @@ const WRITTEN_MESSAGES: MessageBundle = {
 
   // 0.3.17 Onboarding handoff & in-place empty states
   "written.empty.scanEngine": { "zh-CN": "扫描本机 AI 工具", en: "Scan Local AI Engines" },
-  "written.channels.emptyNoPlugins": {
-    "zh-CN": "想在手机上找秘书？到「设置 → 插件管理」或市场安装聊天渠道插件。",
-    en: "Install external chat channel plugins from Settings → Plugins or Market of AI to message your secretary on mobile.",
+  "written.channels.emptyNoPluginsTitle": {
+    "zh-CN": "尚未安装外部渠道插件",
+    en: "No External Channel Plugins Installed",
+  },
+  "written.channels.emptyNoPluginsText": {
+    "zh-CN": "从外部渠道市场安装官方或社区聊天渠道插件，在手机上随时联系秘书。",
+    en: "Install official or community chat channel plugins from the channel market to message your secretary on mobile.",
+  },
+  "written.channels.emptyNoAccountsTitle": {
+    "zh-CN": "还没有外部渠道账号",
+    en: "No Channel Accounts Yet",
+  },
+  "written.channels.emptyNoAccountsText": {
+    "zh-CN": "点「新建账号」在同一渠道下添加多个独立机器人/账号并按 N:1 挂载给秘书，或从市场安装更多渠道插件。",
+    en: "Click New Account to add bots/accounts under an installed channel, or install more channel plugins from the market.",
+  },
+  "written.channels.emptyCenterTitle": {
+    "zh-CN": "外部渠道多账号收口中心",
+    en: "External Channels & Multi-Account Hub",
+  },
+  "written.channels.emptyCenterText": {
+    "zh-CN": "支持同一平台新建多个独立账号（独立 Vault 凭据与运行态），严格 N:1 挂载给秘书（1 账号 ≤ 1 秘书，1 秘书可挂多账号）。",
+    en: "Create isolated accounts per platform with dedicated Vault credentials and bind each account strictly N:1 to a secretary.",
+  },
+  "written.channels.newLong": { "zh-CN": "新建渠道账号", en: "New Channel Account" },
+  "written.channels.backToList": { "zh-CN": "← 返回外部渠道", en: "← Back to Channels" },
+  "written.channels.missingPluginReceipt": {
+    "zh-CN": "渠道回执缺少插件信息。",
+    en: "The channel installation receipt is missing plugin details.",
+  },
+  "written.channels.installedRefreshWarn": {
+    "zh-CN": "渠道已安装，但全局目录刷新失败，请稍后手动刷新。",
+    en: "Channel installed, but refreshing the global catalog failed. Please refresh manually.",
+  },
+  "written.channels.uninstalledRefreshWarn": {
+    "zh-CN": "已卸载渠道插件「{id}」，但列表刷新失败，请手动刷新。",
+    en: "Uninstalled channel plugin \"{id}\", but refreshing the list failed. Please refresh manually.",
+  },
+  "written.market.installFromMarket": { "zh-CN": "从市场安装", en: "Install from Market" },
+  "written.sec.backToMine": { "zh-CN": "← 返回我的秘书", en: "← Back to Secretaries" },
+  "written.sec.soulSummaryAria": { "zh-CN": "秘书人格与工作准则摘要", en: "Secretary persona & guidelines summary" },
+  "written.sec.defaultSummary": {
+    "zh-CN": "个人 AI 秘书 · 支持独立 Soul 人格、个人记忆与多外部渠道账号分身",
+    en: "Personal AI secretary with custom SOUL persona, memory, and multi-channel accounts.",
+  },
+  "written.sec.card.noIdentity": { "zh-CN": "未选身份", en: "No identity" },
+  "written.sec.card.defaultHarness": { "zh-CN": "{harness}（默认）", en: "{harness} (default)" },
+  "written.sec.card.memoryTag": { "zh-CN": "记忆", en: "Memory" },
+  "written.sec.card.patrolTag": { "zh-CN": "巡检 {minutes}m", en: "Patrol {minutes}m" },
+  "written.sec.card.counts": {
+    "zh-CN": "{groups} 组 · {channels} 账号",
+    en: "{groups} groups · {channels} accounts",
+  },
+  "written.sec.card.metricGroupsLabel": { "zh-CN": "负责项目组", en: "Managed Groups" },
+  "written.sec.card.metricChannelsLabel": { "zh-CN": "挂载渠道账号", en: "Channel Accounts" },
+  "written.sec.card.metricApprovalsLabel": { "zh-CN": "待批复", en: "Pending Approvals" },
+  "written.sec.card.countUnit": { "zh-CN": "{count} 个", en: "{count}" },
+  "written.sec.card.approvalUnit": { "zh-CN": "{count} 项", en: "{count}" },
+  "written.sec.list.noMatchTitle": { "zh-CN": "没有匹配的秘书", en: "No Matching Secretaries" },
+  "written.sec.list.noMatchText": {
+    "zh-CN": "调整筛选条件或关键词试试。",
+    en: "Try adjusting your filters or search query.",
+  },
+  "written.sec.list.emptyTitle": { "zh-CN": "还没有配置秘书", en: "No Secretaries Configured Yet" },
+  "written.sec.list.emptyText": {
+    "zh-CN": "点「新建秘书」，打造专属人格与手机渠道分身，或直接从市场安装现成秘书模板。",
+    en: "Click New Secretary to create a custom persona, or install a ready-made secretary template from the Market.",
+  },
+  "written.sec.installedRefreshWarn": {
+    "zh-CN": "秘书已安装，但全局目录刷新失败，请稍后手动刷新。",
+    en: "Secretary installed, but refreshing the catalog failed. Please refresh manually.",
+  },
+  "written.templates.backToMine": { "zh-CN": "← 返回我的模板", en: "← Back to Templates" },
+  "written.templates.list.loadingTitle": { "zh-CN": "正在加载模板…", en: "Loading templates…" },
+  "written.templates.list.noMatchTitle": { "zh-CN": "没有匹配的模板", en: "No Matching Templates" },
+  "written.templates.list.noMatchText": { "zh-CN": "调整关键词试试。", en: "Try adjusting your search query." },
+  "written.templates.list.emptyTitle": { "zh-CN": "还没有项目组模板", en: "No Project Group Templates Yet" },
+  "written.templates.list.emptyText": {
+    "zh-CN": "点「新建模板」手写蓝图、点「从组提取」沉淀现有项目组，或直接从市场安装现成模板。",
+    en: "Click New Template to author a blueprint, extract one from an existing group, or install one from the Market.",
+  },
+  "written.templates.installedRefreshWarn": {
+    "zh-CN": "项目组模板已安装，但全局目录刷新失败，请稍后手动刷新。",
+    en: "Group template installed, but refreshing the catalog failed. Please refresh manually.",
+  },
+  "written.templates.uninstalledRefreshWarn": {
+    "zh-CN": "已卸载模板「{id}」，但列表刷新失败，请手动刷新。",
+    en: "Uninstalled template \"{id}\", but refreshing the list failed. Please refresh manually.",
   },
   "written.chat.empty.loadingTitle": { "zh-CN": "正在加载对话会话…", en: "Loading conversations…" },
   "written.chat.empty.loadingText": { "zh-CN": "正在连接 Hikoo 宿主并读取会话列表。", en: "Connecting to Hikoo host and loading sessions." },
@@ -1923,13 +2006,11 @@ const WRITTEN_MESSAGES: MessageBundle = {
     "zh-CN": "还没有能用来和秘书聊天的 AI 工具。先扫描电脑上已装的 AI 工具并确认信任，就能创建私人秘书。",
     en: "No interactive local engine is ready for secretaries yet. Scan and trust an installed tool to create one.",
   },
-  "written.sec.empty.browseMarket": { "zh-CN": "逛秘书模板", en: "Browse Secretary Market" },
   "written.templates.empty.title": { "zh-CN": "项目组模板蓝图库", en: "Project Group Templates" },
   "written.templates.empty.text": {
     "zh-CN": "把常用多 AI 团队分工、工具与规矩存为独立模板，也可直接去市场挑选现成团队一键套用。",
     en: "Save reusable multi-AI team structures, tools, and rules, or browse the Market for ready-made team blueprints.",
   },
-  "written.templates.empty.browseMarket": { "zh-CN": "逛模板市场", en: "Browse Template Market" },
   "written.onboarding.secFallbackDispatchOnly": {
     "zh-CN": "刚启用的引擎仅支持项目组/CLI，已自动切换为默认可用对话引擎。",
     en: "The selected engine only supports Project Groups/CLI; switched to your default interactive engine.",

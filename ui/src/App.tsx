@@ -937,8 +937,9 @@ export function App() {
     [bridge, setStatus],
   );
   refreshCatalogRef.current = () => refreshCatalog();
-  const refreshCatalogVoid = useCallback(async () => {
-    await refreshCatalog();
+  const refreshCatalogVoid = useCallback(async (options?: { throwOnError?: boolean }) => {
+    const next = await refreshCatalog();
+    if (!next && options?.throwOnError) throw new Error("catalog_refresh_failed");
   }, [refreshCatalog]);
 
   const scheduleCatalogRefresh = useCallback(() => {

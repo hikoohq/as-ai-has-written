@@ -50,6 +50,7 @@ export interface ExternalChannelsTabProps {
   focusChannelKey?: string | null;
   focusChannelSeq?: number;
   onDirtyChange?: (dirty: boolean, dirtyLabels: string[]) => void;
+  onOpenMarket: () => void;
   onRefresh: () => Promise<void>;
   onStatus: (text: string, error?: boolean) => void;
 }
@@ -63,6 +64,7 @@ export function ExternalChannelsTab({
   focusChannelKey,
   focusChannelSeq = 0,
   onDirtyChange,
+  onOpenMarket,
   onRefresh,
   onStatus,
 }: ExternalChannelsTabProps) {
@@ -323,9 +325,6 @@ export function ExternalChannelsTab({
   };
 
   const mobileBack = tier === "mobile" ? () => setMobileView("list") : undefined;
-  const openPluginsSettings = useCallback(() => {
-    void bridge?.invoke("shell.navigate", { pageId: "settings", tab: "plugins" }).catch(() => {});
-  }, [bridge]);
 
   return (
     <div className="sp-instrument written-instrument" id="written-external-channels">
@@ -340,7 +339,16 @@ export function ExternalChannelsTab({
         mobileView={mobileView}
         detailSwapKey={selectedAccount ? channelAccountKey(selectedAccount.pluginId, selectedAccount.accountId) : "empty"}
         listActions={
-          <div className="written-inline-actions">
+          <>
+            <Button
+              size="small"
+              variant={channelGroups.length > 0 ? "default" : "primary"}
+              data-action="open-channel-market"
+              onClick={() => guardUnsavedThen(onOpenMarket)}
+            >
+              <Icon name="globe" />
+              <span>{t("written.market.installFromMarket", "从市场安装")}</span>
+            </Button>
             {channelGroups.length > 0 && (
               <Button size="small" variant="primary" onClick={openCreateDrawer}>
                 <Icon name="plus" />
@@ -350,7 +358,7 @@ export function ExternalChannelsTab({
             <Button size="small" variant="quiet" busy={loading} onClick={() => void onRefresh()}>
               <Icon name="refresh" />
             </Button>
-          </div>
+          </>
         }
         listToolbar={
           <FilterBar
@@ -392,24 +400,41 @@ export function ExternalChannelsTab({
                     : accounts.length
                       ? "没有匹配的渠道账号"
                       : channelGroups.length
-                        ? "还没有外部渠道账号"
-                        : "尚未安装外部渠道插件"
+                        ? t("written.channels.emptyNoAccountsTitle", "还没有外部渠道账号")
+                        : t("written.channels.emptyNoPluginsTitle", "尚未安装外部渠道插件")
                 }
                 text={
                   accounts.length
                     ? "调整状态、平台或关键词筛选试试。"
                     : channelGroups.length
-                      ? "点「新建账号」在同一渠道下添加多个独立机器人/账号并按 N:1 挂载给秘书。"
+                      ? t(
+                          "written.channels.emptyNoAccountsText",
+                          "点「新建账号」在同一渠道下添加多个独立机器人/账号并按 N:1 挂载给秘书，或从市场安装更多渠道插件。",
+                        )
                       : t(
-                          "written.channels.emptyNoPlugins",
-                          "想在手机上找秘书？到「设置 → 插件管理」或市场安装聊天渠道插件。",
+                          "written.channels.emptyNoPluginsText",
+                          "从外部渠道市场安装官方或社区聊天渠道插件，在手机上随时联系秘书。",
                         )
                 }
                 actions={
-                  !loading && !accounts.length && !channelGroups.length ? (
-                    <Button size="small" variant="primary" onClick={openPluginsSettings}>
-                      <span>{t("written.channels.openPluginManager", "去插件管理安装渠道")}</span>
-                    </Button>
+                  !loading && !accounts.length ? (
+                    <>
+                      {channelGroups.length > 0 && (
+                        <Button size="small" variant="primary" onClick={openCreateDrawer}>
+                          <Icon name="plus" />
+                          <span>{t("written.channels.new", "新建账号")}</span>
+                        </Button>
+                      )}
+                      <Button
+                        size="small"
+                        variant={channelGroups.length > 0 ? "default" : "primary"}
+                        data-action="open-channel-market"
+                        onClick={() => guardUnsavedThen(onOpenMarket)}
+                      >
+                        <Icon name="globe" />
+                        <span>{t("written.market.installFromMarket", "从市场安装")}</span>
+                      </Button>
+                    </>
                   ) : undefined
                 }
               />
@@ -434,19 +459,28 @@ export function ExternalChannelsTab({
             <div className="written-empty-center">
               <EmptyState
                 center
-                title="外部渠道多账号收口中心"
-                text="支持同一平台新建多个独立账号（独立 Vault 凭据与运行态），严格 N:1 挂载给秘书（1 账号 ≤ 1 秘书，1 秘书可挂多账号）。"
+                title={t("written.channels.emptyCenterTitle", "外部渠道多账号收口中心")}
+                text={t(
+                  "written.channels.emptyCenterText",
+                  "支持同一平台新建多个独立账号（独立 Vault 凭据与运行态），严格 N:1 挂载给秘书（1 账号 ≤ 1 秘书，1 秘书可挂多账号）。",
+                )}
                 actions={
-                  channelGroups.length > 0 ? (
-                    <Button variant="primary" onClick={openCreateDrawer}>
-                      <Icon name="plus" />
-                      <span>新建渠道账号</span>
+                  <>
+                    {channelGroups.length > 0 && (
+                      <Button variant="primary" onClick={openCreateDrawer}>
+                        <Icon name="plus" />
+                        <span>{t("written.channels.newLong", "新建渠道账号")}</span>
+                      </Button>
+                    )}
+                    <Button
+                      variant={channelGroups.length > 0 ? "default" : "primary"}
+                      data-action="open-channel-market"
+                      onClick={() => guardUnsavedThen(onOpenMarket)}
+                    >
+                      <Icon name="globe" />
+                      <span>{t("written.market.installFromMarket", "从市场安装")}</span>
                     </Button>
-                  ) : (
-                    <Button variant="primary" onClick={openPluginsSettings}>
-                      <span>{t("written.channels.openPluginManager", "去插件管理安装渠道")}</span>
-                    </Button>
-                  )
+                  </>
                 }
               />
             </div>

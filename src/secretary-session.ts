@@ -26,7 +26,7 @@ import { requireSecretaryPermission, resolveSecretaryPermissions } from './secre
 import {
   archiveSessionRecord, clearSessionBinding, continuityStartSeq, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly,
   resolveSecretaryDisplayName, secretaryDisplayName, secretaryIdentityFingerprint, SecretaryItemStore,
-  type SecretaryApproval, type SecretaryApprovalMode, type SecretaryChatEntry, type SecretaryConfig,
+  type PersistedTurn, type SecretaryApproval, type SecretaryApprovalMode, type SecretaryChatEntry, type SecretaryConfig,
   type SecretarySessionInfo, type SecretaryStore,
   type SecretaryChannelSource,
 } from './secretary-store.js';
@@ -51,7 +51,7 @@ export type ChannelSecretarySend = { source: SecretaryChannelSource; attachments
 type OpenOptions = { attachment?: Attachment; closing?: Promise<void>; liveSessions?: SessionSummary[]; adoptOnly?: boolean;
   handoff?: { previous?: Active; prompt: string; afterSeq: number; throughSeq: number; temporary?: boolean; automaticBytes?: number;
     fallback?: FallbackTransition } };
-type InvalidateOptions = { deferClose?: boolean; emitChanged?: boolean; askUserReason?: AskUserCancelReason };
+type InvalidateOptions = { deferClose?: boolean; emitChanged?: boolean; askUserReason?: AskUserCancelReason; cancelledTurns?: PersistedTurn[] };
 type CommandObservation = {
   catalog?: Catalog; status?: HarnessSessionStatus; targetId?: string; adapters?: Awaited<ReturnType<Members['adapters']>>;
 };
@@ -614,7 +614,7 @@ export class SecretarySlot {
     let closing: Promise<void> | undefined;
     const close = () => closing ??= this.tui.onMemberStop(this.id).finally(() => this.sessionQueue.run(() => this.close(sessionId)));
     this.clearLocal(clearMetrics, options?.askUserReason);
-    const cancelled = await this.turns.clearDisk();
+    const cancelled = options?.cancelledTurns ?? await this.turns.clearDisk();
     if (options?.emitChanged !== false) this.changed();
     if (!options?.deferClose) void close().catch(() => {});
     return { cancelled, close };

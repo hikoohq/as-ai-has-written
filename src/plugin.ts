@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type ChannelAccountBindSecretaryInput, type ChannelAccountBindSecretaryResponse, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type QuotaScopeRef, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
+import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, MARKET_CAPABILITY, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type ChannelAccountBindSecretaryInput, type ChannelAccountBindSecretaryResponse, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type QuotaScopeRef, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { configDigest, object, readCatalog, resolveHikooHome, resolveWorkspaceArchived, workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
@@ -95,7 +95,7 @@ const templateInput = templateMetadataSchema.pick({ description: true }).extend(
 const templateSaveInput = templateInput.extend({ group: z.unknown(), create: z.boolean().optional() });
 const marketAccess = { kind: 'plugin', allowPrivileges: ['market', 'evaluation'] } as const;
 const marketIdSchema = z.strictObject({ id: hikooIdSchema });
-const marketApplyAccess = { kind: 'plugin', allowPrivileges: ['market'] } as const;
+const marketWriteAccess = { kind: 'plugin', allowPrivileges: ['market'] } as const;
 const marketApplySchema = marketIdSchema.extend({
   expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).nullable(), document: z.record(z.string(), z.unknown()),
 });
@@ -260,7 +260,14 @@ export const createAsAiHasWrittenPlugin = (
   const removeResourceTags = (kind: 'template' | 'secretary', id: string) =>
     context.host.callCapability('hikoo.core', 'tags.remove', { kind, id }).catch(error =>
       context.logger.warn('Failed to clear private tags after deletion.', { kind, id, error: String(error) }));
+  const forgetMarketReceipt = (type: 'group_template' | 'secretary_template', localId: string) =>
+    context.host.callCapability(MARKET_CAPABILITY, 'market.adopted.forget', { type, localId }).catch(() => undefined);
   const templates = new GroupTemplates(store.home, setTemplateUserTags);
+  const deleteTemplate = (id: string) => kit.queue.run('templates', async () => {
+    const result = await templates.delete(id);
+    await removeResourceTags('template', id);
+    return result;
+  });
   const liveTurns = new LiveTurnTracker();
   const askUser = new AskUserCoordinator(scope => kit.events.emit('askUser.changed', { scope }));
   const resumeDeliveries = (recovery?: Parameters<DeliveryQueue['all']>[0]) => {
@@ -381,7 +388,7 @@ export const createAsAiHasWrittenPlugin = (
       : channelBridge.onSecretaryMessage(secretaryId, text, replyTo),
     (secretaryId, messageId, outcome) => channelBridge.onSecretaryFailure(secretaryId, messageId, outcome),
     configs => channelBridge.countBindingsBySecretary(configs), id => channelBridge.hasExplicitBindingsForSecretary(id),
-    (id, configs, nextChiefId) => channelBridge.unbindSecretary(id, configs, nextChiefId), quota, historianMode);
+    (id, configs, nextChiefId, registerRollback) => channelBridge.unbindSecretary(id, configs, nextChiefId, registerRollback), quota, historianMode);
   const secretaryFallback = secretary.attachFallback(quota, kit.queue);
   quota.setChangeHandler(() => { fallback.quotaChanged(); secretaryFallback.quotaChanged(); });
   quota.setAlertHandler((snapshot, meta) => secretary.notifyQuotaAlert(snapshot, meta));
@@ -397,14 +404,16 @@ export const createAsAiHasWrittenPlugin = (
     return chartSaved;
   };
   secretary.attachGroupCreated(onGroupCreated);
-  const deleteSecretary = ({ secretaryId, handoffToSecretaryId }: z.infer<typeof secretaryDeleteInputSchema>,
-    selfDelete?: SecretaryActionContext['afterReceipt']) =>
-    secretary.delete(secretaryId, { handoffToSecretaryId, selfDelete,
+  const removeSecretary = ({ secretaryId, handoffToSecretaryId }: z.infer<typeof secretaryDeleteInputSchema>,
+    options: { selfDelete?: SecretaryActionContext['afterReceipt']; archiveData?: boolean } = {}) =>
+    secretary.delete(secretaryId, { handoffToSecretaryId, ...options,
       afterDelete: async () => {
         await removeResourceTags('secretary', secretaryId);
         await listPrefs.remove('secretary:' + secretaryId);
       },
     });
+  const deleteSecretary = (input: z.infer<typeof secretaryDeleteInputSchema>, archiveData = false) =>
+    kit.queue.run('secretary-config', () => removeSecretary(input, { archiveData }));
   const secretaryFallbackInput = secretaryTargetInputSchema.extend({ identityId: hikooIdSchema.optional() });
   const channelBridge: ChannelBridge = new ChannelBridge(context, kit.events, secretary, () => store.changed('', { secretaryChanged: true }));
   const requireSecretary = async (id: string) => {
@@ -807,16 +816,23 @@ export const createAsAiHasWrittenPlugin = (
       capability: 'groups', access: marketAccess, input: marketIdSchema, handler: ({ id }) => templates.marketExport(id),
     }),
     'market.templates.apply': rpcMethod({
-      capability: 'groups', access: marketApplyAccess, input: marketTemplateApply,
+      capability: 'groups', access: marketWriteAccess, input: marketTemplateApply,
       handler: p => templates.marketApply(p),
+    }),
+    'market.templates.delete': rpcMethod({
+      capability: 'groups', access: marketWriteAccess, input: marketIdSchema, handler: ({ id }) => deleteTemplate(id),
     }),
     'market.secretaries.inspect': rpcMethod({ capability: 'groups', access: marketAccess, input: marketIdSchema, handler: ({ id }) => secretary.marketInspect(id) }),
     'market.secretaries.export': rpcMethod({
       capability: 'groups', access: marketAccess, input: marketIdSchema, handler: ({ id }) => secretary.marketExport(id),
     }),
     'market.secretaries.apply': rpcMethod({
-      capability: 'groups', access: marketApplyAccess, input: marketSecretaryApply,
+      capability: 'groups', access: marketWriteAccess, input: marketSecretaryApply,
       handler: p => kit.queue.run('secretary-config', () => secretary.marketApply(p)),
+    }),
+    'market.secretaries.delete': rpcMethod({
+      capability: 'groups', access: marketWriteAccess, input: marketIdSchema,
+      handler: ({ id }) => deleteSecretary({ secretaryId: id }, true),
     }),
     'evaluation.groups.inspect': rpcMethod({
       capability: 'groups', access: marketAccess,
@@ -867,11 +883,11 @@ export const createAsAiHasWrittenPlugin = (
     'templates.extract': ownUi({ input: templateExtractInput, handler: p => extractTemplate(p) }, 'templates'),
     'templates.delete': ownUi({
       input: templateTarget, handler: async ({ id }) => {
-        const result = await templates.delete(id);
-        await removeResourceTags('template', id);
+        const result = await deleteTemplate(id);
+        await forgetMarketReceipt('group_template', id);
         return result;
       },
-    }, 'templates'),
+    }),
     'chat.list': ownUi({ input: chatListInput, handler: p => chat.list(p) }),
     'chat.send': ownUi({ handler: p => chat.send(p) }),
     'attachments.upload': ownUi({ input: attachmentUploadInput, handler: p => {
@@ -988,8 +1004,12 @@ export const createAsAiHasWrittenPlugin = (
     'secretary.setChief': ownUi({ input: secretaryTargetInputSchema, handler: ({ secretaryId }) => secretary.setChief(secretaryId) }, 'secretary-config'),
     'secretary.delete': ownUi({
       input: secretaryDeleteInputSchema,
-      handler: p => deleteSecretary(p),
-    }, 'secretary-config'),
+      handler: async p => {
+        const result = await deleteSecretary(p);
+        await forgetMarketReceipt('secretary_template', p.secretaryId);
+        return result;
+      },
+    }),
     'secretary.setUserTags': ownUi({
       input: secretarySetUserTagsInput, handler: ({ secretaryId, tags }) => secretary.setUserTags(secretaryId, tags),
     }, 'secretary-config'),
@@ -1136,7 +1156,8 @@ export const createAsAiHasWrittenPlugin = (
     if (!actor.isChief && (action.scope === 'chief' || method.startsWith('secretary.'))) throw chiefSecretaryRequired(action.action);
     if (method === 'secretary.configure' || method === 'secretary.delete' || method === 'secretary.setChief' ||
         method === 'secretary.create' || method === 'secretary.setUserTags' || method === 'secretary.setGroups') {
-      return kit.queue.run('secretary-config', async () => {
+      let deletedSecretaryId: string | undefined;
+      const result = await kit.queue.run('secretary-config', async () => {
         if (!(await secretary.activeGroupActor(secretaryId)).isChief) throw chiefSecretaryRequired(action.action);
         if (method === 'secretary.create') return secretary.create(parseWithSchema(secretaryCreateInputSchema, params, method));
         if (method === 'secretary.setChief') return secretary.setChief(parseWithSchema(secretaryTargetInputSchema, params, method).secretaryId);
@@ -1151,11 +1172,15 @@ export const createAsAiHasWrittenPlugin = (
         }
         if (method === 'secretary.delete') {
           const input = parseWithSchema(secretaryDeleteInputSchema, params, method);
-          return deleteSecretary(input, input.secretaryId === secretaryId ? actor.afterReceipt : undefined);
+          const removed = await removeSecretary(input, { selfDelete: input.secretaryId === secretaryId ? actor.afterReceipt : undefined });
+          deletedSecretaryId = input.secretaryId;
+          return removed;
         }
         const { secretaryId: targetId, ...settings } = parseWithSchema(secretaryConfigureInputSchema, params, method);
         return secretary.configure(targetId, settings, { actor: 'chief', deferStop: targetId === secretaryId ? actor.afterReceipt : undefined });
       });
+      if (deletedSecretaryId) await forgetMarketReceipt('secretary_template', deletedSecretaryId);
+      return result;
     }
     if (method.startsWith('secretary.') && !(await secretary.activeGroupActor(secretaryId)).isChief) {
       throw chiefSecretaryRequired(action.action);

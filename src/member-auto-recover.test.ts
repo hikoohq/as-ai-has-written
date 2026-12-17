@@ -87,6 +87,7 @@ test('stop all cancels recoveries in backoff, during enumeration, and during a s
   const start = async () => (await f.rpc<{ id: string }>('members.start', target)).id;
   const stopAll = () => f.rpc('members.stopAll', { workspaceId: target.workspaceId });
   const empty = { workspaceId: target.workspaceId, stopped: [], failed: [] };
+  const stopped = { ...empty, stopped: [target.memberId] };
   const pop = async (report: boolean) => {
     const id = await start();
     assert.equal(f.live.delete(id), true);
@@ -111,10 +112,11 @@ test('stop all cancels recoveries in backoff, during enumeration, and during a s
   for (const report of [true, false]) {
     await pop(report);
     const opens = f.called('sessions.openMember').length;
-    assert.deepEqual(await stopAll(), empty);
+    assert.deepEqual(await stopAll(), stopped);
     t.mock.timers.tick(60_000);
     while (activeMembers?.isChanging(target.workspaceId, target.memberId)) await setImmediate();
     assert.equal(f.called('sessions.openMember').length, opens);
+    assert.deepEqual(await stopAll(), empty);
   }
 
   await pop(true);
@@ -132,7 +134,7 @@ test('stop all cancels recoveries in backoff, during enumeration, and during a s
     assert.equal(await Promise.race([cancelling.promise.then(() => 'cancelling'), stop.then(() => 'finished')]), 'cancelling');
     assert.equal(f.live.has(sessionId), true);
   } finally { release.resolve(); }
-  assert.deepEqual(await stop, empty);
+  assert.deepEqual(await stop, stopped);
   assert.equal(f.live.has(sessionId), false);
   assert.ok(f.called('harness.closeSession').some(params => params.sessionId === sessionId));
 });

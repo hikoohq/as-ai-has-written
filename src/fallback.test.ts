@@ -267,7 +267,9 @@ test('IdleWatch keeps a group-level quota wait quiet even for a seat without a b
     { scope: 'gateway', scopeId: 'worker-quota', snapshot: { scope: 'gateway', scopeId: 'worker-quota',
       state, checkedAt: stamp, source: 'adapter-query', resetsAt: new Date(Date.now() + 60_000).toISOString() } });
   quota('exhausted');
-  await f.send({ text: 'Work waiting on quota', mentions: ['worker'] });
+  const project = await f.store.project(f.workspaceId);
+  await f.store.appendEvent(project, { type: 'message', from: 'user', text: 'Work waiting on quota', mentions: ['worker'], rootUserMessageId: 'pending' }, 'pending');
+  await f.store.appendEvent(project, { type: 'delivery', messageId: 'pending', to: 'worker', auto: false, status: 'queued' });
   let polls = 0;
   const watcher = f.watch({ intervalMs: 10, stalledMinutes: 0, onSnapshot: () => { polls++; } });
   await until(() => polls >= 2);

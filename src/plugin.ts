@@ -10,7 +10,7 @@ import { AskUserCoordinator, askUserInputs } from './ask-user.js';
 import { GROUP_TOOLS, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS,
   setupWorkspaceSchema, workspaceInspectTargetsSchema, type WorkspaceCleanupSummary, type WorkspaceInspectTargetsResult } from './contract.js';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
-import { createStoreQueue, GroupStore, hasGroupSecretary, id, text } from './store.js';
+import { createStoreQueue, GroupStore, hasGroupSecretary, id, text, type ProjectGroup } from './store.js';
 import { getGroupUsage } from './group-usage.js';
 import { HistorianService, historianInputs } from './historian.js';
 import {
@@ -27,7 +27,7 @@ import { Members, type SessionSummary } from './members.js';
 import { MemberFallback } from './member-fallback.js';
 import { DeliveryQueue } from './delivery.js';
 import { safeFailureReason } from './delivery-errors.js';
-import { Chat } from './chat.js';
+import { Chat, type AfterGroupReceipt, type GroupStopResult } from './chat.js';
 import { listDocs, readDoc } from './docs.js';
 import { localFileReadInput, readLocalFile } from './local-file.js';
 import { clearProgress, progressPatchSchema, readProgress, writeProgressPatch } from './progress.js';
@@ -226,7 +226,85 @@ export const createAsAiHasWrittenPlugin = (
     return active.length > 0;
   };
   const reclaimWorkspaceServices = (workspaceId: string) => members.workspaceServices.reclaim(workspaceId);
+  const pendingSelfStops = new Map<string, Promise<void>>();
+  const runWorkspaceLifecycle = <T>(workspaceId: string, work: () => Promise<T>) => kit.queue.run('group-lifecycle:' + workspaceId, async () => {
+    await pendingSelfStops.get(workspaceId);
+    return work();
+  });
+  const stopAllWorkspaceMembers = async (workspaceId: string, { excludeMemberId, previous }: {
+    excludeMemberId?: string; previous?: ProjectGroup;
+  } = {}): Promise<GroupStopResult> => {
+    chat.cancelWorkspaceDeferredStarts(workspaceId);
+    const { group } = await store.project(workspaceId);
+    const roster = previous ? [...new Map([...previous.members, ...group.members].map(member => [member.id, member])).values()] : group.members;
+    const memberNames = new Map(roster.map(member => [member.id, memberDisplayName(member)]));
+    const stopped: string[] = [], failed: GroupStopResult['failed'] = [];
+    const onFailure = (memberId: string, error: unknown) => {
+      const message = safeFailureReason(error, '停用未能完成');
+      members.markStopFailure(workspaceId, memberId, message);
+      failed.push({ memberId, memberName: memberNames.get(memberId) ?? memberId, message });
+    };
+    let pendingStop: string | undefined;
+    try {
+      await members.cancelWorkspaceAutoRecoveries(workspaceId);
+      const targets = await members.stoppableMemberIds(workspaceId, { ...group, members: roster }, onFailure)
+        .finally(() => members.cancelWorkspaceAutoRecoveries(workspaceId));
+      for (const memberId of targets) {
+        if (memberId === excludeMemberId) {
+          pendingStop = memberId;
+          continue;
+        }
+        try {
+          if ((await delivery.stop({ workspaceId, memberId })).stopped) stopped.push(memberId);
+        } catch (error) { onFailure(memberId, error); }
+      }
+    } finally {
+      await reclaimWorkspaceServices(workspaceId);
+    }
+    const preserve = new Set(failed.map(row => row.memberId));
+    if (pendingStop) preserve.add(pendingStop);
+    members.clearWorkspaceProblems(workspaceId, preserve);
+    return { stopped, failed, ...(pendingStop && { pendingStop }) };
+  };
+  const saveGroupAndStop = async <T extends { group: ProjectGroup }>(workspaceId: string,
+    save: (onInactiveSaved: (previous: ProjectGroup) => void) => Promise<T>, caller?: { memberId: string; afterReceipt: AfterGroupReceipt }): Promise<T & GroupStopResult> => {
+    const stop = async (previous: ProjectGroup) => {
+      const result = await stopAllWorkspaceMembers(workspaceId, { excludeMemberId: caller?.memberId, previous });
+      if (caller && result.pendingStop) {
+        const memberId = result.pendingStop;
+        pendingSelfStops.set(workspaceId, new Promise<void>(resolve => caller.afterReceipt(async () => {
+          try { await delivery.stop({ workspaceId, memberId }); }
+          catch (error) {
+            const message = safeFailureReason(error, '停用未能完成');
+            members.markStopFailure(workspaceId, memberId, message);
+            context.logger.error('Could not stop the group tool caller.', { workspaceId, memberId, message });
+          } finally {
+            pendingSelfStops.delete(workspaceId);
+            resolve();
+          }
+        })));
+      }
+      return result;
+    };
+    let previousGroup: ProjectGroup | undefined;
+    let saved: T;
+    try {
+      saved = await save(previous => {
+        previousGroup = previous;
+        chat.cancelWorkspaceDeferredStarts(workspaceId);
+      });
+    } catch (error) {
+      if (previousGroup) await stop(previousGroup).catch(stopError => {
+        context.logger.error('Could not stop members after the lifecycle write.', { workspaceId, message: String(stopError) });
+      });
+      throw error;
+    }
+    return { ...saved, ...(previousGroup ? await stop(previousGroup) : { stopped: [], failed: [] }) };
+  };
   const prepareWorkspaceArchive = async (workspaceId: string, stopActive = false) => {
+    chat.cancelWorkspaceDeferredStarts(workspaceId);
+    await pendingSelfStops.get(workspaceId);
+    await members.cancelWorkspaceAutoRecoveries(workspaceId);
     const { root } = await store.location(workspaceId);
     const project = await store.workspaceGroup(workspaceId);
     if (!stopActive) {
@@ -234,10 +312,8 @@ export const createAsAiHasWrittenPlugin = (
       if (project?.group.members.some(member => members.isChanging(workspaceId, member.id)))
         throw failedPrecondition('工作区的成员会话正在变更，请先停止后再归档。', { code: 'WORKSPACE_ACTIVE_SESSIONS' });
     } else if (project) {
-      const ids = new Set(await members.liveMemberIds(workspaceId, project.group, (_, error) => { throw error; }));
-      for (const member of project.group.members) {
-        if (members.isChanging(workspaceId, member.id)) ids.add(member.id);
-      }
+      const ids = await members.stoppableMemberIds(workspaceId, project.group, (_, error) => { throw error; })
+        .finally(() => members.cancelWorkspaceAutoRecoveries(workspaceId));
       for (const memberId of ids) await members.stop({ workspaceId, memberId }, { quotaFallback: true });
     }
     await relay.stopWorkspace(workspaceId, stopActive);
@@ -249,7 +325,10 @@ export const createAsAiHasWrittenPlugin = (
     groupList = undefined;
     await idleWatch.notifyActivity(workspaceId);
     await patrol.onGroupChanged(workspaceId);
-    if (!archived) delivery.kick(workspaceId);
+    if (!archived) {
+      delivery.kick(workspaceId);
+      void fallback.reconcile(workspaceId);
+    }
   }, hasActiveSessions, async (workspaceId, stopActive) => {
     try { await prepareWorkspaceArchive(workspaceId, stopActive); }
     catch (error) {
@@ -260,6 +339,16 @@ export const createAsAiHasWrittenPlugin = (
   store.setArchiveSyncHandler(async (workspaceId, archived) => {
     await listPrefs.syncGroupArchived(workspaceId, archived, false);
   });
+  const setListPrefs = (items: Parameters<ListPrefsStore['setMany']>[0]) => {
+    const workspaces = new Set(items.filter(item => typeof item.archived === 'boolean' && item.key.startsWith('group:'))
+      .map(item => item.key.slice('group:'.length)));
+    let save = () => listPrefs.setMany(items);
+    for (const workspaceId of [...workspaces].sort().reverse()) {
+      const next = save;
+      save = () => runWorkspaceLifecycle(workspaceId, next);
+    }
+    return save();
+  };
   const listGroups = () => {
     if (groupList && groupList.expiresAt > performance.now()) return groupList.result;
     const result = store.list();
@@ -294,7 +383,8 @@ export const createAsAiHasWrittenPlugin = (
   const members: Members = new Members(store, context.host, PLUGIN_ID, liveTurns, quota, payload => kit.events.emit('direct.failed', payload), {
     busy: key => delivery.sending.has(key) || delivery.steering.has(key),
     rotating: (workspaceId, memberId) => delivery.isRotating(workspaceId, memberId),
-    fallbackBeforeStart: (workspaceId, memberId, validateColdStart) => fallback.reconcile(workspaceId, memberId, 'start', validateColdStart),
+    fallbackBeforeStart: (workspaceId, memberId, guards) => fallback.reconcile(workspaceId, memberId, 'start', guards),
+    onIdle: (workspaceId, memberId) => { void fallback.reconcile(workspaceId, memberId); },
     kick: (workspaceId, memberId) => delivery.kick(workspaceId, memberId),
   }, context.logger, context.dataDir || undefined);
   const relay = new RelayService(members, liveTurns, askUser, context.logger, ({ workspaceId, threadId }, catalogChanged) => {
@@ -333,6 +423,8 @@ export const createAsAiHasWrittenPlugin = (
     if (!data?.filesChanged || data.workspaceChanged || data.tagsChanged || data.archived !== undefined || data.groupSynced || data.removed)
       store.invalidateGroupBindings();
     if (!data) return;
+    if (typeof data.workspaceId === 'string' && (data.removed === true || data.archived === true))
+      chat.cancelWorkspaceDeferredStarts(data.workspaceId);
     if (typeof data.workspaceId === 'string' && (data.removed === true || (data.archived === true && !data.servicesStopped)))
       void reclaimWorkspaceServices(data.workspaceId);
     if (typeof data.workspaceId === 'string' && data.removed === true) {
@@ -361,6 +453,7 @@ export const createAsAiHasWrittenPlugin = (
     }
   });
   const delivery: DeliveryQueue = new DeliveryQueue(store, members, context.logger, quota, {
+    onMemberStopping: (workspaceId, memberId) => chat.cancelDeferredLeadStart(workspaceId, memberId),
     onMemberStopped: workspaceId => idleWatch.finishCompletedGroup(workspaceId),
     onFallbackCheck: (workspaceId, memberId, trigger) => fallback.reconcile(workspaceId, memberId, trigger),
     liveTurns,
@@ -372,6 +465,7 @@ export const createAsAiHasWrittenPlugin = (
     wasPatrolDeliveredSince: (wsId, sinceMs) => patrol.wasPatrolDeliveredSince(wsId, sinceMs),
     onSnapshot: (snapshot, states, escalatedToL2) => patrol.onSnapshot(snapshot, states, escalatedToL2),
     onCompleted: async workspaceId => {
+      chat.cancelWorkspaceDeferredStarts(workspaceId);
       await reclaimWorkspaceServices(workspaceId);
       await patrol.onGroupChanged(workspaceId);
     },
@@ -394,6 +488,7 @@ export const createAsAiHasWrittenPlugin = (
     group => secretary.listGroupSecretaries(group),
     liveTurns,
     fallback,
+    (workspaceId, save, caller) => runWorkspaceLifecycle(workspaceId, () => saveGroupAndStop(workspaceId, save, caller)),
   );
   const tasks = new Tasks(chat);
   const secretary: Secretary = new Secretary(chat, idleWatch, context.logger, liveTurns, tasks, templates, askUser,
@@ -525,9 +620,9 @@ export const createAsAiHasWrittenPlugin = (
     );
   };
 
-  const updateGroupSettings = (p: z.infer<typeof groupsUpdateInput>, actor?: SecretaryActionContext) => kit.queue.run('group-settings:' + p.workspaceId, async () => {
+  const updateGroupSettings = (p: z.infer<typeof groupsUpdateInput>, actor?: SecretaryActionContext) => runWorkspaceLifecycle(p.workspaceId, () => kit.queue.run('group-settings:' + p.workspaceId, async () => {
     let bindingChanges: string[] = [];
-    const { idleActivity, idleActivityMembers, newlyDisabled: _newlyDisabled, ...result } = await store.updateGroup(
+    const save = (onInactiveSaved: (previous: ProjectGroup) => void) => store.updateGroup(
       p.workspaceId,
       current => {
         const normalized = normalizeGroupSecretary(p.group);
@@ -551,7 +646,7 @@ export const createAsAiHasWrittenPlugin = (
       },
       {
         validateSecretary: requireSecretary,
-        reclaimServices: reclaimWorkspaceServices,
+        onInactiveSaved,
         orgChart: p.orgChart,
         async stageBindings(project, group, catalog) {
           const { memberIds, rollback } = await members.stageBindingChanges(project, group, catalog);
@@ -569,16 +664,15 @@ export const createAsAiHasWrittenPlugin = (
         },
       },
     );
-    if (result.group.lifecycle === 'paused' || result.group.lifecycle === 'completed') {
-      await reclaimWorkspaceServices(result.workspaceId);
-    }
+    const { idleActivity, idleActivityMembers, newlyDisabled: _newlyDisabled, stopped, failed, ...result } = await saveGroupAndStop(p.workspaceId, save);
     if (idleActivity) await idleWatch.notifyActivity(result.workspaceId, undefined, idleActivityMembers);
     const stopTargets = [...new Set([
       ...result.removed,
       ...result.group.members.filter(m => m.disabled === true).map(m => m.id),
     ])];
-    const stopFailures: { memberId: string; message: string }[] = [];
+    const stopFailures: { memberId: string; message: string }[] = failed.map(({ memberId, message }) => ({ memberId, message }));
     for (const memberId of stopTargets) {
+      if (stopped.includes(memberId) || failed.some(row => row.memberId === memberId)) continue;
       try {
         await delivery.stop({ workspaceId: result.workspaceId, memberId }, { disabledOrRemovedOnly: true });
       } catch (error) {
@@ -607,7 +701,7 @@ export const createAsAiHasWrittenPlugin = (
       );
     }
     return result;
-  });
+  }));
 
   const methods = kit.rpc({
     'channelBridge.listTargets': rpcMethod({
@@ -753,7 +847,7 @@ export const createAsAiHasWrittenPlugin = (
       access: { kind: 'plugin', allowPlugins: ['hikoo.library-of-ai'], allowOwnUi: true },
       capability: 'groups', forbiddenMessage: GROUP_FORBIDDEN,
       input: workspaceSetArchivedInput,
-      handler: async ({ workspaceId, archived, stopActive }) => {
+      handler: ({ workspaceId, archived, stopActive }) => runWorkspaceLifecycle(workspaceId, async () => {
         groupList = undefined;
         const result = await store.withArchiving(archived ? [workspaceId] : [], async () => {
           if (archived) await prepareWorkspaceArchive(workspaceId, stopActive);
@@ -762,10 +856,13 @@ export const createAsAiHasWrittenPlugin = (
         if (result.hasGroup) {
           await idleWatch.notifyActivity(workspaceId);
           await patrol.onGroupChanged(workspaceId);
-          if (!archived) delivery.kick(workspaceId);
+          if (!archived) {
+            delivery.kick(workspaceId);
+            void fallback.reconcile(workspaceId);
+          }
         }
         return result;
-      },
+      }),
     }),
     'groups.get': ownUi({
       input: workspaceInput.extend({ includeWorktrees: z.boolean().default(true) }),
@@ -843,6 +940,7 @@ export const createAsAiHasWrittenPlugin = (
     'groups.delete': ownUi({
       input: workspaceInput,
       handler: async ({ workspaceId }) => {
+        chat.cancelWorkspaceDeferredStarts(workspaceId);
         const result = await store.delete(workspaceId, async memberIds => {
           for (const memberId of memberIds) await delivery.stop({ workspaceId, memberId });
         }, async group => {
@@ -978,7 +1076,6 @@ export const createAsAiHasWrittenPlugin = (
     'members.stop': ownUi({
       input: memberInput,
       handler: async ({ workspaceId, memberId }) => {
-        chat.cancelDeferredLeadStart(workspaceId, memberId);
         const stopped = await delivery.stop({ workspaceId, memberId });
         await idleWatch.notifyActivity(workspaceId, undefined, [memberId]);
         return stopped;
@@ -1155,57 +1252,45 @@ export const createAsAiHasWrittenPlugin = (
       input: hostMcpCallInput,
       handler: async ({ name, tool, arguments: args }, c) => {
         const binding = requireHostMcpScope(name, c);
-        const result = binding.scope === 'secretary' ? await secretary.tool(tool, args as Document, binding.recordId)
-          : binding.scope === 'relay' ? await relay.tool(tool, args, binding.recordId) : await chat.tool(tool, args, c);
-        return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+        const afterReceipt: (() => Promise<void>)[] = [];
+        try {
+          const result = binding.scope === 'secretary' ? await secretary.tool(tool, args as Document, binding.recordId)
+            : binding.scope === 'relay' ? await relay.tool(tool, args, binding.recordId) : await chat.tool(tool, args, c, cleanup => afterReceipt.push(cleanup));
+          return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+        } finally {
+          // Let the tool response propagate before closing the session that requested the stop.
+          for (const cleanup of afterReceipt) setImmediate(cleanup).unref();
+        }
       },
     }),
-    'listPrefs.set': ownUi({ input: listPrefsSetInput, handler: p => listPrefs.set(p) }),
-    'listPrefs.setMany': ownUi({ input: listPrefsSetManyInput, handler: ({ items }) => listPrefs.setMany(items) }),
+    'listPrefs.set': ownUi({ input: listPrefsSetInput, handler: p => setListPrefs([p]) }),
+    'listPrefs.setMany': ownUi({ input: listPrefsSetManyInput, handler: ({ items }) => setListPrefs(items) }),
     'listPrefs.archiveCompleted': ownUi({
       input: z.strictObject({}),
       handler: () => listPrefs.archiveCompleted(),
     }),
     'groups.setLifecycle': ownUi({
       input: workspaceInput.extend({ lifecycle: z.enum(['active', 'paused', 'completed']) }),
-      handler: async ({ workspaceId, lifecycle }) => {
-        const { group } = await store.updateGroup(workspaceId, current => ({ ...current, lifecycle }), undefined,
-          lifecycle === 'active' ? { resumeProgressBy: 'user' } : { reclaimServices: reclaimWorkspaceServices });
-        if (lifecycle !== 'active') await reclaimWorkspaceServices(workspaceId);
+      handler: ({ workspaceId, lifecycle }) => runWorkspaceLifecycle(workspaceId, async () => {
+        const { group, stopped, failed } = await saveGroupAndStop(workspaceId, onInactiveSaved =>
+          store.updateGroup(workspaceId, current => ({ ...current, lifecycle }), undefined, { onInactiveSaved, resumeProgressBy: 'user' }));
         await idleWatch.notifyActivity(workspaceId);
         await patrol.onGroupChanged(workspaceId);
-        if (lifecycle === 'active') delivery.kick(workspaceId);
-        return { workspaceId, lifecycle, group };
-      },
+        if (lifecycle === 'active') {
+          delivery.kick(workspaceId);
+          void fallback.reconcile(workspaceId);
+        }
+        return { workspaceId, lifecycle, group, stopped, failed };
+      }),
     }),
     'members.stopAll': ownUi({
       input: workspaceInput,
-      handler: async ({ workspaceId }) => {
-        const { group } = await store.project(workspaceId);
-        const memberNameMap = new Map(group.members.map(m => [m.id, memberDisplayName(m)]));
-        const stopped: string[] = [], failed: { memberId: string; memberName: string; message: string }[] = [];
-        const onFailure = (memberId: string, error: unknown) => {
-          const memberName = memberNameMap.get(memberId) ?? memberId;
-          failed.push({ memberId, memberName, message: safeFailureReason(error, '停用未能完成') });
-        };
-        try {
-          await members.cancelWorkspaceAutoRecoveries(workspaceId);
-          const live = await members.liveMemberIds(workspaceId, group, onFailure)
-            .finally(() => members.cancelWorkspaceAutoRecoveries(workspaceId));
-          for (const memberId of live) {
-            try {
-              if ((await delivery.stop({ workspaceId, memberId })).stopped) stopped.push(memberId);
-            } catch (error) {
-              onFailure(memberId, error);
-            }
-          }
-        } finally {
-          await reclaimWorkspaceServices(workspaceId);
-        }
+      handler: ({ workspaceId }) => runWorkspaceLifecycle(workspaceId, async () => {
+        const { stopped, failed } = await stopAllWorkspaceMembers(workspaceId);
         if (!stopped.length) await idleWatch.finishCompletedGroup(workspaceId);
         await idleWatch.notifyActivity(workspaceId);
         return { workspaceId, stopped, failed };
-      },
+      }),
     }),
   });
 
@@ -1271,7 +1356,7 @@ export const createAsAiHasWrittenPlugin = (
     }
     if (method === 'chat.send') {
       const workspaceId = id(params.workspaceId), content = text(params.text, 'text');
-      const message = await store.queue.run(workspaceId, async () => {
+      const { message, wake } = await store.queue.run(workspaceId, async () => {
         const project = (await assertActionWorkspace(store, action, params, actor))!;
         const mentions = chat.mentions(params.mentions, project);
         if (!mentions.length) mentions.push(project.group.leadMemberId);
@@ -1279,6 +1364,7 @@ export const createAsAiHasWrittenPlugin = (
       });
       await idleWatch.notifyActivity(workspaceId, message);
       delivery.kick(workspaceId);
+      await wake();
       return { messageId: message.id, seq: message.seq };
     }
     if (method === 'groups.update') {

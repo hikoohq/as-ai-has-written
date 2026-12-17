@@ -9,7 +9,7 @@ import type { MemberFallbackStatus } from './fallback.js';
 import type { Secretary } from './secretary.js';
 import { deliveries, pair, type Message } from './rules.js';
 import type { ProjectGroup } from './store.js';
-import { fixtureContext, fixtureHost, fixturePlugin, group, stamp, until } from '../testing/groups.js';
+import { deferred, fixtureContext, fixtureHost, fixturePlugin, group, stamp, until } from '../testing/groups.js';
 
 async function fixture(t: TestContext, mode: 'auto' | 'prompt', memberIds = ['worker'], modelFamilies = false) {
   const base = await mkdtemp(join(tmpdir(), 'fallback-')), home = join(base, 'home'), root = join(base, 'project');
@@ -126,8 +126,9 @@ test('a lead with an unconfigured primary starts on the ready backup for a queue
   const messageId = await f.send();
   await until(async () => deliveries(await f.events()).get(pair(messageId, 'worker'))?.status === 'delivered');
   assert.deepEqual(f.opened.map(row => row.identity), ['backup']);
-  const active = (await readGroup(f.root))!.members[1];
-  assert.deepEqual([active.identity, active.fallbackOrigin, active.fallbackRun], ['backup', { identity: 'original' }, { tried: ['backup'] }]);
+  const active = (await readGroup(f.root) as ProjectGroup).members[1];
+  assert.deepEqual([active.identity, active.fallbackOrigin, active.fallbackRun?.tried], ['backup', { identity: 'original' }, ['backup']]);
+  assert.ok(Number.isFinite(Date.parse(active.fallbackRun?.switchedAt ?? '')));
   assert.ok((await f.events()).some(event => event.from === 'system' && /当前身份.+已切换至备选身份 backup/.test(event.text)));
   await writeResource(f.home, 'identity', 'original', { harness: 'original' });
   assert.equal((await f.status()).fallback?.originRecovered, true);
@@ -181,8 +182,8 @@ test('cold direct send and restart switch once before opening the member session
       const result = await f.rpc<{ sessionId: string }>(method, input);
       assert.deepEqual(f.opened.map(row => [row.id, row.identity]), [[result.sessionId, 'backup']]);
       assert.deepEqual(f.closed, []);
-      const active = (await readGroup(f.root))!.members[1];
-      assert.deepEqual([active.fallbackOrigin, active.fallbackRun], [{ identity: 'original' }, { tried: ['backup'] }]);
+      const active = (await readGroup(f.root) as ProjectGroup).members[1];
+      assert.deepEqual([active.fallbackOrigin, active.fallbackRun?.tried], [{ identity: 'original' }, ['backup']]);
       assert.equal((await f.events()).filter(row => row.from === 'system' && row.text.includes('已切换至备选身份 backup')).length, 1);
       if (method === 'members.directSend') assert.deepEqual(f.sent, [result.sessionId]);
     });
@@ -190,6 +191,7 @@ test('cold direct send and restart switch once before opening the member session
 });
 
 test('Gemini exhaustion switches to Claude on the same harness, then to the shared fallback and recovers Gemini independently', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await fixture(t, 'auto', ['worker', 'reader'], true);
   await f.rpc('secretary.create', { id: 'quota-observer', identity: 'other', enabled: true });
   await f.rpc('members.start', f.input());
@@ -215,10 +217,56 @@ test('Gemini exhaustion switches to Claude on the same harness, then to the shar
   assert.deepEqual(f.opened.filter(row => row.memberId === 'worker').map(row => row.identity), ['original', 'backup', 'other']);
   assert.equal((await f.status()).fallback?.originRecovered, false);
   f.quota('family-native', 'ok', undefined, 'gemini');
-  await until(async () => (await f.status()).fallback?.originRecovered === true);
-  await until(async () => (await notices()).some(text => text.includes('原身份 猫猫 已恢复')));
+  await until(async () => (await f.status()).fallback?.originAutoRestoreReady === true);
+  assert.equal(f.opened.at(-1)?.identity, 'other');
+  t.mock.timers.tick(60_000);
+  f.quota('family-native', 'ok', undefined, 'gemini');
+  await until(async () => (await notices()).some(text => text.includes('已自动切回原身份')));
+  assert.equal(f.opened.at(-1)?.identity, 'original');
+  assert.equal((await f.status()).fallback?.origin, undefined);
   const stillExhausted = await f.rpc<{ snapshots: UnifiedQuotaSnapshot[] }>('members.quota.refresh', f.input('reader'));
   assert.deepEqual(stillExhausted.snapshots.map(row => [row.bucket, row.state]), [['claude', 'exhausted']]);
+});
+
+test('member auto restore waits for a running delivery and retries a failed close', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await fixture(t, 'auto');
+  await f.rpc('members.start', f.input());
+  f.quota('original', 'exhausted');
+  await until(async () => (await f.events()).some(event => event.text?.includes('已切换至备选身份')));
+  const backup = f.opened.at(-1)!;
+  const entered = deferred(), finish = deferred(), closeFailed = deferred(), call = f.host.callCapability;
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'harness.send' && params?.sessionId === backup.id) {
+      entered.resolve();
+      await finish.promise;
+    }
+    try { return await call(...args); }
+    catch (error) {
+      if (method === 'harness.closeSession' && params?.sessionId === backup.id) closeFailed.resolve();
+      throw error;
+    }
+  });
+  await f.send();
+  try {
+    await entered.promise;
+    t.mock.timers.tick(60_000);
+    f.quota('original', 'ok');
+    await until(async () => (await f.status()).fallback?.originAutoRestoreReady === true);
+    assert.equal(f.live.has(backup.id), true);
+    f.failClose();
+  } finally { finish.resolve(); }
+  await closeFailed.promise;
+  await until(async () => {
+    const member = (await readGroup(f.root) as ProjectGroup).members[1];
+    return member.identity === 'backup' && member.fallbackOrigin?.identity === 'original';
+  });
+  assert.ok(!(await f.events()).some(event => event.text?.includes('已自动切回原身份')));
+  t.mock.timers.tick(60_000);
+  f.quota('original', 'ok');
+  await until(async () => (await f.events()).some(event => event.text?.includes('已自动切回原身份')));
+  assert.equal(f.opened.at(-1)?.identity, 'original');
 });
 
 test('known exhaustion is acted on at start and delivery without waiting for a new quota event', async t => {

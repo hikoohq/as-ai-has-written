@@ -486,7 +486,7 @@ export class Secretary {
       const replacement = await this.fallback.prepareSetupBinding(config);
       if (replacement) {
         Object.assign(config, { identity: replacement.ref.identity, harness: undefined, nativeSessionId: undefined,
-          fallbackOrigin: replacement.origin, fallbackRun: replacement.run });
+          fallbackOrigin: replacement.origin, fallbackRun: { ...replacement.run, switchedAt: new Date().toISOString() } });
         return replacement.notice;
       }
     }
@@ -1141,7 +1141,7 @@ export class Secretary {
         },
       },
       append: entry => slot.append(entry), changed: () => slot.changed(),
-      onApprovalSettled: () => slot.maybeRotate(),
+      onApprovalSettled: () => slot.onIdle(),
       askQuestion: (recordId, input) => slot.askQuestion(recordId, input),
       onGroupCreated: this.onGroupCreated,
       sendAttachment: (recordId, input) => slot.sendAttachment(recordId, input),

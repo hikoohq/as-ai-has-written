@@ -3,7 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { Document, GroupEvent } from '@hikoo-core/ai-scroll-spec';
-import { deferred, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
+import { deferred, groupCaller, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
 import { Members } from './members.js';
 import { deliveries, pair } from './rules.js';
 
@@ -33,6 +33,57 @@ test('the first group message reports a cold start and is delivered once', async
   });
   assert.equal(called('sessions.openMember').length, 1);
   assert.equal(called('harness.send').length, 1);
+});
+
+test('pause stops members, keeps queued messages and wakes a standby member on the next mention', async t => {
+  const f = await secretaryFixture(t), { workspaceId, memberId } = member;
+  const helper = { ...secretaryGroup.members[0], id: 'helper', name: 'Helper' };
+  await f.rpc('groups.update', { workspaceId, group: { ...secretaryGroup, members: [...secretaryGroup.members, helper] } });
+  const opened = await f.rpc<{ id: string }>('members.start', member);
+  const session = f.live.get(opened.id)!;
+  session.status = { ...session.status, state: 'error' };
+  const lifecycle = (next: 'paused' | 'active') => f.rpc<{ stopped: string[]; failed: unknown[] }>('groups.setLifecycle', { workspaceId, lifecycle: next });
+  const paused = await lifecycle('paused');
+  assert.deepEqual([paused.stopped, paused.failed, f.live.has(opened.id)], [[memberId], [], false]);
+  const mention = (text: string) => f.rpc<{ messageId: string }>('chat.send', { workspaceId, text, mentions: [helper.id] });
+  const first = await mention('Keep this queued during the pause');
+  const receipt = async (messageId: string) => deliveries((await f.rpc<ChatPage>('chat.list', member)).events).get(pair(messageId, helper.id))?.status;
+  assert.equal(await receipt(first.messageId), 'queued');
+  await lifecycle('active');
+  assert.equal(f.called('sessions.openMember').length, 1);
+  const second = await mention('Wake the helper');
+  await until(async () => await receipt(first.messageId) === 'delivered' && await receipt(second.messageId) === 'delivered');
+  assert.deepEqual(f.called('sessions.openMember').map(row => row.memberId), [memberId, helper.id]);
+  assert.equal(f.called('harness.send').length, 1);
+});
+
+test('MCP pause reports the caller pending and activation waits for its stop', { timeout: 5000 }, async t => {
+  const f = await secretaryFixture(t), { workspaceId } = member;
+  const helper = { ...secretaryGroup.members[0], id: 'helper', name: 'Helper' };
+  await f.rpc('groups.update', { workspaceId, group: { ...secretaryGroup, members: [...secretaryGroup.members, helper] } });
+  const lead = await f.rpc<{ id: string; recordId: string }>('members.start', member);
+  const peer = await f.rpc<{ id: string }>('members.start', { workspaceId, memberId: helper.id });
+  const entered = deferred(), release = deferred(), call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.closeSession' && params.sessionId === lead.id) {
+      entered.resolve();
+      await release.promise;
+    }
+    return call.call(this, method, params);
+  });
+  const caller = groupCaller(workspaceId, member.memberId);
+  const paused = await f.tool<{ pendingStop: string; stopped: string[] }>(lead.recordId, 'configure_group', { lifecycle: 'paused' },
+    { ...caller, member: { ...caller.member!, recordId: lead.recordId } });
+  let resume: Promise<unknown> | undefined;
+  try {
+    assert.deepEqual([paused.pendingStop, paused.stopped, f.live.has(peer.id)], [member.memberId, [helper.id], false]);
+    await entered.promise;
+    resume = f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'active' });
+    const { group } = await f.rpc<{ group: { lifecycle: string } }>('groups.get', member);
+    assert.equal(group.lifecycle, 'paused');
+  } finally { release.resolve(); }
+  await resume;
+  assert.equal(f.live.has(lead.id), false);
 });
 
 test('a group closes after the stopped member’s in-flight delivery settles', async t => {

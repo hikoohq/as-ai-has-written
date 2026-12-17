@@ -6,7 +6,7 @@ import { bindChatImages, groupImageScope } from './attachments.js';
 import { chatSendSchema, memberIdsSchema, parseGroupTool, type GroupToolInput, type IdleWatchLane, type MemberRestartInput, type TeamPlanMemberSpec } from './contract.js';
 import { callEchoesReadMemberContext, callEchoesSearchWorkspace } from './context.js';
 import { deliveryKey, type ChatWindowInput } from './chat-events.js';
-import { canContactSecretary, enabledMembers, GroupStore, hasGroupSecretary, id, idleSettings, patrolSettings, requireLeadFullControl, text, validateMemberResources,
+import { canContactSecretary, enabledMembers, GroupStore, hasGroupSecretary, id, idleSettings, isActiveGroup, patrolSettings, requireLeadFullControl, text, validateMemberResources,
   validateWorktreeRepos, type GroupHistory, type Project, type ProjectGroup, type ProjectGroupMember, type Snapshot } from './store.js';
 import { DeliveryQueue } from './delivery.js';
 import { listDocs, readDoc, writeDoc } from './docs.js';
@@ -14,7 +14,7 @@ import { clearProgress, readProgress, writeProgressPatch } from './progress.js';
 import type { IdleWatcher } from './idle-watch.js';
 import type { LiveTurnTracker } from './live-turns.js';
 import type { MemberFallback } from './member-fallback.js';
-import type { MemberRestartOptions } from './members.js';
+import { isColdSession, memberWakeCancelled, type MemberRestartOptions } from './members.js';
 import { scopedExhausted } from './quota.js';
 import { createWorkspaceWorktree, listWorkspaceWorktrees } from './worktree-fallback.js';
 import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
@@ -22,7 +22,13 @@ import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastH
   type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
 
 type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities'>>;
-type LeadStart = { leadId: string; messageId: string };
+type AutoStart = { workspaceId: string; memberId: string; messageId: string; retryErrors: boolean;
+  checking?: boolean; deferred?: boolean; retryRequested?: boolean };
+export type AfterGroupReceipt = (cleanup: () => Promise<void>) => void;
+export type GroupStopResult = { stopped: string[]; failed: { memberId: string; memberName: string; message: string }[]; pendingStop?: string };
+type ApplyGroupUpdate = <T extends { group: ProjectGroup }>(workspaceId: string,
+  save: (onInactiveSaved?: (previous: ProjectGroup) => void) => Promise<T>,
+  caller: { memberId: string; afterReceipt: AfterGroupReceipt }) => Promise<T & GroupStopResult>;
 
 function validateLaneMembers(group: ProjectGroup, lanes: IdleWatchLane[]) {
   const members = new Set(group.members.map(member => member.id));
@@ -52,7 +58,7 @@ function parseGroupTargets(tokens: string[] | undefined, group: ProjectGroup, fi
 }
 
 export class Chat {
-  private readonly deferredLeadStarts = new Map<string, LeadStart>();
+  private readonly automaticStarts = new Map<string, AutoStart>();
 
   constructor(
     readonly store: GroupStore, readonly delivery: DeliveryQueue, readonly pluginId: string, readonly idleWatch?: IdleWatcher,
@@ -65,6 +71,7 @@ export class Chat {
     }[]>,
     private readonly liveTurns?: LiveTurnTracker,
     private readonly fallback?: MemberFallback,
+    private readonly applyGroupUpdate?: ApplyGroupUpdate,
   ) {}
   async list({ workspaceId, ...input }: ChatWindowInput & { workspaceId: string }) {
     const page = await this.store.chatPage(workspaceId, input);
@@ -85,7 +92,7 @@ export class Chat {
   async send(input: unknown) {
     const p = parseWithSchema(chatSendSchema, input, 'chat.send');
     const { workspaceId } = p;
-    const { message, leadId, target } = await this.store.queue.run(workspaceId, async () => {
+    const { message, starts, target } = await this.store.queue.run(workspaceId, async () => {
       const snapshot = await this.store.snapshot(workspaceId), eventId = randomUUID();
       const target = p.quotes ? undefined : this.replyTarget(p.replyTo, snapshot);
       const { content, preamble, parts, partTargets, ...flags } = composeMessage(p, snapshot.group.members);
@@ -102,55 +109,104 @@ export class Chat {
         ...(attachments && { attachments }),
         rootUserMessageId: eventId,
       };
-      const intents = route(snapshot.events, snapshot.group, draft).deliveries, { leadMemberId } = snapshot.group;
+      const intents = route(snapshot.events, snapshot.group, draft).deliveries;
       return {
         message: await this.appendMessage(snapshot, draft, undefined, intents),
-        leadId: intents.some(intent => intent.to === leadMemberId) ? leadMemberId : undefined,
+        starts: this.queueAutoStarts(snapshot, draft, intents, true),
         target,
       };
     });
     await this.finishUserActivity(workspaceId, message);
     if (target?.from === SECRETARY_ID) await this.onSecretaryReply?.(workspaceId, message, secretaryAuthor(target)?.id);
-    if (leadId) await this.autoStartLead(workspaceId, { leadId, messageId: message.id });
+    await this.autoStartMembers(starts);
     return { messageId: message.id, seq: message.seq };
   }
   cancelDeferredLeadStart(workspaceId: string, memberId: string) {
-    if (this.deferredLeadStarts.get(workspaceId)?.leadId === memberId) this.deferredLeadStarts.delete(workspaceId);
+    this.automaticStarts.delete(this.delivery.members.key(workspaceId, memberId));
+  }
+  cancelWorkspaceDeferredStarts(workspaceId: string) {
+    for (const [key, start] of this.automaticStarts) if (start.workspaceId === workspaceId) this.automaticStarts.delete(key);
   }
   resumeDeferredLeadStarts() {
-    for (const [workspaceId, start] of this.deferredLeadStarts) void this.autoStartLead(workspaceId, start, true);
+    for (const start of this.automaticStarts.values()) {
+      if (start.checking) start.retryRequested = true;
+      else if (start.deferred) void this.autoStartMember(start);
+    }
   }
-  private async autoStartLead(workspaceId: string, start: LeadStart, retry = false) {
-    const { leadId, messageId } = start;
+  private queueAutoStarts(project: Project, message: Message, intents: ReturnType<typeof route>['deliveries'], retryErrors = false) {
+    const starts: AutoStart[] = [];
+    if (!isActiveGroup(project) || this.store.isArchiving(project.workspaceId) || this.store.isDeleting(project.workspaceId)) return starts;
+    const { workspaceId } = project;
+    for (const { to: memberId, status } of intents) {
+      if (status !== 'queued' || (!retryErrors && !message.mentions.includes(memberId))) continue;
+      const key = this.delivery.members.key(workspaceId, memberId), previous = this.automaticStarts.get(key);
+      if (previous && (!previous.deferred || previous.checking)) {
+        previous.messageId = message.id;
+        previous.retryErrors ||= retryErrors;
+        continue;
+      }
+      const start = { workspaceId, memberId, messageId: message.id, retryErrors };
+      this.automaticStarts.set(key, start);
+      starts.push(start);
+    }
+    return starts;
+  }
+  private async autoStartMembers(starts: readonly AutoStart[]) {
+    await Promise.all(starts.map(start => this.autoStartMember(start)));
+  }
+  private async autoStartMember(start: AutoStart) {
+    const { workspaceId, memberId } = start;
     const { members, quota, logger } = this.delivery;
-    const pending = this.deferredLeadStarts.get(workspaceId);
-    const clear = () => {
-      if (this.deferredLeadStarts.get(workspaceId) === pending) this.cancelDeferredLeadStart(workspaceId, leadId);
+    const key = members.key(workspaceId, memberId);
+    // A stop invalidates this intent, including quota checks already in flight.
+    const current = () => this.automaticStarts.get(key) === start;
+    if (!current() || start.checking) return;
+    start.checking = true;
+    start.deferred = false;
+    const finish = (defer = false) => {
+      if (!current()) return;
+      start.checking = false;
+      if (!defer) this.automaticStarts.delete(key);
+      else if (start.retryRequested) {
+        start.retryRequested = false;
+        void this.autoStartMember(start);
+      }
     };
     const fail = (error: unknown) => {
-      clear();
-      logger.warn('Could not auto-start the group lead.', { workspaceId, memberId: leadId, error: String(error) });
+      if (current() && error !== memberWakeCancelled)
+        logger.warn('Could not auto-start a group member.', { workspaceId, memberId, error: String(error) });
+      finish();
     };
-    const busyMember = () => members.isInTui(workspaceId, leadId) || members.isChanging(workspaceId, leadId) || members.isStarting(workspaceId, leadId);
-    if (busyMember()) return clear();
+    const eligible = async (project: Project) => {
+      if (!current() || !isActiveGroup(project) || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId)) return;
+      const member = project.group.members.find(row => row.id === memberId);
+      if (!member || member.disabled || member.fallbackRun?.stopped || (!start.retryErrors && members.hasProblem(workspaceId, memberId))) return;
+      if (await this.store.inspectEvents(project, log => log.queuedDeliveries.has(deliveryKey(start.messageId, memberId))) && current()) return member;
+    };
+    const validateWake = async (project: Project) => {
+      if (!await eligible(project)) throw memberWakeCancelled;
+    };
+    const busyMember = () => members.isInTui(workspaceId, memberId) || members.isChanging(workspaceId, memberId) || members.isStarting(workspaceId, memberId);
+    if (busyMember()) return finish();
     try {
-      const existing = await members.find(workspaceId, leadId).catch(() => null);
-      if (existing === null || (existing && existing.status.state !== 'exited' && existing.status.state !== 'error')) return clear();
-      const project = await this.store.project(workspaceId), { group } = project;
-      const lead = group.members.find(member => member.id === leadId);
-      if (group.leadMemberId !== leadId || !lead || lead.disabled === true) return clear();
-      const exhausted = quota && await scopedExhausted(quota, memberRef(lead), await readCatalog(this.store.home, ['identity', 'harness']));
-      if (retry && !await this.store.inspectEvents(project, log => log.queuedDeliveries.has(deliveryKey(messageId, leadId)))) return clear();
-      if (retry && this.deferredLeadStarts.get(workspaceId) !== start) return;
-      if (busyMember()) return clear();
+      const existing = await members.find(workspaceId, memberId).catch(() => null);
+      if (existing === null || (start.retryErrors ? !isColdSession(existing) : existing || members.hasProblem(workspaceId, memberId))) return finish();
+      const member = await eligible(await this.store.project(workspaceId));
+      if (!member) return finish();
+      const exhausted = quota && await scopedExhausted(quota, memberRef(member), await readCatalog(this.store.home, ['identity', 'harness']), existing);
+      await validateWake(await this.store.project(workspaceId));
+      if (busyMember() || (!start.retryErrors && members.hasProblem(workspaceId, memberId))) return finish();
       if (exhausted) {
-        this.deferredLeadStarts.set(workspaceId, start);
-        if (lead.fallbackIdentities?.length) void this.delivery.reconcileFallback(workspaceId, leadId, 'start')?.catch(fail);
+        start.deferred = true;
+        if (member.fallbackIdentities?.length && this.fallback) {
+          void this.fallback.reconcile(workspaceId, memberId, 'start', { validateWake }).then(() => finish(true), fail);
+        } else finish(true);
         return;
       }
-      this.cancelDeferredLeadStart(workspaceId, leadId);
-      void members.start({ workspaceId, memberId: leadId }, { announceColdStart: true })
-        .then(() => this.delivery.kick(workspaceId, leadId), fail);
+      void members.start({ workspaceId, memberId }, { announceColdStart: true, validateWake }).then(() => {
+        if (current()) this.delivery.kick(workspaceId, memberId);
+        finish();
+      }, fail);
     } catch (error) {
       fail(error);
     }
@@ -161,24 +217,29 @@ export class Chat {
     if (queued) void this.onGroupMessage?.(workspaceId, queued);
   }
   // The caller owns the store queue while this writes the message and delivery intents.
-  async sendAsSecretary(snapshot: GroupHistory, author: SecretaryAuthor, content: string, mentions: string[], eventId: string): Promise<Message> {
+  async sendAsSecretary(snapshot: GroupHistory, author: SecretaryAuthor, content: string, mentions: string[], eventId: string) {
     const existing = snapshot.events.find((event): event is Message => event.type === 'message' && event.id === eventId && !!secretaryAuthor(event));
-    const message = await this.appendMessage(snapshot, existing ?? {
+    const draft: Message = existing ?? {
       type: 'message', seq: 0, id: eventId, ts: '', from: SECRETARY_ID, text: content,
       mentions: this.mentions(mentions, snapshot), rootUserMessageId: eventId, xSecretary: author,
-    }, existing);
+    };
+    const intents = route(snapshot.events, snapshot.group, draft).deliveries;
+    const message = await this.appendMessage(snapshot, draft, existing, intents);
+    const starts = this.queueAutoStarts(snapshot, message, intents);
     if (!existing) void this.onGroupMessage?.(snapshot.workspaceId, message);
-    return message;
+    return { message, wake: () => this.autoStartMembers(starts) };
   }
   async steer(p: Document, author?: SecretaryAuthor) {
     const workspaceId = id(p.workspaceId), memberId = id(p.memberId), content = text(p.text, 'text');
-    const group = (await this.store.snapshot(workspaceId)).group;
+    const project = await this.store.project(workspaceId), { group } = project;
+    if (!isActiveGroup(project)) throw failedPrecondition('请先恢复项目组再调整当前回合。');
     const member = group.members.find(m => m.id === memberId);
     if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
     if (member.disabled === true) throw failedPrecondition('Member is disabled.', { code: 'MEMBER_DISABLED', memberId });
     const session = await this.delivery.requireSteerSession(workspaceId, memberId);
     const message = await this.store.queue.run(workspaceId, async () => {
       const snapshot = await this.store.snapshot(workspaceId);
+      if (!isActiveGroup(snapshot)) throw failedPrecondition('请先恢复项目组再调整当前回合。');
       const currentMember = snapshot.group.members.find(m => m.id === memberId);
       if (!currentMember) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
       if (currentMember.disabled === true) throw failedPrecondition('Member is disabled.', { code: 'MEMBER_DISABLED', memberId });
@@ -236,7 +297,7 @@ export class Chat {
     if (member.disabled === true) throw forbidden('This member has been disabled.');
     return { snapshot, memberId };
   }
-  async tool(name: unknown, args: unknown, c: RpcCallContext | undefined): Promise<unknown> {
+  async tool(name: unknown, args: unknown, c: RpcCallContext | undefined, afterReceipt?: AfterGroupReceipt): Promise<unknown> {
     const { name: tool, input } = parseGroupTool(name, args);
     if (tool === 'list_members') return this.listMembers(c);
     if (tool === 'list_services' || tool === 'manage_service' || tool === 'manage_port') {
@@ -255,7 +316,7 @@ export class Chat {
         : callEchoesSearchWorkspace(this.store.host, { ...input, ...scope }, this.store.home);
     }
     if (tool === 'add_member') return this.addMember(input, c);
-    if (tool === 'configure_group') return this.configureGroup(input, c);
+    if (tool === 'configure_group') return this.configureGroup(input, c, afterReceipt);
     if (tool === 'configure_member') return this.configureMember(input, c);
     if (tool === 'propose_team_plan') {
       const { snapshot: { workspaceId }, memberId } = await this.lead(c);
@@ -320,10 +381,13 @@ export class Chat {
     let event: GroupEvent | undefined;
     let secretaryReplies: Map<string, GroupReplyVia> | undefined;
     let confirmedMember: string | undefined;
+    let starts: AutoStart[] = [];
     const result = await this.store.queue.run(workspaceId, async () => {
       const { snapshot, memberId } = await this.member(c);
       if (tool === 'send_message') {
-        const message = await this.memberMessage(snapshot, memberId, caller.recordId, input);
+        const saved = await this.memberMessage(snapshot, memberId, caller.recordId, input);
+        const { message } = saved;
+        starts = saved.starts;
         this.liveTurns?.markReported(caller);
         event = message;
         secretaryReplies = new Map((message.xSecretaryMentions ?? []).map(id => [id, 'mention']));
@@ -396,6 +460,7 @@ export class Chat {
     if (tool === 'send_message') {
       this.delivery.kick(workspaceId);
       if (event?.type === 'message') {
+        await this.autoStartMembers(starts);
         void this.onGroupMessage?.(workspaceId, event);
         for (const [id, via] of secretaryReplies ?? []) await this.onSecretaryReply?.(workspaceId, event, id, via);
       }
@@ -412,12 +477,10 @@ export class Chat {
     requireLeadFullControl(group);
   }
 
-  private async configureGroup({ patrol, idleWatch, sessionRotation, ...patch }: GroupToolInput<'configure_group'>, c: RpcCallContext | undefined) {
+  private async configureGroup({ patrol, idleWatch, sessionRotation, ...patch }: GroupToolInput<'configure_group'>, c: RpcCallContext | undefined,
+    afterReceipt?: AfterGroupReceipt) {
     const { snapshot: { workspaceId }, memberId } = await this.lead(c);
-    const reclaimServices = patch.lifecycle === 'paused' || patch.lifecycle === 'completed'
-      ? () => this.delivery.members.workspaceServices.reclaim(workspaceId)
-      : undefined;
-    const { group, idleActivityMembers } = await this.store.updateGroup(workspaceId, current => {
+    const save = (onInactiveSaved?: (previous: ProjectGroup) => void) => this.store.updateGroup(workspaceId, current => {
       this.requireLeadConfiguration(current, memberId);
       const next = { ...current, ...patch };
       if (patrol) {
@@ -436,13 +499,19 @@ export class Chat {
     }, undefined, {
       ...(patch.lifecycle === 'active' && { resumeProgressBy: memberId }),
       beforeWrite: patch.sharedTools === undefined ? undefined : async catalog => validateMemberResources(catalog, { tools: patch.sharedTools }),
-      reclaimServices,
+      onInactiveSaved,
     });
-    await reclaimServices?.();
+    const result: Awaited<ReturnType<typeof save>> & Partial<GroupStopResult> = this.applyGroupUpdate && patch.lifecycle && afterReceipt
+      ? await this.applyGroupUpdate(workspaceId, save, { memberId, afterReceipt })
+      : await save();
+    const { group, idleActivityMembers, stopped, failed, pendingStop } = result;
     await this.idleWatch?.notifyActivity(workspaceId, undefined, idleActivityMembers);
     this.onGroupChanged?.(workspaceId);
-    if (patch.lifecycle === 'active') this.delivery.kick(workspaceId);
-    return { workspaceId, group };
+    if (patch.lifecycle === 'active') {
+      this.delivery.kick(workspaceId);
+      void this.fallback?.reconcile(workspaceId);
+    }
+    return { workspaceId, group, ...(stopped && { stopped, failed }), ...(pendingStop && { pendingStop }) };
   }
 
   private async configureMember({ memberId, remove, instructions, ...patch }: GroupToolInput<'configure_member'>, c: RpcCallContext | undefined) {
@@ -626,6 +695,7 @@ export class Chat {
       await this.updateMember(snapshot.workspaceId, targetId, { disabled: false }, leadId);
     }
     await this.idleWatch?.notifyActivity(snapshot.workspaceId, undefined, [targetId]);
+    this.cancelDeferredLeadStart(snapshot.workspaceId, targetId);
     const opened = await this.delivery.members.start({ workspaceId: snapshot.workspaceId, memberId: targetId });
     this.delivery.kick(snapshot.workspaceId);
     return { memberId: targetId, sessionId: opened.id, status: opened.status, ...(target.disabled === true ? { enabled: true } : {}) };
@@ -703,7 +773,7 @@ export class Chat {
     const sessionId = this.activeMemberSession(snapshot, from, recordId);
     if (explicitHandled) await this.confirmUnverified(snapshot, handled.id, from, sessionId);
     else if (sessionId) await this.delivery.advanceUnverifiedSteerCursor(snapshot, from, sessionId);
-    return this.appendMessage(snapshot, {
+    const draft: Message = {
       type: 'message', id: randomUUID(), seq: 0, ts: '', from, text: content, mentions,
       xAuthorSnapshot: { name: memberDisplayName(member, identityName), ...binding },
       ...(secretaryIds.length ? { xSecretaryMentions: secretaryIds } : {}),
@@ -713,7 +783,10 @@ export class Chat {
       ...(preamble ? { preamble } : {}),
       ...(parts ? { parts } : {}),
       rootUserMessageId: handled.rootUserMessageId, handledMessageId: handled.id,
-    });
+    };
+    const intents = route(snapshot.events, snapshot.group, draft).deliveries;
+    const message = await this.appendMessage(snapshot, draft, undefined, intents);
+    return { message, starts: this.queueAutoStarts(snapshot, message, intents) };
   }
   async resend(p: Document) {
     const workspaceId = id(p.workspaceId), to = id(p.to), messageId = text(p.messageId, 'messageId');

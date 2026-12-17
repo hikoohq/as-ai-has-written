@@ -4,7 +4,7 @@ import { readCatalog, writeCursors, type Document, type Group } from '@hikoo-cor
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
 import { formatAttachmentPromptBlock, groupImageScope, resolveHarnessImages } from './attachments.js';
 import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage } from './delivery-errors.js';
-import { GroupStore, id, idleSettings, type GroupHistory, type Project, type Snapshot } from './store.js';
+import { GroupStore, id, idleSettings, isActiveGroup, type GroupHistory, type Project, type Snapshot } from './store.js';
 import { Members, type SessionSummary } from './members.js';
 import { effectiveModelBuckets, isBlockingExhaustion, liveQuotaScope, quotaBucketLabel, quotaWarning, type GatewayQuota } from './quota.js';
 import type { FallbackTrigger } from './member-fallback.js';
@@ -129,7 +129,8 @@ export class DeliveryQueue {
   private closed = false;
 
   constructor(readonly store: GroupStore, readonly members: Members, readonly logger: PluginLogger, readonly quota?: GatewayQuota,
-    private readonly options: { failureCooldownMs?: number; onMemberStopped?: (workspaceId: string) => Promise<void>;
+    private readonly options: { failureCooldownMs?: number; onMemberStopping?: (workspaceId: string, memberId: string) => void;
+      onMemberStopped?: (workspaceId: string) => Promise<void>;
       onFallbackCheck?: (workspaceId: string, memberId: string, trigger?: FallbackTrigger) => Promise<boolean | void>;
       liveTurns?: LiveTurnTracker } = {}) {}
 
@@ -166,8 +167,10 @@ export class DeliveryQueue {
   }
 
   async stop(p: Document, options?: Parameters<Members['stop']>[1]) {
-    const workspaceId = id(p.workspaceId), key = this.members.key(workspaceId, id(p.memberId));
-    const stopped = await this.members.stop(p, options);
+    const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.members.key(workspaceId, memberId);
+    const stopped = await this.members.stop(p, { ...options,
+      onStopping: options?.quotaFallback ? undefined : () => this.options.onMemberStopping?.(workspaceId, memberId),
+    });
     if (stopped.stopped) {
       this.checks.delete(key);
       this.clearRecheck(key);
@@ -208,13 +211,13 @@ export class DeliveryQueue {
     for (const { id: workspaceId } of resources) {
       const project = await this.store.workspaceGroup(workspaceId).catch(() => undefined);
       if (!project) continue;
-      const completed = project.group.lifecycle === 'completed';
-      if (turn && (owner ? owner.workspaceId === workspaceId : !completed)) {
+      const active = isActiveGroup(project);
+      if (turn && (owner ? owner.workspaceId === workspaceId : active)) {
         await this.recoverTurn(workspaceId, turn, owner?.memberId).catch(error => {
           if (!this.closed) this.logger.error('Could not recover a group delivery receipt.', { workspaceId, message: String(error) });
         });
       }
-      if (!completed) this.kick(workspaceId);
+      if (active) this.kick(workspaceId);
     }
   }
 
@@ -298,7 +301,7 @@ export class DeliveryQueue {
   async pump(workspaceId: string, memberId?: string) {
     if (this.closed || this.store.isArchiving(workspaceId)) return;
     const snapshot = await this.store.snapshot(workspaceId);
-    if (snapshot.workspaceArchived) return;
+    if (!isActiveGroup(snapshot)) return;
     const members = memberId === undefined ? snapshot.group.members : snapshot.group.members.filter(m => m.id === memberId);
     if (memberId !== undefined && !members.length) this.clearRecheck(this.members.key(workspaceId, memberId));
     const queued = new Map<string, boolean>(), imageTargets = new Set<string>();
@@ -363,7 +366,7 @@ export class DeliveryQueue {
     try {
       const snapshot = await this.store.snapshot(workspaceId);
       const target = snapshot.group.members.find(m => m.id === memberId);
-      if (!target || target.disabled === true) return { outcome: 'skipped' };
+      if (!isActiveGroup(snapshot) || !target || target.disabled === true) return { outcome: 'skipped' };
       const pending = pendingBatch(snapshot.events, memberId, snapshot.cursors[memberId] ?? 0);
       if (pending.pending.length > 0) {
         check.again = true;
@@ -378,12 +381,15 @@ export class DeliveryQueue {
       const built = await buildPrompt(snapshot);
       if (this.members.isInTui(workspaceId, memberId) || this.members.isChanging(workspaceId, memberId)) return { outcome: 'busy' };
       if (!built || this.closed || this.quota?.isScopeExhaustedForBuckets(scope, buckets)) return { outcome: 'skipped' };
-      sendStarted = true;
-      const sendPromise = this.members.call<HarnessTurnResult>('harness.send', {
-        sessionId: session.id, text: built.text, messageId: randomUUID(),
+      const send = await this.submitWhileActive(workspaceId, memberId, () => {
+        if (!this.members.canDispatchTo(workspaceId, memberId, session.id) || this.members.isInTui(workspaceId, memberId) ||
+            this.quota?.isScopeExhaustedForBuckets(scope, buckets)) return;
+        sendStarted = true;
+        return this.members.call<HarnessTurnResult>('harness.send', { sessionId: session.id, text: built.text, messageId: randomUUID() });
       });
+      if (!send) return { outcome: 'skipped' };
       releaseCheck();
-      const result = await sendPromise;
+      const result = await send.receipt;
       const hasError = typeof result?.error === 'string' && result.error.trim().length > 0;
       return result?.accepted && !hasError ? { outcome: 'delivered', maxSeq: built.maxSeq } : { outcome: 'skipped' };
     } catch (error) {
@@ -519,7 +525,7 @@ export class DeliveryQueue {
         || this.members.isChanging(workspaceId, memberId) || this.members.isInTui(workspaceId, memberId);
       if (blocked()) return;
       const snapshot = await this.store.snapshot(workspaceId);
-      if (blocked()) return;
+      if (blocked() || !isActiveGroup(snapshot)) return;
       const target = snapshot.group.members.find(m => m.id === memberId);
       if (!target || target.disabled === true) return;
       if (mode === 'send' && this.steering.has(this.members.key(workspaceId, memberId))) return;
@@ -567,6 +573,17 @@ export class DeliveryQueue {
     return this.store.queue.run(workspaceId, async () => {
       const snapshot = await this.store.snapshot(workspaceId);
       return this.finish(snapshot, memberId, attempts, receipt, options);
+    });
+  }
+
+  private submitWhileActive<T>(workspaceId: string, memberId: string, send: () => Promise<T> | undefined) {
+    return this.store.queue.run(workspaceId, async () => {
+      const project = await this.store.workspaceGroup(workspaceId);
+      if (this.closed || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId) || !project || !isActiveGroup(project) ||
+          !project.group.members.some(member => member.id === memberId && member.disabled !== true)) return;
+      // Serialize submission with the lifecycle write, then release the queue before waiting for the turn.
+      const receipt = send();
+      return receipt && { receipt };
     });
   }
 
@@ -673,22 +690,26 @@ export class DeliveryQueue {
           recent.set(image.path, image);
         }
       }
-      if (!this.members.canDispatchTo(workspaceId, memberId, sessionId)) {
+      const send = await this.submitWhileActive(workspaceId, memberId, () => {
+        if (!this.members.canDispatchTo(workspaceId, memberId, sessionId)) return;
+        this.pendingTurns.add(turnKey);
+        if (batch.attempts.every(({ previousReason }) => previousReason !== IDLE_WATCH_LEAD && previousReason !== AUTO_ROTATE_HANDOFF)) {
+          const member = batch.group.members.find(row => row.id === memberId);
+          endTurn = this.options.liveTurns?.groupTurn(sessionId, { workspaceId, memberId, recordId, messageId,
+            memberName: member && memberDisplayName(member) });
+        }
+        const text = deliveryText(batch, memberId, 'send', images);
+        attempted = true;
+        return this.members.call<HarnessTurnResult>('harness.send', {
+          sessionId, text, messageId,
+          ...(recent.size && { attachments: [...recent.values()].slice(-4) }),
+        });
+      });
+      if (!send) {
         await this.finishQueued(workspaceId, memberId, batch.attempts, attempt => ({ status: 'queued', reason: attempt.previousReason }));
         return 'recheck';
       }
-      this.pendingTurns.add(turnKey);
-      if (batch.attempts.every(({ previousReason }) => previousReason !== IDLE_WATCH_LEAD && previousReason !== AUTO_ROTATE_HANDOFF)) {
-        const member = batch.group.members.find(row => row.id === memberId);
-        endTurn = this.options.liveTurns?.groupTurn(sessionId, { workspaceId, memberId, recordId, messageId,
-          memberName: member && memberDisplayName(member) });
-      }
-      const text = deliveryText(batch, memberId, 'send', images);
-      attempted = true;
-      result = await this.members.call<HarnessTurnResult>('harness.send', {
-        sessionId, text, messageId,
-        ...(recent.size && { attachments: [...recent.values()].slice(-4) }),
-      });
+      result = await send.receipt;
     } catch (error) {
       const err = error as Partial<SerializedVortexError> | undefined | null;
       const issue = deliveryIssue(error, attempted);
@@ -735,21 +756,28 @@ export class DeliveryQueue {
     const batch = explicit ? { attempts: [explicit], group: explicit.group, cc: NO_CC } : await this.prepare(workspaceId, memberId, 'steer', session.id);
     if (!batch?.attempts.length || this.closed) return 'drain' as const;
     const explicitSteer = explicit?.message.kind === 'steer';
-    const paused = this.isRotating(workspaceId, memberId) || this.members.isInTui(workspaceId, memberId);
-    if (paused && !explicitSteer) {
-      await this.finishQueued(workspaceId, memberId, batch.attempts, attempt => ({ status: 'queued', reason: attempt.previousReason }));
-      return;
-    }
-    if (paused || !this.members.canDispatchTo(workspaceId, memberId, session.id)) {
-      await this.finishQueued(workspaceId, memberId, batch.attempts, attempt => explicitSteer
-        ? { status: 'failed', reason: HARNESS_STEER_REASONS.TURN_ENDED }
-        : { status: 'queued', reason: attempt.previousReason ?? FALLBACK }, { targetId: session.targetId });
-      return explicitSteer ? 'drain' as const : 'fallback' as const;
-    }
     const attemptId = batch.attempts[0].delivery.id;
     let result: HarnessSteerResult, failure: DeliveryFailure | undefined;
+    let rotating = false, sessionEnded = false;
     try {
-      result = await this.members.call<HarnessSteerResult>('harness.steer', { sessionId: session.id, text: deliveryText(batch, memberId, 'steer'), messageId: attemptId });
+      const send = await this.submitWhileActive(workspaceId, memberId, () => {
+        rotating = this.isRotating(workspaceId, memberId) || this.members.isInTui(workspaceId, memberId);
+        sessionEnded = !this.members.canDispatchTo(workspaceId, memberId, session.id);
+        if (rotating || sessionEnded) return;
+        return this.members.call<HarnessSteerResult>('harness.steer', {
+          sessionId: session.id, text: deliveryText(batch, memberId, 'steer'), messageId: attemptId,
+        });
+      });
+      if (!send) {
+        const fallback = sessionEnded && !rotating;
+        await this.finishQueued(workspaceId, memberId, batch.attempts, attempt => {
+          if (explicitSteer && (rotating || sessionEnded)) return { status: 'failed', reason: HARNESS_STEER_REASONS.TURN_ENDED };
+          return { status: 'queued', reason: attempt.previousReason ?? (explicitSteer || fallback ? FALLBACK : undefined) };
+        });
+        if (rotating && !explicitSteer) return;
+        return fallback && !explicitSteer ? 'fallback' as const : 'drain' as const;
+      }
+      result = await send.receipt;
     } catch (error) {
       const err = error as Partial<SerializedVortexError> | null | undefined;
       const issue = deliveryIssue(error, true, 'STEER_UNCONFIRMED');

@@ -23,7 +23,7 @@ import { secretaryDisplayName, SecretaryItemStore, SecretaryStore, type Persiste
 import { SecretaryTurns } from './secretary-turns.js';
 import { Secretary, type SecretaryApproval } from './secretary.js';
 import { GroupStore, type ProjectGroup } from './store.js';
-import { deferred, fixtureContext, fixtureHost, fixturePlugin, groupCaller, logger,
+import { deferred, fixtureContext, fixtureHost, fixturePlugin, groupCaller, logger, stamp,
   secretaryFixture as fixture, secretaryGroup as group, secretaryIdle as idle, until } from '../testing/groups.js';
 
 const forbidden = { code: 'FORBIDDEN' };
@@ -744,10 +744,11 @@ test('a secretary declining idle takeover leaves one visible notice and can take
   const workspaceId = 'main', secretaryId = 'chief';
   const f = await fixture(t, { [secretaryId]: { autoEscalateIdle: false, approvalMode: 'auto-all' } });
   await f.bind(secretaryId, workspaceId);
-  const { session } = await f.start(secretaryId);
-  const { messageId } = await f.tool<{ messageId: string }>(session.recordId!, 'propose_group_message', {
-    workspaceId, text: 'Review the pending release', mentions: ['lead'],
-  });
+  await f.start(secretaryId);
+  const messageId = 'release-review', eventPath = workspacePaths(f.root).events, ts = new Date().toISOString();
+  await appendEvent(eventPath, { id: messageId, seq: 1, ts, type: 'message', from: 'secretary', text: 'Review the pending release',
+    mentions: ['lead'], rootUserMessageId: messageId, xSecretary: { id: secretaryId, name: 'Chief' } });
+  await appendEvent(eventPath, { id: 'pending-delivery', seq: 2, ts, type: 'delivery', messageId, to: 'lead', auto: false, status: 'queued' });
   const page = async () => (await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId })).events;
   assert.equal(deliveries(await page()).get(pair(messageId, 'lead'))?.status, 'queued');
 
@@ -928,7 +929,10 @@ test('completed project closes after the last stop and leaves historical deliver
     return interval(fn, ms);
   });
   await f.secretary('watch', 'configure', { patrolIntervalMinutes: 1 });
-  const { messageId } = await f.rpc<{ messageId: string }>('chat.send', { workspaceId, text: 'Undelivered work', mentions: ['helper'] });
+  const messageId = 'undelivered-work', eventPath = workspacePaths(f.root).events;
+  await appendEvent(eventPath, { id: messageId, seq: 1, ts: stamp, type: 'message', from: 'user', text: 'Undelivered work',
+    mentions: ['helper'], rootUserMessageId: messageId });
+  await appendEvent(eventPath, { id: 'pending-delivery', seq: 2, ts: stamp, type: 'delivery', messageId, to: 'helper', auto: false, status: 'queued' });
   await f.rpc('members.start', { workspaceId, memberId: 'lead' });
   const progress = { title: 'Complete project', status: 'completed' };
   const lifecycle = async (workspaceId: string) =>

@@ -4,7 +4,6 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readWorkspaceFile, workspacePaths, writeResource, writeSessionIndex, writeWorkspaceFile, type Document } from '@hikoo-core/ai-scroll-spec';
-import { Chat } from './chat.js';
 import { PLUGIN_ID } from './contract.js';
 import { asAiHasWrittenPlugin, createAsAiHasWrittenPlugin } from './plugin.js';
 import { Secretary, type SecretaryApproval, type SecretarySummary } from './secretary.js';
@@ -259,7 +258,7 @@ test('background restart rechecks group state after waiting for the member queue
   const restarts = t.mock.method(Members.prototype, 'restart');
   const input = { ...memberTarget, handoffNote: 'Handoff from the queued restart' };
   const manage = () => f.tool<{ restarted: boolean }>(recordId, 'manage_group_member', { ...input, action: 'restart' });
-  const starting = f.rpc('members.start', memberTarget);
+  const starting = f.rpc<{ id: string }>('members.start', memberTarget);
   await entered.promise;
   const sessionCalls = () => f.calls.filter(({ method }) => ['harness.closeSession', 'sessions.openMember', 'sessions.resume'].includes(method));
   const before = sessionCalls();
@@ -268,12 +267,14 @@ test('background restart rechecks group state after waiting for the member queue
     assert.rejects(manage(), inactive),
     assert.rejects(f.tool(recordId, 'invoke_hikoo_action', { action: 'members.restart', params: input }), inactive),
   ]);
+  let pausing: Promise<unknown> | undefined;
   try {
     await until(() => restarts.mock.callCount() === 2);
-    await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+    pausing = f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+    await until(async () => (await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId })).group.lifecycle === 'paused');
   } finally { release.resolve(); }
-  await Promise.all([starting, rejected]);
-  assert.deepEqual(sessionCalls(), before);
+  const [opened] = await Promise.all([starting, rejected, pausing]);
+  assert.deepEqual(sessionCalls(), [...before, { method: 'harness.closeSession', params: { sessionId: opened.id } }]);
   const { events } = await f.rpc<{ events: Document[] }>('chat.list', { workspaceId });
   assert.ok(!events.some(event => String(event.text).includes(input.handoffNote)));
   assert.ok(!(await f.state('aster')).chat.some(row => row.kind === 'action-result' && /已执行|已重启成员/.test(row.text)));
@@ -281,7 +282,7 @@ test('background restart rechecks group state after waiting for the member queue
   assert.equal((await manage()).restarted, true);
 });
 
-test('explicit fallback preserves archive state and releases the binding when rebinding is denied', { timeout: 5000 }, async t => {
+test('explicit fallback handles a concurrent pause without reopening the member or changing archive state', { timeout: 5000 }, async t => {
   const f = await secretaryQuotaFixture(t), { workspaceId, memberId } = memberTarget;
   await configureMemberFallback(f);
   const recordId = (await f.start('aster')).session.recordId!;
@@ -307,22 +308,32 @@ test('explicit fallback preserves archive state and releases the binding when re
   await rejected;
   assert.deepEqual(f.called('sessions.openMember'), []);
   await setLifecycle('active');
-  assert.ok((await f.rpc<{ id: string }>('members.start', memberTarget)).id);
+  const backup = await f.rpc<{ id: string }>('members.start', memberTarget);
 
-  const call = Members.prototype.call;
+  const call = Members.prototype.call, closing = deferred(), close = deferred();
   t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params?: Document) {
-    const result = await call.call(this, method, params);
-    if (method === 'harness.closeSession') await setLifecycle('paused');
-    return result;
+    if (method === 'harness.closeSession' && params?.sessionId === backup.id) {
+      closing.resolve();
+      await close.promise;
+    }
+    return call.call(this, method, params);
   });
   f.quota('ok');
   const opened = f.called('sessions.openMember');
-  await assert.rejects(invoke('members.fallback.restore'), inactive);
+  const restore = invoke('members.fallback.restore');
+  let pause: Promise<unknown> | undefined;
+  try {
+    await closing.promise;
+    pause = setLifecycle('paused');
+    await until(async () => (await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId })).group.lifecycle === 'paused');
+  } finally { close.resolve(); }
+  await Promise.all([restore, pause]);
   assert.deepEqual(f.called('sessions.openMember'), opened);
   const [status] = await f.rpc<{ status: { state: string } }[]>('members.status', { workspaceId });
   assert.equal(status.status.state, 'stopped');
   const { events } = await f.rpc<{ events: Document[] }>('chat.list', { workspaceId });
-  assert.ok(!events.some(event => /已切换至备选身份|已切回原身份/.test(String(event.text))));
+  assert.ok(!events.some(event => /已切换至备选身份/.test(String(event.text))));
+  assert.ok(events.some(event => /已切回原身份/.test(String(event.text))));
   await setLifecycle('active');
   assert.ok((await f.rpc<{ id: string }>('members.start', memberTarget)).id);
 
@@ -332,19 +343,36 @@ test('explicit fallback preserves archive state and releases the binding when re
   assert.equal((await readWorkspaceFile(f.root))?.archived, true);
 });
 
+test('a paused group restores only the member binding and an archived group rejects the action', async t => {
+  const f = await secretaryQuotaFixture(t), { workspaceId } = memberTarget;
+  await configureMemberFallback(f);
+  f.quota('exhausted');
+  await f.rpc('members.fallback.apply', memberTarget);
+  await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+  const opened = f.called('sessions.openMember');
+  f.quota('ok');
+  const { member } = await f.rpc<{ member: { identity: string; fallbackOrigin?: unknown; fallbackRun?: unknown } }>(
+    'members.fallback.restore', memberTarget);
+  assert.deepEqual([member.identity, member.fallbackOrigin, member.fallbackRun], ['worker', undefined, undefined]);
+  assert.deepEqual(f.called('sessions.openMember'), opened);
+  const [status] = await f.rpc<{ status: { state: string } }[]>('members.status', { workspaceId });
+  assert.equal(status.status.state, 'stopped');
+  await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'completed' });
+  await assert.rejects(f.rpc('members.fallback.restore', memberTarget), {
+    details: { code: 'FALLBACK_MEMBER_INACTIVE', memberId: memberTarget.memberId },
+  });
+});
+
 test('stopping through manage_group_member cancels the deferred lead start', async t => {
   const f = await secretaryQuotaFixture(t), { workspaceId } = memberTarget;
   await f.bind('aster', workspaceId);
   const recordId = (await f.start('aster')).session.recordId!;
   mockSecretaryTurn(t);
-  const automatic = t.mock.method(Chat.prototype as unknown as { autoStartLead(): Promise<void> }, 'autoStartLead');
-  const starts = t.mock.method(Members.prototype, 'start');
   f.quota('exhausted');
   const { messageId } = await f.rpc<{ messageId: string }>('chat.send', { workspaceId, text: 'Keep this queued for the lead' });
   await f.tool(recordId, 'manage_group_member', { ...memberTarget, action: 'stop' });
   f.quota('ok');
-  await Promise.all(automatic.mock.calls.map(call => call.result));
-  await Promise.all(starts.mock.calls.map(call => call.result));
+  await f.rpc('members.status', { workspaceId });
   assert.deepEqual(f.called('sessions.openMember'), []);
   const { events } = await f.rpc<{ events: Document[] }>('chat.list', { workspaceId });
   assert.equal(events.filter(event => event.type === 'delivery' && event.messageId === messageId).at(-1)?.status, 'queued');

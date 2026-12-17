@@ -2,7 +2,7 @@ import { failedPrecondition, isVortexError } from '@hikoo-core/ai-law-contracts'
 import { readCatalog, type Catalog } from '@hikoo-core/ai-scroll-spec';
 import type { KeyedSerialQueue } from '@hikoo-core/ai-tide-core';
 import type { DeliveryQueue } from './delivery.js';
-import { fallbackSetupRequired, fallbackSwitchNotice, resolveChainUsability, secretaryFallbackStatus, unavailableFallbackBindings, type FallbackDecision } from './fallback.js';
+import { AutoRestoreCooldown, defaultFallbackConfig, fallbackSetupRequired, fallbackSwitchNotice, resolveChainUsability, secretaryFallbackStatus, unavailableFallbackBindings, type FallbackDecision } from './fallback.js';
 import { bucketedTargetsFromAdapters, quotaBucketLabel, scopedQuota, type GatewayQuota } from './quota.js';
 import { resolveMemberIdentityName } from './rules.js';
 import type { SecretaryFallbackTrigger, SecretarySlot } from './secretary-session.js';
@@ -19,11 +19,14 @@ export class SecretaryFallback {
   private scanning?: Promise<void>;
   private scanAgain = false;
   private closed = false;
+  private readonly cooldown: AutoRestoreCooldown;
 
   constructor(private readonly registry: SecretaryStore, private readonly slot: (id: string) => SecretarySlot,
-    private readonly delivery: DeliveryQueue, private readonly quota: GatewayQuota, private readonly queue: KeyedSerialQueue) {}
+    private readonly delivery: DeliveryQueue, private readonly quota: GatewayQuota, private readonly queue: KeyedSerialQueue, cooldownMs?: number) {
+    this.cooldown = new AutoRestoreCooldown(cooldownMs);
+  }
 
-  close() { this.closed = true; }
+  close() { this.closed = true; this.cooldown.close(); }
 
   private log(error: unknown, secretaryId?: string) {
     if (isVortexError(error) && (error.code === 'BUSY' || error.details?.code === 'SECRETARY_NOT_FOUND')) return;
@@ -82,7 +85,9 @@ export class SecretaryFallback {
       if (action === 'restore') {
         if (!status?.origin || !status.originRecovered)
           throw failedPrecondition('原身份尚未恢复可用。', { code: 'FALLBACK_ORIGIN_UNAVAILABLE', secretaryId });
-        return slot.switchFallback(config, { ref: status.origin }, `${displayName} 已切回原身份 ${status.originLabel}。`, { approvalId });
+        const result = await slot.switchFallback(config, { ref: status.origin }, `${displayName} 已切回原身份 ${status.originLabel}。`, { approvalId });
+        this.cooldown.clear(secretaryId);
+        return result;
       }
       const decision = status?.decision;
       if (decision?.decision !== 'fallback' || (identityId && identityId !== decision.recommendedFallback))
@@ -116,6 +121,24 @@ export class SecretaryFallback {
       try {
         const context = await this.context();
         let status = await this.status(config, slot, context);
+        const mode = config.fallback?.mode ?? defaultFallbackConfig.mode;
+        const retry = () => { void this.reconcile(secretaryId); };
+        if (mode === 'auto' && status?.origin && status.originAutoRestoreReady && !slot.isTurnInFlight) {
+          const session = await slot.sessionInfo(config);
+          if (!session.busy && !session.tui && (session.state === 'idle' || session.state === 'stopped') &&
+              this.cooldown.ready(secretaryId, config.fallbackRun?.switchedAt, retry)) {
+            const name = secretaryDisplayName(config, resolveMemberIdentityName(config, context.catalog.resources));
+            try {
+              await slot.switchFallback(config, { ref: status.origin }, `${name} 的原身份 ${status.originLabel} 额度已恢复健康，已自动切回原身份。`,
+                { automatic: true, keepStopped: session.state === 'stopped' && !stopped });
+              this.cooldown.clear(secretaryId);
+              return false;
+            } catch (error) {
+              if (!this.closed && (!isVortexError(error) || error.code !== 'BUSY')) this.cooldown.failed(secretaryId, retry);
+              throw error;
+            }
+          }
+        }
         const shouldSwitch = stopped || trigger === 'start' || trigger === 'queued' || slot.hasSessionActivity || Boolean(config.sessionId);
         while (shouldSwitch && status?.decision?.decision === 'fallback' &&
           (status.decision.mode === 'auto' || status.decision.reason === 'primary_unavailable')) {
@@ -149,7 +172,7 @@ export class SecretaryFallback {
           await slot.updateFallbackRun(config, { ...run, tried: [], stopped: undefined }, `${name} 已解除额度暂停，继续处理排队消息。`);
           return false;
         }
-        if (status?.originRecovered && !run.recoveryNotified) {
+        if (mode === 'prompt' && status?.originRecovered && !run.recoveryNotified) {
           await slot.updateFallbackRun(config, { ...run, recoveryNotified: true }, `${name} 的原身份 ${status.originLabel} 已恢复，可切回原身份。`);
         }
       } catch (error) {

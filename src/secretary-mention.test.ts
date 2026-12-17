@@ -229,8 +229,10 @@ test('secretary notifications use the shared preamble or the flattened text when
   const partsOnly = await f.post(input);
 
   for (const { messageId } of [shared, partsOnly]) {
-    assert.deepEqual((await f.eventsFor(messageId)).deliveries.map(row => row.to), ['secretary']);
+    await until(async () => (await f.eventsFor(messageId)).deliveries.at(-1)?.status === 'delivered');
+    assert.deepEqual([...new Set((await f.eventsFor(messageId)).deliveries.map(row => row.to))], ['secretary']);
   }
+  assert.equal(f.called('sessions.openMember').filter(row => row.memberId === 'secretary').length, 1);
   assert.deepEqual((await f.replies('deputy')).map(entry => [entry.groupReply?.messageId, entry.text]),
     [[shared.messageId, 'Shared progress'], [partsOnly.messageId, '@secretary Legacy member section']]);
 });

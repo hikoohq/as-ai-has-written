@@ -6,11 +6,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { busy, failedPrecondition, forbidden, HARNESS_STEER_REASONS, HOST_MCP_BY_SCOPE, invalidArgument, isValidQuotaBucket, isVortexError, notFound, notSupported, supportsTuiLaunch, supportsTuiResume, unavailable, VortexError, type HarnessCapabilities, type HarnessOpenDesktopResult, type HarnessRecoverResult, type HarnessRecoveryAction, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessSteerResult, type HarnessTargetKind, type HarnessTurnEvent, type HarnessTurnResult, type PluginHostBridge, type PluginLogger, type QuotaScopeRef, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { parseSessionRoute, readCatalog, readResource, readSessionIndex, resolveIdentity, resolveSessionRoute, sameSessionRoute, type Catalog, type Document, type Group, type GroupMember, type Harness, type Identity, type SessionRecord } from '@hikoo-core/ai-scroll-spec';
 import { readJsonValidated, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
-import { GroupStore, id, requireLeadFullControl, sessionRotationSettings, type Project, type ProjectGroup, type ProjectGroupMember } from './store.js';
+import { GroupStore, id, isActiveGroup, requireLeadFullControl, sessionRotationSettings, type Project, type ProjectGroup, type ProjectGroupMember } from './store.js';
 import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRoot, loginTerminal, memberDisplayName, memberRef, memberTools, normalizePromptForResume, resolveMemberIdentityName, ROTATION_CONTEXT_HEADER, route, SECRETARY_ID, teamPrompt, type Message, type SecretaryAuthor } from './rules.js';
 import { readProgress } from './progress.js';
 import { fallbackSetupRequired, memberFallbackStatus, unavailableFallbackBindings } from './fallback.js';
-import type { ValidateColdStart } from './member-fallback.js';
+import type { FallbackStartGuards, ValidateColdStart } from './member-fallback.js';
 import type { MemberRestartInput } from './contract.js';
 import { deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { LiveTurnTracker } from './live-turns.js';
@@ -26,7 +26,7 @@ export interface SessionSummary { id: string; targetId: string; nativeSessionId:
 interface AdapterSummary { targetId: string; displayName?: string; kind?: HarnessTargetKind; capabilities?: HarnessCapabilities; loginSharing?: string }
 interface MemberWorktree { repoId: string; branch: string; path: string; relativePath: string }
 type MemberWorktrees = Record<string, MemberWorktree[]>;
-interface StopOptions { disabledOrRemovedOnly?: boolean; removeBy?: string; quotaFallback?: boolean }
+interface StopOptions { disabledOrRemovedOnly?: boolean; removeBy?: string; quotaFallback?: boolean; onStopping?: () => void }
 export interface MemberRestartOptions {
   source?: 'user' | 'system';
   expectedSessionId?: string;
@@ -35,7 +35,8 @@ export interface MemberRestartOptions {
 }
 type TakeoverTarget = { workspaceId: string; memberId: string; title: string; record: SessionRecord; live?: Opened; capabilities?: HarnessCapabilities };
 type TakeoverDelivery = { busy(key: string): boolean; rotating?(workspaceId: string, memberId: string): boolean;
-  fallbackBeforeStart?(workspaceId: string, memberId: string, validateColdStart?: ValidateColdStart): Promise<boolean | void> | undefined;
+  fallbackBeforeStart?(workspaceId: string, memberId: string, guards?: FallbackStartGuards): Promise<boolean | void> | undefined;
+  onIdle?(workspaceId: string, memberId: string): void;
   kick(workspaceId: string, memberId: string): void };
 type BeforeColdStart = (member: ProjectGroupMember) => void;
 interface SessionProblem { state: 'exited' | 'error'; reason?: string; warnings?: { code: string }[] }
@@ -64,6 +65,7 @@ export function isColdSession(session?: SessionSummary) {
   return !session || session.status.state === 'exited' || session.status.state === 'error';
 }
 const prepareColdFallback = Symbol('prepare member startup fallback');
+export const memberWakeCancelled = Symbol('member automatic wake cancelled');
 const worktreesUnavailable = '暂时无法读取';
 const tuiUnsupported = 'This member Harness does not support TUI takeover.';
 const directFailureFallback = '成员未能接收该条直发消息。';
@@ -229,7 +231,10 @@ export class Members {
         const { workspaceId, memberId } = target(key);
         this.takeoverTargets.delete(key);
         this.store.changed(workspaceId);
-        if (!stopped) this.takeoverDelivery?.kick(workspaceId, memberId);
+        if (!stopped) {
+          this.takeoverDelivery?.onIdle?.(workspaceId, memberId);
+          this.takeoverDelivery?.kick(workspaceId, memberId);
+        }
       },
     });
   }
@@ -247,6 +252,10 @@ export class Members {
   }
   isStarting(workspaceId: string, memberId: string) {
     return this.starting.has(this.key(workspaceId, memberId));
+  }
+  hasProblem(workspaceId: string, memberId: string) {
+    const key = this.key(workspaceId, memberId);
+    return this.problems.has(key) || this.deliveryErrors.has(key);
   }
   hasDirectTurn(workspaceId: string, memberId: string) {
     return this.directTurns.has(this.key(workspaceId, memberId));
@@ -579,20 +588,44 @@ export class Members {
     return summaries;
   }
 
-  async liveMemberIds(workspaceId: string, group: ProjectGroup, onFailure?: (memberId: string, error: unknown) => void) {
+  async stoppableMemberIds(workspaceId: string, group: ProjectGroup, onFailure: (memberId: string, error: unknown) => void) {
     const versions = this.captureVersions();
     const sessions = await this.listSessions();
     const { root } = await this.store.location(workspaceId);
-    const members = await Promise.all(group.members.map(async ({ id }) => {
-      if (this.isInTui(workspaceId, id)) return id;
+    const members = await Promise.all(group.members.map(async ({ id, fallbackRun }) => {
+      if (fallbackRun?.stopped || this.isInTui(workspaceId, id) || this.isStarting(workspaceId, id) ||
+          this.isChanging(workspaceId, id) || this.hasProblem(workspaceId, id)) return id;
       try {
         const session = await this.findSession(workspaceId, id, sessions, root, versions);
-        if (isOnline(session?.status.state)) return id;
+        if (session || this.hasProblem(workspaceId, id) || this.isChanging(workspaceId, id) || this.isStarting(workspaceId, id)) return id;
       } catch (error) {
-        onFailure?.(id, error);
+        onFailure(id, error);
       }
     }));
     return members.filter(id => id !== undefined);
+  }
+
+  clearWorkspaceProblems(workspaceId: string, preserve: ReadonlySet<string>) {
+    const prefix = workspaceId + '/';
+    let changed = false;
+    for (const key of new Set([...this.problems.keys(), ...this.deliveryErrors.keys(), ...this.autoRecoveries.keys()])) {
+      if (!key.startsWith(prefix)) continue;
+      const memberId = key.slice(prefix.length);
+      if (preserve.has(memberId) || this.currentSessionId(workspaceId, memberId)) continue;
+      if (this.problems.delete(key)) changed = true;
+      if (this.deliveryErrors.delete(key)) changed = true;
+      this.cancelAutoRecovery(key);
+    }
+    const activeSince = this.activeSince.get(workspaceId);
+    this.reconcileGroupActivity(workspaceId);
+    if (changed || activeSince !== this.activeSince.get(workspaceId)) this.store.changed(workspaceId);
+  }
+
+  markStopFailure(workspaceId: string, memberId: string, reason: string) {
+    if (this.hasProblem(workspaceId, memberId)) return;
+    const sessionId = this.currentSessionId(workspaceId, memberId);
+    if (sessionId) this.markDeliveryError(workspaceId, memberId, sessionId, reason, true);
+    else this.recordError(workspaceId, memberId, new Error(reason));
   }
 
   invalidateWorktrees(workspaceId?: string) {
@@ -630,8 +663,8 @@ export class Members {
     finally { if (--lane.pending === 0) this.lifecycle.delete(key); }
   }
 
-  private async requireFallbackBeforeStart(workspaceId: string, memberId: string, validateColdStart?: ValidateColdStart) {
-    if (await this.takeoverDelivery?.fallbackBeforeStart?.(workspaceId, memberId, validateColdStart)) {
+  private async requireFallbackBeforeStart(workspaceId: string, memberId: string, guards?: FallbackStartGuards) {
+    if (await this.takeoverDelivery?.fallbackBeforeStart?.(workspaceId, memberId, guards)) {
       throw failedPrecondition('该成员额度已耗尽，暂无可用备选身份。', { code: 'QUOTA_EXHAUSTED', memberId });
     }
   }
@@ -645,7 +678,7 @@ export class Members {
     try { return await this.change(key, () => work(beforeColdStart)); }
     catch (error) { if (error !== prepareColdFallback) throw error; }
     // The fallback transition acquires the member queue before the original operation continues.
-    await this.requireFallbackBeforeStart(workspaceId, memberId, validateColdStart);
+    await this.requireFallbackBeforeStart(workspaceId, memberId, { validateColdStart });
     return this.change(key, () => work());
   }
 
@@ -797,25 +830,26 @@ export class Members {
     const opened = { ...matches[0], recordId: record.id, ...recordQuotaBinding(record), warnings: [] };
     this.trackSession(key, opened); return opened;
   }
-  async start(p: Document, { announceColdStart = false } = {}): Promise<Opened> {
+  async start(p: Document, { announceColdStart = false, validateWake }: { announceColdStart?: boolean; validateWake?: ValidateColdStart } = {}): Promise<Opened> {
     const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.key(workspaceId, memberId);
     this.cancelAutoRecovery(key);
     const finish = announceColdStart ? this.beginStarting(workspaceId, memberId) : undefined;
     try {
-      if (this.bindingChanges.get(key) === 'retry') await this.rebind(workspaceId, memberId, { startIfStopped: true });
-      await this.requireFallbackBeforeStart(workspaceId, memberId);
-      return await this.change(key, () => this.ensureStarted(workspaceId, memberId, key));
+      if (!validateWake && this.bindingChanges.get(key) === 'retry') await this.rebind(workspaceId, memberId, { startIfStopped: true });
+      await this.requireFallbackBeforeStart(workspaceId, memberId, { validateColdStart: validateWake, validateWake });
+      return await this.change(key, () => this.ensureStarted(workspaceId, memberId, key, { validateWake }));
     } finally {
       finish?.();
     }
   }
 
   private async ensureStarted(workspaceId: string, memberId: string, key: string,
-    { recovery, beforeColdStart }: { recovery?: AutoRecovery; beforeColdStart?: BeforeColdStart } = {}) {
+    { recovery, beforeColdStart, validateWake }: { recovery?: AutoRecovery; beforeColdStart?: BeforeColdStart; validateWake?: ValidateColdStart } = {}) {
     if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
     if (this.tui.isInTui(key)) throw busy('Member is in TUI takeover.');
     this.store.requireGroupAvailable(workspaceId);
     const project = await this.store.project(workspaceId), member = requireEnabledMember(project.group, memberId);
+    if (validateWake) await validateWake(project);
     if (project.workspaceArchived) throw failedPrecondition('请先恢复已归档的工作区。');
     if (recovery) this.requireAutoRecoveryTarget(workspaceId, memberId, project, recovery);
     const existing = await this.find(workspaceId, memberId, undefined, project.root);
@@ -839,7 +873,7 @@ export class Members {
       }
     }
     const finish = this.beginStarting(workspaceId, memberId);
-    try { return await this.open(current.project, current.member, false, undefined, { recovery }); }
+    try { return await this.open(current.project, current.member, false, undefined, { recovery, beforeOpen: validateWake }); }
     finally { finish(); }
   }
 
@@ -1083,6 +1117,7 @@ export class Members {
         } finally {
           if (this.directTurns.get(key) === dispatch) {
             this.directTurns.delete(key);
+            this.takeoverDelivery?.onIdle?.(workspaceId, memberId);
             this.kickDirectQueue(workspaceId, memberId);
             this.takeoverDelivery?.kick(workspaceId, memberId);
           }
@@ -1193,10 +1228,11 @@ export class Members {
   }
 
   private async open(project: Project, member: GroupMember, newSession = false, catalog?: Catalog,
-    { handoff, includeRecentContext, predecessorRecordId, recovery }: {
+    { handoff, includeRecentContext, predecessorRecordId, recovery, beforeOpen }: {
       handoff?: { previous: Pick<Opened, 'id' | 'recordId'>; prompt: string; requireCurrent(): void };
       includeRecentContext?: boolean; predecessorRecordId?: string;
       recovery?: AutoRecovery;
+      beforeOpen?: ValidateColdStart;
     } = {}) {
     const { workspaceId, group, root } = project, memberId = member.id;
     let opened: Opened | undefined;
@@ -1205,6 +1241,7 @@ export class Members {
       const ownedExisting = existing && binding(existing)?.ownerPluginId === this.pluginId ? existing : undefined;
       catalog ??= await readCatalog(this.store.home);
       if (!newSession && ownedExisting && this.canResumeRecord(ownedExisting, project, member, catalog)) {
+        if (beforeOpen) await beforeOpen(await this.store.project(workspaceId));
         opened = await this.resumeForStart(project, memberId, ownedExisting);
         if (opened) {
           const remembered = await this.rememberStarted(workspaceId, memberId, opened, recovery);
@@ -1238,6 +1275,7 @@ export class Members {
         await this.cancelDirectQueue(workspaceId, memberId);
         handoff?.requireCurrent();
       }
+      if (beforeOpen) await beforeOpen(await this.store.project(workspaceId));
       opened = await this.call<Opened>('sessions.openMember', {
         workspaceId, memberId, extra: { systemPrompt, title },
         hostMcp: [{ name: HOST_MCP_BY_SCOPE.member }],
@@ -1260,6 +1298,7 @@ export class Members {
       this.autoStartWorkspaceServices(project);
       return remembered;
     } catch (error) {
+      if (error === memberWakeCancelled) throw error;
       const failure = opened ? error : memberStartFailure(error, memberId);
       if (!handoff && (!opened || (!recovery && !this.closedSessions.has(opened.id)))) this.recordError(workspaceId, memberId, failure);
       throw failure;
@@ -1324,7 +1363,7 @@ export class Members {
   }
 
   async stageBindingChanges({ workspaceId, root, group: previous }: Project, group: ProjectGroup, catalog?: Catalog,
-    target?: { memberId: string; sessionId?: string }) {
+    target?: { memberId: string; sessionId?: string; requireIdle?: boolean }) {
     let bindings = catalog ? Promise.resolve(catalog) : undefined;
     let live: Promise<SessionSummary[]> | undefined;
     const ids = target ? [target.memberId] : await Promise.all(group.members.map(async member => {
@@ -1349,6 +1388,8 @@ export class Members {
       const { memberId, sessionId } = target, key = this.key(workspaceId, memberId), session = this.sessions.get(key);
       if (this.lifecycle.has(key) || this.isInTui(workspaceId, memberId) ||
         this.takeoverDelivery?.rotating?.(workspaceId, memberId) || this.takeoverDelivery?.busy(key) ||
+        (target.requireIdle && (this.starting.has(key) || this.directTurns.has(key) || this.bindingChanges.has(key) ||
+          (session && session.status.state !== 'idle'))) ||
         session?.id !== sessionId || (session && (isRunning(session.status.state) || session.status.state === 'unknown'))) {
         throw busy('成员正在处理消息或切换会话，请稍后重试。', { code: 'MEMBER_TURN_BUSY', memberId });
       }
@@ -1359,16 +1400,23 @@ export class Members {
     return { memberIds, rollback: () => { for (const key of added) this.bindingChanges.delete(key); } };
   }
 
-  async rebind(workspaceId: string, memberId: string, { startIfStopped = false, beforeExecute, deferOpen = false }: {
-    startIfStopped?: boolean; beforeExecute?: (project: Project) => void | Promise<void>; deferOpen?: boolean;
+  async rebind(workspaceId: string, memberId: string, { startIfStopped = false, beforeExecute, deferOpen = false, validateWake, rollbackBeforeClose }: {
+    startIfStopped?: boolean; beforeExecute?: ValidateColdStart; deferOpen?: boolean;
+    validateWake?: ValidateColdStart; rollbackBeforeClose?: () => Promise<void>;
   } = {}) {
     const key = this.key(workspaceId, memberId);
     if (this.bindingChanges.has(key) && !this.store.isDeleting(workspaceId)) this.cancelMemberHandoff(key);
     return this.change(key, async () => {
       const retry = this.bindingChanges.get(key) === 'retry';
-      if (!this.bindingChanges.has(key) || this.store.isDeleting(workspaceId)) return;
+      if (this.store.isDeleting(workspaceId)) return;
+      if (!this.bindingChanges.has(key)) {
+        const validate = beforeExecute ?? validateWake;
+        if (validate) await validate(await this.store.project(workspaceId));
+        return;
+      }
       const project = await this.store.project(workspaceId);
       let oldSessionClosed = false;
+      let detached = false;
       let verifiedOldSession = false;
       let rejected = false;
       const verify = beforeExecute && (async (current: Project) => {
@@ -1377,8 +1425,12 @@ export class Members {
       });
       try {
         if (verify) await verify(project);
+        if (validateWake) await validateWake(project);
         const member = project.group.members.find(row => row.id === memberId);
-        if (!member || member.disabled === true) return;
+        if (!member || member.disabled === true) {
+          this.bindingChanges.delete(key);
+          return;
+        }
         const running = await this.find(workspaceId, memberId, undefined, project.root);
         this.cancelAutoRecovery(key);
         const takeover = this.isInTui(workspaceId, memberId);
@@ -1405,7 +1457,8 @@ export class Members {
         await this.tui.onMemberStop(key);
         if (running) await this.closeSession(running.id);
         this.forgetSession(key);
-        oldSessionClosed = true;
+        oldSessionClosed = Boolean(running || takeover);
+        detached = true;
         this.problems.delete(key);
         this.directFailures.delete(key);
         this.memberMetrics.delete(key);
@@ -1414,17 +1467,27 @@ export class Members {
           const replacement = latest?.group.members.find(row => row.id === memberId);
           if (latest && replacement && replacement.disabled !== true && !this.store.isDeleting(workspaceId)) {
             if (verify) await verify(latest);
-            await this.open(latest, replacement, true, undefined, { includeRecentContext: true });
+            if (isActiveGroup(latest) && !this.store.isArchiving(workspaceId))
+              await this.open(latest, replacement, true, undefined, { includeRecentContext: true, beforeOpen: validateWake });
+            else await this.cancelDirectQueue(workspaceId, memberId);
           } else await this.cancelDirectQueue(workspaceId, memberId);
         } else await this.cancelDirectQueue(workspaceId, memberId);
         this.bindingChanges.delete(key);
         this.reconcileGroupActivity(workspaceId);
         this.store.changed(workspaceId);
       } catch (error) {
-        if (rejected || oldSessionClosed) this.bindingChanges.delete(key);
+        if (!oldSessionClosed && rollbackBeforeClose) {
+          try {
+            await rollbackBeforeClose();
+            rejected = true;
+          } catch (rollbackError) {
+            this.logger.warn('Could not restore the previous member binding.', { workspaceId, memberId, reason: problemReason(rollbackError) });
+          }
+        }
+        if (rejected || detached) this.bindingChanges.delete(key);
         // Keep deliveries blocked while an owned old session awaits a safe retry.
         else if (verifiedOldSession) this.bindingChanges.set(key, 'retry');
-        if (!rejected) this.recordError(workspaceId, memberId, error);
+        if (!rejected && error !== memberWakeCancelled) this.recordError(workspaceId, memberId, error);
         throw error;
       }
     });
@@ -1541,6 +1604,7 @@ export class Members {
 
   async stop(p: Document, options: StopOptions = {}) {
     const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.key(workspaceId, memberId);
+    const guarded = options.disabledOrRemovedOnly || options.removeBy !== undefined;
     const canStop = (group: ProjectGroup) => {
       if (options.disabledOrRemovedOnly && group.members.some(member => member.id === memberId && member.disabled !== true)) return false;
       if (options.removeBy !== undefined) {
@@ -1550,14 +1614,15 @@ export class Members {
       }
       return true;
     };
+    if (!guarded) options.onStopping?.();
     if (this.cancelHandoffs.has(key)) {
-      if ((options.disabledOrRemovedOnly || options.removeBy !== undefined) &&
-          !canStop((await this.store.project(workspaceId)).group)) return { stopped: false };
+      if (guarded && !canStop((await this.store.project(workspaceId)).group)) return { stopped: false };
       this.cancelMemberHandoff(key);
     }
     return this.change(key, async () => {
       const { group } = await this.store.project(workspaceId);
       if (!canStop(group)) return { stopped: false };
+      if (guarded) options.onStopping?.();
       await this.tui.onMemberStop(key);
       const opened = await this.find(workspaceId, memberId);
       if (opened) await this.closeSession(opened.id);

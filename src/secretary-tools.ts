@@ -162,11 +162,11 @@ async function manageGroupMember(deps: SecretaryToolsDeps, input: SecretaryToolI
   let result;
   if (action === 'start') {
     await deps.idleWatch.notifyActivity(workspaceId, undefined, [memberId]);
+    deps.chat.cancelDeferredLeadStart(workspaceId, memberId);
     const opened = await delivery.members.start(target);
     delivery.kick(workspaceId);
     result = { memberId, sessionId: opened.id, status: opened.status };
   } else if (action === 'stop') {
-    deps.chat.cancelDeferredLeadStart(workspaceId, memberId);
     result = { memberId, ...await delivery.stop(target) };
     await deps.idleWatch.notifyActivity(workspaceId, undefined, [memberId]);
   } else {
@@ -206,7 +206,7 @@ async function escalateToUser(deps: SecretaryToolsDeps, input: SecretaryToolInpu
   return { ok: true };
 }
 
-type Applied = { message?: Message; progressChanged?: boolean; progress?: ProgressDocument; result?: SecretaryApproval['result'] };
+type Applied = { message?: Message; wake?: () => Promise<void>; progressChanged?: boolean; progress?: ProgressDocument; result?: SecretaryApproval['result'] };
 const inFlightApprovals = new Set<string>();
 const approvalLabels = {
   'group-message': '群消息', 'progress-update': '进展更新', 'create-group': '新建项目组', 'team-plan': '组队方案',
@@ -221,8 +221,8 @@ async function applyAction(
       chat.store.history(project),
       resolveSecretaryDisplayName(chat.store.home, config),
     ]);
-    const message = await chat.sendAsSecretary(history, { id: config.id, name: secretaryName }, edit ?? draft.text!, draft.mentions!, eventId);
-    return { message, result: { messageId: message.id, seq: message.seq } };
+    const { message, wake } = await chat.sendAsSecretary(history, { id: config.id, name: secretaryName }, edit ?? draft.text!, draft.mentions!, eventId);
+    return { message, wake, result: { messageId: message.id, seq: message.seq } };
   }
   if (draft.clearProgress) {
     const result = await clearProgress(project.root);
@@ -231,10 +231,11 @@ async function applyAction(
   return { progress: await updateProgress(project.root, draft.progressPatch, SECRETARY_ID), progressChanged: true };
 }
 
-async function publishAction(deps: SecretaryToolsDeps, workspaceId: string, { message, progressChanged, progress }: Applied) {
+async function publishAction(deps: SecretaryToolsDeps, workspaceId: string, { message, wake, progressChanged, progress }: Applied) {
   if (progress?.status === 'completed') await deps.idleWatch.finishCompletedGroup(workspaceId);
   if (message || progressChanged) await deps.idleWatch.notifyActivity(workspaceId, message);
   if (message) deps.chat.delivery.kick(workspaceId);
+  await wake?.();
   if (progressChanged) deps.chat.store.changed(workspaceId, { progressChanged: true, secretaryId: deps.item.id });
 }
 

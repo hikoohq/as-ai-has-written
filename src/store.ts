@@ -98,6 +98,9 @@ async function validateSecretaryBindings(group: SecretaryBindings, validate?: (i
   for (const id of group.coSecretaryIds ?? []) await validate(id);
 }
 export interface Project { workspaceId: string; root: string; group: ProjectGroup; sandboxEnabled?: boolean; workspaceArchived?: boolean }
+export function isActiveGroup(project: Pick<Project, 'group' | 'workspaceArchived'>): boolean {
+  return !project.workspaceArchived && (project.group.lifecycle ?? 'active') === 'active';
+}
 export interface GroupHistory extends Project { events: GroupEvent[] }
 export interface Snapshot extends GroupHistory { cursors: Cursors }
 export const fileSize = (file: string) => stat(file).then(({ size }) => size, (error: NodeJS.ErrnoException) => {
@@ -826,7 +829,7 @@ export class GroupStore {
     options?: { validateSecretary?: (id: string) => Promise<void>; beforeWrite?: (catalog: Catalog, group: ProjectGroup) => Promise<void>;
       stageBindings?: (project: Project, group: ProjectGroup, catalog?: Catalog) => Promise<() => void>;
       authorize?: (previous: ProjectGroup, next: ProjectGroup) => void | Promise<void>;
-      reclaimServices?: (workspaceId: string) => Promise<void>;
+      onInactiveSaved?: (previous: ProjectGroup) => void;
       orgChart?: OrgChartChange;
       when?: (project: Project) => Promise<boolean>; resumeProgressBy?: string; fallbackTransitionMemberId?: string },
   ) {
@@ -898,6 +901,7 @@ export class GroupStore {
         }
         this.invalidateGroupBindings();
         groupWritten = true;
+        if (group.lifecycle === 'paused' || group.lifecycle === 'completed') options?.onInactiveSaved?.(previous);
         const resumeBy = options?.resumeProgressBy ?? (previous.lifecycle && previous.lifecycle !== 'active' ? 'user' : undefined);
         if (group.lifecycle === 'active' && resumeBy) {
           const { progress } = await readProgress(root);
@@ -924,13 +928,7 @@ export class GroupStore {
         }
       } catch (error) {
         rollbackBindings?.();
-        // Preference synchronization can fail after the group lifecycle is already on disk.
-        if (groupWritten && options?.reclaimServices && (group.lifecycle === 'paused' || group.lifecycle === 'completed')) {
-          const saved = await readGroup(root).catch(() => undefined);
-          if (saved?.lifecycle === 'paused' || saved?.lifecycle === 'completed') {
-            await options.reclaimServices(registeredId);
-          }
-        }
+        if (groupWritten) this.changed(registeredId, { groupChanged: true, secretaryId: group.secretaryId });
         throw error;
       }
       this.changed(registeredId, { groupChanged: true, secretaryId: group.secretaryId,

@@ -265,7 +265,10 @@ test('group delivery settles acknowledgements and scopes quoted replies to their
 });
 test('stalled delivery alerts the running lead with idle alerts off and retries secretary timeouts', async t => {
   const f = await groupFixture(t, { ...group, secretaryId: 'patrol', coSecretaryIds: ['deputy'], idleWatch: { enabled: false, leadMinutes: 1, escalateMinutes: 2 } });
-  f.states.set('lead', 'running'); await f.send({ text: 'Pending', mentions: ['worker'] });
+  f.states.set('lead', 'running');
+  const project = await f.store.project(f.workspaceId);
+  await f.store.appendEvent(project, { type: 'message', from: 'user', text: 'Pending', mentions: ['worker'], rootUserMessageId: 'pending' }, 'pending');
+  await f.store.appendEvent(project, { type: 'delivery', messageId: 'pending', to: 'worker', auto: false, status: 'queued' });
   let scans = 0, attempts = 0, active: Promise<boolean> | undefined;
   const watcher = f.watch({ intervalMs: 10, stalledMinutes: 0, onSnapshot: () => scans++,
     onEscalateToSecretary: async ({ escalatedId, secretaryId }) => {
@@ -812,15 +815,20 @@ test('rotation preserves the handoff before close, respects quota and rechecks t
     }
     await until(() => calls.mock.calls.some(c => c.arguments[1] === 'worktrees.list') && !rotator.isRotating(f.workspaceId, target));
     const notices = (await f.snapshot()).events.filter((e): e is Message => e.type === 'message' && e.from === 'system');
-    if (edge === 'threshold') { assert.deepEqual([f.states.has(target), notices], [true, []]); continue; }
-    assert.equal(calls.mock.calls.find(c => c.arguments[1] === 'sessions.openMember')?.arguments[2]?.predecessorRecordId, target);
-    assert.deepEqual(notices.map(e => e.mentions), exhausted ? [[target]] : [[target], lead ? [] : ['lead']]);
-    assert.match(notices[0].text, lead || exhausted ? /本地兜底交接[\s\S]*First work[\s\S]*Build progress[\s\S]*review[\s\S]*recordId=/ : /Handoff from the old session/);
+    if (edge === 'threshold') {
+      assert.deepEqual([f.states.has(target), notices], [true, []]);
+    } else {
+      assert.equal(calls.mock.calls.find(c => c.arguments[1] === 'sessions.openMember')?.arguments[2]?.predecessorRecordId, target);
+      assert.deepEqual(notices.map(e => e.mentions), exhausted ? [[target]] : [[target], lead ? [] : ['lead']]);
+      assert.match(notices[0].text, lead || exhausted ? /本地兜底交接[\s\S]*First work[\s\S]*Build progress[\s\S]*review[\s\S]*recordId=/ : /Handoff from the old session/);
+    }
     const deliveryKey = pair(exhausted ? notices[0].id : queued.messageId, target);
     await until(async () => (await f.receipts()).get(deliveryKey)?.status === (exhausted ? 'queued' : 'delivered'));
-    if (!exhausted) assert.match(f.sent.find(row => row.sessionId === next)!.text, /换代交接[\s\S]*Later work/);
+    if (edge !== 'threshold' && !exhausted) assert.match(f.sent.find(row => row.sessionId === next)!.text, /换代交接[\s\S]*Later work/);
     assert.equal(calls.mock.calls.filter(c => c.arguments[1] === 'harness.interrupt').length, Number(lead));
     summary.resolve({ accepted: true, complete: true, text: 'Late summary' });
+    // The delivered receipt is visible before its cursor write finishes.
+    await f.store.queue.run(f.workspaceId, async () => {});
   }
 });
 

@@ -254,7 +254,7 @@ test('workspace and list archives check pending sessions and keep their state on
 test('stop all reclaims services and keeps the session enumeration error', async t => {
   const enumerationError = new Error('Cannot enumerate member sessions');
   const f = await fixture(t, () => { throw new Error('Core stop failed'); });
-  t.mock.method(Members.prototype, 'liveMemberIds', async () => { throw enumerationError; });
+  t.mock.method(Members.prototype, 'stoppableMemberIds', async () => { throw enumerationError; });
   await assert.rejects(f.rpc('members.stopAll', { workspaceId }), error => error === enumerationError);
   assert.deepEqual(f.calls, [{ method: stopMethod, capability: 'hikoo.core', params: reclaim }]);
 });
@@ -270,12 +270,14 @@ test('lifecycle mutations reclaim a committed group when preference sync fails',
   for (const [name, run] of Object.entries(transitions)) {
     await t.test(name, async t => {
       const f = await fixture(t, () => { throw new Error('Core stop failed'); });
+      const opened = await f.rpc<{ id: string }>('members.start', lead);
       const syncError = new Error('Cannot synchronize archive preferences');
       t.mock.method(ListPrefsStore.prototype, 'syncGroupArchived', async () => { throw syncError; });
       await assert.rejects(run(f), error => error === syncError);
       assert.equal((await readGroup(f.root))?.lifecycle, lifecycle);
       assert.equal((await readWorkspaceFile(f.root))?.archived, true);
-      assert.deepEqual(f.calls, [{ method: stopMethod, capability: 'hikoo.core', params: reclaim }]);
+      await until(() => !f.live.has(opened.id));
+      assert.deepEqual(f.calls.filter(row => row.method === stopMethod), [{ method: stopMethod, capability: 'hikoo.core', params: reclaim }]);
     });
   }
 });

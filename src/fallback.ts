@@ -8,12 +8,53 @@ import type { SecretaryConfig } from './secretary-store.js';
 import type { ProjectGroup, ProjectGroupMember } from './store.js';
 
 export const defaultFallbackConfig = fallbackConfigSchema.parse({});
+const AUTO_RESTORE_COOLDOWN_MS = 60_000;
+
+export class AutoRestoreCooldown {
+  private readonly failedAt = new Map<string, number>();
+  private readonly timers = new Map<string, NodeJS.Timeout>();
+  private closed = false;
+
+  constructor(private readonly cooldownMs = AUTO_RESTORE_COOLDOWN_MS) {}
+
+  ready(key: string, switchedAt: string | undefined, retry: () => void) {
+    if (this.closed) return false;
+    const switched = switchedAt && Date.parse(switchedAt);
+    const delay = Math.max(switched || 0, this.failedAt.get(key) ?? 0) + this.cooldownMs - Date.now();
+    if (delay <= 0) return true;
+    if (!this.timers.has(key)) this.timers.set(key, setTimeout(() => {
+      this.timers.delete(key);
+      retry();
+    }, delay).unref());
+    return false;
+  }
+
+  failed(key: string, retry: () => void) {
+    if (this.closed) return;
+    this.failedAt.set(key, Date.now());
+    this.ready(key, undefined, retry);
+  }
+
+  clear(key: string) {
+    clearTimeout(this.timers.get(key));
+    this.timers.delete(key);
+    this.failedAt.delete(key);
+  }
+
+  close() {
+    this.closed = true;
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+    this.failedAt.clear();
+  }
+}
 
 export const fallbackOriginSchema = z.union([z.strictObject({ identity: hikooIdSchema }), z.strictObject({ harness: hikooIdSchema })]);
 export const fallbackRunSchema = z.object({
   tried: z.array(hikooIdSchema),
   recoveryNotified: z.literal(true).optional(),
   stopped: z.literal(true).optional(),
+  switchedAt: z.string().optional(),
 });
 export type FallbackRun = z.output<typeof fallbackRunSchema>;
 
@@ -35,6 +76,7 @@ export interface MemberFallbackStatus {
   origin?: CoreIdentityRef;
   originLabel?: string;
   originRecovered?: boolean;
+  originAutoRestoreReady?: boolean;
   currentBucket?: string;
   decision?: FallbackDecision;
   recommendedLabel?: string;
@@ -118,6 +160,13 @@ async function bindingFallbackStatus(slot: ChainSlot,
   if (!origin && !decision) return;
   const original = origin && resolveIdentity(catalog.resources, origin, {}, true);
   const originProjected = origin && await scopedQuota(quota, origin, catalog, undefined, bucketedTargets);
+  const originQuota = originProjected?.snapshot;
+  const originRecovered = Boolean(origin && available(origin) && !originProjected?.poolExhausted && !isBlockingExhaustion(originQuota));
+  const originTracksQuota = Boolean(originProjected?.scope || original?.identity?.accountPool);
+  const originAutoRestoreReady = originRecovered && (originQuota
+    ? !originQuota.stale && !originQuota.errorKind && (originQuota.state === 'unsupported' ||
+      (originQuota.state === 'ok' && quotaWarning(originQuota, false) === undefined))
+    : !originTracksQuota);
   const blockingBucket = scope?.bucket ?? quotaWarning(currentQuota, false)?.bucket;
   const recommendedLabel = decision?.decision === 'fallback'
     ? catalog.resources.find(resource => resource.kind === 'identity' && resource.id === decision.recommendedFallback)?.name
@@ -128,7 +177,7 @@ async function bindingFallbackStatus(slot: ChainSlot,
     ...(decision && { decision }),
     ...(recommendedLabel && { recommendedLabel }),
     ...(origin && original && { origin, originLabel: original.identity?.name ?? original.harness?.name ?? origin.identity ?? origin.harness,
-      originRecovered: available(origin) && !originProjected?.poolExhausted && !isBlockingExhaustion(originProjected?.snapshot) }),
+      originRecovered, originAutoRestoreReady }),
   };
 }
 

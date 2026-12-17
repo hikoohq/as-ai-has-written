@@ -68,8 +68,9 @@ function ccPrompt(copies: Awaited<ReturnType<SecretaryItemStore['unreadCc']>>) {
   return copies.length ? `\n\n【本组未读抄送（共 ${copies.length} 条，供参考，无需逐条回复）】\n${rows.join('\n')}` : '';
 }
 
-function withFallbackBinding(config: SecretaryConfig, { ref, origin, run }: FallbackBinding): SecretaryConfig {
-  return { ...config, identity: ref.identity, harness: ref.harness, fallbackOrigin: origin, fallbackRun: run, nativeSessionId: undefined };
+function withFallbackBinding(config: SecretaryConfig, { ref, origin, run }: FallbackBinding, committed = false): SecretaryConfig {
+  const fallbackRun = committed && origin && run ? { ...run, switchedAt: new Date().toISOString() } : run;
+  return { ...config, identity: ref.identity, harness: ref.harness, fallbackOrigin: origin, fallbackRun, nativeSessionId: undefined };
 }
 
 export class SecretarySlot {
@@ -119,11 +120,7 @@ export class SecretarySlot {
     this.turns = new SecretaryTurns(this.item, askUser, chat, idleWatch, epoch => this.open(epoch), () => this.changed(),
       error => this.log(error), reason => this.logger.warn('Secretary reply image was skipped.', { secretaryId: this.id, reason }),
       onReply, onFailure, () => !this.disposed && !this.tui.isInTui(id) && !this.privateCommand && !this.fallbackPaused,
-      () => {
-        const canCheckRotation = !this.checkingRotation;
-        if (this.checkFallback) void this.checkFallback('idle').then(stopped => { if (canCheckRotation && !stopped) this.maybeRotate(); });
-        else this.maybeRotate();
-      }, checkFallback && (() => checkFallback('queued')), () => this.disposed);
+      () => this.onIdle(), checkFallback && (() => checkFallback('queued')), () => this.disposed);
     const remote = remoteTui(this.store.host);
     this.tui = new TuiTakeover<Document>({
       isRunning: async () => {
@@ -176,7 +173,10 @@ export class SecretarySlot {
       drainQueue: (_key, stopped) => {
         this.takeoverSession = undefined;
         this.changed();
-        if (!stopped) this.turns.kick();
+        if (!stopped) {
+          this.onIdle();
+          this.turns.kick();
+        }
       },
     });
   }
@@ -185,6 +185,11 @@ export class SecretarySlot {
   private get members() { return this.chat.delivery.members; }
   get isDisposed() { return this.disposed; }
   get isTurnInFlight() { return this.turns.inFlight || this.turnRunning; }
+  onIdle() {
+    const canCheckRotation = !this.checkingRotation;
+    if (this.checkFallback) void this.checkFallback('idle').then(stopped => { if (canCheckRotation && !stopped) this.maybeRotate(); });
+    else this.maybeRotate();
+  }
   get activeRecordId() { return this.active?.recordId ?? this.takeoverSession?.recordId; }
   quotaSession(config: SecretaryConfig, live = this.active ?? this.takeoverSession) {
     return live ? {
@@ -534,7 +539,7 @@ export class SecretarySlot {
             const latest = await this.config();
             if (!this.current(epoch)) return false;
             if (fallback && !this.fallbackCurrent(fallback.expected, latest, epoch)) return false;
-            const next = { ...(fallback ? withFallbackBinding(latest, fallback) : latest), ...attachment,
+            const next = { ...(fallback ? withFallbackBinding(latest, fallback, true) : latest), ...attachment,
               sessionId, sessionRecordId: recordId, identityFingerprint: fingerprint, sessionQuotaScope: session.quotaScope };
             if (handoff) {
               if (!fallback && (latest.sessionRecordId !== handoff.previous?.recordId || latest.sessionId !== config.sessionId)) return false;
@@ -912,18 +917,19 @@ export class SecretarySlot {
     return live;
   }
 
-  async switchFallback(config: SecretaryConfig, binding: FallbackBinding, message: string, { automatic = false, approvalId }: { automatic?: boolean; approvalId?: string } = {}) {
+  async switchFallback(config: SecretaryConfig, binding: FallbackBinding, message: string,
+    { automatic = false, approvalId, keepStopped = false }: { automatic?: boolean; approvalId?: string; keepStopped?: boolean } = {}) {
     await this.withFallbackRotation(config, async (epoch, throughSeq) => {
       const live = await this.fallbackSessionStatus(config);
       try {
         await this.requireIdentity(withFallbackBinding(config, binding));
         const cold = !automatic && !config.sessionRecordId && !this.problem;
         const transcript = cold && throughSeq > 0 ? await this.readHandoffChat(config, throughSeq) : undefined;
-        if (cold && !transcript?.chat.length && !transcript?.groupReplies.length) {
+        if ((keepStopped && !live && !config.fallbackRun?.stopped) || (cold && !transcript?.chat.length && !transcript?.groupReplies.length)) {
           await this.store.queue.run(() => this.item.withWriteLock(async () => {
             const latest = await this.config();
             if (!this.fallbackCurrent(config, latest, epoch)) throw failedPrecondition(sessionChangedMessage);
-            const next = withFallbackBinding(latest, binding);
+            const next = withFallbackBinding(latest, binding, true);
             delete next.sessionId;
             delete next.sessionQuotaScope;
             delete next.identityFingerprint;
@@ -954,7 +960,7 @@ export class SecretarySlot {
           await this.store.queue.run(() => this.item.withWriteLock(async () => {
             const latest = await this.config();
             if (this.fallbackCurrent(config, latest, epoch))
-              await this.registry.saveConfig({ ...latest, fallbackRun: { ...run, stopped: latest.fallbackRun?.stopped } });
+              await this.registry.saveConfig({ ...latest, fallbackRun: { ...latest.fallbackRun, ...run, stopped: latest.fallbackRun?.stopped } });
           }));
         }
         throw error;

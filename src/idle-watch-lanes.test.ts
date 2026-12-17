@@ -72,7 +72,9 @@ test('a queued message to a stopped lead does not enqueue a reminder to that lea
     f.states.set('worker', 'idle');
     const project = await f.store.project(f.workspaceId);
     await f.store.appendEvent(project, { type: 'message', from: 'user', text: 'Request', mentions: [], rootUserMessageId: 'request' }, 'request');
-    await f.chat.tool('send_message', { text: 'Please review', handledMessageId: 'request', mentions: ['lead'] }, f.caller('worker'));
+    await f.store.appendEvent(project, { type: 'message', from: 'worker', text: 'Please review', mentions: ['lead'],
+      rootUserMessageId: 'request', handledMessageId: 'request' }, 'review');
+    await f.store.appendEvent(project, { type: 'delivery', messageId: 'review', to: 'lead', auto: true, status: 'queued' });
     const dispatched: unknown[] = [];
     const watcher = f.watch({ stalledMinutes: 0, onEscalateToSecretary: async escalation => ({ accepted: true,
       start: () => { dispatched.push(escalation); } }) });

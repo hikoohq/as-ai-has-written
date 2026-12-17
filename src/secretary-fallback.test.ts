@@ -106,6 +106,24 @@ test('the secretary automatically switches model families on one harness and pau
   assert.equal((await f.state()).config.fallbackRun?.stopped, true);
 });
 
+test('secretary auto restore keeps a standby seat cold and preserves its conversation record', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await fixture(t);
+  await f.create({ fallback: { mode: 'auto' } });
+  await f.rpc('secretary.session.start', f.target);
+  f.quota('primary', 'exhausted');
+  await until(async () => (await f.state()).chat.some(row => row.text.includes('已切换至备选身份')));
+  const stopped = await f.rpc<View>('secretary.session.stop', f.target), opened = f.opened.length;
+  t.mock.timers.tick(60_000);
+  f.quota('primary', 'unknown');
+  assert.equal((await f.state()).fallbackStatus?.originAutoRestoreReady, false);
+  f.quota('primary', 'ok');
+  await until(async () => (await f.state()).chat.some(row => row.text.includes('已自动切回原身份')));
+  const { config, session } = await f.state();
+  assert.deepEqual([config.identity, config.sessionRecordId, config.fallbackOrigin, session.state, f.opened.length],
+    ['primary', stopped.config.sessionRecordId, undefined, 'stopped', opened]);
+});
+
 test('secretary fallback validates configuration and silently keeps a cold session until the user chooses a backup', async t => {
   const f = await fixture(t);
   await assert.rejects(f.create({ fallbackIdentities: ['primary'] }), { details: { code: 'FALLBACK_SELF_IDENTITY', secretaryId: 'writer', identity: 'primary' } });
@@ -157,8 +175,8 @@ test('enabling with a pending primary adopts the ready backup in prompt mode and
   assert.equal((await f.state()).pendingSetup, false);
   await f.rpc('secretary.configure', { ...f.target, enabled: true });
   const enabled = await f.state();
-  assert.deepEqual([enabled.config.identity, enabled.config.fallbackOrigin, enabled.config.fallbackRun],
-    ['backup', { identity: 'primary' }, { tried: ['backup'] }]);
+  assert.deepEqual([enabled.config.identity, enabled.config.fallbackOrigin, enabled.config.fallbackRun?.tried],
+    ['backup', { identity: 'primary' }, ['backup']]);
   assert.ok(enabled.chat.some(row => row.role === 'system' && /当前身份.+已切换至备选身份 backup/.test(row.text)));
   assert.equal(f.opened.length, 0);
   await f.rpc('secretary.session.start', f.target);
@@ -195,8 +213,8 @@ test('enabling skips existing dispatch-only or ungranted backups while rejecting
   f.ungranted.delete('backup-cli');
   await enable({ fallbackIdentities });
   const { config } = await f.state();
-  assert.deepEqual([config.identity, config.fallbackOrigin, config.fallbackRun, config.fallbackIdentities],
-    ['later', { identity: 'primary' }, { tried: ['later'] }, fallbackIdentities]);
+  assert.deepEqual([config.identity, config.fallbackOrigin, config.fallbackRun?.tried, config.fallbackIdentities],
+    ['later', { identity: 'primary' }, ['later'], fallbackIdentities]);
 });
 
 test('prompt switching stages a handoff outside the store queue, preserves the old session on failure and supports return', { timeout: 5000 }, async t => {

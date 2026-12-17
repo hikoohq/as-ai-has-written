@@ -174,8 +174,38 @@ export function deriveGroupRuntimeStatus(
       visualState: "completed",
       tone: "ok",
       icon: "check",
-      cardLabel: t("written.groups.runtime.completed", "已完成"),
+      cardLabel: t("written.groups.runtime.completed", "已归档"),
       sortRank: RUNTIME_SORT_RANK.completed,
+      runningCount,
+      onlineCount,
+      errorCount,
+      blockedCount,
+      isProgressBlocked,
+    };
+  }
+
+  if (lifecycle === "paused") {
+    if (errorCount > 0) {
+      return {
+        visualState: "attention",
+        alertKind: "error",
+        tone: "error",
+        icon: "dot",
+        cardLabel: t("written.groups.runtime.errorCount", "异常 · {count} 人", { count: errorCount }),
+        sortRank: RUNTIME_SORT_RANK.attention,
+        runningCount,
+        onlineCount,
+        errorCount,
+        blockedCount,
+        isProgressBlocked,
+      };
+    }
+    return {
+      visualState: "paused",
+      tone: "idle",
+      icon: "dot",
+      cardLabel: t("written.groups.runtime.paused", "已暂停"),
+      sortRank: RUNTIME_SORT_RANK.paused,
       runningCount,
       onlineCount,
       errorCount,
@@ -222,21 +252,6 @@ export function deriveGroupRuntimeStatus(
     };
   }
 
-  if (lifecycle === "paused") {
-    return {
-      visualState: "paused",
-      tone: "idle",
-      icon: "dot",
-      cardLabel: t("written.groups.runtime.paused", "已暂停"),
-      sortRank: RUNTIME_SORT_RANK.paused,
-      runningCount,
-      onlineCount,
-      errorCount,
-      blockedCount,
-      isProgressBlocked,
-    };
-  }
-
   if (runningCount > 0) {
     return {
       visualState: "working",
@@ -273,7 +288,7 @@ export function deriveGroupRuntimeStatus(
     icon: "dot",
     cardLabel:
       onlineCount > 0
-        ? t("written.groups.runtime.standbyOnline", "待命 · {count} 在线", { count: onlineCount })
+        ? t("written.groups.runtime.standbyIdle", "待命 · {count} 空闲", { count: onlineCount })
         : t("written.groups.runtime.standby", "待命"),
     sortRank: RUNTIME_SORT_RANK.standby,
     runningCount,

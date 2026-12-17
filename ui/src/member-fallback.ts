@@ -1,5 +1,7 @@
 import { isValidHikooId } from "@hikoo-core/ai-law-contracts";
-import { memberDisplayName, type IdentityOption } from "./types.js";
+import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
+import { t } from "./i18n.js";
+import { memberDisplayName, type IdentityOption, type StandardIdentityItem } from "./types.js";
 
 export const DEFAULT_FALLBACK_MAX_WAIT_HOURS = 10;
 export const DEFAULT_FALLBACK_MODE = "prompt" as const;
@@ -37,6 +39,7 @@ export interface FallbackStatusSnapshot {
   origin?: FallbackOriginRef;
   originLabel?: string;
   originRecovered?: boolean;
+  originAutoRestoreReady?: boolean;
   decision?: FallbackDecisionSnapshot;
   recommendedLabel?: string;
 }
@@ -299,12 +302,140 @@ export interface FallbackActionGuardResult {
 }
 
 export function getFallbackActionGuard(opts: {
-  groupActive: boolean;
+  groupActive?: boolean;
+  groupLifecycle?: "active" | "paused" | "completed";
+  action?: "apply" | "restore";
   memberBusy: boolean;
 }): FallbackActionGuardResult {
-  if (!opts.groupActive) return { disabled: true, reason: "group_inactive" };
+  const allowedByLifecycle =
+    opts.groupLifecycle !== undefined
+      ? opts.action === "restore"
+        ? opts.groupLifecycle === "active" || opts.groupLifecycle === "paused"
+        : opts.groupLifecycle === "active"
+      : Boolean(opts.groupActive);
+  if (!allowedByLifecycle) return { disabled: true, reason: "group_inactive" };
   if (opts.memberBusy) return { disabled: true, reason: "member_busy" };
   return { disabled: false, reason: null };
+}
+
+export interface FallbackAvatarSource {
+  identity?: string;
+  harness?: string;
+  overrideAvatar?: string;
+  avatar?: string;
+  fallbackOrigin?: FallbackOriginRef;
+}
+
+export interface FallbackAvatarMeta {
+  active: boolean;
+  primarySrc?: string;
+  primaryName: string;
+  originSrc?: string;
+  originName: string;
+  currentName: string;
+  originRecovered: boolean;
+  tooltip?: string;
+}
+
+type AvatarIdentityCandidate = Pick<IdentityOption | StandardIdentityItem, "name" | "avatar" | "default"> & {
+  id?: string;
+  ref?: { identity?: string; harness?: string };
+};
+
+function findIdentityByRef(
+  ref: { identity?: string; harness?: string } | null | undefined,
+  identities?: readonly AvatarIdentityCandidate[] | null,
+): AvatarIdentityCandidate | undefined {
+  if (!ref || (!ref.identity && !ref.harness) || !identities?.length) return undefined;
+  const identityId = ref.identity?.trim();
+  const harnessId = ref.harness?.trim();
+  if (identityId) {
+    return (
+      identities.find((item) => !item.default && item.ref?.identity === identityId) ??
+      identities.find((item) => item.ref?.identity === identityId || item.id === `identity:${identityId}`)
+    );
+  }
+  if (harnessId) {
+    return (
+      identities.find((item) => item.default && item.ref?.harness === harnessId) ??
+      identities.find((item) => !item.ref?.identity && item.ref?.harness === harnessId) ??
+      identities.find((item) => item.id === `harness:${harnessId}`)
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Unified resolver for member and secretary avatars, including fallback duty dual-avatar overlays.
+ * During fallback duty, prefers the covering identity's avatar for the main circle/seal to avoid
+ * colliding with a seat's custom avatar, and resolves the original identity's avatar & human-readable
+ * names for the corner badge and hover tooltip.
+ */
+export function resolveFallbackAvatarMeta(opts: {
+  source?: FallbackAvatarSource | null;
+  fallbackStatus?: FallbackStatusSnapshot | null;
+  identities?: readonly AvatarIdentityCandidate[] | null;
+  displayName: string;
+  fallbackPrimarySrc?: string;
+}): FallbackAvatarMeta {
+  const { source, fallbackStatus, identities, displayName, fallbackPrimarySrc } = opts;
+  const origin = fallbackStatus?.origin ?? source?.fallbackOrigin;
+  const currentIdentity = findIdentityByRef(
+    { identity: source?.identity, harness: source?.harness },
+    identities,
+  );
+  const customAvatar = source?.overrideAvatar?.trim() || source?.avatar?.trim() || undefined;
+  const currentIdentityAvatar = currentIdentity?.avatar?.trim() || undefined;
+  const cleanCurrentName =
+    stripHarnessDisplaySuffix(currentIdentity?.name ?? "").trim() ||
+    displayName.trim() ||
+    source?.identity?.trim() ||
+    source?.harness?.trim() ||
+    "";
+
+  if (!origin) {
+    return {
+      active: false,
+      primarySrc: fallbackPrimarySrc?.trim() || customAvatar || currentIdentityAvatar || undefined,
+      primaryName: displayName,
+      originName: "",
+      currentName: cleanCurrentName,
+      originRecovered: false,
+    };
+  }
+
+  const originIdentity = findIdentityByRef(origin, identities);
+  const originSrc = originIdentity?.avatar?.trim() || undefined;
+  const originName =
+    stripHarnessDisplaySuffix(originIdentity?.name ?? "").trim() ||
+    stripHarnessDisplaySuffix(fallbackStatus?.originLabel ?? "").trim() ||
+    origin.identity?.trim() ||
+    origin.harness?.trim() ||
+    "";
+  const originRecovered = Boolean(fallbackStatus?.originRecovered);
+  const primarySrc = currentIdentityAvatar || customAvatar || fallbackPrimarySrc?.trim() || undefined;
+  const tooltip = originRecovered
+    ? t(
+        "written.fallback.avatar.recoveredTip",
+        "原身份「{origin}」已恢复可用，当前仍由「{current}」顶班",
+        { origin: originName, current: cleanCurrentName },
+      )
+    : t(
+        "written.fallback.avatar.activeTip",
+        "原身份「{origin}」额度受限/待配，当前由「{current}」顶班",
+        { origin: originName, current: cleanCurrentName },
+      );
+
+  return {
+    active: true,
+    primarySrc,
+    primaryName: cleanCurrentName || displayName,
+    originSrc,
+    originName,
+    currentName: cleanCurrentName,
+    originRecovered,
+    tooltip,
+  };
 }
 
 export interface ReconcileMemberDraftLike {

@@ -548,7 +548,7 @@ export function SecretaryComposer({
               <span className="written-composer-hint">
                 {isSlashDraft
                   ? t("written.slash.execHint", "{key} 执行斜杠命令", { key: sendKeyLabel })
-                  : t("written.sec.composer.hint", "{shortcut} · 会话未启动时自动拉起", {
+                  : t("written.sec.composer.hint", "{shortcut} · 待命时发消息自动唤醒", {
                       shortcut: sendHintPair,
                     })}
               </span>

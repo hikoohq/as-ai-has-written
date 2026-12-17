@@ -17,6 +17,7 @@ export interface GroupFallbackBannerProps {
   statuses: ReadonlyMap<string, MemberStatusItem>;
   identities?: readonly IdentityOption[];
   groupActive?: boolean;
+  groupLifecycle?: "active" | "paused" | "completed";
   onApplyFallback: (memberId: string, identityId?: string) => Promise<void>;
   onRestoreFallback: (memberId: string) => Promise<void>;
   onEditMemberIdentity: (memberId: string) => void;
@@ -113,6 +114,7 @@ export function GroupFallbackBanner({
   statuses,
   identities,
   groupActive = true,
+  groupLifecycle,
   onApplyFallback,
   onRestoreFallback,
   onEditMemberIdentity,
@@ -122,6 +124,8 @@ export function GroupFallbackBanner({
   const { identities: ctxIdentities } = useWrittenIdentityContext();
   const effectiveIdentities = identities ?? ctxIdentities;
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const resolvedLifecycle: "active" | "paused" | "completed" =
+    groupLifecycle ?? (groupActive ? "active" : "paused");
 
   const alerts = useMemo<ChatFallbackAlertItem[]>(
     () => collectChatFallbackAlerts(members, statuses, effectiveIdentities),
@@ -129,6 +133,36 @@ export function GroupFallbackBanner({
   );
 
   if (alerts.length === 0) return null;
+
+  const hasBlockedApply = alerts.some(
+    (item) =>
+      item.kind === "decision" &&
+      getFallbackActionGuard({
+        groupLifecycle: resolvedLifecycle,
+        action: "apply",
+        memberBusy: item.memberBusy,
+      }).reason === "group_inactive",
+  );
+  const hasBlockedRestore = alerts.some(
+    (item) =>
+      item.kind === "recovered" &&
+      getFallbackActionGuard({
+        groupLifecycle: resolvedLifecycle,
+        action: "restore",
+        memberBusy: item.memberBusy,
+      }).reason === "group_inactive",
+  );
+  const hasAnyLifecycleBlock = hasBlockedApply || hasBlockedRestore;
+  const hasRecoveredAlert = alerts.some((item) => item.kind === "recovered");
+  const inactiveSummaryText =
+    resolvedLifecycle === "completed"
+      ? t("written.fallback.card.groupArchivedHint", "项目组已归档，无法执行身份切换或回切。")
+      : hasRecoveredAlert
+        ? t(
+            "written.fallback.card.groupPausedPartialHint",
+            "项目组已暂停，恢复进行后可切换备选身份；原身份已恢复的席位可直接切回。",
+          )
+        : t("written.fallback.card.groupPausedApplyHint", "项目组已暂停，恢复进行后可切换至备选身份。");
 
   const runAction = (key: string, fn: () => Promise<void>) => {
     if (busyKey) return;
@@ -142,29 +176,33 @@ export function GroupFallbackBanner({
       data-alert-count={alerts.length}
       aria-label={t("written.fallback.bannerAria", "成员额度降级与恢复提示")}
     >
-      {(alerts.length > 1 || !groupActive) && (
+      {(alerts.length > 1 || hasAnyLifecycleBlock) && (
         <div className="written-fallback-banner-summary">
           {alerts.length > 1 && (
             <span className="written-fallback-banner-count">
               {t("written.fallback.bannerSummary", "共 {n} 条成员额度与恢复提示", { n: alerts.length })}
             </span>
           )}
-          {!groupActive && (
+          {hasAnyLifecycleBlock && (
             <span className="written-fallback-banner-inactive-hint">
-              {t("written.fallback.card.groupInactiveHint", "项目组当前未处于进行中，恢复后可执行身份切换或回切。")}
+              {inactiveSummaryText}
             </span>
           )}
         </div>
       )}
       {alerts.map((item) => {
-        const guard = getFallbackActionGuard({ groupActive, memberBusy: item.memberBusy });
+        const guard = getFallbackActionGuard({
+          groupLifecycle: resolvedLifecycle,
+          action: item.kind === "recovered" ? "restore" : "apply",
+          memberBusy: item.memberBusy,
+        });
         if (item.kind === "recovered") {
           const origin = fallbackOriginDisplayLabel(item.status);
           const actionKey = `restore:${item.memberId}`;
           const isBusy = busyKey === actionKey;
           const restoreTip =
             guard.reason === "group_inactive"
-              ? t("written.fallback.card.groupInactiveRestoreTip", "项目组未处于进行中，请先恢复项目组后再切回原身份")
+              ? t("written.fallback.card.groupArchivedRestoreTip", "项目组已归档，无法切回原身份")
               : guard.reason === "member_busy"
                 ? t("written.fallback.card.restoreBusyTip", "该成员正在执行回合，空闲后可切回原身份")
                 : undefined;

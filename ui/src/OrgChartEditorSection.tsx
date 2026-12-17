@@ -400,11 +400,11 @@ export function OrgChartEditorSection({
 
   const busyAny = saving || generating || reloading;
   const countText = standbyMembers.length
-    ? t("written.org.countWithStandby", "{active} 在岗 · {standby} 待命", {
+    ? t("written.org.countWithStandby", "{active} 成员 · {standby} 已停用", {
         active: activeMembers.length,
         standby: standbyMembers.length,
       })
-    : t("written.org.countActive", "{active} 在岗", { active: activeMembers.length });
+    : t("written.org.countActive", "{active} 成员", { active: activeMembers.length });
 
   const placementOpts = useMemo(() => [
     { value: "__lead__", label: t("written.org.placeLead", "顶层 · 统筹") },
@@ -733,7 +733,7 @@ export function OrgChartEditorSection({
 
                         <div className="woc-ed-block">
                           <div className="woc-ed-subhead">
-                            <span>{t("written.org.membersHeading", "在岗成员归属与图上展示简介")}</span>
+                            <span>{t("written.org.membersHeading", "成员归属与图上展示简介")}</span>
                             <span className="woc-ed-subnote">{dutyFieldLabel}</span>
                           </div>
                           <div className="woc-ed-members">

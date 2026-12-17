@@ -4060,6 +4060,21 @@ b .written-mention-inline {
   color: var(--sp-ink-2);
 }
 
+.written-mcompact-state[data-tone="error"] {
+  color: var(--sp-tone-error);
+  font-weight: 500;
+}
+
+.written-mcompact-error-reason {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-tone-error);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .written-mcompact-name {
   flex: 0 1 auto;
   min-width: 0;
@@ -4200,6 +4215,71 @@ b .written-mention-inline {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+.written-mcompact-menu-trigger {
+  flex: none;
+}
+
+/* Fallback duty dual-avatar corner badge (light/dark token-driven, 0 hardcoded hex) */
+.written-fb-avatar-tooltip-anchor {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  overflow: visible;
+}
+
+.written-fb-avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  overflow: visible;
+}
+
+.written-fb-avatar-origin {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--sp-paper-raised);
+  box-shadow:
+    0 0 0 1.5px var(--sp-paper-raised),
+    0 1px 2px color-mix(in srgb, var(--sp-ink) 18%, transparent);
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 150ms ease;
+}
+
+.written-fb-avatar-origin.is-recovered {
+  box-shadow:
+    0 0 0 1.5px var(--sp-paper-raised),
+    0 0 0 2.75px var(--sp-tone-ok),
+    0 1px 3px color-mix(in srgb, var(--sp-tone-ok) 28%, transparent);
+}
+
+.written-fb-avatar-origin > .sp-avatar,
+.written-fb-avatar-origin .written-fb-avatar-origin-inner {
+  border-radius: 50%;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .written-fb-avatar-wrap:hover .written-fb-avatar-origin {
+    transform: scale(1.08);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .written-fb-avatar-origin {
+    transition: box-shadow 150ms ease;
+  }
+  .written-fb-avatar-wrap:hover .written-fb-avatar-origin {
+    transform: none;
+  }
 }
 
 .written-mcompact-disabled-wrap {

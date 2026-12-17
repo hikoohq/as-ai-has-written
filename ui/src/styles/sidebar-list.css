@@ -700,8 +700,12 @@
   overflow: visible;
 }
 
-.written-chat-workbench .wsl-avatar-wrap .sp-avatar {
+.written-chat-workbench .wsl-avatar-wrap .sp-avatar:not(.sp-avatar--circle) {
   border-radius: 7px;
+}
+
+.written-chat-workbench .wsl-avatar-wrap .written-fb-avatar-origin > .sp-avatar {
+  border-radius: 50%;
 }
 
 .written-chat-workbench .wsl-media-body {
@@ -736,6 +740,27 @@
 
 .written-chat-workbench .wsl-row[data-selected="true"] .wsl-dot.wsl-dot--corner {
   background: var(--sp-raised-hover);
+}
+
+.written-chat-workbench .wsl-avatar-wrap.has-fallback-origin .wsl-dot.wsl-dot--corner {
+  top: -3px;
+  right: -3px;
+  bottom: auto;
+  z-index: 3;
+}
+
+.written-chat-workbench .wsl-row[data-selected="true"] .written-fb-avatar-origin {
+  background: var(--sp-raised-hover);
+  box-shadow:
+    0 0 0 1.5px var(--sp-raised-hover),
+    0 1px 2px color-mix(in srgb, var(--sp-ink) 18%, transparent);
+}
+
+.written-chat-workbench .wsl-row[data-selected="true"] .written-fb-avatar-origin.is-recovered {
+  box-shadow:
+    0 0 0 1.5px var(--sp-raised-hover),
+    0 0 0 2.75px var(--sp-tone-ok),
+    0 1px 3px color-mix(in srgb, var(--sp-tone-ok) 28%, transparent);
 }
 
 .written-chat-workbench .wsl-row[data-kind="secretary"] .wsl-actions,

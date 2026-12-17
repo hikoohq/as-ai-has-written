@@ -341,6 +341,7 @@ export interface MemberFallbackStatus {
   origin?: MemberFallbackOrigin;
   originLabel?: string;
   originRecovered?: boolean;
+  originAutoRestoreReady?: boolean;
   decision?: MemberFallbackDecision;
   recommendedLabel?: string;
 }
@@ -1215,23 +1216,26 @@ export function shortNativeId(value: string): string {
   return clean.length > 14 ? `${clean.slice(0, 8)}…${clean.slice(-4)}` : clean;
 }
 
+export function isErrorSessionState(state: string | undefined): boolean {
+  return state === "error" || state === "exited" || state === "unknown";
+}
+
 export function statusTone(state: string): StatusTone {
   if (state === "running" || state === "starting") return "working";
   if (state === "idle") return "ok";
-  if (state === "unknown") return "waiting";
-  if (state === "error") return "error";
+  if (isErrorSessionState(state)) return "error";
   return "idle";
 }
 
 export function statusLabel(state: string): string {
   const map: Record<string, string> = {
-    stopped: t("written.status.stopped", "未启动"),
-    starting: t("written.status.starting", "启动中"),
+    stopped: t("written.status.stopped", "待命"),
+    starting: t("written.status.working", "工作中"),
     idle: t("written.status.idle", "空闲"),
-    running: t("written.status.running", "运行中"),
-    unknown: t("written.status.unknown", "状态待确认"),
-    exited: t("written.status.exited", "已退出"),
-    error: t("written.status.error", "出错了"),
+    running: t("written.status.working", "工作中"),
+    unknown: t("written.status.error", "异常"),
+    exited: t("written.status.error", "异常"),
+    error: t("written.status.error", "异常"),
   };
   return map[state] ?? state;
 }
@@ -1239,22 +1243,21 @@ export function statusLabel(state: string): string {
 export function toneForSecretaryState(state: string, busy = false): StatusTone {
   if (busy || state === "running" || state === "starting") return "working";
   if (state === "idle") return "ok";
-  if (state === "unknown") return "waiting";
-  if (state === "error") return "error";
+  if (isErrorSessionState(state)) return "error";
   return "idle";
 }
 
 export function labelForSecretaryState(state: string, busy = false): string {
-  if (busy) return t("written.sec.state.busy", "处理中");
+  if (busy) return t("written.sec.state.working", "工作中");
   const map: Record<string, string> = {
     disabled: t("written.sec.state.disabled", "未启用"),
-    stopped: t("written.sec.state.stopped", "未启动"),
-    starting: t("written.sec.state.starting", "启动中"),
-    idle: t("written.sec.state.idle", "空闲就绪"),
-    running: t("written.sec.state.busy", "处理中"),
-    unknown: t("written.sec.state.unknown", "状态待确认"),
-    exited: t("written.sec.state.exited", "已退出"),
-    error: t("written.sec.state.error", "出错了"),
+    stopped: t("written.sec.state.stopped", "待命"),
+    starting: t("written.sec.state.working", "工作中"),
+    idle: t("written.sec.state.idle", "空闲"),
+    running: t("written.sec.state.working", "工作中"),
+    unknown: t("written.sec.state.error", "异常"),
+    exited: t("written.sec.state.error", "异常"),
+    error: t("written.sec.state.error", "异常"),
   };
   return map[state] ?? state;
 }

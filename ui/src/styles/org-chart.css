@@ -118,6 +118,18 @@
   border: 1.5px solid var(--sp-paper-raised);
   background: var(--sp-tone-idle);
 }
+.woc-tree-row-avatar.has-fallback-origin .woc-live-dot {
+  top: -2px;
+  right: -2px;
+  bottom: auto;
+  z-index: 3;
+}
+.woc-tree-row-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 .woc-live-dot.is-working { background: var(--sp-tone-working); }
 .woc-live-dot.is-ok { background: var(--sp-tone-ok); }
 .woc-live-dot.is-waiting { background: var(--sp-tone-waiting); }

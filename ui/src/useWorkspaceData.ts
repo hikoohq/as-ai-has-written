@@ -427,9 +427,29 @@ export function useWorkspaceData({
     const nextLifecycle = groupLifecycle(currentGroup) === "active" ? "paused" : "active";
     setTogglingLifecycle(true);
     try {
-      await bridge.invoke("groups.update", { workspaceId, group: { ...currentGroup, lifecycle: nextLifecycle } });
-      await Promise.all([loadGroupDetail(), loadChat(), onRefreshCatalog()]);
-      onStatus(nextLifecycle === "paused" ? "项目组已暂停（空闲提醒已静默）。" : "项目组已恢复进行。");
+      const res = await bridge.invoke<{
+        workspaceId: string;
+        lifecycle: "active" | "paused" | "completed";
+        stopped?: string[];
+        failed?: { memberId: string; memberName?: string; message: string }[];
+      }>("groups.setLifecycle", { workspaceId, lifecycle: nextLifecycle });
+      await Promise.all([loadGroupDetail(), loadStatuses(), loadChat(), onRefreshCatalog()]);
+      if (nextLifecycle === "paused") {
+        const failed = Array.isArray(res?.failed) ? res.failed : [];
+        const stoppedCount = Array.isArray(res?.stopped) ? res.stopped.length : 0;
+        if (failed.length > 0) {
+          const first = failed[0];
+          const firstName = first.memberName?.trim() || first.memberId;
+          const firstReason = first.message?.trim() || "停机未能完成";
+          onStatus(`项目组已暂停，但部分成员未能停止（${firstName}：${firstReason}）。`, true);
+        } else if (stoppedCount > 0) {
+          onStatus(`项目组已暂停（已停止 ${stoppedCount} 位成员省额度）。`);
+        } else {
+          onStatus("项目组已暂停。");
+        }
+      } else {
+        onStatus("项目组已恢复进行。");
+      }
       return nextLifecycle;
     } catch (err) {
       onStatus(formatVortexError(err), true);
@@ -437,7 +457,7 @@ export function useWorkspaceData({
     } finally {
       setTogglingLifecycle(false);
     }
-  }, [bridge, workspaceId, loadGroupDetail, loadChat, onRefreshCatalog, onStatus]);
+  }, [bridge, workspaceId, loadGroupDetail, loadStatuses, loadChat, onRefreshCatalog, onStatus]);
 
   const checkSteerAlive = useCallback(
     async (memberId: string): Promise<boolean> => {

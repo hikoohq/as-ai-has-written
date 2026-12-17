@@ -704,7 +704,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   const info = isStartingQueued
                     ? { tone: "working" as StatusTone, label: `${name} 正在启动…`, canResend: false }
                     : isStoppedQueued
-                      ? { tone: "waiting" as StatusTone, label: `${name} 未启动`, canResend: false }
+                      ? { tone: "waiting" as StatusTone, label: t("written.chat.memberStandby", "{name} 待命", { name }), canResend: false }
                       : deliveryStatusInfo(del, name, sendingSet, steeringSet);
                   const delKey = `${del.messageId}:${del.to}`;
                   const exhausted = live?.quota?.state === "exhausted";

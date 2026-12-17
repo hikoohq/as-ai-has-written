@@ -426,9 +426,9 @@ export function GroupsConfigPage({
         label: t("written.filter.status", "状态"),
         quick: true,
         options: [
-          { value: "active", label: t("written.groups.lifecycle.active", "进行中") },
+          { value: "active", label: t("written.groups.lifecycle.active", "运行中") },
           { value: "paused", label: t("written.groups.lifecycle.paused", "已暂停") },
-          { value: "completed", label: t("written.groups.lifecycle.completed", "已完成") },
+          { value: "completed", label: t("written.groups.lifecycle.completed", "已归档") },
         ],
       },
       {
@@ -745,7 +745,7 @@ export function GroupsConfigPage({
       runtime.runningCount > 0
         ? {
             label: t("written.groups.card.metricRuntime", "成员运行态"),
-            value: t("written.groups.card.metricRunning", "{running} 在跑 / {total} 人", {
+            value: t("written.groups.card.metricRunning", "{running} 工作中 / {total} 人", {
               running: runtime.runningCount,
               total: item.members,
             }),
@@ -753,12 +753,12 @@ export function GroupsConfigPage({
         : runtime.onlineCount > 0
           ? {
               label: t("written.groups.card.metricRuntime", "成员运行态"),
-              value: t("written.groups.card.metricOnline", "{online} 在线 / {total} 人", {
-                online: runtime.onlineCount,
+              value: t("written.groups.card.metricIdle", "{idle} 空闲 / {total} 人", {
+                idle: runtime.onlineCount,
                 total: item.members,
               }),
             }
-          : { label: "在岗成员", value: `${item.members} 人` };
+          : { label: t("written.groups.card.metricMembers", "团队成员"), value: `${item.members} 人` };
     return {
       title: item.name,
       leading: <AvatarBadge src={item.avatar} name={item.name} tone="seal" />,

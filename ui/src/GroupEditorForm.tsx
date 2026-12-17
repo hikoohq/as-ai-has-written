@@ -1197,7 +1197,7 @@ export function GroupEditorForm({
       parsedMembers.push(row);
     }
     if (!parsedMembers.some((m) => !m.disabled)) {
-      return { error: t("written.groups.err.membersActiveMinOne", "至少需要 1 名在岗成员。") };
+      return { error: t("written.groups.err.membersActiveMinOne", "至少需要 1 名已启用成员。") };
     }
     return parsedMembers;
   };
@@ -1968,7 +1968,7 @@ export function GroupEditorForm({
         <p className="written-single-lead-hint">
           {t(
             "written.groups.field.singleLeadHint",
-            "当前为单人项目组，已自动将唯一在岗成员「{label}」设为负责人。",
+            "当前为单人项目组，已自动将唯一成员「{label}」设为负责人。",
             { label: enabledMemberOptions[0]?.label ?? "" },
           )}
         </p>

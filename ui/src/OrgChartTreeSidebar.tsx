@@ -1,8 +1,19 @@
 import { memo, useMemo, useRef, useState } from "react";
-import { Button, EmptyState, PaperTooltip } from "@hikoo-core/ai-weaver-ui/react";
-import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
+import { ActionMenu, Button, EmptyState, PaperTooltip, type ActionMenuItem } from "@hikoo-core/ai-weaver-ui/react";
+import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
+import { useWrittenIdentityContext } from "./v21-widgets.js";
+import { t } from "./i18n.js";
+import { fallbackOriginDisplayLabel, getFallbackActionGuard } from "./member-fallback.js";
 import { MemberTelemetryChip } from "./MemberTelemetryChip.js";
-import { Icon, memberDisplayName, type Group, type GroupMember } from "./types.js";
+import {
+  groupLifecycle,
+  Icon,
+  isErrorSessionState,
+  memberAvatarTone,
+  memberDisplayName,
+  type Group,
+  type GroupMember,
+} from "./types.js";
 import {
   isMemberRunningSession,
   isMemberWorkingOrTui,
@@ -20,6 +31,7 @@ export interface OrgChartTreeSidebarProps {
   memberAvatars?: ReadonlyMap<string, string>;
   onStartMember: (memberId: string) => Promise<void>;
   onStopMember: (memberId: string) => Promise<void>;
+  onRestoreFallback?: (memberId: string) => Promise<void>;
   onOpenMemberContext: (memberId: string) => void;
   onOpenGroupConfig?: (workspaceId: string) => void;
 }
@@ -27,33 +39,123 @@ export interface OrgChartTreeSidebarProps {
 interface TreeRowProps {
   member: GroupMember;
   avatarSrc?: string;
+  isLead: boolean;
+  lifecycle: "active" | "paused" | "completed";
   role?: OrgChartRole;
   duty?: string;
   live?: LiveMemberStatus;
   tierTag?: string;
   standby?: boolean;
   busy: boolean;
-  onToggleRun: () => void;
+  restoreBusy?: boolean;
+  onStart: () => void;
+  onStop: () => void;
+  onRestoreFallback?: () => void;
   onOpenContext: () => void;
 }
 
 const OrgTreeSidebarRow = memo(function OrgTreeSidebarRow({
   member,
   avatarSrc,
+  isLead,
+  lifecycle,
   role,
   duty,
   live,
   tierTag,
   standby = false,
   busy,
-  onToggleRun,
+  restoreBusy = false,
+  onStart,
+  onStop,
+  onRestoreFallback,
   onOpenContext,
 }: TreeRowProps) {
   const { identities } = useWrittenIdentityContext();
   const name = memberDisplayName(member, identities);
   const badge = memberLiveBadge(live);
+  const state = live?.status.state ?? "stopped";
   const running = isMemberRunningSession(live);
-  const actionLabel = running ? `停止 ${name}` : `启动 ${name}`;
+  const isError = !badge.inTui && isErrorSessionState(state);
+  const isWorking = isMemberWorkingOrTui(live);
+  const fallback = live?.fallback;
+  const fallbackOrigin = fallbackOriginDisplayLabel(fallback);
+  const hasFallbackOrigin = Boolean(fallback?.origin || member.fallbackOrigin);
+  const restoreGuard = getFallbackActionGuard({
+    groupLifecycle: lifecycle,
+    action: "restore",
+    memberBusy: isWorking,
+  });
+
+  const restoreTip =
+    restoreGuard.reason === "group_inactive"
+      ? t("written.fallback.card.groupArchivedRestoreTip", "项目组已归档，无法切回原身份")
+      : restoreGuard.reason === "member_busy"
+        ? t("written.fallback.card.restoreBusyTip", "该成员正在执行回合，空闲后可切回原身份")
+        : fallbackOrigin
+          ? t("written.fallback.card.restoreNamedTip", "原身份「{origin}」已恢复，点击切回", { origin: fallbackOrigin })
+          : t("written.fallback.card.restoreBtn", "切回原身份");
+
+  const menuItems: ActionMenuItem[] = [
+    {
+      id: "context",
+      label: t("written.members.menuContext", "查看上下文与私聊"),
+      icon: <Icon name="context" />,
+      onSelect: onOpenContext,
+    },
+    ...(fallback?.active && fallback.originRecovered && onRestoreFallback
+      ? [
+          {
+            id: "restore-fallback",
+            label: t("written.fallback.card.restoreBtn", "切回原身份"),
+            icon: <Icon name="refresh" />,
+            disabled: busy || restoreBusy || restoreGuard.disabled,
+            onSelect: () => {
+              if (!restoreGuard.disabled) onRestoreFallback();
+            },
+          },
+        ]
+      : []),
+    ...(running
+      ? [
+          {
+            id: "stop",
+            label: t("written.members.menuStop", "停止会话（省额度）"),
+            icon: <Icon name="stop" />,
+            disabled: busy,
+            separatorBefore: true,
+            onSelect: onStop,
+          },
+        ]
+      : isError
+        ? [
+            {
+              id: "retry-start",
+              label: t("written.action.retryStart", "重试启动"),
+              icon: <Icon name="play" />,
+              disabled: busy,
+              separatorBefore: true,
+              onSelect: onStart,
+            },
+            {
+              id: "clear-error",
+              label: t("written.members.menuClearError", "清除异常"),
+              icon: <Icon name="close" />,
+              disabled: busy,
+              onSelect: onStop,
+            },
+          ]
+        : [
+            {
+              id: "manual-start",
+              label: t("written.members.menuManualStart", "手动启动"),
+              icon: <Icon name="play" />,
+              disabled: busy,
+              separatorBefore: true,
+              onSelect: onStart,
+            },
+          ]),
+  ];
 
   return (
     <div
@@ -67,8 +169,16 @@ const OrgTreeSidebarRow = memo(function OrgTreeSidebarRow({
         onClick={onOpenContext}
         aria-label={`查看 ${name} 实时上下文`}
       >
-        <div className="woc-tree-row-avatar">
-          <AvatarBadge name={name} src={avatarSrc} size="s" />
+        <div className={`woc-tree-row-avatar${hasFallbackOrigin ? " has-fallback-origin" : ""}`}>
+          <FallbackAvatarBadge
+            source={member}
+            fallbackStatus={fallback}
+            identities={identities}
+            name={name}
+            src={avatarSrc}
+            size="s"
+            tone={memberAvatarTone(member.id, isLead)}
+          />
           {!standby && (
             <span
               className={`woc-live-dot is-${badge.tone}`}
@@ -83,10 +193,10 @@ const OrgTreeSidebarRow = memo(function OrgTreeSidebarRow({
             {tierTag && <span className="woc-tier-chip">{tierTag}</span>}
             {badge.inTui && (
               <span className="woc-tui-chip" data-org-tui-badge="">
-                TUI 接管
+                {t("written.members.tuiBadge", "TUI 接管中")}
               </span>
             )}
-            {standby && <span className="woc-standby-chip">待命</span>}
+            {standby && <span className="woc-standby-chip">{t("written.members.disabledBadge", "已停用")}</span>}
           </div>
           <div className="woc-tree-row-sub">
             {role && (
@@ -100,21 +210,31 @@ const OrgTreeSidebarRow = memo(function OrgTreeSidebarRow({
         </div>
       </button>
       {!standby && (
-        <PaperTooltip label={actionLabel} className="woc-tree-run-wrap">
-          <button
-            type="button"
-            className={`woc-icon-btn woc-tree-run-btn${running ? " is-stop" : " is-start"}`}
-            data-org-tree-toggle={member.id}
-            aria-label={actionLabel}
+        <div className="woc-tree-row-actions">
+          {fallback?.active && fallback.originRecovered && onRestoreFallback && (
+            <Button
+              size="small"
+              variant="quiet"
+              busy={restoreBusy}
+              disabled={busy || restoreBusy || restoreGuard.disabled}
+              className="written-mcompact-restore-btn"
+              title={restoreTip}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (!restoreGuard.disabled) onRestoreFallback();
+              }}
+            >
+              {t("written.fallback.card.restoreShort", "回切")}
+            </Button>
+          )}
+          <ActionMenu
+            ariaLabel={t("written.members.moreActions", "更多成员操作：{name}", { name })}
+            title={t("written.members.moreActionsShort", "更多操作")}
+            className="written-mcompact-menu-trigger"
             disabled={busy}
-            onClick={(event) => {
-              event.stopPropagation();
-              onToggleRun();
-            }}
-          >
-            <Icon name={running ? "stop" : "play"} />
-          </button>
-        </PaperTooltip>
+            items={menuItems}
+          />
+        </div>
       )}
     </div>
   );
@@ -127,6 +247,7 @@ export function OrgChartTreeSidebar({
   memberAvatars,
   onStartMember,
   onStopMember,
+  onRestoreFallback,
   onOpenMemberContext,
   onOpenGroupConfig,
 }: OrgChartTreeSidebarProps) {
@@ -134,8 +255,10 @@ export function OrgChartTreeSidebar({
   const [filterMode, setFilterMode] = useState<"all" | "working">("all");
   const [collapsedSquads, setCollapsedSquads] = useState<ReadonlySet<string>>(() => new Set());
   const [busyMemberId, setBusyMemberId] = useState<string | null>(null);
+  const [restoringMemberId, setRestoringMemberId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const expandBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lifecycle = groupLifecycle(group);
 
   const memberById = useMemo(
     () => new Map(group.members.map((m) => [m.id, m])),
@@ -158,15 +281,23 @@ export function OrgChartTreeSidebar({
     return { totalActive, working };
   }, [group.members, statuses]);
 
-  const toggleRun = async (memberId: string) => {
+  const runMemberAction = async (memberId: string, fn: (id: string) => Promise<void>) => {
     if (busyMemberId) return;
     setBusyMemberId(memberId);
     try {
-      const live = statuses.get(memberId);
-      if (isMemberRunningSession(live)) await onStopMember(memberId);
-      else await onStartMember(memberId);
+      await fn(memberId);
     } finally {
       setBusyMemberId(null);
+    }
+  };
+
+  const handleRestore = async (memberId: string) => {
+    if (!onRestoreFallback || restoringMemberId || lifecycle === "completed") return;
+    setRestoringMemberId(memberId);
+    try {
+      await onRestoreFallback(memberId);
+    } finally {
+      setRestoringMemberId(null);
     }
   };
 
@@ -195,13 +326,18 @@ export function OrgChartTreeSidebar({
         key={memberId}
         member={member}
         avatarSrc={memberAvatars?.get(memberId)}
+        isLead={member.id === group.leadMemberId}
+        lifecycle={lifecycle}
         role={role}
         duty={node?.duty}
         live={statuses.get(memberId)}
         tierTag={opts?.tierTag}
         standby={opts?.standby}
         busy={busyMemberId === memberId}
-        onToggleRun={() => void toggleRun(memberId)}
+        restoreBusy={restoringMemberId === memberId}
+        onStart={() => void runMemberAction(memberId, onStartMember)}
+        onStop={() => void runMemberAction(memberId, onStopMember)}
+        onRestoreFallback={onRestoreFallback ? () => void handleRestore(memberId) : undefined}
         onOpenContext={() => onOpenMemberContext(memberId)}
       />
     );

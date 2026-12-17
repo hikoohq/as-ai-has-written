@@ -77,10 +77,11 @@ import {
   type PrivateSlashAlternativeHandlers,
 } from "./usePrivateSlash.js";
 import { readChatScrollAnchor, useChatScrollAnchor } from "./useChatScrollAnchor.js";
-import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
+import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
+import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { isLoginRequiredError, isSecretaryNotFoundError } from "./written-errors.js";
 import {
-  Icon, labelForSecretaryState, resolveSecretaryAvatar, resolveSecretaryIdentity, resolveTuiCapabilities, secretaryDisplayName, secretaryListKey, shortNativeId, toneForSecretaryState,
+  Icon, isErrorSessionState, labelForSecretaryState, resolveSecretaryAvatar, resolveSecretaryIdentity, resolveTuiCapabilities, secretaryDisplayName, secretaryListKey, shortNativeId, toneForSecretaryState,
   type ChatAttachmentItem, type GroupSummary, type HarnessNativeCommand, type HarnessSessionMetrics, type PrivateCommandMode, type PrivateCommandResult,
   type SecretaryApproval, type SecretaryApprovalMode, type SecretaryChatPageResponse, type SecretaryHandoffRequest,
   type SecretaryMessage, type SecretaryRotateResponse, type SecretaryStateResponse, type StandardIdentityItem,
@@ -1392,9 +1393,10 @@ export function SecretaryView({
   const { config, session } = state;
   const approvalMode = resolveSecretaryApprovalMode(config);
   const secretaryAvatar = resolveSecretaryAvatar(config, identities);
-  const running = ["idle", "running", "starting", "unknown"].includes(session.state);
+  const running = ["idle", "running", "starting"].includes(session.state) || Boolean(session.busy);
+  const sessionError = isErrorSessionState(session.state);
   const tone = config.enabled ? toneForSecretaryState(session.state, session.busy) : "idle";
-  const label = config.enabled ? labelForSecretaryState(session.state, session.busy) : "未启用";
+  const label = config.enabled ? labelForSecretaryState(session.state, session.busy) : t("written.sec.state.disabled", "未启用");
   const showInterrupt = config.enabled && session.busy && session.capabilities?.interrupt === true;
   const tuiStatus = session.tui;
   const needsLogin = loginRequired || Boolean(session.warnings?.some((w) => w.code === "LOGIN_REQUIRED"));
@@ -1544,7 +1546,16 @@ export function SecretaryView({
         className="written-detail-bar written-sec-detail-bar"
         onBack={onBack}
         backLabel={t("written.action.back", "返回")}
-        leading={<AvatarBadge src={secretaryAvatar} name={secretaryName} tone="gold" />}
+        leading={
+          <FallbackAvatarBadge
+            source={config}
+            fallbackStatus={fallbackStatus}
+            identities={identities}
+            src={secretaryAvatar}
+            name={secretaryName}
+            tone="gold"
+          />
+        }
         title={secretaryName}
         subtitle={
           [
@@ -1572,18 +1583,20 @@ export function SecretaryView({
                   {t("written.action.interrupt", "中断")}
                 </Button>
               )}
-              <Button
-                size="small"
-                variant={config.enabled ? "quiet" : "primary"}
-                busy={busyAction === (config.enabled ? (running ? "stop" : "start") : "enable")}
-                onClick={() => void runHeaderAction(config.enabled ? (running ? "stop" : "start") : "enable")}
-              >
-                {config.enabled
-                  ? running
-                    ? t("written.action.stop", "停止")
-                    : t("written.action.start", "启动")
-                  : t("written.action.enable", "启用")}
-              </Button>
+              {(!config.enabled || running || sessionError) && (
+                <Button
+                  size="small"
+                  variant={config.enabled ? "quiet" : "primary"}
+                  busy={busyAction === (config.enabled ? (running ? "stop" : "start") : "enable")}
+                  onClick={() => void runHeaderAction(config.enabled ? (running ? "stop" : "start") : "enable")}
+                >
+                  {!config.enabled
+                    ? t("written.action.enable", "启用")
+                    : running
+                      ? t("written.action.stop", "停止")
+                      : t("written.action.retryStart", "重试启动")}
+                </Button>
+              )}
               <Button
                 size="small"
                 variant="quiet"

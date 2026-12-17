@@ -772,8 +772,8 @@ export function Composer({
                       { key: sendKeyLabel },
                     )
                   : isSingleMember
-                    ? t("written.composer.hintSingle", "{shortcut} · 未启动时自动拉起 · 输入 / 可用任务命令", { shortcut: sendHintPair })
-                    : t("written.composer.hintGroup", "{shortcut} · 负责人未启动时自动拉起，其他成员先排队", { shortcut: sendHintPair })}
+                    ? t("written.composer.hintSingle", "{shortcut} · 待命时发消息自动唤醒 · 输入 / 可用任务命令", { shortcut: sendHintPair })
+                    : t("written.composer.hintGroup", "{shortcut} · 待命成员被 @ 时自动唤醒", { shortcut: sendHintPair })}
             </span>
           </div>
           <div className="written-composer-foot-end">

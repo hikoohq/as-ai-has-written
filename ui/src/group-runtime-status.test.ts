@@ -30,7 +30,39 @@ test("deriveGroupRuntimeStatus maps completed to ok + check icon regardless of c
   assert.equal(status.visualState, "completed");
   assert.equal(status.tone, "ok");
   assert.equal(status.icon, "check");
-  assert.equal(status.cardLabel, "已完成");
+  assert.equal(status.cardLabel, "已归档");
+});
+
+test("deriveGroupRuntimeStatus prioritizes paused over historical blocked/idle alerts unless real stop errors remain", () => {
+  const pausedWithBlocked = deriveGroupRuntimeStatus(
+    makeGroup({
+      lifecycle: "paused",
+      errorCount: 0,
+      progress: {
+        status: "blocked",
+        blockedCount: 2,
+      },
+    }),
+    { workspaceId: "ws-1" },
+  );
+  assert.equal(pausedWithBlocked.visualState, "paused");
+  assert.equal(pausedWithBlocked.tone, "idle");
+  assert.equal(pausedWithBlocked.cardLabel, "已暂停");
+
+  const pausedWithStopError = deriveGroupRuntimeStatus(
+    makeGroup({
+      lifecycle: "paused",
+      errorCount: 1,
+      progress: {
+        status: "blocked",
+        blockedCount: 2,
+      },
+    }),
+  );
+  assert.equal(pausedWithStopError.visualState, "attention");
+  assert.equal(pausedWithStopError.alertKind, "error");
+  assert.equal(pausedWithStopError.tone, "error");
+  assert.equal(pausedWithStopError.cardLabel, "异常 · 1 人");
 });
 
 test("deriveGroupRuntimeStatus prioritizes blocked/error over paused and working", () => {
@@ -72,7 +104,7 @@ test("deriveGroupRuntimeStatus distinguishes working, standby (info), paused (id
   const standbyOnline = deriveGroupRuntimeStatus(makeGroup({ runningCount: 0, onlineCount: 2 }));
   assert.equal(standbyOnline.visualState, "standby");
   assert.equal(standbyOnline.tone, "info");
-  assert.equal(standbyOnline.cardLabel, "待命 · 2 在线");
+  assert.equal(standbyOnline.cardLabel, "待命 · 2 空闲");
 
   const standbyCold = deriveGroupRuntimeStatus(makeGroup({ runningCount: 0, onlineCount: 0 }));
   assert.equal(standbyCold.visualState, "standby");

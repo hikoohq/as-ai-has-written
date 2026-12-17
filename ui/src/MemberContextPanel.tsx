@@ -38,7 +38,8 @@ import {
   usePrivateSlash,
 } from "./usePrivateSlash.js";
 import { useChatScrollAnchor, type UseChatScrollAnchorResult } from "./useChatScrollAnchor.js";
-import { AvatarBadge, hasMemberQuotaScope, useWrittenIdentityContext } from "./v21-widgets.js";
+import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
+import { hasMemberQuotaScope, useWrittenIdentityContext } from "./v21-widgets.js";
 import { resolveFullQuotaSnapshotForProjected } from "./identity-options.js";
 import {
   formatDirectFailureReason,
@@ -110,6 +111,7 @@ export interface MemberContextPanelProps {
   workspaceId: string;
   visible?: boolean;
   groupActive?: boolean;
+  groupLifecycle?: "active" | "paused" | "completed";
   member: GroupMember;
   memberAvatar?: string;
   members: readonly GroupMember[];
@@ -153,6 +155,7 @@ export function MemberContextPanel({
   workspaceId,
   visible = true,
   groupActive = true,
+  groupLifecycle,
   member,
   memberAvatar,
   members,
@@ -815,11 +818,22 @@ export function MemberContextPanel({
 
   const state = liveStatus?.status.state ?? snapshot?.state ?? "stopped";
   const reason = liveStatus?.status.reason ?? snapshot?.reason;
-  const isOnline = state === "idle" || state === "running" || state === "starting" || state === "unknown";
+  const isOnline = state === "idle" || state === "running" || state === "starting";
   const isViewingPredecessor = Boolean(selectedRecordId);
   const canOperateMember = !isViewingPredecessor && member.disabled !== true;
   const memberTurnRunning = state === "running" || state === "starting";
-  const fallbackGuard = getFallbackActionGuard({ groupActive, memberBusy: memberTurnRunning });
+  const resolvedLifecycle: "active" | "paused" | "completed" =
+    groupLifecycle ?? (groupActive ? "active" : "paused");
+  const applyFallbackGuard = getFallbackActionGuard({
+    groupLifecycle: resolvedLifecycle,
+    action: "apply",
+    memberBusy: memberTurnRunning,
+  });
+  const restoreFallbackGuard = getFallbackActionGuard({
+    groupLifecycle: resolvedLifecycle,
+    action: "restore",
+    memberBusy: memberTurnRunning,
+  });
   const canInterrupt =
     canOperateMember &&
     state === "running" &&
@@ -867,7 +881,7 @@ export function MemberContextPanel({
   };
 
   const handleApplyFallback = async (identityId?: string) => {
-    if (!onApplyFallback || busyAction || fallbackGuard.disabled) return;
+    if (!onApplyFallback || busyAction || applyFallbackGuard.disabled) return;
     setBusyAction("fallback-apply");
     try {
       await onApplyFallback(member.id, identityId);
@@ -877,7 +891,7 @@ export function MemberContextPanel({
   };
 
   const handleRestoreFallback = async () => {
-    if (!onRestoreFallback || busyAction || fallbackGuard.disabled) return;
+    if (!onRestoreFallback || busyAction || restoreFallbackGuard.disabled) return;
     setBusyAction("fallback-restore");
     try {
       await onRestoreFallback(member.id);
@@ -1261,7 +1275,15 @@ export function MemberContextPanel({
       >
         <div className="written-ctx-modal-head">
           <div className="written-ctx-modal-identity">
-            <AvatarBadge src={memberAvatar} name={displayName} size="m" tone="ink" />
+            <FallbackAvatarBadge
+              source={member}
+              fallbackStatus={fallbackStatus}
+              identities={identities}
+              src={memberAvatar}
+              name={displayName}
+              size="m"
+              tone="ink"
+            />
             <div className="written-ctx-modal-titles">
               <div className="written-ctx-title-row">
                 <h3 className="written-ctx-title">{displayName}</h3>
@@ -1418,7 +1440,9 @@ export function MemberContextPanel({
                     </Button>
                   ) : (
                     <Button size="small" variant="primary" busy={busyAction === "start"} onClick={() => void runMemberAction("start")}>
-                      {state === "error" || state === "exited" ? "重试启动" : "启动"}
+                      {state === "error" || state === "exited" || state === "unknown"
+                        ? t("written.action.retryStart", "重试启动")
+                        : t("written.action.start", "启动")}
                     </Button>
                   )
                 )}
@@ -1582,7 +1606,7 @@ export function MemberContextPanel({
                         fallbackStatus && fallbackDecision
                           ? formatFallbackDecisionCopy(fallbackStatus, locale)
                           : t("written.fallback.ctx.exhaustedDefault", "该成员当前额度已用尽，可更换身份或等待额度重置后再继续。");
-                      return groupActive
+                      return applyFallbackGuard.reason !== "group_inactive"
                         ? base
                         : `${base} · ${t("written.fallback.card.groupInactiveShort", "请先恢复项目组后操作")}`;
                     })()}
@@ -1593,11 +1617,11 @@ export function MemberContextPanel({
                             size="small"
                             variant="primary"
                             busy={busyAction === "fallback-apply"}
-                            disabled={busyAction !== null || fallbackGuard.disabled}
+                            disabled={busyAction !== null || applyFallbackGuard.disabled}
                             title={
-                              fallbackGuard.reason === "group_inactive"
+                              applyFallbackGuard.reason === "group_inactive"
                                 ? t("written.fallback.card.groupInactiveTip", "项目组未处于进行中，请先恢复项目组后再切换身份")
-                                : fallbackGuard.reason === "member_busy"
+                                : applyFallbackGuard.reason === "member_busy"
                                   ? t("written.fallback.card.applyBusyTip", "该成员正在执行回合，空闲后可切换至备选身份")
                                   : undefined
                             }
@@ -1628,20 +1652,20 @@ export function MemberContextPanel({
                             origin: fallbackOriginLabel,
                           })
                         : t("written.fallback.ctx.recoveredPlain", "原身份当前可用，可随时切回原身份（不打断进行中的回合）。");
-                      return groupActive
+                      return restoreFallbackGuard.reason !== "group_inactive"
                         ? base
-                        : `${base} · ${t("written.fallback.card.groupInactiveShort", "请先恢复项目组后操作")}`;
+                        : `${base} · ${t("written.fallback.card.groupArchivedShort", "项目组已归档，无法操作")}`;
                     })()}
                     actions={
                       <Button
                         size="small"
                         variant="quiet"
                         busy={busyAction === "fallback-restore"}
-                        disabled={busyAction !== null || fallbackGuard.disabled}
+                        disabled={busyAction !== null || restoreFallbackGuard.disabled}
                         title={
-                          fallbackGuard.reason === "group_inactive"
-                            ? t("written.fallback.card.groupInactiveRestoreTip", "项目组未处于进行中，请先恢复项目组后再切回原身份")
-                            : fallbackGuard.reason === "member_busy"
+                          restoreFallbackGuard.reason === "group_inactive"
+                            ? t("written.fallback.card.groupArchivedRestoreTip", "项目组已归档，无法切回原身份")
+                            : restoreFallbackGuard.reason === "member_busy"
                               ? t("written.fallback.card.restoreBusyTip", "该成员正在执行回合，空闲后可切回原身份")
                               : undefined
                         }

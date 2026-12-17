@@ -33,6 +33,7 @@ import {
   type WorkbenchCardProps,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { ExternalChannelsTab } from "./ExternalChannelsTab.js";
+import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import { t } from "./i18n.js";
 import { inspectSecretarySetup } from "./pending-setup.js";
 import { approvalModeBadge } from "./SecretaryApprovalModeField.js";
@@ -828,7 +829,15 @@ export function SecretaryPage({
     return {
       title: displayName,
       leading: (
-        <AvatarBadge
+        <FallbackAvatarBadge
+          source={{
+            identity: sec.identity,
+            harness: sec.harness,
+            avatar: sec.avatar,
+            fallbackOrigin: sec.fallbackOrigin,
+          }}
+          fallbackStatus={sec.fallbackStatus}
+          identities={standardIdentities}
           src={resolveSecretaryAvatar(sec, standardIdentities)}
           name={displayName}
           tone="gold"

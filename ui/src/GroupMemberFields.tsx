@@ -1020,7 +1020,7 @@ export function GroupMemberFields({
                           ? t("written.pendingSetup.badge", "待配置")
                           : !portable && member.disabled
                             ? t("written.memberModal.stateDisabled", "已停用")
-                            : t("written.memberModal.stateActive", "在岗")}
+                            : t("written.memberModal.stateActive", "已启用")}
                   </StatusBadge>
                 </div>
                 {member.role && <div className="written-member-tile-role">{member.role}</div>}

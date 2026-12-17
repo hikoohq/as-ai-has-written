@@ -61,8 +61,8 @@ import {
 } from "./SecretaryBindingsSections.js";
 import { SecretaryPermissionsField, secretaryPermissionsEqual } from "./SecretaryPermissionsField.js";
 import { isSecretaryNotFoundError } from "./written-errors.js";
+import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import {
-  AvatarBadge,
   EmptyEngineScanBar,
   IdentitySelect,
   isDispatchOnlyIdentity,
@@ -78,6 +78,7 @@ import {
   encodeSecretaryIdentityKey,
   groupCoSecretaryIds,
   Icon,
+  isErrorSessionState,
   labelForSecretaryState,
   resolveSecretaryAvatar,
   resolveSecretaryPermissions,
@@ -1011,7 +1012,8 @@ export function SecretaryDetailEditor({
     : "";
   const marketProvenance = state.market ?? config["x-hikoo-market"];
   const marketCategories = state.marketCategories ?? marketProvenance?.marketCategories ?? [];
-  const running = ["idle", "running", "starting", "unknown"].includes(session.state);
+  const running = ["idle", "running", "starting"].includes(session.state) || Boolean(session.busy);
+  const sessionError = isErrorSessionState(session.state);
   const savedSetup = inspectSecretarySetup(
     {
       identity: config.identity,
@@ -1136,7 +1138,10 @@ export function SecretaryDetailEditor({
         onBack={onBack}
         backLabel={t("written.action.back", "返回")}
         leading={
-          <AvatarBadge
+          <FallbackAvatarBadge
+            source={config}
+            fallbackStatus={fallbackStatus}
+            identities={identities}
             src={resolveSecretaryAvatar(config, identities)}
             name={secretaryDisplayName}
             tone="gold"
@@ -1153,14 +1158,14 @@ export function SecretaryDetailEditor({
             <Button size="small" variant="primary" onClick={() => onNavigateSection({ section: "chat", secretaryId })}>
               <Icon name="send" /><span>{t("written.sec.openChat", "去私聊")}</span>
             </Button>
-            {config.enabled && (
+            {config.enabled && (running || sessionError) && (
               <Button
                 size="small"
                 variant="quiet"
                 busy={headerBusy === (running ? "stop" : "start")}
                 onClick={() => void handleHeaderAction(running ? "stop" : "start")}
               >
-                {running ? t("written.action.stop", "停止") : t("written.action.start", "启动")}
+                {running ? t("written.action.stop", "停止") : t("written.action.retryStart", "重试启动")}
               </Button>
             )}
             <ActionMenu

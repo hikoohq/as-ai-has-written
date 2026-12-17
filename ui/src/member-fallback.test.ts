@@ -1,6 +1,16 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { memberDisplayName, secretaryDisplayName, type IdentityOption, type StandardIdentityItem } from "./types.js";
+import { i18n } from "@hikoo-core/ai-weaver-ui";
+import {
+  labelForSecretaryState,
+  memberDisplayName,
+  secretaryDisplayName,
+  statusLabel,
+  statusTone,
+  toneForSecretaryState,
+  type IdentityOption,
+  type StandardIdentityItem,
+} from "./types.js";
 import {
   appendFallbackIdentity,
   collectChatFallbackAlerts,
@@ -19,6 +29,7 @@ import {
   parseGroupFallbackInput,
   reconcileMemberModalEdit,
   removeFallbackIdentity,
+  resolveFallbackAvatarMeta,
   resolveFallbackDraftValues,
   resolvePrimaryIdentityId,
   validateMemberFallbackIdentities,
@@ -597,5 +608,149 @@ describe("member modal edit reconciliation across regenerated keys & concurrent 
     assert.equal(secretaryDisplayName({ id: "neko-sec", name: "秘书{identity}", identity: "missing" }, identities), "秘书");
     assert.equal(secretaryDisplayName({ id: "neko-sec", name: "{identity}", identity: "missing" }, identities), "missing");
     assert.equal(secretaryDisplayName({ id: "chief", name: "管理秘书", identity: "neko" }, identities), "管理秘书");
+  });
+
+  it("allows fallback restore on paused groups while blocking apply on paused and all actions on completed", () => {
+    assert.deepEqual(
+      getFallbackActionGuard({ groupLifecycle: "paused", action: "restore", memberBusy: false }),
+      { disabled: false, reason: null },
+    );
+    assert.deepEqual(
+      getFallbackActionGuard({ groupLifecycle: "paused", action: "restore", memberBusy: true }),
+      { disabled: true, reason: "member_busy" },
+    );
+    assert.deepEqual(
+      getFallbackActionGuard({ groupLifecycle: "paused", action: "apply", memberBusy: false }),
+      { disabled: true, reason: "group_inactive" },
+    );
+    assert.deepEqual(
+      getFallbackActionGuard({ groupLifecycle: "completed", action: "restore", memberBusy: false }),
+      { disabled: true, reason: "group_inactive" },
+    );
+    assert.deepEqual(
+      getFallbackActionGuard({ groupLifecycle: "active", action: "apply", memberBusy: false }),
+      { disabled: false, reason: null },
+    );
+  });
+
+  it("resolves fallback dual-avatar metadata for members and secretaries without colliding with overrideAvatar", () => {
+    const identities: StandardIdentityItem[] = [
+      { id: "identity:orig", name: "主力猫猫（Desktop / CLI）", avatar: "avatar://orig.png", ref: { identity: "orig" }, issues: [] },
+      { id: "identity:backup", name: "顶班大龙 (CLI / Desktop)", avatar: "avatar://backup.png", ref: { identity: "backup" }, issues: [] },
+      { id: "identity:no-pic", name: "无图原身", ref: { identity: "no-pic" }, issues: [] },
+    ];
+
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const memberMeta = resolveFallbackAvatarMeta({
+        source: {
+          identity: "backup",
+          overrideAvatar: "avatar://seat-custom.png",
+          fallbackOrigin: { identity: "orig" },
+        },
+        fallbackStatus: {
+          active: true,
+          origin: { identity: "orig" },
+          originLabel: "主力猫猫",
+          originRecovered: false,
+        },
+        identities,
+        displayName: "方向负责猫猫",
+        fallbackPrimarySrc: "avatar://seat-custom.png",
+      });
+      assert.equal(memberMeta.active, true);
+      assert.equal(memberMeta.primarySrc, "avatar://backup.png");
+      assert.equal(memberMeta.originSrc, "avatar://orig.png");
+      assert.equal(memberMeta.originName, "主力猫猫");
+      assert.equal(memberMeta.currentName, "顶班大龙");
+      assert.equal(memberMeta.originRecovered, false);
+      assert.equal(memberMeta.tooltip, "原身份「主力猫猫」额度受限/待配，当前由「顶班大龙」顶班");
+
+      const secRecovered = resolveFallbackAvatarMeta({
+        source: {
+          identity: "backup",
+          avatar: "avatar://sec-custom.png",
+          fallbackOrigin: { identity: "no-pic" },
+        },
+        fallbackStatus: {
+          active: true,
+          origin: { identity: "no-pic" },
+          originRecovered: true,
+        },
+        identities,
+        displayName: "统筹秘书",
+      });
+      assert.equal(secRecovered.active, true);
+      assert.equal(secRecovered.primarySrc, "avatar://backup.png");
+      assert.equal(secRecovered.originSrc, undefined);
+      assert.equal(secRecovered.originName, "无图原身");
+      assert.equal(secRecovered.originRecovered, true);
+      assert.equal(secRecovered.tooltip, "原身份「无图原身」已恢复可用，当前仍由「顶班大龙」顶班");
+
+      i18n.set("en");
+      const enMeta = resolveFallbackAvatarMeta({
+        source: { identity: "backup", fallbackOrigin: { identity: "orig" } },
+        fallbackStatus: { active: true, origin: { identity: "orig" }, originRecovered: false },
+        identities,
+        displayName: "Lead",
+      });
+      assert.equal(
+        enMeta.tooltip,
+        'Original identity "主力猫猫" is quota-limited/unconfigured; currently covered by "顶班大龙"',
+      );
+
+      const normalMeta = resolveFallbackAvatarMeta({
+        source: { identity: "orig", overrideAvatar: "avatar://seat-custom.png" },
+        identities,
+        displayName: "普通成员",
+        fallbackPrimarySrc: "avatar://seat-custom.png",
+      });
+      assert.equal(normalMeta.active, false);
+      assert.equal(normalMeta.primarySrc, "avatar://seat-custom.png");
+      assert.equal(normalMeta.tooltip, undefined);
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("maps member and secretary 4-state labels and tones consistently in zh-CN and en", () => {
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.equal(statusLabel("stopped"), "待命");
+      assert.equal(statusTone("stopped"), "idle");
+      assert.equal(statusLabel("running"), "工作中");
+      assert.equal(statusLabel("starting"), "工作中");
+      assert.equal(statusTone("running"), "working");
+      assert.equal(statusLabel("idle"), "空闲");
+      assert.equal(statusTone("idle"), "ok");
+      assert.equal(statusLabel("error"), "异常");
+      assert.equal(statusLabel("exited"), "异常");
+      assert.equal(statusLabel("unknown"), "异常");
+      assert.equal(statusTone("error"), "error");
+      assert.equal(statusTone("exited"), "error");
+      assert.equal(statusTone("unknown"), "error");
+
+      assert.equal(labelForSecretaryState("stopped", false), "待命");
+      assert.equal(labelForSecretaryState("idle", false), "空闲");
+      assert.equal(labelForSecretaryState("running", false), "工作中");
+      assert.equal(labelForSecretaryState("idle", true), "工作中");
+      assert.equal(labelForSecretaryState("exited", false), "异常");
+      assert.equal(toneForSecretaryState("exited", false), "error");
+      assert.equal(toneForSecretaryState("unknown", false), "error");
+
+      i18n.set("en");
+      assert.equal(statusLabel("stopped"), "Standby");
+      assert.equal(statusLabel("running"), "Working");
+      assert.equal(statusLabel("idle"), "Idle");
+      assert.equal(statusLabel("exited"), "Error");
+      assert.equal(labelForSecretaryState("stopped", false), "Standby");
+      assert.equal(labelForSecretaryState("idle", false), "Idle");
+      assert.equal(labelForSecretaryState("running", false), "Working");
+      assert.equal(labelForSecretaryState("unknown", false), "Error");
+    } finally {
+      i18n.set(prev);
+    }
   });
 });

@@ -1,9 +1,9 @@
 import { memo, useState } from "react";
-import { Button, PaperSegmented, PaperTooltip, StatusBadge } from "@hikoo-core/ai-weaver-ui/react";
-import { AvatarBadge, hasMemberQuotaScope, useWrittenIdentityContext } from "./v21-widgets.js";
+import { ActionMenu, Button, PaperSegmented, StatusBadge, type ActionMenuItem } from "@hikoo-core/ai-weaver-ui/react";
+import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
+import { hasMemberQuotaScope, useWrittenIdentityContext } from "./v21-widgets.js";
 import { resolveFullQuotaSnapshotForProjected } from "./identity-options.js";
 import { t } from "./i18n.js";
-import { formatUsageCompactTokens } from "./GroupUsageDrawer.js";
 import { fallbackOriginDisplayLabel, getFallbackActionGuard } from "./member-fallback.js";
 import { MemberTelemetryChip } from "./MemberTelemetryChip.js";
 import { OrgChartTreeSidebar } from "./OrgChartTreeSidebar.js";
@@ -12,6 +12,7 @@ import { QuotaAlertPill } from "./QuotaAlertPill.js";
 import {
   groupLifecycle,
   Icon,
+  isErrorSessionState,
   memberAvatarTone,
   memberDisplayName,
   statusLabel,
@@ -43,19 +44,18 @@ export interface MembersPaneProps {
   onOpenMemberContext: (memberId: string) => void;
   onOpenGroupConfig: (workspaceId: string) => void;
   onOpenWorkspace: (workspaceId: string) => void;
-  groupUsageSummary?: { totalTokens: number | null; requests: number } | null;
-  onOpenGroupUsage?: () => void;
 }
 
 interface MemberCompactRowProps {
   member: GroupMember;
   avatarSrc?: string;
   isLead: boolean;
-  groupActive: boolean;
+  lifecycle: "active" | "paused" | "completed";
   live?: MemberStatusItem;
   busy: boolean;
   restoreBusy?: boolean;
-  onToggleRun: () => void;
+  onStart: () => void;
+  onStop: () => void;
   onRestoreFallback?: () => void;
   onOpenContext: () => void;
 }
@@ -64,11 +64,12 @@ const MemberCompactRow = memo(function MemberCompactRow({
   member,
   avatarSrc,
   isLead,
-  groupActive,
+  lifecycle,
   live,
   busy,
   restoreBusy = false,
-  onToggleRun,
+  onStart,
+  onStop,
   onRestoreFallback,
   onOpenContext,
 }: MemberCompactRowProps) {
@@ -77,31 +78,108 @@ const MemberCompactRow = memo(function MemberCompactRow({
   const displayName = memberDisplayName(member, identities);
   const state = live?.status.state ?? "stopped";
   const inTui = Boolean(live?.tui);
-  const isOnline = inTui || state === "idle" || state === "running" || state === "starting" || state === "unknown";
+  const isError = !inTui && isErrorSessionState(state);
+  const isOnline = inTui || state === "idle" || state === "running" || state === "starting";
   const isWorking = inTui || state === "running" || state === "starting";
   const fallback = live?.fallback;
   const fallbackOrigin = fallbackOriginDisplayLabel(fallback);
-  const restoreGuard = getFallbackActionGuard({ groupActive, memberBusy: isWorking });
+  const restoreGuard = getFallbackActionGuard({
+    groupLifecycle: lifecycle,
+    action: "restore",
+    memberBusy: isWorking,
+  });
 
-  const stateText = inTui
-    ? t("written.members.stateTui", "TUI 接管")
-    : isWorking
-      ? t("written.members.stateWorking", "工作中")
-      : state === "idle"
-        ? t("written.members.stateIdle", "空闲")
-        : statusLabel(state);
-  const toggleTip = isOnline ? `停止 ${displayName}（省额度）` : `启动 ${displayName}`;
-  const contextTip = `查看「${displayName}」上下文并单独交流`;
+  const effectiveTone = inTui ? "working" : statusTone(state);
+  const stateText = inTui ? t("written.members.stateWorking", "工作中") : statusLabel(state);
+  const errorReason = isError ? live?.status.reason?.trim() || "" : "";
+
+  const restoreTip =
+    restoreGuard.reason === "group_inactive"
+      ? t("written.fallback.card.groupArchivedRestoreTip", "项目组已归档，无法切回原身份")
+      : restoreGuard.reason === "member_busy"
+        ? t("written.fallback.card.restoreBusyTip", "该成员正在执行回合，空闲后可切回原身份")
+        : fallbackOrigin
+          ? t("written.fallback.card.restoreNamedTip", "原身份「{origin}」已恢复，点击切回", { origin: fallbackOrigin })
+          : t("written.fallback.card.restoreBtn", "切回原身份");
+
+  const menuItems: ActionMenuItem[] = [
+    {
+      id: "context",
+      label: t("written.members.menuContext", "查看上下文与私聊"),
+      icon: <Icon name="context" />,
+      onSelect: onOpenContext,
+    },
+    ...(fallback?.active && fallback.originRecovered && onRestoreFallback
+      ? [
+          {
+            id: "restore-fallback",
+            label: t("written.fallback.card.restoreBtn", "切回原身份"),
+            icon: <Icon name="refresh" />,
+            disabled: busy || restoreBusy || restoreGuard.disabled,
+            onSelect: () => {
+              if (!restoreGuard.disabled) onRestoreFallback();
+            },
+          },
+        ]
+      : []),
+    ...(isOnline
+      ? [
+          {
+            id: "stop",
+            label: t("written.members.menuStop", "停止会话（省额度）"),
+            icon: <Icon name="stop" />,
+            disabled: busy,
+            separatorBefore: true,
+            onSelect: onStop,
+          },
+        ]
+      : isError
+        ? [
+            {
+              id: "retry-start",
+              label: t("written.action.retryStart", "重试启动"),
+              icon: <Icon name="play" />,
+              disabled: busy,
+              separatorBefore: true,
+              onSelect: onStart,
+            },
+            {
+              id: "clear-error",
+              label: t("written.members.menuClearError", "清除异常"),
+              icon: <Icon name="close" />,
+              disabled: busy,
+              onSelect: onStop,
+            },
+          ]
+        : [
+            {
+              id: "manual-start",
+              label: t("written.members.menuManualStart", "手动启动"),
+              icon: <Icon name="play" />,
+              disabled: busy,
+              separatorBefore: true,
+              onSelect: onStart,
+            },
+          ]),
+  ];
 
   return (
     <div className={`written-mcompact-row${isWorking ? " is-working" : ""}`}>
       <button
         type="button"
         className="written-mcompact-main"
-        title={`打开「${displayName}」实时上下文与单独对话`}
+        title={t("written.members.openContextTip", "打开「{name}」实时上下文与单独对话", { name: displayName })}
         onClick={onOpenContext}
       >
-        <AvatarBadge src={avatarSrc} name={displayName} size="s" tone={memberAvatarTone(member.id, isLead)} />
+        <FallbackAvatarBadge
+          source={member}
+          fallbackStatus={fallback}
+          identities={identities}
+          src={avatarSrc}
+          name={displayName}
+          size="s"
+          tone={memberAvatarTone(member.id, isLead)}
+        />
         <span className="written-mcompact-text">
           <span className="written-mcompact-top">
             <span className="written-mcompact-name" title={displayName}>{displayName}</span>
@@ -119,7 +197,7 @@ const MemberCompactRow = memo(function MemberCompactRow({
               </span>
             )}
             {inTui && (
-              <span className="written-tui-pill" title="当前由原生 TUI 人工接管，退出后自动恢复后台托管">
+              <span className="written-tui-pill" title={t("written.members.tuiTip", "当前由原生 TUI 人工接管，退出后自动恢复后台托管")}>
                 <span className="written-tui-dot" aria-hidden="true" />
                 {t("written.members.tuiBadge", "TUI 接管中")}
               </span>
@@ -129,9 +207,13 @@ const MemberCompactRow = memo(function MemberCompactRow({
             )}
           </span>
           <span className="written-mcompact-sub">
-            <span className="sld-dot" data-tone={statusTone(state)} aria-hidden="true" />
-            <span className="written-mcompact-state">{stateText}</span>
-            {member.role && <span className="written-mcompact-role">· {member.role}</span>}
+            <span className="sld-dot" data-tone={effectiveTone} aria-hidden="true" />
+            <span className="written-mcompact-state" data-tone={effectiveTone}>{stateText}</span>
+            {errorReason && (
+              <span className="written-mcompact-error-reason" title={errorReason}>
+                · {errorReason}
+              </span>
+            )}
           </span>
           <MemberTelemetryChip metrics={live?.metrics} quota={live?.quota} fullSnapshot={fullQuotaSnapshot} variant="compact" />
         </span>
@@ -145,15 +227,7 @@ const MemberCompactRow = memo(function MemberCompactRow({
             busy={restoreBusy}
             disabled={busy || restoreBusy || restoreGuard.disabled}
             className="written-mcompact-restore-btn"
-            title={
-              restoreGuard.reason === "group_inactive"
-                ? t("written.fallback.card.groupInactiveRestoreTip", "项目组未处于进行中，请先恢复项目组后再切回原身份")
-                : restoreGuard.reason === "member_busy"
-                  ? t("written.fallback.card.restoreBusyTip", "该成员正在执行回合，空闲后可切回原身份")
-                  : fallbackOrigin
-                    ? t("written.fallback.card.restoreNamedTip", "原身份「{origin}」已恢复，点击切回", { origin: fallbackOrigin })
-                    : t("written.fallback.card.restoreBtn", "切回原身份")
-            }
+            title={restoreTip}
             onClick={(e) => {
               e.stopPropagation();
               if (!restoreGuard.disabled) onRestoreFallback();
@@ -162,31 +236,13 @@ const MemberCompactRow = memo(function MemberCompactRow({
             {t("written.fallback.card.restoreShort", "回切")}
           </Button>
         )}
-        <PaperTooltip label={toggleTip}>
-          <Button
-            size="small"
-            variant="quiet"
-            iconOnly
-            busy={busy}
-            className={`written-mcompact-icon-btn${isOnline ? " is-stop" : " is-start"}`}
-            aria-label={toggleTip}
-            onClick={onToggleRun}
-          >
-            <Icon name={isOnline ? "stop" : "play"} />
-          </Button>
-        </PaperTooltip>
-        <PaperTooltip label={contextTip}>
-          <Button
-            size="small"
-            variant="quiet"
-            iconOnly
-            className="written-mcompact-icon-btn"
-            aria-label={contextTip}
-            onClick={onOpenContext}
-          >
-            <Icon name="context" />
-          </Button>
-        </PaperTooltip>
+        <ActionMenu
+          ariaLabel={t("written.members.moreActions", "更多成员操作：{name}", { name: displayName })}
+          title={t("written.members.moreActionsShort", "更多操作")}
+          className="written-mcompact-menu-trigger"
+          disabled={busy}
+          items={menuItems}
+        />
       </div>
     </div>
   );
@@ -204,8 +260,6 @@ export function MembersPane({
   onOpenMemberContext,
   onOpenGroupConfig,
   onOpenWorkspace,
-  groupUsageSummary,
-  onOpenGroupUsage,
 }: MembersPaneProps) {
   const { identities, quotaMap } = useWrittenIdentityContext();
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -226,34 +280,35 @@ export function MembersPane({
 
   const enabledMembers = group.members.filter((m) => m.disabled !== true);
   const disabledMembers = group.members.filter((m) => m.disabled === true);
-  const groupActive = groupLifecycle(group) === "active";
+  const lifecycle = groupLifecycle(group);
   const hasQuotaMember = enabledMembers.some((m) => hasMemberQuotaScope(statuses.get(m.id)));
   let workingCount = 0;
-  let onlineCount = 0;
+  let idleCount = 0;
+  let errorCount = 0;
   for (const m of enabledMembers) {
     const live = statuses.get(m.id);
     const st = live?.status.state;
     const inTui = Boolean(live?.tui);
     if (inTui || st === "running" || st === "starting") workingCount++;
-    if (inTui || st === "idle" || st === "running" || st === "starting") onlineCount++;
+    else if (st === "idle") idleCount++;
+    else if (isErrorSessionState(st)) errorCount++;
   }
+  const standbyCount = Math.max(0, enabledMembers.length - workingCount - idleCount - errorCount);
 
-  const toggleRun = (member: GroupMember) => {
+  const runMemberOp = (memberId: string, op: (id: string) => Promise<void>) => {
     if (busyId) return;
-    const live = statuses.get(member.id);
-    const state = live?.status.state ?? "stopped";
-    const isOnline = Boolean(live?.tui) || state === "idle" || state === "running" || state === "starting" || state === "unknown";
-    setBusyId(member.id);
-    const run = isOnline ? onStopMember(member.id) : onStartMember(member.id);
-    void run.finally(() => setBusyId((cur) => (cur === member.id ? null : cur)));
+    setBusyId(memberId);
+    void op(memberId).finally(() => setBusyId((cur) => (cur === memberId ? null : cur)));
   };
 
-  const handleRestore = (memberId: string) => {
-    if (!onRestoreFallback || restoringId || !groupActive) return;
+  const handleRestore = async (memberId: string) => {
+    if (!onRestoreFallback || restoringId || lifecycle === "completed") return;
     setRestoringId(memberId);
-    void onRestoreFallback(memberId).finally(() =>
-      setRestoringId((cur) => (cur === memberId ? null : cur)),
-    );
+    try {
+      await onRestoreFallback(memberId);
+    } finally {
+      setRestoringId((cur) => (cur === memberId ? null : cur));
+    }
   };
 
   return (
@@ -316,57 +371,39 @@ export function MembersPane({
           memberAvatars={memberAvatars}
           onStartMember={onStartMember}
           onStopMember={onStopMember}
+          onRestoreFallback={onRestoreFallback ? handleRestore : undefined}
           onOpenMemberContext={onOpenMemberContext}
           onOpenGroupConfig={onOpenGroupConfig}
         />
       ) : (
       <div className="written-members-body written-mcompact-body paper-scroll-body">
         <div className="woc-list-summary">
-          {t("written.members.summaryCounts", "在岗 {enabled} · 工作中 {working} · 在线 {online}", {
-            enabled: enabledMembers.length,
-            working: workingCount,
-            online: onlineCount,
-          })}
+          {errorCount > 0
+            ? t("written.members.summaryCountsWithError", "工作中 {working} · 空闲 {idle} · 待命 {standby} · 异常 {error}", {
+                working: workingCount,
+                idle: idleCount,
+                standby: standbyCount,
+                error: errorCount,
+              })
+            : t("written.members.summaryCounts4", "工作中 {working} · 空闲 {idle} · 待命 {standby}", {
+                working: workingCount,
+                idle: idleCount,
+                standby: standbyCount,
+              })}
         </div>
-        {onOpenGroupUsage && (
-          <button
-            type="button"
-            className="written-usage-strip"
-            title={t("written.usage.stripTitle", "查看本组近 90 天 Token 汇总与成员/身份明细")}
-            onClick={onOpenGroupUsage}
-          >
-            <span className="written-usage-strip-left">
-              <Icon name="context" />
-              <span className="written-usage-strip-label">
-                {t("written.usage.stripLabel", "本组 Token")}
-              </span>
-            </span>
-            <span
-              className={`written-usage-strip-right sp-mono${
-                !groupUsageSummary || ((groupUsageSummary.totalTokens ?? 0) <= 0 && groupUsageSummary.requests <= 0)
-                  ? " is-empty"
-                  : ""
-              }`}
-            >
-              {groupUsageSummary && ((groupUsageSummary.totalTokens ?? 0) > 0 || groupUsageSummary.requests > 0)
-                ? formatUsageCompactTokens(groupUsageSummary.totalTokens)
-                : t("written.usage.stripEmpty", "暂无消耗")}
-              <Icon name="chevron-right" />
-            </span>
-          </button>
-        )}
         {enabledMembers.map((member) => (
           <MemberCompactRow
             key={member.id}
             member={member}
             avatarSrc={memberAvatars?.get(member.id)}
             isLead={member.id === group.leadMemberId}
-            groupActive={groupActive}
+            lifecycle={lifecycle}
             live={statuses.get(member.id)}
             busy={busyId === member.id}
             restoreBusy={restoringId === member.id}
-            onToggleRun={() => toggleRun(member)}
-            onRestoreFallback={onRestoreFallback ? () => handleRestore(member.id) : undefined}
+            onStart={() => runMemberOp(member.id, onStartMember)}
+            onStop={() => runMemberOp(member.id, onStopMember)}
+            onRestoreFallback={onRestoreFallback ? () => void handleRestore(member.id) : undefined}
             onOpenContext={() => onOpenMemberContext(member.id)}
           />
         ))}
@@ -379,7 +416,7 @@ export function MembersPane({
               onClick={() => setShowDisabled((v) => !v)}
             >
               <Icon name={showDisabled ? "chevron-down" : "chevron-right"} />
-              <span>已停用 ({disabledMembers.length})</span>
+              <span>{t("written.members.disabledSection", "已停用 ({count})", { count: disabledMembers.length })}</span>
             </button>
             {showDisabled &&
               disabledMembers.map((member) => {
@@ -391,14 +428,21 @@ export function MembersPane({
                     className="written-mcompact-row is-disabled"
                     onClick={() => onOpenMemberContext(member.id)}
                   >
-                    <AvatarBadge src={memberAvatars?.get(member.id)} name={displayName} size="s" tone="ink" />
+                    <FallbackAvatarBadge
+                      source={member}
+                      fallbackStatus={statuses.get(member.id)?.fallback}
+                      identities={identities}
+                      src={memberAvatars?.get(member.id)}
+                      name={displayName}
+                      size="s"
+                      tone="ink"
+                    />
                     <span className="written-mcompact-text">
                       <span className="written-mcompact-name">{displayName}</span>
-                      {member.role && <span className="written-mcompact-role">{member.role}</span>}
                       <MemberTelemetryChip metrics={statuses.get(member.id)?.metrics} quota={statuses.get(member.id)?.quota} fullSnapshot={resolveFullQuotaSnapshotForProjected(statuses.get(member.id)?.quota, quotaMap)} variant="compact" />
                     </span>
                     <StatusBadge tone="idle" plain>
-                      停用
+                      {t("written.members.disabledShort", "停用")}
                     </StatusBadge>
                   </button>
                 );

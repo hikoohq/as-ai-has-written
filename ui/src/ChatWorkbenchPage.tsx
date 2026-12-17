@@ -443,57 +443,51 @@ export function ChatWorkbenchPage({
       if (!bridge) return;
       const key = groupListKey(group.workspaceId);
       void runKeyAction(key, async () => {
-        await bridge.invoke("groups.setLifecycle", {
+        const res = await bridge.invoke<{
+          workspaceId: string;
+          lifecycle: "active" | "paused" | "completed";
+          stopped?: string[];
+          failed?: { memberId: string; memberName?: string; message: string }[];
+        }>("groups.setLifecycle", {
           workspaceId: group.workspaceId,
           lifecycle,
         });
         await onRefreshCatalog();
-        const verb =
-          lifecycle === "paused"
-            ? "已暂停项目组"
-            : lifecycle === "completed"
-              ? "已标记完成"
-              : "已恢复项目组";
-        onStatus(`${verb}「${group.name}」。`);
-        if (lifecycle === "completed") {
+        const stoppedCount = Array.isArray(res?.stopped) ? res.stopped.length : 0;
+        const failed = Array.isArray(res?.failed) ? res.failed : [];
+        if (lifecycle === "paused") {
+          if (failed.length > 0) {
+            const first = failed[0];
+            const firstName = first.memberName?.trim() || first.memberId;
+            const firstReason = first.message?.trim() || t("written.groups.pauseFailedFallback", "停机未能完成");
+            const more = failed.length > 1 ? t("written.groups.pauseFailedMore", " 等 {count} 人", { count: failed.length }) : "";
+            const msg = t(
+              "written.groups.pausePartialFailed",
+              "已暂停项目组「{name}」，但部分成员未能停止（{member}：{reason}{more}）。请打开成员面板查看并重试。",
+              { name: group.name, member: firstName, reason: firstReason, more },
+            );
+            onStatus(msg, true);
+            toast.push({ tone: "error", text: msg, durationMs: 6000 });
+          } else if (stoppedCount > 0) {
+            const msg = t(
+              "written.groups.pauseStoppedCount",
+              "已暂停项目组「{name}」（已停止 {count} 位成员省额度）。",
+              { name: group.name, count: stoppedCount },
+            );
+            onStatus(msg);
+            toast.push({ tone: "ok", text: msg, sound: "knock" });
+          } else {
+            onStatus(t("written.groups.pauseDone", "已暂停项目组「{name}」。", { name: group.name }));
+          }
+        } else if (lifecycle === "completed") {
+          onStatus(t("written.groups.archiveDone", "已归档项目组「{name}」。", { name: group.name }));
           promptArtifactsCleanupIfReclaimable(group.workspaceId, group.name);
-        }
-      });
-    },
-    [bridge, runKeyAction, onRefreshCatalog, onStatus, promptArtifactsCleanupIfReclaimable],
-  );
-
-  const handleGroupStopAll = useCallback(
-    (group: GroupSummary) => {
-      if (!bridge) return;
-      const key = groupListKey(group.workspaceId);
-      void runKeyAction(key, async () => {
-        const res = await bridge.invoke<{
-          workspaceId: string;
-          stopped: string[];
-          failed: { memberId: string; memberName?: string; message: string }[];
-        }>("members.stopAll", { workspaceId: group.workspaceId });
-        await onRefreshCatalog();
-        if (res.failed.length > 0) {
-          const first = res.failed[0];
-          const firstName = first.memberName?.trim() || first.memberId;
-          const firstReason = first.message?.trim() || "停用未能完成";
-          const more = res.failed.length > 1 ? ` 等 ${res.failed.length} 人` : "";
-          const msg = `部分成员未能停用（${firstName}：${firstReason}${more}）。请打开对应成员面板查看状态后单独重试。`;
-          onStatus(msg, true);
-          toast.push({ tone: "error", text: msg, durationMs: 6000 });
-        } else if (res.stopped.length > 0) {
-          const msg = `已停用「${group.name}」全部 ${res.stopped.length} 位在线成员以省额度。`;
-          onStatus(msg);
-          toast.push({ tone: "ok", text: msg, sound: "knock" });
         } else {
-          const msg = `「${group.name}」当前没有在线成员。`;
-          onStatus(msg);
-          toast.push({ tone: "info", text: msg });
+          onStatus(t("written.groups.resumeDone", "已恢复项目组「{name}」。", { name: group.name }));
         }
       });
     },
-    [bridge, runKeyAction, onRefreshCatalog, onStatus, toast],
+    [bridge, runKeyAction, onRefreshCatalog, onStatus, toast, promptArtifactsCleanupIfReclaimable],
   );
 
   const handleGroupAssignTask = useCallback(
@@ -538,8 +532,14 @@ export function ChatWorkbenchPage({
       await onRefreshCatalog();
       onStatus(
         res.needsStart
-          ? `已向「${assignTarget.groupName}」交办任务「${input.title}」（承接成员未启动，可进入该组启动）。`
-          : `已向「${assignTarget.groupName}」交办任务「${input.title}」。`,
+          ? t("written.tasks.assignStandbyNotice", "已向「{group}」交办任务「{title}」（承接成员待命，@ 或发消息时将自动唤醒）。", {
+              group: assignTarget.groupName,
+              title: input.title,
+            })
+          : t("written.tasks.assignDoneNotice", "已向「{group}」交办任务「{title}」。", {
+              group: assignTarget.groupName,
+              title: input.title,
+            }),
       );
     },
     [bridge, assignTarget, onRefreshCatalog, onStatus],
@@ -553,22 +553,24 @@ export function ChatWorkbenchPage({
       }
       if (!bridge) return;
       const key = secretaryListKey(sec.id);
-      const isLive =
+      const isLiveOrError =
         sec.enabled &&
-        (sec.state === "running" || sec.state === "starting" || sec.state === "idle");
+        (sec.busy ||
+          sec.state === "running" ||
+          sec.state === "starting" ||
+          sec.state === "idle" ||
+          sec.state === "error" ||
+          sec.state === "exited" ||
+          sec.state === "unknown");
       void runKeyAction(key, async () => {
         if (!sec.enabled) {
           await bridge.invoke("secretary.configure", { secretaryId: sec.id, enabled: true });
           await onRefreshCatalog();
-          onStatus(`已启用秘书「${sec.name}」。`);
-        } else if (isLive || sec.busy) {
+          onStatus(t("written.sec.quickActionEnabled", "已启用秘书「{name}」。", { name: sec.name }));
+        } else if (isLiveOrError) {
           await bridge.invoke("secretary.session.stop", { secretaryId: sec.id });
           await onRefreshCatalog();
-          onStatus(`已停用秘书「${sec.name}」会话。`);
-        } else {
-          await bridge.invoke("secretary.session.start", { secretaryId: sec.id });
-          await onRefreshCatalog();
-          onStatus(`已启动秘书「${sec.name}」。`);
+          onStatus(t("written.sec.quickActionStopped", "已停止秘书「{name}」会话。", { name: sec.name }));
         }
       });
     },
@@ -718,7 +720,6 @@ export function ChatWorkbenchPage({
             archivingCompleted={archivingCompleted}
             onArchiveCompleted={handleArchiveCompleted}
             onGroupLifecycle={handleGroupLifecycle}
-            onGroupStopAll={handleGroupStopAll}
             onGroupAssignTask={handleGroupAssignTask}
             onSecretaryQuickAction={handleSecretaryQuickAction}
             onRelayStop={handleRelayStop}

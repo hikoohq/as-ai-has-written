@@ -92,12 +92,12 @@ export function isMemberWorkingOrTui(live?: LiveMemberStatus): boolean {
   return state === "running" || state === "starting";
 }
 
-/** True when inline quick button should offer Stop rather than Start (aligned with MembersPane list). */
+/** True when inline action menu should offer Stop rather than Start (aligned with 4-state model). */
 export function isMemberRunningSession(live?: LiveMemberStatus): boolean {
   if (!live) return false;
   if (live.tui) return true;
   const state = live.status?.state;
-  return state === "running" || state === "starting" || state === "idle" || state === "unknown";
+  return state === "running" || state === "starting" || state === "idle";
 }
 
 export function memberLiveBadge(live?: LiveMemberStatus): {

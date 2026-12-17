@@ -27,6 +27,8 @@ import {
   type SidebarSectionId,
 } from "./sidebar-section-state.js";
 import { SidebarFloatingMenu, type SidebarMenuAction } from "./SidebarMenu.js";
+import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
+import type { FallbackAvatarSource, FallbackStatusSnapshot } from "./member-fallback.js";
 import { AvatarBadge } from "./v21-widgets.js";
 import {
   encodeSecretaryIdentityKey,
@@ -36,6 +38,7 @@ import {
   groupLifecycle,
   groupListKey,
   Icon,
+  isErrorSessionState,
   isGroupArchived,
   labelForSecretaryState,
   relayListKey,
@@ -55,14 +58,22 @@ import {
 
 export type { SessionVisualState };
 
-const STATE_LABELS: Record<SessionVisualState, string> = {
-  attention: "需关注",
-  working: "运行中",
-  standby: "待命",
-  paused: "已暂停",
-  completed: "已完成",
-  disabled: "未启用",
-};
+function visualStateLabel(state: SessionVisualState): string {
+  switch (state) {
+    case "attention":
+      return t("written.sidebar.stateAttention", "需关注");
+    case "working":
+      return t("written.sidebar.stateRunning", "运行中");
+    case "standby":
+      return t("written.status.stopped", "待命");
+    case "paused":
+      return t("written.lifecycle.paused", "已暂停");
+    case "completed":
+      return t("written.lifecycle.completed", "已归档");
+    case "disabled":
+      return t("written.sec.state.disabled", "未启用");
+  }
+}
 
 interface SidebarEntry {
   key: string;
@@ -74,6 +85,8 @@ interface SidebarEntry {
   alertBadge?: string;
   title: string;
   avatar?: string;
+  fallbackSource?: FallbackAvatarSource;
+  fallbackStatus?: FallbackStatusSnapshot;
   summary: string;
   summaryTone?: "error" | "warn";
   metrics?: HarnessSessionMetrics;
@@ -132,7 +145,6 @@ export interface SessionListPaneProps {
   archivingCompleted?: boolean;
   onArchiveCompleted?: () => void;
   onGroupLifecycle: (group: GroupSummary, lifecycle: "active" | "paused" | "completed") => void;
-  onGroupStopAll: (group: GroupSummary) => void;
   onGroupAssignTask: (group: GroupSummary) => void;
   onSecretaryQuickAction: (sec: SecretarySummary) => void;
   onRelayStop: (thread: RelayThreadSummary) => void;
@@ -236,6 +248,7 @@ function CollapsibleSection({
 
 const SessionRow = memo(function SessionRow({
   entry,
+  identities,
   selected,
   busy,
   unread,
@@ -246,6 +259,7 @@ const SessionRow = memo(function SessionRow({
   onOpenMenu,
 }: {
   entry: SidebarEntry;
+  identities: readonly StandardIdentityItem[];
   selected: boolean;
   busy: boolean;
   unread: boolean;
@@ -266,7 +280,10 @@ const SessionRow = memo(function SessionRow({
     : undefined;
 
   const badgeTone = entry.summaryTone ?? entry.alertKind;
-  const stateLabel = entry.stateLabel ?? STATE_LABELS[entry.state];
+  const stateLabel = entry.stateLabel ?? visualStateLabel(entry.state);
+  const hasFallbackOrigin =
+    entry.kind === "secretary" &&
+    Boolean(entry.fallbackStatus?.origin || entry.fallbackSource?.fallbackOrigin);
   const alertBadgeNode = entry.alertBadge && badgeTone && (
     <span className="wsl-alert-badge" data-tone={badgeTone}>
       {entry.alertBadge}
@@ -296,13 +313,25 @@ const SessionRow = memo(function SessionRow({
       >
         {entry.kind === "secretary" || entry.kind === "group" ? (
           <span className="wsl-media-row">
-            <span className="wsl-avatar-wrap">
-              <AvatarBadge
-                src={entry.avatar}
-                name={entry.title}
-                size={34}
-                tone={entry.kind === "secretary" ? "gold" : "seal"}
-              />
+            <span className={`wsl-avatar-wrap${hasFallbackOrigin ? " has-fallback-origin" : ""}`}>
+              {entry.kind === "secretary" ? (
+                <FallbackAvatarBadge
+                  source={entry.fallbackSource}
+                  fallbackStatus={entry.fallbackStatus}
+                  identities={identities}
+                  src={entry.avatar}
+                  name={entry.title}
+                  size={34}
+                  tone="gold"
+                />
+              ) : (
+                <AvatarBadge
+                  src={entry.avatar}
+                  name={entry.title}
+                  size={34}
+                  tone="seal"
+                />
+              )}
               <span
                 className="wsl-dot wsl-dot--corner"
                 data-state={entry.state}
@@ -487,7 +516,6 @@ export function SessionListPane({
   archivingCompleted = false,
   onArchiveCompleted,
   onGroupLifecycle,
-  onGroupStopAll,
   onGroupAssignTask,
   onSecretaryQuickAction,
   onRelayStop,
@@ -561,7 +589,7 @@ export function SessionListPane({
       const pending = sec.pendingApprovals ?? 0;
       const isLive = sec.enabled && (sec.state === "running" || sec.state === "starting" || sec.state === "idle");
       const isWorking = sec.enabled && (sec.busy || sec.state === "running" || sec.state === "starting");
-      const isError = sec.enabled && (sec.state === "error" || sec.state === "exited" || sec.state === "unknown");
+      const isError = sec.enabled && isErrorSessionState(sec.state);
       const activeGroupCount = activeGroupsBySecretary.get(sec.id) ?? 0;
 
       let state: SessionVisualState;
@@ -574,35 +602,44 @@ export function SessionListPane({
         state = "working";
       } else if (!sec.configured || !sec.enabled || sec.state === "disabled") {
         state = "disabled";
-        stateLabel = "未启用";
+        stateLabel = t("written.sec.state.disabled", "未启用");
       } else if (sec.state === "stopped") {
-        state = "disabled";
-        stateLabel = "已启用 · 未启动";
+        state = "standby";
+        stateLabel = t("written.status.stopped", "待命");
       } else {
         state = "standby";
+        stateLabel = t("written.status.idle", "空闲");
       }
 
       let summary: string;
       let summaryTone: "error" | "warn" | undefined;
       let alertBadge: string | undefined;
       if (pending > 0) {
-        alertBadge = "待处理";
-        summary = `${pending} 项待审批`;
+        alertBadge = t("written.sidebar.alertPending", "待处理");
+        summary = t("written.sidebar.pendingApprovals", "{count} 项待审批", { count: pending });
         summaryTone = "warn";
       } else if (isError) {
-        alertBadge = "异常";
-        summary = sec.state === "exited" ? "会话已退出" : sec.state === "unknown" ? "状态待确认" : "会话异常";
+        alertBadge = t("written.status.error", "异常");
+        summary = t("written.sec.state.errorSummary", "会话异常");
         summaryTone = "error";
       } else if (!sec.configured) {
-        summary = "待选身份";
+        summary = t("written.sidebar.secPendingIdentity", "待选身份");
       } else if (!sec.enabled) {
-        summary = "已停用";
+        summary = t("written.sec.statusDisabled", "已停用");
       } else if (isWorking) {
-        summary = activeGroupCount > 0 ? `处理中 · 跟进 ${activeGroupCount} 个活跃组` : "处理中";
+        summary = activeGroupCount > 0
+          ? t("written.sidebar.secWorkingWithGroups", "工作中 · 跟进 {count} 个活跃组", { count: activeGroupCount })
+          : t("written.sec.state.working", "工作中");
       } else if (activeGroupCount > 0) {
-        summary = `${labelForSecretaryState(sec.state, false)} · 跟进 ${activeGroupCount} 个活跃组`;
+        summary = t("written.sidebar.secStateWithGroups", "{state} · 跟进 {count} 个活跃组", {
+          state: labelForSecretaryState(sec.state, false),
+          count: activeGroupCount,
+        });
       } else if (sec.groupCount > 0) {
-        summary = `${labelForSecretaryState(sec.state, false)} · ${sec.groupCount} 组`;
+        summary = t("written.sidebar.secStateGroupCount", "{state} · {count} 组", {
+          state: labelForSecretaryState(sec.state, false),
+          count: sec.groupCount,
+        });
       } else {
         summary = labelForSecretaryState(sec.state, false);
       }
@@ -612,48 +649,47 @@ export function SessionListPane({
         if (!hay.includes(query)) continue;
       }
 
-      const secActionLabel = !sec.configured
-        ? "配置身份"
+      const secQuickSpec: { icon: string; label: string } | null = !sec.configured
+        ? { icon: "settings", label: t("written.sidebar.secActionConfig", "配置身份") }
         : !sec.enabled
-          ? "启用秘书"
-          : isLive || sec.busy
-            ? "停用会话"
-            : "启动秘书";
-      const secActionIcon = !sec.configured
-        ? "settings"
-        : !sec.enabled
-          ? "play"
-          : isLive || sec.busy
-            ? "stop"
-            : "play";
+          ? { icon: "play", label: t("written.sidebar.secActionEnable", "启用秘书") }
+          : isLive || sec.busy || isError
+            ? { icon: "stop", label: t("written.sidebar.secActionStop", "停止会话") }
+            : null;
 
       const quickAction = archived
-        ? { icon: "unarchive", label: "取消归档", onClick: () => onToggleArchive(key, false) }
-        : { icon: secActionIcon, label: secActionLabel, onClick: () => onSecretaryQuickAction(sec) };
+        ? { icon: "unarchive", label: t("written.sidebar.unarchive", "取消归档"), onClick: () => onToggleArchive(key, false) }
+        : secQuickSpec
+          ? { icon: secQuickSpec.icon, label: secQuickSpec.label, onClick: () => onSecretaryQuickAction(sec) }
+          : undefined;
 
       const menuActions: SidebarMenuAction[] = [
         {
           id: "pin",
-          label: pinned ? "取消置顶" : "置顶",
+          label: pinned ? t("written.sidebar.unpin", "取消置顶") : t("written.sidebar.pin", "置顶"),
           icon: "pin",
           onSelect: () => onTogglePin(key, !pinned),
         },
-        {
-          id: "sec-toggle",
-          label: secActionLabel,
-          icon: secActionIcon,
-          onSelect: () => onSecretaryQuickAction(sec),
-        },
+        ...(secQuickSpec
+          ? [
+              {
+                id: "sec-toggle",
+                label: secQuickSpec.label,
+                icon: secQuickSpec.icon,
+                onSelect: () => onSecretaryQuickAction(sec),
+              },
+            ]
+          : []),
         {
           id: "archive",
-          label: archived ? "取消归档" : "归档",
+          label: archived ? t("written.sidebar.unarchive", "取消归档") : t("written.sidebar.archive", "归档"),
           icon: archived ? "unarchive" : "archive",
           dividerBefore: true,
           onSelect: () => onToggleArchive(key, !archived),
         },
         {
           id: "config",
-          label: "秘书配置",
+          label: t("written.sidebar.secConfig", "秘书配置"),
           icon: "settings",
           onSelect: () => onOpenSecretaryConfig(sec.id),
         },
@@ -669,6 +705,13 @@ export function SessionListPane({
         alertBadge,
         title: secretaryDisplayName(sec, identities, "未命名秘书"),
         avatar: resolveSecretaryAvatar(sec, identities),
+        fallbackSource: {
+          identity: sec.identity,
+          harness: sec.harness,
+          avatar: sec.avatar,
+          fallbackOrigin: sec.fallbackOrigin,
+        },
+        fallbackStatus: sec.fallbackStatus,
         summary,
         summaryTone,
         metrics: sec.metrics,
@@ -776,7 +819,6 @@ export function SessionListPane({
       const alert = alertByWorkspace.get(group.workspaceId);
       const runtime = deriveGroupRuntimeStatus(group, alert);
       const running = runtime.runningCount;
-      const online = runtime.onlineCount;
       const errors = runtime.errorCount;
       const blockedCount = runtime.blockedCount;
       const isProgressBlocked = runtime.isProgressBlocked;
@@ -788,33 +830,41 @@ export function SessionListPane({
       let summaryTone: "error" | "warn" | undefined;
       let alertBadge: string | undefined;
       if (state === "attention") {
-        if (blockedCount > 0 || isProgressBlocked) {
-          alertBadge = "阻塞";
-          summary = group.progress?.blockedTitle || `${blockedCount || 1} 项步骤受阻`;
+        if (lifecycle === "paused" && errors > 0) {
+          alertBadge = t("written.status.error", "异常");
+          summary = t("written.sidebar.groupErrors", "{count} 位成员异常或断连", { count: errors });
+          summaryTone = "error";
+        } else if (blockedCount > 0 || isProgressBlocked) {
+          alertBadge = t("written.sidebar.alertBlocked", "阻塞");
+          summary = group.progress?.blockedTitle || t("written.sidebar.blockedSteps", "{count} 项步骤受阻", { count: blockedCount || 1 });
           summaryTone = "error";
         } else if (errors > 0) {
-          alertBadge = "异常";
-          summary = `${errors} 位成员异常或断连`;
+          alertBadge = t("written.status.error", "异常");
+          summary = t("written.sidebar.groupErrors", "{count} 位成员异常或断连", { count: errors });
           summaryTone = "error";
         } else {
-          alertBadge = "待处理";
-          summary = alert?.blockedSummary || alert?.summary || "空闲提醒 · 待决策";
+          alertBadge = t("written.sidebar.alertPending", "待处理");
+          summary = alert?.blockedSummary || alert?.summary || t("written.sidebar.idleAlertSummary", "空闲提醒 · 待决策");
           summaryTone = "warn";
         }
       } else if (lifecycle === "completed") {
-        summary = group.progress?.total ? `已完成 · 共 ${group.progress.total} 步` : "已完成";
+        summary = group.progress?.total
+          ? t("written.sidebar.groupArchivedSteps", "已归档 · 共 {total} 步", { total: group.progress.total })
+          : t("written.lifecycle.completed", "已归档");
+      } else if (lifecycle === "paused") {
+        summary = secName
+          ? t("written.sidebar.groupPausedSec", "已暂停 · 秘书 {name}", { name: secName })
+          : t("written.lifecycle.paused", "已暂停");
       } else if (group.progress?.activeStepTitle) {
         summary = group.progress.activeStepTitle;
-      } else if (lifecycle === "paused") {
-        summary = secName ? `已暂停 · 秘书 ${secName}` : "已暂停";
       } else if (running > 0) {
-        summary = `${running} 位成员运行中`;
+        summary = t("written.sidebar.groupWorkingMembers", "{count} 位成员工作中", { count: running });
       } else if (group.members === 0) {
-        summary = "暂无可用成员";
+        summary = t("written.sidebar.groupNoMembers", "暂无可用成员");
       } else if (secName) {
-        summary = `秘书 ${secName} · ${group.members} 人`;
+        summary = t("written.sidebar.groupSecMembers", "秘书 {name} · {count} 人", { name: secName, count: group.members });
       } else {
-        summary = `${group.members} 位成员待命`;
+        summary = t("written.sidebar.groupStandbyMembers", "{count} 位成员待命", { count: group.members });
       }
 
       const title = group.name?.trim() || "未命名项目组";
@@ -846,40 +896,44 @@ export function SessionListPane({
             : lifecycle === "completed" || done >= total
               ? "ok"
               : "working";
-        const runPart = running > 0 ? ` · ${running}/${Math.max(group.members, running)} 在跑` : "";
+        const runPart = running > 0
+          ? t("written.sidebar.progressWorkingPart", " · {running}/{total} 工作中", {
+              running,
+              total: Math.max(group.members, running),
+            })
+          : "";
         progressView = {
           done,
           total,
           ratio,
           tone,
-          metaText: `${done}/${total} 步${runPart}`,
+          metaText: `${t("written.sidebar.progressSteps", "{done}/{total} 步", { done, total })}${runPart}`,
         };
       }
 
-      const hasLiveMembers = running > 0 || online > 0;
       let quickAction: SidebarEntry["quickAction"];
       if (archived) {
         quickAction = {
           icon: "unarchive",
-          label: "取消归档",
+          label: t("written.sidebar.unarchive", "取消归档"),
           onClick: () => onToggleArchive(key, false),
         };
-      } else if (hasLiveMembers) {
+      } else if (lifecycle === "active") {
         quickAction = {
-          icon: "stop",
-          label: "全员停用省额度",
-          onClick: () => onGroupStopAll(group),
+          icon: "pause",
+          label: t("written.sidebar.pauseGroupTip", "暂停项目组（全停省额度）"),
+          onClick: () => onGroupLifecycle(group, "paused"),
         };
       } else if (lifecycle === "paused") {
         quickAction = {
           icon: "play",
-          label: "恢复进行",
+          label: t("written.action.resume", "恢复进行"),
           onClick: () => onGroupLifecycle(group, "active"),
         };
       } else if (lifecycle === "completed") {
         quickAction = {
           icon: "archive",
-          label: "归档",
+          label: t("written.sidebar.archive", "归档"),
           onClick: () => onToggleArchive(key, true),
         };
       }
@@ -887,49 +941,34 @@ export function SessionListPane({
       const menuActions: SidebarMenuAction[] = [
         {
           id: "pin",
-          label: pinned ? "取消置顶" : "置顶",
+          label: pinned ? t("written.sidebar.unpin", "取消置顶") : t("written.sidebar.pin", "置顶"),
           icon: "pin",
           onSelect: () => onTogglePin(key, !pinned),
         },
         {
           id: "assign",
-          label: "交办任务",
+          label: t("written.groups.more.assignTask", "交办任务"),
           icon: "plus",
           onSelect: () => onGroupAssignTask(group),
         },
         {
           id: "lifecycle",
-          label: lifecycle === "active" ? "暂停" : "恢复进行",
+          label: lifecycle === "active"
+            ? t("written.sidebar.pauseGroupMenu", "暂停（全停省额度）")
+            : t("written.action.resume", "恢复进行"),
           icon: lifecycle === "active" ? "pause" : "play",
           onSelect: () => onGroupLifecycle(group, lifecycle === "active" ? "paused" : "active"),
         },
-        ...(lifecycle !== "completed"
-          ? [
-              {
-                id: "complete",
-                label: "标记完成",
-                icon: "check",
-                onSelect: () => onGroupLifecycle(group, "completed"),
-              },
-            ]
-          : []),
-        {
-          id: "stop-all",
-          label: hasLiveMembers ? "全员停用" : "全员停用（无在线）",
-          icon: "stop",
-          disabled: !hasLiveMembers,
-          onSelect: () => onGroupStopAll(group),
-        },
         {
           id: "archive",
-          label: archived ? "取消归档" : "归档",
+          label: archived ? t("written.sidebar.unarchive", "取消归档") : t("written.sidebar.archive", "归档"),
           icon: archived ? "unarchive" : "archive",
           dividerBefore: true,
           onSelect: () => onToggleArchive(key, !archived),
         },
         {
           id: "config",
-          label: "项目组配置",
+          label: t("written.groups.more.config", "项目组配置"),
           icon: "settings",
           onSelect: () => onOpenGroupConfig(group.workspaceId),
         },
@@ -982,7 +1021,6 @@ export function SessionListPane({
     onTogglePin,
     onToggleArchive,
     onGroupLifecycle,
-    onGroupStopAll,
     onGroupAssignTask,
     onSecretaryQuickAction,
     onRelayStop,
@@ -1317,6 +1355,7 @@ export function SessionListPane({
     <SessionRow
       key={entry.key}
       entry={entry}
+      identities={identities}
       selected={selectedId === entry.selectionId}
       busy={busyKeys.has(entry.key)}
       unread={entry.kind !== "group" && Boolean(unreadKeys?.has(entry.key))}

@@ -1143,7 +1143,7 @@ export function GroupWorkspaceView({
                 <span className={`written-lifecycle-pill ${lifecycle === "paused" ? "is-paused" : "is-completed"}`}>
                   {lifecycle === "paused"
                     ? t("written.lifecycle.paused", "已暂停")
-                    : t("written.lifecycle.completed", "已完成")}
+                    : t("written.lifecycle.completed", "已归档")}
                 </span>
               )}
               {assignedSecretary && (
@@ -1244,6 +1244,7 @@ export function GroupWorkspaceView({
               statuses={data.statuses}
               identities={identities}
               groupActive={lifecycle === "active"}
+              groupLifecycle={lifecycle}
               onApplyFallback={data.applyMemberFallback}
               onRestoreFallback={data.restoreMemberFallback}
               onEditMemberIdentity={handleEditMemberIdentity}
@@ -1462,8 +1463,6 @@ export function GroupWorkspaceView({
                 onOpenMemberContext={openMemberContext}
                 onOpenGroupConfig={onOpenGroupConfig}
                 onOpenWorkspace={onOpenWorkspace}
-                groupUsageSummary={usageBadge}
-                onOpenGroupUsage={() => setUsageDrawerOpen(true)}
               />
             )}
           </div>
@@ -1529,6 +1528,7 @@ export function GroupWorkspaceView({
           workspaceId={workspaceId}
           visible={visible}
           groupActive={lifecycle === "active"}
+          groupLifecycle={lifecycle}
           member={contextMember}
           memberAvatar={memberAvatars.get(contextMember.id)}
           members={data.group.members}

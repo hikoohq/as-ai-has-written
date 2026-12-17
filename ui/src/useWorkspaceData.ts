@@ -17,6 +17,7 @@ import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   collectWorkspaceAutoQuotaDescriptors,
   isIncomingQuotaNotOlder,
+  projectIncomingQuotaForIdentity,
   selectRefreshedWorkspaceQuotaKeys,
 } from "./quota-auto-refresh.js";
 import {
@@ -775,6 +776,8 @@ export function useWorkspaceData({
         if (snap) {
           mergeQuotaSnapshots?.([snap]);
           if (seq === wsLoadSeqRef.current) {
+            const membersById = new Map((group?.members ?? []).map((m) => [m.id, m]));
+            const nowMs = Date.now();
             setStatuses((prev) => {
               let changed = false;
               const next = new Map(prev);
@@ -782,13 +785,30 @@ export function useWorkspaceData({
                 const matchScope =
                   item.quotaScope?.scope === desc.scope.scope &&
                   item.quotaScope?.id === desc.scope.id &&
-                  (!desc.scope.bucket || !item.quotaScope?.bucket || item.quotaScope.bucket === desc.scope.bucket);
+                  (item.quotaScope?.bucket ?? undefined) === (desc.scope.bucket ?? undefined);
                 const matchGateway =
                   desc.scope.scope === "gateway" && item.gatewayId === desc.scope.id;
                 if (!matchScope && !matchGateway) continue;
-                if (!isIncomingQuotaNotOlder(item.quota?.checkedAt, snap.checkedAt)) continue;
-                if (item.quota?.checkedAt === snap.checkedAt && item.quota?.state === snap.state) continue;
-                next.set(mId, { ...item, quota: snap });
+                const member = membersById.get(mId);
+                const matchedIdentity = member
+                  ? identities?.find(
+                      (idItem) =>
+                        (member.identity && !idItem.default && idItem.ref?.identity === member.identity) ||
+                        (!member.identity &&
+                          member.harness &&
+                          (idItem.ref?.harness === member.harness || idItem.harnessId === member.harness)),
+                    )
+                  : undefined;
+                const projected = projectIncomingQuotaForIdentity(snap, matchedIdentity, nowMs);
+                if (!isIncomingQuotaNotOlder(item.quota?.checkedAt, projected.checkedAt)) continue;
+                if (
+                  item.quota?.checkedAt === projected.checkedAt &&
+                  item.quota?.state === projected.state &&
+                  (item.quota?.windows?.length ?? 0) === (projected.windows?.length ?? 0)
+                ) {
+                  continue;
+                }
+                next.set(mId, { ...item, quota: projected });
                 changed = true;
               }
               return changed ? next : prev;

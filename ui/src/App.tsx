@@ -16,12 +16,14 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
   CORE_QUOTA_CHANGED_EVENT,
+  HARNESS_ACCOUNTS_CHANGED_EVENT,
   isHistorianFeatureEnabled,
   isValidHikooId,
   type GatewayQuotaSnapshot,
   type QuotaChangedEvent,
   type QuotaListResult,
   type ShellBookmarkPageId,
+  type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { t } from "./i18n.js";
 import { ChatWorkbenchPage } from "./ChatWorkbenchPage.js";
@@ -360,6 +362,7 @@ export function App() {
   const [statusError, setStatusError] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [quotaMap, setQuotaMap] = useState<QuotaSnapshotMap>(() => new Map());
+  const [quotaAccounts, setQuotaAccounts] = useState<readonly import("./v21-widgets.js").QuotaPoolAccountSummary[]>([]);
   const [deriveModal, setDeriveModal] = useState<{ open: boolean; onPicked: ((c: DerivedIdentityResult) => void) | null }>({ open: false, onPicked: null });
   const [deriveRefresh, setDeriveRefresh] = useState<{ seq: number; preferredHarnessId: string | null }>({
     seq: 0,
@@ -798,6 +801,17 @@ export function App() {
               if (!res?.items?.length) return;
               setQuotaMap((prev) => res.items.reduce((acc, s) => mergeQuotaSnapshot(acc, s.scope, s.scopeId, s), prev));
             }).catch(() => {});
+            bridge
+              .invoke<{ accounts?: import("./v21-widgets.js").QuotaPoolAccountSummary[] }>("usage.quotaAccounts", {})
+              .then((res) => {
+                const rows = Array.isArray(res?.accounts) ? res.accounts : [];
+                setQuotaAccounts(rows);
+                const accSnaps = rows.map((r) => r.quota).filter((q): q is UnifiedQuotaSnapshot => Boolean(q));
+                if (accSnaps.length > 0) {
+                  setQuotaMap((prev) => mergeQuotaSnapshots(prev, accSnaps));
+                }
+              })
+              .catch(() => {});
             catalogFailedRef.current = false;
             const secs = next.secretaries ?? [];
             const relays = next.relayThreads ?? [];
@@ -1350,6 +1364,21 @@ export function App() {
     setQuotaMap((prev) => mergeQuotaSnapshot(prev, payload?.scope, payload?.scopeId, payload?.snapshot));
   });
 
+  useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, () => {
+    if (!bridge) return;
+    bridge
+      .invoke<{ accounts?: import("./v21-widgets.js").QuotaPoolAccountSummary[] }>("usage.quotaAccounts", {})
+      .then((res) => {
+        const rows = Array.isArray(res?.accounts) ? res.accounts : [];
+        setQuotaAccounts(rows);
+        const accSnaps = rows.map((r) => r.quota).filter((q): q is UnifiedQuotaSnapshot => Boolean(q));
+        if (accSnaps.length > 0) {
+          setQuotaMap((prev) => mergeQuotaSnapshots(prev, accSnaps));
+        }
+      })
+      .catch(() => {});
+  });
+
   useUiEvent<{ gatewayId?: string; snapshot?: GatewayQuotaSnapshot }>("hikoo.gate-of-ai.quota.changed", (payload) => {
     setQuotaMap((prev) => mergeQuotaSnapshot(prev, "gateway", payload?.gatewayId, payload?.snapshot));
   });
@@ -1386,6 +1415,7 @@ export function App() {
           avatar: i.avatar,
           description: i.description,
           accountId: i.accountId,
+          accountPool: i.accountPool,
           tags: i.tags,
           userTags: i.userTags,
           fromMarket: i.fromMarket,
@@ -1393,6 +1423,8 @@ export function App() {
           targetId: i.targetId,
           harnessId: i.harnessId,
           model: i.model,
+          quotaBuckets: i.quotaBuckets,
+          quotaScopeBucket: i.quotaScopeBucket,
           contextWindowTokens: i.contextWindowTokens,
           gateway: i.gateway,
           gatewayName: i.gatewayName,
@@ -1542,13 +1574,14 @@ export function App() {
   const identityCtxValue = useMemo(
     () => ({
       quotaMap,
+      quotaAccounts,
       adapterCapabilities: catalog.adapterCapabilities,
       identities: catalog.identities,
       openQuickDerive,
       openScanHarness,
       mergeQuotaSnapshots: applyQuotaSnapshots,
     }),
-    [quotaMap, catalog.adapterCapabilities, catalog.identities, openQuickDerive, openScanHarness, applyQuotaSnapshots],
+    [quotaMap, quotaAccounts, catalog.adapterCapabilities, catalog.identities, openQuickDerive, openScanHarness, applyQuotaSnapshots],
   );
 
   return (

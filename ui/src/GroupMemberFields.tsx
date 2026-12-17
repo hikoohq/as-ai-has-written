@@ -275,7 +275,7 @@ export function GroupMemberFields({
   const directSave = Boolean(onSaveMembers);
   const consumedOpenSeqRef = useRef(0);
 
-  const { quotaMap, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
+  const { quotaMap, quotaAccounts, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
   const handleScanForModal = () =>
     openScanHarness((harnessId) => {
       const nextRef = encodeIdentityRef({ harness: harnessId });
@@ -300,8 +300,8 @@ export function GroupMemberFields({
     [identities],
   );
   const richIdentityOptions = useMemo(
-    () => toIdentityOptions(identities, quotaMap, (item) => encodeIdentityRef(item.ref)),
-    [identities, quotaMap],
+    () => toIdentityOptions(identities, quotaMap, (item) => encodeIdentityRef(item.ref), quotaAccounts),
+    [identities, quotaMap, quotaAccounts],
   );
 
   const query = memberSearch.trim().toLowerCase();

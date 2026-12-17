@@ -1697,7 +1697,7 @@ export function MemberContextPanel({
                 onScroll={scrollAnchor.handleScroll}
               >
                 {loading && !snapshot ? (
-                  <EmptyState center title="正在加载成员上下文…" text={displayName} />
+                  <EmptyState center title={t("written.memberCtx.loading", "正在加载成员上下文…")} text={displayName} />
                 ) : (
                   <SessionTranscriptView
                     key={`${workspaceId}:${member.id}:${selectedRecordId ?? "current"}:${activeViewMode}`}
@@ -1707,7 +1707,7 @@ export function MemberContextPanel({
                     hasOlder={truncated && Boolean(oldestId)}
                     loadingOlder={loadingOlder}
                     onLoadOlder={() => void handleLoadOlder()}
-                    emptyText={snapshot?.historyNote || "暂无会话上下文记录。下方可直接发起单独交流。"}
+                    emptyText={snapshot?.historyNote || t("written.memberCtx.emptyHistory", "暂无会话上下文记录。下方可直接发起单独交流。")}
                     roleLabels={{ user: "单独发送 / 派发", assistant: displayName, system: "系统" }}
                   />
                 )}

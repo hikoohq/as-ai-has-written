@@ -3,9 +3,9 @@ import { lstat, mkdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { resolveMediaAttachmentPath } from './attachments.js';
 import {
-  alreadyExists, conflict, failedPrecondition, forbidden, invalidArgument, isVortexError, MARKET_MARKER, notFound, summarizeSecretarySoul,
+  alreadyExists, conflict, failedPrecondition, forbidden, invalidArgument, isQuotaWindowShortLabel, isVortexError, MARKET_MARKER, notFound, summarizeSecretarySoul,
   type ChannelAttachment, type ChatImageAttachment, type HarnessAccountsListResult, type NativeSessionCandidates, type HarnessTurnEvent,
-  type HistorianFeatureMode, type PluginLogger, type QuotaScopeRef,
+  type HistorianFeatureMode, type PluginLogger,
   type TerminalMode, type TerminalTuiExitedEvent, type UnifiedQuotaSnapshot, type UserTagsStoreFile,
 } from '@hikoo-core/ai-law-contracts';
 import { configDigest, issueCodes, normalizeUserTags, readCatalog, readMarketAdoptedIds, readUserTagsFile, resolveIdentity, resolveResourceUserTags, resolveSessionRoute, type Catalog, type Document } from '@hikoo-core/ai-scroll-spec';
@@ -21,7 +21,7 @@ import { parseFallbackIdentityHints } from './market-identity-match.js';
 import { deliveries, displayLine, idleWatchNotice, memberDisplayName, memberRef, pendingBatch, resolveMemberIdentityName, SECRETARY_MENTION_PREFIX, type GroupReplyVia, type Message } from './rules.js';
 import { patrolDeliveryIssueLine, patrolDeliveryIssues } from './patrol.js';
 import { readProgress } from './progress.js';
-import { bucketedTargetsFromAdapters, isSameQuotaAlertCycle, quotaAlertCooldownMs, quotaBucketLabel, quotaScopeOf, quotaWarning,
+import { bucketedTargetsFromAdapters, isSameQuotaAlertCycle, quotaAlertCooldownMs, quotaBucketLabel, quotaScopeOf, quotaWarning, scopedQuota,
   type GatewayQuota, type QuotaAlertMeta } from './quota.js';
 import type { MessageQuote } from './quotes.js';
 import { hasSecretaryFallback, SecretaryFallback } from './secretary-fallback.js';
@@ -226,8 +226,9 @@ export class Secretary {
     const busy = config.enabled && session.busy;
     const metrics = config.enabled ? session.metrics : stripSessionSpeed(session.metrics);
     const activeSince = busy ? slot.activeSince : undefined, lastActivityAt = activity?.lastActivityAt ?? config.updatedAt;
-    const quota = this.quota?.getScope(quotaScopeOf(config, catalog, slot.quotaSession(config), this.quota.bucketedTargets()));
-    const fallbackStatus = fallback && this.fallback?.status(config, slot, fallback);
+    const projection = this.quota && await scopedQuota(this.quota, config, catalog, slot.quotaSession(config));
+    const { snapshot: quota, buckets: quotaBuckets } = projection ?? {};
+    const fallbackStatus = fallback && await this.fallback?.status(config, slot, fallback);
     return {
       id: config.id, isChief, enabled: config.enabled, configured: Boolean(config.identity || config.harness),
       pendingSetup: secretaryPendingSetup(config, catalog),
@@ -249,6 +250,7 @@ export class Secretary {
       permissions: resolveSecretaryPermissions(config),
       approvalMode, autonomousGroupControl: approvalMode === 'auto-all', nativeSessionId: config.nativeSessionId,
       ...(quota && { quota }),
+      ...(quotaBuckets && { quotaBuckets }),
       ...(config.fallbackOrigin && { fallbackOrigin: config.fallbackOrigin }),
       ...(fallbackStatus && { fallbackStatus }),
     };
@@ -275,16 +277,17 @@ export class Secretary {
     const tuiHistory = slot.historySupplement(session.recordId ?? config.sessionRecordId);
     const approvalMode = resolveApprovalMode(config), autonomousGroupControl = approvalMode === 'auto-all';
     const permissions = resolveSecretaryPermissions(config);
-    const quotaScope = this.quota && quotaScopeOf(config, catalog, slot.quotaSession(config), this.quota.bucketedTargets());
-    const quota = this.quota?.getScope(quotaScope);
-    const fallbackStatus = fallback && this.fallback?.status(config, slot, fallback);
+    const projection = this.quota && await scopedQuota(this.quota, config, catalog, slot.quotaSession(config));
+    const { scope: quotaScope, snapshot: quota, buckets: quotaBuckets } = projection ?? {};
+    const fallbackStatus = fallback && await this.fallback?.status(config, slot, fallback);
     return { config: { ...config, dispatchOnly: resolveSecretaryDispatchOnly(config),
       patrolIntervalMinutes: config.patrolIntervalMinutes ?? 0, approvalMode, autonomousGroupControl, permissions },
       isChief, approvalMode, autonomousGroupControl, permissions, pendingSetup: secretaryPendingSetup(config, catalog),
       session, soul, memory, chat, hasMore, oldestSeq: chat[0]?.seq ?? null, approvals, pendingApprovals: pendingApprovalCount(approvals),
       ...(nativeCommands && { nativeCommands }), ...(tuiHistory && { tuiHistory }),
       managedGroupIds, coManagedGroupIds, fromMarket: Boolean(config[MARKET_MARKER] || adopted.secretary.has(id)), ...profileLabels(config, tags), nodeId: 'local' as const,
-      ...(liveTurn ? { liveTurn } : {}), ...(quotaScope && { quotaScope }), ...(quota && { quota }), ...(fallbackStatus && { fallbackStatus }) };
+      ...(liveTurn ? { liveTurn } : {}), ...(quotaScope && { quotaScope }), ...(quota && { quota }),
+      ...(quotaBuckets && { quotaBuckets }), ...(fallbackStatus && { fallbackStatus }) };
   }
 
   async getPage(id: string, limit = 80, before = Infinity) {
@@ -307,16 +310,30 @@ export class Secretary {
   async notifyQuotaAlert(snapshot: UnifiedQuotaSnapshot, { level, windowKey, resetsAt, clearedAtMs = 0 }: QuotaAlertMeta): Promise<boolean> {
     if (this.disposed) return false;
     const sampledSlots = new Map(this.slots);
-    const { scope, scopeId, bucket } = snapshot;
+    const { scope, scopeId, bucket: scopeBucket } = snapshot;
+    const primary = snapshot.windows?.find(window => window.key === windowKey);
+    const windowBucket = primary?.bucket;
+    const bucket = windowBucket || scopeBucket;
+    const windowLabel = isQuotaWindowShortLabel(primary?.label) ? primary.label
+      : windowKey === '3p-5h' ? '第三方 5h' : windowKey === '3p-weekly' ? '第三方 7d' : undefined;
     const members = this.chat.delivery.members, versions = members.captureVersions();
     const [{ projects }, catalog, { items, chiefSecretaryId }, adapters] = await Promise.all([
       this.store.listGroupRows(), readCatalog(this.store.home, ['identity', 'harness', 'gateway']), this.registry.readRegistry(),
       scope === 'harness' ? members.adapters().catch(() => undefined) : undefined,
     ]);
     if (!chiefSecretaryId || this.disposed) return false;
-    const bucketedTargets = adapters ? bucketedTargetsFromAdapters(adapters) : this.quota?.bucketedTargets();
+    const quota = this.quota;
+    const bucketedTargets = adapters ? bucketedTargetsFromAdapters(adapters) : quota?.bucketedTargets();
     const liveSessions = await members.listSessions();
-    const matches = (route?: QuotaScopeRef) => route?.scope === scope && route.id === scopeId && route.bucket === bucket;
+    const matchesFor = async (ref: { identity?: string; harness?: string }, session?: Parameters<typeof scopedQuota>[3]) => {
+      const projected = quota && await scopedQuota(quota, ref, catalog, session, bucketedTargets);
+      const route = projected ? projected.scope : quotaScopeOf(ref, catalog, session, bucketedTargets);
+      if (route?.scope !== scope || route.id !== scopeId) return false;
+      if (scopeBucket && route.bucket !== scopeBucket) return false;
+      if (!windowBucket || scope === 'gateway') return true;
+      const buckets = projected?.buckets;
+      return !buckets || buckets.includes(windowBucket);
+    };
     const affectedNames = new Set<string>(), owners = new Set<string | undefined>();
     let urgent = level === 'exhausted';
     for (const project of projects) {
@@ -325,8 +342,8 @@ export class Secretary {
       const activeMembers = enabledMembers(group);
       const states = await members.liveStatuses(project, activeMembers, liveSessions, versions);
       const owner = items.find(item => item.id === group.secretaryId)?.id;
-      const matching = activeMembers.filter((member, index) =>
-        matches(quotaScopeOf(memberRef(member), catalog, states[index].session, bucketedTargets)));
+      const matched = await Promise.all(activeMembers.map((member, index) => matchesFor(memberRef(member), states[index].session)));
+      const matching = activeMembers.filter((_, index) => matched[index]);
       if (!urgent && matching.length && (group.lifecycle ?? 'active') === 'active') {
         const { events, cursors } = await this.store.snapshot(project.workspaceId);
         urgent = matching.some(member => states.some(row => row.memberId === member.id && row.status.state === 'running') ||
@@ -337,8 +354,11 @@ export class Secretary {
         affectedNames.add(memberDisplayName(member));
       }
     }
-    const affectedSecretaries = items.filter(item => matches(quotaScopeOf(item, catalog,
-      this.slots.get(item.id)?.quotaSession(item) ?? { quotaScope: item.sessionQuotaScope }, bucketedTargets)));
+    const secretaryMatches = await Promise.all(items.map(item => {
+      const session = this.slots.get(item.id)?.quotaSession(item) ?? { quotaScope: item.sessionQuotaScope };
+      return matchesFor(item, session);
+    }));
+    const affectedSecretaries = items.filter((_, index) => secretaryMatches[index]);
     if (!urgent) {
       const states = await Promise.all(affectedSecretaries.map(item => this.slots.get(item.id)?.sessionInfo()));
       urgent = states.some(state => state?.busy || state?.state === 'running');
@@ -352,16 +372,16 @@ export class Secretary {
     ).catch(() => undefined))?.accounts.find(item => item.id === scopeId) : undefined;
     const scopeName = account?.label?.trim() || account?.accountLabel?.trim()
       || catalog.resources.find(resource => resource.kind === scope && resource.id === scopeId)?.name || scopeId;
-    const primary = snapshot.windows?.find(window => window.key === windowKey);
     const quotaAlert: SecretaryQuotaAlert = { scope, scopeId, ...(bucket && { bucket }), scopeName, level, windowKey, resetsAt,
+      ...(isQuotaWindowShortLabel(windowLabel) && { windowLabel }),
       usedPercent: primary?.usedPercent, remaining: primary?.remaining ?? snapshot.remaining,
       limit: primary?.limit ?? snapshot.limit, unit: primary?.unit ?? snapshot.unit, affectedNames: [...affectedNames] };
     const scopeLabel = { gateway: '网关', account: '托管账号', harness: '本机 Harness' }[scope];
-    const family = scope === 'harness' && bucket ? `的 ${quotaBucketLabel(bucket)} 模型额度` : '';
+    const family = scope === 'harness' && scopeBucket ? `的 ${quotaBucketLabel(scopeBucket)} 模型额度` : '';
     const paid = level === 'low' && (primary?.usedPercent ?? 0) >= 100
-      && (snapshot.message === '订阅窗口已满，当前消耗付费积分' || (snapshot.remaining ?? 0) > 0);
+      && (snapshot.paidCreditsFallback === true || snapshot.message === '订阅窗口已满，当前消耗付费积分' || (snapshot.remaining ?? 0) > 0);
     const status = level === 'exhausted' ? '已耗尽' : quotaAlert.usedPercent === undefined ? '余额偏低' : '';
-    const usage = quotaAlert.usedPercent !== undefined ? `${windowKey} 已用 ${Math.round(quotaAlert.usedPercent)}%${paid ? '（使用付费积分）' : ''}` :
+    const usage = quotaAlert.usedPercent !== undefined ? `${windowLabel ?? windowKey} 已用 ${Math.round(quotaAlert.usedPercent)}%${paid ? '（使用付费积分）' : ''}` :
       quotaAlert.remaining !== undefined ? `剩余 ${quotaAlert.remaining}${quotaAlert.unit ? ' ' + quotaAlert.unit : ''}` : undefined;
     const details = [status && usage, resetsAt && `预计于 ${resetsAt} 重置`,
       affectedNames.size > 0 && `受影响成员或身份包括 ${[...affectedNames].join('、')}`,
@@ -960,13 +980,13 @@ export class Secretary {
         const blocked = progress?.steps.filter(step => step.status === 'blocked').map(step => step.title) ?? [];
         const queued = [...queuedByMember.values()].reduce((sum, count) => sum + count, 0);
         const running = states.filter(row => row.status.state === 'running').length;
-        const quotaWarnings = catalog && this.quota ? states.flatMap(({ memberId, session, status }) => {
+        const quotaWarnings = catalog && this.quota ? (await Promise.all(states.map(async ({ memberId, session, status }) => {
           const member = project.group.members.find(item => item.id === memberId);
           if (!member || member.disabled) return [];
-          const snapshot = this.quota?.getScope(quotaScopeOf(memberRef(member), catalog, session, this.quota.bucketedTargets()));
+          const snapshot = (await scopedQuota(this.quota!, memberRef(member), catalog, session, this.quota!.bucketedTargets())).snapshot;
           const warning = quotaWarning(snapshot, status.state === 'running' || (queuedByMember.get(memberId) ?? 0) > 0, this.now());
           return warning ? [{ memberId, ...warning }] : [];
-        }) : [];
+        }))).flat() : [];
         const hasIssue = Boolean(error || problems.length || failedDeliveries.length || blocked.length || progress?.status === 'blocked'
           || idleAlerts.length || quotaWarnings.length);
         const st = progress?.status ?? 'active';

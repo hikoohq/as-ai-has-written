@@ -36,6 +36,7 @@ import {
   toIdentityOptions,
   toInteractiveIdentityOptions,
   type IdentityOptionSource,
+  type QuotaPoolAccountSummary,
   type QuotaSnapshotMap,
 } from "./identity-options.js";
 
@@ -82,6 +83,7 @@ export type {
   RichIdentityOption,
   IdentitySelectProps,
   IdentityOptionSource,
+  QuotaPoolAccountSummary,
   QuotaSnapshotMap,
   WorkspaceOption,
   WorkspaceQuickCreateInput,
@@ -97,6 +99,7 @@ export type ScanHarnessTrustedHandler = (
 
 export interface WrittenIdentityContextValue {
   quotaMap: QuotaSnapshotMap;
+  quotaAccounts?: readonly QuotaPoolAccountSummary[];
   adapterCapabilities?: AdapterCapabilitiesMap;
   identities?: readonly IdentityOption[];
   openQuickDerive: (onPicked: (created: DerivedIdentityResult) => void) => void;
@@ -105,6 +108,7 @@ export interface WrittenIdentityContextValue {
 }
 export const WrittenIdentityContext = createContext<WrittenIdentityContextValue>({
   quotaMap: new Map(),
+  quotaAccounts: [],
   identities: [],
   openQuickDerive: () => {},
   openScanHarness: () => {},

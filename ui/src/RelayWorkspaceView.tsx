@@ -408,15 +408,23 @@ export function RelayWorkspaceView({
   }, []);
   const handleCloseRightPreview = useCallback(() => setRightPreview(null), []);
 
-  const { quotaMap, adapterCapabilities: ctxAdapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
+  const { quotaMap, quotaAccounts, adapterCapabilities: ctxAdapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
   const effectiveAdapterCapabilities = adapterCapabilities ?? ctxAdapterCapabilities;
   const persistedIdentityKey = useMemo(
     () => encodeSecretaryIdentityKey(detail?.meta.currentIdentityRef),
     [detail?.meta.currentIdentityRef],
   );
   const { options: richIdentityOptions } = useMemo(
-    () => toInteractiveIdentityOptions(identities, quotaMap, effectiveAdapterCapabilities, persistedIdentityKey),
-    [identities, quotaMap, effectiveAdapterCapabilities, persistedIdentityKey],
+    () =>
+      toInteractiveIdentityOptions(
+        identities,
+        quotaMap,
+        effectiveAdapterCapabilities,
+        persistedIdentityKey,
+        undefined,
+        quotaAccounts,
+      ),
+    [identities, quotaMap, quotaAccounts, effectiveAdapterCapabilities, persistedIdentityKey],
   );
 
   const identityByKey = useMemo(

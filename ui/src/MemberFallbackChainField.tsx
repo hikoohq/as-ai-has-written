@@ -40,7 +40,7 @@ export function MemberFallbackChainField({
   onChange,
 }: MemberFallbackChainFieldProps) {
   useUiLocale();
-  const { quotaMap, adapterCapabilities } = useWrittenIdentityContext();
+  const { quotaMap, quotaAccounts, adapterCapabilities } = useWrittenIdentityContext();
 
   const primaryIdentityId = resolvePrimaryIdentityId({ identityRef, fallbackOrigin });
 
@@ -66,8 +66,8 @@ export function MemberFallbackChainField({
       if (interactiveOnly && isDispatchOnlyIdentity(item, adapterCapabilities)) return false;
       return true;
     });
-    return toIdentityOptions(eligible, quotaMap, (item) => item.ref?.identity ?? "");
-  }, [identities, primaryIdentityId, selectedSet, quotaMap, interactiveOnly, adapterCapabilities]);
+    return toIdentityOptions(eligible, quotaMap, (item) => item.ref?.identity ?? "", quotaAccounts);
+  }, [identities, primaryIdentityId, selectedSet, quotaMap, quotaAccounts, interactiveOnly, adapterCapabilities]);
 
   const atLimit = fallbackIdentities.length >= MAX_FALLBACK_IDENTITIES;
 

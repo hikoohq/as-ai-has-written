@@ -16,7 +16,7 @@ import { safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
 import type { FallbackRun } from './fallback.js';
 import { isOnline, mergeSessionMetrics, stripSessionSpeed, type Members, type SessionSummary } from './members.js';
-import { bucketedTargetsFromAdapters, liveQuotaScope, quotaScopeForRoute } from './quota.js';
+import { bucketedTargetsFromAdapters, liveQuotaScope, quotaScopeForRoute, scopedExhausted } from './quota.js';
 import { chatBody, composePromptWithQuotes, type MessageQuote } from './quotes.js';
 import { INTERACTIVE_ASK_USER_RULE, memberDisplayName, SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE,
   type GroupReplyVia, type Message } from './rules.js';
@@ -924,7 +924,7 @@ export class SecretarySlot {
           if (!previous && live?.state === 'idle' && config.sessionRecordId)
             previous = await this.open(epoch, { adoptOnly: true }).catch(error => { this.log(error); return undefined; });
           const quotaScope = config.sessionQuotaScope;
-          const temporary = !previous && quotaScope && !this.chat.delivery.quota?.isScopeExhausted(quotaScope)
+          const temporary = !previous && quotaScope && !await this.handoffQuotaExhausted(config)
             ? await this.resume(config, config.identityFingerprint ?? '').catch(error => { this.log(error); return undefined; })
             : undefined;
           if (temporary) previous = await this.activeSession(temporary, config.identityFingerprint!, this.cwd(config), quotaScope);
@@ -1033,19 +1033,26 @@ export class SecretarySlot {
       .catch(error => { this.log(error); return { chat: [], groupReplies: [] }; });
   }
 
+  private async handoffQuotaExhausted(config: SecretaryConfig, previous?: Active) {
+    const quota = this.chat.delivery.quota;
+    if (!quota) return false;
+    const catalog = await readCatalog(this.store.home, ['identity', 'harness']);
+    return scopedExhausted(quota, config, catalog, this.quotaSession(config, previous));
+  }
+
   private async replaceSession(epoch: number, config: SecretaryConfig, previous: Active | undefined, throughSeq: number,
     { focus, temporary, automaticBytes, fallback: transition, transcript }: { focus?: string; temporary?: boolean; automaticBytes?: number;
       fallback?: FallbackTransition; transcript?: Awaited<ReturnType<SecretarySlot['readHandoffChat']>> } = {}) {
     const archiveAfterSeq = config.chatAfterSeq ?? config.previousSessions?.at(-1)?.throughSeq ?? 0;
     const readAfterSeq = config.sessionRecordId ? archiveAfterSeq : continuityStartSeq(config);
     const { chat, groupReplies } = transcript ?? await this.readHandoffChat(config, throughSeq, readAfterSeq);
-    if (!this.current(epoch)) throw failedPrecondition(sessionChangedMessage);
     const recent = chat.length ? chat : groupReplies;
     const fallback = async () => recent.length ? ['## 交接状态', '自动摘要不可用。以下为最近私聊记录。', ...recent].join('\n')
       : '## 交接状态\n- 自动摘要和近期对话均不可用。\n\n## 下一步\n- 等待用户提供当前任务和未完成事项。';
-    const quota = this.chat.delivery.quota;
+    const skipModel = previous && await this.handoffQuotaExhausted(config, previous);
+    if (!this.current(epoch)) throw failedPrecondition(sessionChangedMessage);
     const summary = previous ? await privateHandoffSummary(this.members, previous.id, focus, {
-      skipModel: quota?.isScopeExhausted(liveQuotaScope(this.quotaSession(config, previous), quota.bucketedTargets())), fallback,
+      skipModel, fallback,
       cancellations: this.cancelHandoffs,
       summaryFormat: '按「未闭环事项」「已确认结论」「关键约束」三段列出。',
     }) : await fallback();

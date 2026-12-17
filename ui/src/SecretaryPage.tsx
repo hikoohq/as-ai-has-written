@@ -662,10 +662,10 @@ export function SecretaryPage({
     });
   };
 
-  const { quotaMap, adapterCapabilities, openScanHarness } = useWrittenIdentityContext();
+  const { quotaMap, quotaAccounts, adapterCapabilities, openScanHarness } = useWrittenIdentityContext();
   const { options: richIdentityOptions } = useMemo(
-    () => toInteractiveIdentityOptions(standardIdentities, quotaMap, adapterCapabilities),
-    [standardIdentities, quotaMap, adapterCapabilities],
+    () => toInteractiveIdentityOptions(standardIdentities, quotaMap, adapterCapabilities, undefined, undefined, quotaAccounts),
+    [standardIdentities, quotaMap, quotaAccounts, adapterCapabilities],
   );
 
   const { filterFields, userTagSuggestions } = useMemo(() => {

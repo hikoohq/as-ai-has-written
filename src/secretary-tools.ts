@@ -11,7 +11,7 @@ import { safeFailureReason } from './delivery-errors.js';
 import type { IdleWatcher } from './idle-watch.js';
 import { clearProgress, previewProgressUpdate, readProgress, updateProgress, type ProgressDocument } from './progress.js';
 import { memberDisplayName, memberRef, messageMemberIds, pendingBatch, SECRETARY_ID, type Message } from './rules.js';
-import { quotaScopeOf, quotaWarning } from './quota.js';
+import { quotaWarning, scopedQuota } from './quota.js';
 import {
   actionParams, allowsBackgroundAction, assertActionWorkspace, assertIdleScope, assertManagedGroup, executeSecretaryAction, governedActionDraft,
   listSecretaryActions, needsActionApproval, redactSecretaryAction, requireCreateGroupWorkspaceAccess, requireForegroundAction,
@@ -91,15 +91,15 @@ async function groupContext(deps: SecretaryToolsDeps, workspaceId: string, limit
     return copies;
   }) : [];
   return {
-    workspaceId, group, members: statuses.map(({ memberId, status, session }) => {
+    workspaceId, group, members: (await Promise.all(statuses.map(async ({ memberId, status, session }) => {
       const member = group.members.find(m => m.id === memberId);
       const queued = pendingBatch(events, memberId, cursors[memberId] ?? 0).pending.length;
-      const scope = catalog && member && !member.disabled
-        ? quotaScopeOf(memberRef(member), catalog, session, delivery.quota?.bucketedTargets()) : undefined;
-      const warning = quotaWarning(delivery.quota?.getScope(scope), status.state === 'running' || queued > 0);
+      const snapshot = catalog && member && !member.disabled && delivery.quota
+        ? (await scopedQuota(delivery.quota, memberRef(member), catalog, session)).snapshot : undefined;
+      const warning = quotaWarning(snapshot, status.state === 'running' || queued > 0);
       return { memberId, state: status.state, disabled: member?.disabled === true, queued,
         ...(status.reason && { reason: status.reason }), ...(warning && { quota: warning }) };
-    }),
+    }))),
     progress: progress.progress, docs, messages: events.filter(event => event.type === 'message').slice(-limit),
     idleAlert: alerts[0], unreadCc,
   };

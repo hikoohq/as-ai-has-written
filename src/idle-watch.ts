@@ -8,7 +8,7 @@ import { deliveryKey, type ChatEventLog, type IndexedEvent, type ReadChatEvent }
 import { DeliveryQueue } from './delivery.js';
 import { isOnline } from './members.js';
 import { readProgress, type ProgressDocument } from './progress.js';
-import { quotaScopeOf } from './quota.js';
+import { scopedExhausted, scopedQuota } from './quota.js';
 import { decideFallback } from './fallback.js';
 import { IDLE_REMINDER_CANCELLED, IDLE_WATCH_LEAD, idleWatchNotice, isIdleReminderCancelled, memberDisplayName, memberRef, type Message } from './rules.js';
 import { GroupStore, enabledMembers, groupDocument, id, idleSettings, patrolSettings, text, type EventInput, type Project, type ProjectGroupMember } from './store.js';
@@ -610,7 +610,7 @@ export class IdleWatcher {
         if (!current.snapshot.group.fallback && !member.fallbackIdentities?.length && !member.fallbackOrigin) continue;
         const decision = decideFallback({
           nowMs: Date.now(), groupFallback: current.snapshot.group.fallback, member,
-          currentQuota: quota.getScope(quotaScopeOf(memberRef(member), catalog, byId.get(member.id)?.session, bucketedTargets)),
+          currentQuota: (await scopedQuota(quota, memberRef(member), catalog, byId.get(member.id)?.session, bucketedTargets)).snapshot,
           resolveCandidate: () => ({ exists: false }),
         });
         if (decision?.decision === 'wait' || member.fallbackRun?.stopped) waitingForQuota.add(member.id);
@@ -624,9 +624,9 @@ export class IdleWatcher {
       const { activeMembers } = current;
       if (activeMembers.some(member => !byId.has(member.id))) return action;
       const activeIds = new Set(activeMembers.map(member => member.id));
-      const quotaExhaustedIds = new Set(catalog ? activeMembers
-        .filter(member => quota?.isScopeExhausted(quotaScopeOf(memberRef(member), catalog, byId.get(member.id)?.session, bucketedTargets)))
-        .map(member => member.id) : []);
+      const exhaustedList = catalog ? await Promise.all(activeMembers.map(member =>
+        quota ? scopedExhausted(quota, memberRef(member), catalog, byId.get(member.id)?.session, bucketedTargets) : false)) : [];
+      const quotaExhaustedIds = new Set(activeMembers.filter((_, index) => exhaustedList[index]).map(member => member.id));
 
       const stopped = new Set<string>();
       for (const { id } of activeMembers) {

@@ -484,15 +484,21 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   font-variant-numeric: tabular-nums;
 }
 
 .written-telemetry-quota-label {
   color: var(--sp-ink-2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .written-telemetry-quota-val {
+  flex: none;
   font-weight: 600;
   color: var(--sp-tone-ok);
 }

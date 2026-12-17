@@ -82,7 +82,7 @@ export function RelayCreateDrawer({
   const [unarchivedWorkspaceIds, setUnarchivedWorkspaceIds] = useState<string[]>([]);
 
   const wasOpenRef = useRef(false);
-  const { quotaMap, adapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
+  const { quotaMap, quotaAccounts, adapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
   const handleScanHarness = makeInteractiveScanHandler(
     openScanHarness,
     (key) => {
@@ -116,8 +116,8 @@ export function RelayCreateDrawer({
   );
 
   const { options: richIdentityOptions } = useMemo(
-    () => toInteractiveIdentityOptions(identities, quotaMap, adapterCapabilities),
-    [identities, quotaMap, adapterCapabilities],
+    () => toInteractiveIdentityOptions(identities, quotaMap, adapterCapabilities, undefined, undefined, quotaAccounts),
+    [identities, quotaMap, quotaAccounts, adapterCapabilities],
   );
 
   useEffect(() => {

@@ -81,7 +81,13 @@ const MemberCompactRow = memo(function MemberCompactRow({
   const fallbackOrigin = fallbackOriginDisplayLabel(fallback);
   const restoreGuard = getFallbackActionGuard({ groupActive, memberBusy: isWorking });
 
-  const stateText = inTui ? "TUI 接管" : isWorking ? "工作中" : state === "idle" ? "空闲" : statusLabel(state);
+  const stateText = inTui
+    ? t("written.members.stateTui", "TUI 接管")
+    : isWorking
+      ? t("written.members.stateWorking", "工作中")
+      : state === "idle"
+        ? t("written.members.stateIdle", "空闲")
+        : statusLabel(state);
   const toggleTip = isOnline ? `停止 ${displayName}（省额度）` : `启动 ${displayName}`;
   const contextTip = `查看「${displayName}」上下文并单独交流`;
 
@@ -96,8 +102,8 @@ const MemberCompactRow = memo(function MemberCompactRow({
         <AvatarBadge src={avatarSrc} name={displayName} size="s" tone={memberAvatarTone(member.id, isLead)} />
         <span className="written-mcompact-text">
           <span className="written-mcompact-top">
-            <span className="written-mcompact-name">{displayName}</span>
-            {isLead && <span className="written-mcompact-lead">负责</span>}
+            <span className="written-mcompact-name" title={displayName}>{displayName}</span>
+            {isLead && <span className="written-mcompact-lead">{t("written.members.leadBadge", "负责")}</span>}
             {fallback?.active && (
               <span
                 className={`written-mcompact-fallback-pill${fallback.originRecovered ? " is-recovered" : ""}`}
@@ -113,7 +119,7 @@ const MemberCompactRow = memo(function MemberCompactRow({
             {inTui && (
               <span className="written-tui-pill" title="当前由原生 TUI 人工接管，退出后自动恢复后台托管">
                 <span className="written-tui-dot" aria-hidden="true" />
-                TUI 接管中
+                {t("written.members.tuiBadge", "TUI 接管中")}
               </span>
             )}
             {live?.quota && (live.quota.state === "low" || live.quota.state === "exhausted") && (
@@ -254,12 +260,12 @@ export function MembersPane({
         <PaperSegmented<MembersViewMode>
           size="small"
           overflow="wrap"
-          ariaLabel="成员视图切换"
+          ariaLabel={t("written.members.viewAria", "成员视图切换")}
           value={viewMode}
           onChange={switchViewMode}
           options={[
-            { value: "list", label: "列表" },
-            { value: "org", label: "架构" },
+            { value: "list", label: t("written.members.viewList", "列表") },
+            { value: "org", label: t("written.members.viewOrg", "架构") },
           ]}
         />
         <div className="written-mcompact-links">
@@ -268,7 +274,7 @@ export function MembersPane({
               type="button"
               className="written-mcompact-link"
               disabled={refreshingQuota}
-              title="刷新组内成员额度"
+              title={t("written.members.refreshQuotaTip", "刷新组内成员额度")}
               onClick={() => {
                 if (refreshingQuota) return;
                 const targetWs = workspaceId;
@@ -278,24 +284,24 @@ export function MembersPane({
                 );
               }}
             >
-              <span>{refreshingQuota ? "刷新中…" : "刷额度"}</span>
+              <span>{refreshingQuota ? t("written.members.refreshingQuota", "刷新中…") : t("written.members.refreshQuota", "刷额度")}</span>
             </button>
           )}
           <button
             type="button"
             className="written-mcompact-link"
-            title="前往「项目组」配置成员、工具与规矩"
+            title={t("written.members.openConfigTip", "前往「项目组」配置成员、工具与规矩")}
             onClick={() => onOpenGroupConfig(workspaceId)}
           >
-            <span>配置 ↗</span>
+            <span>{t("written.members.openConfig", "配置 ↗")}</span>
           </button>
           <button
             type="button"
             className="written-mcompact-link"
-            title="前往「友AI之馆」查看仓库与工作区"
+            title={t("written.members.openWorkspaceTip", "前往「友AI之馆」查看仓库与工作区")}
             onClick={() => onOpenWorkspace(workspaceId)}
           >
-            <span>工作区 ↗</span>
+            <span>{t("written.members.openWorkspace", "工作区 ↗")}</span>
           </button>
         </div>
       </div>
@@ -314,7 +320,11 @@ export function MembersPane({
       ) : (
       <div className="written-members-body written-mcompact-body paper-scroll-body">
         <div className="woc-list-summary">
-          在岗 {enabledMembers.length} · 工作中 {workingCount} · 在线 {onlineCount}
+          {t("written.members.summaryCounts", "在岗 {enabled} · 工作中 {working} · 在线 {online}", {
+            enabled: enabledMembers.length,
+            working: workingCount,
+            online: onlineCount,
+          })}
         </div>
         {onOpenGroupUsage && (
           <button

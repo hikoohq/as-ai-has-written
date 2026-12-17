@@ -191,6 +191,7 @@ export interface SecretaryQuotaAlert {
   scopeName?: string;
   level: QuotaAlertLevel;
   windowKey: string;
+  windowLabel?: string;
   usedPercent?: number;
   remaining?: number;
   limit?: number;

@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
-  classifyQuotaState, CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, isValidQuotaBucket, isValidHikooId,
-  normalizeModelFamilyBucket, primaryQuotaWindowKey, quotaScopeKey,
-  type GatewayQuotaSnapshot, type HarnessAccountsChangedEvent, type HarnessCapabilities, type PluginHostBridge, type QuotaAlertLevel, type QuotaChangedEvent,
+  classifyQuotaState, CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, isRuntimeQuotaCooldown, isValidQuotaBucket, isValidHikooId,
+  normalizeModelFamilyBucket, normalizeQuotaBuckets, primaryQuotaWindowKey, projectQuotaForBuckets, projectQuotaSnapshot, quotaScopeKey, resolveHarnessAccountPool,
+  type GatewayQuotaSnapshot, type HarnessAccountsChangedEvent, type HarnessAccountsListResult, type HarnessCapabilities, type HarnessModelQuotaResolution, type PluginHostBridge, type QuotaAlertLevel, type QuotaChangedEvent,
   type QuotaGetResult, type QuotaListResult, type QuotaScopeRef, type QuotaState, type QuotaWindow, type UnifiedQuotaSnapshot,
 } from '@hikoo-core/ai-law-contracts';
 import { resolveIdentity, resolveSessionRoute, type Catalog, type GroupMember, type SessionRoute } from '@hikoo-core/ai-scroll-spec';
@@ -35,14 +35,16 @@ export function quotaWarning(snapshot: UnifiedQuotaSnapshot | undefined, active:
   const primary = windows?.find(window => window.key === primaryKey);
   const windowPercent = primary && remainingPercent(primary);
   const balancePercent = remainingPercent(snapshot);
-  const useBalance = balancePercent !== undefined && (windowPercent === undefined || balancePercent < windowPercent);
+  const useBalance = !primary?.status && balancePercent !== undefined && (windowPercent === undefined || balancePercent < windowPercent);
   const percent = useBalance ? balancePercent : windowPercent;
-  const resetsAt = (useBalance ? undefined : primary?.resetsAt) ?? snapshot.resetsAt;
+  const window = useBalance ? undefined : primary;
+  const bucket = window?.bucket || snapshot.bucket;
+  const resetsAt = window && !isRuntimeQuotaCooldown(snapshot) ? window.resetsAt : snapshot.resetsAt;
   const exhausted = snapshot.state === 'exhausted' && (!resetsAt || Date.parse(resetsAt) > now);
-  if (!exhausted && (percent === undefined ? snapshot.state !== 'low' : percent > 20)) return;
+  if (!exhausted && window?.status !== 'low' && (percent === undefined ? snapshot.state !== 'low' : percent > 20)) return;
   return {
     state: exhausted ? 'exhausted' as const : 'low' as const,
-    ...(snapshot.bucket && { bucket: snapshot.bucket }),
+    ...(bucket && { bucket }),
     priority: exhausted || (active && percent !== undefined && percent <= 10) ? 'high' as const : 'summary' as const,
     windowKey: useBalance ? 'balance' : primaryKey,
     ...(percent !== undefined && { remainingPercent: percent }),
@@ -69,7 +71,9 @@ export function bucketedTargetsFromAdapters(adapters: readonly QuotaAdapter[]): 
 }
 
 const bucketLabels = new Map([
-  ['gemini', 'Gemini'], ['claude', 'Claude'], ['openai', 'OpenAI'], ['deepseek', 'DeepSeek'], ['other', '其他'],
+  ['gemini', 'Gemini'], ['gemini-argon', 'Gemini Argon'], ['claude', 'Claude'], ['3p', '第三方'],
+  ['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku'], ['spark', 'Spark'], ['codex', 'Codex'],
+  ['openai', 'OpenAI'], ['deepseek', 'DeepSeek'], ['other', '其他'],
 ]);
 export function quotaBucketLabel(bucket: string) { return bucketLabels.get(bucket) ?? bucket; }
 
@@ -77,12 +81,59 @@ type SessionQuota = {
   quotaScope?: QuotaScopeRef; gatewayId?: string; targetId?: string; servedModel?: string;
   status?: { metrics?: { model?: string } };
 };
+export type QuotaBucketsResolver = (targetId?: string, model?: string) =>
+  readonly string[] | undefined | Promise<readonly string[] | undefined>;
+
+function resolveQuotaIdentity(ref: { identity?: string; harness?: string } | undefined, catalog?: Catalog) {
+  const identityRef = ref?.identity ? { identity: ref.identity } : ref?.harness ? { harness: ref.harness } : undefined;
+  return identityRef && catalog && resolveIdentity(catalog.resources, identityRef, {}, true);
+}
+
+/** Resolves the declared quota buckets for a member/secretary identity's effective model. */
+export async function effectiveModelBuckets(ref: { identity?: string; harness?: string } | undefined,
+  catalog: Catalog | undefined, session: SessionQuota | undefined, resolve: QuotaBucketsResolver): Promise<readonly string[] | undefined> {
+  const liveModel = session?.servedModel?.trim() || session?.status?.metrics?.model?.trim();
+  if (liveModel && session?.targetId) return resolve(session.targetId, liveModel);
+  const resolved = resolveQuotaIdentity(ref, catalog);
+  const targetId = session?.targetId ?? resolved?.harness?.targetId;
+  return resolve(targetId, liveModel || resolved?.options.model);
+}
+
+async function resolveScopedBuckets(
+  quota: GatewayQuota, ref: { identity?: string; harness?: string }, catalog: Catalog,
+  session?: SessionQuota, bucketedTargets = quota.bucketedTargets(),
+): Promise<{ scope?: QuotaScopeRef; buckets?: readonly string[]; poolExhausted?: true; poolSnapshot?: UnifiedQuotaSnapshot }> {
+  const scope = quotaScopeOf(ref, catalog, session, bucketedTargets);
+  const resolved = scope ? undefined : resolveQuotaIdentity(ref, catalog);
+  if (!scope && resolved?.harness && resolved.identity?.accountPool) {
+    const { targetId } = resolved.harness;
+    const buckets = await quota.resolveModelBuckets(targetId, resolved.options.model);
+    return { buckets, ...await quota.resolvePoolScope(targetId, buckets) };
+  }
+  const buckets = scope && scope.scope !== 'gateway'
+    ? await effectiveModelBuckets(ref, catalog, session, (target, model) => quota.resolveModelBuckets(target, model)) : undefined;
+  return { scope, buckets };
+}
+
+/** Projects native and managed-account quota using the effective model. */
+export async function scopedQuota(quota: GatewayQuota, ref: { identity?: string; harness?: string },
+  catalog: Catalog, session?: SessionQuota, bucketedTargets = quota.bucketedTargets()) {
+  const { scope, buckets, poolSnapshot, poolExhausted } = await resolveScopedBuckets(quota, ref, catalog, session, bucketedTargets);
+  return { scope, buckets, poolExhausted, snapshot: poolSnapshot ?? quota.getScopeForBuckets(scope, buckets) };
+}
+
+export async function scopedExhausted(quota: GatewayQuota | undefined, ref: { identity?: string; harness?: string },
+  catalog: Catalog, session?: SessionQuota, bucketedTargets = quota?.bucketedTargets()): Promise<boolean> {
+  if (!quota) return false;
+  const { scope, buckets, poolExhausted } = await resolveScopedBuckets(quota, ref, catalog, session, bucketedTargets);
+  return poolExhausted === true || quota.isScopeExhaustedForBuckets(scope, buckets);
+}
 export function liveQuotaScope(session?: SessionQuota, bucketedTargets?: ReadonlySet<string>, configuredModel?: string): QuotaScopeRef | undefined {
   const scope = session?.quotaScope ?? (session?.gatewayId ? { scope: 'gateway', id: session.gatewayId } as const : undefined);
   if (scope?.scope !== 'harness') return scope;
   const { bucket: plannedBucket, ...shared } = scope;
   const bucket = session?.targetId && bucketedTargets?.has(session.targetId)
-    ? normalizeModelFamilyBucket(session.servedModel ?? session.status?.metrics?.model) ?? plannedBucket
+    ? normalizeModelFamilyBucket(session.servedModel?.trim() || session.status?.metrics?.model) ?? plannedBucket
       ?? normalizeModelFamilyBucket(configuredModel) : undefined;
   return bucket ? { ...shared, bucket } : shared;
 }
@@ -97,11 +148,10 @@ export function quotaScopeOf(ref: { identity?: string; harness?: string }, catal
   bucketedTargets?: ReadonlySet<string>): QuotaScopeRef | undefined {
   const live = session?.quotaScope ?? liveQuotaScope(session);
   if (live && live.scope !== 'harness') return live;
-  const identityRef = ref.identity ? { identity: ref.identity } : ref.harness ? { harness: ref.harness } : undefined;
-  const resolved = identityRef && resolveIdentity(catalog.resources, identityRef, {}, true);
+  const resolved = resolveQuotaIdentity(ref, catalog);
   const quotaScope = live ?? quotaScopeForRoute(resolveSessionRoute(resolved?.identity), resolved?.harness?.id ?? ref.harness);
   return liveQuotaScope({ ...session, quotaScope, targetId: session?.targetId ?? resolved?.harness?.targetId },
-    bucketedTargets, resolved?.identity?.model);
+    bucketedTargets, resolved?.options.model);
 }
 
 export function gatewayIdOf(member: GroupMember, catalog: Catalog, session?: SessionQuota): string | undefined {
@@ -124,6 +174,9 @@ const snapshotGroup = (snapshot: UnifiedQuotaSnapshot): SnapshotGroup => snapsho
 
 export class GatewayQuota {
   private readonly snapshots = new Map<string, UnifiedQuotaSnapshot>();
+  private readonly modelBuckets = new Map<string, readonly string[]>();
+  private readonly modelBucketFlights = new Map<string, Promise<readonly string[] | undefined>>();
+  private accountsRead?: Promise<HarnessAccountsListResult['accounts'] | undefined>;
   private readonly alertedCycles = new Set<QuotaAlertCycle & { expiresAt: number }>();
   private readonly clearedAt = new Map<string, number>();
   private readonly resetTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -167,10 +220,16 @@ export class GatewayQuota {
       }),
       events.onTopic(HARNESS_ACCOUNTS_CHANGED_EVENT, payload => {
         const event = payload as HarnessAccountsChangedEvent | undefined;
-        if (event?.action === 'removed' || event?.action === 'auth-changed') void this.syncCore();
+        this.accountsRead = undefined;
+        const refresh = event?.action === 'removed' || event?.action === 'auth-changed' ? this.syncCore() : Promise.resolve();
+        void refresh.then(() => {
+          if (this.disposed) return;
+          this.changed({ accountsChanged: true });
+          this.resumeDeliveries();
+        });
       }),
-      events.onTopic('throne.reconnected', () => { void this.syncAll(); }),
-      events.onTopic('throne.registry.changed', () => { void this.syncAll(); }),
+      events.onTopic('throne.reconnected', () => this.reload()),
+      events.onTopic('throne.registry.changed', () => this.reload()),
       events.onTopic('throne.plugin.updated', payload => { if (isGateway(payload)) void this.syncGateways(); }),
       events.onTopic('throne.plugin.started', payload => {
         if (!isGateway(payload)) return;
@@ -191,13 +250,92 @@ export class GatewayQuota {
   setChangeHandler(handler: () => void) { this.onChanged = handler; }
   bucketedTargets(): ReadonlySet<string> { return this.modelFamilyTargets; }
 
+  private reload() {
+    this.modelBuckets.clear();
+    this.modelBucketFlights.clear();
+    this.accountsRead = undefined;
+    void this.syncAll();
+  }
+
+  /** Cached lookup of the harness adapter's declared bucket IDs for a model via `hikoo.core`. */
+  resolveModelBuckets(targetId?: string, model?: string): Promise<readonly string[] | undefined> {
+    const target = targetId?.trim(), name = model?.trim();
+    if (this.disposed || !target || !name) return Promise.resolve(undefined);
+    const key = `${target}\0${name.toLowerCase()}`;
+    if (this.modelBuckets.has(key)) return Promise.resolve(this.modelBuckets.get(key));
+    const existing = this.modelBucketFlights.get(key);
+    if (existing) return existing;
+    const flight = this.host.callCapability<HarnessModelQuotaResolution>(
+      'hikoo.core', 'harnesses.resolveModelQuotaBuckets', { targetId: target, model: name }, { pluginId: 'vortex.core' },
+    ).then(result => {
+      const buckets = normalizeQuotaBuckets(result?.quotaBuckets);
+      if (buckets && this.modelBucketFlights.get(key) === flight) {
+        if (this.modelBuckets.size >= 512) this.modelBuckets.delete(this.modelBuckets.keys().next().value!);
+        this.modelBuckets.set(key, buckets);
+      }
+      return buckets;
+    }).catch(() => undefined).finally(() => {
+      if (this.modelBucketFlights.get(key) === flight) this.modelBucketFlights.delete(key);
+    });
+    this.modelBucketFlights.set(key, flight);
+    return flight;
+  }
+
+  private readAccounts() {
+    if (this.accountsRead) return this.accountsRead;
+    const read = this.host.callCapability<HarnessAccountsListResult>('hikoo.core', 'harnessAccounts.list', {}, { pluginId: 'vortex.core' })
+      .then(result => Array.isArray(result?.accounts) ? result.accounts : undefined).catch(() => undefined)
+      .then(accounts => {
+        if (!accounts && this.accountsRead === read) this.accountsRead = undefined;
+        return accounts;
+      });
+    return this.accountsRead = read;
+  }
+
+  async resolvePoolScope(targetId: string, buckets?: readonly string[]) {
+    const accounts = await this.readAccounts();
+    if (!accounts) return {};
+    const rows = accounts.filter(account => account.targetId === targetId).map(account => {
+      const scope: QuotaScopeRef = { scope: 'account', id: account.id };
+      const quota = this.getScope(scope) ?? account.quota;
+      return { ...account, quota };
+    });
+    const now = Date.now();
+    const { selectedAccountId, earliestResetAt, candidates } = resolveHarnessAccountPool(targetId, rows, now, buckets);
+    if (selectedAccountId) {
+      const scope: QuotaScopeRef = { scope: 'account', id: selectedAccountId };
+      const snapshot = rows.find(row => row.id === selectedAccountId)?.quota;
+      return { scope, ...(snapshot && { poolSnapshot: projectQuotaForBuckets(projectQuotaSnapshot(snapshot, now), buckets) }) };
+    }
+    const first = candidates.find(candidate => candidate.resetsAt === earliestResetAt) ?? candidates[0];
+    const poolSnapshot: UnifiedQuotaSnapshot | undefined = first && { scope: 'account', scopeId: first.accountId,
+      state: 'exhausted', source: 'adapter-query', checkedAt: new Date(now).toISOString(), ...(earliestResetAt && { resetsAt: earliestResetAt }) };
+    return { poolExhausted: true as const, poolSnapshot };
+  }
+
+  getScopeForBuckets(scope?: QuotaScopeRef, buckets?: readonly string[] | null): UnifiedQuotaSnapshot | undefined {
+    const snapshot = this.getScope(scope);
+    return snapshot && scope?.scope !== 'gateway' ? projectQuotaForBuckets(snapshot, buckets) : snapshot;
+  }
+
+  isScopeExhaustedForBuckets(scope?: QuotaScopeRef, buckets?: readonly string[] | null): boolean {
+    return buckets?.length ? isBlockingExhaustion(this.getScopeForBuckets(scope, buckets)) : this.isScopeExhausted(scope);
+  }
+
   private changed(payload: unknown) {
     this.events.emit('quota.changed', payload);
     this.onChanged?.();
   }
 
   getScope(scope?: QuotaScopeRef) {
-    const snapshot = scope && this.snapshots.get(scopeKey(scope)), now = Date.now();
+    if (!scope) return undefined;
+    const now = Date.now();
+    const exact = this.snapshots.get(scopeKey(scope));
+    const shared = scope.scope === 'harness' && scope.bucket ? this.snapshots.get(scopeKey({ scope: scope.scope, id: scope.id })) : undefined;
+    const snapshot = shared && (!exact || (isRuntimeQuotaCooldown(exact) && Date.parse(exact.resetsAt ?? '') <= now)) ? shared : exact;
+    if (snapshot?.source !== 'runtime-error' && snapshot?.windows?.some(window => window.bucket)) {
+      return projectQuotaSnapshot(snapshot, now);
+    }
     if (snapshot?.source !== 'runtime-error' || snapshot.state !== 'exhausted' || Date.parse(snapshot.resetsAt ?? '') > now) return snapshot;
     const { windows, resetsAt, message, remaining, ...rest } = snapshot;
     const active = windows?.filter(window => Date.parse(window.resetsAt ?? '') > now);
@@ -239,7 +377,9 @@ export class GatewayQuota {
       this.scheduleReset(key, scope, now);
       if (now >= targetMs) {
         this.changed({ scope: snapshot.scope, scopeId: snapshot.scopeId, ...(snapshot.bucket && { bucket: snapshot.bucket }) });
-        if (snapshot.source === 'runtime-error' && !this.isScopeExhausted(scope)) this.resumeDeliveries();
+        if (snapshot.windows?.some(window => window.bucket) || (snapshot.source === 'runtime-error' && !this.isScopeExhausted(scope))) {
+          this.resumeDeliveries();
+        }
         void (snapshot.scope === 'gateway' ? this.syncGateways() : this.syncCore());
       }
     }, delay);
@@ -248,7 +388,11 @@ export class GatewayQuota {
   }
 
   private setSnapshot(key: string, snapshot?: UnifiedQuotaSnapshot, readAt?: number) {
-    const recovered = (this.resetTimers.has(key) || isBlockingExhaustion(this.snapshots.get(key))) && !isBlockingExhaustion(snapshot);
+    const previous = this.snapshots.get(key);
+    const recovered = ((this.resetTimers.has(key) || isBlockingExhaustion(previous)) && !isBlockingExhaustion(snapshot))
+      || (previous && snapshot && previous.windows?.some(({ bucket }) => bucket
+        && isBlockingExhaustion(projectQuotaForBuckets(previous, [bucket]))
+        && !isBlockingExhaustion(projectQuotaForBuckets(snapshot, [bucket]))));
     const percents = snapshot ? [remainingPercent(snapshot), ...(snapshot.windows ?? []).map(remainingPercent)]
       .filter((value): value is number => value !== undefined) : [];
     if (!snapshot || (!snapshot.stale && !snapshot.errorKind && snapshot.state === 'ok' && percents.every(value => value > 30))) {
@@ -437,5 +581,8 @@ export class GatewayQuota {
     this.idVersions.clear();
     this.alertedCycles.clear();
     this.clearedAt.clear();
+    this.modelBuckets.clear();
+    this.modelBucketFlights.clear();
+    this.accountsRead = undefined;
   }
 }

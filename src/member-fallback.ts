@@ -109,7 +109,7 @@ export class MemberFallback {
         const session = state.session ?? (members.isChanging(workspaceId, memberId)
           ? await members.find(workspaceId, memberId, undefined, project.root) : undefined);
         sessionId = session?.id;
-        const status = memberFallbackStatus(group, member, catalog, adapterTargets, unavailable, this.quota, state.session, bucketedTargets);
+        const status = await memberFallbackStatus(group, member, catalog, adapterTargets, unavailable, this.quota, session, bucketedTargets);
         const name = memberDisplayName(member, resolveMemberIdentityName(member, catalog.resources));
         if (action === 'restore') {
           if (!status?.origin || !status.originRecovered)

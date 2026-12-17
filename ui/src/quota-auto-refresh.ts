@@ -1,4 +1,6 @@
 import {
+  projectQuotaForBuckets,
+  projectQuotaSnapshot,
   quotaScopeKey,
   type GatewayQuotaSnapshot,
   type QuotaScopeKind,
@@ -297,14 +299,25 @@ export function isIncomingQuotaNotOlder(
   return nextMs >= curMs;
 }
 
+export function projectIncomingQuotaForIdentity(
+  incoming: UnifiedQuotaSnapshot,
+  identity?: Pick<{ gateway?: string; quotaBuckets?: readonly string[] }, "gateway" | "quotaBuckets"> | null,
+  nowMs = Date.now(),
+): UnifiedQuotaSnapshot {
+  const timeProjected = projectQuotaSnapshot(incoming, nowMs);
+  const buckets = identity?.gateway?.trim() ? undefined : identity?.quotaBuckets;
+  return projectQuotaForBuckets(timeProjected, buckets);
+}
+
 export function shouldApplySecretaryQuotaUpdate(input: {
   prev: Pick<SecretaryStateResponse, "config" | "quota" | "quotaScope"> | null;
   targetSecId: string;
   expectedScopeKey: string;
   incoming: UnifiedQuotaSnapshot;
   identities: readonly StandardIdentityItem[];
+  nowMs?: number;
 }): boolean {
-  const { prev, targetSecId, expectedScopeKey, incoming, identities } = input;
+  const { prev, targetSecId, expectedScopeKey, incoming, identities, nowMs = Date.now() } = input;
   if (!prev || prev.config.id !== targetSecId) return false;
   const currentScopeKey = resolveCurrentSecretaryQuotaScopeKey(prev, identities);
   if (currentScopeKey !== expectedScopeKey) return false;
@@ -315,7 +328,13 @@ export function shouldApplySecretaryQuotaUpdate(input: {
   });
   if (incomingKey !== expectedScopeKey) return false;
   if (!isIncomingQuotaNotOlder(prev.quota?.checkedAt, incoming.checkedAt)) return false;
-  return prev.quota?.checkedAt !== incoming.checkedAt || prev.quota?.state !== incoming.state;
+  const matchedIdentity = resolveSecretaryIdentity(prev.config, identities);
+  const projected = projectIncomingQuotaForIdentity(incoming, matchedIdentity, nowMs);
+  return (
+    prev.quota?.checkedAt !== projected.checkedAt ||
+    prev.quota?.state !== projected.state ||
+    (prev.quota?.windows?.length ?? 0) !== (projected.windows?.length ?? 0)
+  );
 }
 
 export function selectRefreshedWorkspaceQuotaKeys(

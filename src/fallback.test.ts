@@ -1,11 +1,11 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { CORE_QUOTA_CHANGED_EVENT, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, readGroup, writeResource } from '@hikoo-core/ai-scroll-spec';
 import { decideFallback, memberFallbackStatus } from './fallback.js';
-import { bucketedTargetsFromAdapters, quotaScopeOf } from './quota.js';
+import { bucketedTargetsFromAdapters, quotaScopeOf, scopedQuota } from './quota.js';
 import { GroupTemplates, extractPortableGroupTemplate } from './templates.js';
-import { group, groupFixture, stamp, until } from '../testing/groups.js';
+import { capabilityStub, group, groupFixture, stamp, until } from '../testing/groups.js';
 
 const nowMs = Date.UTC(2026, 0, 1);
 const after = (hours: number) => new Date(nowMs + hours * 3_600_000).toISOString();
@@ -61,6 +61,64 @@ test('a capable native session uses the served model, stored bucket and identity
   assert.deepEqual(quotaScopeOf(ref, catalog, { quotaScope: claude, status: { metrics: { model: 'gpt-5' } },
     servedModel: 'deepseek-v4' }, split), { ...shared, bucket: 'deepseek' });
   assert.deepEqual(quotaScopeOf(ref, catalog, { quotaScope: claude, servedModel: 'claude-opus-5-5-high' }), shared);
+  const quota = f.delivery.quota!;
+  const emit = (bucket?: string, state: UnifiedQuotaSnapshot['state'] = 'exhausted') => f.emit(CORE_QUOTA_CHANGED_EVENT, {
+    scope: 'harness', scopeId: shared.id, bucket, snapshot: { scope: 'harness', scopeId: shared.id, bucket, state,
+      source: bucket ? 'runtime-error' : 'adapter-query', checkedAt: new Date().toISOString(), resetsAt: new Date(Date.now() + 60_000).toISOString() },
+  });
+  emit(undefined, 'ok');
+  emit('claude');
+  assert.equal(quota.getScope({ ...shared, bucket: 'gemini' })?.state, 'ok');
+  assert.equal(quota.getScope(claude)?.state, 'exhausted');
+  emit('gemini');
+  assert.equal(quota.getScope({ ...shared, bucket: 'gemini' })?.bucket, 'gemini');
+  assert.equal(quota.getScope(claude)?.bucket, 'claude');
+  assert.equal(quota.getScope(shared)?.state, 'ok');
+});
+
+test('pool quota selects the healthy model bucket, follows the live account and blocks exhausted backups', async t => {
+  const f = await groupFixture(t);
+  const quota = f.delivery.quota!, targetId = 'test-cli';
+  const model = 'claude-sonnet', ref = { identity: 'pool' };
+  await writeResource(f.home, 'harness', targetId, { id: targetId, targetId, entryPath: process.execPath });
+  await writeResource(f.home, 'identity', ref.identity, { harness: targetId, accountPool: true, model });
+  const catalog = await readCatalog(f.home);
+  const checkedAt = new Date().toISOString();
+  const reset = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
+  const snapshot = (scopeId: string, usedPercent: number, claudeHours: number): UnifiedQuotaSnapshot => ({
+    scope: 'account', scopeId, source: 'adapter-query', checkedAt, state: usedPercent === 100 ? 'exhausted' : 'ok', windows: [
+      { key: 'gemini-5h', bucket: 'gemini', usedPercent: 20, resetsAt: reset(1) },
+      { key: '3p-5h', bucket: '3p', usedPercent, resetsAt: reset(claudeHours) },
+    ],
+  });
+  const first = snapshot('first', 100, 12);
+  let next = snapshot('next', 25, 14);
+  let reads = 0;
+  const original = f.store.host.callCapability.bind(f.store.host);
+  t.mock.method(f.store.host, 'callCapability', capabilityStub((method, params, capability, pluginId) => {
+    if (method === 'harnesses.resolveModelQuotaBuckets') return { quotaBuckets: params.model === model ? ['3p'] : ['gemini'] };
+    if (method === 'harnessAccounts.list') {
+      reads++;
+      return { accounts: [next, first].map(row => ({ id: row.scopeId, targetId, label: row.scopeId, quota: row, priority: row.scopeId === 'first' ? 0 : 1 })) };
+    }
+    return original(capability, method, params, { pluginId });
+  }));
+  const get = () => scopedQuota(quota, ref, catalog);
+  const selected = await get();
+  assert.deepEqual([selected.scope, selected.snapshot?.windows], [{ scope: 'account', id: 'next' }, next.windows?.slice(1)]);
+  assert.equal((await get()).snapshot?.state, 'ok');
+  assert.equal(reads, 1);
+  f.emit(CORE_QUOTA_CHANGED_EVENT, { scope: 'account', scopeId: 'first', snapshot: first });
+  assert.equal((await scopedQuota(quota, ref, catalog, { quotaScope: { scope: 'account', id: 'first' } })).snapshot?.state, 'exhausted');
+
+  next = snapshot('next', 100, 14);
+  f.emit(HARNESS_ACCOUNTS_CHANGED_EVENT, { action: 'updated', accountId: 'next', targetId });
+  const blocked = await get();
+  assert.deepEqual([blocked.scope, blocked.snapshot?.state, blocked.snapshot?.resetsAt, reads], [undefined, 'exhausted', first.windows?.[1].resetsAt, 2]);
+  f.emit(CORE_QUOTA_CHANGED_EVENT, { scope: 'harness', scopeId: targetId, snapshot: { ...exhausted, checkedAt } });
+  const worker = { ...group.members[1], fallbackIdentities: [ref.identity] };
+  const result = await memberFallbackStatus(group, worker, catalog, new Set([targetId]), new Set(), quota);
+  assert.equal(result?.decision?.decision, 'none_available');
 });
 
 test('validates seat configuration and restores a portable template from the active bindings', async t => {
@@ -101,7 +159,7 @@ test('a saved pending group backup is skipped until the same identity is install
   }));
   f.emit(CORE_QUOTA_CHANGED_EVENT, { scope: 'harness', scopeId: 'test-cli', snapshot: { ...exhausted, checkedAt: new Date().toISOString() } });
   const recommendation = async () => {
-    const status = memberFallbackStatus(saved, saved.members[1], await readCatalog(f.home), new Set(['test-cli']), new Set(), f.delivery.quota!);
+    const status = await memberFallbackStatus(saved, saved.members[1], await readCatalog(f.home), new Set(['test-cli']), new Set(), f.delivery.quota!);
     return status?.decision?.decision === 'fallback' ? status.decision.recommendedFallback : undefined;
   };
   assert.equal(await recommendation(), 'available');

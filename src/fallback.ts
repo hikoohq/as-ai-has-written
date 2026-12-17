@@ -2,7 +2,7 @@ import { classifyQuotaState, type CoreIdentityRef, type IdentitiesListResult, ty
 import { resolveIdentity, type Catalog, type Selection } from '@hikoo-core/ai-scroll-spec';
 import { hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { fallbackConfigSchema, type GroupFallbackConfig } from './contract.js';
-import { isBlockingExhaustion, quotaBucketLabel, quotaScopeOf, type GatewayQuota } from './quota.js';
+import { isBlockingExhaustion, quotaBucketLabel, quotaWarning, scopedQuota, type GatewayQuota } from './quota.js';
 import { memberRef, memberTools } from './rules.js';
 import type { SecretaryConfig } from './secretary-store.js';
 import type { ProjectGroup, ProjectGroupMember } from './store.js';
@@ -45,53 +45,58 @@ export async function unavailableFallbackBindings(host: PluginHostBridge) {
   return new Set(identities.filter(item => item.issues.some(issue => issue.severity === 'error')).map(item => identityKey(item.ref)));
 }
 
-export function memberFallbackStatus(group: ProjectGroup, member: ProjectGroupMember, catalog: Catalog,
+export async function memberFallbackStatus(group: ProjectGroup, member: ProjectGroupMember, catalog: Catalog,
   adapterTargets: ReadonlySet<string>, unavailable: ReadonlySet<string>, quota: GatewayQuota,
-  session?: Parameters<typeof quotaScopeOf>[2], bucketedTargets = quota.bucketedTargets()): MemberFallbackStatus | undefined {
+  session?: Parameters<typeof scopedQuota>[3], bucketedTargets = quota.bucketedTargets()): Promise<MemberFallbackStatus | undefined> {
   if (member.disabled) return;
   return bindingFallbackStatus(member, group.fallback, memberRef(member), catalog, adapterTargets, unavailable, quota, session, bucketedTargets,
     member.fallbackRun?.stopped ? [] : member.fallbackRun?.tried, memberTools(group, member));
 }
 
-export function secretaryFallbackStatus(config: SecretaryConfig, catalog: Catalog,
+export async function secretaryFallbackStatus(config: SecretaryConfig, catalog: Catalog,
   interactiveTargets: ReadonlySet<string>, unavailable: ReadonlySet<string>, quota: GatewayQuota,
-  session?: Parameters<typeof quotaScopeOf>[2], bucketedTargets = quota.bucketedTargets()): MemberFallbackStatus | undefined {
+  session?: Parameters<typeof scopedQuota>[3], bucketedTargets = quota.bucketedTargets()): Promise<MemberFallbackStatus | undefined> {
   if (!config.enabled) return;
   return bindingFallbackStatus(config, config.fallback, config, catalog, interactiveTargets, unavailable, quota, session,
     bucketedTargets, config.fallbackRun?.tried);
 }
 
-function bindingFallbackStatus(slot: { identity?: string; fallbackOrigin?: CoreIdentityRef; fallbackIdentities?: readonly string[]; fallbackRun?: FallbackRun },
+async function bindingFallbackStatus(slot: { identity?: string; fallbackOrigin?: CoreIdentityRef; fallbackIdentities?: readonly string[]; fallbackRun?: FallbackRun },
   policy: Partial<GroupFallbackConfig> | undefined, current: { identity?: string; harness?: string }, catalog: Catalog,
   adapterTargets: ReadonlySet<string>, unavailable: ReadonlySet<string>, quota: GatewayQuota,
-  session: Parameters<typeof quotaScopeOf>[2], bucketedTargets: ReadonlySet<string>,
-  triedIdentities?: readonly string[], tools?: Selection[]): MemberFallbackStatus | undefined {
+  session: Parameters<typeof scopedQuota>[3], bucketedTargets: ReadonlySet<string>,
+  triedIdentities?: readonly string[], tools?: Selection[]): Promise<MemberFallbackStatus | undefined> {
   const { fallbackOrigin: origin } = slot;
   if (!origin && !slot.fallbackIdentities?.length && !policy) return;
-  const scope = quotaScopeOf(current, catalog, session, bucketedTargets);
+  const { scope, snapshot: currentQuota } = await scopedQuota(quota, current, catalog, session, bucketedTargets);
   const binding = (ref: CoreIdentityRef) => resolveIdentity(catalog.resources, ref, { tools }, tools === undefined);
   const available = (ref: CoreIdentityRef, { harness, issues }: ReturnType<typeof binding>) =>
     Boolean(harness && adapterTargets.has(harness.targetId) && !unavailable.has(identityKey(ref)) && !issues.some(issue => issue.severity === 'error'));
+  const candidates = new Map(await Promise.all((isBlockingExhaustion(currentQuota) ? slot.fallbackIdentities ?? [] : []).map(async identity => {
+    const ref = { identity };
+    const exists = available(ref, binding(ref));
+    const projected = exists ? await scopedQuota(quota, ref, catalog, undefined, bucketedTargets) : undefined;
+    return [identity, { exists: exists && !projected?.poolExhausted, quota: projected?.snapshot }] as const;
+  })));
   const decision = decideFallback({
-    nowMs: Date.now(), groupFallback: policy, member: slot, currentQuota: quota.getScope(scope),
+    nowMs: Date.now(), groupFallback: policy, member: slot, currentQuota,
     triedIdentities,
-    resolveCandidate: identity => {
-      const ref = { identity };
-      return { exists: available(ref, binding(ref)), quota: quota.getScope(quotaScopeOf(ref, catalog, undefined, bucketedTargets)) };
-    },
+    resolveCandidate: identity => candidates.get(identity) ?? { exists: false },
   });
   if (!origin && !decision) return;
   const original = origin && binding(origin);
+  const originProjected = origin && await scopedQuota(quota, origin, catalog, undefined, bucketedTargets);
+  const blockingBucket = scope?.bucket ?? quotaWarning(currentQuota, false)?.bucket;
   const recommendedLabel = decision?.decision === 'fallback'
     ? catalog.resources.find(resource => resource.kind === 'identity' && resource.id === decision.recommendedFallback)?.name
     : undefined;
   return {
     active: Boolean(origin),
-    ...(scope?.bucket && { currentBucket: scope.bucket }),
+    ...(blockingBucket && { currentBucket: blockingBucket }),
     ...(decision && { decision }),
     ...(recommendedLabel && { recommendedLabel }),
     ...(origin && original && { origin, originLabel: original.identity?.name ?? original.harness?.name ?? origin.identity ?? origin.harness,
-      originRecovered: available(origin, original) && !quota.isScopeExhausted(quotaScopeOf(origin, catalog, undefined, bucketedTargets)) }),
+      originRecovered: available(origin, original) && !originProjected?.poolExhausted && !isBlockingExhaustion(originProjected?.snapshot) }),
   };
 }
 

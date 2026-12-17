@@ -141,7 +141,7 @@ export class RelayService {
   constructor(private readonly members: Members, private readonly live: LiveTurnTracker, private readonly askUser: AskUserCoordinator,
     private readonly logger: PluginLogger,
     private readonly changed: (scope: RelayScope, catalogChanged?: boolean) => void,
-    private readonly quota?: Pick<GatewayQuota, 'isScopeExhausted' | 'bucketedTargets'>,
+    private readonly quota?: Pick<GatewayQuota, 'isScopeExhaustedForBuckets' | 'resolveModelBuckets' | 'bucketedTargets'>,
     private readonly autoCheckpointTimeoutMs = AUTO_CHECKPOINT_TIMEOUT_MS) {
     const remote = remoteTui(members.host);
     const target = (key: string) => this.takeovers.get(key)!;
@@ -697,7 +697,7 @@ export class RelayService {
     const key = threadKey(scope);
     const held = this.sessions.get(key), live = held?.session.recordId === source.recordId ? held.session : undefined;
     const stopped = () => signal.aborted || this.disposed;
-    if (source.resumeBlocked || !this.canSummarize(source, identity, live)) return;
+    if (source.resumeBlocked || !await this.canSummarize(source, identity, live)) return;
     if (!await this.setSummaryResumeBlocked(scope, source, true, stopped) || stopped()) return;
     const timeoutMs = 30_000, deadline = Date.now() + timeoutMs, waiting = new AbortController();
     const cancellations = new Set<() => void>();
@@ -841,11 +841,16 @@ export class RelayService {
     };
   }
 
-  private canSummarize(source: RelayParticipantSession, identity?: CoreIdentityItem, session?: RelaySession) {
+  private async canSummarize(source: RelayParticipantSession, identity?: CoreIdentityItem, session?: RelaySession) {
+    const quota = this.quota;
+    if (!quota) return true;
     const quotaScope = session?.quotaScope ?? quotaScopeForRoute(resolveSessionRoute(identity), identity?.harnessId ?? source.identityRef.harness);
-    const scope = liveQuotaScope({ ...session, quotaScope, targetId: session?.targetId ?? source.targetId },
-      this.quota?.bucketedTargets(), source.appliedOverride?.model ?? identity?.model);
-    return !this.quota?.isScopeExhausted(scope);
+    const targetId = session?.targetId ?? source.targetId;
+    const model = session?.status?.metrics?.model ?? source.appliedOverride?.model ?? identity?.model;
+    const scope = liveQuotaScope({ ...session, quotaScope, targetId }, quota.bucketedTargets(), model);
+    if (!scope) return true;
+    const buckets = scope.scope === 'gateway' ? undefined : await quota.resolveModelBuckets(targetId, model);
+    return !quota.isScopeExhaustedForBuckets(scope, buckets);
   }
 
   private requestSummary(session: RelaySession, timeoutMs: number, focus?: string, cancellations?: Set<() => void>) {
@@ -933,7 +938,7 @@ export class RelayService {
       }
       if (!session && !turn.stopping) {
         if ('summarizeThroughSeq' in plan && plan.summarizeThroughSeq !== undefined && held && outgoing && this.sessions.get(key) === held &&
-            this.canSummarize(outgoing, items.find(item => identityKey(item.ref) === held.identityKey), held.session)) {
+            await this.canSummarize(outgoing, items.find(item => identityKey(item.ref) === held.identityKey), held.session)) {
           nextCheckpoint = await this.autoCheckpoint(turn, held, outgoing, plan.summarizeThroughSeq);
         }
         if (held) await this.closeForSwitch(key, held);

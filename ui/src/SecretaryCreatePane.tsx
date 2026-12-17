@@ -118,7 +118,7 @@ export function SecretaryCreatePane({
 }: SecretaryCreatePaneProps) {
   const bridge = useUiBridge();
   const locale = useUiLocale();
-  const { quotaMap, adapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
+  const { quotaMap, quotaAccounts, adapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
   const effectiveCatalogSeq = catalogSuccessSeq ?? (catalogLoaded ? 1 : 0);
   const requiredCatalogSeq = preferredHarnessRequest?.requiredCatalogSeq ?? 1;
   const catalogReadyForOnboarding = !bridge || effectiveCatalogSeq >= requiredCatalogSeq;
@@ -300,8 +300,8 @@ export function SecretaryCreatePane({
   );
 
   const { options: richIdentityOptions } = useMemo(
-    () => toInteractiveIdentityOptions(identities, quotaMap, adapterCapabilities),
-    [identities, quotaMap, adapterCapabilities],
+    () => toInteractiveIdentityOptions(identities, quotaMap, adapterCapabilities, undefined, undefined, quotaAccounts),
+    [identities, quotaMap, quotaAccounts, adapterCapabilities],
   );
 
   const { knownNamedIdentityIds, dispatchOnlyNamedIds } = useMemo(() => {

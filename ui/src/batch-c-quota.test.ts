@@ -1,7 +1,8 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { GatewayQuotaSnapshot, UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
-import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
+import { i18n, stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
+import { t } from "./i18n.js";
 import {
   hasMemberQuotaScope,
   mergeQuotaSnapshot,
@@ -9,9 +10,15 @@ import {
   resolveIdentityQuotaScope,
   resolveTemplatesTabNav,
   toIdentityOption,
+  type QuotaPoolAccountSummary,
 } from "./identity-options.js";
 import {
+  projectIncomingQuotaForIdentity,
+  shouldApplySecretaryQuotaUpdate,
+} from "./quota-auto-refresh.js";
+import {
   buildSecretaryQuotaRefreshCall,
+  formatLocalizedQuotaAlertBody,
   formatQuotaAlertSummary,
   formatQuotaTelemetrySnippet,
   formatQuotaUnitValue,
@@ -268,5 +275,340 @@ describe("Batch C #C10 identity quota isolation and #C4 display helpers", () => 
 
     assert.equal(formatQuotaBrief(lowCreditsSnap), "余额偏低 31,721.55 credits");
     assert.equal(formatQuotaBrief(lowPctSnap), "额度偏低 18%");
+  });
+
+  it("TODO #C projects multi-bucket identity options with independent per-window resetsAt and removes 5-char truncation in alert/telemetry models", () => {
+    const H = 3_600_000;
+    const D = 24 * H;
+    const nowMs = Date.now();
+    const rGem5h = new Date(nowMs + 4 * H + 15 * 60_000).toISOString();
+    const rGem7d = new Date(nowMs + 6 * D + 2 * H).toISOString();
+    const rArgon7d = new Date(nowMs + 5 * D + 14 * H).toISOString();
+    const r3p5h = new Date(nowMs + 2 * H + 5 * 60_000).toISOString();
+    const r3p7d = new Date(nowMs + 4 * D + 8 * H).toISOString();
+
+    const agySnap: UnifiedQuotaSnapshot = {
+      scope: "account",
+      scopeId: "acc-agy-1",
+      state: "exhausted",
+      resetsAt: r3p5h,
+      source: "adapter-query",
+      checkedAt: new Date(nowMs).toISOString(),
+      windows: [
+        { key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", usedPercent: 18, resetsAt: rGem5h },
+        { key: "gemini-weekly", label: "Gemini 7d", bucket: "gemini", usedPercent: 30, resetsAt: rGem7d },
+        { key: "gemini-argon-wtu-weekly", label: "Gemini Argon 7d", bucket: "gemini-argon", usedPercent: 40, resetsAt: rArgon7d },
+        { key: "3p-5h", label: "Claude 5h", bucket: "3p", usedPercent: 100, resetsAt: r3p5h },
+        { key: "3p-weekly", label: "Claude 7d", bucket: "3p", usedPercent: 88, resetsAt: r3p7d },
+      ],
+    };
+    const ccSnap: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "cc-main",
+      state: "low",
+      source: "adapter-query",
+      checkedAt: new Date(nowMs).toISOString(),
+      windows: [
+        { key: "5h", label: "5h", usedPercent: 20, resetsAt: new Date(nowMs + 3 * H).toISOString() },
+        { key: "7d", label: "7d", usedPercent: 25, resetsAt: new Date(nowMs + 5 * D).toISOString() },
+        { key: "7d-opus", label: "Opus 7d", bucket: "opus", usedPercent: 90, resetsAt: new Date(nowMs + 2 * D + 4 * H).toISOString() },
+        { key: "7d-sonnet", label: "Sonnet 7d", bucket: "sonnet", usedPercent: 15, resetsAt: new Date(nowMs + 6 * D + 1 * H).toISOString() },
+      ],
+    };
+    const codexSnap: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "codex-main",
+      state: "exhausted",
+      source: "adapter-query",
+      checkedAt: new Date(nowMs).toISOString(),
+      windows: [
+        { key: "5h", label: "5h", usedPercent: 10, resetsAt: new Date(nowMs + 4 * H).toISOString() },
+        { key: "7d", label: "7d", usedPercent: 12, resetsAt: new Date(nowMs + 6 * D).toISOString() },
+        { key: "spark-5h", label: "Spark 5h", bucket: "spark", usedPercent: 100, resetsAt: new Date(nowMs + 1 * H + 30 * 60_000).toISOString() },
+        { key: "spark-7d", label: "Spark 7d", bucket: "spark", usedPercent: 85, resetsAt: new Date(nowMs + 3 * D + 6 * H).toISOString() },
+      ],
+    };
+    const map = mergeQuotaSnapshots(new Map(), [agySnap, ccSnap, codexSnap]);
+
+    // Antigravity derived identities isolate buckets & independent resetsAt
+    const claudeOpt = toIdentityOption({ id: "i-claude", name: "Claude", accountId: "acc-agy-1", quotaBuckets: ["3p"] }, map);
+    assert.equal(claudeOpt.quotaState, "exhausted");
+    assert.match(claudeOpt.quotaText ?? "", /Claude 5h 0%（2 小时/);
+    assert.match(claudeOpt.quotaText ?? "", /Claude 7d 12%（4 天/);
+    assert.doesNotMatch(claudeOpt.quotaText ?? "", /Gemini/);
+
+    const geminiOpt = toIdentityOption({ id: "i-gem", name: "Gemini", accountId: "acc-agy-1", quotaBuckets: ["gemini"] }, map);
+    assert.equal(geminiOpt.quotaState, "ok");
+    assert.match(geminiOpt.quotaText ?? "", /Gemini 5h 82%（4 小时/);
+    assert.match(geminiOpt.quotaText ?? "", /Gemini 7d 70%（6 天/);
+    assert.doesNotMatch(geminiOpt.quotaText ?? "", /Claude|Argon/);
+
+    const argonOpt = toIdentityOption({ id: "i-argon", name: "Argon", accountId: "acc-agy-1", quotaBuckets: ["gemini-argon"] }, map);
+    assert.equal(argonOpt.quotaState, "ok");
+    assert.match(argonOpt.quotaText ?? "", /Gemini Argon 7d 60%（5 天/);
+    assert.doesNotMatch(argonOpt.quotaText ?? "", /Claude|Gemini 5h/);
+
+    // Claude Code: Opus sees Opus 7d (low), Sonnet sees Sonnet 7d (ok), Haiku sees shared 5h/7d only (ok)
+    const opusOpt = toIdentityOption({ id: "i-opus", name: "Opus", harnessId: "cc-main", quotaBuckets: ["opus"] }, map);
+    assert.equal(opusOpt.quotaState, "low");
+    assert.match(opusOpt.quotaText ?? "", /Opus 7d 10%/);
+    assert.doesNotMatch(opusOpt.quotaText ?? "", /Sonnet/);
+
+    const sonnetOpt = toIdentityOption({ id: "i-sonnet", name: "Sonnet", harnessId: "cc-main", quotaBuckets: ["sonnet"] }, map);
+    assert.equal(sonnetOpt.quotaState, "ok");
+    assert.match(sonnetOpt.quotaText ?? "", /Sonnet 7d 85%/);
+    assert.doesNotMatch(sonnetOpt.quotaText ?? "", /Opus/);
+
+    const haikuOpt = toIdentityOption({ id: "i-haiku", name: "Haiku", harnessId: "cc-main", quotaBuckets: ["haiku"] }, map);
+    assert.equal(haikuOpt.quotaState, "ok");
+    assert.doesNotMatch(haikuOpt.quotaText ?? "", /Opus|Sonnet/);
+
+    // Codex: regular hides Spark (ok), Spark shows Spark 5h/7d (exhausted)
+    const regularCodexOpt = toIdentityOption({ id: "i-codex", name: "Codex", harnessId: "codex-main", quotaBuckets: ["codex"] }, map);
+    assert.equal(regularCodexOpt.quotaState, "ok");
+    assert.doesNotMatch(regularCodexOpt.quotaText ?? "", /Spark/);
+
+    const sparkCodexOpt = toIdentityOption({ id: "i-spark", name: "Spark", harnessId: "codex-main", quotaBuckets: ["spark"] }, map);
+    assert.equal(sparkCodexOpt.quotaState, "exhausted");
+    assert.match(sparkCodexOpt.quotaText ?? "", /Spark 5h 0%/);
+
+    // No 5-char truncation & per-window independent resetsAt in telemetry snippet and alert summary
+    const claudeLowSnap: UnifiedQuotaSnapshot = {
+      scope: "account",
+      scopeId: "acc-agy-1",
+      state: "low",
+      source: "adapter-query",
+      checkedAt: new Date(nowMs).toISOString(),
+      windows: [
+        { key: "3p-5h", label: "Claude 5h", bucket: "3p", usedPercent: 88, resetsAt: r3p5h },
+        { key: "3p-weekly", label: "Claude 7d", bucket: "3p", usedPercent: 45, resetsAt: r3p7d },
+      ],
+    };
+    const snippet = formatQuotaTelemetrySnippet(claudeLowSnap)!;
+    assert.equal(snippet.inlineLabel, "Claude 5h");
+    assert.doesNotMatch(snippet.inlineLabel, /^Claud$/);
+    assert.equal(snippet.inlineValue, "12%");
+    assert.match(snippet.tooltip, /Claude 5h 剩 12%（2 小时/);
+    assert.match(snippet.tooltip, /Claude 7d 剩 55%（4 天/);
+
+    const alertSummary = formatQuotaAlertSummary(claudeLowSnap);
+    assert.equal(alertSummary.compactLabel, "Claude 5h 12%");
+    assert.match(alertSummary.shortLabel, /Claude 5h 剩 12%/);
+    assert.match(alertSummary.tooltip, /Claude 5h 剩 12%（2 小时/);
+    assert.match(alertSummary.tooltip, /Claude 7d 剩 55%（4 天/);
+
+    // P2-2: bare 3p-5h without explicit Claude label falls back to neutral 第三方 5h, while explicit Claude/GPT labels stay intact
+    const claudeAlertBody = formatLocalizedQuotaAlertBody({
+      scope: "account",
+      scopeId: "acc-agy-1",
+      scopeName: "AGY #1",
+      level: "exhausted",
+      windowKey: "3p-5h",
+      windowLabel: "Claude 5h",
+      usedPercent: 100,
+      resetsAt: r3p5h,
+    });
+    assert.match(claudeAlertBody, /Claude 5h 已用 100%/);
+    const neutral3pAlertBody = formatLocalizedQuotaAlertBody({
+      scope: "account",
+      scopeId: "acc-agy-1",
+      scopeName: "AGY #1",
+      level: "exhausted",
+      windowKey: "3p-5h",
+      usedPercent: 100,
+      resetsAt: r3p5h,
+    });
+    assert.match(neutral3pAlertBody, /第三方 5h 已用 100%/);
+    assert.doesNotMatch(neutral3pAlertBody, /Claude/);
+  });
+
+  it("TODO #C fix round: accountPool resolution (P1-2), English i18n (P1-4), auto-refresh re-projection (P1-5), 429 family isolation (P1-9), balance/reset-only details (P2-3), and same-checkedAt expiry (P2-4)", () => {
+    const H = 3_600_000;
+    const D = 24 * H;
+    const nowMs = Date.now();
+    const r1Gem = new Date(nowMs + 4 * H + 30 * 60_000).toISOString();
+    const r13p = new Date(nowMs + 2 * H + 15 * 60_000).toISOString();
+    const r2Gem = new Date(nowMs + 1 * H + 10 * 60_000).toISOString();
+    const r23p5h = new Date(nowMs + 3 * H + 40 * 60_000).toISOString();
+    const r23p7d = new Date(nowMs + 6 * D + 5 * H).toISOString();
+
+    const agy1Snap: UnifiedQuotaSnapshot = {
+      scope: "account",
+      scopeId: "acc-agy-1",
+      state: "exhausted",
+      source: "adapter-query",
+      checkedAt: new Date(nowMs).toISOString(),
+      windows: [
+        { key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", usedPercent: 18, resetsAt: r1Gem },
+        { key: "3p-5h", label: "Claude 5h", bucket: "3p", usedPercent: 100, resetsAt: r13p },
+      ],
+    };
+    const agy2Snap: UnifiedQuotaSnapshot = {
+      scope: "account",
+      scopeId: "acc-agy-2",
+      state: "exhausted",
+      source: "adapter-query",
+      checkedAt: new Date(nowMs).toISOString(),
+      windows: [
+        { key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", usedPercent: 100, resetsAt: r2Gem },
+        { key: "3p-5h", label: "Claude 5h", bucket: "3p", usedPercent: 25, resetsAt: r23p5h },
+        { key: "3p-weekly", label: "Claude 7d", bucket: "3p", usedPercent: 15, resetsAt: r23p7d },
+      ],
+    };
+    const agyHarnessSnap: UnifiedQuotaSnapshot = { ...agy1Snap, scope: "harness", scopeId: "antigravity-main" };
+    const quotaMap = mergeQuotaSnapshots(new Map(), [agy1Snap, agy2Snap, agyHarnessSnap]);
+    const quotaAccounts: QuotaPoolAccountSummary[] = [
+      { id: "acc-agy-1", targetId: "antigravity-cli", label: "AGY #1", enabled: true, priority: 1, lastAuthState: "logged-in", quota: agy1Snap },
+      { id: "acc-agy-2", targetId: "antigravity-cli", label: "AGY #2", enabled: true, priority: 2, lastAuthState: "logged-in", quota: agy2Snap },
+    ];
+
+    // P1-2: accountPool identity selects #2 for Claude (ok 75%/85%), #1 for Gemini (ok 82%), exhausted for unknown, and NEVER falls back to harness #1
+    const claudePool = toIdentityOption(
+      { id: "agy-claude", name: "AGY · Claude 池", targetId: "antigravity-cli", harnessId: "antigravity-main", accountPool: true, quotaBuckets: ["3p"] },
+      quotaMap,
+      undefined,
+      quotaAccounts,
+      nowMs,
+    );
+    assert.equal(claudePool.quotaState, "ok");
+    assert.match(claudePool.quotaText ?? "", /Claude 5h 75%/);
+    assert.match(claudePool.quotaText ?? "", /Claude 7d 85%/);
+
+    const unknownPool = toIdentityOption(
+      { id: "agy-unknown", name: "AGY · 自定义未知模型", targetId: "antigravity-cli", harnessId: "antigravity-main", accountPool: true },
+      quotaMap,
+      undefined,
+      quotaAccounts,
+      nowMs,
+    );
+    assert.equal(unknownPool.quotaState, "exhausted");
+
+    const noAccountsPool = toIdentityOption(
+      { id: "agy-claude", name: "AGY · Claude 池", targetId: "antigravity-cli", harnessId: "antigravity-main", accountPool: true, quotaBuckets: ["3p"] },
+      quotaMap,
+    );
+    assert.equal(noAccountsPool.quotaState, undefined, "pool identity must never fall back to harness #1 snapshot");
+
+    // P1-4: English locale has zero Chinese fallback for quota pills & verified group chat/members strings
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("en");
+      const exhaustedSummary = formatQuotaAlertSummary(agy1Snap);
+      assert.equal(exhaustedSummary.compactLabel, "Exhausted");
+      assert.equal(t("written.members.viewList", "列表"), "List");
+      assert.equal(t("written.members.viewOrg", "架构"), "Org");
+      assert.equal(t("written.members.refreshQuota", "刷额度"), "Quota");
+      assert.equal(t("written.quota.okShort", "正常"), "OK");
+      assert.equal(t("written.quota.lowShort", "偏低"), "Low");
+      assert.equal(t("written.quota.paidCompactShort", "付费"), "Paid");
+      assert.doesNotMatch(t("written.chat.emptyGroup", "还没有消息"), /[\u4e00-\u9fff]/);
+    } finally {
+      i18n.set(prevLocale);
+    }
+
+    // P1-5: auto-refresh raw full-bucket Codex snapshot re-projects cleanly for regular Codex secretary (no false Spark pollution)
+    const codexCheckedAt = new Date(nowMs).toISOString();
+    const codexRaw: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "codex-main",
+      state: "exhausted",
+      source: "adapter-query",
+      checkedAt: codexCheckedAt,
+      windows: [
+        { key: "5h", label: "5h", usedPercent: 14, resetsAt: r1Gem },
+        { key: "spark-5h", label: "Spark 5h", bucket: "spark", usedPercent: 100, resetsAt: r13p },
+      ],
+    };
+    const regularId = {
+      id: "identity:codex-regular",
+      ref: { identity: "codex-regular" },
+      name: "Codex Regular",
+      harnessId: "codex-main",
+      targetId: "codex-cli",
+      model: "gpt-5.4",
+      quotaBuckets: ["codex"] as readonly string[],
+      issues: [] as unknown[],
+    };
+    const regularProjected = projectIncomingQuotaForIdentity(codexRaw, regularId, nowMs);
+    assert.equal(regularProjected.state, "ok");
+    assert.equal(regularProjected.windows?.some((w) => w.key === "spark-5h"), false);
+    assert.equal(
+      shouldApplySecretaryQuotaUpdate({
+        prev: {
+          config: { id: "sec-codex", enabled: true, identity: "codex-regular" },
+          quota: regularProjected,
+          quotaScope: { scope: "harness", id: "codex-main" },
+        },
+        targetSecId: "sec-codex",
+        expectedScopeKey: "harness:codex-main",
+        incoming: codexRaw,
+        identities: [regularId],
+        nowMs,
+      }),
+      false,
+      "same checkedAt raw full-bucket refresh must not flip projected healthy secretary to exhausted",
+    );
+
+    // P1-9: Desktop 429 bucketed runtime-error stays isolated per model family
+    const deskBase: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "agy-desk",
+      state: "ok",
+      source: "adapter-query",
+      checkedAt: new Date(nowMs).toISOString(),
+      windows: [{ key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", usedPercent: 10, resetsAt: r1Gem }],
+    };
+    const deskClaude429: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "agy-desk",
+      bucket: "claude",
+      state: "exhausted",
+      source: "runtime-error",
+      rateLimited: true,
+      checkedAt: new Date(nowMs + 1000).toISOString(),
+      resetsAt: new Date(nowMs + 30 * 60_000).toISOString(),
+    };
+    const deskMap = mergeQuotaSnapshots(new Map(), [deskBase, deskClaude429]);
+    const deskClaudeOpt = toIdentityOption({ id: "d-claude", name: "Desk Claude", harnessId: "agy-desk", model: "claude-sonnet-4-6" }, deskMap, undefined, undefined, nowMs);
+    const deskGeminiOpt = toIdentityOption({ id: "d-gem", name: "Desk Gemini", harnessId: "agy-desk", model: "gemini-4-neon" }, deskMap, undefined, undefined, nowMs);
+    assert.equal(deskClaudeOpt.quotaState, "exhausted");
+    assert.equal(deskGeminiOpt.quotaState, "ok");
+
+    // P2-3: balance + windows keeps window breakdown; reset-only window displays its own reset countdown
+    const resetOnlyAndPct: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "codex-credits",
+      state: "low",
+      remaining: 120,
+      unit: "credits",
+      source: "adapter-query",
+      checkedAt: new Date(nowMs).toISOString(),
+      windows: [
+        { key: "5h", label: "5h", usedPercent: 20 },
+        { key: "spark-5h", label: "Spark 5h", bucket: "spark", resetsAt: r13p },
+      ],
+    };
+    const balanceWinOpt = toIdentityOption({ id: "i-bal-win", name: "Credits+Win", harnessId: "codex-credits" }, mergeQuotaSnapshots(new Map(), [resetOnlyAndPct]), undefined, undefined, nowMs);
+    assert.match(balanceWinOpt.quotaText ?? "", /120 credits/);
+    assert.match(balanceWinOpt.quotaText ?? "", /Spark 5h（2 小时/);
+    const alertMixed = formatQuotaAlertSummary(resetOnlyAndPct);
+    assert.match(alertMixed.tooltip, /Spark 5h（2 小时/);
+
+    // P2-4: expired Spark window projects back to ok at nowMs even without a newer checkedAt, while stale/equal checkedAt guard stays intact
+    const pastReset = new Date(nowMs - 5 * 60_000).toISOString();
+    const expiredSpark: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "codex-exp",
+      state: "exhausted",
+      source: "adapter-query",
+      checkedAt: new Date(nowMs - 2 * H).toISOString(),
+      windows: [{ key: "spark-5h", label: "Spark 5h", bucket: "spark", usedPercent: 100, resetsAt: pastReset }],
+    };
+    const m1 = mergeQuotaSnapshot(new Map(), "harness", "codex-exp", expiredSpark);
+    // Before expiry -> exhausted; after expiry (same checkedAt, no new sample) -> ok!
+    const optBeforeExpiry = toIdentityOption({ id: "exp-spark", name: "Spark", harnessId: "codex-exp", quotaBuckets: ["spark"] }, m1, undefined, undefined, nowMs - 10 * 60_000);
+    assert.equal(optBeforeExpiry.quotaState, "exhausted");
+    const optAfterExpiry = toIdentityOption({ id: "exp-spark", name: "Spark", harnessId: "codex-exp", quotaBuckets: ["spark"] }, m1, undefined, undefined, nowMs);
+    assert.equal(optAfterExpiry.quotaState, "ok");
   });
 });

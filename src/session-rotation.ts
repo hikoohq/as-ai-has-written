@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { failedPrecondition, type HarnessHistoryResult, type HarnessTurnResult } from '@hikoo-core/ai-law-contracts';
-import type { GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { readCatalog, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import type { DeliveryQueue } from './delivery.js';
 import type { Members } from './members.js';
 import { readProgress, type ProgressDocument } from './progress.js';
-import { liveQuotaScope } from './quota.js';
-import { displayLine, memberDisplayName, projectMessageText, type Message } from './rules.js';
+import { scopedExhausted } from './quota.js';
+import { displayLine, memberDisplayName, memberRef, projectMessageText, type Message } from './rules.js';
 import { sessionRotationSettings } from './store.js';
 
 type Options = { handoffTimeoutMs?: number; onRotation?: (workspaceId: string, memberId: string, messages: Message[]) => void };
@@ -174,7 +174,8 @@ export class SessionAutoRotator {
   private async rotate(workspaceId: string, memberId: string, sessionId: string): Promise<Rotation | undefined> {
     const { store, members } = this.delivery;
     const project = await store.workspaceGroup(workspaceId);
-    if (!project || !project.group.members.some(member => member.id === memberId && member.disabled !== true)) return;
+    const member = project?.group.members.find(row => row.id === memberId);
+    if (!project || !member || member.disabled) return;
     const { enabled, maxBytes, maxFileSizeMb } = sessionRotationSettings(project.group);
     if (!enabled) return;
     const session = await members.find(workspaceId, memberId, undefined, project.root);
@@ -189,7 +190,12 @@ export class SessionAutoRotator {
     const sizeMb = `${(bytes / 1024 ** 2).toFixed(1)} MB`;
     const worktreesPromise = members.loadMemberWorktrees(workspaceId, project.root).catch(() => null);
     const quota = this.delivery.quota;
-    const quotaExhausted = quota?.isScopeExhausted(liveQuotaScope(live, quota.bucketedTargets()));
+    let quotaExhausted = false;
+    if (quota) {
+      const catalog = await readCatalog(store.home, ['identity', 'harness']);
+      quotaExhausted = await scopedExhausted(quota, memberRef(member), catalog, live);
+    }
+    if (this.blocked(workspaceId, memberId)) return;
     const reply = quotaExhausted ? undefined
       : await this.requestHandoff(sessionId, `${sizeMb}（阈值 ${maxFileSizeMb} MB）`);
     if (this.closed) return;

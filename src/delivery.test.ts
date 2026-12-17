@@ -437,6 +437,51 @@ test('quota events append private warnings once per level and cycle to the bound
   assert.ok(!calls.mock.calls.some(({ arguments: [, method] }) => /^(?:sessions\.open|harness\.send|quota\.refresh)/.test(method)));
 });
 
+test('a window limits delivery and quota alerts to its model bucket, and recovery releases queued work', async t => {
+  const profiles = [
+    { id: 'claude', name: 'Claude', model: 'claude-sonnet-4-6', quotaBuckets: ['3p'] },
+    { id: 'gemini', name: 'Gemini', model: 'gemini-4-neon', quotaBuckets: ['gemini'] },
+    { id: 'custom', name: 'Custom', model: 'custom-lab-x1' },
+  ];
+  const harnessId = 'test-cli';
+  const f = await groupFixture(t, { ...group, members: group.members.map(({ id, role }, index) =>
+    ({ id, role, name: profiles[index].name, identity: profiles[index].id })) });
+  await writeResource(f.home, 'harness', harnessId, { id: harnessId, targetId: harnessId, entryPath: process.execPath });
+  for (const { id, name, model } of profiles) await writeResource(f.home, 'identity', id, { name, model, harness: harnessId });
+  for (const member of group.members) f.states.set(member.id, 'idle');
+  stubCapabilities(t, f, {
+    'identities.list': () => ({ identities: profiles.map(profile => ({ ...profile, ref: { identity: profile.id }, harnessId, targetId: harnessId })), issues: [] }),
+    'harnesses.resolveModelQuotaBuckets': ({ model }) => ({ quotaBuckets: profiles.find(row => row.model === model)?.quotaBuckets }),
+  });
+  const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin')));
+  await rpc('secretary.create', { id: 'chief', name: 'Chief', identity: 'gemini' });
+  const catalog = await rpc<Awaited<ReturnType<typeof f.store.list>>>('groups.list');
+  assert.deepEqual(catalog.identities.map(item => item.quotaBuckets), [['3p'], ['gemini'], undefined]);
+
+  const warning = t.mock.method(Secretary.prototype, 'notifyQuotaAlert');
+  const checkedAt = new Date().toISOString();
+  const claudeReset = new Date(Date.now() + 3_600_000).toISOString(), geminiReset = new Date(Date.now() + 7_200_000).toISOString();
+  const change = (cl: number, ge: number) => f.emit(CORE_QUOTA_CHANGED_EVENT, {
+    scope: 'harness', scopeId: harnessId, snapshot: { scope: 'harness', scopeId: harnessId, checkedAt, source: 'adapter-query', state: 'exhausted',
+      resetsAt: cl === 100 ? claudeReset : geminiReset, windows: [
+        { key: '3p-5h', bucket: '3p', label: 'GPT 5h', usedPercent: cl, resetsAt: claudeReset },
+        { key: 'gemini-5h', bucket: 'gemini', usedPercent: ge, resetsAt: geminiReset },
+      ] },
+  });
+  change(100, 20);
+  await Promise.all(warning.mock.calls.map(call => call.result));
+  const { chat } = await rpc<Awaited<ReturnType<Secretary['get']>>>('secretary.get', { secretaryId: 'chief' });
+  assert.deepEqual(chat.flatMap(row => row.quotaAlert ? [[row.quotaAlert.bucket, row.quotaAlert.windowLabel, row.quotaAlert.resetsAt, row.quotaAlert.affectedNames]] : []),
+    [['3p', 'GPT 5h', claudeReset, ['Claude', 'Custom']]]);
+
+  const { messageId } = await rpc<{ messageId: string }>('chat.send', { workspaceId: f.workspaceId, text: 'Quota fixture', mentions: ['lead', 'worker'] });
+  await f.deliveredPrompt(messageId, 'worker');
+  assert.equal((await f.receipts()).get(pair(messageId, 'lead'))?.status, 'queued');
+  change(25, 100);
+  await f.deliveredPrompt(messageId, 'lead');
+  await Promise.all(warning.mock.calls.map(call => call.result));
+});
+
 test('an exhausted quota warning suppresses a delayed low warning in the same window', { timeout: 5000 }, async t => {
   const f = await groupFixture(t), { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin')));
   f.states.set('lead', 'running');

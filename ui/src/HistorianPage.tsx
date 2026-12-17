@@ -456,12 +456,12 @@ function HistorianPageEnabled({
     return config.globalMissingIdentity || !(config.global.identityId || config.global.harnessId);
   }, [config, distillIdentityKey, selectedDistillWs]);
 
-  const { quotaMap, openScanHarness } = useWrittenIdentityContext();
+  const { quotaMap, quotaAccounts, openScanHarness } = useWrittenIdentityContext();
   const distillIdentityOptions = useMemo(() => {
     if (!config) return [];
     const sorted = [...config.identities].sort((a, b) => Number(Boolean(b.default)) - Number(Boolean(a.default)));
-    return toIdentityOptions(sorted, quotaMap, (item) => encodeSecretaryIdentityKey(item.ref));
-  }, [config, quotaMap]);
+    return toIdentityOptions(sorted, quotaMap, (item) => encodeSecretaryIdentityKey(item.ref), quotaAccounts);
+  }, [config, quotaMap, quotaAccounts]);
 
   const workspaceSelectOptions = useMemo<WorkspaceOption[]>(
     () =>

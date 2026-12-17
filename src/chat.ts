@@ -15,7 +15,7 @@ import type { IdleWatcher } from './idle-watch.js';
 import type { LiveTurnTracker } from './live-turns.js';
 import type { MemberFallback } from './member-fallback.js';
 import type { MemberRestartOptions } from './members.js';
-import { quotaScopeOf } from './quota.js';
+import { scopedExhausted } from './quota.js';
 import { createWorkspaceWorktree, listWorkspaceWorktrees } from './worktree-fallback.js';
 import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
   mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
@@ -139,11 +139,11 @@ export class Chat {
       const project = await this.store.project(workspaceId), { group } = project;
       const lead = group.members.find(member => member.id === leadId);
       if (group.leadMemberId !== leadId || !lead || lead.disabled === true) return clear();
-      const scope = quota && quotaScopeOf(memberRef(lead), await readCatalog(this.store.home, ['identity', 'harness']), undefined, quota.bucketedTargets());
+      const exhausted = quota && await scopedExhausted(quota, memberRef(lead), await readCatalog(this.store.home, ['identity', 'harness']));
       if (retry && !await this.store.inspectEvents(project, log => log.queuedDeliveries.has(deliveryKey(messageId, leadId)))) return clear();
       if (retry && this.deferredLeadStarts.get(workspaceId) !== start) return;
       if (busyMember()) return clear();
-      if (quota?.isScopeExhausted(scope)) {
+      if (exhausted) {
         this.deferredLeadStarts.set(workspaceId, start);
         if (lead.fallbackIdentities?.length) void this.delivery.reconcileFallback(workspaceId, leadId, 'start')?.catch(fail);
         return;
@@ -734,7 +734,7 @@ export class Chat {
       if (quota) {
         const [catalog, session] = await Promise.all([readCatalog(this.store.home, ['identity', 'harness', 'gateway']),
           members.find(workspaceId, to, undefined, snapshot.root).catch(() => undefined)]);
-        if (quota.isScopeExhausted(quotaScopeOf(memberRef(target), catalog, session, quota.bucketedTargets())))
+        if (await scopedExhausted(quota, memberRef(target), catalog, session, quota.bucketedTargets()))
           throw failedPrecondition('该成员当前额度已耗尽，请更换身份或等待额度恢复后再重试。', { code: 'QUOTA_EXHAUSTED' });
       }
       const key = members.key(workspaceId, to);

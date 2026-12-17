@@ -6,10 +6,10 @@ import { formatAttachmentPromptBlock, groupImageScope, resolveHarnessImages } fr
 import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage } from './delivery-errors.js';
 import { GroupStore, id, idleSettings, type GroupHistory, type Project, type Snapshot } from './store.js';
 import { Members, type SessionSummary } from './members.js';
-import { liveQuotaScope, quotaBucketLabel, type GatewayQuota } from './quota.js';
+import { effectiveModelBuckets, isBlockingExhaustion, liveQuotaScope, quotaBucketLabel, quotaWarning, type GatewayQuota } from './quota.js';
 import type { FallbackTrigger } from './member-fallback.js';
 import { composePromptWithQuotes } from './quotes.js';
-import { AUTO_ROTATE_HANDOFF, canDispatch, ccContext, deliveries, deliveryResult, displayLine, IDLE_WATCH_LEAD, isIdleReminderCancelled, memberDisplayName, mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, secretaryAuthor, type Delivery, type DeliveryIntent, type Message } from './rules.js';
+import { AUTO_ROTATE_HANDOFF, canDispatch, ccContext, deliveries, deliveryResult, displayLine, IDLE_WATCH_LEAD, isIdleReminderCancelled, memberDisplayName, memberRef, mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, secretaryAuthor, type Delivery, type DeliveryIntent, type Message } from './rules.js';
 import type { SessionAutoRotator } from './session-rotation.js';
 import type { LiveTurnTracker } from './live-turns.js';
 
@@ -134,6 +134,19 @@ export class DeliveryQueue {
       liveTurns?: LiveTurnTracker } = {}) {}
 
   get liveTurns() { return this.options.liveTurns; }
+
+  private async memberBuckets(workspaceId: string, memberId: string, session: Awaited<ReturnType<Members['find']>> | null): Promise<readonly string[] | undefined> {
+    const quota = this.quota;
+    if (!quota || !session?.quotaScope || session.quotaScope.scope === 'gateway') return undefined;
+    const resolve = (target?: string, model?: string) => quota.resolveModelBuckets(target, model);
+    if (session.servedModel?.trim() || session.status.metrics?.model?.trim()) return effectiveModelBuckets(undefined, undefined, session, resolve);
+    const [catalog, group] = await Promise.all([
+      readCatalog(this.store.home, ['identity', 'harness']),
+      this.store.workspaceGroup(workspaceId).then(project => project?.group).catch(() => undefined),
+    ]);
+    const member = group?.members.find(row => row.id === memberId);
+    return member && effectiveModelBuckets(memberRef(member), catalog, session, resolve);
+  }
 
   reconcileFallback(workspaceId: string, memberId: string, trigger?: FallbackTrigger) {
     return this.options.onFallbackCheck?.(workspaceId, memberId, trigger);
@@ -358,12 +371,13 @@ export class DeliveryQueue {
       }
       const session = await this.members.find(workspaceId, memberId).catch(() => null);
       const scope = liveQuotaScope(session ?? undefined, this.quota?.bucketedTargets());
-      if (!session || this.quota?.isScopeExhausted(scope)) return { outcome: 'skipped' };
+      const buckets = await this.memberBuckets(workspaceId, memberId, session);
+      if (!session || this.quota?.isScopeExhaustedForBuckets(scope, buckets)) return { outcome: 'skipped' };
       if (session.status.state === 'running' || session.status.state === 'starting') return { outcome: 'busy' };
       if (!canDispatch(session.status.state)) return { outcome: 'skipped' };
       const built = await buildPrompt(snapshot);
       if (this.members.isInTui(workspaceId, memberId) || this.members.isChanging(workspaceId, memberId)) return { outcome: 'busy' };
-      if (!built || this.closed || this.quota?.isScopeExhausted(scope)) return { outcome: 'skipped' };
+      if (!built || this.closed || this.quota?.isScopeExhaustedForBuckets(scope, buckets)) return { outcome: 'skipped' };
       sendStarted = true;
       const sendPromise = this.members.call<HarnessTurnResult>('harness.send', {
         sessionId: session.id, text: built.text, messageId: randomUUID(),
@@ -412,14 +426,15 @@ export class DeliveryQueue {
       // A failed session lookup leaves the target unconfirmed. A successful empty lookup means it stopped.
       const session = await this.members.find(workspaceId, memberId).catch(() => null);
       const scope = liveQuotaScope(session ?? undefined, this.quota?.bucketedTargets());
-      if (this.quota?.isScopeExhausted(scope)) {
+      const buckets = await this.memberBuckets(workspaceId, memberId, session);
+      if (this.quota?.isScopeExhaustedForBuckets(scope, buckets)) {
         this.clearRecheck(key);
         void this.reconcileFallback(workspaceId, memberId);
         return;
       }
       const current = () => this.checks.get(key) === check && !this.closed && !this.store.isArchiving(workspaceId)
         && !this.isRotating(workspaceId, memberId) && !this.members.isChanging(workspaceId, memberId)
-        && !this.members.isInTui(workspaceId, memberId) && !this.quota?.isScopeExhausted(scope);
+        && !this.members.isInTui(workspaceId, memberId) && !this.quota?.isScopeExhaustedForBuckets(scope, buckets);
       if (!current() || this.steering.has(key)) return;
       const state = session === null ? 'unknown' : session?.status.state;
       if (!state || state === 'exited' || state === 'error') { this.clearRecheck(key); return; }
@@ -452,14 +467,17 @@ export class DeliveryQueue {
     const ended = () => failedPrecondition('Member turn has ended.', { code: HARNESS_STEER_REASONS.TURN_ENDED });
     if (!session) throw ended();
     const scope = liveQuotaScope(session, this.quota?.bucketedTargets());
-    if (scope && this.quota?.isScopeExhausted(scope)) {
+    const buckets = scope ? await this.memberBuckets(workspaceId, memberId, session) : undefined;
+    const snapshot = this.quota?.getScopeForBuckets(scope, buckets);
+    if (scope && isBlockingExhaustion(snapshot)) {
+      const bucket = quotaWarning(snapshot, true)?.bucket ?? scope.bucket;
       if (scope.scope === 'gateway') throw failedPrecondition(
         '该成员会话绑定的模型网关额度已耗尽，请在「万径通」恢复额度，或切换身份并重启成员后重试。',
         { code: 'GATEWAY_QUOTA_EXHAUSTED', gatewayId: scope.id },
       );
-      if (scope.scope === 'harness' && scope.bucket) throw failedPrecondition(
-        `该成员会话当前的 ${quotaBucketLabel(scope.bucket)} 模型额度已耗尽，请在额度恢复后重试。`,
-        { code: 'QUOTA_EXHAUSTED', scope: scope.scope, scopeId: scope.id, bucket: scope.bucket },
+      if (scope.scope === 'harness' && bucket) throw failedPrecondition(
+        `该成员会话当前的 ${quotaBucketLabel(bucket)} 模型额度已耗尽，请在额度恢复后重试。`,
+        { code: 'QUOTA_EXHAUSTED', scope: scope.scope, scopeId: scope.id, bucket },
       );
       const label = scope.scope === 'account' ? '托管账号' : '本机 AI 引擎';
       throw failedPrecondition(`该成员会话绑定的${label}额度已耗尽，请在额度恢复后重试。`,

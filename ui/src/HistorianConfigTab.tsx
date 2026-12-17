@@ -194,12 +194,12 @@ export function HistorianConfigTab({
     if (tier === "mobile") setMobileView("detail");
   }, [focusSeq, focusWorkspaceId, tier]);
 
-  const { quotaMap, openScanHarness } = useWrittenIdentityContext();
+  const { quotaMap, quotaAccounts, openScanHarness } = useWrittenIdentityContext();
   const identityOptions = useMemo(() => {
     if (!config) return [];
     const sorted = [...config.identities].sort((a, b) => Number(Boolean(b.default)) - Number(Boolean(a.default)));
-    return toIdentityOptions(sorted, quotaMap, (item) => encodeSecretaryIdentityKey(item.ref));
-  }, [config, quotaMap]);
+    return toIdentityOptions(sorted, quotaMap, (item) => encodeSecretaryIdentityKey(item.ref), quotaAccounts);
+  }, [config, quotaMap, quotaAccounts]);
 
   const modeOptions = useMemo<PaperSegmentedOption<HistorianConfigMode>[]>(
     () => [

@@ -3,7 +3,7 @@ import { readCatalog, type Catalog } from '@hikoo-core/ai-scroll-spec';
 import type { KeyedSerialQueue } from '@hikoo-core/ai-tide-core';
 import type { DeliveryQueue } from './delivery.js';
 import { fallbackWaitNotice, secretaryFallbackStatus, unavailableFallbackBindings, type FallbackDecision } from './fallback.js';
-import { bucketedTargetsFromAdapters, quotaBucketLabel, quotaScopeOf, type GatewayQuota } from './quota.js';
+import { bucketedTargetsFromAdapters, quotaBucketLabel, scopedQuota, type GatewayQuota } from './quota.js';
 import { resolveMemberIdentityName } from './rules.js';
 import type { SecretaryFallbackTrigger, SecretarySlot } from './secretary-session.js';
 import { secretaryBinding, secretaryDisplayName, type SecretaryConfig, type SecretaryStore } from './secretary-store.js';
@@ -66,7 +66,7 @@ export class SecretaryFallback {
     return this.queue.run('secretary-config', async () => {
       const config = await this.registry.requireConfig(secretaryId);
       if (!config.enabled) throw failedPrecondition('请先启用秘书。', { code: 'FALLBACK_SECRETARY_INACTIVE', secretaryId });
-      const context = await this.context(), slot = this.slot(secretaryId), status = this.status(config, slot, context);
+      const context = await this.context(), slot = this.slot(secretaryId), status = await this.status(config, slot, context);
       const displayName = secretaryDisplayName(config, resolveMemberIdentityName(config, context.catalog.resources));
       if (action === 'restore') {
         if (!status?.origin || !status.originRecovered)
@@ -101,7 +101,7 @@ export class SecretaryFallback {
       const stopped = config.fallbackRun?.stopped === true;
       try {
         const context = await this.context();
-        let status = this.status(config, slot, context);
+        let status = await this.status(config, slot, context);
         const shouldSwitch = stopped || trigger === 'start' || trigger === 'queued' || slot.hasSessionActivity || Boolean(config.sessionId);
         while (shouldSwitch && status?.decision?.mode === 'auto' && status.decision.decision === 'fallback') {
           const { recommendedFallback } = status.decision;
@@ -114,7 +114,7 @@ export class SecretaryFallback {
             if (!latest.fallbackRun?.tried.includes(recommendedFallback) || latest.sessionId !== config.sessionId) throw error;
             this.log(error, secretaryId);
             config = latest;
-            status = this.status(config, slot, context);
+            status = await this.status(config, slot, context);
           }
         }
         const decision = status?.decision, name = secretaryDisplayName(config, resolveMemberIdentityName(config, context.catalog.resources));
@@ -124,7 +124,7 @@ export class SecretaryFallback {
           await slot.updateFallbackRun(config, { ...run, stopped: true }, `${name} ${quota}耗尽，暂无可用备选身份，已暂停运行。`);
           return true;
         }
-        const current = stopped && this.quota.getScope(quotaScopeOf(config, context.catalog, slot.quotaSession(config), context.bucketedTargets));
+        const current = stopped && (await scopedQuota(this.quota, config, context.catalog, slot.quotaSession(config), context.bucketedTargets)).snapshot;
         const recovered = current && !current.stale && !current.errorKind && (current.state === 'ok' || current.state === 'low');
         if (stopped && (config.fallback?.mode !== 'auto' || !decision && recovered)) {
           await slot.updateFallbackRun(config, { ...run, tried: [], stopped: undefined }, `${name} 已解除额度暂停，继续处理排队消息。`);

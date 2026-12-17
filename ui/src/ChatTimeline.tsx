@@ -1266,8 +1266,8 @@ export function ChatTimeline({
             ) : turnBuckets.leading.length === 0 ? (
               <p className="spt-empty">
                 {group.members.filter((m) => m.disabled !== true).length === 1
-                  ? "还没有消息。发一条消息开始对话。"
-                  : "还没有消息。发一条消息开始协作，未 @ 成员时默认发给负责人。"}
+                  ? t("written.chat.emptySingle", "还没有消息。发一条消息开始对话。")
+                  : t("written.chat.emptyGroup", "还没有消息。发一条消息开始协作，未 @ 成员时默认发给负责人。")}
               </p>
             ) : null}
             {turnBuckets.leading.map(renderUnreportedTurn)}

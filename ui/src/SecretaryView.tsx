@@ -53,6 +53,7 @@ import {
   type SecretaryQuotaChangedPayload,
 } from "./secretary-refresh.js";
 import {
+  projectIncomingQuotaForIdentity,
   resolveSecretaryAutoQuotaDescriptor,
   shouldApplySecretaryQuotaUpdate,
 } from "./quota-auto-refresh.js";
@@ -1108,6 +1109,7 @@ export function SecretaryView({
           if (mountedRef.current && snap) {
             mergeQuotaSnapshots?.([snap]);
             if (secretaryIdRef.current === targetSecId) {
+              const nowMs = Date.now();
               setState((prev) => {
                 if (
                   !shouldApplySecretaryQuotaUpdate({
@@ -1116,11 +1118,14 @@ export function SecretaryView({
                     expectedScopeKey,
                     incoming: snap,
                     identities,
+                    nowMs,
                   })
                 ) {
                   return prev;
                 }
-                const next = { ...prev!, quota: snap };
+                const matchedIdentity = resolveSecretaryIdentity(prev!.config, identities);
+                const projected = projectIncomingQuotaForIdentity(snap, matchedIdentity, nowMs);
+                const next = { ...prev!, quota: projected };
                 stateRef.current = next;
                 return next;
               });

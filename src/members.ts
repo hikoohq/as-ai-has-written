@@ -13,7 +13,7 @@ import { memberFallbackStatus, unavailableFallbackBindings } from './fallback.js
 import type { MemberRestartInput } from './contract.js';
 import { deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { LiveTurnTracker } from './live-turns.js';
-import { bucketedTargetsFromAdapters, quotaScopeForRoute, quotaScopeOf, type GatewayQuota } from './quota.js';
+import { bucketedTargetsFromAdapters, quotaScopeForRoute, quotaScopeOf, scopedQuota, type GatewayQuota } from './quota.js';
 import { remoteTui, TuiTakeover, waitForHeadlessIdle, type TuiTakeoverStatus } from './tui-takeover.js';
 import type { PrivateCommandMode } from './native-command-policy.js';
 import { plainCommandText, PrivateCommands, privateSendCommand } from './private-commands.js';
@@ -21,7 +21,7 @@ import { buildRotationContext, handoffPrompt, privateHandoffSummary, type Cancel
 import { listWorkspaceWorktrees } from './worktree-fallback.js';
 import { WorkspaceServices } from './workspace-services.js';
 interface Opened extends SessionSummary { recordId: string; quotaScope?: QuotaScopeRef; gatewayId?: string; warnings: { code: string }[] }
-export interface SessionSummary { id: string; targetId: string; nativeSessionId: string; status: HarnessSessionStatus }
+export interface SessionSummary { id: string; targetId: string; nativeSessionId: string; status: HarnessSessionStatus; servedModel?: string }
 interface AdapterSummary { targetId: string; displayName?: string; kind?: HarnessTargetKind; capabilities?: HarnessCapabilities; loginSharing?: string }
 interface MemberWorktree { repoId: string; branch: string; path: string; relativePath: string }
 type MemberWorktrees = Record<string, MemberWorktree[]>;
@@ -1652,12 +1652,14 @@ export class Members {
     const capabilitiesByTarget = new Map(adapters.map(a => [a.targetId, a.capabilities]));
     const adapterTargets = new Set(capabilitiesByTarget.keys());
     const bucketedTargets = bucketedTargetsFromAdapters(adapters);
-    return states.map(({ session, ...state }, index) => {
+    return Promise.all(states.map(async ({ session, ...state }, index) => {
       const member = snapshot.group.members[index];
       const { harness, identity } = resolveIdentity(catalog.resources, memberRef(member));
       const targetId = session?.targetId ?? harness?.targetId;
-      const scope = quotaScopeOf(memberRef(member), catalog, session, bucketedTargets);
-      const fallback = this.quota && memberFallbackStatus(snapshot.group, member, catalog, adapterTargets, unavailable, this.quota, session, bucketedTargets);
+      const quota = this.quota;
+      const projected = quota ? await scopedQuota(quota, memberRef(member), catalog, session, bucketedTargets) : undefined;
+      const scope = projected ? projected.scope : quotaScopeOf(memberRef(member), catalog, session, bucketedTargets);
+      const fallback = this.quota && await memberFallbackStatus(snapshot.group, member, catalog, adapterTargets, unavailable, this.quota, session, bucketedTargets);
       const capabilities = targetId === undefined ? undefined : capabilitiesByTarget.get(targetId);
       const savedCapabilities = harness && capabilitiesByTarget.get(harness.targetId);
       const openDesktop = savedCapabilities?.openDesktop === true && resolveSessionRoute(identity).mode === 'native';
@@ -1671,7 +1673,8 @@ export class Members {
         tui: this.tuiStatus(snapshot.workspaceId, member.id),
         gatewayId: scope?.scope === 'gateway' ? scope.id : undefined,
         quotaScope: scope,
-        quota: this.quota?.getScope(scope),
+        quota: projected?.snapshot,
+        ...(projected?.buckets && { quotaBuckets: projected.buckets }),
         ...(fallback && { fallback }),
         capabilities: {
           steer: capabilities?.steer === true,
@@ -1682,6 +1685,6 @@ export class Members {
           recoveryActions: (savedCapabilities?.recoveryActions ?? []).filter(action => action !== 'reopen-desktop' || openDesktop),
         },
       };
-    });
+    }));
   }
 }

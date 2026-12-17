@@ -4031,8 +4031,9 @@ b .written-mention-inline {
 
 .written-mcompact-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 3px 5px;
   min-width: 0;
 }
 
@@ -4062,6 +4063,7 @@ b .written-mention-inline {
 .written-mcompact-name {
   flex: 0 1 auto;
   min-width: 0;
+  max-width: 100%;
   font-size: var(--sp-text-data-small);
   font-weight: 600;
   color: var(--sp-ink);
@@ -4069,6 +4071,11 @@ b .written-mention-inline {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.written-mcompact-top:has(.written-mcompact-quota-inline) .written-mcompact-name {
+  flex: 1 0 max-content;
+  max-width: 100%;
 }
 
 .written-mcompact-lead {
@@ -4102,8 +4109,8 @@ b .written-mention-inline {
 
 .written-mcompact-quota-inline {
   margin-left: auto;
-  flex: 0 0 auto;
-  max-width: 56px;
+  flex: 0 1 auto;
+  max-width: 108px;
 }
 
 .written-quota-alert-pill {
@@ -4127,8 +4134,8 @@ b .written-mention-inline {
 
 .written-quota-alert-pill[data-compact="true"] {
   gap: 3px;
-  max-width: 56px;
-  padding: 0 4px;
+  max-width: 108px;
+  padding: 0 5px;
   font-size: 0.65rem;
 }
 

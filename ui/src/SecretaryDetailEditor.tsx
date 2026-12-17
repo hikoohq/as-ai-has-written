@@ -567,11 +567,19 @@ export function SecretaryDetailEditor({
     [identities, d.identity],
   );
 
-  const { quotaMap, adapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
+  const { quotaMap, quotaAccounts, adapterCapabilities, openQuickDerive, openScanHarness } = useWrittenIdentityContext();
   const persistedIdentityKey = encodeSecretaryIdentityKey(state?.config);
   const { options: richIdentityOptions, incompatibleCurrentKeys } = useMemo(
-    () => toInteractiveIdentityOptions(identities, quotaMap, adapterCapabilities, persistedIdentityKey),
-    [identities, quotaMap, adapterCapabilities, persistedIdentityKey],
+    () =>
+      toInteractiveIdentityOptions(
+        identities,
+        quotaMap,
+        adapterCapabilities,
+        persistedIdentityKey,
+        undefined,
+        quotaAccounts,
+      ),
+    [identities, quotaMap, quotaAccounts, adapterCapabilities, persistedIdentityKey],
   );
   const isBoundDispatchOnly = Boolean(d.identity && incompatibleCurrentKeys.has(d.identity));
   const { knownNamedIdentityIds, dispatchOnlyNamedIds } = useMemo(() => {

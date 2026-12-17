@@ -893,11 +893,11 @@ export function SecretaryDetailEditor({
       } else if (action === "start") {
         await bridge.invoke("secretary.session.start", { secretaryId });
         await Promise.all([loadDetail(), onRefreshAll()]);
-        onStatus("秘书会话已启动。");
+        onStatus(t("written.sec.sessionStarted", "秘书会话已启动。"));
       } else {
         await bridge.invoke("secretary.session.stop", { secretaryId });
         await Promise.all([loadDetail(), onRefreshAll()]);
-        onStatus("秘书会话已停止。");
+        onStatus(t("written.sec.sessionStopped", "秘书会话已停止。"));
       }
     } catch (err) {
       onStatus(formatVortexError(err), true);
@@ -970,8 +970,12 @@ export function SecretaryDetailEditor({
       <div className="written-empty-center">
         <EmptyState
           center
-          title={loading ? "正在加载秘书配置…" : "未能读取秘书配置"}
-          text={loadError || "正在读取 Soul、记忆与渠道绑定信息。"}
+          title={
+            loading
+              ? t("written.sec.loadingTitle", "正在加载秘书配置…")
+              : t("written.sec.loadFailedTitle", "未能读取秘书配置")
+          }
+          text={loadError || t("written.sec.loadingText", "正在读取 Soul、记忆与渠道绑定信息。")}
         />
       </div>
     );
@@ -1088,7 +1092,7 @@ export function SecretaryDetailEditor({
         subtitle={
           matchedIdentity
             ? [matchedIdentity.name, matchedIdentity.model].filter(Boolean).join(" · ")
-            : config.identity || config.harness || "未绑定身份"
+            : config.identity || config.harness || t("written.sec.unboundIdentity", "未绑定身份")
         }
         actions={
           <>
@@ -1220,7 +1224,7 @@ export function SecretaryDetailEditor({
                 >
                   <div ref={identityFieldRef}>
                     <Field
-                      label="绑定标准 Hikoo 身份"
+                      label={t("written.sec.detail.fieldIdentity", "绑定标准 Hikoo 身份")}
                       required={d.enabled}
                       reserveMessageSlot
                       error={
@@ -1230,8 +1234,14 @@ export function SecretaryDetailEditor({
                       }
                       hint={
                         isBoundDispatchOnly
-                          ? "当前绑定的身份属于「仅群聊派发」桌面适配器，不支持直连秘书，请改绑其他身份或停用。"
-                          : "先选定标准身份，名称、头像、AI 引擎、模型与自带工具将自动沿用，可在此按需覆写。"
+                          ? t(
+                              "written.sec.detail.fieldIdentityDispatchOnlyHint",
+                              "当前绑定的身份属于「仅群聊派发」桌面适配器，不支持直连秘书，请改绑其他身份或停用。",
+                            )
+                          : t(
+                              "written.sec.detail.fieldIdentityHint",
+                              "先选定标准身份，名称、头像、AI 引擎、模型与自带工具将自动沿用，可在此按需覆写。",
+                            )
                       }
                     >
                       {(() => {
@@ -1248,20 +1258,23 @@ export function SecretaryDetailEditor({
                               options={richIdentityOptions}
                               value={d.identity}
                               allowEmpty
-                              emptyLabel="（暂不绑定身份）"
-                              placeholder="请选择本机原生引擎或自定义身份"
+                              emptyLabel={t("written.sec.field.identityEmpty", "（暂不绑定身份）")}
+                              placeholder={t("written.sec.field.identityPh", "请选择本机原生引擎或自定义身份")}
                               preferredTags={["秘书"]}
                               emptyAction={makeEmptyScanAction(handleScanIdentity)}
                               onChange={applyIdentityChange}
                               footerAction={{
-                                label: "+ 快速派生身份",
+                                label: t("written.sec.field.quickDerive", "+ 快速派生身份"),
                                 onClick: () =>
                                   openQuickDerive((created) => {
                                     const nextVal = resolveQuickDeriveInteractiveKey(created, adapterCapabilities);
                                     if (!nextVal) {
                                       toast.push({
                                         tone: "error",
-                                        text: "刚派生的身份属于「仅群聊派发」桌面适配器，不支持直连秘书；身份已创建但未换绑。",
+                                        text: t(
+                                          "written.sec.err.quickDeriveDispatchOnlyEdit",
+                                          "刚派生的身份属于「仅群聊派发」桌面适配器，不支持直连秘书；身份已创建但未换绑。",
+                                        ),
                                       });
                                       return;
                                     }
@@ -1339,7 +1352,7 @@ export function SecretaryDetailEditor({
                   />
 
                   <Field
-                    label="秘书名称"
+                    label={t("written.sec.field.name", "秘书名称")}
                     htmlFor="sec-edit-name"
                     className="written-compact-field"
                     reserveMessageSlot
@@ -1354,16 +1367,22 @@ export function SecretaryDetailEditor({
                       className="sp-input"
                       aria-invalid={submitAttempted && !(d.name.trim() || matchedIdentity?.name.trim()) ? "true" : undefined}
                       value={d.name}
-                      placeholder={matchedIdentity?.name || "例如：主研发秘书"}
+                      placeholder={matchedIdentity?.name || t("written.sec.field.namePh", "例如：主研发秘书")}
                       onChange={(e) => patchDraft({ name: e.target.value })}
                     />
                     <div className="written-inherit-status">
                       {matchedIdentity?.name ? (
                         !d.name.trim() || d.name.trim() === matchedIdentity.name ? (
-                          <span className="written-inherit-pill">当前沿用身份名「{matchedIdentity.name}」</span>
+                          <span className="written-inherit-pill">
+                            {t("written.sec.field.nameInherited", "当前沿用身份名「{name}」", {
+                              name: matchedIdentity.name,
+                            })}
+                          </span>
                         ) : (
                           <>
-                            <span className="written-inherit-pill is-overridden">已自定义秘书名</span>
+                            <span className="written-inherit-pill is-overridden">
+                              {t("written.sec.field.nameOverridden", "已自定义秘书名")}
+                            </span>
                             {d.name.includes("{identity}") && draftNamePreview && (
                               <span className="written-inherit-pill">
                                 {t("written.memberModal.placeholderPreview", "当前渲染：{name}", { name: draftNamePreview })}
@@ -1374,7 +1393,9 @@ export function SecretaryDetailEditor({
                               className="written-inherit-reset"
                               onClick={() => patchDraft({ name: "" })}
                             >
-                              恢复默认（{matchedIdentity.name}）
+                              {t("written.sec.field.nameReset", "恢复默认（{name}）", {
+                                name: matchedIdentity.name,
+                              })}
                             </button>
                           </>
                         )
@@ -1383,33 +1404,38 @@ export function SecretaryDetailEditor({
                           {t("written.memberModal.placeholderPreview", "当前渲染：{name}", { name: draftNamePreview })}
                         </span>
                       ) : (
-                        <span className="written-inherit-muted">选定身份后可留空直接沿用身份名</span>
+                        <span className="written-inherit-muted">
+                          {t("written.sec.field.nameInheritedEmpty", "选定身份后留空即可沿用身份名")}
+                        </span>
                       )}
                     </div>
                   </Field>
 
                   <AvatarPickerField
                     key={secretaryId}
-                    label="秘书头像"
+                    label={t("written.sec.field.avatar", "秘书头像")}
                     hint={t("written.memberModal.fieldAvatarHint", "未覆写时直接沿用所选身份头像；支持本地上传（超 512KB 自动压缩，上限 20MB）或 https:// 链接。")}
                     value={d.avatar}
                     inheritedSrc={matchedIdentity?.avatar ?? ""}
-                    inheritedLabel="沿用身份头像"
-                    overriddenLabel="已自定义头像"
-                    resetLabel="恢复默认"
-                    fallbackName={draftNamePreview || d.name.trim() || matchedIdentity?.name || "秘书"}
+                    inheritedLabel={t("written.sec.field.avatarInherited", "沿用身份头像")}
+                    overriddenLabel={t("written.sec.field.avatarOverridden", "已自定义头像")}
+                    resetLabel={t("written.action.resetDefault", "恢复默认")}
+                    fallbackName={draftNamePreview || d.name.trim() || matchedIdentity?.name || t("written.sec.defaultName", "秘书")}
                     tone="gold"
                     onChange={(nextVal) => patchDraft({ avatar: nextVal })}
                     onBusyChange={setAvatarBusy}
                   />
 
-                  <Field label="一句话人设简介（展示在卡片摘要）" htmlFor="sec-edit-bio">
+                  <Field
+                    label={t("written.sec.detail.fieldBio", "一句话人设简介（展示在卡片摘要）")}
+                    htmlFor="sec-edit-bio"
+                  >
                     <input
                       id="sec-edit-bio"
                       className="sp-input"
                       value={d.bio}
                       maxLength={160}
-                      placeholder="例如：冷静务实的研发总管，偏爱结论先行"
+                      placeholder={t("written.sec.detail.fieldBioPh", "例如：冷静务实的研发总管，偏爱结论先行")}
                       onChange={(e) => patchDraft({ bio: e.target.value })}
                     />
                   </Field>
@@ -1456,7 +1482,7 @@ export function SecretaryDetailEditor({
                       checked={d.autoEscalateIdle}
                       onChange={(e) => patchDraft({ autoEscalateIdle: e.target.checked })}
                     />
-                    <span>自动处理所负责项目组的超时空闲提醒</span>
+                    <span>{t("written.sec.field.autoEscalateToggle", "自动处理所负责项目组的超时空闲提醒")}</span>
                   </label>
                   <label className="written-sec-checkbox">
                     <input
@@ -1464,7 +1490,7 @@ export function SecretaryDetailEditor({
                       checked={d.autoStart}
                       onChange={(e) => patchDraft({ autoStart: e.target.checked })}
                     />
-                    <span>随应用启动自动拉起并续接原会话</span>
+                    <span>{t("written.sec.detail.autoStartToggle", "随应用启动自动拉起并续接原会话")}</span>
                   </label>
 
                   <div className="wsc-rotation-box" data-wsc-rotation="">
@@ -1588,12 +1614,12 @@ export function SecretaryDetailEditor({
               title={t("written.sec.cardTags.title", "我的标签")}
               dirty={tagsDirty}
               subtitle={t("written.sec.cardTags.sub", "仅用于本机归类与筛选，增删改动随页面底部「保存」一并落盘本机。")}
-              ariaLabel="我的标签"
+              ariaLabel={t("written.sec.cardTags.title", "我的标签")}
             >
               {marketProvenance && (
                 <MarketCategoryList
                   categories={marketCategories}
-                  sourceLabel="市场"
+                  sourceLabel={t("written.sec.marketSourceLabel", "市场")}
                   version={marketProvenance.baseVersion}
                   hideWhenEmpty
                 />
@@ -1713,7 +1739,9 @@ export function SecretaryDetailEditor({
           "written.sec.cardGroups.reassignDialogText",
           "以下项目组当前由其他秘书负责：{names}。确认后将一并保存本页全部修改并改派给「{target}」。",
           {
-            names: reassigningGroups.map((g) => `「${g.name}」`).join("、"),
+            names: reassigningGroups
+              .map((g) => (locale.startsWith("en") ? `"${g.name}"` : `「${g.name}」`))
+              .join(locale.startsWith("en") ? ", " : "、"),
             target: secretaryDisplayName,
           },
         )}

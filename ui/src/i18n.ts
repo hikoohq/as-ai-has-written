@@ -54,6 +54,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.filter.userTags": { "zh-CN": "我的标签", en: "My Tags" },
   "written.filter.marketCat": { "zh-CN": "市场分类", en: "Category" },
   "written.sort.name": { "zh-CN": "按名称", en: "By Name" },
+  "written.sort.groups": { "zh-CN": "按负责组数", en: "By Groups" },
+  "written.sort.channels": { "zh-CN": "按渠道数", en: "By Channels" },
   "written.sort.id": { "zh-CN": "按 ID", en: "By ID" },
   "written.sort.members": { "zh-CN": "按成员数", en: "By Members" },
   "written.sort.status": { "zh-CN": "按状态", en: "By Status" },
@@ -1889,6 +1891,10 @@ const WRITTEN_MESSAGES: MessageBundle = {
     "zh-CN": "{groups} 组 · {channels} 账号",
     en: "{groups} groups · {channels} accounts",
   },
+  "written.sec.card.groupsOne": { "zh-CN": "{count} 组", en: "{count} group" },
+  "written.sec.card.groupsMany": { "zh-CN": "{count} 组", en: "{count} groups" },
+  "written.sec.card.accountsOne": { "zh-CN": "{count} 账号", en: "{count} account" },
+  "written.sec.card.accountsMany": { "zh-CN": "{count} 账号", en: "{count} accounts" },
   "written.sec.card.metricGroupsLabel": { "zh-CN": "负责项目组", en: "Managed Groups" },
   "written.sec.card.metricChannelsLabel": { "zh-CN": "挂载渠道账号", en: "Channel Accounts" },
   "written.sec.card.metricApprovalsLabel": { "zh-CN": "待批复", en: "Pending Approvals" },
@@ -3226,6 +3232,91 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.sec.recGov.permWorkspace": { "zh-CN": "工作区与仓库", en: "Workspaces & repos" },
   "written.sec.recGov.permGroups": { "zh-CN": "项目组协作", en: "Group operations" },
   "written.sec.recGov.permChannels": { "zh-CN": "外部渠道与插件", en: "Channels & plugins" },
+
+  // Secretary page & detail editor English copy polish
+  "written.err.noBridge": { "zh-CN": "未连接到宿主。", en: "Not connected to host." },
+  "written.channels.notFoundLocal": {
+    "zh-CN": "本机渠道列表中未找到 {id}",
+    en: "Channel {id} not found in local channel list.",
+  },
+  "written.sec.installMissingReceiptId": {
+    "zh-CN": "采用回执缺少本机秘书 ID。",
+    en: "Install receipt is missing a local secretary ID.",
+  },
+  "written.sec.installNotFoundLocal": {
+    "zh-CN": "本机秘书列表中未找到 {id}",
+    en: "Secretary {id} not found in local secretary list.",
+  },
+  "written.sec.draftCardMeta": {
+    "zh-CN": "新建秘书 · {identity}",
+    en: "New Secretary · {identity}",
+  },
+  "written.sec.discardCreate.title": {
+    "zh-CN": "放弃新建秘书草稿？",
+    en: "Discard new secretary draft?",
+  },
+  "written.sec.discardCreate.text": {
+    "zh-CN": "当前新建表单中已有未保存内容，离开将放弃草稿，确定继续吗？",
+    en: "The new secretary form has unsaved changes. Leaving will discard this draft. Continue?",
+  },
+  "written.sec.discardCreate.confirm": { "zh-CN": "放弃并离开", en: "Discard & Leave" },
+  "written.sec.discardEdit.title": { "zh-CN": "放弃未保存修改？", en: "Discard unsaved changes?" },
+  "written.sec.discardEdit.text": {
+    "zh-CN": "当前秘书存在未保存改动，切换将放弃草稿，确定继续吗？",
+    en: "This secretary has unsaved changes. Switching will discard your edits. Continue?",
+  },
+  "written.sec.discardEdit.textWithAreas": {
+    "zh-CN": "当前秘书存在未保存改动（{areas}），切换将放弃草稿，确定继续吗？",
+    en: "This secretary has unsaved changes ({areas}). Switching will discard your edits. Continue?",
+  },
+  "written.sec.discardEdit.confirm": { "zh-CN": "放弃并切换", en: "Discard & Switch" },
+  "written.sec.discardChannel.text": {
+    "zh-CN": "当前外部渠道账号存在未保存改动，切换页签将放弃草稿，确定继续吗？",
+    en: "This external channel account has unsaved changes. Switching tabs will discard your edits. Continue?",
+  },
+  "written.sec.discardChannel.textWithAreas": {
+    "zh-CN": "当前外部渠道账号存在未保存改动（{areas}），切换页签将放弃草稿，确定继续吗？",
+    en: "This external channel account has unsaved changes ({areas}). Switching tabs will discard your edits. Continue?",
+  },
+  "written.sec.sessionStarted": { "zh-CN": "秘书会话已启动。", en: "Secretary session started." },
+  "written.sec.sessionStopped": { "zh-CN": "秘书会话已停止。", en: "Secretary session stopped." },
+  "written.sec.loadingTitle": { "zh-CN": "正在加载秘书配置…", en: "Loading secretary settings…" },
+  "written.sec.loadFailedTitle": { "zh-CN": "未能读取秘书配置", en: "Failed to load secretary settings" },
+  "written.sec.loadingText": {
+    "zh-CN": "正在读取 Soul、记忆与渠道绑定信息。",
+    en: "Loading SOUL, memory, and channel binding details.",
+  },
+  "written.sec.unboundIdentity": { "zh-CN": "未绑定身份", en: "No identity bound" },
+  "written.sec.detail.fieldIdentity": {
+    "zh-CN": "绑定标准 Hikoo 身份",
+    en: "Bound Standard Hikoo Identity",
+  },
+  "written.sec.detail.fieldIdentityHint": {
+    "zh-CN": "先选定标准身份，名称、头像、AI 引擎、模型与自带工具将自动沿用，可在此按需覆写。",
+    en: "Select a standard identity to inherit its name, avatar, AI engine, model, and built-in tools; override as needed below.",
+  },
+  "written.sec.detail.fieldIdentityDispatchOnlyHint": {
+    "zh-CN": "当前绑定的身份属于「仅群聊派发」桌面适配器，不支持直连秘书，请改绑其他身份或停用。",
+    en: "The bound identity uses a dispatch-only desktop adapter and cannot connect directly to a secretary. Select another identity or disable it.",
+  },
+  "written.sec.err.quickDeriveDispatchOnlyEdit": {
+    "zh-CN": "刚派生的身份属于「仅群聊派发」桌面适配器，不支持直连秘书；身份已创建但未换绑。",
+    en: "The derived identity uses a dispatch-only desktop adapter and cannot be used for a secretary. It was created, but the binding was not changed.",
+  },
+  "written.sec.detail.fieldBio": {
+    "zh-CN": "一句话人设简介（展示在卡片摘要）",
+    en: "One-line Persona Bio (shown on card summary)",
+  },
+  "written.sec.detail.fieldBioPh": {
+    "zh-CN": "例如：冷静务实的研发总管，偏爱结论先行",
+    en: "e.g. Pragmatic engineering lead who prefers concise summaries",
+  },
+  "written.sec.detail.autoStartToggle": {
+    "zh-CN": "随应用启动自动拉起并续接原会话",
+    en: "Auto-start and resume session on app launch",
+  },
+  "written.sec.marketSourceLabel": { "zh-CN": "市场", en: "Market" },
+  "written.sec.defaultName": { "zh-CN": "秘书", en: "Secretary" },
 };
 
 i18n.register(WRITTEN_MESSAGES);

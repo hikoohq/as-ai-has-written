@@ -108,6 +108,26 @@ function isReducedMotionActive(): boolean {
   return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
 }
 
+export function formatSecretaryCardCounts(groupCount: number, channelCount: number): string {
+  const groupsText =
+    groupCount === 1
+      ? t("written.sec.card.groupsOne", "{count} 组", { count: groupCount })
+      : t("written.sec.card.groupsMany", "{count} 组", { count: groupCount });
+  const accountsText =
+    channelCount === 1
+      ? t("written.sec.card.accountsOne", "{count} 账号", { count: channelCount })
+      : t("written.sec.card.accountsMany", "{count} 账号", { count: channelCount });
+  return `${groupsText} · ${accountsText}`;
+}
+
+export function buildSecretarySortOptions(): FilterSortOption[] {
+  return [
+    { value: "name", label: t("written.sort.name", "按名称") },
+    { value: "groups", label: t("written.sort.groups", "按负责组数") },
+    { value: "channels", label: t("written.sort.channels", "按渠道数") },
+  ];
+}
+
 export interface SecretaryPageProps {
   catalog: CatalogResponse;
   loaded?: boolean;
@@ -185,11 +205,11 @@ export function SecretaryPage({
     requiredCatalogSeq: number;
   } | null>(null);
   const handledOnboardingCreateSeqRef = useRef(0);
-  const [createDraftPreview, setCreateDraftPreview] = useState<SecretaryCreateDraftPreview>({
-    name: "新建秘书",
+  const [createDraftPreview, setCreateDraftPreview] = useState<SecretaryCreateDraftPreview>(() => ({
+    name: t("written.sec.previewFallback", "新建秘书"),
     avatar: "",
-    identityName: "未选身份",
-  });
+    identityName: t("written.sec.previewNoIdentity", "未选身份"),
+  }));
   const [justCreatedId, setJustCreatedId] = useState<string | null>(null);
   const [flipGhost, setFlipGhost] = useState<FlipGhostState | null>(null);
   const [discardConfirm, setDiscardConfirm] = useState<{
@@ -259,7 +279,7 @@ export function SecretaryPage({
     const expectedPluginId = typeof options === "string" ? options : options?.expectedPluginId;
     const throwOnError = Boolean(expectedPluginId) || (typeof options === "object" && Boolean(options?.throwOnError));
     if (!bridge) {
-      if (throwOnError) throw new Error("未连接到宿主。");
+      if (throwOnError) throw new Error(t("written.err.noBridge", "未连接到宿主。"));
       return;
     }
     const seq = ++channelsSeqRef.current;
@@ -279,7 +299,7 @@ export function SecretaryPage({
         };
       });
       if (expectedPluginId && !normalized.some(group => group.pluginId === expectedPluginId))
-        throw new Error("本机渠道列表中未找到 " + expectedPluginId);
+        throw new Error(t("written.channels.notFoundLocal", "本机渠道列表中未找到 {id}", { id: expectedPluginId }));
       if (seq !== channelsSeqRef.current) return;
       setChannelGroups(normalized);
       setNetworkRouting(res && "networkRouting" in res ? res.networkRouting : undefined);
@@ -460,28 +480,29 @@ export function SecretaryPage({
     (action: () => void) => {
       if (createOpen && createDirtyRef.current) {
         setDiscardConfirm({
-          title: "放弃新建秘书草稿？",
-          text: "当前新建表单中已有未保存内容，离开将放弃草稿，确定继续吗？",
-          confirmLabel: "放弃并离开",
+          title: t("written.sec.discardCreate.title", "放弃新建秘书草稿？"),
+          text: t("written.sec.discardCreate.text", "当前新建表单中已有未保存内容，离开将放弃草稿，确定继续吗？"),
+          confirmLabel: t("written.sec.discardCreate.confirm", "放弃并离开"),
           action,
         });
         return;
       }
       if (!createOpen && editorDirtyRef.current.dirty) {
-        const areaText = editorDirtyRef.current.labels.length
-          ? `（${editorDirtyRef.current.labels.join("、")}）`
-          : "";
+        const listSep = locale.startsWith("en") ? ", " : "、";
+        const areas = editorDirtyRef.current.labels.join(listSep);
         setDiscardConfirm({
-          title: "放弃未保存修改？",
-          text: `当前秘书存在未保存改动${areaText}，切换将放弃草稿，确定继续吗？`,
-          confirmLabel: "放弃并切换",
+          title: t("written.sec.discardEdit.title", "放弃未保存修改？"),
+          text: areas
+            ? t("written.sec.discardEdit.textWithAreas", "当前秘书存在未保存改动（{areas}），切换将放弃草稿，确定继续吗？", { areas })
+            : t("written.sec.discardEdit.text", "当前秘书存在未保存改动，切换将放弃草稿，确定继续吗？"),
+          confirmLabel: t("written.sec.discardEdit.confirm", "放弃并切换"),
           action,
         });
         return;
       }
       action();
     },
-    [createOpen],
+    [createOpen, locale],
   );
 
   const openCreatePane = useCallback(() => {
@@ -579,7 +600,7 @@ export function SecretaryPage({
   }, [createOpen, createExiting, guardUnsavedThen, closeCreatePane, tier]);
 
   const handleCreateSecretary = async (payload: SecretaryConfigPayload, sourceRect: DOMRect | null) => {
-    if (!bridge) throw new Error("未连接到宿主。");
+    if (!bridge) throw new Error(t("written.err.noBridge", "未连接到宿主。"));
     const seq = createSeqRef.current;
     const identityLabel = createDraftPreview.identityName;
     const created = await bridge.invoke<{ config: SecretaryConfig }>("secretary.create", { ...payload });
@@ -587,12 +608,12 @@ export function SecretaryPage({
     const stillActive = () => createSeqRef.current === seq && createOpenRef.current;
     if (!stillActive()) {
       await refreshAll();
-      onStatus(`已新建秘书「${createdName}」。`);
+      onStatus(t("written.sec.createdStatus", "已新建秘书「{name}」。", { name: createdName }));
       return;
     }
     await refreshAll();
     if (!stillActive()) {
-      onStatus(`已新建秘书「${createdName}」。`);
+      onStatus(t("written.sec.createdStatus", "已新建秘书「{name}」。", { name: createdName }));
       return;
     }
     if (!isReducedMotionActive() && sourceRect && sourceRect.width > 0) {
@@ -656,7 +677,7 @@ export function SecretaryPage({
       if (sec.fromMarket || sec.market) marketOriginCount += 1;
       else localOriginCount += 1;
     }
-    const tags = [...tagSet].sort((a, b) => a.localeCompare(b, "zh-CN"));
+    const tags = [...tagSet].sort((a, b) => a.localeCompare(b, locale));
     const originField = buildOriginFilterField(localOriginCount, marketOriginCount);
     const fields: FilterField[] = [
       ...(originField ? [originField] : []),
@@ -689,12 +710,8 @@ export function SecretaryPage({
   }, [secretaries, locale]);
 
   const sortOptions = useMemo<FilterSortOption[]>(
-    () => [
-      { value: "name", label: "按名称" },
-      { value: "groups", label: "按负责组数" },
-      { value: "channels", label: "按渠道数" },
-    ],
-    [],
+    () => buildSecretarySortOptions(),
+    [locale],
   );
 
   const filteredSecretaries = useMemo(() => {
@@ -801,10 +818,7 @@ export function SecretaryPage({
       (sec.harness
         ? t("written.sec.card.defaultHarness", "{harness}（默认）", { harness: sec.harness })
         : t("written.sec.card.noIdentity", "未选身份"));
-    const countsLabel = t("written.sec.card.counts", "{groups} 组 · {channels} 账号", {
-      groups: sec.groupCount,
-      channels: sec.channelCount ?? 0,
-    });
+    const countsLabel = formatSecretaryCardCounts(sec.groupCount, sec.channelCount ?? 0);
 
     return {
       title: displayName,
@@ -870,7 +884,7 @@ export function SecretaryPage({
     if (!wrap) return;
     const cells = wrap.querySelectorAll<HTMLElement>(".paper-cardlist-cell[data-card-key]");
     let cardEl: HTMLElement | null = null;
-    for (const cell of cells) {
+    for (const cell of Array.from(cells)) {
       if (cell.dataset.cardKey === pending.id) {
         cardEl = cell;
         break;
@@ -969,7 +983,9 @@ export function SecretaryPage({
                 createOpen ? (
                   <PaperDraftCard
                     title={createDraftPreview.name}
-                    meta={`新建秘书 · ${createDraftPreview.identityName}`}
+                    meta={t("written.sec.draftCardMeta", "新建秘书 · {identity}", {
+                      identity: createDraftPreview.identityName,
+                    })}
                     leading={
                       <AvatarBadge
                         src={createDraftPreview.avatar || undefined}
@@ -1319,12 +1335,12 @@ export function SecretaryPage({
       onBack={() => setMarketOpen(null)}
       backLabel={t("written.sec.backToMine", "← 返回我的秘书")}
       onInstalled={async ({ target }) => {
-        if (!bridge) throw new Error("未连接到宿主。");
+        if (!bridge) throw new Error(t("written.err.noBridge", "未连接到宿主。"));
         const ids = target.targets.filter((row) => row.kind === "secretary").map((row) => row.id);
-        if (!ids.length) throw new Error("采用回执缺少本机秘书 ID。");
+        if (!ids.length) throw new Error(t("written.sec.installMissingReceiptId", "采用回执缺少本机秘书 ID。"));
         const { secretaries: listed } = await bridge.invoke<CatalogResponse>("groups.list", {});
         const missing = ids.find((id) => !listed?.some((row) => row.id === id));
-        if (missing) throw new Error("本机秘书列表中未找到 " + missing);
+        if (missing) throw new Error(t("written.sec.installNotFoundLocal", "本机秘书列表中未找到 {id}", { id: missing }));
         try {
           await onRefreshCatalog({ throwOnError: true });
         } catch {
@@ -1491,13 +1507,14 @@ export function SecretaryPage({
             return;
           }
           if (activeTab === "channels" && marketOpen !== "channels" && channelDirtyRef.current.dirty) {
-            const areaText = channelDirtyRef.current.labels.length
-              ? `（${channelDirtyRef.current.labels.join("、")}）`
-              : "";
+            const listSep = locale.startsWith("en") ? ", " : "、";
+            const areas = channelDirtyRef.current.labels.join(listSep);
             setDiscardConfirm({
-              title: "放弃未保存修改？",
-              text: `当前外部渠道账号存在未保存改动${areaText}，切换页签将放弃草稿，确定继续吗？`,
-              confirmLabel: "放弃并切换",
+              title: t("written.sec.discardEdit.title", "放弃未保存修改？"),
+              text: areas
+                ? t("written.sec.discardChannel.textWithAreas", "当前外部渠道账号存在未保存改动（{areas}），切换页签将放弃草稿，确定继续吗？", { areas })
+                : t("written.sec.discardChannel.text", "当前外部渠道账号存在未保存改动，切换页签将放弃草稿，确定继续吗？"),
+              confirmLabel: t("written.sec.discardEdit.confirm", "放弃并切换"),
               action: commitSwitch,
             });
             return;
@@ -1512,7 +1529,7 @@ export function SecretaryPage({
         title={discardConfirm?.title}
         text={discardConfirm?.text}
         confirmLabel={discardConfirm?.confirmLabel}
-        cancelLabel="继续编辑"
+        cancelLabel={t("written.memberModal.keepEditing", "继续编辑")}
         danger
         onConfirm={() => {
           const next = discardConfirm?.action;

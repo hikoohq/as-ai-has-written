@@ -119,11 +119,11 @@ export function messageSenderKey(msg: { from: string; xSecretary?: { id?: string
 
 export const HIDE_SYSTEM_NOTICES_STORAGE_KEY = "written.hide-system-notices";
 
-type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+type StorageLike = Pick<Storage, "getItem" | "setItem">;
 type Listener = (hidden: boolean) => void;
 
 const listeners = new Set<Listener>();
-let storageBound = false;
+let boundWindow: Window | null = null;
 
 function defaultStorage(): StorageLike | null {
   try {
@@ -134,20 +134,20 @@ function defaultStorage(): StorageLike | null {
 }
 
 export function readHideSystemNotices(storage: Pick<Storage, "getItem"> | null = defaultStorage()): boolean {
-  if (!storage) return false;
+  if (!storage) return true;
   try {
     const raw = storage.getItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY);
-    return raw === "1" || raw === "true";
+    if (raw === "0" || raw === "false") return false;
+    return true;
   } catch {
-    return false;
+    return true;
   }
 }
 
-export function writeHideSystemNotices(hidden: boolean, storage: StorageLike | null = defaultStorage()): void {
+export function writeHideSystemNotices(hidden: boolean, storage: Pick<Storage, "setItem"> | null = defaultStorage()): void {
   if (!storage) return;
   try {
-    if (hidden) storage.setItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY, "1");
-    else storage.removeItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY);
+    storage.setItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY, hidden ? "1" : "0");
   } catch {
     // Ignore storage quota / security errors.
   }
@@ -164,8 +164,8 @@ function emitHideSystemNotices(hidden: boolean): void {
 }
 
 function ensureStorageListener(): void {
-  if (storageBound || typeof window === "undefined") return;
-  storageBound = true;
+  if (typeof window === "undefined" || boundWindow === window || typeof window.addEventListener !== "function") return;
+  boundWindow = window;
   window.addEventListener("storage", (event) => {
     if (event.key !== HIDE_SYSTEM_NOTICES_STORAGE_KEY && event.key !== null) return;
     emitHideSystemNotices(readHideSystemNotices());

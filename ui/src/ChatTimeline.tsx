@@ -46,6 +46,7 @@ import {
   messageSenderKey,
   resolveDeliveryStatusInfo,
 } from "./system-notice-pref.js";
+import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
 import { readChatScrollAnchor, resolveVisibleAnchorId, useChatScrollAnchor } from "./useChatScrollAnchor.js";
 import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
 import {
@@ -862,7 +863,7 @@ export function ChatTimeline({
   chat,
   previewing = false,
   statuses,
-  hideSystemNotices = false,
+  hideSystemNotices = true,
   onShowSystemNotices,
   memberAvatars,
   secretaryAvatars,
@@ -1252,11 +1253,7 @@ export function ChatTimeline({
           <>
             {hideSystemNotices && hiddenSystemCount > 0 ? (
               <div className="written-sys-hidden-empty" data-system-notices-empty="">
-                <span>
-                  {t("written.chat.onlySystemHidden", "当前已隐藏 {count} 条系统提示", {
-                    count: hiddenSystemCount,
-                  })}
-                </span>
+                <span>{formatHiddenSystemNoticesSummary(hiddenSystemCount)}</span>
                 {onShowSystemNotices && (
                   <Button size="small" variant="quiet" onClick={onShowSystemNotices}>
                     {t("written.chat.showSystemNotices", "显示系统提示")}

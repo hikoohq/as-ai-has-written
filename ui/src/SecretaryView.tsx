@@ -67,7 +67,7 @@ import {
   type SecretaryViewSnapshot,
 } from "./secretary-snapshot.js";
 import { isSecretarySystemNotice } from "./system-notice-pref.js";
-import { useHideSystemNotices } from "./SystemNoticeToggle.js";
+import { buildHideSystemNoticesMenuItem, useHideSystemNotices } from "./SystemNoticeToggle.js";
 import {
   isPrivateCommandError,
   localizePrivateCommandNotice,
@@ -1484,13 +1484,12 @@ export function SecretaryView({
       hidden: !canEnterTui,
       onSelect: () => void runHeaderAction("enter-tui"),
     },
-    {
-      id: "toggle-sys",
-      label: hideSystemNotices
-        ? `${t("written.sec.more.showSys", "显示系统提示")}${hiddenSystemCount ? ` (${hiddenSystemCount})` : ""}`
-        : t("written.sec.more.hideSys", "隐藏系统提示"),
-      onSelect: () => setHideSystemNotices((prev) => !prev),
-    },
+    buildHideSystemNoticesMenuItem(
+      hideSystemNotices,
+      hiddenSystemCount,
+      () => setHideSystemNotices((prev) => !prev),
+      { separatorBefore: true },
+    ),
     {
       id: "toggle-layout",
       label:

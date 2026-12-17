@@ -52,7 +52,7 @@ import { clearNoticeIfMatching } from "./seat-resume-notice.js";
 import { ProgressBar } from "./ProgressBar.js";
 import { ProgressEditorDrawer } from "./ProgressEditorDrawer.js";
 import { isGroupSystemNotice } from "./system-notice-pref.js";
-import { useHideSystemNotices } from "./SystemNoticeToggle.js";
+import { buildHideSystemNoticesMenuItem, useHideSystemNotices } from "./SystemNoticeToggle.js";
 import { t } from "./i18n.js";
 import { readQuoteDraft, saveQuoteDraft } from "./composer-drafts.js";
 import { appendDraftQuote, type DraftQuoteItem } from "./quote-helpers.js";
@@ -566,11 +566,11 @@ export function GroupWorkspaceView({
   const hiddenSystemCount = useMemo(() => {
     if (!hideSystemNotices) return 0;
     let count = 0;
-    for (const ev of data.chat?.events ?? []) {
+    for (const ev of timelineChat?.events ?? []) {
       if (ev.type === "message" && isGroupSystemNotice(ev)) count += 1;
     }
     return count;
-  }, [data.chat?.events, hideSystemNotices]);
+  }, [timelineChat?.events, hideSystemNotices]);
 
   const openMemberContext = useCallback((memberId: string) => {
     clearSeatResumeBusyNotice();
@@ -1011,14 +1011,12 @@ export function GroupWorkspaceView({
       icon: <Icon name="settings" />,
       onSelect: () => onOpenGroupConfig(workspaceId),
     },
-    {
-      id: "toggle-sys",
-      label: hideSystemNotices
-        ? `${t("written.sec.more.showSys", "显示系统提示")}${hiddenSystemCount ? ` (${hiddenSystemCount})` : ""}`
-        : t("written.sec.more.hideSys", "隐藏系统提示"),
-      separatorBefore: true,
-      onSelect: () => setHideSystemNotices((prev) => !prev),
-    },
+    buildHideSystemNoticesMenuItem(
+      hideSystemNotices,
+      hiddenSystemCount,
+      () => setHideSystemNotices((prev) => !prev),
+      { separatorBefore: true },
+    ),
     {
       id: "toggle-layout",
       label:

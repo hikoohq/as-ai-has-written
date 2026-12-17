@@ -1,13 +1,173 @@
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
+import { i18n } from "@hikoo-core/ai-weaver-ui";
 import {
+  HIDE_SYSTEM_NOTICES_STORAGE_KEY,
   bucketUnreportedTurns,
   computeTailUnread,
   isGroupSystemNotice,
   isSecretarySystemNotice,
+  readHideSystemNotices,
   resolveVisibleAnchorId,
   sameUnreportedTurns,
+  setHideSystemNotices,
+  subscribeHideSystemNotices,
+  writeHideSystemNotices,
 } from "./system-notice-pref.js";
+import { buildHideSystemNoticesMenuItem, formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
+
+function createMemoryStorage() {
+  const map = new Map<string, string>();
+  let removeCalls = 0;
+  return {
+    get removeCalls() {
+      return removeCalls;
+    },
+    getItem(key: string): string | null {
+      return map.has(key) ? (map.get(key) ?? null) : null;
+    },
+    setItem(key: string, value: string): void {
+      map.set(key, String(value));
+    },
+    removeItem(key: string): void {
+      removeCalls += 1;
+      map.delete(key);
+    },
+    clear(): void {
+      map.clear();
+    },
+  };
+}
+
+test("hide-system-notices preference defaults to true and persists explicit false without rebound", () => {
+  const storage = createMemoryStorage();
+
+  // Null storage, throwing storage, and unset key all default to true.
+  assert.equal(readHideSystemNotices(null), true);
+  assert.equal(
+    readHideSystemNotices({
+      getItem() {
+        throw new Error("storage blocked");
+      },
+    }),
+    true,
+  );
+  assert.equal(readHideSystemNotices(storage), true);
+
+  // Explicit false writes "0" (never removeItem) so subsequent reads / reloads stay false.
+  writeHideSystemNotices(false, storage);
+  assert.equal(storage.getItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY), "0");
+  assert.equal(storage.removeCalls, 0);
+  assert.equal(readHideSystemNotices(storage), false);
+
+  // Legacy "false" string is also respected as false.
+  storage.setItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY, "false");
+  assert.equal(readHideSystemNotices(storage), false);
+
+  // Explicit true writes "1" and reads back true.
+  writeHideSystemNotices(true, storage);
+  assert.equal(storage.getItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY), "1");
+  assert.equal(readHideSystemNotices(storage), true);
+
+  // Legacy "true" string and empty / invalid values all fall back to default true.
+  for (const raw of ["true", "", "yes", "2", "invalid"]) {
+    storage.setItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY, raw);
+    assert.equal(readHideSystemNotices(storage), true, `expected ${JSON.stringify(raw)} to resolve to true`);
+  }
+
+  // Null / throwing setItem is safely ignored.
+  assert.doesNotThrow(() => writeHideSystemNotices(false, null));
+  assert.doesNotThrow(() =>
+    writeHideSystemNotices(false, {
+      setItem() {
+        throw new Error("quota exceeded");
+      },
+    }),
+  );
+});
+
+test("hide-system-notices syncs across subscribers and cross-window storage events including clear", () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const storage = createMemoryStorage();
+  const storageHandlers: Array<(event: { key: string | null }) => void> = [];
+  (globalThis as { window?: unknown }).window = {
+    localStorage: storage,
+    addEventListener(type: string, handler: (event: { key: string | null }) => void) {
+      if (type === "storage") storageHandlers.push(handler);
+    },
+  };
+
+  const received: boolean[] = [];
+  const unsubscribe = subscribeHideSystemNotices((hidden) => {
+    received.push(hidden);
+  });
+
+  try {
+    assert.equal(readHideSystemNotices(), true);
+
+    setHideSystemNotices(false);
+    assert.equal(storage.getItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY), "0");
+    assert.deepEqual(received, [false]);
+
+    setHideSystemNotices(true);
+    assert.equal(storage.getItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY), "1");
+    assert.deepEqual(received, [false, true]);
+
+    // Simulated update from another window: set "0" -> notifies false.
+    storage.setItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY, "0");
+    for (const fn of storageHandlers) fn({ key: HIDE_SYSTEM_NOTICES_STORAGE_KEY });
+    assert.deepEqual(received, [false, true, false]);
+
+    // Unrelated storage key is ignored.
+    for (const fn of storageHandlers) fn({ key: "unrelated.key" });
+    assert.deepEqual(received, [false, true, false]);
+
+    // Storage clear (event.key === null) restores default true.
+    storage.clear();
+    for (const fn of storageHandlers) fn({ key: null });
+    assert.deepEqual(received, [false, true, false, true]);
+  } finally {
+    unsubscribe();
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test("hide-system-notices shared menu item exposes checked state, hidden count, and bilingual copy", () => {
+  const prevLocale = i18n.get();
+  let toggled = 0;
+  try {
+    i18n.set("zh-CN");
+    const checkedZh = buildHideSystemNoticesMenuItem(true, 3, () => {
+      toggled += 1;
+    }, { separatorBefore: true });
+    assert.equal(checkedZh.id, "toggle-sys");
+    assert.equal(checkedZh.checked, true);
+    assert.equal(checkedZh.separatorBefore, true);
+    assert.equal(checkedZh.label, "隐藏系统提示");
+    assert.equal(checkedZh.description, "当前已隐藏 3 条系统提示");
+    checkedZh.onSelect();
+    assert.equal(toggled, 1);
+
+    const checkedZeroZh = buildHideSystemNoticesMenuItem(true, 0, () => undefined);
+    assert.equal(checkedZeroZh.checked, true);
+    assert.equal(checkedZeroZh.description, undefined);
+
+    const uncheckedZh = buildHideSystemNoticesMenuItem(false, 3, () => undefined);
+    assert.equal(uncheckedZh.checked, false);
+    assert.equal(uncheckedZh.description, undefined);
+
+    i18n.set("en");
+    const checkedOneEn = buildHideSystemNoticesMenuItem(true, 1, () => undefined);
+    assert.equal(checkedOneEn.label, "Hide system notices");
+    assert.equal(checkedOneEn.description, "1 system notice is currently hidden");
+    assert.equal(formatHiddenSystemNoticesSummary(3), "3 system notices are currently hidden");
+    assert.equal(/[\u4e00-\u9fff]/.test(String(checkedOneEn.label)), false);
+    assert.equal(/[\u4e00-\u9fff]/.test(String(checkedOneEn.description)), false);
+  } finally {
+    i18n.set(prevLocale);
+  }
+});
 
 test("secretary hide predicate uses noise whitelist and preserves group replies, escalations, and approvals", () => {
   assert.equal(isSecretarySystemNotice({ role: "system", kind: "patrol", text: "巡检正常" }), true);

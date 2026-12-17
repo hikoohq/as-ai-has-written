@@ -35,6 +35,7 @@ import {
 import type { PrivateSlashAlternativeHandlers } from "./usePrivateSlash.js";
 import { SelectionQuoteBar } from "./SelectionQuoteBar.js";
 import { LEGACY_PATROL_JSON_RE } from "./system-notice-pref.js";
+import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
 import { TuiHistoryCard } from "./TuiHistoryCard.js";
 import {
   formatDay,
@@ -759,7 +760,7 @@ export function SecretaryChatList({
   secretaryName,
   secretaryAvatar,
   messages,
-  hideSystemNotices = false,
+  hideSystemNotices = true,
   hiddenSystemCount = 0,
   onShowSystemNotices,
   hasMore,
@@ -938,11 +939,7 @@ export function SecretaryChatList({
           {renderItems.length === 0 && !liveTurnHost ? (
             hideSystemNotices && hiddenSystemCount > 0 ? (
               <div className="written-sys-hidden-empty" data-system-notices-empty="">
-                <span>
-                  {t("written.chat.onlySystemHidden", "当前已隐藏 {count} 条系统提示", {
-                    count: hiddenSystemCount,
-                  })}
-                </span>
+                <span>{formatHiddenSystemNoticesSummary(hiddenSystemCount)}</span>
                 {onShowSystemNotices && (
                   <Button size="small" variant="quiet" onClick={onShowSystemNotices}>
                     {t("written.chat.showSystemNotices", "显示系统提示")}

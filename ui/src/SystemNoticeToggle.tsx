@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { Button, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Button, useUiLocale, type ActionMenuItem } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { Icon } from "./Icon.js";
 import {
@@ -10,18 +10,48 @@ import {
 
 export function useHideSystemNotices(): [boolean, (next: boolean | ((prev: boolean) => boolean)) => void] {
   const [hidden, setHidden] = useState<boolean>(() => readHideSystemNotices());
+  const hiddenRef = useRef(hidden);
+  hiddenRef.current = hidden;
 
   useEffect(() => {
-    setHidden(readHideSystemNotices());
-    return subscribeHideSystemNotices(setHidden);
+    const current = readHideSystemNotices();
+    hiddenRef.current = current;
+    setHidden(current);
+    return subscribeHideSystemNotices((next) => {
+      hiddenRef.current = next;
+      setHidden(next);
+    });
   }, []);
 
   const update = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
-    const resolved = typeof next === "function" ? next(readHideSystemNotices()) : next;
+    const resolved = typeof next === "function" ? next(hiddenRef.current) : next;
+    hiddenRef.current = resolved;
     setHideSystemNotices(resolved);
   }, []);
 
   return [hidden, update];
+}
+
+export function formatHiddenSystemNoticesSummary(count: number): string {
+  return count === 1
+    ? t("written.chat.onlySystemHiddenOne", "当前已隐藏 1 条系统提示")
+    : t("written.chat.onlySystemHidden", "当前已隐藏 {count} 条系统提示", { count });
+}
+
+export function buildHideSystemNoticesMenuItem(
+  hidden: boolean,
+  hiddenCount: number,
+  onToggle: () => void,
+  options?: { separatorBefore?: boolean },
+): ActionMenuItem {
+  return {
+    id: "toggle-sys",
+    label: t("written.sec.more.hideSys", "隐藏系统提示"),
+    description: hidden && hiddenCount > 0 ? formatHiddenSystemNoticesSummary(hiddenCount) : undefined,
+    checked: hidden,
+    separatorBefore: options?.separatorBefore,
+    onSelect: onToggle,
+  };
 }
 
 export interface SystemNoticeToggleProps {

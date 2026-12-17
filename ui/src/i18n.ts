@@ -1527,6 +1527,10 @@ const WRITTEN_MESSAGES: MessageBundle = {
     "zh-CN": "点击恢复显示系统提示",
     en: "Click to show system notices again",
   },
+  "written.chat.onlySystemHiddenOne": {
+    "zh-CN": "当前已隐藏 1 条系统提示",
+    en: "1 system notice is currently hidden",
+  },
   "written.chat.onlySystemHidden": {
     "zh-CN": "当前已隐藏 {count} 条系统提示",
     en: "{count} system notices are currently hidden",

@@ -1,4 +1,4 @@
-import { forbidden, invalidArgument, isHistorianFeatureEnabled, MARKET_CAPABILITY, MARKET_PLUGIN_ID,
+import { forbidden, invalidArgument, isHistorianFeatureEnabled, MARKET_CAPABILITY, MARKET_PLUGIN_ID, notFound,
   type HistorianFeatureMode, type PluginHostBridge } from '@hikoo-core/ai-law-contracts';
 import { object } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
@@ -24,6 +24,10 @@ const chiefActions = new Set([
   'app.restart', 'autostart.get', 'templates.delete', 'relay.create', 'relay.updatePolicy',
   'listPrefs.setMany', 'autostart.set', 'relay.list', 'preferences.update', 'historian.config.saveGlobal', 'relay.send', 'listPrefs.set',
   'listPrefs.archiveCompleted',
+]);
+const backgroundReversibleActions = new Set([
+  'members.start', 'members.stop', 'members.restart', 'members.interrupt', 'members.recover',
+  'members.fallback.apply', 'members.fallback.restore',
 ]);
 
 function entries(domain: SecretaryPermissionDomain, target: Target, actions: Partial<Record<Level, readonly ActionSpec[]>>) {
@@ -192,6 +196,10 @@ export const ACTION_REGISTRY: ReadonlyMap<string, SecretaryAction> = new Map([
 export const secretaryActionDenied = (action: string) =>
   forbidden('Action is not permitted for secretary invocation.', { code: 'SECRETARY_ACTION_DENIED', action });
 
+export function allowsBackgroundAction(config: SecretaryConfig, action: SecretaryAction) {
+  return action.level !== 'high' || (backgroundReversibleActions.has(action.action) && resolveApprovalMode(config) === 'auto-all');
+}
+
 export function requireForegroundAction(background: boolean) {
   if (background) throw forbidden('High-impact actions are blocked during background patrol or idle check turns.', {
     code: 'PATROL_HIGH_RISK_BLOCKED',
@@ -308,13 +316,28 @@ export function assertIdleScope(idleScopeWorkspaceId: string | undefined, worksp
   if (idleScopeWorkspaceId && idleScopeWorkspaceId !== workspaceId) throw forbidden('Idle checks are scoped to the triggering group.');
 }
 
+export function requireGroupActionMember(project: Project, memberId: string, background: boolean) {
+  const member = project.group.members.find(row => row.id === memberId);
+  if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+  if (background) {
+    if (project.workspaceArchived || (project.group.lifecycle ?? 'active') !== 'active') {
+      throw forbidden('Background group control requires an active, unarchived project group.');
+    }
+    if (member.disabled === true) {
+      throw forbidden('Background group control requires an enabled member in an active, unarchived group.');
+    }
+  }
+  return member;
+}
+
 export async function assertActionWorkspace(store: GroupStore, action: SecretaryAction, params: Params, context: SecretaryActionContext) {
   const { domain, target, method } = action;
   if (target !== 'local' || (domain !== 'groupOperations' && domain !== 'knowledgeAndArchive') || method === 'groups.create') return;
   const scopedWrite = !context.isChief && ['historian.knowledge.save', 'historian.jobs.start', 'historian.jobs.saveDraft', 'groups.historian.run'].includes(method);
   if (scopedWrite && (params.workspaceId === undefined || params.tier === 'global' || params.targetTier === 'global' || params.scope === 'global'))
     throw chiefSecretaryRequired(action.action);
-  if (params.workspaceId === undefined) return;
+  const backgroundReversible = backgroundReversibleActions.has(action.action);
+  if (params.workspaceId === undefined && !backgroundReversible) return;
   const workspaceId = id(params.workspaceId);
   assertIdleScope(context.idleScopeWorkspaceId, workspaceId);
   // Relay threads live in registered workspaces that cannot contain a project group.
@@ -323,7 +346,11 @@ export async function assertActionWorkspace(store: GroupStore, action: Secretary
     return;
   }
   const project = await store.project(workspaceId);
-  return assertManagedGroup(context.secretaryId, project, context.isChief, action.action, context.patrol);
+  assertManagedGroup(context.secretaryId, project, context.isChief, action.action, context.patrol);
+  if (backgroundReversible && (context.patrol || context.idleScopeWorkspaceId)) {
+    requireGroupActionMember(project, id(params.memberId), true);
+  }
+  return project;
 }
 
 const sensitiveKey = /(?:secrets?|secret[_-]?key|token|password|api[_-]?key|credentials?|authorization|cookies?|private[_-]?key|proxy[_-]?(?:username|auth)|pasted[_-]?auth)$|^(?:auth|key)$/i;

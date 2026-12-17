@@ -1495,7 +1495,7 @@ test('hot replacement preserves patrol scope and resumes chat and recovery once'
   assert.deepEqual([routine.config.approvalMode, routine.config.autonomousGroupControl], ['auto-routine', false]);
   assert.equal((await f.tool<{ sent: boolean }>(record, 'propose_group_message', { workspaceId: 'main', text: 'Send' })).sent, true);
   assert.equal((await f.tool<{ progress: { title: string } }>(record, 'propose_progress_update', progress)).progress.title, 'Planned progress');
-  for (const action of ['start', 'stop']) await assert.rejects(f.tool(record, 'manage_group_member', { ...member, action }), forbidden);
+  for (const action of ['start', 'stop', 'restart']) await assert.rejects(f.tool(record, 'manage_group_member', { ...member, action }), forbidden);
   assert.deepEqual([(await requestRestart()).requiresApproval, f.called('app.restart').length, await approvals()], [true, 0, queued]);
   const all = await f.secretary('recover', 'configure', { autonomousGroupControl: true });
   assert.deepEqual([all.config.approvalMode, all.config.autonomousGroupControl, await approvals()], ['auto-all', true, queued]);

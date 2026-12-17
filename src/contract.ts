@@ -252,8 +252,8 @@ const secretaryTools = {
   prepare_restart: mcpTool(z.strictObject({
     handoffNote: nonEmptyStringSchema, resumeWorkspaces: z.array(hikooIdSchema).optional(), restartNow: z.boolean().optional(),
   }), 'Save recovery context for the next app launch. Request a restart when needed. Immediate restart requires autonomous control.'),
-  manage_group_member: mcpTool(workspaceTarget.extend({ memberId: hikooIdSchema, action: z.enum(['start', 'stop']) }),
-    'Start or stop a member session in your assigned group under autonomous control.'),
+  manage_group_member: mcpTool(memberRestartSchema.extend({ ...workspaceTarget.shape, action: z.enum(['start', 'stop', 'restart']) }),
+    'Start, stop or restart a member session in your assigned group under autonomous control. For restart, pass newSession: true or a handoffNote of up to 4000 characters to start a new session.'),
 };
 
 function exportTools(tools: Record<string, ReturnType<typeof mcpTool>>) {

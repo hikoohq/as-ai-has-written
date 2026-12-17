@@ -13,8 +13,9 @@ import { clearProgress, previewProgressUpdate, readProgress, updateProgress, typ
 import { memberDisplayName, memberRef, messageMemberIds, pendingBatch, SECRETARY_ID, type Message } from './rules.js';
 import { quotaScopeOf, quotaWarning } from './quota.js';
 import {
-  actionParams, assertActionWorkspace, assertIdleScope, assertManagedGroup, executeSecretaryAction, governedActionDraft,
-  listSecretaryActions, needsActionApproval, redactSecretaryAction, requireCreateGroupWorkspaceAccess, requireForegroundAction, requireSecretaryAction,
+  actionParams, allowsBackgroundAction, assertActionWorkspace, assertIdleScope, assertManagedGroup, executeSecretaryAction, governedActionDraft,
+  listSecretaryActions, needsActionApproval, redactSecretaryAction, requireCreateGroupWorkspaceAccess, requireForegroundAction,
+  requireGroupActionMember, requireSecretaryAction,
   type SecretaryAction, type SecretaryActionContext, type SecretaryActionServices,
 } from './secretary-actions.js';
 import { appendTeamSummary, applySetupApproval, approvedWorkspaceLocation, listSetupResources, needsPlannedWorkspaceRoot,
@@ -144,24 +145,19 @@ async function prepareRestart(deps: SecretaryToolsDeps, input: SecretaryToolInpu
 }
 
 async function manageGroupMember(deps: SecretaryToolsDeps, input: SecretaryToolInput<'manage_group_member'>, recordId: string) {
-  const { workspaceId, memberId, action } = input;
+  const { workspaceId, memberId, action, newSession, handoffNote } = input;
   const { store, delivery } = deps.chat;
   const { config, isChief } = await deps.requireToolSession(recordId);
   if (resolveApprovalMode(config) !== 'auto-all') throw forbidden('Autonomous group control is required.');
-  assertIdleScope(deps.runningEscalation()?.workspaceId, workspaceId);
-  const patrol = deps.runningPatrol(), background = inBackground(deps);
-  const project = assertManagedGroup(config.id, await store.project(workspaceId), isChief, 'manage_group_member', patrol);
-  const snapshot = background
-    ? assertManagedGroup(config.id, await store.snapshot(workspaceId), isChief, 'manage_group_member', patrol)
-    : undefined;
-  const { group } = snapshot ?? project;
-  const member = group.members.find(member => member.id === memberId);
-  if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
-  if (snapshot && (snapshot.workspaceArchived || (group.lifecycle ?? 'active') !== 'active' || member.disabled === true ||
-      (!pendingBatch(snapshot.events, memberId, snapshot.cursors[memberId] ?? 0).pending.length &&
-        !await delivery.members.hasUnexpectedExit(workspaceId, memberId, snapshot.root)))) {
-    throw forbidden('Background group control requires an enabled member with an unexpected exit or queued delivery in an active group.');
+  if (action !== 'restart' && (newSession !== undefined || handoffNote !== undefined)) {
+    throw invalidArgument('newSession and handoffNote are only supported for action "restart".');
   }
+  const idleScopeWorkspaceId = deps.runningEscalation()?.workspaceId, patrol = deps.runningPatrol();
+  const background = patrol || Boolean(idleScopeWorkspaceId);
+  assertIdleScope(idleScopeWorkspaceId, workspaceId);
+  const project = assertManagedGroup(config.id, await store.project(workspaceId), isChief, 'manage_group_member', patrol);
+  const member = requireGroupActionMember(project, memberId, background);
+  const { group } = project;
   const target = { workspaceId, memberId };
   let result;
   if (action === 'start') {
@@ -169,14 +165,23 @@ async function manageGroupMember(deps: SecretaryToolsDeps, input: SecretaryToolI
     const opened = await delivery.members.start(target);
     delivery.kick(workspaceId);
     result = { memberId, sessionId: opened.id, status: opened.status };
-  } else {
+  } else if (action === 'stop') {
+    deps.chat.cancelDeferredLeadStart(workspaceId, memberId);
     result = { memberId, ...await delivery.stop(target) };
     await deps.idleWatch.notifyActivity(workspaceId, undefined, [memberId]);
+  } else {
+    result = await deps.chat.restart({ ...target, newSession, handoffNote }, undefined, {
+      secretaryAuthor: { id: config.id, name: await resolveSecretaryDisplayName(store.home, config) },
+      beforeExecute: background ? latest => {
+        assertManagedGroup(config.id, latest, isChief, 'manage_group_member', patrol);
+        requireGroupActionMember(latest, memberId, true);
+      } : undefined,
+    });
   }
   await store.queue.run(async () => {
     await deps.append({
       role: 'system', kind: 'action-result', actionResult: { workspaceId, groupName: group.name },
-      text: `「${group.name}」已${action === 'start' ? '启动' : '停止'}成员「${memberDisplayName(member)}」。`,
+      text: `「${group.name}」已${action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启'}成员「${memberDisplayName(member)}」。`,
     });
   }).catch(() => undefined);
   return result;
@@ -417,18 +422,18 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     const { config, isChief } = await deps.requireToolSession(recordId);
     const inputParams = input.params ?? {};
     const action = requireSecretaryAction(config, input.action, isChief, inputParams, deps.historianMode);
-    if (action.level === 'high') requireForegroundAction(inBackground(deps));
+    const idleScopeWorkspaceId = deps.runningEscalation()?.workspaceId, patrol = deps.runningPatrol();
+    if (!allowsBackgroundAction(config, action)) requireForegroundAction(patrol || Boolean(idleScopeWorkspaceId));
     const params = actionParams(action, inputParams, config.id, isChief);
     await assertGovernedInputAccess(deps.templates, config, isChief, action.action, params);
     const secretaryName = await resolveSecretaryDisplayName(deps.chat.store.home, config);
-    const context = { secretaryId: config.id, secretaryName, isChief,
-      idleScopeWorkspaceId: deps.runningEscalation()?.workspaceId, patrol: deps.runningPatrol() };
+    const context = { secretaryId: config.id, secretaryName, isChief, idleScopeWorkspaceId, patrol };
     const draft = {
       kind: 'governed-action' as const, workspaceId: '', groupName: context.secretaryName,
       summaryText: action.action === 'market.install' ? `${action.title}：${params.id}@${params.version}` : action.title,
     };
-    if (action.level === 'read' || !needsActionApproval(config, action)) return { action, params, draft, context };
     await assertActionWorkspace(deps.chat.store, action, params, context);
+    if (action.level === 'read' || !needsActionApproval(config, action)) return { action, params, draft, context };
     const workspace = workspaceForDefaultDirectory(action.action, params);
     let plannedRootPath: string | undefined;
     let approvalParams = params;

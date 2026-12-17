@@ -10,6 +10,8 @@ import type { ProjectGroup, ProjectGroupMember } from './store.js';
 type Target = { workspaceId: string; memberId: string; identityId?: string };
 export type FallbackTrigger = 'start' | 'queued';
 type Change = { kind: 'switch' | 'stop' | 'notice'; member: ProjectGroupMember; message: string; startIfStopped?: boolean };
+const fallbackMemberInactive = (memberId: string) =>
+  failedPrecondition('请先启用成员并恢复项目组。', { code: 'FALLBACK_MEMBER_INACTIVE', memberId });
 
 export class MemberFallback {
   private scanning?: Promise<void>;
@@ -59,7 +61,7 @@ export class MemberFallback {
       const { store } = this.delivery;
       if (this.closed || store.isDeleting(workspaceId)) return;
       const project = await store.workspaceGroup(workspaceId);
-      if (!project || (project.group.lifecycle ?? 'active') !== 'active') return;
+      if (!project || project.workspaceArchived || (project.group.lifecycle ?? 'active') !== 'active') return;
       const targets = project.group.members.filter(member => !member.disabled && (!memberId || member.id === memberId)
         && (member.fallbackIdentities?.length || member.fallbackOrigin));
       if (!targets.length) return;
@@ -99,9 +101,9 @@ export class MemberFallback {
         await authorize?.(group);
         const member = group.members.find(row => row.id === memberId);
         if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
-        if (member.disabled || (group.lifecycle ?? 'active') !== 'active') {
+        if (member.disabled || project.workspaceArchived || (group.lifecycle ?? 'active') !== 'active') {
           if (action === 'auto') return false;
-          throw failedPrecondition('请先启用成员并恢复项目组。', { code: 'FALLBACK_MEMBER_INACTIVE', memberId });
+          throw fallbackMemberInactive(memberId);
         }
         const [state] = await members.liveStatuses(project, [member]);
         const session = state.session ?? (members.isChanging(workspaceId, memberId)
@@ -155,7 +157,12 @@ export class MemberFallback {
     });
     if (!change) return alreadyStopped ? { kind: 'stop' as const } : undefined;
     if (change.kind === 'switch') {
-      await members.rebind(workspaceId, memberId, { startIfStopped: change.startIfStopped });
+      await members.rebind(workspaceId, memberId, {
+        startIfStopped: change.startIfStopped,
+        beforeExecute: action === 'auto' ? undefined : latest => {
+          if (latest.workspaceArchived || (latest.group.lifecycle ?? 'active') !== 'active') throw fallbackMemberInactive(memberId);
+        },
+      });
       this.delivery.kick(workspaceId, memberId);
     } else if (change.kind === 'stop') {
       await this.delivery.stop({ workspaceId, memberId }, { quotaFallback: true });

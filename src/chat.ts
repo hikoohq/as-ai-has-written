@@ -14,6 +14,7 @@ import { clearProgress, readProgress, writeProgressPatch } from './progress.js';
 import type { IdleWatcher } from './idle-watch.js';
 import type { LiveTurnTracker } from './live-turns.js';
 import type { MemberFallback } from './member-fallback.js';
+import type { MemberRestartOptions } from './members.js';
 import { quotaScopeOf } from './quota.js';
 import { createWorkspaceWorktree, listWorkspaceWorktrees } from './worktree-fallback.js';
 import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
@@ -645,8 +646,8 @@ export class Chat {
     if (input.remove === true) this.onGroupChanged?.(snapshot.workspaceId);
     return { memberId: targetId, stopped: true, removed: input.remove === true };
   }
-  async restart(input: MemberRestartInput, requesterId?: string) {
-    const { handoff, ...result } = await this.delivery.members.restart(input, requesterId);
+  async restart(input: MemberRestartInput, requesterId?: string, options?: MemberRestartOptions) {
+    const { handoff, ...result } = await this.delivery.members.restart(input, requesterId, options);
     if (handoff) void this.onGroupMessage?.(input.workspaceId, handoff);
     await this.idleWatch?.notifyActivity(input.workspaceId, undefined, [input.memberId]);
     this.delivery.kick(input.workspaceId, input.memberId);

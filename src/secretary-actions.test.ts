@@ -1,15 +1,19 @@
 import { strict as assert } from 'node:assert';
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { test } from 'node:test';
-import { workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
+import { test, type TestContext } from 'node:test';
+import { CORE_QUOTA_CHANGED_EVENT, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { readWorkspaceFile, workspacePaths, writeResource, writeSessionIndex, writeWorkspaceFile, type Document } from '@hikoo-core/ai-scroll-spec';
+import { Chat } from './chat.js';
+import { PLUGIN_ID } from './contract.js';
 import { asAiHasWrittenPlugin, createAsAiHasWrittenPlugin } from './plugin.js';
 import { Secretary, type SecretaryApproval, type SecretarySummary } from './secretary.js';
 import { ACTION_REGISTRY, executeSecretaryAction } from './secretary-actions.js';
 import { SecretarySlot } from './secretary-session.js';
 import { IdleWatcher } from './idle-watch.js';
-import { GroupStore } from './store.js';
-import { fixtureHost, secretaryFixture, secretaryGroup } from '../testing/groups.js';
+import { Members } from './members.js';
+import { GroupStore, type ProjectGroup } from './store.js';
+import { deferred, fixtureHost, secretaryFixture, secretaryGroup, stamp, until } from '../testing/groups.js';
 
 const enabledPlugin = createAsAiHasWrittenPlugin({ historianMode: 'enabled' });
 
@@ -108,73 +112,307 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   assert.deepEqual(Object.keys((await invoke<{ workspaceNames: Document }>('historian.knowledge.list')).result.workspaceNames), [ws.workspaceId]);
 });
 
-test('patrol and idle checks manage only eligible members within their approved group', { timeout: 8000 }, async t => {
-  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' }, beryl: {} });
+const memberTarget = { workspaceId: 'main', memberId: 'lead' };
+const backgroundTurns = ['patrol', 'idle'] as const;
+type SecretaryTurn = typeof backgroundTurns[number] | 'foreground';
+type Fixture = Awaited<ReturnType<typeof secretaryFixture>>;
+
+function mockSecretaryTurn(t: TestContext) {
+  let turn: SecretaryTurn = 'patrol';
+  t.mock.getter(SecretarySlot.prototype, 'runningPatrol', () => turn === 'patrol');
+  t.mock.getter(SecretarySlot.prototype, 'runningEscalation', () => turn === 'idle'
+    ? { workspaceId: memberTarget.workspaceId, groupName: 'Project', escalatedId: 'cycle', escalateMinutes: 1 } : undefined);
+  return (next: SecretaryTurn) => { turn = next; };
+}
+
+function mockActiveMember(t: TestContext, f: Fixture, secretaryRecordId: string) {
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params: Document = {}) {
+    if (method === 'sessions.activeInWorkspace' && params.workspaceId === memberTarget.workspaceId) {
+      return Promise.resolve([...f.live.values()].filter(session => session.recordId !== secretaryRecordId)
+        .map(({ recordId }) => ({ recordId, memberId: memberTarget.memberId })));
+    }
+    return call.call(this, method, params);
+  });
+}
+
+async function assertSecretaryHandoff(f: Fixture, handoffMessageId: string | undefined) {
+  const { workspaceId, memberId } = memberTarget;
+  assert.ok(handoffMessageId);
+  const { events } = await f.rpc<{ events: Document[] }>('chat.list', { workspaceId });
+  const handoff = events.find(event => event.type === 'message' && event.id === handoffMessageId);
+  assert.ok(handoff);
+  assert.deepEqual([handoff.from, handoff.xSecretary, handoff.rootUserMessageId, handoff.mentions],
+    ['secretary', { id: 'aster', name: 'aster' }, handoffMessageId, [memberId]]);
+  return handoff;
+}
+
+test('background member management can stop, start and restart healthy sessions', async t => {
+  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' } });
+  const { workspaceId, memberId } = memberTarget;
+  await f.bind('aster', workspaceId);
   const recordId = (await f.start('aster')).session.recordId!;
-  await f.bind('aster', 'main');
-  await f.workspace('other', { secretaryId: 'beryl' });
-  assert.equal((await f.state('aster')).isChief, true);
-  let patrol = true, idle = false;
-  t.mock.getter(SecretarySlot.prototype, 'runningPatrol', () => patrol);
-  t.mock.getter(SecretarySlot.prototype, 'runningEscalation', () => idle
-    ? { workspaceId: 'main', groupName: 'Project', escalatedId: 'cycle', escalateMinutes: 1 } : undefined);
-  const helper = { ...secretaryGroup.members[0], id: 'helper', name: 'Helper' };
-  const updateHelper = (disabled: boolean) => f.rpc('groups.update', { workspaceId: 'main',
-    group: { ...secretaryGroup, secretaryId: 'aster', members: [...secretaryGroup.members, { ...helper, disabled }] } });
-  await updateHelper(false);
-  const target = { workspaceId: 'main', memberId: helper.id };
-  const manage = (workspaceId: string, action: 'start' | 'stop' = 'start') =>
-    f.tool<{ sessionId?: string; stopped?: boolean }>(recordId, 'manage_group_member', { ...target, workspaceId, action });
+  mockActiveMember(t, f, recordId);
+  const setTurn = mockSecretaryTurn(t);
+  const manage = <T>(action: 'start' | 'stop' | 'restart', options: Document = {}) =>
+    f.tool<T>(recordId, 'manage_group_member', { ...memberTarget, action, ...options });
+  const start = () => manage<{ sessionId: string }>('start');
+  const first = await start();
+  f.live.get(first.sessionId)!.status = { state: 'running', nativeSessionId: 'thread' };
+  assert.deepEqual(await manage('stop'), { memberId, stopped: true });
+  assert.equal(f.live.has(first.sessionId), false);
+
+  setTurn('idle');
+  const started = await start();
+  const memberRecordId = f.live.get(started.sessionId)!.recordId;
+  const { systemPrompt } = f.called('sessions.openMember').at(-1)!.extra as { systemPrompt: string };
+  await writeSessionIndex(f.root, memberId, { specVersion: '1', current: memberRecordId, records: [{
+    id: memberRecordId, identity: 'worker', harnessDir: f.root, harnessId: 'test-cli', targetId: 'test-cli',
+    nativeSessionId: 'thread', createdAt: stamp, 'x-vortex': { ownerPluginId: PLUGIN_ID, extra: { systemPrompt } },
+  }] });
   const notify = t.mock.method(IdleWatcher.prototype, 'notifyActivity');
-  const effects = () => [notify.mock.callCount(), f.called('sessions.openMember').length, f.called('harness.closeSession').length];
-  const refused = async (action: 'start' | 'stop' = 'start') => {
-    const before = effects();
-    await assert.rejects(manage('main', action), {
-      code: 'FORBIDDEN', message: 'Background group control requires an enabled member with an unexpected exit or queued delivery in an active group.',
-    });
-    assert.deepEqual(effects(), before);
+  type Restart = { restarted: boolean; resumed: boolean; sessionId: string; recordId: string;
+    predecessorRecordId?: string; handoffMessageId?: string };
+  const resumed = await manage<Restart>('restart');
+  assert.deepEqual([resumed.restarted, resumed.resumed, resumed.recordId], [true, true, memberRecordId]);
+  assert.equal(f.live.has(started.sessionId), false);
+  setTurn('patrol');
+  const handoffNote = 'Continue the pending inspection.';
+  const rotated = await manage<Restart>('restart', { newSession: true, handoffNote });
+  assert.deepEqual([rotated.restarted, rotated.resumed, rotated.predecessorRecordId], [true, false, resumed.recordId]);
+  assert.notEqual(rotated.recordId, resumed.recordId);
+  const handoff = await assertSecretaryHandoff(f, rotated.handoffMessageId);
+  assert.match(String(handoff.text), /Continue the pending inspection\./);
+  assert.deepEqual(notify.mock.calls.map(call => call.arguments), [[workspaceId, undefined, [memberId]], [workspaceId, undefined, [memberId]]]);
+  assert.match((await f.state('aster')).chat.at(-1)?.text ?? '', /已重启成员/);
+});
+
+async function secretaryQuotaFixture(t: TestContext) {
+  let publishQuota: ((payload: unknown) => void) | undefined;
+  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' } }, undefined, {
+    ...asAiHasWrittenPlugin,
+    activate: context => asAiHasWrittenPlugin.activate({ ...context, host: {
+      ...context.host,
+      onEvent(topic, listener) {
+        if (topic !== CORE_QUOTA_CHANGED_EVENT) return context.host.onEvent(topic, listener);
+        publishQuota = listener;
+        return () => { publishQuota = undefined; };
+      },
+    } }),
+  });
+  const quota = (state: 'ok' | 'exhausted') => {
+    const snapshot: UnifiedQuotaSnapshot = { scope: 'harness', scopeId: 'test-cli', state,
+      checkedAt: new Date().toISOString(), source: 'adapter-query' };
+    publishQuota!({ scope: snapshot.scope, scopeId: snapshot.scopeId, snapshot });
   };
-  const start = async () => (await f.rpc<{ id: string }>('members.start', target)).id;
-  const exit = (id: string, reason: string) => {
-    assert.equal(f.live.delete(id), true);
-    f.emit(id, { type: 'session-closed', reason });
+  return { ...f, quota };
+}
+
+async function configureMemberFallback(f: Fixture) {
+  const home = dirname(f.dir);
+  await writeResource(home, 'harness', 'backup-cli', { id: 'backup-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(home, 'identity', 'replacement', { name: 'Replacement', harness: 'backup-cli' });
+  await f.rpc('groups.update', { workspaceId: memberTarget.workspaceId, group: { ...secretaryGroup, secretaryId: 'aster', fallback: { mode: 'prompt' },
+    members: [{ ...secretaryGroup.members[0], fallbackIdentities: ['replacement'] }] } });
+}
+
+test('auto-all background turns can invoke the seven reversible member actions', async t => {
+  const f = await secretaryQuotaFixture(t), { workspaceId, memberId } = memberTarget;
+  await configureMemberFallback(f);
+  const recordId = (await f.start('aster')).session.recordId!, setTurn = mockSecretaryTurn(t);
+  mockActiveMember(t, f, recordId);
+  const invoke = async <T extends Document = Document>(action: string, params: Document = {}) => {
+    const response = await f.tool<{ applied: boolean; result: T }>(recordId, 'invoke_hikoo_action', { action, params: { ...memberTarget, ...params } });
+    assert.equal(response.applied, true, action);
+    return response.result;
+  };
+  for (const turn of backgroundTurns) {
+    setTurn(turn);
+    const { id } = await invoke<{ id: string }>('members.start');
+    f.live.get(id)!.status = { state: 'running', nativeSessionId: 'thread' };
+    assert.equal((await invoke('members.interrupt')).interrupted, true);
+    assert.equal((await invoke('members.restart')).restarted, true);
+    await invoke('members.recover', { action: 'reload-mcp' });
+    assert.deepEqual(f.called('locations.recover').at(-1), { workspaceId, memberId, action: 'reload-mcp' });
+    assert.equal((await invoke('members.stop')).stopped, true);
+    f.quota('exhausted');
+    assert.equal((await invoke<{ member: { identity: string } }>('members.fallback.apply')).member.identity, 'replacement');
+    f.quota('ok');
+    assert.equal((await invoke<{ member: { identity: string } }>('members.fallback.restore')).member.identity, 'worker');
+  }
+  const { handoffMessageId } = await invoke<{ handoffMessageId: string }>('members.restart', { handoffNote: 'Continue the pending inspection.' });
+  await assertSecretaryHandoff(f, handoffMessageId);
+});
+
+test('background restart rechecks group state after waiting for the member queue', { timeout: 5000 }, async t => {
+  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' } }), { workspaceId } = memberTarget;
+  await f.bind('aster', workspaceId);
+  const recordId = (await f.start('aster')).session.recordId!;
+  mockSecretaryTurn(t);
+  mockActiveMember(t, f, recordId);
+  const entered = deferred(), release = deferred(), call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params?: Document) {
+    const result = await call.call(this, method, params);
+    if (method === 'sessions.openMember') { entered.resolve(); await release.promise; }
+    return result;
+  });
+  const restarts = t.mock.method(Members.prototype, 'restart');
+  const input = { ...memberTarget, handoffNote: 'Handoff from the queued restart' };
+  const manage = () => f.tool<{ restarted: boolean }>(recordId, 'manage_group_member', { ...input, action: 'restart' });
+  const starting = f.rpc('members.start', memberTarget);
+  await entered.promise;
+  const sessionCalls = () => f.calls.filter(({ method }) => ['harness.closeSession', 'sessions.openMember', 'sessions.resume'].includes(method));
+  const before = sessionCalls();
+  const inactive = { code: 'FORBIDDEN', message: /active, unarchived project group/ };
+  const rejected = Promise.all([
+    assert.rejects(manage(), inactive),
+    assert.rejects(f.tool(recordId, 'invoke_hikoo_action', { action: 'members.restart', params: input }), inactive),
+  ]);
+  try {
+    await until(() => restarts.mock.callCount() === 2);
+    await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+  } finally { release.resolve(); }
+  await Promise.all([starting, rejected]);
+  assert.deepEqual(sessionCalls(), before);
+  const { events } = await f.rpc<{ events: Document[] }>('chat.list', { workspaceId });
+  assert.ok(!events.some(event => String(event.text).includes(input.handoffNote)));
+  assert.ok(!(await f.state('aster')).chat.some(row => row.kind === 'action-result' && /已执行|已重启成员/.test(row.text)));
+  await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'active' });
+  assert.equal((await manage()).restarted, true);
+});
+
+test('explicit fallback preserves archive state and releases the binding when rebinding is denied', { timeout: 5000 }, async t => {
+  const f = await secretaryQuotaFixture(t), { workspaceId, memberId } = memberTarget;
+  await configureMemberFallback(f);
+  const recordId = (await f.start('aster')).session.recordId!;
+  mockSecretaryTurn(t);
+  mockActiveMember(t, f, recordId);
+  const setLifecycle = (lifecycle: 'active' | 'paused') => f.rpc('groups.setLifecycle', { workspaceId, lifecycle });
+  const invoke = (action: string) => f.tool(recordId, 'invoke_hikoo_action', { action, params: memberTarget });
+  const inactive = { code: 'FAILED_PRECONDITION', details: { code: 'FALLBACK_MEMBER_INACTIVE', memberId } };
+  const entered = deferred(), release = deferred(), rebind = Members.prototype.rebind;
+  t.mock.method(Members.prototype, 'rebind', async function (this: Members, ...args: Parameters<Members['rebind']>) {
+    entered.resolve();
+    await release.promise;
+    return rebind.apply(this, args);
+  });
+  f.quota('exhausted');
+  const rejected = assert.rejects(invoke('members.fallback.apply'), inactive);
+  try {
+    await entered.promise;
+    const { group } = await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId });
+    assert.equal(group.members[0].identity, 'replacement');
+    await setLifecycle('paused');
+  } finally { release.resolve(); }
+  await rejected;
+  assert.deepEqual(f.called('sessions.openMember'), []);
+  await setLifecycle('active');
+  assert.ok((await f.rpc<{ id: string }>('members.start', memberTarget)).id);
+
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params?: Document) {
+    const result = await call.call(this, method, params);
+    if (method === 'harness.closeSession') await setLifecycle('paused');
+    return result;
+  });
+  f.quota('ok');
+  const opened = f.called('sessions.openMember');
+  await assert.rejects(invoke('members.fallback.restore'), inactive);
+  assert.deepEqual(f.called('sessions.openMember'), opened);
+  const [status] = await f.rpc<{ status: { state: string } }[]>('members.status', { workspaceId });
+  assert.equal(status.status.state, 'stopped');
+  const { events } = await f.rpc<{ events: Document[] }>('chat.list', { workspaceId });
+  assert.ok(!events.some(event => /已切换至备选身份|已切回原身份/.test(String(event.text))));
+  await setLifecycle('active');
+  assert.ok((await f.rpc<{ id: string }>('members.start', memberTarget)).id);
+
+  await writeWorkspaceFile(f.root, { ...(await readWorkspaceFile(f.root))!, archived: true });
+  f.quota('exhausted');
+  await assert.rejects(f.rpc('members.fallback.apply', memberTarget), inactive);
+  assert.equal((await readWorkspaceFile(f.root))?.archived, true);
+});
+
+test('stopping through manage_group_member cancels the deferred lead start', async t => {
+  const f = await secretaryQuotaFixture(t), { workspaceId } = memberTarget;
+  await f.bind('aster', workspaceId);
+  const recordId = (await f.start('aster')).session.recordId!;
+  mockSecretaryTurn(t);
+  const automatic = t.mock.method(Chat.prototype as unknown as { autoStartLead(): Promise<void> }, 'autoStartLead');
+  const starts = t.mock.method(Members.prototype, 'start');
+  f.quota('exhausted');
+  const { messageId } = await f.rpc<{ messageId: string }>('chat.send', { workspaceId, text: 'Keep this queued for the lead' });
+  await f.tool(recordId, 'manage_group_member', { ...memberTarget, action: 'stop' });
+  f.quota('ok');
+  await Promise.all(automatic.mock.calls.map(call => call.result));
+  await Promise.all(starts.mock.calls.map(call => call.result));
+  assert.deepEqual(f.called('sessions.openMember'), []);
+  const { events } = await f.rpc<{ events: Document[] }>('chat.list', { workspaceId });
+  assert.equal(events.filter(event => event.type === 'delivery' && event.messageId === messageId).at(-1)?.status, 'queued');
+});
+
+test('background member actions enforce approval, group scope and active membership before dispatch', async t => {
+  const permissions = { workspaceAndRepos: true, aiInfraAndTooling: true, channelsAndPlugins: true };
+  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all', permissions }, beryl: {} });
+  const { workspaceId } = memberTarget, helper = { ...secretaryGroup.members[0], id: 'helper', disabled: true };
+  await f.rpc('groups.update', { workspaceId, group: { ...secretaryGroup, secretaryId: 'aster', members: [...secretaryGroup.members, helper] } });
+  await f.workspace('other', { secretaryId: 'beryl' });
+  const recordId = (await f.start('aster')).session.recordId!, setTurn = mockSecretaryTurn(t);
+  const manage = (action: string, params: Document = {}) => f.tool(recordId, 'manage_group_member', { ...memberTarget, action, ...params });
+  const invoke = (action: string, params: Document = {}) => f.tool<{ approval?: SecretaryApproval }>(recordId, 'invoke_hikoo_action', { action, params });
+  const blocked = { code: 'FORBIDDEN', details: { code: 'PATROL_HIGH_RISK_BLOCKED' } };
+  const inactive = { code: 'FORBIDDEN', message: /active, unarchived project group/ };
+  const notify = t.mock.method(IdleWatcher.prototype, 'notifyActivity');
+  const effects = async () => {
+    const { chat, pendingApprovals } = await f.state('aster');
+    const operations = ['sessions.openMember', 'sessions.resume', 'harness.closeSession', 'harness.interrupt', 'locations.recover', 'app.restart', 'secretary.delegate'];
+    return [chat.filter(row => row.kind === 'action-result'), pendingApprovals, notify.mock.callCount(),
+      f.calls.filter(call => operations.includes(call.method))];
+  };
+  const refusesMember = async (target: Document, error: { code: string; message?: RegExp }) => {
+    await assert.rejects(manage('restart', target), error);
+    for (const action of ['members.stop', 'members.restart', 'members.fallback.apply']) await assert.rejects(invoke(action, target), error);
   };
 
-  const healthy = await start();
-  await refused('stop');
-  exit(healthy, 'Claude Code process exited (code=0, signal=null)');
-  await refused();
-  await start();
-  await f.rpc('members.stop', target);
-  await refused();
-  await updateHelper(true);
-  await refused();
-  await updateHelper(false);
-  exit(await start(), 'Adapter process exited.');
-  const recovered = (await manage('main')).sessionId;
-  assert.ok(recovered);
-  await assert.rejects(manage('other'), { code: 'FORBIDDEN', message: 'Patrol is limited to the primary secretary.' });
+  const before = await effects();
+  for (const turn of backgroundTurns) {
+    setTurn(turn);
+    await refusesMember({ ...memberTarget, workspaceId: 'other' }, { code: 'FORBIDDEN',
+      message: turn === 'patrol' ? /primary secretary/ : /triggering group/ });
+    await refusesMember({ ...memberTarget, memberId: 'helper' }, { code: 'FORBIDDEN', message: /enabled member/ });
+    for (const action of ['groups.delete', 'identities.delete', 'workspaces.unregister', 'app.restart', 'plugins.setEnabled', 'market.install',
+      'members.stopAll', 'members.setDisabled', 'members.directSend']) await assert.rejects(invoke(action, memberTarget), blocked);
+    await assert.rejects(f.tool(recordId, 'prepare_restart', { restartNow: true, handoffNote: 'Recover' }), blocked);
+  }
+  await assert.rejects(invoke('members.restart', { memberId: 'lead' }), { code: 'INVALID_ARGUMENT' });
+  for (const action of ['start', 'stop']) {
+    for (const params of [{ newSession: false }, { handoffNote: 'Handoff' }]) await assert.rejects(manage(action, params), { code: 'INVALID_ARGUMENT' });
+  }
+  await assert.rejects(manage('restart', { newSession: false, handoffNote: 'Handoff' }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(manage('restart', { memberId: 'missing' }), { code: 'NOT_FOUND', details: { code: 'MEMBER_NOT_FOUND' } });
+  assert.deepEqual(await effects(), before);
 
-  patrol = false;
-  idle = true;
-  exit(recovered, 'Adapter process exited.');
-  assert.equal((await manage('main', 'stop')).stopped, true);
-  await f.rpc('chat.send', { workspaceId: 'main', text: 'Queued for helper', mentions: [helper.id] });
-  const context = await f.tool<{ members: { memberId: string; state: string; queued: number }[] }>(
-    recordId, 'read_group_context', { workspaceId: 'main' });
-  const waiting = context.members.find(member => member.memberId === helper.id);
-  assert.deepEqual([waiting?.state, waiting?.queued], ['stopped', 1]);
-  await f.rpc('groups.setLifecycle', { workspaceId: 'main', lifecycle: 'paused' });
-  await refused();
-  await f.rpc('groups.setLifecycle', { workspaceId: 'main', lifecycle: 'active' });
-  assert.ok((await manage('main')).sessionId);
-  await assert.rejects(manage('other'), { code: 'FORBIDDEN', message: 'Idle checks are scoped to the triggering group.' });
+  for (const lifecycle of ['paused', 'completed', 'active']) {
+    await f.rpc('groups.setLifecycle', { workspaceId, lifecycle });
+    if (lifecycle === 'active') await writeWorkspaceFile(f.root, { ...(await readWorkspaceFile(f.root))!, archived: true });
+    const before = await effects();
+    for (const turn of backgroundTurns) {
+      setTurn(turn);
+      await refusesMember(memberTarget, inactive);
+    }
+    assert.deepEqual(await effects(), before);
+  }
 
-  for (const [approvalMode, isPatrol] of [['manual', true], ['auto-routine', false]] as const) {
+  for (const approvalMode of ['manual', 'auto-routine']) {
     await f.secretary('aster', 'configure', { approvalMode });
-    patrol = isPatrol;
-    idle = !isPatrol;
-    await assert.rejects(manage('main', 'stop'), { code: 'FORBIDDEN', message: 'Autonomous group control is required.' });
+    const before = await effects();
+    for (const turn of backgroundTurns) {
+      setTurn(turn);
+      for (const action of ['start', 'stop', 'restart']) await assert.rejects(manage(action), { code: 'FORBIDDEN', message: /Autonomous group control/ });
+      await assert.rejects(invoke('members.restart', memberTarget), blocked);
+    }
+    assert.deepEqual(await effects(), before);
+    setTurn('foreground');
+    assert.equal((await invoke('members.restart', memberTarget)).approval?.status, 'pending');
   }
 });
 

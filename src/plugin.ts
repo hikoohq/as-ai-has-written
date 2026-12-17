@@ -33,7 +33,7 @@ import { IdleWatcher } from './idle-watch.js';
 import { SessionAutoRotator } from './session-rotation.js';
 import { PatrolCoordinator } from './patrol.js';
 import { Secretary, secretaryMarketLocalOptions } from './secretary.js';
-import { assertActionWorkspace, assertIdleScope, assertManagedGroup, secretaryActionDenied, type SecretaryActionContext } from './secretary-actions.js';
+import { assertActionWorkspace, assertIdleScope, assertManagedGroup, requireGroupActionMember, secretaryActionDenied, type SecretaryActionContext } from './secretary-actions.js';
 import { chiefSecretaryRequired } from './secretary-permissions.js';
 import { callEchoes, memberContextInputSchema, readMemberContextView } from './context.js';
 import { LiveTurnTracker } from './live-turns.js';
@@ -75,6 +75,7 @@ const workspaceSetArchivedInput = z.strictObject({
   stopActive: z.boolean().optional(),
 });
 const memberInput = z.object({ workspaceId: hikooIdSchema, memberId: hikooIdSchema });
+const memberRestartInput = memberRestartSchema.extend(workspaceInput.shape);
 const fallbackApplyInput = memberInput.extend({ identityId: hikooIdSchema.optional() });
 const terminalMode = z.enum(['embedded', 'external']).optional();
 const interruptIfRunning = z.boolean().optional();
@@ -927,7 +928,7 @@ export const createAsAiHasWrittenPlugin = (
       input: memberInput.extend({ action: z.enum(['reload-mcp', 'reopen-desktop']), confirmed: z.boolean().optional() }),
       handler: p => members.recover(p),
     }),
-    'members.restart': ownUi({ input: memberRestartSchema.extend(workspaceInput.shape), handler: p => chat.restart(p) }),
+    'members.restart': ownUi({ input: memberRestartInput, handler: p => chat.restart(p) }),
     'members.status': ownUi({ input: workspaceInput, handler: p => members.status(p) }),
     'members.fallback.apply': ownUi({ input: fallbackApplyInput, handler: p => fallback.act(p, 'apply') }),
     'members.fallback.restore': ownUi({ input: memberInput, handler: p => fallback.act(p, 'restore') }),
@@ -1229,6 +1230,16 @@ export const createAsAiHasWrittenPlugin = (
       });
     }
     await assertActionWorkspace(store, action, params, actor);
+    if (method === 'members.restart') {
+      const input = parseWithSchema(memberRestartInput, params, method);
+      return chat.restart(input, undefined, {
+        secretaryAuthor: { id: secretaryId, name: secretaryName },
+        beforeExecute: actor.patrol || actor.idleScopeWorkspaceId ? latest => {
+          assertManagedGroup(secretaryId, latest, actor.isChief, action.action, actor.patrol);
+          requireGroupActionMember(latest, input.memberId, true);
+        } : undefined,
+      });
+    }
     if (method === 'chat.steer') {
       return chat.steer(parseWithSchema(chatSteerInput, params, method), { id: secretaryId, name: secretaryName });
     }

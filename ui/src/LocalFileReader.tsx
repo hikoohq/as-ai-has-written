@@ -307,7 +307,7 @@ export function LocalFileReader({
           className="written-doc-reader-body paper-scroll-body"
         >
           {loading && !result ? (
-            <EmptyState inline title="正在读取本地文件…" text={file.path} />
+            <EmptyState inline loading loadingText={`正在读取本地文件… ${file.path}`} />
           ) : error ? (
             <Notice tone="error" title="无法读取本地文件" text={error} />
           ) : imageDecodeError ? (

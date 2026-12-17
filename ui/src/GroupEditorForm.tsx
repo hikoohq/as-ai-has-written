@@ -299,6 +299,8 @@ export interface GroupEditorFormProps {
   workspaces: WorkspaceItem[];
   identities: IdentityOption[];
   toolsCatalog?: ToolCatalog;
+  /** True while the catalog snapshot (tools, workspaces, secretaries) is still on its first load. */
+  catalogLoading?: boolean;
   adapterCapabilities?: AdapterCapabilitiesMap;
   defaultRules?: string;
   secretaries?: SecretarySummary[];
@@ -340,6 +342,7 @@ export function GroupEditorForm({
   workspaces,
   identities,
   toolsCatalog,
+  catalogLoading = false,
   adapterCapabilities,
   defaultRules = "",
   secretaries = [],
@@ -878,7 +881,7 @@ export function GroupEditorForm({
         .filter((m) => m.id.trim() && !m.disabled)
         .map((m) => ({
           value: m.id.trim(),
-          label: `${memberDraftDisplayName(m, identityByValue, m.id.trim())} (${m.id.trim()})`,
+          label: memberDraftDisplayName(m, identityByValue, m.id.trim()),
         })),
     [referenceMembers, identityByValue],
   );
@@ -1684,10 +1687,16 @@ export function GroupEditorForm({
           >
             <div className="written-co-sec-wrap" data-co-secretaries-section="">
               {availableCo.length === 0 && missingCo.length === 0 ? (
-                <p className="written-co-sec-empty">
-                  {secretaries.length <= 1
-                    ? t("written.groups.coSec.emptyOnlyOne", "当前暂无其他可协管秘书；可在「秘书」书签新增更多秘书后勾选。")
-                    : t("written.groups.coSec.emptyNone", "暂无可选协管副秘书。")}
+                <p
+                  className="written-co-sec-empty"
+                  role={catalogLoading ? "status" : undefined}
+                  aria-busy={catalogLoading || undefined}
+                >
+                  {catalogLoading
+                    ? t("written.groups.coSec.loading", "正在读取秘书列表…")
+                    : secretaries.length <= 1
+                      ? t("written.groups.coSec.emptyOnlyOne", "当前暂无其他可协管秘书；可在「秘书」书签新增更多秘书后勾选。")
+                      : t("written.groups.coSec.emptyNone", "暂无可选协管副秘书。")}
                 </p>
               ) : (
                 <div
@@ -1740,7 +1749,7 @@ export function GroupEditorForm({
                         onChange={() => toggleCoSecretary(id)}
                       />
                       <span className="written-co-sec-copy">
-                        <span className="written-co-sec-name">{id}</span>
+                        <span className="written-co-sec-name">{t("written.groups.coSec.missingName", "已移除秘书")}</span>
                         <span className="written-co-sec-id">
                           {t("written.groups.coSec.missing", "已不存在，取消勾选可清理")}
                         </span>
@@ -1865,13 +1874,17 @@ export function GroupEditorForm({
           <WorkspaceSelect
             id="grp-ws-select"
             actionRef={workspaceSelectRef}
+            loading={catalogLoading && availableWorkspaceOptions.length === 0}
+            loadingText={t("written.groups.wsLoading", "正在读取工作区…")}
             options={availableWorkspaceOptions}
             allWorkspaces={allWorkspaceOptions}
             value={workspaceChoice}
             placeholder={
-              availableWorkspaceOptions.length === 0
-                ? t("written.groups.wsPlaceholderEmpty", "暂无可用工作区，请在下方输入名称快速新建…")
-                : t("written.groups.wsPlaceholder", "请选择目标工作区，或点击右侧「+ 新建工作区」…")
+              catalogLoading && availableWorkspaceOptions.length === 0
+                ? t("written.groups.wsPlaceholderLoading", "正在读取工作区…")
+                : availableWorkspaceOptions.length === 0
+                  ? t("written.groups.wsPlaceholderEmpty", "暂无可用工作区，请在下方输入名称快速新建…")
+                  : t("written.groups.wsPlaceholder", "请选择目标工作区，或点击右侧「+ 新建工作区」…")
             }
             emptyHint={
               allWorkspaceOptions.length > 0
@@ -1913,7 +1926,12 @@ export function GroupEditorForm({
           <div className="written-workspace-jump-card">
             <div className="written-workspace-jump-info">
               <span className="written-workspace-jump-label">{t("written.groups.field.workspace", "关联工作区")}</span>
-              <span className="written-workspace-jump-id sp-selectable">{editing.workspaceId}</span>
+              <span
+                className="written-workspace-jump-id sp-selectable"
+                title={editing.workspaceId}
+              >
+                {workspaces.find((w) => w.id === editing.workspaceId)?.name || editing.name}
+              </span>
               <span className="written-workspace-jump-path sp-selectable" title={editing.rootPath}>
                 {editing.rootPath}
               </span>
@@ -1997,6 +2015,7 @@ export function GroupEditorForm({
       identities={identities}
       sharedTools={pageDraft.draft.collab.sharedTools}
       toolsCatalog={toolsCatalog}
+      toolsLoading={catalogLoading}
       adapterCapabilities={adapterCapabilities}
       dirty={!isCreate && membersDirty}
       footerNotice={
@@ -2099,6 +2118,7 @@ export function GroupEditorForm({
           "注入本组所有成员会话；若组内混用不支持普通 MCP/Skill 的引擎，可改配到支持该能力的成员岗位层。",
         )}
         toolsCatalog={toolsCatalog}
+        loading={catalogLoading}
         value={pageDraft.draft.collab.sharedTools}
         onChange={(sharedTools) => patchCollab({ sharedTools })}
       />

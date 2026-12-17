@@ -997,6 +997,8 @@ export function SecretaryPage({
             <WorkbenchList
               items={filteredSecretaries}
               getKey={(sec) => sec.id}
+              loading={!loaded}
+              loadingLabel={t("written.sec.list.loading", "正在读取秘书列表…")}
               card={renderSecretaryCard}
               selectedKey={createOpen ? null : effectiveSelectedSecId}
               density={density}
@@ -1097,6 +1099,7 @@ export function SecretaryPage({
               key={`${effectiveSelectedSecId}:${detailReloadTick}`}
               secretaryId={effectiveSelectedSecId}
               groups={catalog.groups}
+              catalogLoaded={loaded}
               secretaries={secretaries}
               identities={standardIdentities}
               channelGroups={channelGroups}

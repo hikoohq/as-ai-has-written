@@ -301,6 +301,8 @@ export function mergeSecretaryServerRefresh(
 export interface SecretaryDetailEditorProps {
   secretaryId: string;
   groups: GroupSummary[];
+  /** False while the group catalog is still loading its first snapshot. */
+  catalogLoaded?: boolean;
   secretaries: SecretarySummary[];
   identities: StandardIdentityItem[];
   channelGroups: ChannelPluginGroup[];
@@ -388,6 +390,7 @@ export function useSecretaryDetailLoader(params: {
 export function SecretaryDetailEditor({
   secretaryId,
   groups,
+  catalogLoaded = true,
   secretaries,
   identities,
   channelGroups,
@@ -1800,6 +1803,7 @@ export function SecretaryDetailEditor({
               groupsDirty={groupsDirty}
               savingAll={savingAll}
               groups={groups}
+              catalogLoaded={catalogLoaded}
               secretaries={secretaries}
               channelGroups={channelGroups}
               onChangeGroupRole={handleChangeGroupRole}

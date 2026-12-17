@@ -50,6 +50,8 @@ export interface ToolSelectionFieldProps {
   label: string;
   hint?: string;
   toolsCatalog?: ToolCatalog;
+  /** True while the tool catalog is still loading; suppresses the empty-catalog hint. */
+  loading?: boolean;
   value: ToolSelection[];
   onChange: (next: ToolSelection[]) => void;
 }
@@ -58,6 +60,7 @@ export function ToolSelectionField({
   label,
   hint,
   toolsCatalog,
+  loading = false,
   value,
   onChange,
 }: ToolSelectionFieldProps) {
@@ -164,7 +167,11 @@ export function ToolSelectionField({
               placeholder={t("written.tools.searchPh", "搜索 Skill、MCP 或工具组合…")}
               onChange={(e) => setQuery(e.target.value)}
             />
-            {filtered.length === 0 ? (
+            {loading && catalogEntries.length === 0 ? (
+              <p className="written-tool-panel-empty" role="status" aria-busy="true">
+                {t("written.tools.catalogLoading", "正在读取工具库…")}
+              </p>
+            ) : filtered.length === 0 ? (
               <p className="written-tool-panel-empty">
                 {catalogEntries.length === 0
                   ? t("written.tools.catalogEmpty", "工具库暂无可用 Skill / MCP / 组合。")

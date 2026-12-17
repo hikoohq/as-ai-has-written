@@ -12,6 +12,7 @@ import {
   StatusBadge,
   TranscriptLayoutToggle,
   dialogStack,
+  formatTargetDisplayLabel,
   formatVortexError,
   supportsTuiResume,
   useAnchoredPopover,
@@ -1314,10 +1315,12 @@ export function MemberContextPanel({
                 {member.disabled === true && <span className="written-disabled-pill">已停用</span>}
               </div>
               <div className="written-ctx-sub">
-                <span className="written-ctx-meta-id" title={member.id}>{member.id}</span>
+                <span className="written-ctx-meta-id" title={member.id}>
+                  {matchedMemberIdentity?.name || t("written.memberCtx.memberRole", "席位成员")}
+                </span>
                 {snapshot?.targetId && (
                   <span className="written-ctx-meta-item" title={snapshot.targetId}>
-                    · {snapshot.targetId}
+                    · {formatTargetDisplayLabel(snapshot.targetId, matchedMemberIdentity?.name, t("written.identity.unnamedEngine", "未知引擎"))}
                   </span>
                 )}
                 <QuotaAlertPill quota={liveStatus?.quota} fullSnapshot={resolveFullQuotaSnapshotForProjected(liveStatus?.quota, quotaMap)} />

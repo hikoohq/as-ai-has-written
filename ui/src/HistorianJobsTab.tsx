@@ -27,6 +27,7 @@ import {
 import { t } from "./i18n.js";
 import {
   formatCompactRelativeTime,
+  repoDisplayName,
   type HistorianConfigStateResponse,
   type HistorianJobSnapshot,
   type HistorianJobState,
@@ -89,6 +90,7 @@ function buildJobDraft(snapshot: HistorianJobSnapshot | null): HistorianJobDraft
 
 export interface HistorianJobsTabProps {
   jobs: readonly HistorianJobSummary[];
+  jobsLoading?: boolean;
   workspaceNames: Readonly<Record<string, string>>;
   config: HistorianConfigStateResponse | null;
   focusJobId?: string | null;
@@ -102,6 +104,7 @@ export interface HistorianJobsTabProps {
 
 export function HistorianJobsTab({
   jobs,
+  jobsLoading = false,
   workspaceNames,
   config,
   focusJobId,
@@ -215,7 +218,7 @@ export function HistorianJobsTab({
           tier: "repo",
           workspaceId: ws.workspaceId,
           repoId: repo.id,
-          label: `${t("written.historian.tier.repo", "仓库知识 (L2)")} · ${ws.name}/${repo.id}`,
+          label: `${t("written.historian.tier.repo", "仓库知识 (L2)")} · ${ws.name}/${repoDisplayName(repo)}`,
           pathPrefix: customRel ? `${repo.id}/${customRel}` : `${ws.name}/.hikoo/repo-knowledge/${repo.id}`,
         });
       }
@@ -350,7 +353,15 @@ export function HistorianJobsTab({
   }, [bridge, draftContent, draftState, onDraftSaved, onStatus, relativePath, savingDraft, selectedTarget, snapshot, toast, writeMode]);
 
   const listPane =
-    jobs.length === 0 ? (
+    jobsLoading && jobs.length === 0 ? (
+      <div className="written-empty-center">
+        <EmptyState
+          inline
+          loading
+          loadingText={t("written.historian.jobsLoading", "正在读取提炼任务…")}
+        />
+      </div>
+    ) : jobs.length === 0 ? (
       <div className="written-empty-center">
         <EmptyState
           inline
@@ -396,15 +407,19 @@ export function HistorianJobsTab({
 
   const activeState = snapshot ? jobStateMeta(snapshot.state) : null;
 
-  const detailPane = !snapshot || !snapshotMatchesSelection ? (
+  const detailPane = loadingSnapshot ? (
     <div className="written-empty-center">
       <EmptyState
         center
-        title={
-          loadingSnapshot
-            ? t("written.action.refresh", "刷新")
-            : t("written.historian.jobsSelectTitle", "选择一条任务查看进度或审阅草稿")
-        }
+        loading
+        loadingText={t("written.historian.jobDetailLoading", "正在读取任务详情…")}
+      />
+    </div>
+  ) : !snapshot || !snapshotMatchesSelection ? (
+    <div className="written-empty-center">
+      <EmptyState
+        center
+        title={t("written.historian.jobsSelectTitle", "选择一条任务查看进度或审阅草稿")}
         text={t("written.historian.jobsSelectText", "进行中的任务支持实时进度查看与取消；就绪草稿可编辑 Markdown 并确认落盘层级与文件名。")}
         actions={
           <Button size="small" variant="primary" onClick={onOpenDistillDrawer}>
@@ -418,7 +433,11 @@ export function HistorianJobsTab({
       <DetailBar
         className="written-detail-bar"
         title={snapshot.draft?.title || snapshot.topic || `${sourceKindLabel(snapshot.sourceKind)} · ${tierLabel(snapshot.targetTier)}`}
-        subtitle={snapshot.workspaceId ? workspaceNames[snapshot.workspaceId] || snapshot.workspaceId : snapshot.jobId}
+        subtitle={
+          snapshot.workspaceId
+            ? (workspaceNames[snapshot.workspaceId] || t("written.historian.unknownWorkspace", "未知工作区"))
+            : t("written.historian.untitledJob", "未命名提炼任务")
+        }
         onBack={tier === "mobile" ? () => setMobileView("list") : undefined}
         backLabel={t("written.historian.jobsListTitle", "提炼任务")}
         meta={activeState ? <StatusBadge tone={activeState.tone}>{activeState.label}</StatusBadge> : undefined}
@@ -446,14 +465,14 @@ export function HistorianJobsTab({
           {snapshot.workspaceId && (
             <span
               className="sp-tag sp-tag--category"
-              title={workspaceNames[snapshot.workspaceId] || snapshot.workspaceId}
+              title={snapshot.workspaceId}
             >
-              {workspaceNames[snapshot.workspaceId] || snapshot.workspaceId}
+              {workspaceNames[snapshot.workspaceId] || t("written.historian.unknownWorkspace", "未知工作区")}
             </span>
           )}
           {snapshot.repoId && (
             <span className="sp-tag sp-tag--category" title={snapshot.repoId}>
-              {snapshot.repoId}
+              {t("written.historian.repoTag", "仓库知识")}
             </span>
           )}
         </div>

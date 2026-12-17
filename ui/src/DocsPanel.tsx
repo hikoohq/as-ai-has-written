@@ -222,7 +222,7 @@ export function DocsPanel({
 
         <div className="written-doc-reader-body paper-scroll-body">
           {readingLoading && !readingDoc ? (
-            <EmptyState inline title="正在读取文档…" text={`docs/${readingName}`} />
+            <EmptyState inline loading loadingText={`正在读取文档… docs/${readingName}`} />
           ) : readingError ? (
             <Notice tone="error" title="无法读取文档" text={readingError} />
           ) : readingDoc ? (
@@ -328,7 +328,7 @@ export function DocsPanel({
           </div>
         ) : !docsList ? (
           <div className="written-doc-pad">
-            <EmptyState inline title="正在加载文档目录…" />
+            <EmptyState inline loading loadingText="正在加载文档目录…" />
           </div>
         ) : totalShown === 0 ? (
           <div className="written-doc-pad">

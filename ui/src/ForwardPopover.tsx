@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, PopoverPortal, formatVortexError, usePaperToast, useUiBridge } from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
 import { useFloatingPanel } from "./useFloatingPanel.js";
 import {
   type GroupSummary,
@@ -24,6 +25,8 @@ export interface ForwardTargets {
   groups: readonly GroupSummary[];
   secretaries: readonly SecretarySummary[];
   relayThreads: readonly RelayThreadSummary[];
+  /** True while the catalog backing these destinations is still loading. */
+  loading?: boolean;
 }
 
 type DestinationOption =
@@ -290,6 +293,10 @@ export function ForwardPopover({
               {renderGroup("项目组群聊", sections.groups)}
               {renderGroup("多身份接力", sections.relays)}
             </>
+          ) : targets.loading ? (
+            <div className="written-forward-empty" role="status" aria-busy="true">
+              {t("written.forward.loadingTargets", "正在读取可转发目标…")}
+            </div>
           ) : (
             <div className="written-forward-empty">暂无匹配的转发目标</div>
           )}

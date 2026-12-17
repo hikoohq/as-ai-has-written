@@ -156,7 +156,7 @@ export function ExternalChannelsTab({
       { value: "", label: "暂不绑定秘书（创建后再配）" },
       ...secretaries.map((s) => ({
         value: s.id,
-        label: `${s.name} (${s.id})${!s.enabled ? " · 已停用" : ""}`,
+        label: `${s.name}${secretaries.filter((other) => other.name.trim() === s.name.trim()).length > 1 ? ` · ${t("written.channels.field.secretaryDuplicate", "同名秘书")}` : ""}${!s.enabled ? " · 已停用" : ""}`,
       })),
     ],
     [secretaries],

@@ -1216,6 +1216,17 @@ export function shortNativeId(value: string): string {
   return clean.length > 14 ? `${clean.slice(0, 8)}…${clean.slice(-4)}` : clean;
 }
 
+/** Human-readable repository label: explicit name → directory segment of path → fallback label. */
+export function repoDisplayName(
+  repo: { id: string; name?: string; path?: string },
+  fallback = "未知仓库",
+): string {
+  const named = repo.name?.trim();
+  if (named) return named;
+  const segment = repo.path?.replace(/[\\/]+$/, "").split(/[\\/]/).pop()?.trim();
+  return segment || fallback;
+}
+
 export function isErrorSessionState(state: string | undefined): boolean {
   return state === "error" || state === "exited" || state === "unknown";
 }

@@ -538,7 +538,9 @@ export function HistorianConfigTab({
               <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
             </div>
             <div className="written-historian-row-badges">
-              <span className="written-historian-row-sub">{ws.workspaceId}</span>
+              <span className="written-historian-row-sub" title={ws.rootPath || ws.workspaceId}>
+                {ws.rootPath || t("written.historian.rowSubHint", "工作区策略")}
+              </span>
               {ws.running && <StatusBadge tone="working">{t("written.historian.badgeRunning", "运行中")}</StatusBadge>}
               {ws.rootMissing && <StatusBadge tone="error">{t("written.historian.badgeMissingRoot", "目录缺失")}</StatusBadge>}
               {!ws.rootMissing &&
@@ -555,11 +557,19 @@ export function HistorianConfigTab({
 
   const detailPane = !config ? (
     <div className="written-empty-center">
-      <EmptyState
-        center
-        title={loading ? t("written.action.refresh", "刷新") : t("written.historian.globalTitle", "全局默认忆庭策略")}
-        text={t("written.historian.globalSub", "存储于 ~/.hikoo/historian.json，所有选择「继承全局」的工作区与回响默认沿用此策略。")}
-      />
+      {loading ? (
+        <EmptyState
+          center
+          loading
+          loadingText={t("written.historian.configLoading", "正在读取忆庭配置…")}
+        />
+      ) : (
+        <EmptyState
+          center
+          title={t("written.historian.globalTitle", "全局默认忆庭策略")}
+          text={t("written.historian.globalSub", "存储于 ~/.hikoo/historian.json，所有选择「继承全局」的工作区与回响默认沿用此策略。")}
+        />
+      )}
     </div>
   ) : effectiveKey === GLOBAL_KEY && globalDraft ? (
     <>
@@ -730,6 +740,8 @@ export function HistorianConfigTab({
         persistKey="written.historian.config"
         listTitle={t("written.historian.configListTitle", "策略范围")}
         listCount={(config?.workspaces.length ?? 0) + (config ? 1 : 0)}
+        listLoading={loading && !config}
+        listLoadingLabel={t("written.historian.configListLoading", "正在读取策略范围…")}
         resizable
         splitShare={tier === "tablet" ? 40 : 32}
         mode={desktopMode}

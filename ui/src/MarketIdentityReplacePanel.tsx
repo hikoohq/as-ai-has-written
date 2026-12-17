@@ -1148,6 +1148,7 @@ export function MarketSeatChainAuditPanel({
                     <div className="wmir-fb-chip-list">
                       <span
                         className="wmir-fb-chip"
+                        title={preview.primary.id}
                         data-status={
                           preview.primary.promotedFromRank
                             ? "promoted"
@@ -1180,6 +1181,7 @@ export function MarketSeatChainAuditPanel({
                         <span
                           key={`fb-${fb.id}-${idx}`}
                           className="wmir-fb-chip"
+                          title={fb.id}
                           data-status={
                             fb.status === "available"
                               ? "exact"

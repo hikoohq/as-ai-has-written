@@ -85,6 +85,8 @@ export interface EffectiveToolsSectionProps {
   sharedTools: readonly ToolSelection[];
   memberTools: ToolSelection[];
   toolsCatalog?: ToolCatalog;
+  /** True while the tool catalog is still loading; suppresses the empty-catalog hint. */
+  loading?: boolean;
   targetId?: string;
   adapterCapabilities?: AdapterCapabilitiesMap;
   onChangeMemberTools: (next: ToolSelection[]) => void;
@@ -96,6 +98,7 @@ export function EffectiveToolsSection({
   sharedTools,
   memberTools,
   toolsCatalog,
+  loading = false,
   targetId,
   adapterCapabilities,
   onChangeMemberTools,
@@ -166,7 +169,7 @@ export function EffectiveToolsSection({
     const idChipList = idConcrete.map((t) => ({
       key: `identity:${t.kind}:${t.id}`,
       text: `${t.kind === "mcp" ? "MCP" : "Skill"} · ${t.name}`,
-      title: t.targetId !== t.id ? `${t.id} (${t.targetId})` : t.id,
+      title: t.name,
       conflict: conflictSelKeys.has(`identity:${t.selectionKey}`),
     }));
 
@@ -175,8 +178,10 @@ export function EffectiveToolsSection({
       const found = entryMap.get(sKey);
       return {
         key: `shared:${sKey}`,
-        text: found ? `${KIND_LABELS[sel.kind]} · ${found.name}` : `${KIND_LABELS[sel.kind]} · ${sel.id}（未找到）`,
-        title: sel.id,
+        text: found
+          ? `${KIND_LABELS[sel.kind]} · ${found.name}`
+          : `${KIND_LABELS[sel.kind]} · ${t("written.tools.unknownTool", "未知工具（原 ID：{id}）", { id: sel.id })}`,
+        title: found ? found.name : sel.id,
         missing: Boolean(toolsCatalog && !found),
         conflict: conflictSelKeys.has(`shared:${sKey}`),
       };
@@ -275,12 +280,12 @@ export function EffectiveToolsSection({
                   const conflict = conflictKeys.has(`member:${sKey}`);
                   const text = found
                     ? `${KIND_LABELS[sel.kind]} · ${found.name}`
-                    : `${KIND_LABELS[sel.kind]} · ${sel.id}`;
+                    : `${KIND_LABELS[sel.kind]} · ${t("written.tools.unknownTool", "未知工具（原 ID：{id}）", { id: sel.id })}`;
                   return (
                     <span
                       key={`member:${sKey}`}
                       className={`written-eff-tool-chip is-member${missing ? " is-missing" : ""}${conflict ? " is-conflict" : ""}`}
-                      title={sel.version ? `${sel.id} @ ${sel.version}` : sel.id}
+                      title={found ? found.name : (sel.version ? `${sel.id} @ ${sel.version}` : sel.id)}
                     >
                       <span className="written-eff-tool-src">{t("written.effTools.srcMember", "岗位追加")}</span>
                       <span className="written-tool-chip-text">{text}</span>
@@ -320,7 +325,11 @@ export function EffectiveToolsSection({
               placeholder={t("written.effTools.searchPh", "搜索并勾选要为本岗位追加的 Skill、MCP 或组合…")}
               onChange={(e) => setQuery(e.target.value)}
             />
-            {filtered.length === 0 ? (
+            {loading && catalogEntries.length === 0 ? (
+              <p className="written-tool-panel-empty" role="status" aria-busy="true">
+                {t("written.tools.catalogLoading", "正在读取工具库…")}
+              </p>
+            ) : filtered.length === 0 ? (
               <p className="written-tool-panel-empty">
                 {catalogEntries.length === 0 ? "工具库暂无可用 Skill / MCP / 组合。" : "未找到匹配工具。"}
               </p>

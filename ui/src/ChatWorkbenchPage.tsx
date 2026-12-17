@@ -186,8 +186,8 @@ export function ChatWorkbenchPage({
   const secretaries = catalog.secretaries ?? [];
   const relayThreads = catalog.relayThreads ?? [];
   const forwardTargets = useMemo(
-    () => ({ groups: catalog.groups, secretaries, relayThreads }),
-    [catalog.groups, secretaries, relayThreads],
+    () => ({ groups: catalog.groups, secretaries, relayThreads, loading: !loaded }),
+    [catalog.groups, secretaries, relayThreads, loaded],
   );
   const activeSecretaryId = parseSecretaryId(selectedId);
   const activeRelay = parseRelaySelection(selectedId);

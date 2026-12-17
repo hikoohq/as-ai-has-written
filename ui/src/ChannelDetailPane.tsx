@@ -325,18 +325,21 @@ export function ChannelDetailPane({
       { value: "", label: t("written.channels.field.secretaryNone", "暂不绑定秘书") },
       ...secretaries.map((s) => ({
         value: s.id,
-        label: `${s.name} (${s.id})${!s.enabled ? " · 已停用" : ""}`,
+        label: `${s.name}${secretaries.filter((other) => other.name.trim() === s.name.trim()).length > 1 ? ` · ${t("written.channels.field.secretaryDuplicate", "同名秘书")}` : ""}${!s.enabled ? " · 已停用" : ""}`,
       })),
     ];
     if (account.secretaryId && !secretaries.some((s) => s.id === account.secretaryId)) {
-      opts.push({ value: account.secretaryId, label: `${account.secretaryId}（已不存在）` });
+      opts.push({ value: account.secretaryId, label: t("written.channels.field.secretaryMissing", "已移除的秘书（原 ID：{id}）", { id: account.secretaryId }) });
     }
     return opts;
   }, [locale, secretaries, account.secretaryId]);
 
   const boundSecretaryName = useMemo(
-    () => (account.secretaryId ? (secretaries.find((s) => s.id === account.secretaryId)?.name ?? account.secretaryId) : undefined),
-    [secretaries, account.secretaryId],
+    () =>
+      account.secretaryId
+        ? (secretaries.find((s) => s.id === account.secretaryId)?.name ?? t("written.channels.field.secretaryMissingShort", "已移除的秘书"))
+        : undefined,
+    [locale, secretaries, account.secretaryId],
   );
 
   const egressNodeOptions = useMemo(() => {

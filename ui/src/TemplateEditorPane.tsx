@@ -182,6 +182,8 @@ export interface TemplateEditorPaneProps {
   justCreated?: boolean;
   identities: IdentityOption[];
   toolsCatalog?: ToolCatalog;
+  /** True while the catalog snapshot is still on its first load. */
+  catalogLoading?: boolean;
   adapterCapabilities?: AdapterCapabilitiesMap;
   defaultRules?: string;
   userTagSuggestions?: readonly string[];
@@ -251,6 +253,7 @@ export function TemplateEditorPane({
   justCreated = false,
   identities,
   toolsCatalog,
+  catalogLoading = false,
   adapterCapabilities,
   defaultRules = "",
   userTagSuggestions = [],
@@ -746,6 +749,7 @@ export function TemplateEditorPane({
       identities={identities}
       sharedTools={pageDraft.draft.collab.sharedTools}
       toolsCatalog={toolsCatalog}
+      toolsLoading={catalogLoading}
       adapterCapabilities={adapterCapabilities}
       dirty={!isNew && membersDirty}
       createDraft={() =>
@@ -781,6 +785,7 @@ export function TemplateEditorPane({
       <ToolSelectionField
         label={t("written.templates.field.sharedTools", "全组共享工具（选填）")}
         toolsCatalog={toolsCatalog}
+        loading={catalogLoading}
         value={pageDraft.draft.collab.sharedTools}
         onChange={(sharedTools) => {
           clearSaveError();
@@ -945,7 +950,11 @@ export function TemplateEditorPane({
           isNew
             ? t("written.templates.createSubtitle", "填写蓝图信息、成员岗位与组规矩后创建")
             : template
-              ? `${template.id} · ${formatDocTime(template.updatedAt)}`
+              ? (
+                <span title={template.id}>
+                  {t("written.templates.subtitleMeta", "项目组模板 · {time}", { time: formatDocTime(template.updatedAt) })}
+                </span>
+              )
               : undefined
         }
         meta={

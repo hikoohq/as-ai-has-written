@@ -217,6 +217,8 @@ export interface GroupMemberFieldsProps {
   identities: IdentityOption[];
   sharedTools: ToolSelection[];
   toolsCatalog?: ToolCatalog;
+  /** True while the tool catalog is still loading its first snapshot. */
+  toolsLoading?: boolean;
   adapterCapabilities?: AdapterCapabilitiesMap;
   title?: ReactNode;
   dirty?: boolean;
@@ -248,6 +250,7 @@ export function GroupMemberFields({
   identities,
   sharedTools,
   toolsCatalog,
+  toolsLoading = false,
   adapterCapabilities,
   title,
   dirty,
@@ -854,6 +857,7 @@ export function GroupMemberFields({
               sharedTools={sharedTools}
               memberTools={editingMember.tools}
               toolsCatalog={toolsCatalog}
+              loading={toolsLoading}
               targetId={matchedIdentity?.targetId}
               adapterCapabilities={adapterCapabilities}
               onChangeMemberTools={(tools) => patchModalDraft({ tools })}

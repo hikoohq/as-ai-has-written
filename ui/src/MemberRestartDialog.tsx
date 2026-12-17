@@ -58,7 +58,7 @@ export function MemberRestartDialog({ member, onClose, onConfirm }: MemberRestar
       onClose={() => {
         if (!submitting) onClose();
       }}
-      eyebrow={member ? `成员 ${member.id} · 会话控制` : "重启成员"}
+      eyebrow={member ? `成员 ${member.name} · 会话控制` : "重启成员"}
       title={member ? `重启「${member.name}」` : "重启成员"}
     >
       <div className="written-drawer-form">

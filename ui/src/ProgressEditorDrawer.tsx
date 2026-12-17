@@ -89,16 +89,23 @@ export function ProgressEditorDrawer({
   const [saving, setSaving] = useState(false);
   const [remoteUpdated, setRemoteUpdated] = useState(false);
 
-  const memberOwnerOptions = useMemo(
-    () => [
+  const memberOwnerOptions = useMemo(() => {
+    const names = members.map((m) => memberDisplayName(m, identities));
+    const nameCounts = new Map<string, number>();
+    for (const name of names) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    return [
       { value: "", label: "未指派负责人" },
-      ...members.map((m) => ({
-        value: m.id,
-        label: `${memberDisplayName(m, identities)} (${m.id})${m.disabled ? " · 已停用" : ""}`,
-      })),
-    ],
-    [members, identities],
-  );
+      ...members.map((m, index) => {
+        const name = names[index] || m.name;
+        const role = m.role?.trim();
+        const disambiguator = (nameCounts.get(name) ?? 0) > 1 && role ? ` · ${role}` : "";
+        return {
+          value: m.id,
+          label: `${name}${disambiguator}${m.disabled ? " · 已停用" : ""}`,
+        };
+      }),
+    ];
+  }, [members, identities]);
 
   const openedStampRef = useRef<string | null>(null);
   const initialRef = useRef<{

@@ -285,7 +285,7 @@ describe("market-identity-replace frontend state model", () => {
     const clearedMatched = previewSeatChainResolution(matchedPrimary, "clear");
     assert.deepEqual(clearedMatched.primary, {
       id: "opus-main",
-      label: "opus-main",
+      label: "本地 Opus",
       status: "pending",
       hintModel: "claude-opus-4",
     });
@@ -312,13 +312,13 @@ describe("market-identity-replace frontend state model", () => {
     const kept = previewSeatChainResolution(audit, "keep");
     assert.deepEqual(kept.primary, {
       id: "opus-main",
-      label: "opus-main",
+      label: "本地 Opus",
       status: "pending",
       hintModel: "claude-opus-4",
     });
     assert.deepEqual(kept.fallbacks, [
       { id: "sonnet-1", label: "Sonnet 1", status: "available", sourceRank: 1 },
-      { id: "gpt-2", label: "gpt-2", status: "pending", sourceRank: 2, hintModel: "gpt-5.4" },
+      { id: "gpt-2", label: "未命名身份", status: "pending", sourceRank: 2, hintModel: "gpt-5.4" },
       { id: "local-gemini", label: "本地 Gemini", status: "mapped", sourceRank: 3, hintModel: "gemini-2.5-pro" },
     ]);
 
@@ -363,7 +363,7 @@ describe("market-identity-replace frontend state model", () => {
     assert.equal(formatMarketSlotLabel("审核{identity}", "rev", "大圣女"), "审核大圣女");
     assert.equal(formatMarketSlotLabel("审核{identity}", "rev", ""), "审核");
     assert.equal(formatMarketSlotLabel("常识裁判{identity} A", "judge-a"), "常识裁判 A");
-    assert.equal(formatMarketSlotLabel("{identity}", "seat-1"), "seat-1");
+    assert.equal(formatMarketSlotLabel("{identity}", "seat-1"), "未命名身份");
     assert.equal(formatMarketSlotLabel("方向负责猫猫", "track-neko", "猫猫"), "方向负责猫猫");
   });
 

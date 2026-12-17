@@ -1,10 +1,46 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Notice, PopoverPortal, formatVortexError, sound, usePaperToast, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, Notice, PopoverPortal, formatTargetDisplayLabel, formatVortexError, sound, usePaperToast, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { secretaryActionTitle } from "./secretary-action-titles.js";
 import { secretaryDomainLabel } from "./SecretaryPermissionsField.js";
-import { Icon, type SecretaryApproval, type SecretaryApprovalMode } from "./types.js";
+import {
+  Icon,
+  type SecretaryApproval,
+  type SecretaryApprovalMode,
+  type StandardIdentityItem,
+} from "./types.js";
 import { useFloatingPanel } from "./useFloatingPanel.js";
+
+/** Maps a raw identity/harness reference onto its readable identity name when known. */
+function readableIdentityRef(
+  ref: string | undefined,
+  identities?: readonly StandardIdentityItem[],
+): string {
+  const raw = ref?.trim() ?? "";
+  if (!raw) return "";
+  const matched = identities?.find(
+    (item) => item.id === raw || item.ref?.identity === raw || item.ref?.harness === raw,
+  );
+  if (matched?.name?.trim()) return matched.name.trim();
+  return formatTargetDisplayLabel(raw, undefined, t("written.identity.unnamed", "未命名身份"));
+}
+
+function identityLine(
+  member: { identity?: string; harness?: string },
+  identities?: readonly StandardIdentityItem[],
+): string {
+  if (member.identity) {
+    return t("written.sec.approval.identityNamed", "身份 {name}", {
+      name: readableIdentityRef(member.identity, identities),
+    });
+  }
+  if (member.harness) {
+    return t("written.sec.approval.harnessNamed", "本机原生 · {name}", {
+      name: formatTargetDisplayLabel(member.harness, undefined, readableIdentityRef(member.harness, identities)),
+    });
+  }
+  return "";
+}
 
 const STEP_STATUS_LABELS: Record<string, string> = {
   done: "已完成",
@@ -189,7 +225,13 @@ export function formatCreateGroupWorkspaceTarget(plan: {
   });
 }
 
-function CreateGroupDetail({ approval }: { approval: SecretaryApproval }) {
+function CreateGroupDetail({
+  approval,
+  identities,
+}: {
+  approval: SecretaryApproval;
+  identities?: readonly StandardIdentityItem[];
+}) {
   useUiLocale();
   const plan = approval.createGroup;
   if (!plan) {
@@ -218,19 +260,24 @@ function CreateGroupDetail({ approval }: { approval: SecretaryApproval }) {
       )}
       <div className="written-sec-plan-kv">
         <span>负责人与阵容（{members.length} 人）：</span>
-        <span>负责人 {lead ? `${lead.name}（${lead.id}）` : group.leadMemberId}</span>
+        <span title={lead?.id ?? group.leadMemberId}>
+          负责人 {lead ? lead.name : t("written.sec.approval.leadMissing", "未指定负责人")}
+        </span>
       </div>
       {members.length > 0 && (
         <ul className="written-sec-plan-members">
-          {members.map((m) => (
-            <li key={m.id} className="written-sec-plan-member">
-              <strong>{m.name}</strong>
-              <span className="written-sec-step-meta">
-                （{m.id}{m.id === group.leadMemberId ? " · 负责人" : ""} · {m.identity ? `身份 ${m.identity}` : m.harness ?? ""}）
-              </span>
-              {m.role && <span className="written-sec-step-meta"> · {m.role}</span>}
-            </li>
-          ))}
+          {members.map((m) => {
+            const idText = identityLine(m, identities);
+            return (
+              <li key={m.id} className="written-sec-plan-member">
+                <strong>{m.name}</strong>
+                <span className="written-sec-step-meta" title={m.id}>
+                  （{[m.id === group.leadMemberId ? t("written.sec.approval.leadRole", "负责人") : "", idText].filter(Boolean).join(" · ")}）
+                </span>
+                {m.role && <span className="written-sec-step-meta"> · {m.role}</span>}
+              </li>
+            );
+          })}
         </ul>
       )}
       {initialTask && (
@@ -251,7 +298,13 @@ function CreateGroupDetail({ approval }: { approval: SecretaryApproval }) {
   );
 }
 
-function TeamPlanDetail({ approval }: { approval: SecretaryApproval }) {
+function TeamPlanDetail({
+  approval,
+  identities,
+}: {
+  approval: SecretaryApproval;
+  identities?: readonly StandardIdentityItem[];
+}) {
   const plan = approval.teamPlan;
   if (!plan) {
     return (
@@ -264,27 +317,35 @@ function TeamPlanDetail({ approval }: { approval: SecretaryApproval }) {
     <div className="written-sec-plan-grid">
       <div className="written-sec-plan-kv">
         <span>提出人：</span>
-        <span>负责人 {plan.proposedByName}（{plan.proposedBy}）· 拟新增 {plan.members.length} 位成员</span>
+        <span title={plan.proposedBy}>
+          负责人 {plan.proposedByName} · 拟新增 {plan.members.length} 位成员
+        </span>
       </div>
       <ul className="written-sec-plan-members">
-        {plan.members.map((m) => (
-          <li key={m.id} className="written-sec-plan-member">
-            <strong>{m.name}</strong>
-            <span className="written-sec-step-meta">
-              （{m.id} · {m.identity ? `身份 ${m.identity}` : m.harness ? `本机原生 · ${m.harness}` : "未指定"} · {m.start === false ? "入组暂不启动" : "入组即启动"}）
-            </span>
-            {m.role && <span className="written-sec-step-meta"> · {m.role}</span>}
-            {m.worktrees && m.worktrees.length > 0 && (
-              <div className="written-sec-plan-tags">
-                {m.worktrees.map((w) => (
-                  <span key={`${m.id}:${w.repoId}`} className="sp-tag">
-                    worktree {w.repoId}@{w.branch}
-                  </span>
-                ))}
-              </div>
-            )}
-          </li>
-        ))}
+        {plan.members.map((m) => {
+          const idText = identityLine(m, identities) || t("written.sec.approval.identityUnset", "未指定身份");
+          const startText = m.start === false
+            ? t("written.sec.approval.startDeferred", "入组暂不启动")
+            : t("written.sec.approval.startImmediate", "入组即启动");
+          return (
+            <li key={m.id} className="written-sec-plan-member">
+              <strong>{m.name}</strong>
+              <span className="written-sec-step-meta" title={m.id}>
+                （{idText} · {startText}）
+              </span>
+              {m.role && <span className="written-sec-step-meta"> · {m.role}</span>}
+              {m.worktrees && m.worktrees.length > 0 && (
+                <div className="written-sec-plan-tags">
+                  {m.worktrees.map((w) => (
+                    <span key={`${m.id}:${w.repoId}`} className="sp-tag" title={w.repoId}>
+                      worktree @{w.branch}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </li>
+          );
+        })}
       </ul>
     </div>
   );
@@ -302,6 +363,7 @@ export function isSecretaryHandledApproval(
 export interface SecretaryApprovalsProps {
   secretaryId: string;
   approvals: SecretaryApproval[];
+  identities?: readonly StandardIdentityItem[];
   approvalMode?: SecretaryApprovalMode;
   approvalBusy?: boolean;
   onQuickChangeApprovalMode?: (next: SecretaryApprovalMode) => void;
@@ -314,6 +376,7 @@ export interface SecretaryApprovalsProps {
 export function SecretaryApprovals({
   secretaryId,
   approvals,
+  identities,
   approvalMode = "manual",
   approvalBusy = false,
   onQuickChangeApprovalMode,
@@ -648,9 +711,9 @@ export function SecretaryApprovals({
                     {item.kind === "progress-update" ? (
                       <ProgressPatchDetail approval={item} />
                     ) : item.kind === "create-group" ? (
-                      <CreateGroupDetail approval={item} />
+                      <CreateGroupDetail approval={item} identities={identities} />
                     ) : item.kind === "team-plan" ? (
-                      <TeamPlanDetail approval={item} />
+                      <TeamPlanDetail approval={item} identities={identities} />
                     ) : item.kind === "governed-action" ? (
                       <GovernedActionDetail approval={item} />
                     ) : (

@@ -8,6 +8,9 @@ import {
 import { MAX_FALLBACK_IDENTITIES, type FallbackPolicyConfig } from "./member-fallback.js";
 import { memberDisplayName } from "./types.js";
 
+/** Fallback visible label for identity slots with no resolved or template name; raw IDs stay in tooltips. */
+export const UNNAMED_IDENTITY_LABEL = "未命名身份";
+
 export interface MarketIdentityHint {
   name?: string;
   harness?: string;
@@ -603,7 +606,10 @@ export function formatMarketSlotLabel(
   resolvedIdentityName?: string,
 ): string {
   const base = slotLabel?.trim() || slotKey;
-  return memberDisplayName({ id: slotKey, name: base }, resolvedIdentityName ?? "") || slotKey;
+  const name = memberDisplayName({ id: slotKey, name: base }, resolvedIdentityName ?? "");
+  if (name && name !== slotKey) return name;
+  const stripped = base.replace(/\{identity\}/g, "").replace(/\s+/g, " ").trim();
+  return stripped || UNNAMED_IDENTITY_LABEL;
 }
 
 export interface SeatChainAuditSummary {
@@ -741,14 +747,14 @@ export function previewSeatChainResolution(
         const id = primaryEntry.resolvedIdentityId ?? primaryEntry.templateIdentityId;
         primary = {
           id,
-          label: primaryEntry.resolvedIdentityName || id,
+          label: primaryEntry.resolvedIdentityName || UNNAMED_IDENTITY_LABEL,
           status: "available",
         };
       } else if (primaryEntry.status === "matched-existing") {
         // U1: only explicit user selection changes a matched-existing primary; 'clear' preserves original binding
         primary = {
           id: primaryEntry.templateIdentityId,
-          label: primaryEntry.templateIdentityId,
+          label: primaryEntry.resolvedIdentityName || primaryEntry.templateIdentityId || UNNAMED_IDENTITY_LABEL,
           status: "pending",
           ...(primaryEntry.hint?.model ? { hintModel: primaryEntry.hint.model } : {}),
         };
@@ -764,7 +770,7 @@ export function previewSeatChainResolution(
       usedIds.add(id);
       availableFallbacks.push({
         id,
-        label: entry.resolvedIdentityName || id,
+        label: entry.resolvedIdentityName || UNNAMED_IDENTITY_LABEL,
         status: entry.status === "matched-existing" ? "mapped" : "available",
         sourceRank: entry.fallbackRank ?? entry.position,
         ...(entry.hint?.model ? { hintModel: entry.hint.model } : {}),
@@ -783,8 +789,8 @@ export function previewSeatChainResolution(
         };
       } else if (primaryEntry) {
         primary = {
-          id: primaryEntry.templateIdentityId,
-          label: primaryEntry.templateIdentityId,
+          id: primaryEntry.resolvedIdentityId ?? primaryEntry.templateIdentityId,
+          label: primaryEntry.resolvedIdentityName || UNNAMED_IDENTITY_LABEL,
           status: "empty",
           ...(primaryEntry.hint?.model ? { hintModel: primaryEntry.hint.model } : {}),
         };
@@ -807,13 +813,13 @@ export function previewSeatChainResolution(
     const id = primaryEntry.resolvedIdentityId ?? primaryEntry.templateIdentityId;
     primary = {
       id,
-      label: primaryEntry.resolvedIdentityName || id,
+      label: primaryEntry.resolvedIdentityName || UNNAMED_IDENTITY_LABEL,
       status: "available",
     };
   } else if (primaryEntry) {
     primary = {
       id: primaryEntry.templateIdentityId,
-      label: primaryEntry.templateIdentityId,
+      label: primaryEntry.resolvedIdentityName || UNNAMED_IDENTITY_LABEL,
       status: "pending",
       ...(primaryEntry.hint?.model ? { hintModel: primaryEntry.hint.model } : {}),
     };
@@ -835,7 +841,7 @@ export function previewSeatChainResolution(
       seen.add(id);
       fallbacks.push({
         id,
-        label: entry.resolvedIdentityName || id,
+        label: entry.resolvedIdentityName || UNNAMED_IDENTITY_LABEL,
         status: "available",
         sourceRank,
         ...(hintModel ? { hintModel } : {}),
@@ -846,7 +852,7 @@ export function previewSeatChainResolution(
         seen.add(mappedId);
         fallbacks.push({
           id: mappedId,
-          label: entry.resolvedIdentityName || mappedId,
+          label: entry.resolvedIdentityName || UNNAMED_IDENTITY_LABEL,
           status: "mapped",
           sourceRank,
           ...(hintModel ? { hintModel } : {}),
@@ -855,7 +861,7 @@ export function previewSeatChainResolution(
         seen.add(rawId);
         fallbacks.push({
           id: rawId,
-          label: rawId,
+          label: UNNAMED_IDENTITY_LABEL,
           status: "pending",
           sourceRank,
           ...(hintModel ? { hintModel } : {}),
@@ -865,7 +871,7 @@ export function previewSeatChainResolution(
       seen.add(rawId);
       fallbacks.push({
         id: rawId,
-        label: rawId,
+        label: UNNAMED_IDENTITY_LABEL,
         status: "pending",
         sourceRank,
         ...(hintModel ? { hintModel } : {}),

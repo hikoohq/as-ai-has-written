@@ -63,6 +63,8 @@ function isReducedMotionActive(): boolean {
 
 export interface TemplatesPageProps {
   catalog: CatalogResponse;
+  /** False while the catalog snapshot is still loading its first response. */
+  loaded?: boolean;
   initialTab?: string | null;
   initialTabSeq?: number;
   handoffRequest?: TemplateHandoffRequest | null;
@@ -78,6 +80,7 @@ export interface TemplatesPageProps {
 
 export function TemplatesPage({
   catalog,
+  loaded = true,
   initialTab,
   initialTabSeq = 0,
   handoffRequest,
@@ -778,6 +781,7 @@ export function TemplatesPage({
               justCreated={!creatingNew && selectedTemplate?.id === justCreatedId}
               identities={catalog.identities}
               toolsCatalog={catalog.tools}
+              catalogLoading={!loaded}
               adapterCapabilities={catalog.adapterCapabilities}
               defaultRules={catalog.defaultRules}
               userTagSuggestions={userTagSuggestions}

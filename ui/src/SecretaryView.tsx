@@ -1769,6 +1769,7 @@ export function SecretaryView({
               <SecretaryApprovals
                 secretaryId={secretaryId}
                 approvals={state.approvals}
+                identities={identities}
                 approvalMode={approvalMode}
                 approvalBusy={approvalBusy}
                 onQuickChangeApprovalMode={handleRequestApprovalMode}

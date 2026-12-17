@@ -45,6 +45,7 @@ import {
   decodeSecretaryIdentityKey,
   encodeSecretaryIdentityKey,
   formatCompactRelativeTime,
+  repoDisplayName,
   type HistorianConfigStateResponse,
   type HistorianEchoSessionItem,
   type HistorianEchoesListResponse,
@@ -135,6 +136,7 @@ function HistorianPageEnabled({
   } | null>(null);
 
   const [jobs, setJobs] = useState<HistorianJobSummary[]>([]);
+  const [jobsLoading, setJobsLoading] = useState(false);
   const [configFocus, setConfigFocus] = useState<{ workspaceId?: string; seq: number }>({ seq: 0 });
   const [jobFocus, setJobFocus] = useState<{ jobId?: string; seq: number }>({ seq: 0 });
 
@@ -192,12 +194,15 @@ function HistorianPageEnabled({
 
   const loadJobs = useCallback(async () => {
     if (!bridge) return;
+    setJobsLoading(true);
     try {
       const res = await bridge.invoke<HistorianJobsListResponse>("historian.jobs.list", {});
       setJobs(res.jobs);
       if (res.workspaceNames) setWorkspaceNames((prev) => ({ ...prev, ...res.workspaceNames }));
     } catch (err) {
       onStatus(formatVortexError(err), true);
+    } finally {
+      setJobsLoading(false);
     }
   }, [bridge, onStatus]);
 
@@ -266,7 +271,7 @@ function HistorianPageEnabled({
           tier: "repo",
           workspaceId: ws.workspaceId,
           repoId: repo.id,
-          label: `${t("written.historian.tier.repo", "仓库知识 (L2)")} · ${ws.name}/${repo.id}`,
+          label: `${t("written.historian.tier.repo", "仓库知识 (L2)")} · ${ws.name}/${repoDisplayName(repo)}`,
           pathPrefix: customRel ? `${repo.id}/${customRel}` : `${ws.name}/.hikoo/repo-knowledge/${repo.id}`,
         });
       }
@@ -500,7 +505,7 @@ function HistorianPageEnabled({
   }, [locale, selectedDistillWs]);
 
   const distillRepoOptions = useMemo<SelectOptionItem[]>(
-    () => (selectedDistillWs?.repos ?? []).map((r) => ({ value: r.id, label: r.id })),
+    () => (selectedDistillWs?.repos ?? []).map((r) => ({ value: r.id, label: repoDisplayName(r) })),
     [selectedDistillWs],
   );
 
@@ -638,6 +643,7 @@ function HistorianPageEnabled({
         content: (
           <HistorianJobsTab
             jobs={jobs}
+            jobsLoading={jobsLoading}
             workspaceNames={workspaceNames}
             config={config}
             focusJobId={jobFocus.jobId}
@@ -667,6 +673,7 @@ function HistorianPageEnabled({
       jobFocus.jobId,
       jobFocus.seq,
       jobs,
+      jobsLoading,
       knowledgeLoading,
       knowledgeTiers,
       liveJobEvent,
@@ -759,6 +766,7 @@ function HistorianPageEnabled({
             <Field label={t("written.historian.drawerWorkspace", "来源工作区")}>
               <WorkspaceSelect
                 aria-label={t("written.historian.drawerWorkspace", "来源工作区")}
+                loading={configLoading && !config}
                 options={workspaceSelectOptions}
                 value={distillWsId}
                 placeholder={t("written.historian.drawerWorkspacePh", "选择要提炼群聊与文档的工作区…")}

@@ -103,7 +103,7 @@ export interface HistorianIdentityChoice {
   targetId?: string; avatar?: string; description?: string; model?: string; userTags?: string[];
 }
 export interface HistorianWorkspaceConfigItem {
-  workspaceId: string; name: string; rootPath: string; repos: Array<{ id: string }>;
+  workspaceId: string; name: string; rootPath: string; repos: Array<{ id: string; name?: string; path?: string }>;
   userTags?: string[]; archived?: boolean; hasGroup?: boolean; groupName?: string; groupLifecycle?: 'active' | 'paused' | 'completed';
   override?: WorkspaceHistorianConfig; effective: EffectiveHistorianConfig;
   effectiveIdentityName?: string; missingIdentity: boolean; lastRunAt?: string; running: boolean; rootMissing?: boolean;
@@ -269,7 +269,7 @@ export class HistorianService {
       const archived = resolveWorkspaceArchived(location?.workspace, groupLifecycle);
       return {
         workspaceId, name: location?.workspace.name ?? name, rootPath: location?.root ?? rootPath,
-        repos: (location?.workspace.repos ?? []).map(({ id }) => ({ id })),
+        repos: (location?.workspace.repos ?? []).map(({ id, path }) => ({ id, path })),
         userTags,
         archived,
         hasGroup: Boolean(group),

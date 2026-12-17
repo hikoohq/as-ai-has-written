@@ -1739,6 +1739,7 @@ export function App() {
                   <SurfaceScopeProvider active={activeSection === "templates" && viewVisible}>
                     <TemplatesPage
                       catalog={catalog}
+                      loaded={loaded}
                       initialTab={focusTemplatesTab?.tab}
                       initialTabSeq={focusTemplatesTab?.seq ?? 0}
                       handoffRequest={templateHandoffRequest}

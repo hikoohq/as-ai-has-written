@@ -180,6 +180,17 @@ export function ProgressBar({
   const keyboardOpenRef = useRef(false);
 
   const enabledMembers = useMemo(() => members.filter((m) => m.disabled !== true), [members]);
+  const enabledMemberOptions = useMemo(() => {
+    const names = enabledMembers.map((m) => memberDisplayName(m, identities));
+    const nameCounts = new Map<string, number>();
+    for (const name of names) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    return enabledMembers.map((m, index) => {
+      const name = names[index] || m.name;
+      const role = m.role?.trim();
+      const disambiguator = (nameCounts.get(name) ?? 0) > 1 && role ? ` · ${role}` : "";
+      return { value: m.id, label: `${name}${disambiguator}` };
+    });
+  }, [enabledMembers, identities]);
   const enabledMemberMap = useMemo(() => new Map(enabledMembers.map((m) => [m.id, m])), [enabledMembers]);
 
   useEffect(() => {
@@ -594,7 +605,7 @@ export function ProgressBar({
                               {showIntervene && (
                                 <div className="written-prog-intervene-panel">
                                   <Select
-                                    ariaLabel={`修改任务 ${step.id} 状态`}
+                                    ariaLabel={`${t("written.progress.changeStepStatusAria", "修改任务 {title} 状态", { title: step.title })}`}
                                     size="small"
                                     className="written-step-status-select"
                                     options={getStepStatusOptions()}
@@ -636,13 +647,10 @@ export function ProgressBar({
                                   {isReassigning && (
                                     <div className="written-step-reassign-inline">
                                       <Select
-                                        ariaLabel={`改派任务 ${step.id} 负责人`}
+                                        ariaLabel={`${t("written.progress.reassignStepAria", "改派任务 {title} 负责人", { title: step.title })}`}
                                         size="small"
                                         className="written-step-status-select"
-                                        options={enabledMembers.map((m) => ({
-                                          value: m.id,
-                                          label: `${memberDisplayName(m, identities)}（${m.id}）`,
-                                        }))}
+                                        options={enabledMemberOptions}
                                         value={reassignOwner}
                                         disabled={reassignBusy}
                                         onChange={(val) => {

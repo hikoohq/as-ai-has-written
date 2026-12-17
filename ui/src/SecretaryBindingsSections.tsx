@@ -52,6 +52,8 @@ export interface SecretaryBindingsSectionsProps {
   selectedCoGroups: readonly string[];
   groupsDirty: boolean;
   savingAll?: boolean;
+  /** False while the group catalog is still loading; suppresses the "no groups yet" hint. */
+  catalogLoaded?: boolean;
   groups: GroupSummary[];
   secretaries: SecretarySummary[];
   channelGroups: ChannelPluginGroup[];
@@ -72,6 +74,7 @@ export function SecretaryBindingsSections({
   selectedCoGroups,
   groupsDirty,
   savingAll = false,
+  catalogLoaded = true,
   groups,
   secretaries,
   channelGroups,
@@ -449,7 +452,11 @@ export function SecretaryBindingsSections({
           )}
           ariaLabel="负责项目组"
         >
-          {groups.length === 0 ? (
+          {!catalogLoaded && groups.length === 0 ? (
+            <p className="written-field-hint" role="status" aria-busy="true">
+              {t("written.sec.cardGroups.loading", "正在读取项目组…")}
+            </p>
+          ) : groups.length === 0 ? (
             <p className="written-field-hint">当前还没有项目组，可前往「项目组」书签创建。</p>
           ) : (
             <>
@@ -465,7 +472,7 @@ export function SecretaryBindingsSections({
                     g.secretaryId && g.secretaryId !== secretaryId
                       ? (secNames.get(g.secretaryId) ?? g.secretaryId)
                       : null;
-                  const subText = `${g.workspaceId} · ${g.members} 人 · ${
+                  const subText = `${t("written.sec.cardGroups.membersCount", "{n} 人", { n: g.members })} · ${
                     g.secretaryId === secretaryId
                       ? t("written.sec.role.primaryCurrent", "当前为主秘书")
                       : isSavedCo

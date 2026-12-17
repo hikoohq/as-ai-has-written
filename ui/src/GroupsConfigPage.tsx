@@ -852,6 +852,8 @@ export function GroupsConfigPage({
           <WorkbenchList
             items={filteredGroups}
             getKey={(item) => item.workspaceId}
+            loading={!loaded}
+            loadingLabel={t("written.groups.list.loading", "正在读取项目组…")}
             card={renderCard}
             selectedKey={createOpen ? null : activeWsId}
             density={density}
@@ -973,6 +975,7 @@ export function GroupsConfigPage({
                 identities={catalog.identities}
                 onRefreshCatalog={onRefreshCatalog}
                 toolsCatalog={catalog.tools}
+                catalogLoading={!loaded}
                 adapterCapabilities={catalog.adapterCapabilities}
                 defaultRules={catalog.defaultRules}
                 secretaries={secretaries}
@@ -1092,6 +1095,7 @@ export function GroupsConfigPage({
                   identities={catalog.identities}
                   onRefreshCatalog={onRefreshCatalog}
                   toolsCatalog={catalog.tools}
+                  catalogLoading={!loaded}
                   adapterCapabilities={catalog.adapterCapabilities}
                   defaultRules={catalog.defaultRules}
                   secretaries={secretaries}
@@ -1107,7 +1111,11 @@ export function GroupsConfigPage({
                 <div className="paper-scroll-body written-config-scroll">
                   {detailError && <Notice tone="error" text={detailError} />}
                   <div className="written-empty-center">
-                    <EmptyState center title={detailLoading ? "正在读取项目组配置…" : "未读取到项目组配置"} text={selectedSummary.name} />
+                    {detailLoading ? (
+                      <EmptyState center loading loadingText="正在读取项目组配置…" />
+                    ) : (
+                      <EmptyState center title="未读取到项目组配置" text={selectedSummary.name} />
+                    )}
                   </div>
                 </div>
               )}

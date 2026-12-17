@@ -5,9 +5,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { isValidHikooId, type CoreIdentityItem } from '@hikoo-core/ai-law-contracts';
 import { writeResource } from '@hikoo-core/ai-scroll-spec';
-import { fixtureHost } from '../testing/groups.js';
+import { clampReasoningEffort as clampUiEffort } from '@hikoo-core/ai-weaver-ui/react';
+import { fixtureContext, fixtureHost, fixturePlugin, group } from '../testing/groups.js';
+import type { SecretaryConfig } from './secretary-store.js';
+import type { ListedTemplate } from './templates.js';
 import {
-  auditSeatIdentityChains, executeIdentityResolutions, extractIdentityHint, matchNormalizedModel, normalizeModelKey, parseMarketIdentityHint,
+  auditSeatIdentityChains, clampReasoningEffort, executeIdentityResolutions, extractIdentityHint, intersectReasoningEfforts,
+  inspectSeatIdentityChains, matchNormalizedModel, normalizeModelKey, parseMarketIdentityHint,
   preflightIdentityResolutions, scanMissingIdentitySlots,
 } from './market-identity-match.js';
 
@@ -28,6 +32,96 @@ test('identity hints select portable fields and model matching keeps version dis
     [2, 1, 0, 0]);
 });
 
+test('the replacement RPCs bind a chosen gateway substitute and resolve a secretary chain through the same entry', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'written-market-seat-replacement-'));
+  await writeResource(home, 'harness', 'local', { id: 'local', targetId: 'fixture-cli', entryPath: process.execPath });
+  await writeResource(home, 'identity', 'pending', { name: 'Pending' });
+  await writeResource(home, 'identity', 'backup', { name: 'Backup', harness: 'local', model: 'other-model' });
+  const gateway = { specVersion: '1', protocol: 'anthropic-messages', upstreamUrl: 'https://example.invalid', authMode: 'none', defaultModel: 'chat',
+    models: [{ id: 'chat' }, { id: 'cheap' }] };
+  await writeResource(home, 'gateway', 'provider', gateway);
+  const capabilities = { supportedModelProtocols: ['anthropic-messages'], reasoningEfforts: ['low', 'high', 'max'] };
+  const adapters = [{ targetId: 'fixture-cli', capabilities }];
+  const backup: CoreIdentityItem = { ref: { identity: 'backup' }, id: 'backup', name: 'Backup', harnessId: 'local',
+    targetId: 'fixture-cli', model: 'other-model', default: false, issues: [], userTags: [], fromMarket: false, marketCategories: [] };
+  const derived: Record<string, unknown>[] = [];
+  const host = fixtureHost(async (method, params) => {
+    if (method === 'identities.list') return { identities: [backup], issues: [] };
+    if (method === 'harness.listAdapters') return adapters;
+    if (method === 'harnesses.list') return { harnesses: [{ id: 'local', targetId: 'fixture-cli', name: 'Local', available: true, usedBy: [] }], adapters };
+    if (method === 'harnesses.listModels') return { source: 'static', models: [{ id: 'chat', reasoningEfforts: ['high'] },
+      { id: 'cheap', reasoningEfforts: ['low'] }] };
+    if (method === 'gateways.list') return { gateways: [{ id: 'provider', configConfirmed: true, document: gateway }] };
+    if (method === 'identities.derive') {
+      derived.push(params);
+      const { id, name, model, reasoningEffort } = params;
+      await writeResource(home, 'identity', String(id), { name, model, reasoningEffort, harness: 'local', gateway: 'provider' });
+      return { id, name };
+    }
+    return [];
+  });
+  const { rpc } = await fixturePlugin(t, fixtureContext(home, host));
+  const member = { ...group.members[0], harness: undefined, identity: 'pending', fallbackIdentities: ['missing', 'backup'],
+    identityHint: { model: 'author/chat', reasoningEffort: 'max' }, fallbackIdentityHints: { backup: { model: 'other-model' } } };
+  const target = { kind: 'group-template', id: 'team' };
+  await rpc('templates.save', { id: target.id, group: { ...group, members: [member] } });
+  const inspected = await rpc<Awaited<ReturnType<typeof inspectSeatIdentityChains>>>('identities.inspectPendingSeats', target);
+  const offered = inspected.missingIdentitySlots[0].candidates.find(row => row.tier === 3);
+  assert.deepEqual(offered?.availableModels, [{ id: 'chat', supportedEfforts: ['high'] }, { id: 'cheap', supportedEfforts: ['low'] }]);
+  const replacement = { ...target, resolutions: { lead: { mode: 'derive-gateway', harnessId: 'local', gatewayId: 'provider',
+    model: 'cheap', reasoningEffort: 'max' } } };
+  await assert.rejects(rpc('identities.applySeatReplacements', replacement, { callerKind: 'plugin', callerId: 'hikoo.other' }), { code: 'FORBIDDEN' });
+  const applied = await rpc<{ updatedBindings: { lead: { identity: string } } }>('identities.applySeatReplacements', replacement);
+  const { templates } = await rpc<{ templates: ListedTemplate[] }>('templates.list');
+  assert.deepEqual([templates[0].members[0].identity, templates[0].members[0].fallbackIdentities, templates[0].members[0].fallbackIdentityHints],
+    [applied.updatedBindings.lead.identity, ['missing', 'backup'], { backup: { model: 'other-model' } }]);
+  assert.deepEqual(derived.map(row => [row.model, row.reasoningEffort]), [['cheap', 'low']]);
+
+  const pruneTarget = { ...target, id: 'prune' };
+  const matched = { ...member, identity: 'pending-match', identityHint: { model: 'other-model' },
+    fallbackIdentities: undefined, fallbackIdentityHints: undefined };
+  const worker = { ...member, id: 'worker' };
+  const reader = { ...worker, id: 'reader', fallbackIdentityHints: undefined };
+  await rpc('templates.save', { id: pruneTarget.id, group: { ...group, members: [matched, worker, reader] } });
+  const { seatChains } = await rpc<Awaited<ReturnType<typeof inspectSeatIdentityChains>>>('identities.inspectPendingSeats', pruneTarget);
+  assert.equal(seatChains[0].entries[0].status, 'matched-existing');
+  const pruned = await rpc<{ updatedBindings: Record<string, unknown> }>('identities.applySeatReplacements', {
+    ...pruneTarget, resolutions: { lead: { mode: 'keep' }, worker: { mode: 'keep' } }, missingIdentityPolicy: 'clear',
+  });
+  assert.deepEqual(pruned.updatedBindings, { worker: { identity: 'backup' }, reader: { identity: 'backup' } });
+  const saved = (await rpc<{ templates: ListedTemplate[] }>('templates.list')).templates.find(row => row.id === pruneTarget.id)!;
+  assert.deepEqual(saved.members.map(row => [row.identity, row.identityHint]),
+    [['pending-match', { model: 'other-model' }], ['backup', { model: 'other-model' }], ['backup', undefined]]);
+
+  await rpc('secretary.create', { id: 'writer', enabled: false, identity: 'pending', identityHint: { model: 'chat' },
+    fallbackIdentities: ['missing', 'backup'] });
+  await rpc('identities.applySeatReplacements', { kind: 'secretary-template', id: 'writer', resolutions: {}, missingIdentityPolicy: 'clear' });
+  const { config } = await rpc<{ config: SecretaryConfig }>('secretary.get', { secretaryId: 'writer' });
+  assert.deepEqual([config.identity, config.identityHint, config.fallbackIdentities, config.enabled], ['backup', undefined, undefined, false]);
+});
+
+test('backend and rendered candidate effort alignment agree for whitespace and declared restrictions', () => {
+  const inputs = [
+    ['  ', ['high']], [' max ', ['low', ' high ', ' ']], [' HIGH ', [' High ', 'high']],
+    [' minimal ', [' high ', ' low ']], [' max ', []], ['high', [' ']], [' custom ', undefined], ['other', ['high']],
+  ] as const;
+  for (const [requested, supported] of inputs) {
+    assert.deepEqual(clampReasoningEffort(requested, supported), clampUiEffort(requested, supported));
+  }
+});
+
+test('effort intersection preserves the model catalog and clamps only to declared levels', () => {
+  assert.deepEqual(intersectReasoningEfforts(['HIGH', 'low', 'max'], ['high', 'Low']), ['HIGH', 'low']);
+  assert.deepEqual(intersectReasoningEfforts([], ['max']), []);
+  assert.deepEqual(intersectReasoningEfforts(['high'], []), []);
+  assert.deepEqual(clampReasoningEffort('max', ['low', 'high']), { value: 'high', clamped: true, reason: 'clamped-down' });
+  assert.deepEqual(clampReasoningEffort('minimal', ['high', 'low']), { value: 'low', clamped: true, reason: 'clamped-up-lowest' });
+  assert.deepEqual(clampReasoningEffort('HIGH', ['high']), { value: 'high', clamped: false, reason: 'exact' });
+  assert.deepEqual(clampReasoningEffort('custom', undefined), { value: 'custom', clamped: false });
+  assert.deepEqual(clampReasoningEffort('custom', ['high']), { value: undefined, clamped: false });
+  assert.deepEqual(clampReasoningEffort('max', []), { value: undefined, clamped: false, reason: 'unsupported-empty' });
+});
+
 test('market scans rank three tiers, probe once per harness, and filter unavailable or incompatible choices', async t => {
   const home = await mkdtemp(join(tmpdir(), 'written-market-match-'));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -35,7 +129,7 @@ test('market scans rank three tiers, probe once per harness, and filter unavaila
     ({ ref: { identity: id }, id, name: id, harnessId, targetId, model, default: false, issues: [],
       userTags: [], fromMarket: false, marketCategories: [], ...extra });
   const identities = [
-    identity('higher-effort', 'old', 'other', 'chat', { reasoningEffort: 'high' }),
+    identity('higher-effort', 'old', 'other', 'chat', { reasoningEffort: 'max' }),
     identity('bare', 'used', 'native', 'chat'),
     identity('full', 'used', 'native', 'VENDOR/CHAT'),
     identity('gateway-identity', 'bridge', 'bridge', 'chat', { gateway: 'open' }),
@@ -43,6 +137,7 @@ test('market scans rank three tiers, probe once per harness, and filter unavaila
     identity('bad', 'new', 'native', 'chat', { issues: [{ code: 'MISSING', severity: 'error', details: {} }] }),
     identity('default', 'new', 'native', 'chat', { default: true }),
     identity('wrong-version', 'new', 'native', 'chat-mini'),
+    identity('fixed-identity', 'no-override', 'fixed', 'chat-mini'),
   ];
   const harness = (id: string, targetId: string, usedBy: { id: string }[] = [], available = true) =>
     ({ id, name: id, targetId, usedBy, available });
@@ -53,10 +148,10 @@ test('market scans rank three tiers, probe once per harness, and filter unavaila
     harness('no-override', 'fixed'), harness('timeout', 'other'),
   ];
   const adapters = [
-    { targetId: 'native', capabilities: { supportedModelProtocols: ['openai-chat'], reasoningEfforts: ['high'] } },
+    { targetId: 'native', capabilities: { supportedModelProtocols: ['openai-chat'], reasoningEfforts: ['high', 'max'] } },
     { targetId: 'bridge', capabilities: { supportedModelProtocols: ['openai-responses'] } },
     { targetId: 'dispatch', capabilities: { supportedModelProtocols: ['openai-chat'], dispatchOnly: true } },
-    { targetId: 'fixed', capabilities: { modelOverride: false } },
+    { targetId: 'fixed', capabilities: { modelOverride: false, supportedModelProtocols: ['openai-chat'] } },
   ];
   const provider = { specVersion: '1', protocol: 'openai-chat', upstreamUrl: 'https://example.invalid', defaultModel: 'Vendor/Chat' };
   const group = { specVersion: '1', entryKind: 'group', protocol: 'openai-chat' };
@@ -88,28 +183,47 @@ test('market scans rank three tiers, probe once per harness, and filter unavaila
       if (id === 'timeout') throw new Error('model discovery timed out');
       if (id === 'bare-new') return { models: [{ id: 'other/chat', reasoningEfforts: ['low'] }], source: 'cli' };
       if (id === 'bridge') return { models: [], degraded: true };
-      return { models: [{ id: 'a/chat' }, { id: 'vendor/CHAT' }], source: 'cli' };
+      return { models: [{ id: 'a/chat' }, { id: 'vendor/CHAT', reasoningEfforts: ['low', 'high'] },
+        { id: 'cheap', label: 'Cheap', reasoningEfforts: [] }], source: 'cli' };
     }
     throw new Error('unexpected RPC ' + method);
   });
   await writeResource(home, 'identity', 'remote-new', { harness: 'new' });
-  const hint = { model: 'vendor/chat', harness: 'native', reasoningEffort: 'high' };
+  await writeResource(home, 'harness', 'no-override', { id: 'no-override', targetId: 'fixed', entryPath: process.execPath });
+  await writeResource(home, 'gateway', 'open', gateways[0].document);
+  const hint = { model: 'vendor/chat', harness: 'native', reasoningEffort: 'max' };
   const slot = { slotKey: 'lead', slotLabel: 'Lead', missingIdentityId: 'remote', hint };
   const [{ candidates }, other] = await scanMissingIdentitySlots(home, host, [slot, { ...slot, slotKey: 'helper', hint: undefined }], true);
   const first = candidates.filter(row => row.tier === 1), second = candidates.filter(row => row.tier === 2);
   const third = candidates.filter(row => row.tier === 3);
-  assert.deepEqual(first.map(row => [row.identityId, row.exactEffortMatch]),
-    [['higher-effort', true], ['full', false], ['bare', false], ['gateway-identity', false]]);
+  assert.deepEqual(first.map(row => [row.identityId, row.sameModel, row.sameEngine, row.effortDiffers]),
+    [['higher-effort', true, false, false], ['full', true, true, true], ['bare', true, true, true],
+      ['gateway-identity', true, false, true], ['wrong-version', false, true, true], ['fixed-identity', false, false, true]]);
   assert.deepEqual(second.map(row => [row.harnessId, row.model, row.reasoningEffort]),
-    [['new', 'vendor/CHAT', 'high'], ['bare-new', 'other/chat', undefined], ['busy', 'vendor/CHAT', 'high']]);
+    [['new', 'vendor/CHAT', 'high'], ['bare-new', 'other/chat', undefined], ['busy', 'vendor/CHAT', 'high'],
+      ['used', 'vendor/CHAT', 'high'], ['old', 'vendor/CHAT', 'high']]);
   assert.equal(second[0].suggestedIdentityId, 'remote-new-2');
-  assert.deepEqual(other.candidates, []);
+  assert.deepEqual(second[0].availableModels, [{ id: 'vendor/CHAT', supportedEfforts: ['high'] },
+    { id: 'a/chat', supportedEfforts: ['high', 'max'] }, { id: 'cheap', label: 'Cheap', supportedEfforts: [] }]);
+  assert.ok(other.candidates.some(row => row.tier === 1 && row.identityId === 'wrong-version'));
   assert.deepEqual(probes.sort(), ['bare-new', 'bridge', 'busy', 'new', 'old', 'timeout', 'used']);
   assert.deepEqual([...new Set(third.map(row => row.gatewayId))], ['virtual', 'auth', 'bridged', 'open', 'subscription']);
   const last = third.at(-1);
   assert.deepEqual([last?.gatewayId, last?.harnessId, last?.protocol], ['subscription', 'bridge', 'openai-responses']);
-  assert.ok(!third.some(row => row.gatewayId === 'open' && row.harnessId === 'bridge'));
-  assert.deepEqual(candidates.map(row => row.tier), [...candidates.map(row => row.tier)].sort());
+  const route = third.find(row => row.gatewayId === 'open' && row.harnessId === 'new');
+  assert.deepEqual([route?.reasoningEffort, route?.requestedReasoningEffort, route?.effortClamped, route?.supportedEfforts],
+    ['high', 'max', true, ['high']]);
+  const sameModels = candidates.filter(row => row.sameModel), alternatives = candidates.filter(row => !row.sameModel);
+  assert.deepEqual(candidates, [...sameModels, ...alternatives]);
+  assert.deepEqual([...new Set(sameModels.map(row => row.tier))], [1, 2, 3]);
+  assert.ok(candidates.every(row => row.tier === 1 || row.harnessId !== 'no-override'));
+  for (const resolution of [
+    { mode: 'derive-harness', harnessId: 'no-override', model: 'chat' },
+    { mode: 'derive-gateway', harnessId: 'no-override', gatewayId: 'open', model: 'chat' },
+  ] as const) {
+    await assert.rejects(preflightIdentityResolutions(home, host, [slot], { lead: resolution }, true),
+      { code: 'NOT_SUPPORTED', details: { slotKey: 'lead', harnessId: 'no-override' } });
+  }
 
   const missingIdentityId = 'x'.repeat(64);
   const [groupSlot] = await scanMissingIdentitySlots(home, host, [{ ...slot, missingIdentityId }], false);
@@ -142,9 +256,9 @@ test('offline scanning uses registered harnesses and gateways without credential
     fallbackIdentities: ['spare'], fallbackIdentityHints: { spare: { model: 'chat' } },
   }], true);
   assert.deepEqual(chain.entries.map(row => row.status), ['derivable', 'missing']);
-  const [legacy] = await scanMissingIdentitySlots(home, fixtureHost(() => { throw new Error('unexpected discovery'); }),
+  const [legacy] = await scanMissingIdentitySlots(home, host,
     [{ slotKey: 'secretary', slotLabel: 'Legacy', missingIdentityId: 'remote' }], true);
-  assert.deepEqual(legacy.candidates, []);
+  assert.ok(legacy.candidates.some(row => row.tier === 3 && row.model === 'chat' && row.sameModel === false));
 });
 
 test('identity hints omit local model paths and keep portable model IDs', () => {
@@ -183,7 +297,7 @@ test('preview and confirmed derivation skip every original template identity ref
   });
   const expected = [keepId + '-2', 'x'.repeat(62) + '-2'];
   const preview = await scanMissingIdentitySlots(home, host, slots, false);
-  assert.deepEqual(preview.flatMap(slot => slot.candidates.flatMap(row => row.tier === 2 ? [row.suggestedIdentityId] : [])), expected);
+  assert.deepEqual(preview.flatMap(slot => slot.candidates.flatMap(row => row.tier === 2 && row.sameModel ? [row.suggestedIdentityId] : [])), expected);
   const plan = await preflightIdentityResolutions(home, host, slots, {
     lead: { mode: 'derive-harness', harnessId: 'local', model: 'chat', id: keepId },
     keep: { mode: 'keep' },
@@ -230,9 +344,9 @@ test('model groups only suggest exposed virtual models with authorized routes', 
   const models = ['exposed', 'locked', 'hidden', 'root', 'no-key', 'direct-model', 'locked-model', 'invalid-route'];
   const slots = models.map(model => ({ slotKey: model, slotLabel: model, missingIdentityId: model, hint: { model } }));
   const scanned = await scanMissingIdentitySlots(home, host, slots, false);
-  assert.deepEqual(scanned.map(slot => slot.candidates.map(candidate => candidate.key)),
+  assert.deepEqual(scanned.map(slot => slot.candidates.filter(candidate => candidate.sameModel).map(candidate => candidate.key)),
     [['gateway:group:local:exposed'], [], [], ['gateway:flat:local:root', 'gateway:ready:local:root'], [], ['gateway:direct:local:direct-model'], [], []]);
-  const direct = scanned.find(slot => slot.slotKey === 'direct-model')?.candidates[0];
+  const direct = scanned.find(slot => slot.slotKey === 'direct-model')?.candidates.find(candidate => candidate.sameModel);
   assert.ok(direct?.tier === 3);
   assert.deepEqual([direct.gatewayEntryKind, direct.protocol], ['external', 'openai-chat']);
   await writeResource(home, 'harness', 'local', { id: 'local', targetId: 'fixture', entryPath: process.execPath });

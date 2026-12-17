@@ -22,18 +22,45 @@ export interface GroupFallbackBannerProps {
   onEditMemberIdentity: (memberId: string) => void;
 }
 
+export function isPrimaryUnavailableDecision(
+  dec?: NonNullable<MemberStatusItem["fallback"]>["decision"],
+): boolean {
+  return Boolean(dec && (dec.reason === "primary_unavailable" || dec.primaryUnavailable === true));
+}
+
 export function formatFallbackDecisionCopy(
   status: NonNullable<MemberStatusItem["fallback"]>,
   locale: "zh-CN" | "en",
 ): string {
   const dec = status.decision;
   if (!dec) return "";
+  const recommended = status.recommendedLabel?.trim() || dec.recommendedFallback || "";
+
+  if (dec.decision === "fallback" && dec.reason === "primary_unavailable") {
+    return t(
+      "written.fallback.card.primaryUnavailableFallbackDesc",
+      "主身份当前待配置或不可用，建议切换至「{target}」顶班运行。",
+      { target: recommended },
+    );
+  }
+  if (dec.decision === "none_available" && dec.primaryUnavailable === true) {
+    if (dec.reason === "no_candidates_configured") {
+      return t(
+        "written.fallback.card.primaryUnavailableNoCandidatesDesc",
+        "主身份当前待配置或不可用，且该席位未配置备选身份，请前往「命途」配齐引擎或改选其他身份。",
+      );
+    }
+    return t(
+      "written.fallback.card.primaryUnavailableAllUnavailableDesc",
+      "主身份与备选身份链当前均待配置或不可用，请前往「命途」至少配齐一个可用身份。",
+    );
+  }
+
   const wait = formatFallbackWaitHours(dec.waitHours, locale, {
     thresholdHours: dec.maxWaitHours,
     exceedsThreshold: dec.decision !== "wait",
   });
   const threshold = formatFallbackHoursCompact(dec.maxWaitHours);
-  const recommended = status.recommendedLabel?.trim() || dec.recommendedFallback || "";
 
   if (dec.decision === "wait") {
     return t(
@@ -202,7 +229,9 @@ export function GroupFallbackBanner({
               <span className="written-fallback-card-dot is-exhausted" aria-hidden="true" />
               <span className="written-fallback-card-member">{item.memberName}</span>
               <span className="written-fallback-card-badge">
-                {t("written.quota.exhausted", "已耗尽")}
+                {isPrimaryUnavailableDecision(dec)
+                  ? t("written.fallback.card.primaryUnavailableBadge", "主身份待配置")
+                  : t("written.quota.exhausted", "已耗尽")}
               </span>
               <span className="written-fallback-card-text">{desc}</span>
             </div>
@@ -312,7 +341,9 @@ export function SecretaryFallbackBanner({
             <span className="written-fallback-card-dot is-exhausted" aria-hidden="true" />
             <span className="written-fallback-card-member">{secretaryName}</span>
             <span className="written-fallback-card-badge">
-              {t("written.quota.exhausted", "已耗尽")}
+              {isPrimaryUnavailableDecision(dec)
+                ? t("written.fallback.card.primaryUnavailableBadge", "主身份待配置")
+                : t("written.quota.exhausted", "已耗尽")}
             </span>
             <span className="written-fallback-card-text">
               {formatFallbackDecisionCopy(fallbackStatus, locale)}

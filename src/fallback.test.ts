@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, readGroup, writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { GROUP_TOOLS, type TeamPlanMemberSpec } from './contract.js';
-import { decideFallback, memberFallbackStatus } from './fallback.js';
+import { decideFallback, memberFallbackStatus, resolveChainUsability } from './fallback.js';
 import { bucketedTargetsFromAdapters, quotaScopeOf, scopedQuota } from './quota.js';
 import { GroupTemplates, extractPortableGroupTemplate } from './templates.js';
 import { capabilityStub, group, groupFixture, stamp, until } from '../testing/groups.js';
@@ -46,6 +46,31 @@ test('a recovered earlier backup stays eligible until used in the current run', 
   assert.deepEqual(decideFallback({ ...input, triedIdentities: ['first', 'visited', 'third'] }),
     { decision: 'none_available', reason: 'all_candidates_unavailable', mode: 'auto', maxWaitHours: 10, waitHours: null, resetsAt: null });
   assert.equal(decideFallback({ ...input, member: { ...member, fallbackIdentities: [] } })?.reason, 'no_candidates_configured');
+});
+
+test('an unavailable current identity bypasses the quota wait and distinguishes a missing chain', () => {
+  const input = { ...policyInput, primaryUnavailable: true,
+    currentQuota: { ...exhausted, resetsAt: after(1) } };
+  assert.deepEqual(decideFallback(input), { decision: 'fallback', reason: 'primary_unavailable', mode: 'prompt', maxWaitHours: 10,
+    waitHours: null, resetsAt: null, recommendedFallback: 'backup' });
+  assert.deepEqual(decideFallback({ ...input, member: { identity: 'primary' } }),
+    { decision: 'none_available', reason: 'no_candidates_configured', mode: 'prompt', maxWaitHours: 10,
+      primaryUnavailable: true, waitHours: null, resetsAt: null });
+});
+
+test('chain setup skips missing, pending and unavailable harness bindings in order', async t => {
+  const f = await groupFixture(t);
+  await writeResource(f.home, 'harness', 'offline', { id: 'offline', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'identity', 'pending', { name: 'Pending' });
+  await writeResource(f.home, 'identity', 'offline', { harness: 'offline' });
+  await writeResource(f.home, 'identity', 'ready', { harness: 'test-cli' });
+  const catalog = await readCatalog(f.home);
+  const targets = new Set(['test-cli']), unavailable = new Set(['harness:offline']);
+  assert.deepEqual(resolveChainUsability({ identity: 'pending', fallbackIdentities: ['missing', 'offline', 'ready'] }, catalog, targets, unavailable),
+    { currentAvailable: false, currentReason: 'unconfigured', anyAvailable: true, firstAvailableFallback: 'ready' });
+  assert.deepEqual(resolveChainUsability({ identity: 'offline', fallbackIdentities: ['missing', 'pending'] }, catalog, targets, unavailable),
+    { currentAvailable: false, currentReason: 'unavailable', anyAvailable: false });
 });
 
 test('a capable native session uses the served model, stored bucket and identity model in that order', async t => {
@@ -244,10 +269,12 @@ test('IdleWatch keeps a group-level quota wait quiet even for a seat without a b
   quota('exhausted');
   await f.send({ text: 'Work waiting on quota', mentions: ['worker'] });
   let polls = 0;
-  f.watch({ intervalMs: 10, stalledMinutes: 0, onSnapshot: () => { polls++; } });
+  const watcher = f.watch({ intervalMs: 10, stalledMinutes: 0, onSnapshot: () => { polls++; } });
   await until(() => polls >= 2);
   const stalled = async () => (await f.snapshot()).events.some(event => event.type === 'message' && event.id.startsWith('stalled-worker-'));
   assert.equal(await stalled(), false);
   quota('ok');
   await until(stalled);
+  watcher.close();
+  await f.store.queue.run(f.workspaceId, async () => {});
 });

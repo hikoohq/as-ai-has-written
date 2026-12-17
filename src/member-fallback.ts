@@ -2,13 +2,15 @@ import { failedPrecondition, isVortexError, notFound, type CoreIdentityRef } fro
 import { readCatalog } from '@hikoo-core/ai-scroll-spec';
 import type { KeyedSerialQueue } from '@hikoo-core/ai-tide-core';
 import type { DeliveryQueue } from './delivery.js';
-import { fallbackWaitNotice, memberFallbackStatus, unavailableFallbackBindings } from './fallback.js';
+import { fallbackSetupRequired, fallbackSwitchNotice, memberFallbackStatus, unavailableFallbackBindings } from './fallback.js';
+import { isColdSession } from './members.js';
 import { bucketedTargetsFromAdapters, quotaBucketLabel, type GatewayQuota } from './quota.js';
 import { memberDisplayName, memberRef, resolveMemberIdentityName } from './rules.js';
-import type { ProjectGroup, ProjectGroupMember } from './store.js';
+import type { Project, ProjectGroup, ProjectGroupMember } from './store.js';
 
 type Target = { workspaceId: string; memberId: string; identityId?: string };
 export type FallbackTrigger = 'start' | 'queued';
+export type ValidateColdStart = (project: Project) => void | Promise<void>;
 type Change = { kind: 'switch' | 'stop' | 'notice'; member: ProjectGroupMember; message: string; startIfStopped?: boolean };
 const fallbackMemberInactive = (memberId: string) =>
   failedPrecondition('请先启用成员并恢复项目组。', { code: 'FALLBACK_MEMBER_INACTIVE', memberId });
@@ -56,7 +58,7 @@ export class MemberFallback {
       bucketedTargets: bucketedTargetsFromAdapters(adapters) };
   }
 
-  reconcile(workspaceId: string, memberId?: string, trigger?: FallbackTrigger) {
+  reconcile(workspaceId: string, memberId?: string, trigger?: FallbackTrigger, validateColdStart?: ValidateColdStart) {
     return this.queue.run('group-settings:' + workspaceId, async () => {
       const { store } = this.delivery;
       if (this.closed || store.isDeleting(workspaceId)) return;
@@ -69,28 +71,35 @@ export class MemberFallback {
       let stopped = false;
       for (const member of targets) {
         if (this.closed) return;
-        const result = await this.change({ workspaceId, memberId: member.id }, 'auto', context, undefined, trigger).catch(error => {
+        const result = await this.change({ workspaceId, memberId: member.id }, 'auto', context, { trigger, validateColdStart }).catch(error => {
+          if (validateColdStart) throw error;
           if (!isVortexError(error) || error.code !== 'BUSY') this.log(error, workspaceId);
         });
+        if (trigger === 'start' && result?.kind === 'unconfigured') throw fallbackSetupRequired({ memberId: member.id });
         if (result?.kind === 'stop') stopped = true;
       }
       return stopped;
-    }).catch(error => this.log(error, workspaceId));
+    }).catch(error => {
+      if (validateColdStart || (isVortexError(error) && error.details?.code === 'HARNESS_UNCONFIGURED')) throw error;
+      this.log(error, workspaceId);
+    });
   }
 
   act(input: Target, action: 'apply' | 'restore', authorize?: (group: ProjectGroup) => void | Promise<void>) {
     return this.queue.run('group-settings:' + input.workspaceId, async () => {
-      const result = await this.change(input, action, await this.context(), authorize);
+      const result = await this.change(input, action, await this.context(), { authorize });
       return result && { memberId: input.memberId, member: result.member };
     });
   }
 
   private async change({ workspaceId, memberId, identityId }: Target, action: 'apply' | 'restore' | 'auto',
     { catalog, adapterTargets, unavailable, bucketedTargets }: Awaited<ReturnType<MemberFallback['context']>>,
-    authorize?: (group: ProjectGroup) => void | Promise<void>, trigger?: FallbackTrigger) {
+    { authorize, trigger, validateColdStart }: { authorize?: (group: ProjectGroup) => void | Promise<void>;
+      trigger?: FallbackTrigger; validateColdStart?: ValidateColdStart }) {
     const { store, members } = this.delivery;
     let change: Change | undefined;
     let alreadyStopped = false;
+    let unconfigured = false;
     let sessionId: string | undefined;
     const saved = await store.updateGroup(workspaceId, group => ({
       ...group, members: group.members.map(member => member.id === memberId ? change!.member : member),
@@ -108,6 +117,8 @@ export class MemberFallback {
         const [state] = await members.liveStatuses(project, [member]);
         const session = state.session ?? (members.isChanging(workspaceId, memberId)
           ? await members.find(workspaceId, memberId, undefined, project.root) : undefined);
+        if (validateColdStart && !isColdSession(session)) return false;
+        await validateColdStart?.(project);
         sessionId = session?.id;
         const status = await memberFallbackStatus(group, member, catalog, adapterTargets, unavailable, this.quota, session, bucketedTargets);
         const name = memberDisplayName(member, resolveMemberIdentityName(member, catalog.resources));
@@ -126,14 +137,17 @@ export class MemberFallback {
         const startStopped = trigger === 'start' || (trigger === 'queued' && member.fallbackRun?.stopped === true);
         const auto = decision?.mode === 'auto' && Boolean(member.fallbackIdentities?.length || member.fallbackOrigin) &&
           (sessionId || state.status.state === 'error' || startStopped);
-        if (decision?.decision === 'fallback' && (action === 'apply' || auto)) {
+        if (decision?.decision === 'none_available' && decision.primaryUnavailable) {
+          unconfigured = true;
+        } else if (decision?.decision === 'fallback' && (action === 'apply' || auto ||
+          (decision.reason === 'primary_unavailable' && (sessionId || state.status.state === 'error' || trigger)))) {
           const { recommendedFallback: identity } = decision;
           const origin = member.fallbackOrigin ?? memberRef(member);
           change = { kind: 'switch', startIfStopped: true, member: {
             ...withBinding(member, { identity }), fallbackOrigin: origin,
             fallbackRun: { tried: [...(member.fallbackRun?.tried ?? []), identity],
               ...(member.fallbackRun?.recoveryNotified && { recoveryNotified: true }) },
-          }, message: `${name} ${fallbackWaitNotice(decision, bucket)}，已切换至备选身份 ${status?.recommendedLabel ?? identity} 续跑。` };
+          }, message: fallbackSwitchNotice(name, status?.recommendedLabel ?? identity, decision, bucket) };
         } else if (decision?.decision === 'none_available' && auto) {
           if (member.fallbackRun?.stopped && !sessionId) { alreadyStopped = true; return false; }
           const quota = bucket ? `${quotaBucketLabel(bucket)} 模型额度` : '额度';
@@ -155,15 +169,19 @@ export class MemberFallback {
         return rollback;
       },
     });
-    if (!change) return alreadyStopped ? { kind: 'stop' as const } : undefined;
+    if (!change) {
+      if (unconfigured) return { kind: 'unconfigured' as const };
+      return alreadyStopped ? { kind: 'stop' as const } : undefined;
+    }
     if (change.kind === 'switch') {
       await members.rebind(workspaceId, memberId, {
         startIfStopped: change.startIfStopped,
+        deferOpen: Boolean(validateColdStart),
         beforeExecute: action === 'auto' ? undefined : latest => {
           if (latest.workspaceArchived || (latest.group.lifecycle ?? 'active') !== 'active') throw fallbackMemberInactive(memberId);
         },
       });
-      this.delivery.kick(workspaceId, memberId);
+      if (!validateColdStart) this.delivery.kick(workspaceId, memberId);
     } else if (change.kind === 'stop') {
       await this.delivery.stop({ workspaceId, memberId }, { quotaFallback: true });
     }

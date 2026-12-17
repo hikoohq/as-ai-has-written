@@ -588,19 +588,32 @@ export function GroupMemberFields({
             {pendingLocalIdentity && seatSetup.identityId && (
               <div className="written-pending-banner" role="status" data-member-pending-identity="true">
                 <div className="written-pending-banner-copy">
-                  <span className="written-pending-banner-pill">{t("written.pendingSetup.badge", "待配置")}</span>
+                  <span className="written-pending-banner-pill">
+                    {seatSetup.hasUsableFallback
+                      ? t("written.pendingSetup.fallbackReadyBadge", "主待配 · 替补可用")
+                      : t("written.pendingSetup.badge", "待配置")}
+                  </span>
                   <span>
-                    {seatSetup.reason === "missing-harness"
+                    {seatSetup.hasUsableFallback
                       ? t(
-                          "written.memberModal.missingHarnessIdentity",
-                          "当前绑定的身份「{name}」所指向的 AI 引擎已失效或未登记；请前往「命途」重新绑定引擎，或在此改选其他已就绪身份。",
-                          { name: matchedIdentity?.name || seatSetup.identityId },
+                          "written.memberModal.pendingSetupFallbackReady",
+                          "主身份「{name}」暂未配齐，但替补链已有可用身份「{fallback}」，运行态将自动顶班；你也可前往「命途」配齐主身份或改选其他身份。",
+                          {
+                            name: matchedIdentity?.name || seatSetup.identityId,
+                            fallback: seatSetup.usableFallbackIdentity?.name || seatSetup.usableFallbackId || "",
+                          },
                         )
-                      : t(
-                          "written.memberModal.pendingSetupIdentity",
-                          "当前绑定的身份「{name}」尚未在「命途」配置 AI 引擎；可直接保存稍后配齐，或前往「命途」绑定引擎。",
-                          { name: matchedIdentity?.name || seatSetup.identityId },
-                        )}
+                      : seatSetup.reason === "missing-harness"
+                        ? t(
+                            "written.memberModal.missingHarnessIdentity",
+                            "当前绑定的身份「{name}」所指向的 AI 引擎已失效或未登记；请前往「命途」重新绑定引擎，或在此改选其他已就绪身份。",
+                            { name: matchedIdentity?.name || seatSetup.identityId },
+                          )
+                        : t(
+                            "written.memberModal.pendingSetupIdentity",
+                            "当前绑定的身份「{name}」尚未在「命途」配置 AI 引擎；可直接保存稍后配齐，或前往「命途」绑定引擎。",
+                            { name: matchedIdentity?.name || seatSetup.identityId },
+                          )}
                   </span>
                 </div>
                 {bridge && (
@@ -617,25 +630,36 @@ export function GroupMemberFields({
 
             {missingIdentity && (
               <Notice
-                tone={portable || editingMember.identityRef.startsWith("identity:") ? "info" : "warn"}
+                tone={portable || editingMember.identityRef.startsWith("identity:") || seatSetup.hasUsableFallback ? "info" : "warn"}
                 text={
-                  editingMember.identityRef.startsWith("identity:")
+                  seatSetup.hasUsableFallback
                     ? t(
-                        "written.memberModal.pendingIdentity",
-                        "原绑定的身份「{ref}」本机暂未安装（待配）；可直接保存稍后配齐，或立即改选其他可用身份。",
-                        { ref: editingMember.identityRef.slice("identity:".length) },
+                        "written.memberModal.missingIdentityFallbackReady",
+                        "原主身份「{ref}」本机暂未就绪，但替补链已有可用身份「{fallback}」，运行态将自动由替补顶班；可直接保存或改选其他身份。",
+                        {
+                          ref: editingMember.identityRef.startsWith("identity:")
+                            ? editingMember.identityRef.slice("identity:".length)
+                            : editingMember.identityRef,
+                          fallback: seatSetup.usableFallbackIdentity?.name || seatSetup.usableFallbackId || "",
+                        },
                       )
-                    : portable
+                    : editingMember.identityRef.startsWith("identity:")
                       ? t(
-                          "written.memberModal.pendingHarnessTemplate",
-                          "原模板记录的引擎「{ref}」本机暂未登记（待配置）；请改选本机已就绪身份或先扫描登记引擎。",
-                          { ref: editingMember.identityRef.slice("harness:".length) || editingMember.identityRef },
+                          "written.memberModal.pendingIdentity",
+                          "原绑定的身份「{ref}」本机暂未安装（待配）；可直接保存稍后配齐，或立即改选其他可用身份。",
+                          { ref: editingMember.identityRef.slice("identity:".length) },
                         )
-                      : t(
-                          "written.memberModal.missingIdentity",
-                          "原绑定的身份「{ref}」已不存在，请重新选择可用身份后再保存。",
-                          { ref: editingMember.identityRef },
-                        )
+                      : portable
+                        ? t(
+                            "written.memberModal.pendingHarnessTemplate",
+                            "原模板记录的引擎「{ref}」本机暂未登记（待配置）；请改选本机已就绪身份或先扫描登记引擎。",
+                            { ref: editingMember.identityRef.slice("harness:".length) || editingMember.identityRef },
+                          )
+                        : t(
+                            "written.memberModal.missingIdentity",
+                            "原绑定的身份「{ref}」已不存在，请重新选择可用身份后再保存。",
+                            { ref: editingMember.identityRef },
+                          )
                 }
               />
             )}
@@ -928,13 +952,15 @@ export function GroupMemberFields({
           const seatSetup = inspectMemberSeatSetup(member, identities);
           const displayName = memberDraftDisplayName(member, identityByValue, `成员 ${index + 1}`);
           const missingIdentity = Boolean(member.identityRef && !matchedIdentity);
-          const isPendingTone = seatSetup.pending && (
-            portable ||
-            seatSetup.reason === "pending-identity" ||
-            seatSetup.reason === "missing-identity" ||
-            Boolean(seatSetup.reason === "missing-harness" && seatSetup.matchedIdentity)
-          );
-          const isHardError = !isPendingTone && missingIdentity;
+          const isFallbackReady = Boolean(seatSetup.pending && seatSetup.hasUsableFallback);
+          const isPendingTone =
+            !isFallbackReady &&
+            seatSetup.pending &&
+            (portable ||
+              seatSetup.reason === "pending-identity" ||
+              seatSetup.reason === "missing-identity" ||
+              Boolean(seatSetup.reason === "missing-harness" && seatSetup.matchedIdentity));
+          const isHardError = !isFallbackReady && !isPendingTone && missingIdentity;
           const isLead = Boolean(member.id.trim() && member.id.trim() === leadMemberId);
           const isPatrol = Boolean(patrolMemberId && member.id.trim() && member.id.trim() === patrolMemberId);
           const effectiveToolCount =
@@ -976,21 +1002,25 @@ export function GroupMemberFields({
                     tone={
                       isHardError
                         ? "error"
-                        : isPendingTone
-                          ? "waiting"
-                          : !portable && member.disabled
-                            ? "idle"
-                            : "ok"
+                        : isFallbackReady
+                          ? "info"
+                          : isPendingTone
+                            ? "waiting"
+                            : !portable && member.disabled
+                              ? "idle"
+                              : "ok"
                     }
                     plain
                   >
                     {isHardError
                       ? t("written.memberModal.stateMissingId", "身份缺失")
-                      : isPendingTone
-                        ? t("written.pendingSetup.badge", "待配置")
-                        : !portable && member.disabled
-                          ? t("written.memberModal.stateDisabled", "已停用")
-                          : t("written.memberModal.stateActive", "在岗")}
+                      : isFallbackReady
+                        ? t("written.pendingSetup.fallbackReadyBadge", "主待配 · 替补可用")
+                        : isPendingTone
+                          ? t("written.pendingSetup.badge", "待配置")
+                          : !portable && member.disabled
+                            ? t("written.memberModal.stateDisabled", "已停用")
+                            : t("written.memberModal.stateActive", "在岗")}
                   </StatusBadge>
                 </div>
                 {member.role && <div className="written-member-tile-role">{member.role}</div>}

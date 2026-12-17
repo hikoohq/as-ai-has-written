@@ -46,6 +46,7 @@ import {
   validateMemberFallbackIdentities,
 } from "./member-fallback.js";
 import { MemberFallbackChainField } from "./MemberFallbackChainField.js";
+import { SeatQuickReplaceDialog } from "./MarketIdentityReplacePanel.js";
 import {
   isWideningApprovalMode,
   resolveSecretaryApprovalMode,
@@ -417,6 +418,7 @@ export function SecretaryDetailEditor({
   const [headerBusy, setHeaderBusy] = useState<string | null>(null);
   const [confirmSetChief, setConfirmSetChief] = useState(false);
   const [chiefBusy, setChiefBusy] = useState(false);
+  const [quickReplaceOpen, setQuickReplaceOpen] = useState(false);
 
   const { loading, loadError, loadDetail } = useSecretaryDetailLoader({
     bridge,
@@ -427,6 +429,7 @@ export function SecretaryDetailEditor({
       setSaveError("");
       setSubmitAttempted(false);
       setConfirmReassignSave(false);
+      setQuickReplaceOpen(false);
     },
     onLoaded: (next) => {
       const mb = resolveServerRotationMb(next.config);
@@ -670,11 +673,17 @@ export function SecretaryDetailEditor({
       {
         identity: decoded.identity,
         harness: decoded.harness,
-        pendingSetup: submitted.identity === persistedIdentityKey ? state?.pendingSetup : undefined,
+        fallbackIdentities: submitted.fallbackIdentities,
+        pendingSetup:
+          submitted.identity === persistedIdentityKey &&
+          fallbackChainKey(submitted.fallbackIdentities) === fallbackChainKey(base.fallbackIdentities)
+            ? state?.pendingSetup
+            : undefined,
       },
       identities,
+      adapterCapabilities,
     );
-    if ((enabledChanged || identityChanged) && submitted.enabled && saveSetup.pending) {
+    if ((enabledChanged || identityChanged) && submitted.enabled && saveSetup.pending && !saveSetup.hasUsableFallback) {
       const msg =
         saveSetup.reason === "unbound"
           ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
@@ -1004,29 +1013,66 @@ export function SecretaryDetailEditor({
   const marketCategories = state.marketCategories ?? marketProvenance?.marketCategories ?? [];
   const running = ["idle", "running", "starting", "unknown"].includes(session.state);
   const savedSetup = inspectSecretarySetup(
-    { identity: config.identity, harness: config.harness, pendingSetup: state.pendingSetup },
+    {
+      identity: config.identity,
+      harness: config.harness,
+      fallbackIdentities: config.fallbackIdentities,
+      pendingSetup: state.pendingSetup,
+    },
     identities,
+    adapterCapabilities,
   );
   const draftSetup = inspectSecretarySetup(
     {
       identity: decodedDraftIdentity.identity,
       harness: decodedDraftIdentity.harness,
-      pendingSetup: d.identity === persistedIdentityKey ? state.pendingSetup : undefined,
+      fallbackIdentities: d.fallbackIdentities,
+      pendingSetup:
+        d.identity === persistedIdentityKey &&
+        fallbackChainKey(d.fallbackIdentities) === fallbackChainKey(b.fallbackIdentities)
+          ? state.pendingSetup
+          : undefined,
     },
     identities,
+    adapterCapabilities,
   );
   const identityHintSummary = formatMarketIdentityHintSummary(config.identityHint, undefined, targetLabel);
   const govHintSummary = formatRecommendedGovernanceSummary(config.recommendedGovernance);
-  const tone = savedSetup.pending
+  const savedHardBlocked = savedSetup.pending && !savedSetup.hasUsableFallback;
+  const savedFallbackName =
+    savedSetup.usableFallbackIdentity?.name || savedSetup.usableFallbackId || "";
+  const draftFallbackName =
+    draftSetup.usableFallbackIdentity?.name || draftSetup.usableFallbackId || "";
+  const tone = savedHardBlocked
     ? "waiting"
     : config.enabled
       ? toneForSecretaryState(session.state, session.busy)
-      : "idle";
-  const stateLabel = savedSetup.pending
+      : savedSetup.hasUsableFallback
+        ? "info"
+        : "idle";
+  const stateLabel = savedHardBlocked
     ? t("written.sec.statusPending", "待配置")
     : config.enabled
       ? labelForSecretaryState(session.state, session.busy)
-      : t("written.sec.statusNotEnabled", "未启用");
+      : savedSetup.hasUsableFallback
+        ? t("written.sec.statusFallbackReady", "未启用 · 替补可用")
+        : t("written.sec.statusNotEnabled", "未启用");
+  const openSecretaryQuickReplace = () => {
+    const identityOrFallbackDirty =
+      d.identity !== b.identity ||
+      fallbackChainKey(d.fallbackIdentities) !== fallbackChainKey(b.fallbackIdentities);
+    if (identityOrFallbackDirty) {
+      toast.push({
+        tone: "info",
+        text: t(
+          "written.market.idReplace.saveSecDraftFirst",
+          "请先保存或撤销当前身份与替补链的未保存改动，再执行快捷匹配替换。",
+        ),
+      });
+      return;
+    }
+    setQuickReplaceOpen(true);
+  };
   const openIdentityInPath = (identityId: string) => {
     if (!bridge || !identityId.trim()) return;
     void bridge
@@ -1167,27 +1213,50 @@ export function SecretaryDetailEditor({
           {savedSetup.pending && (
             <div className="written-pending-banner" role="status" data-secretary-pending-notice="true">
               <div className="written-pending-banner-copy">
-                <span className="written-pending-banner-pill">{t("written.pendingSetup.badge", "待配置")}</span>
+                <span className="written-pending-banner-pill">
+                  {savedSetup.hasUsableFallback
+                    ? t("written.pendingSetup.fallbackReadyBadge", "主待配 · 替补可用")
+                    : t("written.pendingSetup.badge", "待配置")}
+                </span>
                 <span>
-                  {savedSetup.reason === "pending-identity"
+                  {savedSetup.hasUsableFallback
                     ? t(
-                        "written.sec.pendingBannerIdentity",
-                        "当前绑定的身份「{name}」尚未配置 AI 引擎（待配置）。请先前往「命途」为该身份绑定引擎，或在下方改选已就绪身份后再启用秘书。",
-                        { name: savedSetup.matchedIdentity?.name || savedSetup.identityId || "" },
+                        "written.sec.pendingBannerFallbackReady",
+                        "主身份「{name}」当前待配置，但替补链已有可用身份「{fallback}」；启用或启动秘书时将自动由替补顶班运行。你也可一键快捷匹配替换，或前往「命途」配齐主身份。",
+                        {
+                          name: savedSetup.matchedIdentity?.name || savedSetup.identityId || savedSetup.harnessId || "",
+                          fallback: savedFallbackName,
+                        },
                       )
-                    : savedSetup.reason === "missing-harness" && savedSetup.identityId
+                    : savedSetup.reason === "pending-identity"
                       ? t(
-                          "written.sec.pendingBannerMissingHarness",
-                          "当前绑定的身份「{name}」所指向的 AI 引擎已失效或未登记。请先前往「命途」重新绑定引擎，或在下方改选已就绪身份后再启用秘书。",
-                          { name: savedSetup.matchedIdentity?.name || savedSetup.identityId },
+                          "written.sec.pendingBannerIdentity",
+                          "当前绑定的身份「{name}」尚未配置 AI 引擎（待配置）。请先前往「命途」为该身份绑定引擎，或在下方改选已就绪身份后再启用秘书。",
+                          { name: savedSetup.matchedIdentity?.name || savedSetup.identityId || "" },
                         )
-                      : t(
-                          "written.sec.pendingBannerUnbound",
-                          "该秘书尚未绑定可用的本机身份或引擎（待配置）。请先在「基础信息与运行」中绑定已就绪身份后再启用。",
-                        )}
+                      : savedSetup.reason === "missing-harness" && savedSetup.identityId
+                        ? t(
+                            "written.sec.pendingBannerMissingHarness",
+                            "当前绑定的身份「{name}」所指向的 AI 引擎已失效或未登记。请先前往「命途」重新绑定引擎，或在下方改选已就绪身份后再启用秘书。",
+                            { name: savedSetup.matchedIdentity?.name || savedSetup.identityId },
+                          )
+                        : t(
+                            "written.sec.pendingBannerUnbound",
+                            "该秘书尚未绑定可用的本机身份或引擎（待配置）。请先在「基础信息与运行」中绑定已就绪身份后再启用。",
+                          )}
                 </span>
               </div>
               <div className="written-pending-banner-actions">
+                {bridge && Boolean(config.identity) && (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    data-action="open-secretary-quick-replace"
+                    onClick={openSecretaryQuickReplace}
+                  >
+                    {t("written.market.idReplace.quickOpenBtn", "快捷匹配/替换待配身份")}
+                  </Button>
+                )}
                 {bridge &&
                   (savedSetup.reason === "pending-identity" || savedSetup.reason === "missing-harness") &&
                   savedSetup.identityId && (
@@ -1298,6 +1367,7 @@ export function SecretaryDetailEditor({
                               </div>
                             )}
                             {d.identity !== persistedIdentityKey &&
+                              !draftSetup.hasUsableFallback &&
                               (draftSetup.reason === "pending-identity" || draftSetup.reason === "missing-harness") &&
                               draftSetup.identityId && (
                               <div className="written-rec-hint is-pending" data-secretary-draft-pending="">
@@ -1466,12 +1536,21 @@ export function SecretaryDetailEditor({
                     <input
                       type="checkbox"
                       checked={d.enabled}
-                      disabled={draftSetup.pending && !d.enabled}
+                      disabled={draftSetup.pending && !draftSetup.hasUsableFallback && !d.enabled}
                       onChange={(e) => patchDraft({ enabled: e.target.checked })}
                     />
                     <span>{t("written.sec.field.enabledToggle", "启用该秘书（停用会立即关闭会话并保留历史与项目组绑定）")}</span>
                   </label>
-                  {draftSetup.pending && !d.enabled && (
+                  {draftSetup.pending && draftSetup.hasUsableFallback && (
+                    <div className="written-sec-pending-hint" role="status" data-secretary-fallback-ready="true">
+                      {t(
+                        "written.sec.enableFallbackReadyHint",
+                        "主身份当前待配置，启用后将自动由首个可用备选身份「{fallback}」顶班运行。",
+                        { fallback: draftFallbackName },
+                      )}
+                    </div>
+                  )}
+                  {draftSetup.pending && !draftSetup.hasUsableFallback && !d.enabled && (
                     <div className="written-sec-pending-hint" role="status">
                       {draftSetup.reason === "missing-harness"
                         ? t(
@@ -1786,6 +1865,17 @@ export function SecretaryDetailEditor({
         onConfirm={() => void handleConfirmSetChief()}
         onCancel={() => {
           if (!chiefBusy) setConfirmSetChief(false);
+        }}
+      />
+      <SeatQuickReplaceDialog
+        open={quickReplaceOpen}
+        kind="secretary-template"
+        targetId={secretaryId}
+        targetName={secretaryDisplayName}
+        localIdentityOptions={richIdentityOptions}
+        onClose={() => setQuickReplaceOpen(false)}
+        onApplied={async () => {
+          await Promise.all([loadDetail(), onRefreshAll()]);
         }}
       />
     </>

@@ -2,7 +2,7 @@ import { failedPrecondition, isVortexError } from '@hikoo-core/ai-law-contracts'
 import { readCatalog, type Catalog } from '@hikoo-core/ai-scroll-spec';
 import type { KeyedSerialQueue } from '@hikoo-core/ai-tide-core';
 import type { DeliveryQueue } from './delivery.js';
-import { fallbackWaitNotice, secretaryFallbackStatus, unavailableFallbackBindings, type FallbackDecision } from './fallback.js';
+import { fallbackSetupRequired, fallbackSwitchNotice, resolveChainUsability, secretaryFallbackStatus, unavailableFallbackBindings, type FallbackDecision } from './fallback.js';
 import { bucketedTargetsFromAdapters, quotaBucketLabel, scopedQuota, type GatewayQuota } from './quota.js';
 import { resolveMemberIdentityName } from './rules.js';
 import type { SecretaryFallbackTrigger, SecretarySlot } from './secretary-session.js';
@@ -39,8 +39,19 @@ export class SecretaryFallback {
       unavailable, bucketedTargets: bucketedTargetsFromAdapters(adapters) };
   }
 
-  status(config: SecretaryConfig, slot: SecretarySlot, { catalog, targets, unavailable, bucketedTargets }: FallbackContext) {
-    return secretaryFallbackStatus(config, catalog, targets, unavailable, this.quota, slot.quotaSession(config), bucketedTargets);
+  status(config: SecretaryConfig, slot: SecretarySlot | undefined, { catalog, targets, unavailable, bucketedTargets }: FallbackContext) {
+    return secretaryFallbackStatus(config, catalog, targets, unavailable, this.quota, slot?.quotaSession(config), bucketedTargets);
+  }
+
+  async prepareSetupBinding(config: SecretaryConfig) {
+    const context = await this.context();
+    if (resolveChainUsability(config, context.catalog, context.targets, context.unavailable).currentAvailable) return;
+    const status = await this.status(config, undefined, context), decision = status?.decision;
+    if (decision?.decision !== 'fallback' || decision.reason !== 'primary_unavailable')
+      throw fallbackSetupRequired();
+    const binding = this.backupBinding(config, decision.recommendedFallback);
+    const name = secretaryDisplayName(config, resolveMemberIdentityName(config, context.catalog.resources));
+    return { ...binding, notice: fallbackSwitchNotice(name, status?.recommendedLabel ?? decision.recommendedFallback, decision) };
   }
 
   quotaChanged() {
@@ -83,19 +94,22 @@ export class SecretaryFallback {
   private switchToBackup(slot: SecretarySlot, config: SecretaryConfig,
     decision: Extract<FallbackDecision, { decision: 'fallback' }>, bucket: string | undefined,
     label = decision.recommendedFallback, options?: { automatic?: boolean; approvalId?: string }, displayName = secretaryDisplayName(config)) {
-    const identity = decision.recommendedFallback;
+    return slot.switchFallback(config, this.backupBinding(config, decision.recommendedFallback),
+      fallbackSwitchNotice(displayName, label, decision, bucket), options);
+  }
+
+  private backupBinding(config: SecretaryConfig, identity: string) {
     const origin = config.fallbackOrigin ?? secretaryBinding(config);
     if (!origin) throw failedPrecondition('请先选择秘书身份。');
     const run = { tried: [...new Set([...(config.fallbackRun?.tried ?? []), identity])], recoveryNotified: config.fallbackRun?.recoveryNotified };
-    const wait = fallbackWaitNotice(decision, bucket);
-    return slot.switchFallback(config, { ref: { identity }, origin, run }, `${displayName} ${wait}，已切换至备选身份 ${label} 续跑。`, options);
+    return { ref: { identity }, origin, run };
   }
 
   reconcile(secretaryId: string, trigger?: SecretaryFallbackTrigger) {
     return this.queue.run('secretary-config', async () => {
       if (this.closed) return;
       let config = await this.registry.requireConfig(secretaryId);
-      if (!hasSecretaryFallback(config)) return;
+      if (!config.enabled || (trigger !== 'start' && !hasSecretaryFallback(config))) return;
       const slot = this.slot(secretaryId);
       slot.syncFallbackPause(config);
       const stopped = config.fallbackRun?.stopped === true;
@@ -103,7 +117,8 @@ export class SecretaryFallback {
         const context = await this.context();
         let status = await this.status(config, slot, context);
         const shouldSwitch = stopped || trigger === 'start' || trigger === 'queued' || slot.hasSessionActivity || Boolean(config.sessionId);
-        while (shouldSwitch && status?.decision?.mode === 'auto' && status.decision.decision === 'fallback') {
+        while (shouldSwitch && status?.decision?.decision === 'fallback' &&
+          (status.decision.mode === 'auto' || status.decision.reason === 'primary_unavailable')) {
           const { recommendedFallback } = status.decision;
           try {
             const displayName = secretaryDisplayName(config, resolveMemberIdentityName(config, context.catalog.resources));
@@ -119,6 +134,10 @@ export class SecretaryFallback {
         }
         const decision = status?.decision, name = secretaryDisplayName(config, resolveMemberIdentityName(config, context.catalog.resources));
         const run = { tried: [], ...config.fallbackRun };
+        if (shouldSwitch && decision?.decision === 'none_available' && decision.primaryUnavailable) {
+          if (trigger === 'start') throw fallbackSetupRequired();
+          return stopped;
+        }
         if (shouldSwitch && decision?.mode === 'auto' && decision.decision === 'none_available' && !stopped) {
           const quota = status?.currentBucket ? `${quotaBucketLabel(status.currentBucket)} 模型额度` : '额度';
           await slot.updateFallbackRun(config, { ...run, stopped: true }, `${name} ${quota}耗尽，暂无可用备选身份，已暂停运行。`);
@@ -133,8 +152,14 @@ export class SecretaryFallback {
         if (status?.originRecovered && !run.recoveryNotified) {
           await slot.updateFallbackRun(config, { ...run, recoveryNotified: true }, `${name} 的原身份 ${status.originLabel} 已恢复，可切回原身份。`);
         }
-      } catch (error) { this.log(error, secretaryId); }
+      } catch (error) {
+        if (trigger === 'start' && isVortexError(error) && error.details?.code === 'HARNESS_UNCONFIGURED') throw error;
+        this.log(error, secretaryId);
+      }
       return stopped;
-    }).catch(error => this.log(error, secretaryId));
+    }).catch(error => {
+      if (trigger === 'start' && isVortexError(error) && error.details?.code === 'HARNESS_UNCONFIGURED') throw error;
+      this.log(error, secretaryId);
+    });
   }
 }

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { CORE_QUOTA_CHANGED_EVENT, quotaScopeKey, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, quotaScopeKey, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { createWorkspace, readEvents, readGroup, workspacePaths, writeGroup, writeResource } from '@hikoo-core/ai-scroll-spec';
 import type { MemberFallbackStatus } from './fallback.js';
 import type { Secretary } from './secretary.js';
@@ -89,7 +89,7 @@ async function fixture(t: TestContext, mode: 'auto' | 'prompt', memberIds = ['wo
   const send = async (memberId = 'worker') => (await rpc<{ messageId: string }>(
     'chat.send', { workspaceId, text: 'Continue the queued task', mentions: [memberId] })).messageId;
   const events = async () => (await rpc<{ events: Message[] }>('chat.list', { workspaceId })).events;
-  return { root, configured, host, rpc, input, quota, status, opened, closed, sent, live, errors, send, events,
+  return { home, root, configured, host, rpc, input, quota, status, opened, closed, sent, live, errors, send, events,
     failOpen: () => { failNextOpen = true; }, failClose: () => { failNextClose = true; } };
 }
 
@@ -117,6 +117,76 @@ test('a create-429 queues the original message and delivers it after automatic C
   const backup = f.opened.find(row => row.identity === 'backup');
   assert.ok(backup);
   assert.deepEqual(f.sent, [backup.id]);
+});
+
+test('a lead with an unconfigured primary starts on the ready backup for a queued message in prompt mode', async t => {
+  const f = await fixture(t, 'prompt');
+  await writeResource(f.home, 'identity', 'original', { specVersion: '1', name: 'Pending' }, { replace: true });
+  await writeGroup(f.root, { ...f.configured, leadMemberId: 'worker' });
+  const messageId = await f.send();
+  await until(async () => deliveries(await f.events()).get(pair(messageId, 'worker'))?.status === 'delivered');
+  assert.deepEqual(f.opened.map(row => row.identity), ['backup']);
+  const active = (await readGroup(f.root))!.members[1];
+  assert.deepEqual([active.identity, active.fallbackOrigin, active.fallbackRun], ['backup', { identity: 'original' }, { tried: ['backup'] }]);
+  assert.ok((await f.events()).some(event => event.from === 'system' && /当前身份.+已切换至备选身份 backup/.test(event.text)));
+  await writeResource(f.home, 'identity', 'original', { harness: 'original' });
+  assert.equal((await f.status()).fallback?.originRecovered, true);
+  assert.equal(f.opened.length, 1);
+});
+
+test('manual start reports setup when the chain is unavailable and retries without entering quota pause', async t => {
+  const f = await fixture(t, 'auto');
+  await writeResource(f.home, 'identity', 'original', { specVersion: '1', name: 'Pending' }, { replace: true });
+  for (const id of ['backup', 'other']) f.errors.set(id, 'ACCOUNT_NOT_FOUND');
+  await assert.rejects(f.rpc('members.start', f.input()), { details: { code: 'HARNESS_UNCONFIGURED', memberId: 'worker' } });
+  assert.equal((await readGroup(f.root))!.members[1].fallbackRun, undefined);
+  assert.equal(f.opened.length, 0);
+  f.errors.delete('backup');
+  await f.rpc('members.start', f.input());
+  assert.deepEqual(f.opened.map(row => row.identity), ['backup']);
+});
+
+test('a seat without backups converts core setup issues to a setup error', async t => {
+  const f = await fixture(t, 'prompt');
+  await writeGroup(f.root, { ...f.configured, members: f.configured.members.map(member =>
+    ({ ...member, fallbackIdentities: undefined })) });
+  const call = f.host.callCapability;
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    if (args[1] === 'sessions.openMember') throw failedPrecondition('Resolve identity issues before continuing.', {
+      issues: [{ code: 'HARNESS_UNCONFIGURED', severity: 'error' }],
+    });
+    return call(...args);
+  });
+  await assert.rejects(f.rpc('members.start', f.input()), { details: { code: 'HARNESS_UNCONFIGURED', memberId: 'worker' } });
+  assert.equal((await readGroup(f.root))!.members[1].fallbackRun, undefined);
+});
+
+test('cold direct send and restart switch once before opening the member session', async t => {
+  for (const [method, settings] of [
+    ['members.directSend', { text: 'Send on the available identity' }],
+    ['members.restart', { newSession: true }],
+  ] as const) {
+    await t.test(method, { timeout: 5000 }, async subtest => {
+      const f = await fixture(subtest, 'prompt');
+      await writeResource(f.home, 'identity', 'original', { specVersion: '1', name: 'Pending' }, { replace: true });
+      f.errors.set('backup', 'ACCOUNT_NOT_FOUND');
+      f.errors.set('other', 'ACCOUNT_NOT_FOUND');
+      const input = { ...f.input(), ...settings };
+      await assert.rejects(f.rpc(method, input, { callerKind: 'plugin', callerId: 'hikoo.other' }), { code: 'FORBIDDEN' });
+      await assert.rejects(f.rpc(method, input), { details: { code: 'HARNESS_UNCONFIGURED', memberId: 'worker' } });
+      assert.equal((await readGroup(f.root))!.members[1].fallbackRun, undefined);
+      assert.equal(f.opened.length, 0);
+
+      f.errors.delete('backup');
+      const result = await f.rpc<{ sessionId: string }>(method, input);
+      assert.deepEqual(f.opened.map(row => [row.id, row.identity]), [[result.sessionId, 'backup']]);
+      assert.deepEqual(f.closed, []);
+      const active = (await readGroup(f.root))!.members[1];
+      assert.deepEqual([active.fallbackOrigin, active.fallbackRun], [{ identity: 'original' }, { tried: ['backup'] }]);
+      assert.equal((await f.events()).filter(row => row.from === 'system' && row.text.includes('已切换至备选身份 backup')).length, 1);
+      if (method === 'members.directSend') assert.deepEqual(f.sent, [result.sessionId]);
+    });
+  }
 });
 
 test('Gemini exhaustion switches to Claude on the same harness, then to the shared fallback and recovers Gemini independently', async t => {

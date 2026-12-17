@@ -135,6 +135,138 @@ describe("pending-setup helpers", () => {
     assert.equal(loadingRes.reason, "pending-identity");
   });
 
+  it("detects usable fallback identities on member seats, templates, and secretaries (filtering dispatchOnly for secretaries)", () => {
+    const identities: IdentityOption[] = [
+      makeIdentity({ ref: { identity: "primary-pending" }, name: "Primary Pending", pendingSetup: true }),
+      makeIdentity({ ref: { identity: "fb-pending" }, name: "Fallback Pending", pendingSetup: true }),
+      makeIdentity({
+        ref: { identity: "fb-dispatch" },
+        name: "Dispatch Only FB",
+        harnessId: "desktop-dispatch",
+        targetId: "desktop-dispatch",
+      }),
+      makeIdentity({
+        ref: { identity: "fb-ready" },
+        name: "Fallback Ready",
+        harnessId: "codex",
+        targetId: "codex",
+      }),
+    ];
+    const capabilities = {
+      "desktop-dispatch": {
+        mcp: false,
+        skills: false,
+        dispatchOnly: true,
+        openTui: false,
+        tuiResume: false,
+        openDesktop: false,
+        openDesktopDirectory: false,
+        modelOverride: false,
+        reasoningEfforts: [],
+        contextWindowOverride: false,
+        supportedModelProtocols: [],
+        nativeCommands: [],
+      },
+      codex: {
+        mcp: true,
+        skills: true,
+        dispatchOnly: false,
+        openTui: true,
+        tuiResume: true,
+        openDesktop: false,
+        openDesktopDirectory: false,
+        modelOverride: true,
+        reasoningEfforts: ["low", "medium", "high"],
+        contextWindowOverride: false,
+        supportedModelProtocols: ["openai-chat" as const],
+        nativeCommands: [],
+      },
+    };
+
+    const seatWithFallback = inspectMemberSeatSetup(
+      { identity: "primary-pending", fallbackIdentities: ["fb-pending", "fb-ready"] },
+      identities,
+    );
+    assert.equal(seatWithFallback.pending, true);
+    assert.equal(seatWithFallback.hasUsableFallback, true);
+    assert.equal(seatWithFallback.usableFallbackId, "fb-ready");
+    assert.equal(seatWithFallback.usableFallbackIdentity?.name, "Fallback Ready");
+
+    const seatAllUnavailable = inspectMemberSeatSetup(
+      { identity: "primary-pending", fallbackIdentities: ["fb-pending", "not-installed"] },
+      identities,
+    );
+    assert.equal(seatAllUnavailable.pending, true);
+    assert.equal(seatAllUnavailable.hasUsableFallback, undefined);
+
+    const tplSummary = inspectTemplatePendingSetup(
+      [
+        { identity: "primary-pending", fallbackIdentities: ["fb-ready"] },
+        { identity: "primary-pending", fallbackIdentities: ["fb-pending"] },
+        { identity: "fb-ready" },
+      ],
+      identities,
+    );
+    assert.equal(tplSummary.pendingCount, 2);
+    assert.equal(tplSummary.fallbackReadyCount, 1);
+    assert.equal(tplSummary.blockedCount, 1);
+    assert.equal(tplSummary.hasBlocked, true);
+
+    const tplAllFallbackReady = inspectTemplatePendingSetup(
+      [{ identity: "primary-pending", fallbackIdentities: ["fb-ready"] }],
+      identities,
+    );
+    assert.equal(tplAllFallbackReady.hasPending, true);
+    assert.equal(tplAllFallbackReady.hasBlocked, false);
+    assert.equal(tplAllFallbackReady.fallbackReadyCount, 1);
+
+    // Secretary skips dispatchOnly fallback and uses interactive fallback
+    const secDispatchOnly = inspectSecretarySetup(
+      { identity: "primary-pending", fallbackIdentities: ["fb-dispatch"] },
+      identities,
+      capabilities,
+    );
+    assert.equal(secDispatchOnly.pending, true);
+    assert.equal(secDispatchOnly.hasUsableFallback, undefined);
+
+    const secInteractiveFb = inspectSecretarySetup(
+      { identity: "primary-pending", fallbackIdentities: ["fb-dispatch", "fb-ready"] },
+      identities,
+      capabilities,
+    );
+    assert.equal(secInteractiveFb.pending, true);
+    assert.equal(secInteractiveFb.hasUsableFallback, true);
+    assert.equal(secInteractiveFb.usableFallbackId, "fb-ready");
+
+    // U6: identity with error-severity issue (e.g. GATEWAY_NOT_FOUND) must stay pending,
+    // and server-reported pendingSetup:true on an unchanged chain must not falsely show hasUsableFallback
+    const gwBrokenIdentities: IdentityOption[] = [
+      ...identities,
+      makeIdentity({
+        ref: { identity: "sec-gw-broken" },
+        name: "GW Missing",
+        harnessId: "codex",
+        targetId: "codex",
+        pendingSetup: false,
+        issues: [{ code: "GATEWAY_NOT_FOUND", severity: "error" }],
+      }),
+    ];
+    const gwErrRes = inspectSecretarySetup(
+      { identity: "sec-gw-broken", pendingSetup: true },
+      gwBrokenIdentities,
+      capabilities,
+    );
+    assert.equal(gwErrRes.pending, true);
+
+    const serverBlockedChain = inspectSecretarySetup(
+      { identity: "primary-pending", fallbackIdentities: ["fb-ready"], pendingSetup: true },
+      identities,
+      capabilities,
+    );
+    assert.equal(serverBlockedChain.pending, true);
+    assert.equal(serverBlockedChain.hasUsableFallback, undefined);
+  });
+
   it("formats market identity hints and governance recommendations cleanly", () => {
     assert.equal(
       formatMarketIdentityHintSummary(

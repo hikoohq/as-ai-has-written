@@ -5,18 +5,23 @@ import {
   applyTopRecommendations,
   buildSecretaryImportIdentityParams,
   buildTemplateImportResolutions,
+  clampRouteReasoningEffort,
   countResolvedSlots,
   createInitialSlotSelections,
   DEFAULT_MISSING_IDENTITY_POLICY,
   formatMarketSlotLabel,
+  partitionSlotCandidates,
   previewSeatChainResolution,
   resolutionFromManualKey,
+  resolveCandidateLiveView,
   selectCandidateForSlot,
   selectKeepForSlot,
   selectManualForSlot,
   shouldRenderSeatChainAuditPanel,
   summarizePlannedDerivations,
   summarizeSeatChainAudit,
+  updateDerivedCandidateModel,
+  type IdentityReplacementCandidate,
   type MissingIdentitySlot,
   type SeatChainAudit,
 } from "./market-identity-replace.js";
@@ -250,6 +255,44 @@ describe("market-identity-replace frontend state model", () => {
     const emptyClear = previewSeatChainResolution(allMissing, "clear");
     assert.equal(emptyClear.primary.status, "empty");
     assert.deepEqual(emptyClear.fallbacks, []);
+
+    // U1: 'clear' without explicit choice preserves original matched-existing primary instead of silent rebind
+    const matchedPrimary: SeatChainAudit = {
+      slotKey: "lead",
+      slotLabel: "架构猫猫",
+      entries: [
+        {
+          position: 0,
+          role: "primary",
+          templateIdentityId: "opus-main",
+          status: "matched-existing",
+          resolvedIdentityId: "local-opus",
+          resolvedIdentityName: "本地 Opus",
+          hint: { model: "claude-opus-4" },
+        },
+        {
+          position: 1,
+          role: "fallback",
+          fallbackRank: 1,
+          templateIdentityId: "sonnet-1",
+          status: "exact",
+          resolvedIdentityId: "sonnet-1",
+          resolvedIdentityName: "Sonnet 1",
+        },
+      ],
+      hasMissing: false,
+    };
+    const clearedMatched = previewSeatChainResolution(matchedPrimary, "clear");
+    assert.deepEqual(clearedMatched.primary, {
+      id: "opus-main",
+      label: "opus-main",
+      status: "pending",
+      hintModel: "claude-opus-4",
+    });
+    assert.deepEqual(
+      clearedMatched.fallbacks.map((f) => f.id),
+      ["sonnet-1"],
+    );
   });
 
   it("previews 'keep' by preserving the full ordered chain (including missing IDs & model hints) without silently replacing primary", () => {
@@ -322,5 +365,124 @@ describe("market-identity-replace frontend state model", () => {
     assert.equal(formatMarketSlotLabel("常识裁判{identity} A", "judge-a"), "常识裁判 A");
     assert.equal(formatMarketSlotLabel("{identity}", "seat-1"), "seat-1");
     assert.equal(formatMarketSlotLabel("方向负责猫猫", "track-neko", "猫猫"), "方向负责猫猫");
+  });
+
+  it("clamps route reasoning effort per Contract A, allows free Tier 2/3 substitute model switching, and skips non-same-model in bulk top-pick", () => {
+    assert.deepEqual(clampRouteReasoningEffort("max", ["low", "medium", "high"]), {
+      value: "high",
+      clamped: true,
+      reason: "clamped-down",
+    });
+    assert.deepEqual(clampRouteReasoningEffort("minimal", ["low", "high"]), {
+      value: "low",
+      clamped: true,
+      reason: "clamped-up-lowest",
+    });
+    assert.deepEqual(clampRouteReasoningEffort("high", []), {
+      value: undefined,
+      clamped: false,
+      reason: "unsupported-empty",
+    });
+
+    const substituteTier1: IdentityReplacementCandidate = {
+      ...tier1,
+      key: "existing:other-model",
+      identityId: "other-model",
+      model: "qwen3",
+      sameModel: false,
+      sameEngine: false,
+      recommendedHarness: "claude-code",
+      recommendedEffort: "max",
+      effortDiffers: true,
+    };
+    const gwCandidate: Extract<IdentityReplacementCandidate, { tier: 3 }> = {
+      ...tier3,
+      model: "glm-5",
+      sameModel: true,
+      reasoningEffort: "high",
+      requestedReasoningEffort: "max",
+      effortClamped: true,
+      supportedEfforts: ["low", "medium", "high"],
+      availableModels: [
+        { id: "glm-5", label: "GLM-5", supportedEfforts: ["low", "medium", "high"] },
+        { id: "kimi-k2.5", label: "Kimi K2.5", supportedEfforts: ["low", "medium"] },
+        { id: "plain-fast", label: "Plain Fast", supportedEfforts: [] },
+      ],
+    };
+
+    const slots: MissingIdentitySlot[] = [
+      {
+        slotKey: "sub-only",
+        slotLabel: "平替席",
+        missingIdentityId: "author-missing",
+        hint: { model: "claude-opus-4-6", reasoningEffort: "max" },
+        candidates: [substituteTier1],
+      },
+      {
+        slotKey: "gw-seat",
+        slotLabel: "跨网关席",
+        missingIdentityId: "author-glm",
+        hint: { model: "zhipu/glm-5", reasoningEffort: "max" },
+        candidates: [gwCandidate],
+      },
+    ];
+
+    // applyTopRecommendations only auto-picks same-model candidates and never silently picks unrelated models
+    const autoPicked = applyTopRecommendations(createInitialSlotSelections(slots), slots);
+    assert.equal(autoPicked["sub-only"].resolution.mode, "keep");
+    assert.equal(autoPicked["gw-seat"].resolution.mode, "derive-gateway");
+
+    // User can freely switch the selected gateway route to a substitute model and effort re-clamps per Contract A
+    const switchedToKimi = updateDerivedCandidateModel(autoPicked, "gw-seat", gwCandidate, "kimi-k2.5", "max");
+    assert.deepEqual(switchedToKimi["gw-seat"].resolution, {
+      mode: "derive-gateway",
+      gatewayId: "ds-pool",
+      harnessId: "dsh",
+      model: "kimi-k2.5",
+      reasoningEffort: "medium",
+      name: "DeepSeek (万径通)",
+      id: "author-ds-ds-pool",
+    });
+    const summary = summarizePlannedDerivations(slots, switchedToKimi);
+    assert.equal(summary.length, 1);
+    assert.equal(summary[0].model, "kimi-k2.5");
+    assert.equal(summary[0].reasoningEffort, "medium");
+    assert.equal(summary[0].requestedReasoningEffort, "max");
+    assert.equal(summary[0].effortClamped, true);
+
+    // Switching to a model with explicit empty supportedEfforts clears reasoningEffort
+    const switchedToPlain = updateDerivedCandidateModel(switchedToKimi, "gw-seat", gwCandidate, "plain-fast", "max");
+    assert.equal(
+      switchedToPlain["gw-seat"].resolution.mode === "derive-gateway"
+        ? switchedToPlain["gw-seat"].resolution.reasoningEffort
+        : "unexpected",
+      undefined,
+    );
+
+    // X1: resolveCandidateLiveView updates activeSameModel live when switching derived route model from glm-5 -> kimi-k2.5
+    const beforeSwitchView = resolveCandidateLiveView(gwCandidate, slots[1], autoPicked["gw-seat"]);
+    assert.equal(beforeSwitchView.activeSameModel, true);
+    assert.equal(beforeSwitchView.isClamped, true);
+
+    const afterSwitchView = resolveCandidateLiveView(gwCandidate, slots[1], switchedToKimi["gw-seat"]);
+    assert.equal(afterSwitchView.activeModel, "kimi-k2.5");
+    assert.equal(afterSwitchView.activeSameModel, false);
+    assert.equal(afterSwitchView.activeEffort, "medium");
+    assert.equal(afterSwitchView.isClamped, true);
+
+    const plainView = resolveCandidateLiveView(gwCandidate, slots[1], switchedToPlain["gw-seat"]);
+    assert.equal(plainView.activeSameModel, false);
+    assert.equal(plainView.isEffortUnsupportedEmpty, true);
+
+    // X2: partitionSlotCandidates places same-model routes ahead of non-same-model Tier 1 substitutes
+    const partitioned = partitionSlotCandidates([substituteTier1, gwCandidate]);
+    assert.deepEqual(
+      partitioned.sameModel.map((c) => c.key),
+      [gwCandidate.key],
+    );
+    assert.deepEqual(
+      partitioned.substitutes.map((c) => c.key),
+      [substituteTier1.key],
+    );
   });
 });

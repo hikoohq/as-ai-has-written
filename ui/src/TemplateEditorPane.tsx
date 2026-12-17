@@ -41,6 +41,8 @@ import {
 import { clonePortableIdleWatch } from "./GroupSourceBar.js";
 import { ToolSelectionField } from "./ToolSelectionField.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
+import { SeatQuickReplaceDialog } from "./MarketIdentityReplacePanel.js";
+import { toIdentityOptions, useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   parseGroupFallbackInput,
   resolveFallbackDraftValues,
@@ -192,6 +194,7 @@ export interface TemplateEditorPaneProps {
   onDirtyChange?: (dirty: boolean) => void;
   onPreviewChange?: (preview: TemplateDraftPreview) => void;
   onInstantiate?: (template: GroupTemplateItem) => void;
+  onReloadTemplates?: () => Promise<void>;
   onCancelNew?: () => void;
 }
 
@@ -260,10 +263,16 @@ export function TemplateEditorPane({
   onDirtyChange,
   onPreviewChange,
   onInstantiate,
+  onReloadTemplates,
   onCancelNew,
 }: TemplateEditorPaneProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const { quotaMap, quotaAccounts } = useWrittenIdentityContext();
+  const localIdentityOptions = useMemo(
+    () => toIdentityOptions(identities, quotaMap, (item) => encodeIdentityRef(item.ref), quotaAccounts),
+    [identities, quotaMap, quotaAccounts],
+  );
   const defaultIdentityRef = useMemo(() => {
     const found =
       identities.find((i) => i.issues.length === 0 && !isIdentityItemPendingSetup(i)) ?? identities[0];
@@ -321,6 +330,7 @@ export function TemplateEditorPane({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [nameSubmitAttempted, setNameSubmitAttempted] = useState(false);
+  const [quickReplaceOpen, setQuickReplaceOpen] = useState(false);
   const toast = usePaperToast();
   const reportSaveError = useCallback(
     (msg: string, opts?: { fieldId?: string; tab?: TemplateSubTab }) => {
@@ -351,6 +361,7 @@ export function TemplateEditorPane({
     setSaving(false);
     setSaveError("");
     setNameSubmitAttempted(false);
+    setQuickReplaceOpen(false);
     if (isNew) {
       nameInputRef.current?.focus({ preventScroll: true });
     }
@@ -854,6 +865,19 @@ export function TemplateEditorPane({
     () => (isNew ? null : inspectTemplatePendingSetup(pageDraft.draft.members, identities)),
     [isNew, pageDraft.draft.members, identities],
   );
+  const openTemplateQuickReplace = () => {
+    if (anyDirty) {
+      toast.push({
+        tone: "info",
+        text: t(
+          "written.market.idReplace.saveTplDraftFirst",
+          "请先保存或撤销当前未保存的模板改动，再执行快捷匹配替换。",
+        ),
+      });
+      return;
+    }
+    setQuickReplaceOpen(true);
+  };
 
   const subTabItems: ConfigSubTabItem<TemplateSubTab>[] = [
     { id: "basic", label: t("written.templates.tab.basic", "蓝图与标签"), dirty: basicDirty || tagsDirty },
@@ -926,9 +950,17 @@ export function TemplateEditorPane({
         }
         meta={
           !isNew && templateSetup?.hasPending ? (
-            <StatusBadge tone="waiting">
-              {t("written.templates.statusPending", "待配置 · {n} 席", { n: templateSetup.pendingCount })}
-            </StatusBadge>
+            templateSetup.hasBlocked ? (
+              <StatusBadge tone="waiting">
+                {t("written.templates.statusPending", "待配置 · {n} 席", { n: templateSetup.pendingCount })}
+              </StatusBadge>
+            ) : (
+              <StatusBadge tone="info">
+                {t("written.templates.statusFallbackReady", "替补就绪 · {n} 席", {
+                  n: templateSetup.fallbackReadyCount,
+                })}
+              </StatusBadge>
+            )
           ) : undefined
         }
         actions={
@@ -977,16 +1009,42 @@ export function TemplateEditorPane({
           {!isNew && templateSetup?.hasPending && (
             <div className="written-pending-banner" role="status" data-template-pending-notice="true">
               <div className="written-pending-banner-copy">
-                <span className="written-pending-banner-pill">{t("written.pendingSetup.badge", "待配置")}</span>
+                <span className="written-pending-banner-pill">
+                  {!templateSetup.hasBlocked
+                    ? t("written.pendingSetup.fallbackReadyBadge", "主待配 · 替补可用")
+                    : t("written.pendingSetup.badge", "待配置")}
+                </span>
                 <span>
-                  {t(
-                    "written.templates.pendingSetupBanner",
-                    "本模板有 {n} 个成员席位尚未绑定可用的本机身份或引擎；请先在「成员蓝图」调整绑定，或前往「命途」为已下载身份配置引擎。",
-                    { n: templateSetup.pendingCount },
-                  )}
+                  {!templateSetup.hasBlocked
+                    ? t(
+                        "written.templates.pendingSetupFallbackReady",
+                        "本模板有 {n} 个成员席位主身份待配置，但替补链均有本机可用身份（实例化后将自动由首个可用备选顶班）；你可快捷匹配替换，或前往「命途」补齐主身份。",
+                        { n: templateSetup.fallbackReadyCount },
+                      )
+                    : templateSetup.fallbackReadyCount > 0
+                      ? t(
+                          "written.templates.pendingSetupMixed",
+                          "本模板有 {blocked} 个成员席位暂缺可用身份（另 {fallback} 席主待配但替补可用）；可一键快捷匹配替换，或在「成员蓝图」调整绑定、前往「命途」配置引擎。",
+                          { blocked: templateSetup.blockedCount, fallback: templateSetup.fallbackReadyCount },
+                        )
+                      : t(
+                          "written.templates.pendingSetupBanner",
+                          "本模板有 {n} 个成员席位尚未绑定可用的本机身份或引擎；请先在「成员蓝图」调整绑定，或前往「命途」为已下载身份配置引擎。",
+                          { n: templateSetup.pendingCount },
+                        )}
                 </span>
               </div>
               <div className="written-pending-banner-actions">
+                {bridge && template && (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    data-action="open-template-quick-replace"
+                    onClick={openTemplateQuickReplace}
+                  >
+                    {t("written.market.idReplace.quickOpenBtn", "快捷匹配/替换待配身份")}
+                  </Button>
+                )}
                 {subTab !== "members" && (
                   <Button size="small" variant="quiet" onClick={() => setSubTab("members")}>
                     {t("written.templates.goMembersTab", "查看成员蓝图")}
@@ -1071,6 +1129,19 @@ export function TemplateEditorPane({
           changeToken={pageDraft.changeToken}
           onSave={handleSaveAll}
           onReset={handleResetAll}
+        />
+      )}
+      {!isNew && template && (
+        <SeatQuickReplaceDialog
+          open={quickReplaceOpen}
+          kind="group-template"
+          targetId={template.id}
+          targetName={template.name}
+          localIdentityOptions={localIdentityOptions}
+          onClose={() => setQuickReplaceOpen(false)}
+          onApplied={async () => {
+            await onReloadTemplates?.();
+          }}
         />
       )}
     </>

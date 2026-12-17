@@ -24,7 +24,7 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { EmbeddedTerminalView } from "@hikoo-core/ai-weaver-ui/terminal";
 import { readDirectDraft, saveDirectDraft } from "./composer-drafts.js";
-import { formatFallbackDecisionCopy } from "./GroupFallbackBanner.js";
+import { formatFallbackDecisionCopy, isPrimaryUnavailableDecision } from "./GroupFallbackBanner.js";
 import { t } from "./i18n.js";
 import { fallbackOriginDisplayLabel, getFallbackActionGuard } from "./member-fallback.js";
 import { ScrollToBottomButton } from "./ScrollToBottomButton.js";
@@ -1140,11 +1140,14 @@ export function MemberContextPanel({
   const fallbackStatus = liveStatus?.fallback;
   const fallbackOriginLabel = fallbackOriginDisplayLabel(fallbackStatus);
   const fallbackDecision = fallbackStatus?.decision;
-  const isQuotaExhausted = canOperateMember && (liveStatus?.quota?.state === "exhausted" || Boolean(fallbackDecision));
+  const isPrimaryUnavailable = canOperateMember && isPrimaryUnavailableDecision(fallbackDecision);
+  const isQuotaExhausted =
+    canOperateMember && !isPrimaryUnavailable && (liveStatus?.quota?.state === "exhausted" || Boolean(fallbackDecision));
+  const showFallbackNotice = isQuotaExhausted || isPrimaryUnavailable;
   const showOriginRecovered = canOperateMember && Boolean(fallbackStatus?.active && fallbackStatus.originRecovered && onRestoreFallback);
   const latestNoticeRetryable = Boolean(latestNoticeMeta && (latestNoticeMeta.title === "运行异常（可重试）" || latestNoticeMeta.title === "同步提醒（可重试）"));
   const changeIdentityBtn = canOperateMember && onEditMemberIdentity
-    ? <Button size="small" variant="quiet" onClick={() => onEditMemberIdentity(member.id)}>{isQuotaExhausted ? t("written.fallback.card.changeOtherBtn", "更换其他身份") : "更换身份"}</Button>
+    ? <Button size="small" variant="quiet" onClick={() => onEditMemberIdentity(member.id)}>{showFallbackNotice ? t("written.fallback.card.changeOtherBtn", "更换其他身份") : "更换身份"}</Button>
     : null;
   const latestDirectFailure = !isViewingPredecessor ? directFailures[directFailures.length - 1] : undefined;
   const latestDirectPresentation = latestDirectFailure
@@ -1563,13 +1566,17 @@ export function MemberContextPanel({
           </div>
         ) : (
           <>
-            {(error || isQuotaExhausted || showOriginRecovered || reason || latestNotice || latestDirectFailureText || (snapshot?.historyNote && messages.length > 0)) && (
+            {(error || showFallbackNotice || showOriginRecovered || reason || latestNotice || latestDirectFailureText || (snapshot?.historyNote && messages.length > 0)) && (
               <div className="written-ctx-notices">
                 {error && !snapshot && <Notice tone="error" title="无法读取上下文" text={error} />}
-                {isQuotaExhausted && (
+                {showFallbackNotice && (
                   <Notice
                     tone="warn"
-                    title={t("written.fallback.ctx.exhaustedTitle", "当前额度已耗尽")}
+                    title={
+                      isPrimaryUnavailable
+                        ? t("written.fallback.card.primaryUnavailableBadge", "主身份待配置")
+                        : t("written.fallback.ctx.exhaustedTitle", "当前额度已耗尽")
+                    }
                     text={(() => {
                       const base =
                         fallbackStatus && fallbackDecision

@@ -2354,8 +2354,12 @@ const WRITTEN_MESSAGES: MessageBundle = {
     en: "Do not replace manually (primary stays pending after clearing missing)",
   },
   "written.market.chain.secPendingDisabledNote": {
-    "zh-CN": "下载后秘书将保持停用状态，不会由副身份自动顶班；请在本机配齐主身份或手动绑定后再启用。",
-    en: "This secretary will stay disabled after download and will not auto-fallback until its primary identity is installed or bound.",
+    "zh-CN": "主身份与备选身份当前均不可用，下载后秘书将保持停用状态；请在本机配齐至少一个可用身份后再启用。",
+    en: "Neither the primary nor any fallback identity is locally available; this secretary will stay disabled until at least one identity is configured.",
+  },
+  "written.market.chain.secAutoFallbackNote": {
+    "zh-CN": "主身份当前待配置，但替补链已有本机可用身份；启用秘书时将自动由首个可用备选身份顶班，无需手改配置。",
+    en: "Primary identity is pending setup, but a locally ready fallback is in the chain; enabling the secretary will automatically fall back to it.",
   },
   "written.memberModal.placeholderPreview": {
     "zh-CN": "当前渲染：{name}",
@@ -3353,6 +3357,188 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.sec.marketSourceLabel": { "zh-CN": "市场", en: "Market" },
   "written.sec.defaultName": { "zh-CN": "秘书", en: "Secretary" },
   "written.quota.activeBucketTag": { "zh-CN": "当前消耗", en: "Active" },
+
+  // Contract A/B/D: primary-unavailable fallback, fallback-ready badges, and quick identity replace
+  "written.fallback.card.primaryUnavailableBadge": {
+    "zh-CN": "主身份待配置",
+    en: "Primary Pending",
+  },
+  "written.fallback.card.primaryUnavailableFallbackDesc": {
+    "zh-CN": "主身份当前待配置或不可用，建议切换至「{target}」顶班运行。",
+    en: "Primary identity is pending setup or unavailable. Switch to \"{target}\" to continue.",
+  },
+  "written.fallback.card.primaryUnavailableNoCandidatesDesc": {
+    "zh-CN": "主身份当前待配置或不可用，且该席位未配置备选身份，请前往「命途」配齐引擎或改选其他身份。",
+    en: "Primary identity is pending setup or unavailable and no fallback identities are configured. Configure an engine in Path of AI or pick another identity.",
+  },
+  "written.fallback.card.primaryUnavailableAllUnavailableDesc": {
+    "zh-CN": "主身份与备选身份链当前均待配置或不可用，请前往「命途」至少配齐一个可用身份。",
+    en: "Primary and all fallback identities are pending setup or unavailable. Configure at least one ready identity in Path of AI.",
+  },
+  "written.pendingSetup.fallbackReadyBadge": {
+    "zh-CN": "主待配 · 替补可用",
+    en: "Primary Pending · Fallback Ready",
+  },
+  "written.sec.statusFallbackReady": {
+    "zh-CN": "未启用 · 替补可用",
+    en: "Disabled · Fallback Ready",
+  },
+  "written.sec.pendingBannerFallbackReady": {
+    "zh-CN": "主身份「{name}」当前待配置，但替补链已有可用身份「{fallback}」；启用或启动秘书时将自动由替补顶班运行。你也可一键快捷匹配替换，或前往「命途」配齐主身份。",
+    en: "Primary identity \"{name}\" is pending setup, but fallback \"{fallback}\" is ready locally and will take over automatically when enabled. You can also quick-match a replacement or finish setup in Path of AI.",
+  },
+  "written.sec.draftIdentityFallbackReady": {
+    "zh-CN": "所选主身份暂未配齐，但替补链已有可用身份「{fallback}」，启用后将自动顶班运行。",
+    en: "Selected primary identity is pending setup, but fallback \"{fallback}\" is ready and will take over automatically once enabled.",
+  },
+  "written.sec.enableFallbackReadyHint": {
+    "zh-CN": "主身份当前待配置，启用后将自动由首个可用备选身份「{fallback}」顶班运行。",
+    en: "Primary identity is pending setup; enabling will automatically run on the first available fallback \"{fallback}\".",
+  },
+  "written.memberModal.pendingSetupFallbackReady": {
+    "zh-CN": "主身份「{name}」暂未配齐，但替补链已有可用身份「{fallback}」，运行态将自动顶班；你也可前往「命途」配齐主身份或改选其他身份。",
+    en: "Primary identity \"{name}\" is pending setup, but fallback \"{fallback}\" is ready locally and will take over automatically at runtime. You can also configure it in Path of AI or pick another identity.",
+  },
+  "written.memberModal.missingIdentityFallbackReady": {
+    "zh-CN": "原主身份「{ref}」本机暂未就绪，但替补链已有可用身份「{fallback}」，运行态将自动由替补顶班；可直接保存或改选其他身份。",
+    en: "Primary identity \"{ref}\" is not ready locally, but fallback \"{fallback}\" is available and will take over automatically at runtime. You can save as-is or pick another identity.",
+  },
+  "written.templates.statusFallbackReady": {
+    "zh-CN": "替补就绪 · {n} 席",
+    en: "Fallback Ready · {n}",
+  },
+  "written.templates.pendingSetupFallbackReady": {
+    "zh-CN": "本模板有 {n} 个成员席位主身份待配置，但替补链均有本机可用身份（实例化后将自动由首个可用备选顶班）；你可快捷匹配替换，或前往「命途」补齐主身份。",
+    en: "{n} seat(s) have a pending primary identity, but each has a ready local fallback that will take over automatically after instantiation. You can quick-match replacements or configure them in Path of AI.",
+  },
+  "written.templates.pendingSetupMixed": {
+    "zh-CN": "本模板有 {blocked} 个成员席位暂缺可用身份（另 {fallback} 席主待配但替补可用）；可一键快捷匹配替换，或在「成员蓝图」调整绑定、前往「命途」配置引擎。",
+    en: "{blocked} seat(s) lack any ready identity ({fallback} more have a ready fallback). Quick-match replacements, adjust bindings in Members, or configure engines in Path of AI.",
+  },
+  "written.market.idReplace.noSameModelSubBadge": {
+    "zh-CN": "无同模型（可选平替）",
+    en: "No Same-Model (Substitutes Ready)",
+  },
+  "written.market.idReplace.manageTitle": {
+    "zh-CN": "快捷匹配与替换待配身份",
+    en: "Quick Match & Replace Pending Identities",
+  },
+  "written.market.idReplace.manageIntroWithSameModel": {
+    "zh-CN": "已扫描本机可用身份与派生路线，同模型配置已置顶推荐，同时可自由改选本机任意平替身份或路线内其他模型；确认应用后仅更新你的本地副本。",
+    en: "Local ready identities and derivation routes were scanned. Same-model matches are pinned first, and you may freely pick any local substitute or route model. Changes apply only to your local copy.",
+  },
+  "written.market.idReplace.manageIntroSubstitutes": {
+    "zh-CN": "本机暂无与模板完全同模型的配置，已为你列出本机其他已就绪身份与可用路线，可自由挑选平替方案或保持原样。",
+    en: "No exact same-model setup exists locally yet. All ready local identities and routes are listed below so you can choose any substitute freely or keep as-is.",
+  },
+  "written.market.idReplace.manageIntroNoCandidates": {
+    "zh-CN": "暂未扫描到可用的本机派生路线，你可以直接改选本机其他身份或保持原样稍后在「命途」补齐。",
+    en: "No local derivation routes were found. Pick another local identity manually or keep as-is to configure later in Path of AI.",
+  },
+  "written.market.idReplace.sameModelBadge": {
+    "zh-CN": "同模型",
+    en: "Same Model",
+  },
+  "written.market.idReplace.otherReadyBadge": {
+    "zh-CN": "其他本机可用",
+    en: "Local Ready",
+  },
+  "written.market.idReplace.subRouteBadge": {
+    "zh-CN": "平替路线",
+    en: "Substitute Route",
+  },
+  "written.market.idReplace.subModelBadge": {
+    "zh-CN": "平替模型",
+    en: "Substitute Model",
+  },
+  "written.market.idReplace.showSubstitutes": {
+    "zh-CN": "展开更多本机平替（{n}）",
+    en: "Show {n} more local substitutes",
+  },
+  "written.market.idReplace.hideSubstitutes": {
+    "zh-CN": "收起其他本机平替（{n}）",
+    en: "Hide {n} other local substitutes",
+  },
+  "written.market.idReplace.quickApplyRefreshFailed": {
+    "zh-CN": "身份替换已保存，但页面刷新失败，请点击刷新查看最新绑定。",
+    en: "Identity replacements were saved, but refreshing the view failed — click Refresh to view.",
+  },
+  "written.market.idReplace.diffEngineBadge": {
+    "zh-CN": "引擎不同",
+    en: "Different Engine",
+  },
+  "written.market.idReplace.effortDiffBadge": {
+    "zh-CN": "思考 {actual}（模板推荐 {rec}）",
+    en: "Effort {actual} (template {rec})",
+  },
+  "written.market.idReplace.effortUnsetDiffBadge": {
+    "zh-CN": "未设思考（模板推荐 {rec}）",
+    en: "Effort unset (template {rec})",
+  },
+  "written.market.idReplace.effortClampedBadge": {
+    "zh-CN": "思考 {actual}（由 {req} 就近对齐）",
+    en: "Effort {actual} (clamped from {req})",
+  },
+  "written.market.idReplace.effortUnsupportedBadge": {
+    "zh-CN": "不支持思考档位（已略过 {req}）",
+    en: "Effort unsupported (skipped {req})",
+  },
+  "written.market.idReplace.willCreateManageHint": {
+    "zh-CN": "确认应用后新建：{name}（{id}）",
+    en: "Will create on apply: {name} ({id})",
+  },
+  "written.market.idReplace.routeModelLabel": {
+    "zh-CN": "派生模型（可自由改选本路线其他模型）",
+    en: "Derived model (freely switch to any model on this route)",
+  },
+  "written.market.idReplace.deriveSummaryManageTitle": {
+    "zh-CN": "确认应用后，将为您新建 {count} 个本地身份",
+    en: "Applying will create {count} local identity(ies)",
+  },
+  "written.market.idReplace.deriveSummaryManageSub": {
+    "zh-CN": "仅在点击下方「确认应用替换」后正式创建，取消不会改动本机任何身份配置。",
+    en: "Created only when you click Apply Replacements below; canceling makes no local changes.",
+  },
+  "written.market.idReplace.quickOpenBtn": {
+    "zh-CN": "快捷匹配/替换待配身份",
+    en: "Quick Match / Replace Pending",
+  },
+  "written.market.idReplace.quickDialogSecEyebrow": {
+    "zh-CN": "秘书待配身份快捷匹配",
+    en: "Secretary Pending Identity Quick Match",
+  },
+  "written.market.idReplace.quickDialogTplEyebrow": {
+    "zh-CN": "模板待配身份快捷匹配",
+    en: "Template Pending Identity Quick Match",
+  },
+  "written.market.idReplace.inspectLoading": {
+    "zh-CN": "正在扫描本机可用身份、引擎与万径通路线…",
+    en: "Scanning local ready identities, engines, and Gate of AI routes…",
+  },
+  "written.market.idReplace.inspectEmpty": {
+    "zh-CN": "未检测到需要替换的缺失命名身份（如席位尚未绑定或绑定了未登记原生引擎，请直接在表单中改选已就绪身份）。",
+    en: "No missing named identities need replacement (for unbound seats or missing native engines, select a ready identity directly in the form).",
+  },
+  "written.market.idReplace.quickApplyBtn": {
+    "zh-CN": "确认应用替换",
+    en: "Apply Replacements",
+  },
+  "written.market.idReplace.quickApplySuccess": {
+    "zh-CN": "已更新 {count} 个席位的身份绑定。",
+    en: "Updated identity bindings for {count} seat(s).",
+  },
+  "written.market.idReplace.quickApplyNoChange": {
+    "zh-CN": "已完成检查，当前绑定无需变更。",
+    en: "Check completed; no binding changes were required.",
+  },
+  "written.market.idReplace.saveSecDraftFirst": {
+    "zh-CN": "请先保存或撤销当前身份与替补链的未保存改动，再执行快捷匹配替换。",
+    en: "Please save or discard unsaved identity/fallback edits before quick-matching replacements.",
+  },
+  "written.market.idReplace.saveTplDraftFirst": {
+    "zh-CN": "请先保存或撤销当前未保存的模板改动，再执行快捷匹配替换。",
+    en: "Please save or discard unsaved template edits before quick-matching replacements.",
+  },
 };
 
 i18n.register(WRITTEN_MESSAGES);

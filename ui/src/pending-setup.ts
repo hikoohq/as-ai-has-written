@@ -1,6 +1,6 @@
 import { t } from "./i18n.js";
 import type { MarketIdentityHint } from "./market-identity-replace.js";
-import type { IdentityOption, SecretaryConfig, StandardIdentityItem } from "./types.js";
+import type { AdapterCapabilitiesMap, IdentityOption, SecretaryConfig, StandardIdentityItem } from "./types.js";
 
 export type IdentitySetupItem = {
   id?: string;
@@ -25,12 +25,23 @@ export interface SeatSetupInspection<T extends IdentitySetupItem = IdentitySetup
   identityId?: string;
   harnessId?: string;
   matchedIdentity?: T;
+  /** True when the primary identity is pending/missing but at least one fallback identity in the chain is locally ready. */
+  hasUsableFallback?: true;
+  /** First locally-ready fallback identity ID in order. */
+  usableFallbackId?: string;
+  /** Matched catalog identity item for `usableFallbackId`. */
+  usableFallbackIdentity?: T;
 }
 
 export interface TemplatePendingSetupSummary {
   pendingCount: number;
   hasPending: boolean;
   pendingIdentityIds: string[];
+  /** Seats whose primary and entire fallback chain have 0 ready local identities. */
+  blockedCount: number;
+  /** Seats whose primary is pending/missing but have at least one ready local fallback identity. */
+  fallbackReadyCount: number;
+  hasBlocked: boolean;
 }
 
 function decodeRef(ref: string): { identity?: string; harness?: string } {
@@ -52,6 +63,17 @@ function hasIssueCode(issues: readonly unknown[] | undefined, code: string): boo
       issue !== null &&
       "code" in issue &&
       (issue as { code?: unknown }).code === code,
+  );
+}
+
+function hasErrorSeverityIssue(issues: readonly unknown[] | undefined): boolean {
+  if (!Array.isArray(issues) || issues.length === 0) return false;
+  return issues.some(
+    (issue) =>
+      typeof issue === "object" &&
+      issue !== null &&
+      "severity" in issue &&
+      (issue as { severity?: unknown }).severity === "error",
   );
 }
 
@@ -95,6 +117,49 @@ function findMatchingIdentity<T extends IdentitySetupItem>(
   return undefined;
 }
 
+function findFirstUsableFallback<T extends IdentitySetupItem>(
+  fallbackIdentities: readonly string[] | null | undefined,
+  primaryIdentityId: string | undefined,
+  identities: readonly T[],
+  options?: { interactiveOnly?: boolean; adapterCapabilities?: AdapterCapabilitiesMap },
+): { id: string; identity: T } | undefined {
+  if (!Array.isArray(fallbackIdentities) || fallbackIdentities.length === 0 || identities.length === 0) {
+    return undefined;
+  }
+  const primary = primaryIdentityId?.trim() ?? "";
+  for (const raw of fallbackIdentities) {
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (!id || id === primary) continue;
+    const matched = findMatchingIdentity(identities, { identity: id });
+    if (!matched) continue;
+    if (isIdentityItemPendingSetup(matched) || isIdentityItemHarnessMissing(matched) || hasErrorSeverityIssue(matched.issues)) {
+      continue;
+    }
+    if (options?.interactiveOnly && options.adapterCapabilities && matched.targetId) {
+      if (options.adapterCapabilities[matched.targetId]?.dispatchOnly === true) continue;
+    }
+    return { id, identity: matched };
+  }
+  return undefined;
+}
+
+function attachUsableFallback<T extends IdentitySetupItem>(
+  inspection: SeatSetupInspection<T>,
+  fallbackIdentities: readonly string[] | null | undefined,
+  identities: readonly T[],
+  options?: { interactiveOnly?: boolean; adapterCapabilities?: AdapterCapabilitiesMap },
+): SeatSetupInspection<T> {
+  if (!inspection.pending) return inspection;
+  const usable = findFirstUsableFallback(fallbackIdentities, inspection.identityId, identities, options);
+  if (!usable) return inspection;
+  return {
+    ...inspection,
+    hasUsableFallback: true,
+    usableFallbackId: usable.id,
+    usableFallbackIdentity: usable.identity,
+  };
+}
+
 /**
  * Inspects a group/template member seat to determine whether it needs local
  * identity/engine setup or re-binding before running.
@@ -104,6 +169,7 @@ export function inspectMemberSeatSetup<T extends IdentitySetupItem>(
     identityRef?: string;
     identity?: string | null;
     harness?: string | null;
+    fallbackIdentities?: readonly string[] | null;
     disabled?: boolean;
   },
   identities: readonly T[],
@@ -124,30 +190,58 @@ export function inspectMemberSeatSetup<T extends IdentitySetupItem>(
   const matched = findMatchingIdentity(identities, ref);
   if (ref.identity) {
     if (!matched) {
-      return { pending: true, reason: "missing-identity", identityId: ref.identity };
+      return attachUsableFallback(
+        { pending: true, reason: "missing-identity", identityId: ref.identity },
+        seat.fallbackIdentities,
+        identities,
+      );
     }
     if (isIdentityItemPendingSetup(matched)) {
-      return {
-        pending: true,
-        reason: "pending-identity",
-        identityId: ref.identity,
-        matchedIdentity: matched,
-      };
+      return attachUsableFallback(
+        {
+          pending: true,
+          reason: "pending-identity",
+          identityId: ref.identity,
+          matchedIdentity: matched,
+        },
+        seat.fallbackIdentities,
+        identities,
+      );
     }
     if (isIdentityItemHarnessMissing(matched)) {
-      return {
-        pending: true,
-        reason: "missing-harness",
-        identityId: ref.identity,
-        harnessId: matched.harnessId,
-        matchedIdentity: matched,
-      };
+      return attachUsableFallback(
+        {
+          pending: true,
+          reason: "missing-harness",
+          identityId: ref.identity,
+          harnessId: matched.harnessId,
+          matchedIdentity: matched,
+        },
+        seat.fallbackIdentities,
+        identities,
+      );
+    }
+    if (hasErrorSeverityIssue(matched.issues)) {
+      return attachUsableFallback(
+        {
+          pending: true,
+          reason: "pending-identity",
+          identityId: ref.identity,
+          matchedIdentity: matched,
+        },
+        seat.fallbackIdentities,
+        identities,
+      );
     }
     return { pending: false, identityId: ref.identity, matchedIdentity: matched };
   }
 
   if (!matched || isIdentityItemHarnessMissing(matched)) {
-    return { pending: true, reason: "missing-harness", harnessId: ref.harness, ...(matched ? { matchedIdentity: matched } : {}) };
+    return attachUsableFallback(
+      { pending: true, reason: "missing-harness", harnessId: ref.harness, ...(matched ? { matchedIdentity: matched } : {}) },
+      seat.fallbackIdentities,
+      identities,
+    );
   }
   return { pending: false, harnessId: ref.harness, matchedIdentity: matched };
 }
@@ -160,11 +254,14 @@ export function inspectTemplatePendingSetup(
     identityRef?: string;
     identity?: string | null;
     harness?: string | null;
+    fallbackIdentities?: readonly string[] | null;
     disabled?: boolean;
   }[],
   identities: readonly (IdentityOption | StandardIdentityItem)[],
 ): TemplatePendingSetupSummary {
   let pendingCount = 0;
+  let blockedCount = 0;
+  let fallbackReadyCount = 0;
   const pendingIdentityIds: string[] = [];
   const seenIdentityIds = new Set<string>();
 
@@ -172,6 +269,8 @@ export function inspectTemplatePendingSetup(
     const res = inspectMemberSeatSetup(member, identities);
     if (!res.pending) continue;
     pendingCount += 1;
+    if (res.hasUsableFallback) fallbackReadyCount += 1;
+    else blockedCount += 1;
     if (
       (res.reason === "pending-identity" || res.reason === "missing-harness") &&
       res.identityId &&
@@ -187,6 +286,9 @@ export function inspectTemplatePendingSetup(
     pendingCount,
     hasPending: pendingCount > 0,
     pendingIdentityIds,
+    blockedCount,
+    fallbackReadyCount,
+    hasBlocked: blockedCount > 0,
   };
 }
 
@@ -198,9 +300,11 @@ export function inspectSecretarySetup<T extends IdentitySetupItem>(
   secretary: {
     identity?: string | null;
     harness?: string | null;
+    fallbackIdentities?: readonly string[] | null;
     pendingSetup?: boolean;
   },
   identities: readonly T[],
+  adapterCapabilities?: AdapterCapabilitiesMap,
 ): SeatSetupInspection<T> {
   const identity = secretary.identity?.trim() || undefined;
   const harness = identity ? undefined : secretary.harness?.trim() || undefined;
@@ -208,35 +312,49 @@ export function inspectSecretarySetup<T extends IdentitySetupItem>(
     return { pending: true, reason: "unbound" };
   }
 
+  const fbOpts = { interactiveOnly: true, adapterCapabilities };
+  const serverBlocked = secretary.pendingSetup === true;
+  const withFallback = (base: SeatSetupInspection<T>): SeatSetupInspection<T> =>
+    serverBlocked ? base : attachUsableFallback(base, secretary.fallbackIdentities, identities, fbOpts);
   const matched = findMatchingIdentity(identities, { identity, harness });
   if (matched) {
     if (isIdentityItemPendingSetup(matched)) {
-      return {
+      return withFallback({
         pending: true,
         reason: "pending-identity",
         identityId: identity,
         matchedIdentity: matched,
-      };
+      });
     }
     if (isIdentityItemHarnessMissing(matched)) {
-      return {
+      return withFallback({
         pending: true,
         reason: "missing-harness",
         identityId: identity,
         harnessId: matched.harnessId ?? harness,
         matchedIdentity: matched,
-      };
+      });
+    }
+    if (hasErrorSeverityIssue(matched.issues)) {
+      return withFallback({
+        pending: true,
+        reason: "pending-identity",
+        identityId: identity,
+        matchedIdentity: matched,
+      });
     }
     return { pending: false, identityId: identity, harnessId: harness, matchedIdentity: matched };
   }
 
   if (identities.length > 0) {
-    return identity
-      ? { pending: true, reason: "missing-identity", identityId: identity }
-      : { pending: true, reason: "missing-harness", harnessId: harness };
+    return withFallback(
+      identity
+        ? { pending: true, reason: "missing-identity", identityId: identity }
+        : { pending: true, reason: "missing-harness", harnessId: harness },
+    );
   }
 
-  if (secretary.pendingSetup === true) {
+  if (serverBlocked) {
     return identity
       ? { pending: true, reason: "pending-identity", identityId: identity }
       : { pending: true, reason: "missing-harness", harnessId: harness };

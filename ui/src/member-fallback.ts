@@ -21,6 +21,7 @@ export interface FallbackDecisionSnapshot {
   reason:
     | "within_threshold"
     | "threshold_exceeded"
+    | "primary_unavailable"
     | "no_candidates_configured"
     | "all_candidates_unavailable";
   mode: FallbackMode;
@@ -28,6 +29,7 @@ export interface FallbackDecisionSnapshot {
   waitHours: number | null;
   resetsAt: string | null;
   recommendedFallback?: string;
+  primaryUnavailable?: true;
 }
 
 export interface FallbackStatusSnapshot {

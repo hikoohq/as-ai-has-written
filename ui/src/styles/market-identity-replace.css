@@ -413,6 +413,146 @@
   flex-shrink: 0;
 }
 
+.wmir-diff-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 19px;
+  padding: 1px 6px;
+  border-radius: var(--sp-radius-s);
+  border: 1px solid var(--sp-line-strong);
+  background: var(--sp-paper-deep);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  line-height: 1.35;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.wmir-diff-badge[data-tone="ok"] {
+  border-color: var(--sp-tone-ok-border);
+  background: var(--sp-tone-ok-soft);
+  color: var(--sp-tone-ok-ink);
+  font-weight: 600;
+}
+
+.wmir-diff-badge[data-tone="info"] {
+  border-color: var(--sp-tone-info-border);
+  background: var(--sp-tone-info-soft);
+  color: var(--sp-tone-info-ink);
+}
+
+.wmir-diff-badge[data-tone="warn"] {
+  border-color: var(--sp-tone-waiting-border);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-tone-waiting-ink);
+}
+
+.wmir-cand-block {
+  display: grid;
+  min-width: 0;
+}
+
+.wmir-cand-block[data-expanded="true"] .wmir-cand {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.wmir-route-model-picker {
+  display: grid;
+  gap: 5px;
+  padding: 8px 10px 10px 35px;
+  margin-top: -1px;
+  border: 1px solid var(--sp-selected-bar);
+  border-top: 1px solid var(--sp-line);
+  border-radius: 0 0 var(--sp-radius-m) var(--sp-radius-m);
+  background: var(--sp-paper-raised);
+  min-width: 0;
+}
+
+.wmir-route-model-label {
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.wmir-chain-fallback-note {
+  margin: 2px 0 0;
+  padding: 5px 8px;
+  border-radius: var(--sp-radius-s);
+  border: 1px solid var(--sp-tone-info-border);
+  background: color-mix(in srgb, var(--sp-tone-info-soft) 55%, var(--sp-paper-raised));
+  color: var(--sp-tone-info-ink);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.wmir-quick-dialog {
+  display: grid;
+  gap: var(--sp-space-3);
+  min-width: 0;
+}
+
+.wmir-quick-error {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+
+.wmir-quick-dialog-foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 0 max(4px, env(safe-area-inset-bottom));
+  margin-top: 4px;
+  border-top: 1px solid var(--sp-line);
+  background: var(--sp-paper-raised);
+  box-shadow: 0 -8px 14px -10px color-mix(in srgb, var(--sp-ink) 14%, transparent);
+}
+
+.wmir-sub-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px dashed var(--sp-line-strong);
+  border-radius: var(--sp-radius-s);
+  background: var(--sp-paper-deep);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    border-color 150ms var(--sp-ease-out),
+    background-color 150ms var(--sp-ease-out),
+    color 150ms var(--sp-ease-out);
+}
+
+.wmir-sub-toggle:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .wmir-sub-toggle:hover:not(:disabled) {
+    border-color: var(--sp-line-hover);
+    background: var(--sp-raised-hover);
+    color: var(--sp-ink);
+  }
+}
+
 .wmir-cand-meta {
   color: var(--sp-ink-2);
   font-size: var(--sp-text-data-small);
@@ -808,7 +948,8 @@
     padding: 10px;
   }
 
-  .wmir-manual-picker {
+  .wmir-manual-picker,
+  .wmir-route-model-picker {
     padding-left: 10px;
   }
 }
@@ -816,6 +957,7 @@
 @media (prefers-reduced-motion: reduce) {
   .wmir-slot-card,
   .wmir-cand,
+  .wmir-sub-toggle,
   .wmir-radio,
   .wmir-radio::after {
     transition-duration: 0.001ms !important;
@@ -832,6 +974,7 @@
 
 :root[data-sp-reduced-motion="true"] .wmir-slot-card,
 :root[data-sp-reduced-motion="true"] .wmir-cand,
+:root[data-sp-reduced-motion="true"] .wmir-sub-toggle,
 :root[data-sp-reduced-motion="true"] .wmir-radio,
 :root[data-sp-reduced-motion="true"] .wmir-radio::after {
   transition-duration: 0.001ms !important;

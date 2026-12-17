@@ -14,7 +14,7 @@ import type { Chat } from './chat.js';
 import type { SecretaryToolInput } from './contract.js';
 import { safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
-import type { FallbackRun } from './fallback.js';
+import { fallbackSetupRequired, type FallbackRun } from './fallback.js';
 import { isOnline, mergeSessionMetrics, stripSessionSpeed, type Members, type SessionSummary } from './members.js';
 import { bucketedTargetsFromAdapters, liveQuotaScope, quotaScopeForRoute, scopedExhausted } from './quota.js';
 import { chatBody, composePromptWithQuotes, type MessageQuote } from './quotes.js';
@@ -359,7 +359,13 @@ export class SecretarySlot {
 
   private async requireIdentity(config: SecretaryConfig) {
     if (!config.enabled || !(config.identity || config.harness)) throw failedPrecondition('请先选择身份并启用秘书。');
-    return this.members.requireInteractiveResource(await readSecretaryIdentity(this.store.home, config));
+    try { return await this.members.requireInteractiveResource(await readSecretaryIdentity(this.store.home, config)); }
+    catch (error) {
+      const code = errorCode(error);
+      if (code === 'IDENTITY_NOT_FOUND' || code === 'HARNESS_UNCONFIGURED' ||
+        (error as NodeJS.ErrnoException).code === 'ENOENT') throw fallbackSetupRequired();
+      throw error;
+    }
   }
 
   private async close(sessionId: string | undefined) {
@@ -769,7 +775,7 @@ export class SecretarySlot {
   send(content: string, quotes?: MessageQuote[], images?: ChatImageAttachment[], channel?: ChannelSecretarySend, commandMode?: PrivateCommandMode) {
     const command = channel ? undefined : privateSendCommand(content, commandMode);
     if (command) return this.sendCommand(command, commandMode, quotes, images);
-    return this.store.queue.run(async () => {
+    const enqueue = () => this.store.queue.run(async () => {
       await this.requireIdentity(await this.config());
       const scope = { root: this.store.home, parent: this.item.dir };
       const inbound = channel?.attachments?.length ? await storeSecretaryInboundMedia(scope, channel.attachments) : undefined;
@@ -783,6 +789,11 @@ export class SecretarySlot {
         ...(mediaAttachments?.length && { mediaAttachments }), ...(channel && { channelSource: channel.source }),
       }, composePromptWithQuotes(prompt, quotes, flags.xQuoteOnly), this.sessionEpoch, { onQueued: channel?.onQueued });
       return { messageId: row.id, seq: row.seq };
+    });
+    return enqueue().catch(async error => {
+      if (!this.checkFallback || errorCode(error) !== 'HARNESS_UNCONFIGURED') throw error;
+      await this.checkFallback('start');
+      return enqueue();
     });
   }
 

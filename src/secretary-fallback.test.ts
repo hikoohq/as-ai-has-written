@@ -16,7 +16,7 @@ type View = Awaited<ReturnType<Secretary['get']>>;
 async function fixture(t: TestContext, modelFamilies = false) {
   const dir = await mkdtemp(join(tmpdir(), 'secretary-fallback-')), home = join(dir, 'home');
   const listeners = new Set<(payload: unknown) => void>(), live = new Map<string, string>();
-  const snapshots = new Map<string, UnifiedQuotaSnapshot>();
+  const snapshots = new Map<string, UnifiedQuotaSnapshot>(), ungranted = new Set<string>();
   const models: Record<string, string> = { primary: 'gemini-4-neon-xhigh', backup: 'claude-opus-5-5-high' };
   const harnessOf = (id: string) => modelFamilies && models[id] ? 'family-native' : id + '-cli';
   const opened: Document[] = [], closed: string[] = [], archived: string[] = [], sent: Document[] = [];
@@ -24,6 +24,7 @@ async function fixture(t: TestContext, modelFamilies = false) {
   const host = fixtureHost(async (method, params) => {
     switch (method) {
       case 'identities.list': return { identities: [], issues: [] };
+      case 'harnesses.list': return { harnesses: [...ungranted].map(id => ({ id, available: true, granted: false })) };
       case 'quota.list': return { items: [...snapshots.values()] };
       case 'harness.listAdapters': return [
         { targetId: 'test-cli', ...(modelFamilies && { capabilities: { quotaBuckets: 'model-family' } }) },
@@ -74,7 +75,7 @@ async function fixture(t: TestContext, modelFamilies = false) {
     snapshots.set(quotaScopeKey({ scope, id: scopeId, bucket }), snapshot);
     for (const listener of listeners) listener({ scope, scopeId, bucket, snapshot });
   }
-  return { rpc, reload, quota, target, opened, closed, archived, sent,
+  return { home, rpc, reload, quota, target, opened, closed, archived, sent, ungranted,
     recoveryPath: join(home, 'secretary', 'items', 'writer', 'recovery.json'),
     installIdentity: (id: string) => writeResource(home, 'identity', id, { harness: 'backup-cli' }),
     create: (settings: Document = {}) => rpc('secretary.create', { id: 'writer', identity: 'primary', enabled: true, fallbackIdentities: ['backup'], ...settings }),
@@ -135,16 +136,67 @@ test('secretary fallback validates configuration and silently keeps a cold sessi
 
 test('a disabled secretary can save a pending primary and enable it once installed', async t => {
   const f = await fixture(t);
-  await f.create({ identity: 'pending', enabled: false });
+  await f.create({ identity: 'pending', enabled: false, fallbackIdentities: ['pending-backup'] });
   assert.equal((await f.state()).config.identity, 'pending');
   const enable = () => f.rpc('secretary.configure', { ...f.target, enabled: true });
-  await assert.rejects(enable(), { details: { code: 'IDENTITY_NOT_FOUND' } });
+  await assert.rejects(enable(), { details: { code: 'HARNESS_UNCONFIGURED' } });
   await assert.rejects(f.rpc('secretary.session.start', f.target), { code: 'FAILED_PRECONDITION' });
   await assert.rejects(f.rpc('secretary.chat.send', { ...f.target, text: 'Wait until configured' }), { code: 'FAILED_PRECONDITION' });
   await f.installIdentity('pending');
   await enable();
   await f.rpc('secretary.session.start', f.target);
   assert.equal(f.opened[0].identity, 'pending');
+});
+
+test('enabling with a pending primary adopts the ready backup in prompt mode and retains the original', async t => {
+  const f = await fixture(t);
+  await writeResource(f.home, 'identity', 'primary', { specVersion: '1', name: 'Pending' }, { replace: true });
+  await f.create({ enabled: false, fallback: { mode: 'prompt' }, fallbackIdentities: ['missing', 'backup'] });
+  const { secretaries } = await f.rpc<{ secretaries: SecretarySummary[] }>('secretary.list');
+  assert.equal(secretaries[0].pendingSetup, false);
+  assert.equal((await f.state()).pendingSetup, false);
+  await f.rpc('secretary.configure', { ...f.target, enabled: true });
+  const enabled = await f.state();
+  assert.deepEqual([enabled.config.identity, enabled.config.fallbackOrigin, enabled.config.fallbackRun],
+    ['backup', { identity: 'primary' }, { tried: ['backup'] }]);
+  assert.ok(enabled.chat.some(row => row.role === 'system' && /当前身份.+已切换至备选身份 backup/.test(row.text)));
+  assert.equal(f.opened.length, 0);
+  await f.rpc('secretary.session.start', f.target);
+  await writeResource(f.home, 'identity', 'primary', { harness: 'primary-cli' });
+  assert.equal((await f.state()).fallbackStatus?.originRecovered, true);
+  assert.deepEqual(f.opened.map(row => row.identity), ['backup']);
+});
+
+test('a configured secretary starts through the backup if the primary later becomes unavailable', async t => {
+  const f = await fixture(t);
+  await f.create({ fallback: { mode: 'prompt' } });
+  await writeResource(f.home, 'identity', 'primary', { specVersion: '1', name: 'Pending' }, { replace: true });
+  const started = await f.rpc<View>('secretary.session.start', f.target);
+  assert.equal(started.config.identity, 'backup');
+  assert.deepEqual(f.opened.map(row => row.identity), ['backup']);
+});
+
+test('enabling skips existing dispatch-only or ungranted backups while rejecting a newly added dispatch-only identity', async t => {
+  const f = await fixture(t);
+  await writeResource(f.home, 'harness', 'ungranted-cli', { id: 'ungranted-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'identity', 'ungranted', { harness: 'ungranted-cli' });
+  await f.installIdentity('later');
+  const fallbackIdentities = ['backup', 'ungranted', 'later'];
+  await f.create({ enabled: false, fallbackIdentities });
+  await writeResource(f.home, 'identity', 'primary', { specVersion: '1', name: 'Pending' }, { replace: true });
+  await writeResource(f.home, 'identity', 'backup', { harness: 'dispatch-cli' });
+  f.ungranted.add('ungranted-cli');
+  f.ungranted.add('backup-cli');
+  const enable = (settings: Document = {}) => f.rpc('secretary.configure', { ...f.target, enabled: true, ...settings });
+  await assert.rejects(enable({ fallbackIdentities: [...fallbackIdentities, 'dispatch'] }),
+    { details: { code: 'DISPATCH_ONLY_UNSUPPORTED', targetId: 'dispatch-cli' } });
+  await assert.rejects(enable(), { details: { code: 'HARNESS_UNCONFIGURED' } });
+  assert.equal((await f.state()).config.enabled, false);
+  f.ungranted.delete('backup-cli');
+  await enable({ fallbackIdentities });
+  const { config } = await f.state();
+  assert.deepEqual([config.identity, config.fallbackOrigin, config.fallbackRun, config.fallbackIdentities],
+    ['later', { identity: 'primary' }, { tried: ['later'] }, fallbackIdentities]);
 });
 
 test('prompt switching stages a handoff outside the store queue, preserves the old session on failure and supports return', { timeout: 5000 }, async t => {

@@ -188,7 +188,7 @@ export class GroupTemplates {
   }
 
   save(input: { id?: string; group: unknown; description?: string; userTags?: string[]; create?: boolean },
-    { onOverwrite }: { onOverwrite?: () => Error } = {}) {
+    { onOverwrite, replaceIdentityHints = false }: { onOverwrite?: () => Error; replaceIdentityHints?: boolean } = {}) {
     return this.queue.run(async () => {
       const parsedGroup = groupDocument(input.group);
       const group = extractPortableGroupTemplate(parsedGroup);
@@ -211,7 +211,7 @@ export class GroupTemplates {
         const previousMembers = new Map((prior.members as ProjectGroup['members']).map(member => [member.id, member]));
         group.members = group.members.map(member => {
           const previous = previousMembers.get(member.id);
-          const identityHint = member.identityHint ?? parseMarketIdentityHint(previous?.identityHint);
+          const identityHint = member.identityHint ?? (replaceIdentityHints ? undefined : parseMarketIdentityHint(previous?.identityHint));
           const recommendedHarness = member.recommendedHarness ?? previous?.recommendedHarness;
           const fallbackIdentityHints = parseFallbackIdentityHints(
             member.fallbackIdentityHints ?? previous?.fallbackIdentityHints,

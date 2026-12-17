@@ -321,6 +321,7 @@ export type MemberFallbackDecisionKind = "wait" | "fallback" | "none_available";
 export type MemberFallbackReason =
   | "within_threshold"
   | "threshold_exceeded"
+  | "primary_unavailable"
   | "no_candidates_configured"
   | "all_candidates_unavailable";
 
@@ -332,6 +333,7 @@ export interface MemberFallbackDecision {
   waitHours: number | null;
   resetsAt: string | null;
   recommendedFallback?: string;
+  primaryUnavailable?: true;
 }
 
 export interface MemberFallbackStatus {
@@ -383,6 +385,7 @@ export type SecretarySummary = RawSecretarySummary & {
   lastCompletedSeq?: number;
   lastCompletedAt?: string;
   fallbackOrigin?: MemberFallbackOrigin;
+  fallbackIdentities?: string[];
   fallbackStatus?: MemberFallbackStatus;
 };
 export type RelayThreadSummary = RawRelayThreadSummary & {

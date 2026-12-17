@@ -1,4 +1,10 @@
 import type { GatewayProtocol } from "@hikoo-core/ai-law-contracts";
+import {
+  clampReasoningEffort,
+  matchNormalizedModelKey,
+  normalizeModelKey,
+  type ClampReasoningEffortResult,
+} from "@hikoo-core/ai-weaver-ui/react";
 import { MAX_FALLBACK_IDENTITIES, type FallbackPolicyConfig } from "./member-fallback.js";
 import { memberDisplayName } from "./types.js";
 
@@ -31,6 +37,12 @@ export interface SeatChainAudit {
   hasMissing: boolean;
 }
 
+export interface RouteModelOption {
+  id: string;
+  label?: string;
+  supportedEfforts?: string[];
+}
+
 export type IdentityReplacementCandidate =
   | {
       key: string;
@@ -44,6 +56,11 @@ export type IdentityReplacementCandidate =
       reasoningEffort?: string;
       exactEffortMatch: boolean;
       gatewayName?: string;
+      sameModel?: boolean;
+      sameEngine?: boolean;
+      recommendedHarness?: string;
+      recommendedEffort?: string;
+      effortDiffers?: boolean;
     }
   | {
       key: string;
@@ -56,6 +73,11 @@ export type IdentityReplacementCandidate =
       reasoningEffort?: string;
       suggestedIdentityId: string;
       suggestedName: string;
+      sameModel?: boolean;
+      requestedReasoningEffort?: string;
+      effortClamped?: boolean;
+      supportedEfforts?: string[];
+      availableModels?: RouteModelOption[];
     }
   | {
       key: string;
@@ -72,6 +94,11 @@ export type IdentityReplacementCandidate =
       reasoningEffort?: string;
       suggestedIdentityId: string;
       suggestedName: string;
+      sameModel?: boolean;
+      requestedReasoningEffort?: string;
+      effortClamped?: boolean;
+      supportedEfforts?: string[];
+      availableModels?: RouteModelOption[];
     };
 
 export interface MissingIdentitySlot {
@@ -126,7 +153,113 @@ export interface PlannedDerivedIdentity {
   gatewayName?: string;
   model: string;
   reasoningEffort?: string;
+  requestedReasoningEffort?: string;
+  effortClamped?: boolean;
   slotLabels: string[];
+}
+
+export type RouteEffortClampResult = ClampReasoningEffortResult;
+
+export function clampRouteReasoningEffort(
+  requested: string | undefined,
+  supported: readonly string[] | undefined,
+): RouteEffortClampResult {
+  return clampReasoningEffort(requested, supported);
+}
+
+export function isSameModelCandidate(candidate: IdentityReplacementCandidate): boolean {
+  return candidate.sameModel !== false;
+}
+
+/**
+ * Orders candidates so same-model matches across all tiers (Tier 1 -> 2 -> 3) come first,
+ * followed by non-same-model substitutes preserving intra-group order.
+ */
+export function partitionSlotCandidates(candidates: readonly IdentityReplacementCandidate[]): {
+  sameModel: IdentityReplacementCandidate[];
+  substitutes: IdentityReplacementCandidate[];
+} {
+  const sameModel: IdentityReplacementCandidate[] = [];
+  const substitutes: IdentityReplacementCandidate[] = [];
+  for (const cand of candidates) {
+    if (isSameModelCandidate(cand)) sameModel.push(cand);
+    else substitutes.push(cand);
+  }
+  return { sameModel, substitutes };
+}
+
+export interface CandidateLiveView {
+  activeModel?: string;
+  activeEffort?: string;
+  activeSameModel: boolean;
+  requestedEffort?: string;
+  isClamped: boolean;
+  isEffortUnsupportedEmpty: boolean;
+}
+
+/**
+ * Single source of truth for a candidate card's live model, same-model badge, and Contract A
+ * clamping state (recomputed immediately when the user switches derived route models).
+ */
+export function resolveCandidateLiveView(
+  candidate: IdentityReplacementCandidate,
+  slot: Pick<MissingIdentitySlot, "hint">,
+  state: SlotReplacementState,
+): CandidateLiveView {
+  const checked = state.selectedKey === candidate.key;
+  if (candidate.tier === 1) {
+    return {
+      activeModel: candidate.model,
+      activeEffort: candidate.reasoningEffort,
+      activeSameModel: isSameModelCandidate(candidate),
+      requestedEffort: candidate.recommendedEffort ?? slot.hint?.reasoningEffort,
+      isClamped: false,
+      isEffortUnsupportedEmpty: false,
+    };
+  }
+
+  const isDerivedSelected =
+    checked && (state.resolution.mode === "derive-harness" || state.resolution.mode === "derive-gateway");
+  const activeModel =
+    isDerivedSelected && (state.resolution.mode === "derive-harness" || state.resolution.mode === "derive-gateway")
+      ? state.resolution.model
+      : candidate.model;
+  const activeEffort =
+    isDerivedSelected && (state.resolution.mode === "derive-harness" || state.resolution.mode === "derive-gateway")
+      ? state.resolution.reasoningEffort
+      : candidate.reasoningEffort;
+
+  const expectedModel = normalizeModelKey(slot.hint?.model);
+  const activeSameModel =
+    isDerivedSelected && activeModel !== candidate.model
+      ? Boolean(expectedModel && matchNormalizedModelKey(expectedModel, activeModel) > 0)
+      : isSameModelCandidate(candidate);
+
+  const requestedEffort = candidate.requestedReasoningEffort ?? slot.hint?.reasoningEffort;
+  const matchedModelOpt = candidate.availableModels?.find((m) => m.id === activeModel);
+  const supportedEfforts = matchedModelOpt ? matchedModelOpt.supportedEfforts : candidate.supportedEfforts;
+  const liveClamp =
+    requestedEffort && supportedEfforts !== undefined
+      ? clampReasoningEffort(requestedEffort, supportedEfforts)
+      : undefined;
+  const isClamped = Boolean(
+    (liveClamp ? liveClamp.clamped : Boolean(candidate.effortClamped)) && requestedEffort && activeEffort,
+  );
+  const isEffortUnsupportedEmpty = Boolean(
+    requestedEffort &&
+      !activeEffort &&
+      (liveClamp?.reason === "unsupported-empty" ||
+        (supportedEfforts !== undefined && supportedEfforts.length === 0)),
+  );
+
+  return {
+    activeModel,
+    activeEffort,
+    activeSameModel,
+    requestedEffort,
+    isClamped,
+    isEffortUnsupportedEmpty,
+  };
 }
 
 export const KEEP_SELECTION_KEY = "keep";
@@ -193,6 +326,55 @@ export function selectCandidateForSlot(
   };
 }
 
+/**
+ * Switches the target model on an already-selected Tier 2/3 derivation route (allowing any
+ * substitute model supported by that route) and re-clamps reasoningEffort per Contract A.
+ */
+export function updateDerivedCandidateModel(
+  prev: SlotReplacementMap,
+  slotKey: string,
+  candidate: Extract<IdentityReplacementCandidate, { tier: 2 | 3 }>,
+  nextModelId: string,
+  requestedReasoningEffort?: string,
+): SlotReplacementMap {
+  const trimmedModel = nextModelId.trim();
+  if (!trimmedModel) return prev;
+  const current = prev[slotKey] ?? makeKeepSelection();
+  const matchedModel = candidate.availableModels?.find((item) => item.id === trimmedModel);
+  const supportedEfforts = matchedModel ? matchedModel.supportedEfforts : candidate.supportedEfforts;
+  const requested = requestedReasoningEffort?.trim() || candidate.requestedReasoningEffort?.trim();
+  const clamped = clampRouteReasoningEffort(requested, supportedEfforts);
+  const base = resolutionFromCandidate(candidate);
+  if (base.mode !== "derive-harness" && base.mode !== "derive-gateway") return prev;
+  const nextResolution: IdentityResolutionChoice =
+    base.mode === "derive-harness"
+      ? {
+          mode: "derive-harness",
+          harnessId: base.harnessId,
+          model: trimmedModel,
+          ...(clamped.value ? { reasoningEffort: clamped.value } : {}),
+          ...(base.name ? { name: base.name } : {}),
+          ...(base.id ? { id: base.id } : {}),
+        }
+      : {
+          mode: "derive-gateway",
+          gatewayId: base.gatewayId,
+          harnessId: base.harnessId,
+          model: trimmedModel,
+          ...(clamped.value ? { reasoningEffort: clamped.value } : {}),
+          ...(base.name ? { name: base.name } : {}),
+          ...(base.id ? { id: base.id } : {}),
+        };
+  return {
+    ...prev,
+    [slotKey]: {
+      ...current,
+      selectedKey: candidate.key,
+      resolution: nextResolution,
+    },
+  };
+}
+
 export function selectKeepForSlot(prev: SlotReplacementMap, slotKey: string): SlotReplacementMap {
   const current = prev[slotKey] ?? makeKeepSelection();
   return {
@@ -238,7 +420,7 @@ export function applyTopRecommendations(
 ): SlotReplacementMap {
   const next: SlotReplacementMap = { ...prev };
   for (const slot of slots) {
-    const top = slot.candidates[0];
+    const top = slot.candidates.find(isSameModelCandidate);
     if (!top) continue;
     const current = next[slot.slotKey] ?? makeKeepSelection();
     next[slot.slotKey] = {
@@ -285,6 +467,9 @@ export function summarizePlannedDerivations(
     }
 
     const matchedCandidate = slot.candidates.find((c) => c.key === state.selectedKey);
+    const liveView = matchedCandidate ? resolveCandidateLiveView(matchedCandidate, slot, state) : undefined;
+    const requestedEffort = liveView?.requestedEffort ?? slot.hint?.reasoningEffort;
+    const effortClamped = Boolean(liveView?.isClamped);
     const entry: PlannedDerivedIdentity = {
       dedupeKey: key,
       source: res.mode === "derive-harness" ? "local-harness" : "gateway-harness",
@@ -309,6 +494,8 @@ export function summarizePlannedDerivations(
         : {}),
       model: res.model,
       ...(res.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}),
+      ...(requestedEffort ? { requestedReasoningEffort: requestedEffort } : {}),
+      ...(effortClamped ? { effortClamped: true } : {}),
       slotLabels: [label],
     };
     byKey.set(key, entry);
@@ -557,11 +744,13 @@ export function previewSeatChainResolution(
           label: primaryEntry.resolvedIdentityName || id,
           status: "available",
         };
-      } else if (primaryEntry.status === "matched-existing" && primaryEntry.resolvedIdentityId) {
+      } else if (primaryEntry.status === "matched-existing") {
+        // U1: only explicit user selection changes a matched-existing primary; 'clear' preserves original binding
         primary = {
-          id: primaryEntry.resolvedIdentityId,
-          label: primaryEntry.resolvedIdentityName || primaryEntry.resolvedIdentityId,
-          status: "available",
+          id: primaryEntry.templateIdentityId,
+          label: primaryEntry.templateIdentityId,
+          status: "pending",
+          ...(primaryEntry.hint?.model ? { hintModel: primaryEntry.hint.model } : {}),
         };
       }
     }

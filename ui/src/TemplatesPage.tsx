@@ -589,10 +589,17 @@ export function TemplatesPage({
       meta: t("written.templates.cardMeta", "{n} 个岗位 · 负责人 {lead}", { n: tpl.members.length, lead: leadLabel }),
       badge: originBadgeLabel({ fromMarket: isMarket }),
       status: pendingSetup.hasPending
-        ? {
-            tone: "waiting",
-            label: t("written.templates.statusPending", "待配置 · {n} 席", { n: pendingSetup.pendingCount }),
-          }
+        ? pendingSetup.hasBlocked
+          ? {
+              tone: "waiting",
+              label: t("written.templates.statusPending", "待配置 · {n} 席", { n: pendingSetup.pendingCount }),
+            }
+          : {
+              tone: "info",
+              label: t("written.templates.statusFallbackReady", "替补就绪 · {n} 席", {
+                n: pendingSetup.fallbackReadyCount,
+              }),
+            }
         : undefined,
       summary: tpl.description || tpl.members.map((m) => memberDisplayName(m, catalog.identities)).join(" · "),
       tags: hasUserTags ? undefined : tpl.members.slice(0, 4).map((m) => m.role || memberDisplayName(m, catalog.identities)),
@@ -811,6 +818,9 @@ export function TemplatesPage({
               onDirtyChange={handleEditorDirtyChange}
               onPreviewChange={setCreateDraftPreview}
               onInstantiate={(tpl) => setInstantiateTarget(tpl)}
+              onReloadTemplates={async () => {
+                await Promise.all([loadTemplates(), onRefreshCatalog()]);
+              }}
               onCancelNew={requestCancelCreate}
             />
           ) : (

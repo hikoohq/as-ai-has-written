@@ -779,16 +779,21 @@ export function SecretaryPage({
 
   const renderSecretaryCard = (sec: SecretarySummary): WorkbenchCardProps => {
     const displayName = secretaryDisplayName(sec, standardIdentities);
-    const setup = inspectSecretarySetup(sec, standardIdentities);
-    const tone = setup.pending
+    const setup = inspectSecretarySetup(sec, standardIdentities, adapterCapabilities);
+    const hardBlocked = setup.pending && !setup.hasUsableFallback;
+    const tone = hardBlocked
       ? "waiting"
       : sec.enabled
         ? toneForSecretaryState(sec.state, sec.busy)
-        : "idle";
-    const statusText = setup.pending
+        : setup.hasUsableFallback
+          ? "info"
+          : "idle";
+    const statusText = hardBlocked
       ? t("written.sec.statusPending", "待配置")
       : !sec.enabled
-        ? t("written.sec.statusDisabled", "已停用")
+        ? setup.hasUsableFallback
+          ? t("written.sec.statusFallbackReady", "未启用 · 替补可用")
+          : t("written.sec.statusDisabled", "已停用")
         : labelForSecretaryState(sec.state, sec.busy);
 
     const modeBadge = approvalModeBadge(sec);

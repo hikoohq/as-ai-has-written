@@ -21,6 +21,8 @@ import {
 } from './eval-scenario-distill.js';
 import { orgChartChangeInput, orgChartGenerateInput, OrgChartService } from './org-chart.js';
 import { extractPortableGroupTemplate, GroupTemplates, templateMetadataSchema } from './templates.js';
+import { executeIdentityResolutions, identityResolutionSchema, inspectSeatIdentityChains, preflightIdentityResolutions,
+  readFallbackInventory, resolveSeatChainImport, type MarketIdentitySlot } from './market-identity-match.js';
 import { Members, type SessionSummary } from './members.js';
 import { MemberFallback } from './member-fallback.js';
 import { DeliveryQueue } from './delivery.js';
@@ -46,7 +48,7 @@ import { memberDisplayName, memberRef, resolveMemberIdentityName } from './rules
 import { ListPrefsStore, listPrefsSetInput, listPrefsSetManyInput } from './list-prefs.js';
 import {
   secretaryAttachInputSchema, secretaryConfigureInputSchema, secretaryCreateInputSchema, secretaryDecideInputSchema, secretaryDeleteInputSchema,
-  secretaryDisplayName, secretaryGetInputSchema, secretaryRotateInputSchema, secretarySendInputSchema, secretarySetGroupsInputSchema, secretaryTargetInputSchema,
+  secretaryBinding, secretaryDisplayName, secretaryGetInputSchema, secretaryRotateInputSchema, secretarySendInputSchema, secretarySetGroupsInputSchema, secretaryTargetInputSchema,
 } from './secretary-store.js';
 
 registerErrorRefs(PLUGIN_ERROR_REGISTRY);
@@ -90,6 +92,17 @@ const groupsUpdateInput = workspaceInput.extend({ group: z.unknown(), orgChart: 
 const labelValues = z.array(z.string());
 const secretarySetUserTagsInput = secretaryTargetInputSchema.extend({ tags: labelValues });
 const templateTarget = z.object({ id: hikooIdSchema });
+const seatReplacementTarget = z.strictObject({ kind: z.enum(['group-template', 'secretary-template']), id: hikooIdSchema });
+const applySeatReplacementsInput = seatReplacementTarget.extend({
+  resolutions: z.record(z.string(), identityResolutionSchema), missingIdentityPolicy: z.enum(['keep', 'clear']).default('keep'),
+});
+
+function replacementSlot(slotKey: string, slotLabel: string, binding: { identity?: string; harness?: string;
+  role?: string; identityHint?: MarketIdentitySlot['hint']; fallbackIdentities?: string[];
+  fallbackIdentityHints?: MarketIdentitySlot['fallbackIdentityHints'] }): MarketIdentitySlot {
+  return { slotKey, slotLabel, role: binding.role, missingIdentityId: binding.identity, harnessId: binding.harness,
+    hint: binding.identityHint, fallbackIdentities: binding.fallbackIdentities, fallbackIdentityHints: binding.fallbackIdentityHints };
+}
 const templateInput = templateMetadataSchema.pick({ description: true }).extend({
   id: hikooIdSchema.optional(), userTags: labelValues.optional(),
 });
@@ -281,7 +294,7 @@ export const createAsAiHasWrittenPlugin = (
   const members: Members = new Members(store, context.host, PLUGIN_ID, liveTurns, quota, payload => kit.events.emit('direct.failed', payload), {
     busy: key => delivery.sending.has(key) || delivery.steering.has(key),
     rotating: (workspaceId, memberId) => delivery.isRotating(workspaceId, memberId),
-    fallbackBeforeStart: (workspaceId, memberId) => delivery.reconcileFallback(workspaceId, memberId, 'start'),
+    fallbackBeforeStart: (workspaceId, memberId, validateColdStart) => fallback.reconcile(workspaceId, memberId, 'start', validateColdStart),
     kick: (workspaceId, memberId) => delivery.kick(workspaceId, memberId),
   }, context.logger, context.dataDir || undefined);
   const relay = new RelayService(members, liveTurns, askUser, context.logger, ({ workspaceId, threadId }, catalogChanged) => {
@@ -449,6 +462,51 @@ export const createAsAiHasWrittenPlugin = (
 
   const saveTemplate = (input: z.infer<typeof templateSaveInput>, onOverwrite?: () => Error) =>
     templates.save({ ...input, group: normalizeGroupSecretary(input.group) }, { onOverwrite });
+
+  const readReplacementTarget = async ({ kind, id }: z.output<typeof seatReplacementTarget>) => {
+    if (kind === 'group-template') {
+      const template = await templates.get(id);
+      return { interactiveOnly: false as const, template, slots: template.members.map(member =>
+        replacementSlot(member.id, member.overrideName ?? member.name, member)) };
+    }
+    const config = (await secretary.configs()).find(row => row.id === id);
+    if (!config) throw notFound('秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
+    return { interactiveOnly: true as const, config, slots: [replacementSlot('secretary', secretaryDisplayName(config), config)] };
+  };
+
+  const applySeatReplacements = (input: z.output<typeof applySeatReplacementsInput>) =>
+    kit.queue.run(input.kind === 'group-template' ? 'templates' : 'secretary-config', async () => {
+      const { id, resolutions, missingIdentityPolicy: policy } = input;
+      const target = await readReplacementTarget(input), { slots, interactiveOnly } = target;
+      const plan = await preflightIdentityResolutions(store.home, context.host, slots, resolutions, interactiveOnly);
+      if (!plan.selected.length && policy === 'keep') return { ok: true, updatedBindings: {} };
+      const inventory = await readFallbackInventory(store.home, context.host, interactiveOnly);
+      const { bindings } = await executeIdentityResolutions(store.home, context.host, plan);
+      const updates = new Map(slots.flatMap(slot => {
+        const explicitBinding = bindings.get(slot.slotKey);
+        if (!explicitBinding && policy === 'keep') return [];
+        const resolved = resolveSeatChainImport({ slot, explicitBinding, inventory, policy, interactiveOnly,
+          confirmed: Object.hasOwn(resolutions, slot.slotKey) });
+        const { binding, identityHint, fallbackIdentities, fallbackIdentityHints } = resolved;
+        const patch = { identity: binding?.identity, harness: binding?.harness, identityHint, fallbackIdentities, fallbackIdentityHints };
+        const current = { identity: slot.missingIdentityId, harness: slot.harnessId, identityHint: slot.hint,
+          fallbackIdentities: slot.fallbackIdentities, fallbackIdentityHints: slot.fallbackIdentityHints };
+        return isDeepStrictEqual(current, patch) ? [] : [[slot.slotKey, { patch, binding }] as const];
+      }));
+      if (!updates.size) return { ok: true, updatedBindings: {} };
+      if (target.interactiveOnly) {
+        const { slotKey } = slots[0];
+        const { patch, binding } = updates.get(slotKey)!;
+        const saved = await secretary.configure(id, { ...patch, identity: patch.identity ?? null, harness: patch.harness ?? null,
+          fallbackIdentities: patch.fallbackIdentities ?? [], fallbackIdentityHints: patch.fallbackIdentityHints ?? {},
+          ...(!binding && { enabled: false }) }, { replaceIdentityHint: true });
+        return { ok: true, updatedBindings: { [slotKey]: secretaryBinding(saved.config) ?? null } };
+      }
+      const { template } = target;
+      const members = template.members.map(member => ({ ...member, ...updates.get(member.id)?.patch }));
+      await templates.save({ id, description: template.description, group: { ...template, members } }, { replaceIdentityHints: true });
+      return { ok: true, updatedBindings: Object.fromEntries([...updates].map(([key, { binding }]) => [key, binding ?? null])) };
+    });
   const extractTemplate = async ({ workspaceId, name, ...input }: z.infer<typeof templateExtractInput>, onOverwrite?: () => Error) => {
     const { group } = await store.project(workspaceId);
     const chartResult = await orgChart.get(workspaceId).catch(() => undefined);
@@ -810,6 +868,13 @@ export const createAsAiHasWrittenPlugin = (
       handler: ({ workspaceId, ...selection }) => orgChart.generate(workspaceId, selection),
     }),
     'templates.list': ownUi({ handler: () => templates.list() }),
+    'identities.inspectPendingSeats': ownUi({
+      input: seatReplacementTarget, handler: async input => {
+        const { slots, interactiveOnly } = await readReplacementTarget(input);
+        return inspectSeatIdentityChains(store.home, context.host, slots, interactiveOnly);
+      },
+    }),
+    'identities.applySeatReplacements': ownUi({ input: applySeatReplacementsInput, handler: applySeatReplacements }),
     'templates.save': ownUi({
       input: templateSaveInput, handler: p => saveTemplate(p),
     }, 'templates'),
@@ -818,7 +883,7 @@ export const createAsAiHasWrittenPlugin = (
     }),
     'market.templates.apply': rpcMethod({
       capability: 'groups', access: marketWriteAccess, input: marketTemplateApply,
-      handler: p => templates.marketApply(p),
+      handler: p => kit.queue.run('templates', () => templates.marketApply(p)),
     }),
     'market.templates.delete': rpcMethod({
       capability: 'groups', access: marketWriteAccess, input: marketIdSchema, handler: ({ id }) => deleteTemplate(id),

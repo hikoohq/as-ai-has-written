@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
 import {
   failedPrecondition, invalidArgument, isValidHikooId, isVortexError, notFound, notSupported,
-  type CoreIdentityItem, type GatewayProtocol, type HarnessCapabilities, type HarnessListModelsResult,
+  type CoreIdentityItem, type CoreIdentityRef, type GatewayProtocol, type HarnessCapabilities, type HarnessListModelsResult,
   type HarnessesListModelsResult, type IdentitiesListResult, type PluginHostBridge,
 } from '@hikoo-core/ai-law-contracts';
 import {
@@ -18,13 +18,17 @@ export interface MarketIdentityHint {
   reasoningEffort?: string;
 }
 
+type RouteModelOption = { id: string; label?: string; supportedEfforts?: string[] };
 type HarnessCandidate = {
   key: string; harnessId: string; harnessName: string; targetId: string; model: string; reasoningEffort?: string;
   suggestedIdentityId: string; suggestedName: string;
+  sameModel?: boolean; requestedReasoningEffort?: string; effortClamped?: boolean;
+  supportedEfforts?: string[]; availableModels?: RouteModelOption[];
 };
 export type IdentityReplacementCandidate =
   | { key: string; tier: 1; source: 'existing-identity'; identityId: string; name: string; harnessId: string;
-      targetId?: string; model?: string; reasoningEffort?: string; exactEffortMatch: boolean; gatewayName?: string }
+      targetId?: string; model?: string; reasoningEffort?: string; exactEffortMatch: boolean; gatewayName?: string;
+      sameModel: boolean; sameEngine: boolean; recommendedHarness?: string; recommendedEffort?: string; effortDiffers: boolean }
   | (HarnessCandidate & { tier: 2; source: 'local-harness' })
   | (HarnessCandidate & { tier: 3; source: 'gateway-harness'; gatewayId: string; gatewayName: string;
       gatewayEntryKind: GatewayEntryKind; protocol: GatewayProtocol });
@@ -125,9 +129,9 @@ export function normalizeModelKey(raw?: string) {
 }
 
 type ModelKey = NonNullable<ReturnType<typeof normalizeModelKey>>;
-export function matchNormalizedModel(expected: ModelKey, raw?: string): number {
+export function matchNormalizedModel(expected: ModelKey | null, raw?: string): number {
   const actual = normalizeModelKey(raw);
-  if (!actual) return 0;
+  if (!actual || !expected) return 0;
   if (actual.full === expected.full) return 2;
   return actual.bare && actual.bare === expected.bare ? 1 : 0;
 }
@@ -136,7 +140,7 @@ function compareId(a: string, b: string) {
   return Number(a > b) - Number(a < b);
 }
 
-function bestModel<T extends { id: string }>(models: readonly T[], expected: ModelKey) {
+function bestModel<T extends { id: string }>(models: readonly T[], expected: ModelKey | null) {
   let best: { model: T; score: number } | undefined;
   for (const model of models) {
     const score = matchNormalizedModel(expected, model.id);
@@ -147,9 +151,48 @@ function bestModel<T extends { id: string }>(models: readonly T[], expected: Mod
   return best;
 }
 
+async function readModelList(host: PluginHostBridge, harnessId: string) {
+  const listing = await host.callCapability<HarnessesListModelsResult>('hikoo.core', 'harnesses.listModels', { harnessId })
+    .catch(() => undefined);
+  return listing && Array.isArray(listing.models) && !('degraded' in listing) ? listing : undefined;
+}
+
+const effortRanks = new Map(Object.entries({ off: 0, none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6 }));
+
+export function intersectReasoningEfforts(modelEfforts?: readonly string[], engineEfforts?: readonly string[]) {
+  if (!modelEfforts || !engineEfforts) return modelEfforts?.slice() ?? engineEfforts?.slice();
+  const engineLevels = new Set(engineEfforts.map(level => level.toLowerCase()));
+  return modelEfforts.filter(level => engineLevels.has(level.toLowerCase()));
+}
+
+export function clampReasoningEffort(requested?: string | null, supported?: readonly string[] | null): {
+  value: string | undefined; clamped: boolean; reason?: 'exact' | 'unsupported-empty' | 'clamped-down' | 'clamped-up-lowest';
+} {
+  const effort = requested?.trim();
+  if (!effort) return { value: undefined, clamped: false };
+  if (!supported) return { value: effort, clamped: false };
+  const levels = supported.map(level => level.trim()).filter(Boolean);
+  if (!levels.length) return { value: undefined, clamped: false, reason: 'unsupported-empty' };
+  const normalized = effort.toLowerCase();
+  const exact = levels.find(level => level.toLowerCase() === normalized);
+  if (exact !== undefined) return { value: exact, clamped: false, reason: 'exact' };
+  const requestedRank = effortRanks.get(normalized);
+  if (requestedRank === undefined) return { value: undefined, clamped: false };
+  const known = levels.flatMap(value => {
+    const rank = effortRanks.get(value.toLowerCase());
+    return rank === undefined ? [] : [{ value, rank }];
+  }).sort((a, b) => b.rank - a.rank);
+  const closest = known.find(level => level.rank <= requestedRank);
+  if (closest) return { value: closest.value, clamped: true, reason: 'clamped-down' };
+  const lowestRank = known.at(-1)?.rank;
+  const lowest = known.find(level => level.rank === lowestRank);
+  return lowest ? { value: lowest.value, clamped: true, reason: 'clamped-up-lowest' } : { value: undefined, clamped: false };
+}
+
 type MatchCapabilities = Partial<Pick<HarnessCapabilities, 'modelOverride' | 'dispatchOnly' | 'reasoningEfforts' | 'supportedModelProtocols'>>;
 type MatchAdapter = { targetId: string; capabilities?: MatchCapabilities };
-type MatchHarness = { id: string; name: string; targetId: string; available: boolean; usedBy: readonly { id: string }[] };
+type MatchHarness = { id: string; name: string; targetId: string; available: boolean; granted?: boolean;
+  capabilities?: MatchCapabilities; usedBy: readonly { id: string }[] };
 type MatchHarnesses = { harnesses: MatchHarness[]; adapters?: MatchAdapter[] };
 
 async function readMarketHarnesses(home: string, host: PluginHostBridge) {
@@ -161,7 +204,7 @@ async function readMarketHarnesses(home: string, host: PluginHostBridge) {
 
   const { resources } = await readCatalog(home, ['harness', 'identity']);
   const identities = resources.filter(row => row.kind === 'identity');
-  const harnesses = await Promise.all(resources.filter(row => row.kind === 'harness').map(async harness => ({
+  const harnesses: MatchHarness[] = await Promise.all(resources.filter(row => row.kind === 'harness').map(async harness => ({
     id: harness.id, name: harness.label ?? harness.name, targetId: harness.targetId,
     available: capabilities.has(harness.targetId) && await access(harness.entryPath, constants.X_OK).then(() => true, () => false),
     usedBy: identities.filter(row => row.harness === harness.id),
@@ -172,7 +215,7 @@ async function readMarketHarnesses(home: string, host: PluginHostBridge) {
 type ListedGateway = {
   id: string; document: Document; configConfirmed?: boolean; apiKeyConfigured?: boolean; subscriptionAuthorized?: boolean;
 };
-type GatewayModels = { gateway: Gateway; models: Array<{ id: string; protocols: GatewayProtocol[] }> };
+type GatewayModels = { gateway: Gateway; models: Array<{ id: string; label?: string; protocols: GatewayProtocol[] }> };
 
 function collectExternalModels(gateway: ExternalGateway): GatewayModels['models'] {
   const ids = new Set(gateway.models?.map(({ id }) => id));
@@ -209,7 +252,8 @@ async function readMarketGateways(home: string, host: PluginHostBridge) {
       ? gateway.virtualModels.filter(model => model.exposed !== false).flatMap(model => model.routes)
       : gateway.routes;
     if (!routes.some(route => route.enabled !== false && providers.has(route.gatewayId))) continue;
-    const models = collectGroupModels(gateway, authorizedProviders).filter(model => model.protocols.length > 0);
+    const models = collectGroupModels(gateway, authorizedProviders).filter(model => model.protocols.length > 0)
+      .map(model => ({ ...model, label: model.displayName }));
     gateways.set(gateway.id, { gateway, models });
   }
   return gateways;
@@ -239,85 +283,111 @@ async function useAvailableIdentityId<T>(home: string, preferred: string, reserv
   }
 }
 
-function suggestedIdentity(slot: MarketIdentitySlot, harness: MatchHarness, model: string, efforts?: readonly string[]) {
-  const effort = slot.hint?.reasoningEffort;
-  return {
-    harnessId: harness.id, harnessName: harness.name, targetId: harness.targetId, model,
-    ...(effort && efforts?.includes(effort) && { reasoningEffort: effort }),
+function suggestedIdentity<T extends { id: string; label?: string }>(slot: MarketIdentitySlot, harness: MatchHarness,
+  models: readonly T[], expected: ModelKey | null, supported: (model: T) => string[] | undefined) {
+  const ranked = models.map(model => ({ model, score: matchNormalizedModel(expected, model.id) }))
+    .sort((a, b) => b.score - a.score || (a.score ? compareId(a.model.id, b.model.id) : 0));
+  const top = ranked[0];
+  if (!top) return;
+  const availableModels = ranked.map(({ model }) => {
+    const supportedEfforts = supported(model);
+    return { id: model.id, ...(model.label && { label: model.label }), ...(supportedEfforts && { supportedEfforts }) };
+  });
+  const { supportedEfforts } = availableModels[0];
+  const requestedReasoningEffort = slot.hint?.reasoningEffort;
+  const effort = clampReasoningEffort(requestedReasoningEffort, supportedEfforts);
+  const candidate = {
+    harnessId: harness.id, harnessName: harness.name, targetId: harness.targetId, model: top.model.id, sameModel: top.score > 0,
+    ...(supportedEfforts && { supportedEfforts }), availableModels,
+    ...(requestedReasoningEffort && { requestedReasoningEffort, effortClamped: effort.clamped }),
+    ...(effort.value !== undefined && { reasoningEffort: effort.value }),
     suggestedIdentityId: slotIdentityId(slot, harness.id), suggestedName: slot.hint?.name ?? slot.slotLabel,
   };
+  return { ...top, candidate };
 }
 
-function existingCandidate(item: CoreIdentityItem, hint?: MarketIdentityHint) {
+function existingCandidate(item: CoreIdentityItem, score: number, hint?: MarketIdentityHint) {
   const { id: identityId, name, harnessId, targetId, model, reasoningEffort, gatewayName } = item;
   if (!harnessId) return;
-  const exactEffortMatch = Boolean(hint?.reasoningEffort && hint.reasoningEffort === reasoningEffort);
+  const recommendedHarness = hint?.harness, recommendedEffort = hint?.reasoningEffort;
+  const exactEffortMatch = Boolean(recommendedEffort && recommendedEffort.toLowerCase() === reasoningEffort?.toLowerCase());
   return { key: 'existing:' + identityId, tier: 1, source: 'existing-identity',
-    identityId, name, harnessId, targetId, model, reasoningEffort, exactEffortMatch, gatewayName } as const;
+    identityId, name, harnessId, targetId, model, reasoningEffort, exactEffortMatch, gatewayName, sameModel: score > 0,
+    sameEngine: sameTarget(hint, targetId) === 1, recommendedHarness, recommendedEffort,
+    effortDiffers: Boolean(recommendedEffort && !exactEffortMatch) } as const;
 }
 
 const sameTarget = (hint: MarketIdentityHint | undefined, targetId?: string) => Number(targetId !== undefined && targetId === hint?.harness);
 
-function rankTier1ExistingCandidates(hint: MarketIdentityHint | undefined, expected: ModelKey, identities: readonly CoreIdentityItem[]) {
+function rankTier1ExistingCandidates(hint: MarketIdentityHint | undefined, expected: ModelKey | null, identities: readonly CoreIdentityItem[]) {
   return identities.flatMap(item => {
     const score = matchNormalizedModel(expected, item.model);
-    const candidate = score ? existingCandidate(item, hint) : undefined;
+    const candidate = existingCandidate(item, score, hint);
     return candidate ? [{ item, score, candidate }] : [];
-  }).sort((a, b) => Number(b.candidate.exactEffortMatch) - Number(a.candidate.exactEffortMatch) ||
-    sameTarget(hint, b.candidate.targetId) - sameTarget(hint, a.candidate.targetId) || b.score - a.score || compareId(a.item.id, b.item.id));
+  }).sort((a, b) => Number(b.candidate.sameModel) - Number(a.candidate.sameModel) ||
+    Number(b.candidate.exactEffortMatch) - Number(a.candidate.exactEffortMatch) ||
+    Number(b.candidate.sameEngine) - Number(a.candidate.sameEngine) || b.score - a.score || compareId(a.item.id, b.item.id));
 }
 
-function rankCandidates(slot: MissingSlot, expected: ModelKey, identities: CoreIdentityItem[], harnesses: MatchHarness[],
+function rankCandidates(slot: MissingSlot, expected: ModelKey | null, identities: CoreIdentityItem[], harnesses: MatchHarness[],
   modelLists: Map<string, HarnessListModelsResult>, gateways: Map<string, GatewayModels>, capabilities: Map<string, MatchCapabilities | undefined>,
 ): IdentityReplacementCandidate[] {
   const first = rankTier1ExistingCandidates(slot.hint, expected, identities);
 
   const second = harnesses.flatMap(harness => {
     const listing = modelLists.get(harness.id);
-    if (!listing || first.some(({ item }) => item.harnessId === harness.id && !item.gateway && !item.accountId)) return [];
-    const match = bestModel(listing.models, expected);
-    if (!match) return [];
-    const { model, score } = match;
-    const modelEfforts = model.reasoningEfforts ?? listing.reasoningEfforts;
-    const adapterEfforts = capabilities.get(harness.targetId)?.reasoningEfforts;
-    const efforts = adapterEfforts?.length && modelEfforts
-      ? modelEfforts.filter(effort => adapterEfforts.includes(effort)) : modelEfforts ?? adapterEfforts;
-    return [{ harness, score, candidate: { key: `harness:${harness.id}:${model.id}`, tier: 2, source: 'local-harness',
-      ...suggestedIdentity(slot, harness, model.id, efforts) } as const }];
-  }).sort((a, b) => Number(a.harness.usedBy.length !== 0) - Number(b.harness.usedBy.length !== 0) ||
+    if (!listing) return [];
+    const engineEfforts = (harness.capabilities ?? capabilities.get(harness.targetId))?.reasoningEfforts;
+    const route = suggestedIdentity(slot, harness, listing.models, expected, model =>
+      intersectReasoningEfforts(model.reasoningEfforts ?? listing.reasoningEfforts, engineEfforts));
+    if (!route) return [];
+    return [{ harness, score: route.score, candidate: { key: `harness:${harness.id}:${route.model.id}`, tier: 2, source: 'local-harness', ...route.candidate } as const }];
+  }).sort((a, b) => Number(b.score > 0) - Number(a.score > 0) || Number(a.harness.usedBy.length !== 0) - Number(b.harness.usedBy.length !== 0) ||
     sameTarget(slot.hint, b.harness.targetId) - sameTarget(slot.hint, a.harness.targetId) || b.score - a.score || compareId(a.harness.id, b.harness.id));
 
   const third = [...gateways.values()].flatMap(({ gateway, models }) => {
-    const match = bestModel(models, expected);
-    if (!match) return [];
-    const { id: gatewayId, name: gatewayName } = gateway, { model } = match;
+    const { id: gatewayId, name: gatewayName } = gateway;
     const gatewayEntryKind = gateway.entryKind ?? 'provider';
     const ingressProtocols = getGatewayIngressProtocols(gateway);
     return harnesses.flatMap(harness => {
-      const caps = capabilities.get(harness.targetId);
+      const caps = harness.capabilities ?? capabilities.get(harness.targetId);
       const compatible = ingressProtocols.filter(protocol => caps?.supportedModelProtocols?.includes(protocol));
-      const nativeProtocol = compatible.find(protocol => model.protocols.includes(protocol));
+      if (!compatible.length) return [];
+      const listing = modelLists.get(harness.id);
+      const route = suggestedIdentity(slot, harness, models, expected, model => {
+        const listed = listing && bestModel(listing.models, normalizeModelKey(model.id))?.model;
+        return intersectReasoningEfforts(listed?.reasoningEfforts ?? listing?.reasoningEfforts, caps?.reasoningEfforts);
+      });
+      if (!route) return [];
+      const nativeProtocol = compatible.find(protocol => route.model.protocols.includes(protocol));
       const protocol = nativeProtocol ?? compatible[0];
-      if (!protocol || first.some(({ item }) => item.harnessId === harness.id && item.gateway === gatewayId)) return [];
-      return [{ native: !!nativeProtocol, group: gatewayEntryKind === 'group', candidate: {
-        key: `gateway:${gatewayId}:${harness.id}:${model.id}`, tier: 3, source: 'gateway-harness',
-        gatewayId, gatewayName, gatewayEntryKind, protocol, ...suggestedIdentity(slot, harness, model.id, caps?.reasoningEfforts),
+      return [{ score: route.score, native: !!nativeProtocol, group: gatewayEntryKind === 'group', candidate: {
+        key: `gateway:${gatewayId}:${harness.id}:${route.model.id}`, tier: 3, source: 'gateway-harness',
+        gatewayId, gatewayName, gatewayEntryKind, protocol, ...route.candidate,
       } as const }];
     });
-  }).sort((a, b) => Number(b.native) - Number(a.native) || Number(b.group) - Number(a.group) ||
+  }).sort((a, b) => Number(b.score > 0) - Number(a.score > 0) || Number(b.native) - Number(a.native) || Number(b.group) - Number(a.group) ||
     sameTarget(slot.hint, b.candidate.targetId) - sameTarget(slot.hint, a.candidate.targetId) ||
     compareId(a.candidate.gatewayId, b.candidate.gatewayId) || compareId(a.candidate.harnessId, b.candidate.harnessId));
-  return [...first.map(row => row.candidate), ...second.map(row => row.candidate), ...third.map(row => row.candidate)];
+  const candidates = [...first.map(row => row.candidate), ...second.map(row => row.candidate), ...third.map(row => row.candidate)];
+  return [...candidates.filter(row => row.sameModel), ...candidates.filter(row => !row.sameModel)];
 }
 
 function marketTargetUsable(inventory: Awaited<ReturnType<typeof readMarketHarnesses>>, interactiveOnly: boolean) {
   return (targetId?: string) => !interactiveOnly || !targetId || inventory.capabilities.get(targetId)?.dispatchOnly !== true;
 }
 
+const readyHarness = (row: MatchHarness) => row.available && row.granted !== false;
+const supportsModelOverride = (row: MatchHarness, capabilities: Map<string, MatchCapabilities | undefined>) =>
+  (row.capabilities?.modelOverride ?? capabilities.get(row.targetId)?.modelOverride) !== false;
+
 function usableNamedIdentities(identities: CoreIdentityItem[], harnesses: readonly MatchHarness[], usable: (targetId?: string) => boolean) {
-  const targets = new Map(harnesses.map(({ id, targetId }) => [id, targetId]));
-  return identities.filter(row => !row.default && !row.pendingSetup && row.issues.length === 0 &&
-    usable(row.targetId ?? targets.get(row.harnessId ?? '')));
+  const ready = new Map(harnesses.filter(readyHarness).map(({ id, targetId }) => [id, targetId]));
+  return identities.flatMap(row => {
+    const targetId = ready.get(row.harnessId ?? '');
+    return targetId && usable(targetId) && !row.default && !row.pendingSetup && !row.issues.some(issue => issue.severity === 'error')
+      ? [{ ...row, targetId }] : [];
+  });
 }
 
 export type FallbackInventory = {
@@ -334,10 +404,11 @@ export async function readFallbackInventory(home: string, host: PluginHostBridge
     host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list', { includeDefault: false }),
   ]);
   const usable = marketTargetUsable(inventory, interactiveOnly);
-  const localTargets = new Map(resources.flatMap(row => row.kind === 'harness' ? [[row.id, row.targetId] as const] : []));
+  const ready = new Set(inventory.harnesses.filter(row => readyHarness(row) && usable(row.targetId)).map(row => row.id));
+  const unready = new Set(identities.filter(row => row.pendingSetup || row.issues.some(issue => issue.severity === 'error')).map(row => row.id));
   const exact = new Map(resources.flatMap(row => {
-    const target = row.kind === 'identity' && row.harness ? localTargets.get(row.harness) : undefined;
-    return target && usable(target) ? [[row.id, { name: row.name }] as const] : [];
+    return row.kind === 'identity' && row.harness && ready.has(row.harness) && !unready.has(row.id)
+      ? [[row.id, { name: row.name }] as const] : [];
   }));
   return { exact, existing: usableNamedIdentities(identities, inventory.harnesses, usable),
     harnesses: inventory.harnesses.filter(row => usable(row.targetId)), capabilities: inventory.capabilities };
@@ -350,7 +421,7 @@ function auditIdentity(id: string, hint: MarketIdentityHint | undefined, invento
   const exact = inventory?.exact.get(id);
   if (exact) return { ...entry, status: 'exact', resolvedIdentityId: id, resolvedIdentityName: exact.name };
   const model = normalizeModelKey(hint?.model);
-  const match = model && inventory && rankTier1ExistingCandidates(hint, model, inventory.existing)[0]?.item;
+  const match = model && inventory && rankTier1ExistingCandidates(hint, model, inventory.existing).find(row => row.score > 0)?.item;
   if (match) return { ...entry, status: 'matched-existing', resolvedIdentityId: match.id, resolvedIdentityName: match.name };
   return { ...entry, status: derivable ? 'derivable' : 'missing' };
 }
@@ -359,7 +430,7 @@ function seatChainEntries(slot: MarketIdentitySlot, inventory?: FallbackInventor
   const entries: SeatChainEntryAudit[] = [];
   if (slot.missingIdentityId) entries.push(auditIdentity(slot.missingIdentityId, slot.hint, inventory, 0, derivable));
   else if (slot.harnessId) {
-    const harness = inventory?.harnesses.find(row => row.id === slot.harnessId && row.available);
+    const harness = inventory?.harnesses.find(row => row.id === slot.harnessId && readyHarness(row));
     entries.push({ position: 0, role: 'primary', templateIdentityId: slot.harnessId,
       status: harness ? 'exact' : 'missing', ...(harness && { resolvedIdentityName: harness.name }) });
   }
@@ -368,17 +439,22 @@ function seatChainEntries(slot: MarketIdentitySlot, inventory?: FallbackInventor
   return entries;
 }
 
+function chainHasMissing(entries: readonly SeatChainEntryAudit[]) {
+  return entries.some(entry => entry.status === 'missing' || entry.status === 'derivable');
+}
+
 export async function inspectSeatIdentityChains(home: string, host: PluginHostBridge, slots: readonly MarketIdentitySlot[], interactiveOnly: boolean) {
   const inventory = slots.length ? await readFallbackInventory(home, host, interactiveOnly) : undefined;
-  const missing = slots.flatMap(slot => slot.missingIdentityId && !inventory?.exact.has(slot.missingIdentityId)
-    ? [{ ...slot, missingIdentityId: slot.missingIdentityId }] : []);
+  const missing = slots.filter(slot => slot.missingIdentityId ? !inventory?.exact.has(slot.missingIdentityId)
+    : !inventory?.harnesses.some(row => row.id === slot.harnessId && readyHarness(row)))
+    .map(slot => ({ ...slot, missingIdentityId: slot.missingIdentityId ?? slot.harnessId ?? slot.slotKey }));
   const missingIdentitySlots = await scanMissingIdentitySlots(home, host, missing, interactiveOnly, inventory, referencedIdentityIds(slots));
-  const derivable = new Set(missingIdentitySlots.filter(slot => slot.candidates.some(candidate => candidate.tier > 1)).map(slot => slot.slotKey));
+  const derivable = new Set(missingIdentitySlots.filter(slot => slot.candidates.some(candidate => candidate.tier > 1 && candidate.sameModel)).map(slot => slot.slotKey));
   const seatChains = slots.flatMap(slot => {
     const { slotKey, slotLabel, role } = slot;
     const entries = seatChainEntries(slot, inventory, derivable.has(slotKey));
     return entries.length ? [{ slotKey, slotLabel, ...(role && { role }), entries,
-      hasMissing: entries.some(entry => entry.status === 'missing' || entry.status === 'derivable') }] : [];
+      hasMissing: chainHasMissing(entries) }] : [];
   });
   return { seatChains, missingIdentitySlots };
 }
@@ -392,25 +468,24 @@ export async function scanMissingIdentitySlots(
   home: string, host: PluginHostBridge, slots: readonly MissingSlot[], interactiveOnly: boolean, inventory?: FallbackInventory,
   reservedIds = referencedIdentityIds(slots),
 ): Promise<MissingIdentitySlot[]> {
-  if (!slots.some(slot => normalizeModelKey(slot.hint?.model))) return slots.map(slot => ({ ...slot, candidates: [] }));
+  if (!slots.length) return [];
   const [local, gateways] = await Promise.all([
     inventory ?? readFallbackInventory(home, host, interactiveOnly),
     readMarketGateways(home, host),
   ]);
   const { capabilities, existing } = local;
   const byId = new Map(local.harnesses.map(row => [row.id, row]));
-  const harnesses = [...byId.values()].filter(row => row.available);
+  const harnesses = [...byId.values()].filter(row => readyHarness(row) && supportsModelOverride(row, capabilities));
   const modelLists = new Map<string, HarnessListModelsResult>();
-  await Promise.all(harnesses.filter(row => capabilities.get(row.targetId)?.modelOverride !== false).map(async ({ id }) => {
-    const models = await host.callCapability<HarnessesListModelsResult>('hikoo.core', 'harnesses.listModels', { harnessId: id })
-      .catch(() => undefined);
-    if (models && Array.isArray(models.models) && !('degraded' in models)) modelLists.set(id, models);
+  await Promise.all(harnesses.map(async ({ id }) => {
+    const models = await readModelList(host, id);
+    if (models) modelLists.set(id, models);
   }));
 
   const availableIds = new Map<string, Promise<string>>();
   return Promise.all(slots.map(async slot => {
     const model = normalizeModelKey(slot.hint?.model);
-    const ranked = model ? rankCandidates(slot, model, existing, harnesses, modelLists, gateways, capabilities) : [];
+    const ranked = rankCandidates(slot, model, existing, harnesses, modelLists, gateways, capabilities);
     const candidates = await Promise.all(ranked.map(async candidate => {
       if (candidate.tier === 1) return candidate;
       const preferred = candidate.suggestedIdentityId;
@@ -422,36 +497,37 @@ export async function scanMissingIdentitySlots(
   }));
 }
 
-type Binding = { identity: string } | { harness: string };
+type Binding = CoreIdentityRef;
 
-export function resolveSeatChainImport({ slot, explicitBinding, inventory, policy, interactiveOnly }: {
-  slot: MarketIdentitySlot; explicitBinding?: Binding; inventory?: FallbackInventory; policy: MissingIdentityPolicy; interactiveOnly: boolean;
-}): { binding?: Binding; fallbackIdentities?: string[]; fallbackIdentityHints?: Record<string, MarketIdentityHint>; primaryMissing: boolean } {
+export function resolveSeatChainImport({ slot, explicitBinding, inventory, policy, confirmed, interactiveOnly }: {
+  slot: MarketIdentitySlot; explicitBinding?: Binding; inventory?: FallbackInventory; policy: MissingIdentityPolicy;
+  confirmed: boolean; interactiveOnly: boolean;
+}): { binding?: Binding; identityHint?: MarketIdentityHint; fallbackIdentities?: string[];
+  fallbackIdentityHints?: Record<string, MarketIdentityHint>; primaryMissing: boolean } {
   const entries = seatChainEntries(slot, inventory);
   const primary = entries.find(entry => entry.role === 'primary');
-  const usablePrimary = primary?.status === 'exact' || (policy === 'clear' && primary?.status === 'matched-existing');
-  let binding = explicitBinding ?? (usablePrimary
-    ? slot.harnessId ? { harness: slot.harnessId } : { identity: primary.resolvedIdentityId! }
-    : undefined);
+  const clear = policy === 'clear' && (confirmed || !primary || chainHasMissing(entries));
   const original = slot.missingIdentityId ? { identity: slot.missingIdentityId } : slot.harnessId ? { harness: slot.harnessId } : undefined;
-  let primaryMissing = !binding;
-  if (policy === 'keep') binding ??= original;
+  const retainPrimary = !clear || primary?.status === 'exact' || primary?.status === 'matched-existing';
+  let binding = explicitBinding ?? (retainPrimary ? original : undefined);
+  let primaryMissing = !explicitBinding && primary?.status !== 'exact';
+  let identityHint = slot.hint;
   const fallbacks = new Map<string, MarketIdentityHint | undefined>();
   const occupied = (id: string) => (binding && 'identity' in binding && binding.identity === id) || fallbacks.has(id);
   for (const entry of entries.filter(row => row.role === 'fallback')) {
-    let id = entry.resolvedIdentityId;
-    if (policy === 'keep' && (!id || occupied(id))) id = entry.templateIdentityId;
+    const id = clear ? entry.resolvedIdentityId : entry.templateIdentityId;
     if (!id || occupied(id)) continue;
-    if (!binding && policy === 'clear') {
+    if (!binding && clear) {
       binding = { identity: id };
       primaryMissing = false;
+      identityHint = entry.hint;
     } else fallbacks.set(id, entry.hint);
     if (fallbacks.size === 8) break;
   }
   if (!interactiveOnly) binding ??= original;
   const fallbackIdentities = [...fallbacks.keys()];
   const fallbackIdentityHints = parseFallbackIdentityHints(Object.fromEntries(fallbacks), fallbackIdentities);
-  return { binding, primaryMissing, ...(fallbackIdentities.length && { fallbackIdentities }),
+  return { binding, identityHint, primaryMissing, ...(fallbackIdentities.length && { fallbackIdentities }),
     ...(fallbackIdentityHints && { fallbackIdentityHints }) };
 }
 
@@ -471,25 +547,37 @@ export async function preflightIdentityResolutions(home: string, host: PluginHos
   if (!selected.length) return plan;
 
   const hasGateway = selected.some(({ resolution }) => resolution.mode === 'derive-gateway');
-  const [{ resources }, inventory, gateways] = await Promise.all([
+  const reuse = selected.some(({ resolution }) => resolution.mode === 'existing');
+  const [{ resources }, inventory, gateways, existing] = await Promise.all([
     readCatalog(home, hasGateway ? ['identity', 'harness', 'gateway'] : ['identity', 'harness']),
-    interactiveOnly || hasGateway ? readMarketHarnesses(home, host) : undefined,
+    readMarketHarnesses(home, host),
     hasGateway ? readMarketGateways(home, host) : undefined,
+    reuse ? host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list', { includeDefault: false }) : undefined,
   ]);
-  for (const { slot, resolution } of selected) {
+  const listings = new Map<string, Promise<HarnessListModelsResult | undefined>>();
+  for (const choice of selected) {
+    const { slot, resolution } = choice;
     let harnessId: string;
     if (resolution.mode === 'existing') {
       const identity = resources.find(row => row.kind === 'identity' && row.id === resolution.identityId);
       if (identity?.kind !== 'identity') throw notFound('Replacement identity not found.', { slotKey: slot.slotKey });
-      if (!interactiveOnly) continue;
-      if (!identity.harness) throw failedPrecondition('请先为该身份配置引擎。', { code: 'HARNESS_UNCONFIGURED', slotKey: slot.slotKey });
+      const status = existing?.identities.find(row => row.id === identity.id);
+      if (!identity.harness || status?.pendingSetup || status?.issues.some(issue => issue.severity === 'error'))
+        throw failedPrecondition('请先为该身份配置可用引擎。', { code: 'HARNESS_UNCONFIGURED', slotKey: slot.slotKey });
       harnessId = identity.harness;
     } else harnessId = resolution.harnessId;
     const harness = resources.find(row => row.kind === 'harness' && row.id === harnessId);
     if (harness?.kind !== 'harness') throw notFound('Replacement Harness not found.', { slotKey: slot.slotKey, harnessId });
-    const caps = inventory?.capabilities.get(harness.targetId);
+    const engine = inventory.harnesses.find(row => row.id === harnessId);
+    const caps = engine?.capabilities ?? inventory.capabilities.get(harness.targetId);
     if (interactiveOnly && caps?.dispatchOnly === true)
       throw notSupported('此 Harness 仅支持群聊派发，请选择可等待回复的身份。', { code: 'DISPATCH_ONLY_UNSUPPORTED', targetId: harness.targetId });
+    if (!engine || !readyHarness(engine))
+      throw failedPrecondition('所选引擎当前不可用。', { code: 'HARNESS_UNCONFIGURED', slotKey: slot.slotKey, harnessId });
+    const isDerivation = resolution.mode === 'derive-harness' || resolution.mode === 'derive-gateway';
+    if (isDerivation && !supportsModelOverride(engine, inventory.capabilities)) {
+      throw notSupported('所选引擎不支持指定模型。', { slotKey: slot.slotKey, harnessId });
+    }
     if (resolution.mode === 'derive-gateway') {
       const gateway = resources.find(row => row.kind === 'gateway' && row.id === resolution.gatewayId);
       if (gateway?.kind !== 'gateway') throw notFound('Replacement gateway not found.', { gatewayId: resolution.gatewayId });
@@ -500,6 +588,16 @@ export async function preflightIdentityResolutions(home: string, host: PluginHos
         && (Boolean(entry.gateway.virtualModels?.length) || entry.models.length > 0);
       if (!entry || (requiresListedModel && !entry.models.some(model => model.id === resolution.model)))
         throw failedPrecondition('Replacement gateway is not authorized.', { code: 'GATEWAY_AUTH_REQUIRED', gatewayId: gateway.id });
+    }
+    if (isDerivation && resolution.reasoningEffort !== undefined) {
+      const read = listings.get(harnessId) ?? readModelList(host, harnessId);
+      listings.set(harnessId, read);
+      const listing = await read;
+      const model = listing && bestModel(listing.models, normalizeModelKey(resolution.model))?.model;
+      const supported = intersectReasoningEfforts(model?.reasoningEfforts ?? listing?.reasoningEfforts, caps?.reasoningEfforts);
+      const { value } = clampReasoningEffort(resolution.reasoningEffort, supported);
+      const engineSpelling = value && caps?.reasoningEfforts?.find(level => level.toLowerCase() === value.toLowerCase());
+      choice.resolution = { ...resolution, reasoningEffort: engineSpelling ?? value };
     }
   }
   return plan;

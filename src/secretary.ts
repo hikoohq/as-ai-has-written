@@ -16,6 +16,7 @@ import type { UnboundChannelAccount } from './channel-bridge.js';
 import { SECRETARY_TOOLS, type GroupToolInput } from './contract.js';
 import type { DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
+import { resolveChainUsability } from './fallback.js';
 import { stripSessionSpeed, type SessionSummary } from './members.js';
 import { parseFallbackIdentityHints } from './market-identity-match.js';
 import { deliveries, displayLine, idleWatchNotice, memberDisplayName, memberRef, pendingBatch, resolveMemberIdentityName, SECRETARY_MENTION_PREFIX, type GroupReplyVia, type Message } from './rules.js';
@@ -88,9 +89,9 @@ function profileLabels(config: SecretaryConfig, tags: UserTagsStoreFile) {
   };
 }
 
-function secretaryPendingSetup(config: SecretaryConfig, catalog: Catalog) {
-  const ref = config.identity ? { identity: config.identity } : config.harness ? { harness: config.harness } : undefined;
-  return !ref || !resolveIdentity(catalog.resources, ref, {}, true).harness;
+function secretaryPendingSetup(config: SecretaryConfig, catalog: Catalog, context?: Awaited<ReturnType<SecretaryFallback['context']>>) {
+  const targets = context?.targets ?? new Set(catalog.resources.flatMap(row => row.kind === 'harness' ? [row.targetId] : []));
+  return !resolveChainUsability(config, catalog, targets, context?.unavailable ?? new Set()).anyAvailable;
 }
 
 export class Secretary {
@@ -194,7 +195,8 @@ export class Secretary {
   }
 
   private fallbackContext(configs: SecretaryConfig[], catalog?: Catalog, adapters?: AdapterList) {
-    return configs.some(hasSecretaryFallback) ? this.fallback?.context(catalog, adapters).catch(() => undefined) : undefined;
+    return configs.some(config => config.identity || config.harness || config.fallbackIdentities?.length)
+      ? this.fallback?.context(catalog, adapters).catch(() => undefined) : undefined;
   }
 
   async list(groups?: GroupBinding[]) {
@@ -213,7 +215,8 @@ export class Secretary {
   }
 
   private async summary(config: SecretaryConfig, isChief: boolean, groupCount: number, channelCount: number, tags: UserTagsStoreFile,
-    catalog: Catalog, fallback: Awaited<ReturnType<Secretary['fallbackContext']>>, adoptedSecretaries: ReadonlySet<string>): Promise<SecretarySummary> {
+    catalog: Catalog, fallback: Awaited<ReturnType<Secretary['fallbackContext']>>, adoptedSecretaries: ReadonlySet<string>,
+  ): Promise<SecretarySummary & { fallbackIdentities?: string[] }> {
     const slot = this.slot(config.id);
     const { info: session } = slot.sessionInfoSnapshot();
     slot.scheduleStatusRefresh();
@@ -231,7 +234,7 @@ export class Secretary {
     const fallbackStatus = fallback && await this.fallback?.status(config, slot, fallback);
     return {
       id: config.id, isChief, enabled: config.enabled, configured: Boolean(config.identity || config.harness),
-      pendingSetup: secretaryPendingSetup(config, catalog),
+      pendingSetup: secretaryPendingSetup(config, catalog, fallback),
       identity: config.identity, harness: config.harness,
       identityHint: config.identityHint, recommendedGovernance: config.recommendedGovernance,
       name: secretaryDisplayName(config, resolveMemberIdentityName(config, catalog.resources)),
@@ -252,6 +255,7 @@ export class Secretary {
       ...(quota && { quota }),
       ...(quotaBuckets && { quotaBuckets }),
       ...(config.fallbackOrigin && { fallbackOrigin: config.fallbackOrigin }),
+      ...(config.fallbackIdentities?.length && { fallbackIdentities: config.fallbackIdentities }),
       ...(fallbackStatus && { fallbackStatus }),
     };
   }
@@ -282,7 +286,7 @@ export class Secretary {
     const fallbackStatus = fallback && await this.fallback?.status(config, slot, fallback);
     return { config: { ...config, dispatchOnly: resolveSecretaryDispatchOnly(config),
       patrolIntervalMinutes: config.patrolIntervalMinutes ?? 0, approvalMode, autonomousGroupControl, permissions },
-      isChief, approvalMode, autonomousGroupControl, permissions, pendingSetup: secretaryPendingSetup(config, catalog),
+      isChief, approvalMode, autonomousGroupControl, permissions, pendingSetup: secretaryPendingSetup(config, catalog, fallback),
       session, soul, memory, chat, hasMore, oldestSeq: chat[0]?.seq ?? null, approvals, pendingApprovals: pendingApprovalCount(approvals),
       ...(nativeCommands && { nativeCommands }), ...(tuiHistory && { tuiHistory }),
       managedGroupIds, coManagedGroupIds, fromMarket: Boolean(config[MARKET_MARKER] || adopted.secretary.has(id)), ...profileLabels(config, tags), nodeId: 'local' as const,
@@ -418,7 +422,7 @@ export class Secretary {
     return this.store.host.callCapability<string[]>('hikoo.core', 'tags.set', { kind: 'secretary', id, tags });
   }
 
-  private async applySettings(old: SecretaryConfig, settings: SecretarySettings): Promise<SecretaryConfig> {
+  private async applySettings(old: SecretaryConfig, settings: SecretarySettings, replaceIdentityHint = false) {
     const approvalMode = settings.approvalMode ?? resolveApprovalMode(settings.autonomousGroupControl === undefined ? old : settings);
     const identityTouched = settings.identity !== undefined || settings.harness !== undefined;
     const config: SecretaryConfig = {
@@ -426,7 +430,7 @@ export class Secretary {
       enabled: settings.enabled ?? old.enabled,
       identity: identityTouched ? settings.identity || undefined : old.identity,
       harness: identityTouched ? settings.harness || undefined : old.harness,
-      identityHint: settings.identityHint ?? old.identityHint,
+      identityHint: replaceIdentityHint ? settings.identityHint : settings.identityHint ?? old.identityHint,
       recommendedGovernance: settings.recommendedGovernance ?? old.recommendedGovernance,
       name: settings.name === undefined ? old.name : settings.name.trim() || undefined,
       avatar: settings.avatar === undefined ? old.avatar : settings.avatar || undefined,
@@ -450,33 +454,42 @@ export class Secretary {
     const configured = config.identity || config.harness;
     if (config.enabled && !configured) throw invalidArgument('启用秘书前请先选择身份。');
     const enabling = !old.enabled && config.enabled;
-    if (configured && (identityTouched || settings.enabled === true)) await this.validateConfiguredBinding(config);
     const identityChanged = config.identity !== old.identity || config.harness !== old.harness;
     if (identityChanged) {
       delete config.fallbackOrigin;
       delete config.fallbackRun;
     }
     if (!config.fallbackIdentities?.length) delete config.fallbackIdentities;
-    if (identityChanged || enabling || settings.fallbackIdentities !== undefined) await this.validateFallback(config);
-    return config;
+    if (identityChanged || enabling || settings.fallbackIdentities !== undefined) await this.validateFallback(config, old.fallbackIdentities);
+    const fallbackNotice = configured && (identityTouched || settings.enabled === true) ? await this.validateConfiguredBinding(config) : undefined;
+    return { config, fallbackNotice };
   }
 
-  private async validateFallback(config: SecretaryConfig) {
+  private async validateFallback(config: SecretaryConfig, previous: readonly string[] = []) {
     if (!config.fallbackIdentities?.length) return;
     const primary = secretaryPrimaryIdentity(config);
     if (primary && config.fallbackIdentities.includes(primary)) {
       throw invalidArgument('备选身份不能包含秘书的原身份。', { code: 'FALLBACK_SELF_IDENTITY', secretaryId: config.id, identity: primary });
     }
+    const newIdentities = new Set(config.fallbackIdentities.filter(identity => !previous.includes(identity)));
+    if (!newIdentities.size) return;
     const catalog = await readCatalog(this.store.home, ['identity', 'harness']);
     const targets = new Map(catalog.resources.flatMap(row => row.kind === 'harness' ? [[row.id, row.targetId] as const] : []));
-    const ids = new Set(config.fallbackIdentities);
-    const known = catalog.resources.flatMap(row => row.kind === 'identity' && row.harness && ids.has(row.id) ? [targets.get(row.harness)] : []);
+    const known = catalog.resources.flatMap(row => row.kind === 'identity' && row.harness && newIdentities.has(row.id) ? [targets.get(row.harness)] : []);
     if (!known.length) return;
     const members = this.chat.delivery.members, adapters = await members.adapters();
     for (const targetId of known) await members.requireInteractiveHarness(targetId, adapters);
   }
 
   private async validateConfiguredBinding(config: SecretaryConfig) {
+    if (config.enabled && this.fallback) {
+      const replacement = await this.fallback.prepareSetupBinding(config);
+      if (replacement) {
+        Object.assign(config, { identity: replacement.ref.identity, harness: undefined, nativeSessionId: undefined,
+          fallbackOrigin: replacement.origin, fallbackRun: replacement.run });
+        return replacement.notice;
+      }
+    }
     try { await this.requireInteractiveBinding(config); }
     catch (error) {
       if (config.enabled || !isVortexError(error) ||
@@ -486,6 +499,11 @@ export class Secretary {
 
   async requireInteractiveBinding(config: Pick<SecretaryConfig, 'identity' | 'harness'>) {
     return this.chat.delivery.members.requireInteractiveResource(await readSecretaryIdentity(this.store.home, config));
+  }
+
+  private async appendSetupNotice(slot: SecretarySlot, notice?: string) {
+    if (notice) await slot.append({ role: 'system', text: notice }).catch(error =>
+      this.logger.warn('Could not append secretary fallback notice.', { message: String(error) }));
   }
 
   private async saveLabels(config: SecretaryConfig, { tags, userTags = tags }: SecretarySettings) {
@@ -500,7 +518,7 @@ export class Secretary {
       const { items, chiefSecretaryId } = await this.registry.readRegistry();
       const secretaryId = id ?? 'secretary-' + randomUUID();
       if (items.some(item => item.id === secretaryId)) throw alreadyExists('秘书 ID 已存在。');
-      const config = await this.applySettings({ id: secretaryId, enabled: false }, settings);
+      const { config, fallbackNotice } = await this.applySettings({ id: secretaryId, enabled: false }, settings);
       const saveBindings = groupBindings && await this.prepareBindings(secretaryId, groupBindings);
       const { item } = this.slot(secretaryId);
       if (fromMarket) {
@@ -524,6 +542,7 @@ export class Secretary {
           .catch(cleanupError => this.logger.warn('Failed to clear private tags after secretary creation.', { secretaryId, error: String(cleanupError) }));
         throw error;
       }
+      await this.appendSetupNotice(this.slot(secretaryId), fallbackNotice);
       const bindings = await saveBindings?.();
       this.schedulePatrol(config);
       return { config, revision, ...(userTags !== undefined && { userTags }), ...(bindings && { groupBindings: bindings }) };
@@ -599,11 +618,11 @@ export class Secretary {
       };
       if (identityChanged) {
         if (next.enabled && !next.identity) throw invalidArgument('启用秘书前请先选择身份。');
-        if (next.identity) await this.validateConfiguredBinding(next);
         delete next.fallbackOrigin;
         delete next.fallbackRun;
       }
-      await this.validateFallback(next);
+      await this.validateFallback(next, current.fallbackIdentities);
+      const fallbackNotice = identityChanged && next.identity ? await this.validateConfiguredBinding(next) : undefined;
       const soulChanged = soul !== previousSoul;
       const invalidate = identityChanged || soulChanged || resolveSecretaryDispatchOnly(current) !== resolveSecretaryDispatchOnly(next);
       if (invalidate) {
@@ -622,6 +641,7 @@ export class Secretary {
       const cleanup = async (action: () => void | Promise<void>) => {
         try { await action(); } catch { cleanupFailed = true; }
       };
+      await this.appendSetupNotice(slot, fallbackNotice);
       if (identityChanged) await cleanup(() => slot.item.clearRecovery());
       await cleanup(() => slot.syncFallbackPause(next));
       if (invalidate && (current.enabled || current.sessionId))
@@ -638,13 +658,13 @@ export class Secretary {
     return { revision: result.revision, ...(result.cleanupFailed ? { warning: 'SECRETARY_SESSION_CLEANUP_FAILED' } : {}) };
   }
 
-  async configure(id: string, settings: SecretarySettings, options?: StopOptions & { actor?: 'ui' | 'secretary' | 'chief' }) {
+  async configure(id: string, settings: SecretarySettings, options?: StopOptions & { actor?: 'ui' | 'secretary' | 'chief'; replaceIdentityHint?: boolean }) {
     if (options?.actor === 'secretary' && Object.entries(settings).some(([key, value]) =>
       value !== undefined && !Object.hasOwn(secretarySelfSettingsSchema.shape, key))) throw secretaryMetaLocked();
     const deferStop = options?.deferStop;
     const { slot, config, stopped, reconcileFallback, ...saved } = await this.store.queue.run(async () => {
       const old = await this.registry.requireConfig(id);
-      const slot = this.slot(id), config = await this.applySettings(old, settings);
+      const slot = this.slot(id), { config, fallbackNotice } = await this.applySettings(old, settings, options?.replaceIdentityHint);
       const saveBindings = settings.groupBindings && await this.prepareBindings(id, settings.groupBindings);
       const disabled = old.enabled && !config.enabled;
       const groupOperationsDisabled = resolveSecretaryPermissions(old).groupOperations && !resolveSecretaryPermissions(config).groupOperations;
@@ -660,6 +680,7 @@ export class Secretary {
       if (settings.memory !== undefined) await slot.item.writeMarkdown('MEMORY.md', settings.memory);
       if (soulChanged) await slot.item.writeMarkdown('SOUL.md', settings.soul!);
       await this.registry.saveConfig(config);
+      await this.appendSetupNotice(slot, fallbackNotice);
       const bindings = await saveBindings?.();
       slot.syncFallbackPause(config);
       this.schedulePatrol(config);

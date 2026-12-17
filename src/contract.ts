@@ -118,6 +118,7 @@ const memberFields = {
 };
 export const teamPlanMemberSchema = z.strictObject({
   ...memberFields, identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional(), start: z.boolean().optional(),
+  fallbackIdentities: fallbackIdentitiesSchema.optional(),
   worktrees: z.array(z.strictObject({
     repoId: hikooIdSchema, branch: nonEmptyStringSchema, from: nonEmptyStringSchema.optional(),
   })).optional(),
@@ -310,9 +311,10 @@ const groupTools = {
     'Read your own session history, optionally by record. Group leads must specify a member or record in this group.', { readOnlyHint: true }),
   search_member_context: mcpTool(searchContextSchema,
     'Search your own session history. Group leads can search across this group.', { readOnlyHint: true }),
-  add_member: mcpTool(teamPlanMemberSchema, 'Lead only: add a member from a saved or default identity, optionally creating Git branches and worktrees under that member and starting the session. The workspace root is the default cwd, with or without worktrees.'),
+  add_member: mcpTool(teamPlanMemberSchema,
+    'Lead only: add a member from a saved or default identity, optionally creating Git branches and worktrees under that member and starting the session. The workspace root is the default cwd, with or without worktrees. Optional fallbackIdentities lists up to 8 distinct saved identity IDs in preference order.'),
   propose_team_plan: mcpTool(z.strictObject({ members: z.array(teamPlanMemberSchema).min(1).max(20), reason }),
-    'Lead only: ask the assigned secretary to approve a team plan with identities, optional worktrees and startup preferences.'),
+    'Lead only: ask the assigned secretary to approve a team plan with identities, optional worktrees and startup preferences. Each member may specify up to 8 distinct saved identity IDs in preference order via fallbackIdentities.'),
   configure_group: mcpTool(z.strictObject({
     name: nonEmptyStringSchema.optional(), rules: z.string().optional(), sharedTools: z.array(selectionSchema).optional(),
     lifecycle: z.enum(['active', 'paused', 'completed']).optional(),
@@ -326,8 +328,9 @@ const groupTools = {
   configure_member: mcpTool(z.strictObject({
     memberId: hikooIdSchema, name: nonEmptyStringSchema.optional(), role: z.string().optional(),
     instructions: z.string().nullable().optional(), tools: z.array(selectionSchema).optional(),
+    fallbackIdentities: fallbackIdentitiesSchema.optional(),
     disabled: z.boolean().optional(), remove: z.boolean().optional(),
-  }), 'Lead full control only: update a member in this group. Use null to clear instructions. The Lead cannot disable or remove itself.'),
+  }), 'Lead full control only: update a member in this group. Use null to clear instructions. The Lead cannot disable or remove itself. Set fallbackIdentities to up to 8 distinct saved identity IDs in preference order, or pass [] to clear it.'),
   start_member: mcpTool(memberTarget.extend({ enable: z.boolean().optional() }),
     'Lead only: start or resume an existing group member session. Pass enable: true to re-enable a disabled member before starting.', { idempotentHint: true }),
   stop_member: mcpTool(memberTarget.extend({ disable: z.boolean().optional(), remove: z.boolean().optional() }),

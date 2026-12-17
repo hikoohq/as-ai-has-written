@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, VortexError, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
-import { readCatalog, type Document, type GroupEvent, type GroupMember } from '@hikoo-core/ai-scroll-spec';
+import { readCatalog, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
 import { bindChatImages, groupImageScope } from './attachments.js';
 import { chatSendSchema, memberIdsSchema, parseGroupTool, type GroupToolInput, type IdleWatchLane, type MemberRestartInput, type TeamPlanMemberSpec } from './contract.js';
@@ -21,7 +21,7 @@ import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastH
   mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
   type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
 
-type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled'>>;
+type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities'>>;
 type LeadStart = { leadId: string; messageId: string };
 
 function validateLaneMembers(group: ProjectGroup, lanes: IdleWatchLane[]) {
@@ -532,8 +532,8 @@ export class Chat {
   }
 
   async addMemberInternal(workspaceId: string, input: TeamPlanMemberSpec, authorize: (group: ProjectGroup) => void) {
-    const { id: newId, name, identity, harness, role, cwd, instructions, tools, worktrees = [] } = input;
-    const newMember: GroupMember = { id: newId, name, identity, harness, role, cwd, instructions, tools };
+    const { id: newId, name, identity, harness, role, cwd, instructions, tools, fallbackIdentities, worktrees = [] } = input;
+    const newMember: ProjectGroupMember = { id: newId, name, identity, harness, role, cwd, instructions, tools, fallbackIdentities };
     const createdWorktrees: { repoId: string; branch: string; path: string }[] = [];
     const { group } = await this.store.updateGroup(workspaceId, current => {
       authorize(current);
@@ -606,6 +606,7 @@ export class Chat {
     const stopped = patch.disabled === true && (await this.delivery.stop({ workspaceId, memberId }, { disabledOrRemovedOnly: true })).stopped;
     if (result.idleActivity) await this.idleWatch?.notifyActivity(workspaceId, undefined, result.idleActivityMembers);
     this.onGroupChanged?.(workspaceId);
+    if (patch.fallbackIdentities !== undefined) void this.fallback?.reconcile(workspaceId, memberId);
     return { member: result.group.members.find(m => m.id === memberId)!, stopped };
   }
 

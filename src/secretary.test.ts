@@ -9,7 +9,7 @@ import { internalError, notFound, timeoutError, unavailable, type HarnessNativeC
 import { appendEvent, createWorkspace, readGroup, readResource, workspacePaths, writeGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { ChannelBridge } from './channel-bridge.js';
-import { PLUGIN_ID } from './contract.js';
+import { PLUGIN_ID, type TeamPlanMemberSpec } from './contract.js';
 import { Members } from './members.js';
 import { createAsAiHasWrittenPlugin } from './plugin.js';
 import { OrgChartService, orgChartPath } from './org-chart.js';
@@ -1724,6 +1724,28 @@ test('H-5 discovers setup resources and executes create and team approvals', { t
   assert.deepEqual((await decide(automatic.id, true)).approval.result?.addedMembers, ['helper']);
   await tool('escalate_to_user', { workspaceId: 'free', summary: '仍待确认。。' }); assert.equal(lastPush(), '[需您关注 · 超时空闲提醒] 「Extracted」：仍待确认。请在 Hikoo 中确认处理。');
   assert.equal(f.calls.some(call => call.method === 'branches.create' || call.method === 'worktrees.create'), false);
+});
+
+test('team plan approval preserves fallback identities across reload and rejects primary self-reference', async t => {
+  const secretaryId = 'planner';
+  const f = await fixture(t, { [secretaryId]: {} });
+  await f.bind(secretaryId, 'main');
+  const member = { id: 'helper', name: 'Helper', identity: 'worker', role: '', start: false };
+  const propose = (members: TeamPlanMemberSpec[]) =>
+    f.tool<{ approval: SecretaryApproval }>('lead', 'propose_team_plan', { members }, groupCaller('main'));
+  await assert.rejects(propose([{ ...member, fallbackIdentities: ['worker'] }]),
+    { code: 'INVALID_ARGUMENT', details: { code: 'FALLBACK_SELF_IDENTITY', memberId: 'helper', identity: 'worker' } });
+  assert.deepEqual((await f.state(secretaryId)).approvals, []);
+
+  const { approval } = await propose([{ ...member, fallbackIdentities: ['replacement', 'pending', 'replacement'] }]);
+  const stored = JSON.parse(await readFile(join(f.dir, 'items', secretaryId, 'approvals.json'), 'utf8')) as SecretaryApproval[];
+  const helper = stored.find(row => row.id === approval.id)?.teamPlan?.members.find(row => row.id === member.id);
+  assert.deepEqual(helper?.fallbackIdentities, ['replacement', 'pending']);
+  await f.reload();
+  const { approval: approved } = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id: approval.id });
+  assert.deepEqual(approved.result?.addedMembers, ['helper']);
+  const { group } = await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId: 'main' });
+  assert.deepEqual(group.members.find(row => row.id === 'helper')?.fallbackIdentities, ['replacement', 'pending']);
 });
 
 test('secretary persists async-reply idempotently, forwards to channels, updates metrics, and leaves pending queue untouched', async t => {

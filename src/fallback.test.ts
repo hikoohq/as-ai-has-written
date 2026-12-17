@@ -1,7 +1,8 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
-import { readCatalog, readGroup, writeResource } from '@hikoo-core/ai-scroll-spec';
+import { readCatalog, readGroup, writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
+import { GROUP_TOOLS, type TeamPlanMemberSpec } from './contract.js';
 import { decideFallback, memberFallbackStatus } from './fallback.js';
 import { bucketedTargetsFromAdapters, quotaScopeOf, scopedQuota } from './quota.js';
 import { GroupTemplates, extractPortableGroupTemplate } from './templates.js';
@@ -148,6 +149,70 @@ test('validates seat configuration and restores a portable template from the act
   await edit([]);
   assert.equal((await readGroup(f.root))?.members[1].fallbackOrigin, undefined);
   assert.equal((await readGroup(f.root))?.members[1].fallbackIdentities, undefined);
+});
+
+test('group MCP tools advertise optional fallback identities', () => {
+  for (const name of ['add_member', 'propose_team_plan', 'configure_member']) {
+    const tool = GROUP_TOOLS.find(tool => tool.name === name);
+    assert.ok(tool, name);
+    const members = tool.inputSchema.properties?.members;
+    const schema = name === 'propose_team_plan' && typeof members === 'object' ? members.items : tool.inputSchema;
+    assert.ok(typeof schema === 'object' && !Array.isArray(schema), name);
+    const field = schema.properties?.fallbackIdentities;
+    assert.ok(typeof field === 'object' && field.type === 'array', name);
+    assert.ok(!schema.required?.includes('fallbackIdentities'), name);
+    assert.match(tool.description, /\bfallbackIdentities\b/, name);
+  }
+});
+
+test('add_member saves ordered fallback identities and rejects self-reference before creating worktrees', async t => {
+  const f = await groupFixture(t, null);
+  await f.store.create({ workspace: { ...f.workspace, repos: [{ id: 'repo', path: f.root }] }, group });
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  for (const id of ['primary', 'backup', 'other']) await writeResource(f.home, 'identity', id, { name: id, harness: 'test-cli' });
+  const add = (id: string, input: Partial<TeamPlanMemberSpec>) =>
+    f.chat.tool('add_member', { id, name: id, role: '', start: false, ...input }, f.caller('lead'));
+  await add('saved', { identity: 'primary', fallbackIdentities: ['backup', 'other', 'backup'] });
+  await add('pending', { harness: 'test-cli', fallbackIdentities: ['missing'] });
+  await add('empty', { identity: 'primary', fallbackIdentities: [] });
+
+  const capability = t.mock.method(f.store.host, 'callCapability');
+  await assert.rejects(add('rejected', { identity: 'primary', fallbackIdentities: ['primary'], worktrees: [{ repoId: 'repo', branch: 'rejected' }] }),
+    { code: 'INVALID_ARGUMENT', details: { code: 'FALLBACK_SELF_IDENTITY', memberId: 'rejected', identity: 'primary' } });
+  assert.ok(!capability.mock.calls.some(({ arguments: [name, method] }) => name === 'workspaces' &&
+    (method === 'branches.create' || method === 'worktrees.create')));
+  const { members } = (await readGroup(f.root))!;
+  assert.deepEqual(members.find(member => member.id === 'saved')?.fallbackIdentities, ['backup', 'other']);
+  assert.deepEqual(members.find(member => member.id === 'pending')?.fallbackIdentities, ['missing']);
+  assert.ok(!Object.hasOwn(members.find(member => member.id === 'empty')!, 'fallbackIdentities'));
+  assert.ok(!members.some(member => member.id === 'rejected'));
+});
+
+test('configure_member updates or clears fallback identities and preserves the active binding', async t => {
+  const f = await groupFixture(t);
+  const fallbackOrigin = { identity: 'primary' }, fallbackRun = { tried: ['backup'] };
+  const fallbackIdentityHints = { backup: { name: 'Backup' }, other: { name: 'Other' } };
+  await f.store.updateGroup(f.workspaceId, current => ({ ...current, members: current.members.map(member => member.id === 'worker' ? {
+    ...member, harness: undefined, identity: 'backup', fallbackIdentities: ['backup', 'other'], fallbackIdentityHints, fallbackOrigin, fallbackRun,
+  } : member) }), undefined, { fallbackTransitionMemberId: 'worker' });
+  const configure = (patch: Document) => f.chat.tool('configure_member', { memberId: 'worker', ...patch }, f.caller('lead'));
+  const worker = async () => (await readGroup(f.root))!.members.find(member => member.id === 'worker')!;
+
+  await configure({ role: 'Review' });
+  assert.deepEqual((await worker()).fallbackIdentities, ['backup', 'other']);
+  await configure({ fallbackIdentities: ['backup', 'reserve', 'backup'] });
+  await assert.rejects(configure({ fallbackIdentities: ['primary'] }),
+    { code: 'INVALID_ARGUMENT', details: { code: 'FALLBACK_SELF_IDENTITY', memberId: 'worker', identity: 'primary' } });
+  const updated = await worker();
+  assert.deepEqual(updated.fallbackIdentities, ['backup', 'reserve']);
+  assert.deepEqual(updated.fallbackIdentityHints, { backup: fallbackIdentityHints.backup });
+  assert.deepEqual([updated.identity, updated.fallbackOrigin, updated.fallbackRun], ['backup', fallbackOrigin, fallbackRun]);
+
+  await configure({ fallbackIdentities: [] });
+  const cleared = await worker();
+  assert.deepEqual([cleared.identity, cleared.fallbackOrigin, cleared.fallbackRun], ['backup', fallbackOrigin, fallbackRun]);
+  assert.equal(cleared.fallbackIdentities, undefined);
+  assert.equal(cleared.fallbackIdentityHints, undefined);
 });
 
 test('a saved pending group backup is skipped until the same identity is installed', async t => {

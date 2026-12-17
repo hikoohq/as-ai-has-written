@@ -1,4 +1,4 @@
-import { classifyQuotaState, failedPrecondition, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { classifyQuotaState, failedPrecondition, projectQuotaForBuckets, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { resolveIdentity, type Catalog, type Selection } from '@hikoo-core/ai-scroll-spec';
 import { hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { fallbackConfigSchema, type GroupFallbackConfig } from './contract.js';
@@ -136,6 +136,13 @@ export async function secretaryFallbackStatus(config: SecretaryConfig, catalog: 
     bucketedTargets, config.fallbackRun?.tried);
 }
 
+function quotaCoversModel(snapshot: UnifiedQuotaSnapshot, buckets?: readonly string[]) {
+  if (!buckets?.length) return true;
+  if (snapshot.bucket) return buckets.includes(snapshot.bucket);
+  if (snapshot.state === 'unsupported' || (typeof snapshot.remaining === 'number' && snapshot.remaining > 0)) return true;
+  return snapshot.windows?.some(window => !window.bucket || buckets.includes(window.bucket)) === true;
+}
+
 async function bindingFallbackStatus(slot: ChainSlot,
   policy: Partial<GroupFallbackConfig> | undefined, current: { identity?: string; harness?: string }, catalog: Catalog,
   adapterTargets: ReadonlySet<string>, unavailable: ReadonlySet<string>, quota: GatewayQuota,
@@ -163,9 +170,12 @@ async function bindingFallbackStatus(slot: ChainSlot,
   const originQuota = originProjected?.snapshot;
   const originRecovered = Boolean(origin && available(origin) && !originProjected?.poolExhausted && !isBlockingExhaustion(originQuota));
   const originTracksQuota = Boolean(originProjected?.scope || original?.identity?.accountPool);
-  const originAutoRestoreReady = originRecovered && (originQuota
-    ? !originQuota.stale && !originQuota.errorKind && (originQuota.state === 'unsupported' ||
-      (originQuota.state === 'ok' && quotaWarning(originQuota, false) === undefined))
+  const originBucket = originProjected?.scope?.bucket;
+  const originBuckets = originProjected?.buckets ?? (originBucket ? [originBucket] : undefined);
+  const autoQuota = originQuota && projectQuotaForBuckets(originQuota, originBuckets);
+  const originAutoRestoreReady = originRecovered && (autoQuota
+    ? !autoQuota.stale && !autoQuota.errorKind && quotaCoversModel(autoQuota, originBuckets) && (autoQuota.state === 'unsupported' ||
+      (autoQuota.state === 'ok' && quotaWarning(autoQuota, false) === undefined))
     : !originTracksQuota);
   const blockingBucket = scope?.bucket ?? quotaWarning(currentQuota, false)?.bucket;
   const recommendedLabel = decision?.decision === 'fallback'

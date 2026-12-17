@@ -26,7 +26,7 @@ export interface SessionSummary { id: string; targetId: string; nativeSessionId:
 interface AdapterSummary { targetId: string; displayName?: string; kind?: HarnessTargetKind; capabilities?: HarnessCapabilities; loginSharing?: string }
 interface MemberWorktree { repoId: string; branch: string; path: string; relativePath: string }
 type MemberWorktrees = Record<string, MemberWorktree[]>;
-interface StopOptions { disabledOrRemovedOnly?: boolean; removeBy?: string; quotaFallback?: boolean; onStopping?: () => void }
+interface StopOptions { disabledOrRemovedOnly?: boolean; removeBy?: string; quotaFallback?: boolean; onStopping?: () => void; knownSessionsOnly?: boolean }
 export interface MemberRestartOptions {
   source?: 'user' | 'system';
   expectedSessionId?: string;
@@ -588,9 +588,23 @@ export class Members {
     return summaries;
   }
 
-  async stoppableMemberIds(workspaceId: string, group: ProjectGroup, onFailure: (memberId: string, error: unknown) => void) {
+  async stoppableMemberIds(workspaceId: string, group: ProjectGroup, onFailure: (memberId: string, error: unknown) => void,
+    onEnumerationFailure?: (error: unknown) => void) {
     const versions = this.captureVersions();
-    const sessions = await this.listSessions();
+    let sessions: SessionSummary[];
+    try { sessions = await this.listSessions(); }
+    catch (error) {
+      if (!onEnumerationFailure) throw error;
+      onEnumerationFailure(error);
+      const ownedKeys = new Set(this.sessionOwners.values());
+      return group.members.filter(({ id, fallbackRun }) => {
+        const key = this.key(workspaceId, id);
+        if (ownedKeys.has(key) || fallbackRun?.stopped || this.isInTui(workspaceId, id) || this.isStarting(workspaceId, id) ||
+            this.lifecycle.has(key)) return true;
+        onFailure(id, error);
+        return false;
+      }).map(member => member.id);
+    }
     const { root } = await this.store.location(workspaceId);
     const members = await Promise.all(group.members.map(async ({ id, fallbackRun }) => {
       if (fallbackRun?.stopped || this.isInTui(workspaceId, id) || this.isStarting(workspaceId, id) ||
@@ -743,6 +757,11 @@ export class Members {
   private async runAutoRecovery(workspaceId: string, memberId: string, key: string, state: AutoRecovery) {
     if (this.autoRecoveries.get(key) !== state) return;
     state.timer = undefined;
+    if (this.store.isArchiving(workspaceId)) {
+      state.attempts--;
+      this.scheduleAutoRecovery(workspaceId, memberId);
+      return;
+    }
     if (!this.canAutoRecover(workspaceId, memberId, key, state)) {
       this.cancelAutoRecovery(key);
       return;
@@ -1505,7 +1524,10 @@ export class Members {
       ...current,
       members: current.members.map(member => member.id === memberId && member.fallbackRun?.stopped
         ? { ...member, fallbackRun: { ...member.fallbackRun, stopped: undefined } } : member),
-    }), undefined, { fallbackTransitionMemberId: memberId });
+    }), undefined, {
+      fallbackTransitionMemberId: memberId,
+      when: async ({ group }) => group.members.some(member => member.id === memberId && member.fallbackRun?.stopped === true),
+    });
   }
 
   async restart(p: MemberRestartInput, requesterId?: string,
@@ -1624,8 +1646,13 @@ export class Members {
       if (!canStop(group)) return { stopped: false };
       if (guarded) options.onStopping?.();
       await this.tui.onMemberStop(key);
-      const opened = await this.find(workspaceId, memberId);
-      if (opened) await this.closeSession(opened.id);
+      const opened = options.knownSessionsOnly ? this.sessions.get(key) : await this.find(workspaceId, memberId);
+      if (opened && !this.closedSessions.has(opened.id)) await this.closeSession(opened.id);
+      if (options.knownSessionsOnly) {
+        for (const [sessionId, owner] of this.sessionOwners) {
+          if (owner === key && !this.closedSessions.has(sessionId)) await this.closeSession(sessionId);
+        }
+      }
       for (const [sid, mappedKey] of [...this.sessionOwners]) {
         if (mappedKey === key) this.markIntentionalClose(sid);
       }
@@ -1646,7 +1673,8 @@ export class Members {
           requireLeadFullControl(current);
           return { ...current, members: current.members.filter(member => member.id !== memberId) };
         });
-      } else if (!options.quotaFallback && group.members.some(member => member.id === memberId && member.fallbackRun?.stopped)) {
+      } else if (!options.quotaFallback && !this.store.isDeleting(workspaceId) && !this.store.isArchiving(workspaceId)) {
+        // The workspace write queue sees any quota policy committed while this session was stopping.
         await this.clearQuotaStop(workspaceId, memberId);
       }
       this.store.changed(workspaceId);

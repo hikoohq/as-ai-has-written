@@ -10,7 +10,7 @@ import { AskUserCoordinator, askUserInputs } from './ask-user.js';
 import { GROUP_TOOLS, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS,
   setupWorkspaceSchema, workspaceInspectTargetsSchema, type WorkspaceCleanupSummary, type WorkspaceInspectTargetsResult } from './contract.js';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
-import { createStoreQueue, GroupStore, hasGroupSecretary, id, text, type ProjectGroup } from './store.js';
+import { createStoreQueue, GroupStore, hasGroupSecretary, id, text, type InactiveGroupSaved, type ProjectGroup } from './store.js';
 import { getGroupUsage } from './group-usage.js';
 import { HistorianService, historianInputs } from './historian.js';
 import {
@@ -233,7 +233,7 @@ export const createAsAiHasWrittenPlugin = (
   });
   const stopAllWorkspaceMembers = async (workspaceId: string, { excludeMemberId, previous }: {
     excludeMemberId?: string; previous?: ProjectGroup;
-  } = {}): Promise<GroupStopResult> => {
+  } = {}): Promise<GroupStopResult & { enumerationFailure?: { error: unknown } }> => {
     chat.cancelWorkspaceDeferredStarts(workspaceId);
     const { group } = await store.project(workspaceId);
     const roster = previous ? [...new Map([...previous.members, ...group.members].map(member => [member.id, member])).values()] : group.members;
@@ -245,9 +245,13 @@ export const createAsAiHasWrittenPlugin = (
       failed.push({ memberId, memberName: memberNames.get(memberId) ?? memberId, message });
     };
     let pendingStop: string | undefined;
+    let enumerationFailure: { error: unknown } | undefined;
     try {
       await members.cancelWorkspaceAutoRecoveries(workspaceId);
-      const targets = await members.stoppableMemberIds(workspaceId, { ...group, members: roster }, onFailure)
+      const targets = await members.stoppableMemberIds(workspaceId, { ...group, members: roster }, onFailure, error => {
+        enumerationFailure = { error };
+        context.logger.error('Could not enumerate all member sessions for stopping.', { workspaceId, message: String(error) });
+      })
         .finally(() => members.cancelWorkspaceAutoRecoveries(workspaceId));
       for (const memberId of targets) {
         if (memberId === excludeMemberId) {
@@ -255,7 +259,7 @@ export const createAsAiHasWrittenPlugin = (
           continue;
         }
         try {
-          if ((await delivery.stop({ workspaceId, memberId })).stopped) stopped.push(memberId);
+          if ((await delivery.stop({ workspaceId, memberId }, { knownSessionsOnly: Boolean(enumerationFailure) })).stopped) stopped.push(memberId);
         } catch (error) { onFailure(memberId, error); }
       }
     } finally {
@@ -263,17 +267,19 @@ export const createAsAiHasWrittenPlugin = (
     }
     const preserve = new Set(failed.map(row => row.memberId));
     if (pendingStop) preserve.add(pendingStop);
-    members.clearWorkspaceProblems(workspaceId, preserve);
-    return { stopped, failed, ...(pendingStop && { pendingStop }) };
+    if (!enumerationFailure) members.clearWorkspaceProblems(workspaceId, preserve);
+    return { stopped, failed, ...(pendingStop && { pendingStop }), enumerationFailure };
   };
   const saveGroupAndStop = async <T extends { group: ProjectGroup }>(workspaceId: string,
-    save: (onInactiveSaved: (previous: ProjectGroup) => void) => Promise<T>, caller?: { memberId: string; afterReceipt: AfterGroupReceipt }): Promise<T & GroupStopResult> => {
+    save: (onInactiveSaved: InactiveGroupSaved) => Promise<T>, { explicit, caller }: {
+      explicit?: boolean; caller?: { memberId: string; afterReceipt: AfterGroupReceipt };
+    } = {}): Promise<T & GroupStopResult> => {
     const stop = async (previous: ProjectGroup) => {
-      const result = await stopAllWorkspaceMembers(workspaceId, { excludeMemberId: caller?.memberId, previous });
+      const { enumerationFailure, ...result } = await stopAllWorkspaceMembers(workspaceId, { excludeMemberId: caller?.memberId, previous });
       if (caller && result.pendingStop) {
         const memberId = result.pendingStop;
         pendingSelfStops.set(workspaceId, new Promise<void>(resolve => caller.afterReceipt(async () => {
-          try { await delivery.stop({ workspaceId, memberId }); }
+          try { await delivery.stop({ workspaceId, memberId }, { knownSessionsOnly: Boolean(enumerationFailure) }); }
           catch (error) {
             const message = safeFailureReason(error, '停用未能完成');
             members.markStopFailure(workspaceId, memberId, message);
@@ -289,7 +295,8 @@ export const createAsAiHasWrittenPlugin = (
     let previousGroup: ProjectGroup | undefined;
     let saved: T;
     try {
-      saved = await save(previous => {
+      saved = await save((previous, group) => {
+        if (!explicit && previous.lifecycle === group.lifecycle) return;
         previousGroup = previous;
         chat.cancelWorkspaceDeferredStarts(workspaceId);
       });
@@ -302,9 +309,7 @@ export const createAsAiHasWrittenPlugin = (
     return { ...saved, ...(previousGroup ? await stop(previousGroup) : { stopped: [], failed: [] }) };
   };
   const prepareWorkspaceArchive = async (workspaceId: string, stopActive = false) => {
-    chat.cancelWorkspaceDeferredStarts(workspaceId);
     await pendingSelfStops.get(workspaceId);
-    await members.cancelWorkspaceAutoRecoveries(workspaceId);
     const { root } = await store.location(workspaceId);
     const project = await store.workspaceGroup(workspaceId);
     if (!stopActive) {
@@ -312,6 +317,7 @@ export const createAsAiHasWrittenPlugin = (
       if (project?.group.members.some(member => members.isChanging(workspaceId, member.id)))
         throw failedPrecondition('工作区的成员会话正在变更，请先停止后再归档。', { code: 'WORKSPACE_ACTIVE_SESSIONS' });
     } else if (project) {
+      await members.cancelWorkspaceAutoRecoveries(workspaceId);
       const ids = await members.stoppableMemberIds(workspaceId, project.group, (_, error) => { throw error; })
         .finally(() => members.cancelWorkspaceAutoRecoveries(workspaceId));
       for (const memberId of ids) await members.stop({ workspaceId, memberId }, { quotaFallback: true });
@@ -338,6 +344,13 @@ export const createAsAiHasWrittenPlugin = (
   });
   store.setArchiveSyncHandler(async (workspaceId, archived) => {
     await listPrefs.syncGroupArchived(workspaceId, archived, false);
+  });
+  store.setArchiveRuntimeHooks({
+    committed: workspaceId => {
+      chat.cancelWorkspaceDeferredStarts(workspaceId);
+      members.clearWorkspaceProblems(workspaceId, new Set());
+    },
+    released: workspaces => chat.resumeDeferredLeadStarts(new Set(workspaces)),
   });
   const setListPrefs = (items: Parameters<ListPrefsStore['setMany']>[0]) => {
     const workspaces = new Set(items.filter(item => typeof item.archived === 'boolean' && item.key.startsWith('group:'))
@@ -488,7 +501,7 @@ export const createAsAiHasWrittenPlugin = (
     group => secretary.listGroupSecretaries(group),
     liveTurns,
     fallback,
-    (workspaceId, save, caller) => runWorkspaceLifecycle(workspaceId, () => saveGroupAndStop(workspaceId, save, caller)),
+    (workspaceId, save, caller) => runWorkspaceLifecycle(workspaceId, () => saveGroupAndStop(workspaceId, save, { explicit: true, caller })),
   );
   const tasks = new Tasks(chat);
   const secretary: Secretary = new Secretary(chat, idleWatch, context.logger, liveTurns, tasks, templates, askUser,
@@ -622,7 +635,7 @@ export const createAsAiHasWrittenPlugin = (
 
   const updateGroupSettings = (p: z.infer<typeof groupsUpdateInput>, actor?: SecretaryActionContext) => runWorkspaceLifecycle(p.workspaceId, () => kit.queue.run('group-settings:' + p.workspaceId, async () => {
     let bindingChanges: string[] = [];
-    const save = (onInactiveSaved: (previous: ProjectGroup) => void) => store.updateGroup(
+    const save = (onInactiveSaved: InactiveGroupSaved) => store.updateGroup(
       p.workspaceId,
       current => {
         const normalized = normalizeGroupSecretary(p.group);
@@ -1273,7 +1286,7 @@ export const createAsAiHasWrittenPlugin = (
       input: workspaceInput.extend({ lifecycle: z.enum(['active', 'paused', 'completed']) }),
       handler: ({ workspaceId, lifecycle }) => runWorkspaceLifecycle(workspaceId, async () => {
         const { group, stopped, failed } = await saveGroupAndStop(workspaceId, onInactiveSaved =>
-          store.updateGroup(workspaceId, current => ({ ...current, lifecycle }), undefined, { onInactiveSaved, resumeProgressBy: 'user' }));
+          store.updateGroup(workspaceId, current => ({ ...current, lifecycle }), undefined, { onInactiveSaved, resumeProgressBy: 'user' }), { explicit: true });
         await idleWatch.notifyActivity(workspaceId);
         await patrol.onGroupChanged(workspaceId);
         if (lifecycle === 'active') {
@@ -1286,9 +1299,10 @@ export const createAsAiHasWrittenPlugin = (
     'members.stopAll': ownUi({
       input: workspaceInput,
       handler: ({ workspaceId }) => runWorkspaceLifecycle(workspaceId, async () => {
-        const { stopped, failed } = await stopAllWorkspaceMembers(workspaceId);
+        const { stopped, failed, enumerationFailure } = await stopAllWorkspaceMembers(workspaceId);
         if (!stopped.length) await idleWatch.finishCompletedGroup(workspaceId);
         await idleWatch.notifyActivity(workspaceId);
+        if (enumerationFailure) throw enumerationFailure.error;
         return { workspaceId, stopped, failed };
       }),
     }),
@@ -1356,15 +1370,13 @@ export const createAsAiHasWrittenPlugin = (
     }
     if (method === 'chat.send') {
       const workspaceId = id(params.workspaceId), content = text(params.text, 'text');
-      const { message, wake } = await store.queue.run(workspaceId, async () => {
+      const message = await store.queue.run(workspaceId, async () => {
         const project = (await assertActionWorkspace(store, action, params, actor))!;
         const mentions = chat.mentions(params.mentions, project);
         if (!mentions.length) mentions.push(project.group.leadMemberId);
         return chat.sendAsSecretary(await store.history(project), { id: secretaryId, name: secretaryName }, content, mentions, randomUUID());
       });
       await idleWatch.notifyActivity(workspaceId, message);
-      delivery.kick(workspaceId);
-      await wake();
       return { messageId: message.id, seq: message.seq };
     }
     if (method === 'groups.update') {

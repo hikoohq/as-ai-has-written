@@ -7,7 +7,7 @@ import { chatSendSchema, memberIdsSchema, parseGroupTool, type GroupToolInput, t
 import { callEchoesReadMemberContext, callEchoesSearchWorkspace } from './context.js';
 import { deliveryKey, type ChatWindowInput } from './chat-events.js';
 import { canContactSecretary, enabledMembers, GroupStore, hasGroupSecretary, id, idleSettings, isActiveGroup, patrolSettings, requireLeadFullControl, text, validateMemberResources,
-  validateWorktreeRepos, type GroupHistory, type Project, type ProjectGroup, type ProjectGroupMember, type Snapshot } from './store.js';
+  validateWorktreeRepos, type GroupHistory, type InactiveGroupSaved, type Project, type ProjectGroup, type ProjectGroupMember, type Snapshot } from './store.js';
 import { DeliveryQueue } from './delivery.js';
 import { listDocs, readDoc, writeDoc } from './docs.js';
 import { clearProgress, readProgress, writeProgressPatch } from './progress.js';
@@ -27,7 +27,7 @@ type AutoStart = { workspaceId: string; memberId: string; messageId: string; ret
 export type AfterGroupReceipt = (cleanup: () => Promise<void>) => void;
 export type GroupStopResult = { stopped: string[]; failed: { memberId: string; memberName: string; message: string }[]; pendingStop?: string };
 type ApplyGroupUpdate = <T extends { group: ProjectGroup }>(workspaceId: string,
-  save: (onInactiveSaved?: (previous: ProjectGroup) => void) => Promise<T>,
+  save: (onInactiveSaved?: InactiveGroupSaved) => Promise<T>,
   caller: { memberId: string; afterReceipt: AfterGroupReceipt }) => Promise<T & GroupStopResult>;
 
 function validateLaneMembers(group: ProjectGroup, lanes: IdleWatchLane[]) {
@@ -127,15 +127,16 @@ export class Chat {
   cancelWorkspaceDeferredStarts(workspaceId: string) {
     for (const [key, start] of this.automaticStarts) if (start.workspaceId === workspaceId) this.automaticStarts.delete(key);
   }
-  resumeDeferredLeadStarts() {
+  resumeDeferredLeadStarts(workspaces?: ReadonlySet<string>) {
     for (const start of this.automaticStarts.values()) {
+      if ((workspaces && !workspaces.has(start.workspaceId)) || this.store.isArchiving(start.workspaceId)) continue;
       if (start.checking) start.retryRequested = true;
       else if (start.deferred) void this.autoStartMember(start);
     }
   }
   private queueAutoStarts(project: Project, message: Message, intents: ReturnType<typeof route>['deliveries'], retryErrors = false) {
     const starts: AutoStart[] = [];
-    if (!isActiveGroup(project) || this.store.isArchiving(project.workspaceId) || this.store.isDeleting(project.workspaceId)) return starts;
+    if (!isActiveGroup(project) || this.store.isDeleting(project.workspaceId)) return starts;
     const { workspaceId } = project;
     for (const { to: memberId, status } of intents) {
       if (status !== 'queued' || (!retryErrors && !message.mentions.includes(memberId))) continue;
@@ -161,6 +162,10 @@ export class Chat {
     // A stop invalidates this intent, including quota checks already in flight.
     const current = () => this.automaticStarts.get(key) === start;
     if (!current() || start.checking) return;
+    if (this.store.isArchiving(workspaceId)) {
+      start.deferred = true;
+      return;
+    }
     start.checking = true;
     start.deferred = false;
     const finish = (defer = false) => {
@@ -172,7 +177,14 @@ export class Chat {
         void this.autoStartMember(start);
       }
     };
+    const postponeDuringArchive = () => {
+      if (!current() || !this.store.isArchiving(workspaceId)) return false;
+      start.deferred = true;
+      finish(true);
+      return true;
+    };
     const fail = (error: unknown) => {
+      if (postponeDuringArchive()) return;
       if (current() && error !== memberWakeCancelled)
         logger.warn('Could not auto-start a group member.', { workspaceId, memberId, error: String(error) });
       finish();
@@ -192,13 +204,16 @@ export class Chat {
       const existing = await members.find(workspaceId, memberId).catch(() => null);
       if (existing === null || (start.retryErrors ? !isColdSession(existing) : existing || members.hasProblem(workspaceId, memberId))) return finish();
       const member = await eligible(await this.store.project(workspaceId));
-      if (!member) return finish();
+      if (!member) {
+        if (!postponeDuringArchive()) finish();
+        return;
+      }
       const exhausted = quota && await scopedExhausted(quota, memberRef(member), await readCatalog(this.store.home, ['identity', 'harness']), existing);
       await validateWake(await this.store.project(workspaceId));
       if (busyMember() || (!start.retryErrors && members.hasProblem(workspaceId, memberId))) return finish();
       if (exhausted) {
         start.deferred = true;
-        if (member.fallbackIdentities?.length && this.fallback) {
+        if ((member.fallbackIdentities?.length || member.fallbackOrigin) && this.fallback) {
           void this.fallback.reconcile(workspaceId, memberId, 'start', { validateWake }).then(() => finish(true), fail);
         } else finish(true);
         return;
@@ -226,8 +241,21 @@ export class Chat {
     const intents = route(snapshot.events, snapshot.group, draft).deliveries;
     const message = await this.appendMessage(snapshot, draft, existing, intents);
     const starts = this.queueAutoStarts(snapshot, message, intents);
+    if (intents.length) {
+      // Queue release is independent of the caller's approval and history writes.
+      void this.store.queue.run(snapshot.workspaceId, async () => {}).then(() => {
+        this.delivery.kick(snapshot.workspaceId);
+        return this.autoStartMembers(starts);
+      }).catch(error => {
+        for (const start of starts) {
+          const key = this.delivery.members.key(start.workspaceId, start.memberId);
+          if (this.automaticStarts.get(key) === start) this.automaticStarts.delete(key);
+        }
+        this.delivery.logger.error('Could not dispatch the secretary group message.', { workspaceId: snapshot.workspaceId, message: String(error) });
+      });
+    }
     if (!existing) void this.onGroupMessage?.(snapshot.workspaceId, message);
-    return { message, wake: () => this.autoStartMembers(starts) };
+    return message;
   }
   async steer(p: Document, author?: SecretaryAuthor) {
     const workspaceId = id(p.workspaceId), memberId = id(p.memberId), content = text(p.text, 'text');
@@ -480,7 +508,7 @@ export class Chat {
   private async configureGroup({ patrol, idleWatch, sessionRotation, ...patch }: GroupToolInput<'configure_group'>, c: RpcCallContext | undefined,
     afterReceipt?: AfterGroupReceipt) {
     const { snapshot: { workspaceId }, memberId } = await this.lead(c);
-    const save = (onInactiveSaved?: (previous: ProjectGroup) => void) => this.store.updateGroup(workspaceId, current => {
+    const save = (onInactiveSaved?: InactiveGroupSaved) => this.store.updateGroup(workspaceId, current => {
       this.requireLeadConfiguration(current, memberId);
       const next = { ...current, ...patch };
       if (patrol) {

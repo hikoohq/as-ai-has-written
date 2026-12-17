@@ -7,6 +7,7 @@ import { groupCaller, secretaryFixture, secretaryGroup, stamp, until } from '../
 import { IdleWatcher } from './idle-watch.js';
 import { normalizePromptForResume, teamPrompt } from './rules.js';
 import { Secretary } from './secretary.js';
+import { SecretaryItemStore, type SecretaryApproval } from './secretary-store.js';
 import type { ProjectGroup } from './store.js';
 
 type Receipt = { messageId: string; seq: number };
@@ -56,6 +57,54 @@ async function deliverPrimaryKickoff(f: Awaited<ReturnType<typeof fixture>>) {
   await until(async () => (await readCursors(f.root)).lead >= note.seq);
   return note;
 }
+
+test('a failed secretary history write leaves the saved group message and the next mention deliverable', async t => {
+  const f = await fixture(t);
+  await f.secretary('primary', 'configure', { approvalMode: 'auto-routine' });
+  const { session: { recordId } } = await f.start('primary');
+  assert.ok(recordId);
+  const append = SecretaryItemStore.prototype.appendChat;
+  let fail = true;
+  t.mock.method(SecretaryItemStore.prototype, 'appendChat', async function (this: SecretaryItemStore, entry: Parameters<typeof append>[0]) {
+    if (fail && entry.kind === 'action-result') {
+      fail = false;
+      throw new Error('Secretary history temporarily unavailable');
+    }
+    return append.call(this, entry);
+  });
+  const text = 'Review the saved task';
+  await assert.rejects(f.tool(recordId, 'propose_group_message', { workspaceId: 'main', text, mentions: ['helper'] }), /history temporarily unavailable/);
+  const next = await f.rootMessage();
+  const saved = (await readEvents(workspacePaths(f.root).events)).find(row => row.type === 'message' && row.text === text);
+  assert.ok(saved);
+  for (const id of [saved.id, next.messageId]) await until(async () => (await f.eventsFor(id)).deliveries.at(-1)?.status === 'delivered');
+  assert.equal(f.called('sessions.openMember').filter(row => row.memberId === 'helper').length, 1);
+});
+
+test('retrying a secretary approval reuses the group message saved before approval bookkeeping failed', async t => {
+  const f = await fixture(t);
+  const { session: { recordId } } = await f.start('primary');
+  assert.ok(recordId);
+  const { approval } = await f.tool<{ approval: SecretaryApproval }>(recordId, 'propose_group_message', {
+    workspaceId: 'main', text: 'Review the approved task', mentions: ['helper'],
+  });
+  const save = SecretaryItemStore.prototype.saveApprovals;
+  let fail = true;
+  t.mock.method(SecretaryItemStore.prototype, 'saveApprovals', function (this: SecretaryItemStore, approvals: SecretaryApproval[]) {
+    if (fail && approvals.some(row => row.id === approval.id && row.status === 'approved')) {
+      fail = false;
+      return Promise.reject(new Error('Secretary approval storage temporarily unavailable'));
+    }
+    return save.call(this, approvals);
+  });
+  const approve = () => f.secretary<{ approval: SecretaryApproval }>('primary', 'approvals.approve', { id: approval.id });
+  await assert.rejects(approve(), /approval storage temporarily unavailable/);
+  assert.equal((await approve()).approval.status, 'approved');
+  await until(async () => (await f.eventsFor(approval.id)).deliveries.at(-1)?.status === 'delivered');
+  const events = await readEvents(workspacePaths(f.root).events);
+  assert.equal(events.filter(row => row.type === 'message' && row.text === approval.text).length, 1);
+  assert.equal(f.called('sessions.openMember').filter(row => row.memberId === 'helper').length, 1);
+});
 
 test('1B-T1 ordinary members cannot mention or CC a secretary by default', async t => {
   const f = await fixture(t), root = await f.rootMessage(), eventsFile = workspacePaths(f.root).events;

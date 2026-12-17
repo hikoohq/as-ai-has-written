@@ -57,6 +57,43 @@ test('pause stops members, keeps queued messages and wakes a standby member on t
   assert.equal(f.called('harness.send').length, 1);
 });
 
+test('saving an already paused group preserves a manually started member until an explicit stop', async t => {
+  const f = await secretaryFixture(t), { workspaceId, memberId } = member;
+  const pause = () => f.rpc<{ stopped: string[] }>('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+  await pause();
+  const { id } = await f.rpc<{ id: string }>('members.start', member);
+  const { group } = await f.rpc<{ group: typeof secretaryGroup }>('groups.update', {
+    workspaceId, group: { ...secretaryGroup, lifecycle: 'paused', name: 'Renamed group' },
+  });
+  assert.equal(group.name, 'Renamed group');
+  assert.equal(f.live.has(id), true);
+  assert.deepEqual((await pause()).stopped, [memberId]);
+  assert.equal(f.live.has(id), false);
+});
+
+test('pause stops the known session despite a failed full listing and keeps unknown members retryable', async t => {
+  const f = await secretaryFixture(t), { workspaceId, memberId } = member;
+  const helper = { ...secretaryGroup.members[0], id: 'helper', name: 'Helper' };
+  await f.rpc('groups.update', { workspaceId, group: { ...secretaryGroup, members: [...secretaryGroup.members, helper] } });
+  const { id } = await f.rpc<{ id: string }>('members.start', member);
+  const list = Members.prototype.listSessions;
+  let fail = true;
+  t.mock.method(Members.prototype, 'listSessions', function (this: Members) {
+    if (fail) return Promise.reject(new Error('Cannot enumerate member sessions'));
+    return list.call(this);
+  });
+  const pause = () => f.rpc<{ stopped: string[]; failed: { memberId: string }[] }>('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+  const paused = await pause();
+  assert.deepEqual([paused.stopped, paused.failed.map(row => row.memberId)], [[memberId], [helper.id]]);
+  assert.equal(f.live.has(id), false);
+  fail = false;
+  const status = async () => (await f.rpc<Awaited<ReturnType<Members['status']>>>('members.status', { workspaceId }))
+    .find(row => row.memberId === helper.id)?.status.state;
+  assert.equal(await status(), 'error');
+  const retried = await pause();
+  assert.deepEqual([retried.stopped, retried.failed, await status()], [[helper.id], [], 'stopped']);
+});
+
 test('MCP pause reports the caller pending and activation waits for its stop', { timeout: 5000 }, async t => {
   const f = await secretaryFixture(t), { workspaceId } = member;
   const helper = { ...secretaryGroup.members[0], id: 'helper', name: 'Helper' };

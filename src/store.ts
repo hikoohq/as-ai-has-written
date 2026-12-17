@@ -98,6 +98,7 @@ async function validateSecretaryBindings(group: SecretaryBindings, validate?: (i
   for (const id of group.coSecretaryIds ?? []) await validate(id);
 }
 export interface Project { workspaceId: string; root: string; group: ProjectGroup; sandboxEnabled?: boolean; workspaceArchived?: boolean }
+export type InactiveGroupSaved = (previous: ProjectGroup, group: ProjectGroup) => void;
 export function isActiveGroup(project: Pick<Project, 'group' | 'workspaceArchived'>): boolean {
   return !project.workspaceArchived && (project.group.lifecycle ?? 'active') === 'active';
 }
@@ -330,12 +331,16 @@ export class GroupStore {
   };
   private readonly emitChanged?: (payload: Record<string, unknown>) => void;
   private archiveSyncHandler?: (workspaceId: string, archived: boolean) => Promise<void>;
+  private archiveRuntimeHooks?: { committed: (workspaceId: string) => void; released: (workspaces: readonly string[]) => void };
   constructor(readonly home: string, readonly host: PluginHostBridge, queue?: QueueLike, emitChanged?: (payload: Record<string, unknown>) => void) {
     this.queue = queue ?? createStoreQueue();
     this.emitChanged = emitChanged;
   }
   setArchiveSyncHandler(handler: (workspaceId: string, archived: boolean) => Promise<void>) {
     this.archiveSyncHandler = handler;
+  }
+  setArchiveRuntimeHooks(hooks: NonNullable<GroupStore['archiveRuntimeHooks']>) {
+    this.archiveRuntimeHooks = hooks;
   }
   async location(workspaceId: unknown) {
     const entry = await readResource(this.home, 'workspace', id(workspaceId)).catch(workspaceLookupError) as WorkspaceEntry;
@@ -719,22 +724,8 @@ export class GroupStore {
     if (loc.workspace.archived !== archived) {
       await writeWorkspaceFile(loc.root, { ...loc.workspace, archived });
     }
-    const rawGroup = await readGroup(loc.root).catch(() => undefined);
-    let groupChanged = false;
-    if (rawGroup) {
-      const current = groupDocument(rawGroup, 'stored');
-      const nextLifecycle = archived ? 'completed' : 'active';
-      if (current.lifecycle !== nextLifecycle) {
-        if (nextLifecycle === 'active') {
-          const { progress } = await readProgress(loc.root);
-          if (progress?.status === 'completed') {
-            await writeProgressPatch(loc.root, { status: 'in_progress' }, 'user', progress);
-          }
-        }
-        await writeGroup(loc.root, { ...current, lifecycle: nextLifecycle });
-        groupChanged = true;
-      }
-    }
+    const { groupChanged } = await this.writeGroupArchiveState(loc.root, archived);
+    if (archived) this.archiveRuntimeHooks?.committed(workspaceId);
     return { synced: true, groupChanged };
   }
   async requireWorkspaceArchivable(workspaceId: string, root: string, hasActiveSessions?: (workspaceId: string) => Promise<boolean>) {
@@ -760,26 +751,28 @@ export class GroupStore {
       if (workspace.archived !== archived) {
         await writeWorkspaceFile(root, { ...workspace, archived });
       }
-      const rawGroup = await readGroup(root).catch(() => undefined);
-      let groupChanged = false;
-      if (rawGroup) {
-        const current = groupDocument(rawGroup, 'stored');
-        const nextLifecycle = archived ? 'completed' : 'active';
-        if (current.lifecycle !== nextLifecycle) {
-          if (nextLifecycle === 'active') {
-            const { progress } = await readProgress(root);
-            if (progress?.status === 'completed') {
-              await writeProgressPatch(root, { status: 'in_progress' }, 'user', progress);
-            }
-          }
-          await writeGroup(root, { ...current, lifecycle: nextLifecycle });
-          groupChanged = true;
-        }
-        await this.archiveSyncHandler?.(key, archived);
-      }
-      this.changed(key, { groupChanged: true, ...(rawGroup ? { listPrefsChanged: true } : {}) });
-      return { workspaceId: key, archived, hasGroup: Boolean(rawGroup), groupChanged };
+      const { hasGroup, groupChanged } = await this.writeGroupArchiveState(root, archived);
+      if (archived) this.archiveRuntimeHooks?.committed(key);
+      if (hasGroup) await this.archiveSyncHandler?.(key, archived);
+      this.changed(key, { groupChanged: true, ...(hasGroup ? { listPrefsChanged: true } : {}) });
+      return { workspaceId: key, archived, hasGroup, groupChanged };
     });
+  }
+
+  private async writeGroupArchiveState(root: string, archived: boolean) {
+    const raw = await readGroup(root).catch(() => undefined);
+    if (!raw) return { hasGroup: false, groupChanged: false };
+    const group = groupDocument(raw, 'stored'), lifecycle = archived ? 'completed' : 'active';
+    const quotaStopped = archived && group.members.some(member => member.fallbackRun?.stopped);
+    if (group.lifecycle === lifecycle && !quotaStopped) return { hasGroup: true, groupChanged: false };
+    if (!archived) {
+      const { progress } = await readProgress(root);
+      if (progress?.status === 'completed') await writeProgressPatch(root, { status: 'in_progress' }, 'user', progress);
+    }
+    const members = quotaStopped ? group.members.map(member => member.fallbackRun?.stopped
+      ? { ...member, fallbackRun: { ...member.fallbackRun, stopped: undefined } } : member) : group.members;
+    await writeGroup(root, { ...group, lifecycle, members });
+    return { hasGroup: true, groupChanged: true };
   }
   isDeleting(workspaceId: string): boolean { return this.deletingGroups.has(workspaceId); }
   isArchiving(workspaceId: string): boolean { return this.archivingWorkspaces.has(workspaceId); }
@@ -788,7 +781,10 @@ export class GroupStore {
     for (const workspaceId of workspaces) this.requireGroupAvailable(workspaceId);
     for (const workspaceId of workspaces) this.archivingWorkspaces.add(workspaceId);
     try { return await run(); }
-    finally { for (const workspaceId of workspaces) this.archivingWorkspaces.delete(workspaceId); }
+    finally {
+      for (const workspaceId of workspaces) this.archivingWorkspaces.delete(workspaceId);
+      if (workspaces.length) this.archiveRuntimeHooks?.released(workspaces);
+    }
   }
 
   requireGroupAvailable(workspaceId: string): void {
@@ -829,7 +825,7 @@ export class GroupStore {
     options?: { validateSecretary?: (id: string) => Promise<void>; beforeWrite?: (catalog: Catalog, group: ProjectGroup) => Promise<void>;
       stageBindings?: (project: Project, group: ProjectGroup, catalog?: Catalog) => Promise<() => void>;
       authorize?: (previous: ProjectGroup, next: ProjectGroup) => void | Promise<void>;
-      onInactiveSaved?: (previous: ProjectGroup) => void;
+      onInactiveSaved?: InactiveGroupSaved;
       orgChart?: OrgChartChange;
       when?: (project: Project) => Promise<boolean>; resumeProgressBy?: string; fallbackTransitionMemberId?: string },
   ) {
@@ -901,7 +897,7 @@ export class GroupStore {
         }
         this.invalidateGroupBindings();
         groupWritten = true;
-        if (group.lifecycle === 'paused' || group.lifecycle === 'completed') options?.onInactiveSaved?.(previous);
+        if (group.lifecycle === 'paused' || group.lifecycle === 'completed') options?.onInactiveSaved?.(previous, group);
         const resumeBy = options?.resumeProgressBy ?? (previous.lifecycle && previous.lifecycle !== 'active' ? 'user' : undefined);
         if (group.lifecycle === 'active' && resumeBy) {
           const { progress } = await readProgress(root);

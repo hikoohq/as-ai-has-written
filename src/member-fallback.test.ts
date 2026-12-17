@@ -1,11 +1,13 @@
 import { strict as assert } from 'node:assert';
 import { mkdir, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, quotaScopeKey, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { createWorkspace, readEvents, readGroup, workspacePaths, writeGroup, writeResource } from '@hikoo-core/ai-scroll-spec';
 import type { MemberFallbackStatus } from './fallback.js';
+import { MemberFallback } from './member-fallback.js';
+import { Members } from './members.js';
 import type { Secretary } from './secretary.js';
 import { deliveries, pair, type Message } from './rules.js';
 import type { ProjectGroup } from './store.js';
@@ -306,6 +308,105 @@ test('policy-stopped seats resume queued work after quota recovers and a manual 
   await until(async () => deliveries(await f.events()).get(pair(messageId, 'worker'))?.status === 'delivered');
   assert.deepEqual(f.opened.filter(row => row.identity === 'backup').map(row => row.memberId), ['worker']);
   assert.equal(deliveries(await f.events()).get(pair(stoppedId, 'reader'))?.status, 'queued');
+});
+
+test('a rejected single or batch archive keeps a deferred mention eligible for quota recovery', async t => {
+  const f = await fixture(t, 'prompt'), { workspaceId, memberId } = f.input();
+  const blocked = 'blocked-group', root = join(dirname(f.root), blocked);
+  await mkdir(root);
+  await createWorkspace(f.home, { id: blocked, name: 'Blocked group', rootPath: root, repos: [] });
+  await writeGroup(root, group);
+  f.quota('original', 'exhausted');
+  const messageId = await f.send();
+  const call = f.host.callCapability;
+  let activeWorkspace = workspaceId;
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'sessions.activeInWorkspace' && params?.workspaceId === activeWorkspace) return [{ id: 'busy' }];
+    return call(...args);
+  });
+  const needsConfirmation = (error: unknown) => (error as { details?: { code?: string } }).details?.code === 'WORKSPACE_ACTIVE_SESSIONS';
+  await assert.rejects(f.rpc('workspaces.setArchived', { workspaceId, archived: true }), needsConfirmation);
+  activeWorkspace = blocked;
+  await assert.rejects(f.rpc('listPrefs.setMany', { items: [workspaceId, blocked].map(id => ({ key: `group:${id}`, archived: true })) }), needsConfirmation);
+  assert.equal(f.opened.length, 0);
+  f.quota('original', 'ok');
+  await until(async () => deliveries(await f.events()).get(pair(messageId, memberId))?.status === 'delivered');
+  assert.deepEqual(f.opened.map(row => row.identity), ['original']);
+});
+
+test('archive clears stopped member errors and quota resume markers while keeping the queued message', async t => {
+  for (const stopActive of [false, true]) {
+    const f = await fixture(t, 'auto'), { workspaceId, memberId } = f.input();
+    f.failOpen();
+    await assert.rejects(f.rpc('members.start', f.input()), /Temporary adapter startup failure/);
+    assert.equal((await f.status()).status.state, 'error');
+    await writeGroup(f.root, { ...f.configured, lifecycle: 'paused', members: f.configured.members.map(member => member.id === memberId
+      ? { ...member, fallbackRun: { tried: [], stopped: true } } : member) });
+    const messageId = await f.send();
+    if (stopActive) await f.rpc('workspaces.setArchived', { workspaceId, archived: true, stopActive });
+    else await f.rpc('listPrefs.set', { key: `group:${workspaceId}`, archived: true });
+    await f.rpc('workspaces.setArchived', { workspaceId, archived: false });
+    const saved = await readGroup(f.root) as ProjectGroup;
+    assert.equal(saved.members.find(member => member.id === memberId)?.fallbackRun?.stopped, undefined);
+    assert.equal((await f.status()).status.state, 'stopped');
+    assert.equal(deliveries(await f.events()).get(pair(messageId, memberId))?.status, 'queued');
+    assert.equal(f.opened.length, 0);
+  }
+});
+
+test('manual stop clears a quota pause committed while the member is stopping', { timeout: 5000 }, async t => {
+  const f = await fixture(t, 'auto'), { memberId } = f.input();
+  for (const id of ['original', 'backup', 'other']) f.quota(id, 'exhausted');
+  const staged = deferred(), commit = deferred(), stopping = deferred(), stage = Members.prototype.stageBindingChanges;
+  t.mock.method(Members.prototype, 'stageBindingChanges', async function (this: Members, ...args: Parameters<Members['stageBindingChanges']>) {
+    const result = await stage.apply(this, args);
+    if (args[1].members.some(member => member.id === memberId && member.fallbackRun?.stopped)) {
+      staged.resolve();
+      await commit.promise;
+    }
+    return result;
+  });
+  const messageId = await f.send();
+  let stopped: Promise<unknown> | undefined;
+  try {
+    await staged.promise;
+    const list = Members.prototype.listSessions;
+    t.mock.method(Members.prototype, 'listSessions', function (this: Members) {
+      stopping.resolve();
+      return list.call(this);
+    });
+    stopped = f.rpc('members.stop', f.input());
+    await stopping.promise;
+  } finally { commit.resolve(); }
+  await stopped;
+  await until(async () => (await f.events()).some(event => event.text?.includes('暂无可用备选身份')));
+  f.quota('backup', 'ok');
+  const saved = await readGroup(f.root) as ProjectGroup;
+  assert.equal(saved.members.find(member => member.id === memberId)?.fallbackRun?.stopped, undefined);
+  assert.equal(deliveries(await f.events()).get(pair(messageId, memberId))?.status, 'queued');
+  assert.equal(f.opened.length, 0);
+});
+
+test('an explicit mention wakes the restored origin when the standby backup is exhausted', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await fixture(t, 'auto'), { memberId } = f.input();
+  const configured: ProjectGroup = { ...f.configured, lifecycle: 'paused', members: f.configured.members.map(member => member.id === memberId
+    ? { ...member, identity: 'backup', fallbackOrigin: { identity: 'original' }, fallbackRun: { tried: ['backup'], switchedAt: new Date().toISOString() } }
+    : member) };
+  await writeGroup(f.root, configured);
+  const checks = t.mock.method(MemberFallback.prototype, 'reconcile');
+  for (const [identity, state] of [['original', 'ok'], ['backup', 'exhausted']] as const) {
+    const before = checks.mock.callCount();
+    f.quota(identity, state);
+    await until(() => checks.mock.callCount() > before);
+    await checks.mock.calls.at(-1)?.result;
+  }
+  await writeGroup(f.root, { ...configured, lifecycle: 'active' });
+  t.mock.timers.tick(60_000);
+  const messageId = await f.send();
+  await until(async () => deliveries(await f.events()).get(pair(messageId, memberId))?.status === 'delivered');
+  assert.deepEqual(f.opened.map(row => row.identity), ['original']);
 });
 
 test('a previously used backup can resume queued work after policy stoppage and quota recovery', async t => {

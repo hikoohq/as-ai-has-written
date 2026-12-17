@@ -102,6 +102,26 @@ test('a capable native session uses the served model, stored bucket and identity
   assert.equal(quota.getScope(shared)?.state, 'ok');
 });
 
+test('auto restore requires quota evidence applicable to the original model', async t => {
+  const f = await groupFixture(t);
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'identity', 'original', { harness: 'test-cli', model: 'gemini-4-neon-xhigh' });
+  const catalog = await readCatalog(f.home);
+  const targets = new Set(['test-cli']), origin = { identity: 'original' };
+  const worker = { ...group.members[1], fallbackOrigin: origin };
+  const unrelated = { key: 'claude-5h', bucket: 'claude', usedPercent: 20 };
+  for (const { windows, ready } of [
+    { windows: [unrelated], ready: false },
+    { windows: [unrelated, { key: 'shared', usedPercent: 20 }], ready: true },
+    { windows: [unrelated, { key: 'gemini-5h', bucket: 'gemini', usedPercent: 20 }], ready: true },
+  ]) {
+    const snapshot: UnifiedQuotaSnapshot = { ...exhausted, source: 'adapter-query', state: 'ok', windows };
+    f.emit(CORE_QUOTA_CHANGED_EVENT, { scope: snapshot.scope, scopeId: snapshot.scopeId, snapshot });
+    const status = await memberFallbackStatus(group, worker, catalog, targets, new Set(), f.delivery.quota!, undefined, targets);
+    assert.deepEqual([status?.originRecovered, status?.originAutoRestoreReady], [true, ready]);
+  }
+});
+
 test('pool quota selects the healthy model bucket, follows the live account and blocks exhausted backups', async t => {
   const f = await groupFixture(t);
   const quota = f.delivery.quota!, targetId = 'test-cli';

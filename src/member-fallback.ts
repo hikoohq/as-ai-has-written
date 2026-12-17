@@ -147,7 +147,9 @@ export class MemberFallback {
             !members.isInTui(workspaceId, memberId) && !members.hasDirectTurn(workspaceId, memberId) &&
             !this.delivery.sending.has(key) && !this.delivery.steering.has(key) && !this.delivery.isRotating(workspaceId, memberId) &&
             this.cooldown.ready(key, member.fallbackRun?.switchedAt, retry)) {
-          change = { kind: 'switch', autoRestore: true, member: withBinding(member, status.origin), startIfStopped: member.fallbackRun?.stopped,
+          const wakeRequested = trigger === 'start' && validateWake !== undefined;
+          change = { kind: 'switch', autoRestore: true, member: withBinding(member, status.origin),
+            startIfStopped: wakeRequested || member.fallbackRun?.stopped,
             message: `${name} 的原身份 ${status.originLabel} 额度已恢复健康，已自动切回原身份。` };
           return true;
         }

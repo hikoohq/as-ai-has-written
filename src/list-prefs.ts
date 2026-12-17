@@ -128,7 +128,8 @@ export class ListPrefsStore {
     const archives = items.filter(({ key, archived }) => archived === true && key.startsWith('group:'))
       .map(({ key, stopActive }) => ({ workspaceId: key.slice('group:'.length), stopActive }));
     return this.store.withArchiving(archives.map(({ workspaceId }) => workspaceId), async () => {
-      for (const { workspaceId, stopActive } of archives) await this.prepareArchive(workspaceId, stopActive);
+      for (const { workspaceId, stopActive } of archives) if (!stopActive) await this.prepareArchive(workspaceId);
+      for (const { workspaceId, stopActive } of archives) if (stopActive) await this.prepareArchive(workspaceId, true);
       return this.saveItems(items, archives);
     });
   }

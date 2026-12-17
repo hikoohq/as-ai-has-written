@@ -331,22 +331,23 @@ describe("Batch C #C10 identity quota isolation and #C4 display helpers", () => 
     const map = mergeQuotaSnapshots(new Map(), [agySnap, ccSnap, codexSnap]);
 
     // Antigravity derived identities isolate buckets & independent resetsAt
+    // Single-bucket projections omit redundant bucket prefixes (3p → 5h/7d, gemini → 5h/7d, gemini-argon → 7d)
     const claudeOpt = toIdentityOption({ id: "i-claude", name: "Claude", accountId: "acc-agy-1", quotaBuckets: ["3p"] }, map);
     assert.equal(claudeOpt.quotaState, "exhausted");
-    assert.match(claudeOpt.quotaText ?? "", /Claude 5h 0%（2 小时/);
-    assert.match(claudeOpt.quotaText ?? "", /Claude 7d 12%（4 天/);
-    assert.doesNotMatch(claudeOpt.quotaText ?? "", /Gemini/);
+    assert.match(claudeOpt.quotaText ?? "", /5h 0%（2 小时/);
+    assert.match(claudeOpt.quotaText ?? "", /7d 12%（4 天/);
+    assert.doesNotMatch(claudeOpt.quotaText ?? "", /Claude|Gemini/);
 
     const geminiOpt = toIdentityOption({ id: "i-gem", name: "Gemini", accountId: "acc-agy-1", quotaBuckets: ["gemini"] }, map);
     assert.equal(geminiOpt.quotaState, "ok");
-    assert.match(geminiOpt.quotaText ?? "", /Gemini 5h 82%（4 小时/);
-    assert.match(geminiOpt.quotaText ?? "", /Gemini 7d 70%（6 天/);
-    assert.doesNotMatch(geminiOpt.quotaText ?? "", /Claude|Argon/);
+    assert.match(geminiOpt.quotaText ?? "", /5h 82%（4 小时/);
+    assert.match(geminiOpt.quotaText ?? "", /7d 70%（6 天/);
+    assert.doesNotMatch(geminiOpt.quotaText ?? "", /Claude|Argon|Gemini/);
 
     const argonOpt = toIdentityOption({ id: "i-argon", name: "Argon", accountId: "acc-agy-1", quotaBuckets: ["gemini-argon"] }, map);
     assert.equal(argonOpt.quotaState, "ok");
-    assert.match(argonOpt.quotaText ?? "", /Gemini Argon 7d 60%（5 天/);
-    assert.doesNotMatch(argonOpt.quotaText ?? "", /Claude|Gemini 5h/);
+    assert.match(argonOpt.quotaText ?? "", /7d 60%（5 天/);
+    assert.doesNotMatch(argonOpt.quotaText ?? "", /Claude|Gemini|Argon/);
 
     // Claude Code: Opus sees Opus 7d (low), Sonnet sees Sonnet 7d (ok), Haiku sees shared 5h/7d only (ok)
     const opusOpt = toIdentityOption({ id: "i-opus", name: "Opus", harnessId: "cc-main", quotaBuckets: ["opus"] }, map);
@@ -385,17 +386,42 @@ describe("Batch C #C10 identity quota isolation and #C4 display helpers", () => 
       ],
     };
     const snippet = formatQuotaTelemetrySnippet(claudeLowSnap)!;
-    assert.equal(snippet.inlineLabel, "Claude 5h");
+    assert.equal(snippet.inlineLabel, "5h");
     assert.doesNotMatch(snippet.inlineLabel, /^Claud$/);
     assert.equal(snippet.inlineValue, "12%");
-    assert.match(snippet.tooltip, /Claude 5h 剩 12%（2 小时/);
-    assert.match(snippet.tooltip, /Claude 7d 剩 55%（4 天/);
+    assert.match(snippet.tooltip, /5h 剩 12%（2 小时/);
+    assert.match(snippet.tooltip, /7d 剩 55%（4 天/);
 
     const alertSummary = formatQuotaAlertSummary(claudeLowSnap);
-    assert.equal(alertSummary.compactLabel, "Claude 5h 12%");
-    assert.match(alertSummary.shortLabel, /Claude 5h 剩 12%/);
-    assert.match(alertSummary.tooltip, /Claude 5h 剩 12%（2 小时/);
-    assert.match(alertSummary.tooltip, /Claude 7d 剩 55%（4 天/);
+    assert.equal(alertSummary.compactLabel, "5h 12%");
+    assert.match(alertSummary.shortLabel, /5h 剩 12%/);
+    assert.match(alertSummary.tooltip, /5h 剩 12%（2 小时/);
+    assert.match(alertSummary.tooltip, /7d 剩 55%（4 天/);
+
+    // Hover tooltip full-bucket expansion: projected 3p (5h/7d) + full account snapshot (5 buckets)
+    // keeps full prefixes for every bucket and tags the current consumption windows first.
+    const fullSnippet = formatQuotaTelemetrySnippet(claudeLowSnap, agySnap, nowMs)!;
+    assert.equal(fullSnippet.inlineLabel, "5h");
+    assert.match(fullSnippet.tooltip, /Claude 5h 剩 0%（2 小时[^·]*（当前消耗）/);
+    assert.match(fullSnippet.tooltip, /Claude 7d 剩 12%（4 天[^·]*（当前消耗）/);
+    assert.match(fullSnippet.tooltip, /Gemini 5h 剩 82%/);
+    assert.match(fullSnippet.tooltip, /Gemini 7d 剩 70%/);
+    assert.match(fullSnippet.tooltip, /Gemini Argon 7d 剩 60%/);
+    assert.ok(
+      fullSnippet.tooltip.indexOf("Claude 5h") < fullSnippet.tooltip.indexOf("Gemini 5h"),
+      "active consumption buckets must be pinned before other provider buckets",
+    );
+    const fullAlert = formatQuotaAlertSummary(claudeLowSnap, agySnap, nowMs);
+    assert.equal(fullAlert.compactLabel, "5h 12%");
+    assert.match(fullAlert.tooltip, /Gemini Argon 7d 剩 60%/);
+    assert.match(fullAlert.tooltip, /Claude 5h 剩 0%（2 小时[^·]*（当前消耗）/);
+    assert.match(fullAlert.tooltip, /Claude 7d 剩 12%（4 天[^·]*（当前消耗）/);
+
+    // Identity option carries projected quota + untrimmed full snapshot for component hover tooltips
+    assert.equal(claudeOpt.quota?.windows?.length, 2);
+    assert.equal(claudeOpt.quotaFullSnapshot?.windows?.length, 5);
+    assert.equal(geminiOpt.quota?.windows?.length, 2);
+    assert.equal(argonOpt.quota?.windows?.length, 1);
 
     // P2-2: bare 3p-5h without explicit Claude label falls back to neutral 第三方 5h, while explicit Claude/GPT labels stay intact
     const claudeAlertBody = formatLocalizedQuotaAlertBody({
@@ -471,8 +497,10 @@ describe("Batch C #C10 identity quota isolation and #C4 display helpers", () => 
       nowMs,
     );
     assert.equal(claudePool.quotaState, "ok");
-    assert.match(claudePool.quotaText ?? "", /Claude 5h 75%/);
-    assert.match(claudePool.quotaText ?? "", /Claude 7d 85%/);
+    assert.match(claudePool.quotaText ?? "", /5h 75%/);
+    assert.match(claudePool.quotaText ?? "", /7d 85%/);
+    assert.doesNotMatch(claudePool.quotaText ?? "", /Claude/);
+    assert.equal(claudePool.quotaFullSnapshot?.windows?.length, 3);
 
     const unknownPool = toIdentityOption(
       { id: "agy-unknown", name: "AGY · 自定义未知模型", targetId: "antigravity-cli", harnessId: "antigravity-main", accountPool: true },
@@ -482,6 +510,9 @@ describe("Batch C #C10 identity quota isolation and #C4 display helpers", () => 
       nowMs,
     );
     assert.equal(unknownPool.quotaState, "exhausted");
+    // Multi-bucket (no declared buckets / unknown model fallback) keeps full bucket prefixes
+    assert.match(unknownPool.quotaText ?? "", /Gemini 5h 82%/);
+    assert.match(unknownPool.quotaText ?? "", /Claude 5h 0%/);
 
     const noAccountsPool = toIdentityOption(
       { id: "agy-claude", name: "AGY · Claude 池", targetId: "antigravity-cli", harnessId: "antigravity-main", accountPool: true, quotaBuckets: ["3p"] },

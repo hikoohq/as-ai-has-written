@@ -11,7 +11,11 @@ import {
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
-import { formatQuotaWindowLabel, type IdentityOption as RichIdentityOption } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  formatQuotaWindowLabel,
+  shouldOmitQuotaBucketPrefix,
+  type IdentityOption as RichIdentityOption,
+} from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { isIdentityItemPendingSetup } from "./pending-setup.js";
 import {
@@ -30,6 +34,7 @@ function encodeIdentityKey(ref?: { identity?: string; harness?: string }): strin
 
 function formatWindowRemainingSummary(quota?: UnifiedQuotaSnapshot, nowMs = Date.now()): string | undefined {
   if (!quota?.windows?.length) return undefined;
+  const omitBucketPrefix = shouldOmitQuotaBucketPrefix(quota.windows);
   const parts = quota.windows
     .map((win) => {
       const remPct = windowRemainingPercent(win);
@@ -38,7 +43,7 @@ function formatWindowRemainingSummary(quota?: UnifiedQuotaSnapshot, nowMs = Date
       const isBalance =
         (!rawLabel && rawKey.toLowerCase() === "balance") ||
         rawLabel?.toLowerCase() === "balance";
-      const label = isBalance ? "" : formatQuotaWindowLabel(win).trim();
+      const label = isBalance ? "" : formatQuotaWindowLabel(win, { omitBucketPrefix }).trim();
       const resetText = formatQuotaResetCountdown(win.resetsAt, nowMs);
       let metric: string | null = null;
       if (remPct !== undefined) {
@@ -98,6 +103,20 @@ function briefOkQuota(quota?: UnifiedQuotaSnapshot, nowMs = Date.now()): string 
 
 export type QuotaSnapshotMap = ReadonlyMap<string, UnifiedQuotaSnapshot>;
 
+/**
+ * Resolves the untrimmed provider/account snapshot from `quotaMap` for a projected identity quota,
+ * so hover tooltips can expand every bucket while the inline capsule stays on the projected window.
+ */
+export function resolveFullQuotaSnapshotForProjected(
+  projected: UnifiedQuotaSnapshot | null | undefined,
+  quotaMap: QuotaSnapshotMap | ReadonlyMap<string, UnifiedQuotaSnapshot> | null | undefined,
+): UnifiedQuotaSnapshot | null {
+  if (!projected || !quotaMap) return null;
+  const shared = quotaMap.get(`${projected.scope}:${projected.scopeId}`);
+  if (!shared || shared === projected) return null;
+  return shared;
+}
+
 export interface QuotaPoolAccountSummary {
   id: string;
   targetId: string;
@@ -145,7 +164,13 @@ function resolveAccountPoolSnapshot(
   quotaAccounts: readonly QuotaPoolAccountSummary[] | undefined,
   buckets: readonly string[] | undefined,
   nowMs: number,
-): { quotaState?: "ok" | "low" | "exhausted"; quotaText?: string; activeAccountId?: string } {
+): {
+  quotaState?: "ok" | "low" | "exhausted";
+  quotaText?: string;
+  activeAccountId?: string;
+  quota?: UnifiedQuotaSnapshot;
+  quotaFullSnapshot?: UnifiedQuotaSnapshot;
+} {
   const targetId = item.targetId?.trim();
   if (!targetId || !quotaAccounts?.length) return {};
   const targetAccounts = quotaAccounts
@@ -177,14 +202,19 @@ function resolveAccountPoolSnapshot(
   const decision = resolveHarnessAccountPool(targetId, targetAccounts, nowMs, buckets);
   if (decision.selectedAccountId) {
     const winner = targetAccounts.find((acc) => acc.id === decision.selectedAccountId);
-    const snap = winner?.quota
-      ? projectQuotaForBuckets(projectQuotaSnapshot(winner.quota, nowMs), buckets)
-      : undefined;
+    const winnerFull = winner?.quota ? projectQuotaSnapshot(winner.quota, nowMs) : undefined;
+    const snap = winnerFull ? projectQuotaForBuckets(winnerFull, buckets) : undefined;
     const quotaState =
       snap && (snap.state === "ok" || snap.state === "low" || snap.state === "exhausted") ? snap.state : undefined;
     const quotaText =
       quotaState === "ok" ? briefOkQuota(snap, nowMs) : quotaState ? briefQuota(snap, nowMs) : undefined;
-    return { quotaState, quotaText, activeAccountId: decision.selectedAccountId };
+    return {
+      quotaState,
+      quotaText,
+      activeAccountId: decision.selectedAccountId,
+      ...(snap ? { quota: snap } : {}),
+      ...(winnerFull ? { quotaFullSnapshot: winnerFull } : {}),
+    };
   }
 
   const enabledExhausted = decision.candidates.some(
@@ -193,9 +223,8 @@ function resolveAccountPoolSnapshot(
   if (!enabledExhausted) return {};
 
   const firstEnabled = targetAccounts.find((acc) => acc.enabled && acc.quota);
-  const fallbackSnap = firstEnabled?.quota
-    ? projectQuotaForBuckets(projectQuotaSnapshot(firstEnabled.quota, nowMs), buckets)
-    : undefined;
+  const fallbackFull = firstEnabled?.quota ? projectQuotaSnapshot(firstEnabled.quota, nowMs) : undefined;
+  const fallbackSnap = fallbackFull ? projectQuotaForBuckets(fallbackFull, buckets) : undefined;
   const winText = formatWindowRemainingSummary(fallbackSnap, nowMs);
   const resetText = formatQuotaResetCountdown(decision.earliestResetAt, nowMs);
   const quotaText = winText
@@ -203,7 +232,12 @@ function resolveAccountPoolSnapshot(
     : resetText
       ? t("written.quota.poolExhaustedReset", "顺序池已耗尽（{reset}）", { reset: resetText })
       : t("written.quota.poolExhausted", "顺序池已耗尽");
-  return { quotaState: "exhausted", quotaText };
+  return {
+    quotaState: "exhausted",
+    quotaText,
+    ...(fallbackSnap ? { quota: fallbackSnap } : {}),
+    ...(fallbackFull ? { quotaFullSnapshot: fallbackFull } : {}),
+  };
 }
 
 export function resolveIdentityQuotaScope(
@@ -283,11 +317,15 @@ export function toIdentityOption(
   const buckets = item.gateway?.trim() ? undefined : item.quotaBuckets;
   let quotaState: "ok" | "low" | "exhausted" | undefined;
   let quotaText: string | undefined;
+  let quotaSnap: UnifiedQuotaSnapshot | undefined;
+  let quotaFullSnap: UnifiedQuotaSnapshot | undefined;
 
   if (item.accountPool && !item.gateway?.trim() && !item.accountId?.trim()) {
     const poolResult = resolveAccountPoolSnapshot(item, quotaMap, quotaAccounts, buckets, nowMs);
     quotaState = poolResult.quotaState;
     quotaText = poolResult.quotaText;
+    quotaSnap = poolResult.quota;
+    quotaFullSnap = poolResult.quotaFullSnapshot;
   } else {
     const scope = resolveIdentityQuotaScope(item, quotaMap, quotaAccounts, nowMs);
     let rawSnap: UnifiedQuotaSnapshot | undefined;
@@ -316,7 +354,10 @@ export function toIdentityOption(
     }
     const scopedSnap =
       rawSnap && scope && rawSnap.scope === scope.scope && rawSnap.scopeId === scope.id ? rawSnap : undefined;
-    const snap = scopedSnap ? projectQuotaForBuckets(projectQuotaSnapshot(scopedSnap, nowMs), buckets) : undefined;
+    const fullSnap = scopedSnap ? projectQuotaSnapshot(scopedSnap, nowMs) : undefined;
+    const snap = fullSnap ? projectQuotaForBuckets(fullSnap, buckets) : undefined;
+    quotaSnap = snap;
+    quotaFullSnap = fullSnap;
     quotaState = snap && (snap.state === "ok" || snap.state === "low" || snap.state === "exhausted") ? snap.state : undefined;
     quotaText =
       quotaState === "ok"
@@ -348,6 +389,8 @@ export function toIdentityOption(
     hasIssue: Boolean(item.issues?.length || pendingSetup),
     quotaState,
     quotaText,
+    ...(quotaSnap ? { quota: quotaSnap } : {}),
+    ...(quotaFullSnap ? { quotaFullSnapshot: quotaFullSnap } : {}),
   };
 }
 

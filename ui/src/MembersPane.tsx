@@ -1,6 +1,7 @@
 import { memo, useState } from "react";
 import { Button, PaperSegmented, PaperTooltip, StatusBadge } from "@hikoo-core/ai-weaver-ui/react";
 import { AvatarBadge, hasMemberQuotaScope, useWrittenIdentityContext } from "./v21-widgets.js";
+import { resolveFullQuotaSnapshotForProjected } from "./identity-options.js";
 import { t } from "./i18n.js";
 import { formatUsageCompactTokens } from "./GroupUsageDrawer.js";
 import { fallbackOriginDisplayLabel, getFallbackActionGuard } from "./member-fallback.js";
@@ -71,7 +72,8 @@ const MemberCompactRow = memo(function MemberCompactRow({
   onRestoreFallback,
   onOpenContext,
 }: MemberCompactRowProps) {
-  const { identities } = useWrittenIdentityContext();
+  const { identities, quotaMap } = useWrittenIdentityContext();
+  const fullQuotaSnapshot = resolveFullQuotaSnapshotForProjected(live?.quota, quotaMap);
   const displayName = memberDisplayName(member, identities);
   const state = live?.status.state ?? "stopped";
   const inTui = Boolean(live?.tui);
@@ -123,7 +125,7 @@ const MemberCompactRow = memo(function MemberCompactRow({
               </span>
             )}
             {live?.quota && (live.quota.state === "low" || live.quota.state === "exhausted") && (
-              <QuotaAlertPill quota={live.quota} compact className="written-mcompact-quota-inline" />
+              <QuotaAlertPill quota={live.quota} fullSnapshot={fullQuotaSnapshot} compact className="written-mcompact-quota-inline" />
             )}
           </span>
           <span className="written-mcompact-sub">
@@ -131,7 +133,7 @@ const MemberCompactRow = memo(function MemberCompactRow({
             <span className="written-mcompact-state">{stateText}</span>
             {member.role && <span className="written-mcompact-role">· {member.role}</span>}
           </span>
-          <MemberTelemetryChip metrics={live?.metrics} quota={live?.quota} variant="compact" />
+          <MemberTelemetryChip metrics={live?.metrics} quota={live?.quota} fullSnapshot={fullQuotaSnapshot} variant="compact" />
         </span>
       </button>
 
@@ -205,7 +207,7 @@ export function MembersPane({
   groupUsageSummary,
   onOpenGroupUsage,
 }: MembersPaneProps) {
-  const { identities } = useWrittenIdentityContext();
+  const { identities, quotaMap } = useWrittenIdentityContext();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [refreshingWorkspaceId, setRefreshingWorkspaceId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
@@ -393,7 +395,7 @@ export function MembersPane({
                     <span className="written-mcompact-text">
                       <span className="written-mcompact-name">{displayName}</span>
                       {member.role && <span className="written-mcompact-role">{member.role}</span>}
-                      <MemberTelemetryChip metrics={statuses.get(member.id)?.metrics} quota={statuses.get(member.id)?.quota} variant="compact" />
+                      <MemberTelemetryChip metrics={statuses.get(member.id)?.metrics} quota={statuses.get(member.id)?.quota} fullSnapshot={resolveFullQuotaSnapshotForProjected(statuses.get(member.id)?.quota, quotaMap)} variant="compact" />
                     </span>
                     <StatusBadge tone="idle" plain>
                       停用

@@ -10,6 +10,8 @@ export * from "./quota-alert-model.js";
 
 export interface QuotaAlertPillProps {
   quota?: UnifiedQuotaSnapshot | null;
+  /** Untrimmed provider/account snapshot; hover tooltip expands every bucket with active ones pinned. */
+  fullSnapshot?: UnifiedQuotaSnapshot | null;
   compact?: boolean;
   className?: string;
 }
@@ -17,12 +19,13 @@ export interface QuotaAlertPillProps {
 /** Restrained quota alert pill: renders strictly on `low` / `exhausted`, zero footprint otherwise. */
 export const QuotaAlertPill = memo(function QuotaAlertPill({
   quota,
+  fullSnapshot,
   compact = false,
   className = "",
 }: QuotaAlertPillProps) {
   useUiLocale();
   if (!isQuotaAlertState(quota)) return null;
-  const { shortLabel, compactLabel, tooltip } = formatQuotaAlertSummary(quota);
+  const { shortLabel, compactLabel, tooltip } = formatQuotaAlertSummary(quota, fullSnapshot);
   const label = compact ? compactLabel : shortLabel;
   return (
     <PaperTooltip label={tooltip}>

@@ -8,6 +8,8 @@ import type { HarnessSessionMetrics } from "./types.js";
 export interface MemberTelemetryChipProps {
   metrics?: HarnessSessionMetrics;
   quota?: UnifiedQuotaSnapshot | null;
+  /** Untrimmed provider/account snapshot; hover tooltip expands every bucket with active ones pinned. */
+  fullSnapshot?: UnifiedQuotaSnapshot | null;
   variant?: "compact" | "header";
   /** When a dedicated QuotaAlertPill is adjacent, suppress duplicate inline low/exhausted text in header chip while keeping tooltip partition. */
   hideInlineAlertQuota?: boolean;
@@ -36,6 +38,7 @@ function formatPreciseSpeed(rate: number): string {
 export function MemberTelemetryChip({
   metrics,
   quota,
+  fullSnapshot,
   variant = "compact",
   hideInlineAlertQuota = false,
 }: MemberTelemetryChipProps) {
@@ -78,7 +81,7 @@ export function MemberTelemetryChip({
   const hasContext = pct !== undefined || (used !== undefined && used > 0);
   const hasMetrics = hasContext || rate !== undefined;
 
-  const quotaSnippet = formatQuotaTelemetrySnippet(quota);
+  const quotaSnippet = formatQuotaTelemetrySnippet(quota, fullSnapshot);
   const showInlineQuota =
     isHeader &&
     Boolean(quotaSnippet) &&

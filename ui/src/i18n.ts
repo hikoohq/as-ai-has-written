@@ -3352,6 +3352,7 @@ const WRITTEN_MESSAGES: MessageBundle = {
   },
   "written.sec.marketSourceLabel": { "zh-CN": "市场", en: "Market" },
   "written.sec.defaultName": { "zh-CN": "秘书", en: "Secretary" },
+  "written.quota.activeBucketTag": { "zh-CN": "当前消耗", en: "Active" },
 };
 
 i18n.register(WRITTEN_MESSAGES);

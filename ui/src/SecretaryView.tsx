@@ -57,6 +57,7 @@ import {
   resolveSecretaryAutoQuotaDescriptor,
   shouldApplySecretaryQuotaUpdate,
 } from "./quota-auto-refresh.js";
+import { resolveFullQuotaSnapshotForProjected } from "./identity-options.js";
 import {
   evictSecretarySnapshot,
   MAX_ANCHOR_BACKFILL_PAGES,
@@ -129,7 +130,7 @@ export function SecretaryView({
   }
   const initialSnapshot = initialSnapshotRef.current;
 
-  const { adapterCapabilities, mergeQuotaSnapshots } = useWrittenIdentityContext();
+  const { adapterCapabilities, mergeQuotaSnapshots, quotaMap } = useWrittenIdentityContext();
   const [state, setState] = useState<SecretaryStateResponse | null>(() => initialSnapshot?.state ?? null);
   const [loadedSecretaryId, setLoadedSecretaryId] = useState<string | null>(() =>
     initialSnapshot ? secretaryId : null,
@@ -1417,6 +1418,7 @@ export function SecretaryView({
   const canRefreshSecretaryQuota = Boolean(
     resolveSecretaryQuotaScope() && state.quota?.state !== "unsupported",
   );
+  const secretaryFullQuotaSnapshot = resolveFullQuotaSnapshotForProjected(state.quota, quotaMap);
   const secretaryTuiCaps = resolveTuiCapabilities(
     secretaryTargetId,
     adapterCapabilities,
@@ -1606,7 +1608,7 @@ export function SecretaryView({
                 TUI 接管中
               </span>
               {(session.metrics || state.quota) && (
-                <MemberTelemetryChip metrics={session.metrics} quota={state.quota} variant="header" />
+                <MemberTelemetryChip metrics={session.metrics} quota={state.quota} fullSnapshot={secretaryFullQuotaSnapshot} variant="header" />
               )}
             </>
           ) : (
@@ -1630,11 +1632,12 @@ export function SecretaryView({
                     : t("written.fallback.badge.active", "顶班中")}
                 </span>
               )}
-              <QuotaAlertPill quota={state.quota} />
+              <QuotaAlertPill quota={state.quota} fullSnapshot={secretaryFullQuotaSnapshot} />
               {(session.metrics || state.quota) && (
                 <MemberTelemetryChip
                   metrics={session.metrics}
                   quota={state.quota}
+                  fullSnapshot={secretaryFullQuotaSnapshot}
                   variant="header"
                   hideInlineAlertQuota
                 />

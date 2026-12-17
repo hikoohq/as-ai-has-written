@@ -5,7 +5,13 @@ import {
   type QuotaWindow,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
-import { formatQuotaWindowLabel, isPaidCreditsQuotaFallback } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  buildQuotaTooltipWindows,
+  formatQuotaWindowLabel,
+  isPaidCreditsQuotaFallback,
+  shouldOmitQuotaBucketPrefix,
+  stripQuotaWindowBucketPrefix,
+} from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 
 export interface QuotaAlertDisplayData {
@@ -111,25 +117,34 @@ export function windowRemainingPercent(win: QuotaWindow): number | undefined {
   return undefined;
 }
 
-function resolveQuotaWindowLabel(win?: QuotaWindow): string {
+function resolveQuotaWindowLabel(win?: QuotaWindow, singleBucket = false): string {
   if (!win) return "";
   const rawKey = win.key.trim();
   const rawLabel = win.label?.trim();
   if ((!rawLabel && rawKey.toLowerCase() === "balance") || rawLabel?.toLowerCase() === "balance") {
     return "";
   }
-  return formatQuotaWindowLabel(win).trim();
+  const label = formatQuotaWindowLabel(win).trim();
+  return singleBucket ? stripQuotaWindowBucketPrefix(label) : label;
 }
+
+const ACTIVE_WINDOW_TAG_FALLBACK = "当前消耗";
 
 function formatWindowTooltipParts(
   windows?: readonly QuotaWindow[],
   nowMs = Date.now(),
+  options?: { singleBucket?: boolean; activeKeys?: ReadonlySet<string> },
 ): { parts: string[]; hasWindowReset: boolean } {
   let hasWindowReset = false;
+  const singleBucket = options?.singleBucket === true;
+  const activeKeys = options?.activeKeys;
+  const activeTag = t("written.quota.activeBucketTag", ACTIVE_WINDOW_TAG_FALLBACK);
+  const tagged = (winKey: string, text: string) =>
+    activeKeys?.has(winKey) ? `${text}（${activeTag}）` : text;
   const parts = (windows ?? [])
     .map((win) => {
       const remPct = windowRemainingPercent(win);
-      const label = formatQuotaWindowLabel(win);
+      const label = resolveQuotaWindowLabel(win, singleBucket);
       const winReset = formatQuotaResetCountdown(win.resetsAt, nowMs);
       let metric: string | null = null;
       if (remPct !== undefined) {
@@ -140,20 +155,48 @@ function formatWindowTooltipParts(
         })}`;
       }
       if (!metric) {
-        if (!winReset) return null;
+        if (!winReset) return activeKeys?.has(win.key) ? tagged(win.key, label || t("written.quota.inlineQuotaLabel", "额度")) : null;
         hasWindowReset = true;
         return label
-          ? t("written.quota.windowWithReset", "{metric}（{reset}）", { metric: label, reset: winReset })
+          ? tagged(win.key, t("written.quota.windowWithReset", "{metric}（{reset}）", { metric: label, reset: winReset }))
           : winReset;
       }
       if (winReset) {
         hasWindowReset = true;
-        return t("written.quota.windowWithReset", "{metric}（{reset}）", { metric, reset: winReset });
+        return tagged(win.key, t("written.quota.windowWithReset", "{metric}（{reset}）", { metric, reset: winReset }));
       }
-      return metric;
+      return tagged(win.key, metric);
     })
     .filter((item): item is string => Boolean(item));
   return { parts, hasWindowReset };
+}
+
+/**
+ * Expands the tooltip window parts to the untrimmed provider/account snapshot when it carries
+ * additional buckets, keeping full bucket prefixes and tagging the current consumption windows.
+ */
+function resolveFullBucketTooltipParts(
+  quota: UnifiedQuotaSnapshot,
+  fullSnapshot?: UnifiedQuotaSnapshot | null,
+  nowMs = Date.now(),
+): { parts: string[]; expanded: boolean } {
+  if (!fullSnapshot) return { parts: [], expanded: false };
+  const tip = buildQuotaTooltipWindows(quota, fullSnapshot, nowMs);
+  if (!tip.expanded) return { parts: [], expanded: false };
+  const activeTag = t("written.quota.activeBucketTag", ACTIVE_WINDOW_TAG_FALLBACK);
+  const parts = tip.rows
+    .map((row) => {
+      const resetText = formatQuotaResetCountdown(row.resetsAt, nowMs);
+      const pctText = row.remainingPct !== null
+        ? t("written.quota.remPct", "{key} 剩 {pct}%", { key: row.label, pct: row.remainingPct })
+        : row.label;
+      const withReset = resetText
+        ? t("written.quota.windowWithReset", "{metric}（{reset}）", { metric: pctText, reset: resetText })
+        : pctText;
+      return row.active ? `${withReset}（${activeTag}）` : withReset;
+    })
+    .filter(Boolean);
+  return { parts, expanded: parts.length > 0 };
 }
 
 export interface QuotaTelemetrySnippet {
@@ -168,7 +211,11 @@ export interface QuotaTelemetrySnippet {
  * - Compact 264px sidebar uses ONLY `tooltip` inside hover popover (zero inline footprint).
  * - Wide header (`SecretaryView` / `MemberContextPanel`) shows neutral `inlineLabel` + semantic-colored `inlineValue`.
  */
-export function formatQuotaTelemetrySnippet(quota?: UnifiedQuotaSnapshot | null): QuotaTelemetrySnippet | null {
+export function formatQuotaTelemetrySnippet(
+  quota?: UnifiedQuotaSnapshot | null,
+  fullSnapshot?: UnifiedQuotaSnapshot | null,
+  nowMs = Date.now(),
+): QuotaTelemetrySnippet | null {
   if (!quota || quota.state === "unsupported") return null;
   const primaryKey = primaryQuotaWindowKey(quota);
   const primaryWin = quota.windows?.find((w) => w.key === primaryKey) ?? quota.windows?.[0];
@@ -185,7 +232,7 @@ export function formatQuotaTelemetrySnippet(quota?: UnifiedQuotaSnapshot | null)
   if (quota.state === "exhausted") {
     inlineValue = t("written.quota.exhaustedShort", "耗尽");
   } else if (primaryRemPct !== undefined) {
-    const winKey = resolveQuotaWindowLabel(primaryWin);
+    const winKey = resolveQuotaWindowLabel(primaryWin, shouldOmitQuotaBucketPrefix(quota.windows));
     if (winKey) inlineLabel = winKey;
     inlineValue = `${primaryRemPct}%`;
   } else if (balanceText) {
@@ -196,14 +243,19 @@ export function formatQuotaTelemetrySnippet(quota?: UnifiedQuotaSnapshot | null)
   }
 
   const lines: string[] = [`${quotaScopeLabel(quota.scope)} · ${quota.scopeId}`];
-  const { parts: windowParts, hasWindowReset } = formatWindowTooltipParts(quota.windows);
-  if (windowParts.length > 0) lines.push(windowParts.join(" · "));
-  if (hasRemaining) {
-    lines.push(t("written.quota.remaining", "剩余 {value}", { value: formatQuotaUnitValue(quota.remaining!, quota.unit) }));
-  }
-  if (!hasWindowReset) {
-    const resetText = formatQuotaResetCountdown(quota.resetsAt);
-    if (resetText) lines.push(resetText);
+  const fullTip = resolveFullBucketTooltipParts(quota, fullSnapshot, nowMs);
+  if (fullTip.expanded) {
+    lines.push(fullTip.parts.join(" · "));
+  } else {
+    const { parts: windowParts, hasWindowReset } = formatWindowTooltipParts(quota.windows, nowMs);
+    if (windowParts.length > 0) lines.push(windowParts.join(" · "));
+    if (hasRemaining) {
+      lines.push(t("written.quota.remaining", "剩余 {value}", { value: formatQuotaUnitValue(quota.remaining!, quota.unit) }));
+    }
+    if (!hasWindowReset) {
+      const resetText = formatQuotaResetCountdown(quota.resetsAt, nowMs);
+      if (resetText) lines.push(resetText);
+    }
   }
   if (quota.burnRate && Number.isFinite(quota.burnRate.percentPerHour) && quota.burnRate.percentPerHour > 0) {
     const rate = quota.burnRate.percentPerHour >= 10
@@ -216,7 +268,11 @@ export function formatQuotaTelemetrySnippet(quota?: UnifiedQuotaSnapshot | null)
   return { inlineLabel, inlineValue, tone, tooltip: lines.join(" · ") };
 }
 
-export function formatQuotaAlertSummary(quota: UnifiedQuotaSnapshot): {
+export function formatQuotaAlertSummary(
+  quota: UnifiedQuotaSnapshot,
+  fullSnapshot?: UnifiedQuotaSnapshot | null,
+  nowMs = Date.now(),
+): {
   shortLabel: string;
   compactLabel: string;
   tooltip: string;
@@ -228,7 +284,7 @@ export function formatQuotaAlertSummary(quota: UnifiedQuotaSnapshot): {
   const primaryRemPct = primaryWin ? windowRemainingPercent(primaryWin) : undefined;
   const hasRemaining = typeof quota.remaining === "number" && Number.isFinite(quota.remaining);
   const paidFallback = isPaidCreditsQuotaFallback(quota, primaryUsedPct ?? null);
-  const windowLabel = resolveQuotaWindowLabel(primaryWin);
+  const windowLabel = resolveQuotaWindowLabel(primaryWin, shouldOmitQuotaBucketPrefix(quota.windows));
   const windowMetric =
     primaryRemPct !== undefined
       ? windowLabel
@@ -266,14 +322,19 @@ export function formatQuotaAlertSummary(quota: UnifiedQuotaSnapshot): {
           : t("written.quota.lowShort", "偏低");
 
   const lines: string[] = [`${quotaScopeLabel(quota.scope)} · ${quota.scopeId}`];
-  const { parts: windowParts, hasWindowReset } = formatWindowTooltipParts(quota.windows);
-  if (windowParts.length > 0) lines.push(windowParts.join(" · "));
-  if (hasRemaining) {
-    lines.push(t("written.quota.remaining", "剩余 {value}", { value: formatQuotaUnitValue(quota.remaining!, quota.unit) }));
-  }
-  if (!hasWindowReset) {
-    const resetText = formatQuotaResetCountdown(quota.resetsAt);
-    if (resetText) lines.push(resetText);
+  const fullTip = resolveFullBucketTooltipParts(quota, fullSnapshot, nowMs);
+  if (fullTip.expanded) {
+    lines.push(fullTip.parts.join(" · "));
+  } else {
+    const { parts: windowParts, hasWindowReset } = formatWindowTooltipParts(quota.windows, nowMs);
+    if (windowParts.length > 0) lines.push(windowParts.join(" · "));
+    if (hasRemaining) {
+      lines.push(t("written.quota.remaining", "剩余 {value}", { value: formatQuotaUnitValue(quota.remaining!, quota.unit) }));
+    }
+    if (!hasWindowReset) {
+      const resetText = formatQuotaResetCountdown(quota.resetsAt, nowMs);
+      if (resetText) lines.push(resetText);
+    }
   }
   if (quota.message?.trim()) lines.push(quota.message.trim());
 

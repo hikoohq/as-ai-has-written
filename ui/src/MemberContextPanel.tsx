@@ -39,6 +39,7 @@ import {
 } from "./usePrivateSlash.js";
 import { useChatScrollAnchor, type UseChatScrollAnchorResult } from "./useChatScrollAnchor.js";
 import { AvatarBadge, hasMemberQuotaScope, useWrittenIdentityContext } from "./v21-widgets.js";
+import { resolveFullQuotaSnapshotForProjected } from "./identity-options.js";
 import {
   formatDirectFailureReason,
   mergeNormalizedDirectFailures,
@@ -177,7 +178,7 @@ export function MemberContextPanel({
   onStatus,
 }: MemberContextPanelProps) {
   const bridge = useUiBridge();
-  const { adapterCapabilities, identities } = useWrittenIdentityContext();
+  const { adapterCapabilities, identities, quotaMap } = useWrittenIdentityContext();
   const rawLocale = useUiLocale();
   const locale: "zh-CN" | "en" = rawLocale === "en" ? "en" : "zh-CN";
   const { preferences } = useUiPreferences();
@@ -1294,7 +1295,7 @@ export function MemberContextPanel({
                     · {snapshot.targetId}
                   </span>
                 )}
-                <QuotaAlertPill quota={liveStatus?.quota} />
+                <QuotaAlertPill quota={liveStatus?.quota} fullSnapshot={resolveFullQuotaSnapshotForProjected(liveStatus?.quota, quotaMap)} />
                 {roleText && (
                   <>
                     <span className="written-ctx-role-snippet">· {roleText}</span>
@@ -1320,6 +1321,7 @@ export function MemberContextPanel({
                   <MemberTelemetryChip
                     metrics={activeMetrics}
                     quota={liveStatus?.quota}
+                    fullSnapshot={resolveFullQuotaSnapshotForProjected(liveStatus?.quota, quotaMap)}
                     variant="header"
                     hideInlineAlertQuota
                   />

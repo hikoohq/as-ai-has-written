@@ -14,7 +14,12 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { ChatPreviews } from "./chat-previews.js";
-import { buildArchiveCompletedPlan, buildUndoArchivedCompletedItems } from "./group-runtime-status.js";
+import {
+  buildArchiveCompletedPlan,
+  buildUndoArchivedCompletedItems,
+  formatLifecycleChangeFeedback,
+  type GroupSetLifecycleResult,
+} from "./group-runtime-status.js";
 import { SessionListPane } from "./GroupListPane.js";
 import { GroupWorkspaceView } from "./GroupWorkspaceView.js";
 import { RelayCreateDrawer } from "./RelayCreateDrawer.js";
@@ -443,47 +448,20 @@ export function ChatWorkbenchPage({
       if (!bridge) return;
       const key = groupListKey(group.workspaceId);
       void runKeyAction(key, async () => {
-        const res = await bridge.invoke<{
-          workspaceId: string;
-          lifecycle: "active" | "paused" | "completed";
-          stopped?: string[];
-          failed?: { memberId: string; memberName?: string; message: string }[];
-        }>("groups.setLifecycle", {
+        const res = await bridge.invoke<GroupSetLifecycleResult>("groups.setLifecycle", {
           workspaceId: group.workspaceId,
           lifecycle,
         });
         await onRefreshCatalog();
-        const stoppedCount = Array.isArray(res?.stopped) ? res.stopped.length : 0;
-        const failed = Array.isArray(res?.failed) ? res.failed : [];
-        if (lifecycle === "paused") {
-          if (failed.length > 0) {
-            const first = failed[0];
-            const firstName = first.memberName?.trim() || first.memberId;
-            const firstReason = first.message?.trim() || t("written.groups.pauseFailedFallback", "停机未能完成");
-            const more = failed.length > 1 ? t("written.groups.pauseFailedMore", " 等 {count} 人", { count: failed.length }) : "";
-            const msg = t(
-              "written.groups.pausePartialFailed",
-              "已暂停项目组「{name}」，但部分成员未能停止（{member}：{reason}{more}）。请打开成员面板查看并重试。",
-              { name: group.name, member: firstName, reason: firstReason, more },
-            );
-            onStatus(msg, true);
-            toast.push({ tone: "error", text: msg, durationMs: 6000 });
-          } else if (stoppedCount > 0) {
-            const msg = t(
-              "written.groups.pauseStoppedCount",
-              "已暂停项目组「{name}」（已停止 {count} 位成员省额度）。",
-              { name: group.name, count: stoppedCount },
-            );
-            onStatus(msg);
-            toast.push({ tone: "ok", text: msg, sound: "knock" });
-          } else {
-            onStatus(t("written.groups.pauseDone", "已暂停项目组「{name}」。", { name: group.name }));
-          }
-        } else if (lifecycle === "completed") {
-          onStatus(t("written.groups.archiveDone", "已归档项目组「{name}」。", { name: group.name }));
+        const feedback = formatLifecycleChangeFeedback(lifecycle, group.name, res);
+        onStatus(feedback.text, feedback.isError);
+        if (feedback.toastTone === "error") {
+          toast.push({ tone: "error", text: feedback.text, durationMs: 6000 });
+        } else if (feedback.toastTone === "ok") {
+          toast.push({ tone: "ok", text: feedback.text, sound: "knock" });
+        }
+        if (lifecycle === "completed") {
           promptArtifactsCleanupIfReclaimable(group.workspaceId, group.name);
-        } else {
-          onStatus(t("written.groups.resumeDone", "已恢复项目组「{name}」。", { name: group.name }));
         }
       });
     },

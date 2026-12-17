@@ -82,7 +82,7 @@ export const isSlashCommandDraft = (text: string) => isSlashCommandToken(takeFir
 function startTask(step: ProgressStep, members: readonly GroupMember[]): SlashParseResult {
   if (!step.owner) return { ok: false, error: `任务「${step.title}」尚未指定负责人，请先改派。` };
   if (!members.some((m) => m.id === step.owner && m.disabled !== true)) {
-    return { ok: false, error: `任务「${step.title}」负责人不是本组在岗成员，请先改派。` };
+    return { ok: false, error: `任务「${step.title}」负责人不是本组已启用成员，请先改派。` };
   }
   return { ok: true, command: { kind: "start", memberId: step.owner, stepId: step.id, taskTitle: step.title } };
 }
@@ -122,7 +122,7 @@ export function parseGroupSlashCommand(
     } else {
       const fallback = members.find((m) => m.id === leadMemberId && m.disabled !== true)
         ?? members.find((m) => m.disabled !== true);
-      if (!fallback) return { ok: false, error: "当前没有在岗成员可承接任务。" };
+      if (!fallback) return { ok: false, error: "当前没有已启用成员可承接任务。" };
       ownerId = fallback.id;
     }
     title = title.trim();
@@ -154,7 +154,7 @@ export function parseGroupSlashCommand(
     if (!rest) {
       const lead = members.find((m) => m.id === leadMemberId && m.disabled !== true)
         ?? members.find((m) => m.disabled !== true);
-      if (!lead) return { ok: false, error: "当前没有可启动的在岗成员。" };
+      if (!lead) return { ok: false, error: "当前没有可启动的已启用成员。" };
       return { ok: true, command: { kind: "start", memberId: lead.id } };
     }
     const [targetToken] = takeFirstToken(rest);

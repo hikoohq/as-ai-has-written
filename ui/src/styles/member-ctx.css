@@ -265,50 +265,6 @@
   background: var(--sp-line);
 }
 
-/* MembersPane compact pure-icon action controls (≥28×28px hit target) */
-.written-mcompact-icon-btn {
-  width: 28px;
-  height: 28px;
-  min-width: 28px;
-  min-height: 28px;
-  padding: 0;
-  border-radius: var(--sp-radius-m);
-  color: var(--sp-ink-2);
-  transition:
-    background-color 130ms var(--sp-ease-out-fast, ease),
-    color 130ms var(--sp-ease-out-fast, ease),
-    transform 100ms var(--sp-ease-out-fast, ease);
-}
-
-.written-mcompact-icon-btn > .icon {
-  width: 15px;
-  height: 15px;
-}
-
-.written-mcompact-icon-btn:hover:not(:disabled) {
-  background: var(--sp-hover);
-  color: var(--sp-ink);
-}
-
-.written-mcompact-icon-btn.is-start:hover:not(:disabled) {
-  background: var(--sp-tone-ok-soft);
-  color: var(--sp-tone-ok);
-}
-
-.written-mcompact-icon-btn.is-stop:hover:not(:disabled) {
-  background: var(--sp-tone-error-soft);
-  color: var(--sp-tone-error);
-}
-
-.written-mcompact-icon-btn:active:not(:disabled) {
-  transform: scale(0.96);
-}
-
-.written-mcompact-icon-btn:focus-visible {
-  outline: 2px solid var(--sp-focus);
-  outline-offset: 1px;
-}
-
 /* #22 Member telemetry micro-row (264px narrow sidebar) & MemberContextPanel header pill */
 .written-mcompact-metrics-tip {
   display: flex;
@@ -523,12 +479,10 @@
   .written-ctx-role-btn,
   .written-ctx-role-popover-close,
   .written-ctx-ops-item,
-  .written-mcompact-icon-btn,
   .written-telemetry-chip--header {
     transition: none;
   }
-  .written-ctx-role-btn:active,
-  .written-mcompact-icon-btn:active:not(:disabled) {
+  .written-ctx-role-btn:active {
     transform: none;
   }
 }
@@ -536,12 +490,10 @@
 :root[data-sp-reduced-motion="true"] .written-ctx-role-btn,
 :root[data-sp-reduced-motion="true"] .written-ctx-role-popover-close,
 :root[data-sp-reduced-motion="true"] .written-ctx-ops-item,
-:root[data-sp-reduced-motion="true"] .written-mcompact-icon-btn,
 :root[data-sp-reduced-motion="true"] .written-telemetry-chip--header {
   transition: none;
 }
 
-:root[data-sp-reduced-motion="true"] .written-ctx-role-btn:active,
-:root[data-sp-reduced-motion="true"] .written-mcompact-icon-btn:active:not(:disabled) {
+:root[data-sp-reduced-motion="true"] .written-ctx-role-btn:active {
   transform: none;
 }

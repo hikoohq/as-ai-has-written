@@ -59,6 +59,7 @@ export interface ComposerProps {
   workspaceId: string;
   members: GroupMember[];
   leadMemberId: string;
+  lifecycle?: "active" | "paused" | "completed";
   steps: readonly ProgressStep[];
   otherProjects: readonly GroupSummary[];
   steerTarget: GroupMember | null;
@@ -90,6 +91,7 @@ export function Composer({
   workspaceId,
   members,
   leadMemberId,
+  lifecycle = "active",
   steps,
   otherProjects,
   steerTarget,
@@ -771,9 +773,13 @@ export function Composer({
                       "{key} 执行命令 · 支持 /task /reassign /status /start /done /block",
                       { key: sendKeyLabel },
                     )
-                  : isSingleMember
-                    ? t("written.composer.hintSingle", "{shortcut} · 待命时发消息自动唤醒 · 输入 / 可用任务命令", { shortcut: sendHintPair })
-                    : t("written.composer.hintGroup", "{shortcut} · 待命成员被 @ 时自动唤醒", { shortcut: sendHintPair })}
+                  : lifecycle === "paused"
+                    ? t("written.composer.hintPaused", "{shortcut} · 当前项目组已暂停，消息仅留存不自动唤醒成员", { shortcut: sendHintPair })
+                    : lifecycle === "completed"
+                      ? t("written.composer.hintArchived", "{shortcut} · 当前项目组已归档，恢复后才可唤醒成员", { shortcut: sendHintPair })
+                      : isSingleMember
+                        ? t("written.composer.hintSingle", "{shortcut} · 待命时发消息自动唤醒 · 输入 / 可用任务命令", { shortcut: sendHintPair })
+                        : t("written.composer.hintGroup", "{shortcut} · 待命成员被 @ 时自动唤醒", { shortcut: sendHintPair })}
             </span>
           </div>
           <div className="written-composer-foot-end">

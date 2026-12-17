@@ -933,7 +933,7 @@ export function GroupEditorForm({
     const pmId = pageDraft.draft.collab.patrolMemberId;
     const targetId = pmId && enabledMemberOptions.some((o) => o.value === pmId) ? pmId : effectiveLeadId;
     const state = statuses.get(targetId)?.status.state;
-    if (state === "stopped") return "持续巡检已开启 · 目标未启动（不会自动冷启动，请先启动该成员会话）";
+    if (state === "stopped") return "持续巡检已开启 · 目标待命中（不会自动冷启动，请先启动该成员会话）";
     if (state === "error" || state === "exited" || state === "unknown") {
       return "持续巡检已开启 · 目标异常（请检查或重启该成员会话）";
     }

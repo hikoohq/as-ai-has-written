@@ -12,6 +12,7 @@ import {
   type StatusTone,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { normalizeDocName } from "./doc-refs.js";
+import { t } from "./i18n.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   formatRelativeTime,
@@ -28,20 +29,31 @@ import {
 } from "./types.js";
 import { useFloatingPanel } from "./useFloatingPanel.js";
 
-const PROGRESS_STATUS_META: Record<ProgressStatus, { label: string; tone: StatusTone }> = {
-  in_progress: { label: "进行中", tone: "working" },
-  waiting: { label: "等待中", tone: "waiting" },
-  blocked: { label: "阻塞", tone: "error" },
-  paused: { label: "已暂停", tone: "idle" },
-  completed: { label: "已完成", tone: "ok" },
-};
+function getProgressStatusMeta(status: ProgressStatus): { label: string; tone: StatusTone } {
+  switch (status) {
+    case "in_progress":
+      return { label: t("written.progress.status.in_progress", "进行中"), tone: "working" };
+    case "waiting":
+      return { label: t("written.progress.status.waiting", "等待中"), tone: "waiting" };
+    case "blocked":
+      return { label: t("written.progress.status.blocked", "阻塞"), tone: "error" };
+    case "paused":
+      return { label: t("written.progress.status.paused", "已暂停"), tone: "idle" };
+    case "completed":
+      return { label: t("written.progress.status.completed", "已完成"), tone: "ok" };
+    default:
+      return { label: status, tone: "idle" };
+  }
+}
 
-const STEP_STATUS_OPTIONS: readonly { value: ProgressStepStatus; label: string }[] = [
-  { value: "queued", label: "排队中" },
-  { value: "in_progress", label: "进行中" },
-  { value: "blocked", label: "阻塞" },
-  { value: "done", label: "已完成" },
-];
+function getStepStatusOptions(): { value: ProgressStepStatus; label: string }[] {
+  return [
+    { value: "queued", label: t("written.progress.step.queued", "排队中") },
+    { value: "in_progress", label: t("written.progress.step.in_progress", "进行中") },
+    { value: "blocked", label: t("written.progress.step.blocked", "阻塞") },
+    { value: "done", label: t("written.progress.step.done", "已完成") },
+  ];
+}
 
 const DONE_CHECK_SVG = (
   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -73,11 +85,38 @@ function summarizeSteps(steps: ProgressStep[]): {
   const total = steps.length;
   const done = steps.filter((s) => s.status === "done").length;
   const blocked = steps.find((s) => s.status === "blocked");
-  if (blocked) return { done, total, highlight: { cls: "is-blocked", text: `阻塞：${blocked.title}` } };
+  if (blocked) {
+    return {
+      done,
+      total,
+      highlight: {
+        cls: "is-blocked",
+        text: t("written.progress.highlightBlocked", "阻塞：{title}", { title: blocked.title }),
+      },
+    };
+  }
   const active = steps.find((s) => s.status === "in_progress");
-  if (active) return { done, total, highlight: { cls: "is-active", text: `进行中：${active.title}` } };
+  if (active) {
+    return {
+      done,
+      total,
+      highlight: {
+        cls: "is-active",
+        text: t("written.progress.highlightActive", "进行中：{title}", { title: active.title }),
+      },
+    };
+  }
   const next = steps.find((s) => s.status === "queued");
-  if (next) return { done, total, highlight: { cls: "is-next", text: `下一步：${next.title}` } };
+  if (next) {
+    return {
+      done,
+      total,
+      highlight: {
+        cls: "is-next",
+        text: t("written.progress.highlightNext", "下一步：{title}", { title: next.title }),
+      },
+    };
+  }
   return { done, total, highlight: null };
 }
 
@@ -294,7 +333,7 @@ export function ProgressBar({
 
   if (!progress) return null;
 
-  const statusMeta = PROGRESS_STATUS_META[progress.status] ?? { label: progress.status, tone: "idle" as StatusTone };
+  const statusMeta = getProgressStatusMeta(progress.status);
   const summaryStats = summarizeSteps(progress.steps);
   const completionPct =
     summaryStats.total > 0
@@ -558,7 +597,7 @@ export function ProgressBar({
                                     ariaLabel={`修改任务 ${step.id} 状态`}
                                     size="small"
                                     className="written-step-status-select"
-                                    options={STEP_STATUS_OPTIONS}
+                                    options={getStepStatusOptions()}
                                     value={step.status}
                                     disabled={statusBusy || reassignBusy}
                                     onChange={(val) => {

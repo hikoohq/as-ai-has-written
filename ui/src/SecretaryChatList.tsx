@@ -803,7 +803,7 @@ export function SecretaryChatList({
     () => sortSequencedChatByAnchor(messages, (m) => m.role === "secretary"),
     [messages],
   );
-  const renderItems = useMemo(() => groupChatItems(orderedMessages), [orderedMessages]);
+  const renderItems = useMemo(() => groupChatItems(orderedMessages), [orderedMessages, locale]);
   const [quoteFlashedId, setQuoteFlashedId] = useState<string | null>(null);
   const [openActionsMsgId, setOpenActionsMsgId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ images: readonly ChatAttachmentItem[]; index: number } | null>(null);

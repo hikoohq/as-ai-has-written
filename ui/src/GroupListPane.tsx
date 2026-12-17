@@ -819,6 +819,7 @@ export function SessionListPane({
       const alert = alertByWorkspace.get(group.workspaceId);
       const runtime = deriveGroupRuntimeStatus(group, alert);
       const running = runtime.runningCount;
+      const online = runtime.onlineCount;
       const errors = runtime.errorCount;
       const blockedCount = runtime.blockedCount;
       const isProgressBlocked = runtime.isProgressBlocked;
@@ -863,6 +864,8 @@ export function SessionListPane({
         summary = t("written.sidebar.groupNoMembers", "暂无可用成员");
       } else if (secName) {
         summary = t("written.sidebar.groupSecMembers", "秘书 {name} · {count} 人", { name: secName, count: group.members });
+      } else if (online > 0) {
+        summary = t("written.sidebar.groupIdleMembers", "{count} 位成员空闲", { count: online });
       } else {
         summary = t("written.sidebar.groupStandbyMembers", "{count} 位成员待命", { count: group.members });
       }

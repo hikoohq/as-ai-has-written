@@ -359,3 +359,75 @@ export function buildArchiveCompletedPlan(
     undoItems,
   };
 }
+
+export interface GroupSetLifecycleResult {
+  workspaceId: string;
+  lifecycle: GroupLifecycle;
+  stopped?: string[];
+  failed?: { memberId: string; memberName?: string; message: string }[];
+}
+
+export interface GroupLifecycleFeedback {
+  text: string;
+  isError: boolean;
+  toastTone?: "ok" | "error";
+}
+
+/**
+ * Formats bilingual user-facing feedback for `groups.setLifecycle` results,
+ * shared across the left sidebar (`ChatWorkbenchPage`) and workspace detail (`useWorkspaceData`).
+ */
+export function formatLifecycleChangeFeedback(
+  lifecycle: GroupLifecycle,
+  groupName: string,
+  res?: Pick<GroupSetLifecycleResult, "stopped" | "failed"> | null,
+): GroupLifecycleFeedback {
+  const name = groupName.trim() || t("written.groups.unnamed", "未命名项目组");
+  if (lifecycle === "paused") {
+    const failed = Array.isArray(res?.failed) ? res.failed : [];
+    const stoppedCount = Array.isArray(res?.stopped) ? res.stopped.length : 0;
+    if (failed.length > 0) {
+      const first = failed[0];
+      const firstName = first.memberName?.trim() || first.memberId;
+      const firstReason = first.message?.trim() || t("written.groups.pauseFailedFallback", "停机未能完成");
+      const more =
+        failed.length > 1
+          ? t("written.groups.pauseFailedMore", " 等 {count} 人", { count: failed.length })
+          : "";
+      return {
+        text: t(
+          "written.groups.pausePartialFailed",
+          "已暂停项目组「{name}」，但部分成员未能停止（{member}：{reason}{more}）。请打开成员面板查看并重试。",
+          { name, member: firstName, reason: firstReason, more },
+        ),
+        isError: true,
+        toastTone: "error",
+      };
+    }
+    if (stoppedCount > 0) {
+      return {
+        text: t(
+          "written.groups.pauseStoppedCount",
+          "已暂停项目组「{name}」（已停止 {count} 位成员省额度）。",
+          { name, count: stoppedCount },
+        ),
+        isError: false,
+        toastTone: "ok",
+      };
+    }
+    return {
+      text: t("written.groups.pauseDone", "已暂停项目组「{name}」。", { name }),
+      isError: false,
+    };
+  }
+  if (lifecycle === "completed") {
+    return {
+      text: t("written.groups.archiveDone", "已归档项目组「{name}」。", { name }),
+      isError: false,
+    };
+  }
+  return {
+    text: t("written.groups.resumeDone", "已恢复项目组「{name}」。", { name }),
+    isError: false,
+  };
+}

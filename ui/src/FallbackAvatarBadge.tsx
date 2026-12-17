@@ -90,7 +90,6 @@ export function FallbackAvatarBadge({
       className={className ? `written-fb-avatar-wrap ${className}` : "written-fb-avatar-wrap"}
       data-fallback-avatar="true"
       data-origin-recovered={meta.originRecovered ? "true" : undefined}
-      title={meta.tooltip}
     >
       <AvatarBadge
         src={meta.primarySrc}
@@ -104,7 +103,6 @@ export function FallbackAvatarBadge({
       <span
         className={`written-fb-avatar-origin${meta.originRecovered ? " is-recovered" : ""}`}
         data-fallback-origin-badge=""
-        title={meta.tooltip}
       >
         <AvatarBadge
           src={meta.originSrc}

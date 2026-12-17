@@ -1311,11 +1311,11 @@ export function formatRelativeTime(iso: string): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 60) return "刚刚";
+  if (diffSec < 60) return t("written.time.justNow", "刚刚");
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} 分钟前`;
+  if (diffMin < 60) return t("written.time.minAgo", "{n} 分钟前", { n: diffMin });
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour} 小时前`;
+  if (diffHour < 24) return t("written.time.hourAgo", "{n} 小时前", { n: diffHour });
   const d = new Date(ms);
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
@@ -1465,15 +1465,21 @@ export function formatRunDuration(sinceIso?: string, nowMs = Date.now()): string
   const ms = Date.parse(sinceIso);
   if (!Number.isFinite(ms) || ms <= 0) return "";
   const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
-  if (diffSec < 60) return "工作 <1m";
+  if (diffSec < 60) return t("written.time.workLessMin", "工作 <1m");
   const totalMin = Math.floor(diffSec / 60);
-  if (totalMin < 60) return `工作 ${totalMin}m`;
+  if (totalMin < 60) return t("written.time.workMin", "工作 {m}m", { m: totalMin });
   const totalHours = Math.floor(totalMin / 60);
   const remMin = totalMin % 60;
-  if (totalHours < 24) return remMin > 0 ? `工作 ${totalHours}h ${remMin}m` : `工作 ${totalHours}h`;
+  if (totalHours < 24) {
+    return remMin > 0
+      ? t("written.time.workHourMin", "工作 {h}h {m}m", { h: totalHours, m: remMin })
+      : t("written.time.workHour", "工作 {h}h", { h: totalHours });
+  }
   const days = Math.floor(totalHours / 24);
   const remHours = totalHours % 24;
-  return remHours > 0 ? `工作 ${days}d ${remHours}h` : `工作 ${days}d`;
+  return remHours > 0
+    ? t("written.time.workDayHour", "工作 {d}d {h}h", { d: days, h: remHours })
+    : t("written.time.workDay", "工作 {d}d", { d: days });
 }
 
 export function formatCompactRelativeTime(iso?: string, nowMs = Date.now()): string {
@@ -1481,13 +1487,13 @@ export function formatCompactRelativeTime(iso?: string, nowMs = Date.now()): str
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms) || ms <= 86_400_000) return "";
   const diffSec = Math.floor((nowMs - ms) / 1000);
-  if (diffSec < 60) return "刚刚";
+  if (diffSec < 60) return t("written.time.justNow", "刚刚");
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}分钟前`;
+  if (diffMin < 60) return t("written.time.compactMinAgo", "{n}分钟前", { n: diffMin });
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour}小时前`;
+  if (diffHour < 24) return t("written.time.compactHourAgo", "{n}小时前", { n: diffHour });
   const diffDay = Math.floor(diffHour / 24);
-  if (diffDay < 7) return `${diffDay}天前`;
+  if (diffDay < 7) return t("written.time.compactDayAgo", "{n}天前", { n: diffDay });
   const d = new Date(ms);
   const nowDate = new Date(nowMs);
   return d.getFullYear() === nowDate.getFullYear()

@@ -389,9 +389,7 @@ export function resolveFallbackAvatarMeta(opts: {
   const cleanCurrentName =
     stripHarnessDisplaySuffix(currentIdentity?.name ?? "").trim() ||
     displayName.trim() ||
-    source?.identity?.trim() ||
-    source?.harness?.trim() ||
-    "";
+    t("written.fallback.avatar.fallbackIdentity", "备选身份");
 
   if (!origin) {
     return {
@@ -406,14 +404,21 @@ export function resolveFallbackAvatarMeta(opts: {
 
   const originIdentity = findIdentityByRef(origin, identities);
   const originSrc = originIdentity?.avatar?.trim() || undefined;
+  const rawOriginLabel = stripHarnessDisplaySuffix(fallbackStatus?.originLabel ?? "").trim();
+  const safeOriginLabel =
+    rawOriginLabel && rawOriginLabel !== origin.identity?.trim() && rawOriginLabel !== origin.harness?.trim()
+      ? rawOriginLabel
+      : "";
   const originName =
     stripHarnessDisplaySuffix(originIdentity?.name ?? "").trim() ||
-    stripHarnessDisplaySuffix(fallbackStatus?.originLabel ?? "").trim() ||
-    origin.identity?.trim() ||
-    origin.harness?.trim() ||
-    "";
+    safeOriginLabel ||
+    t("written.fallback.avatar.originIdentity", "原身份");
   const originRecovered = Boolean(fallbackStatus?.originRecovered);
-  const primarySrc = currentIdentityAvatar || customAvatar || fallbackPrimarySrc?.trim() || undefined;
+  const fallbackPrimary = fallbackPrimarySrc?.trim() || undefined;
+  const primarySrc = currentIdentity
+    ? currentIdentityAvatar
+    : (customAvatar && customAvatar !== originSrc ? customAvatar : undefined) ||
+      (fallbackPrimary && fallbackPrimary !== originSrc ? fallbackPrimary : undefined);
   const tooltip = originRecovered
     ? t(
         "written.fallback.avatar.recoveredTip",
@@ -645,9 +650,14 @@ export interface ChatFallbackAlertItem {
 
 export function fallbackOriginDisplayLabel(status?: FallbackStatusSnapshot): string {
   if (!status) return "";
-  if (status.originLabel?.trim()) return status.originLabel.trim();
-  if (!status.origin) return "";
-  return status.origin.identity || status.origin.harness || "";
+  const rawLabel = stripHarnessDisplaySuffix(status.originLabel ?? "").trim();
+  if (!rawLabel) return "";
+  const originId = status.origin?.identity?.trim();
+  const originHarness = status.origin?.harness?.trim();
+  if ((originId && rawLabel === originId) || (originHarness && rawLabel === originHarness)) {
+    return "";
+  }
+  return rawLabel;
 }
 
 /**

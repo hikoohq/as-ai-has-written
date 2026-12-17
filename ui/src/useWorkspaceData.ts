@@ -12,6 +12,7 @@ import {
   type AutoQuotaRefreshTarget,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { formatLifecycleChangeFeedback, type GroupSetLifecycleResult } from "./group-runtime-status.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
@@ -427,29 +428,17 @@ export function useWorkspaceData({
     const nextLifecycle = groupLifecycle(currentGroup) === "active" ? "paused" : "active";
     setTogglingLifecycle(true);
     try {
-      const res = await bridge.invoke<{
-        workspaceId: string;
-        lifecycle: "active" | "paused" | "completed";
-        stopped?: string[];
-        failed?: { memberId: string; memberName?: string; message: string }[];
-      }>("groups.setLifecycle", { workspaceId, lifecycle: nextLifecycle });
+      const res = await bridge.invoke<GroupSetLifecycleResult>("groups.setLifecycle", {
+        workspaceId,
+        lifecycle: nextLifecycle,
+      });
       await Promise.all([loadGroupDetail(), loadStatuses(), loadChat(), onRefreshCatalog()]);
-      if (nextLifecycle === "paused") {
-        const failed = Array.isArray(res?.failed) ? res.failed : [];
-        const stoppedCount = Array.isArray(res?.stopped) ? res.stopped.length : 0;
-        if (failed.length > 0) {
-          const first = failed[0];
-          const firstName = first.memberName?.trim() || first.memberId;
-          const firstReason = first.message?.trim() || "停机未能完成";
-          onStatus(`项目组已暂停，但部分成员未能停止（${firstName}：${firstReason}）。`, true);
-        } else if (stoppedCount > 0) {
-          onStatus(`项目组已暂停（已停止 ${stoppedCount} 位成员省额度）。`);
-        } else {
-          onStatus("项目组已暂停。");
-        }
-      } else {
-        onStatus("项目组已恢复进行。");
-      }
+      const feedback = formatLifecycleChangeFeedback(
+        nextLifecycle,
+        currentGroup.name || workspaceId,
+        res,
+      );
+      onStatus(feedback.text, feedback.isError);
       return nextLifecycle;
     } catch (err) {
       onStatus(formatVortexError(err), true);
@@ -552,7 +541,11 @@ export function useWorkspaceData({
       try {
         await bridge.invoke("members.start", { workspaceId, memberId });
         await loadStatuses();
-        onStatus(`已启动成员「${memberNamesRef.current.get(memberId) ?? memberId}」。`);
+        onStatus(
+          t("written.members.toastStarted", "已启动成员「{name}」。", {
+            name: memberNamesRef.current.get(memberId) ?? memberId,
+          }),
+        );
         return true;
       } catch (err) {
         const msg = formatVortexError(err);
@@ -565,12 +558,21 @@ export function useWorkspaceData({
   );
 
   const stopMember = useCallback(
-    async (memberId: string) => {
+    async (memberId: string, opts?: { reason?: "clear_error" }) => {
       if (!bridge) return;
       try {
         await bridge.invoke("members.stop", { workspaceId, memberId });
         await loadStatuses();
-        onStatus(`已停止成员「${memberNamesRef.current.get(memberId) ?? memberId}」。`);
+        const name = memberNamesRef.current.get(memberId) ?? memberId;
+        if (opts?.reason === "clear_error") {
+          onStatus(
+            t("written.members.toastErrorCleared", "已清除「{name}」的异常，成员已回到待命。", {
+              name,
+            }),
+          );
+        } else {
+          onStatus(t("written.members.toastStopped", "已停止成员「{name}」。", { name }));
+        }
       } catch (err) {
         onStatus(formatVortexError(err), true);
       }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { quotaScopeKey, type QuotaGetResult } from "@hikoo-core/ai-law-contracts";
-import { i18n } from "@hikoo-core/ai-weaver-ui";
+import { i18n, stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import {
   ActionMenu, Button, ConfirmDialog, DetailBar, EmptyState, Notice, Select, StatusBadge,
   isFreshValidQuotaSnapshot, supportsTuiResume, useAutoQuotaRefresh, useUiBridge, useUiEvent, useUiPreferences, formatVortexError,
@@ -374,11 +374,13 @@ export function SecretaryView({
   const secretaryName = state ? secretaryDisplayName(state.config, identities) : "秘书";
   const identityLabel = (cfg: { identity?: string; harness?: string }) => {
     const key = cfg.identity ? `identity:${cfg.identity}` : cfg.harness ? `harness:${cfg.harness}` : "";
-    if (!key) return "未绑定身份";
-    const found = identities.find((i) => i.id === key);
-    const rawId = cfg.identity || cfg.harness || "";
-    if (found) return `${found.name} (${rawId})`;
-    return cfg.identity ? cfg.identity : `${cfg.harness}（默认）`;
+    if (!key) return t("written.sec.noIdentity", "未绑定身份");
+    const found =
+      identities.find((i) => i.id === key) ??
+      (cfg.identity ? identities.find((i) => i.ref?.identity === cfg.identity) : undefined) ??
+      (cfg.harness ? identities.find((i) => !i.ref?.identity && i.ref?.harness === cfg.harness) : undefined);
+    if (found) return stripHarnessDisplaySuffix(found.name).trim() || found.name;
+    return t("written.sec.unknownIdentity", "已配置身份");
   };
 
   const clearLiveTurn = useCallback(() => {

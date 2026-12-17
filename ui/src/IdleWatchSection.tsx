@@ -218,7 +218,7 @@ export function IdleWatchSection({
             <p className="iw-mode-hint">
               {mode === "lanes"
                 ? "各角色组独立计时提醒负责人，组内全员停机自动免报清零；全队共同超时仍兜底转交秘书或您。"
-                : "全队所有在岗成员均无进展满阈值后提醒负责人，持续超时转交秘书或您。"}
+                : "全队所有已启用成员均无进展满阈值后提醒负责人，持续超时转交秘书或您。"}
             </p>
 
             <div className="iw-thresholds">
@@ -342,7 +342,7 @@ export function IdleWatchSection({
                               />
                               <span
                                 className="iw-lane-count"
-                                title={`共选 ${lane.memberIds.length} 人，其中在岗 ${activeCount} 人`}
+                                title={`共选 ${lane.memberIds.length} 人，其中已启用 ${activeCount} 人`}
                               >
                                 {activeCount}/{lane.memberIds.length} 人
                               </span>
@@ -458,7 +458,7 @@ export function IdleWatchSection({
                       title={unassignedEnabled.map((m) => m.label).join("、")}
                     >
                       <span className="iw-unassigned-label">
-                        未分组在岗（{unassignedEnabled.length}）：
+                        未分组已启用（{unassignedEnabled.length}）：
                       </span>
                       <span>
                         {unassignedEnabled.length > 6

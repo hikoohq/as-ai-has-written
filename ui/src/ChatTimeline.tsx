@@ -936,6 +936,7 @@ export function ChatTimeline({
   }, []);
   const sessionKey = `group:${workspaceId}`;
 
+  const locale = useUiLocale();
   const { identities } = useWrittenIdentityContext();
   const memberNames = useMemo(
     () => new Map(group.members.map((m) => [m.id, memberDisplayName(m, identities)])),
@@ -1053,7 +1054,7 @@ export function ChatTimeline({
       rowItems: rows,
       effectiveLimit: nextLimit,
     };
-  }, [chat?.events, chat?.replyPreviews, hideSystemNotices, renderLimit, sessionKey]);
+  }, [chat?.events, chat?.replyPreviews, hideSystemNotices, locale, renderLimit, sessionKey]);
 
   const allItemKeys = useMemo(() => allMessages.map((m) => m.id), [allMessages]);
   const itemKeys = useMemo(() => visibleMessages.map((m) => m.id), [visibleMessages]);

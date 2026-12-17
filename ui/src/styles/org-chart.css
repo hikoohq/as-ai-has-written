@@ -19,6 +19,11 @@
   border-bottom: 1px solid var(--sp-line);
   margin-bottom: 6px;
 }
+.woc-sidebar-summary {
+  padding: 5px 10px;
+  margin-bottom: 0;
+  background: var(--sp-paper);
+}
 
 /* ---- Semantic Role Tone Tokens (Day/Night AA >= 4.5:1 text on tinted raised paper) ---- */
 [data-role-tone="brand"] {
@@ -396,7 +401,6 @@
   white-space: nowrap;
   min-width: 0;
 }
-.woc-tree-run-wrap { flex: none; display: inline-flex; }
 .woc-tree-standby-block {
   margin-top: 4px;
   padding-top: 6px;

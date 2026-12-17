@@ -1316,6 +1316,7 @@ export function GroupWorkspaceView({
               workspaceId={workspaceId}
               members={data.group.members}
               leadMemberId={data.group.leadMemberId}
+              lifecycle={groupLifecycle(data.group)}
               steps={data.progress?.steps ?? []}
               otherProjects={otherProjects}
               steerTarget={null}
@@ -1455,6 +1456,7 @@ export function GroupWorkspaceView({
                 workspaceId={workspaceId}
                 group={data.group}
                 statuses={data.statuses}
+                statusesLoaded={data.statusesLoaded}
                 memberAvatars={memberAvatars}
                 onStartMember={async (id) => { await data.startMember(id); }}
                 onStopMember={stopMember}

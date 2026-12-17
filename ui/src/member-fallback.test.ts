@@ -2,6 +2,8 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 import {
+  formatCompactRelativeTime,
+  formatRunDuration,
   labelForSecretaryState,
   memberDisplayName,
   secretaryDisplayName,
@@ -11,6 +13,8 @@ import {
   type IdentityOption,
   type StandardIdentityItem,
 } from "./types.js";
+import { t } from "./i18n.js";
+import { formatLifecycleChangeFeedback } from "./group-runtime-status.js";
 import {
   appendFallbackIdentity,
   collectChatFallbackAlerts,
@@ -749,6 +753,128 @@ describe("member modal edit reconciliation across regenerated keys & concurrent 
       assert.equal(labelForSecretaryState("idle", false), "Idle");
       assert.equal(labelForSecretaryState("running", false), "Working");
       assert.equal(labelForSecretaryState("unknown", false), "Error");
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("never leaks raw identity/harness IDs in fallback avatar meta or avoids glyph-vs-origin collision (R-F1)", () => {
+    const prev = i18n.get();
+    try {
+      const identities: StandardIdentityItem[] = [
+        {
+          id: "identity:orig",
+          name: "主力猫猫",
+          avatar: "avatar://orig.png",
+          ref: { identity: "orig" },
+          issues: [],
+        },
+        {
+          id: "identity:backup-nopic",
+          name: "无图顶班龙",
+          ref: { identity: "backup-nopic" },
+          issues: [],
+        },
+      ];
+
+      i18n.set("zh-CN");
+      // Missing origin identity from catalog: must never leak raw origin.identity or origin.harness
+      const missingOrigin = resolveFallbackAvatarMeta({
+        source: {
+          identity: "ghost-backup-id",
+          harness: "claude-code-cli",
+          fallbackOrigin: { identity: "deleted-orig-id" },
+        },
+        fallbackStatus: {
+          active: true,
+          origin: { identity: "deleted-orig-id" },
+          originLabel: "deleted-orig-id",
+        },
+        identities,
+        displayName: "测试席位",
+      });
+      assert.equal(missingOrigin.originName, "原身份");
+      assert.equal(missingOrigin.currentName, "测试席位");
+      assert.ok(!missingOrigin.tooltip?.includes("deleted-orig-id"));
+      assert.ok(!missingOrigin.tooltip?.includes("ghost-backup-id"));
+      assert.ok(!missingOrigin.tooltip?.includes("claude-code-cli"));
+      assert.equal(
+        fallbackOriginDisplayLabel({ active: true, origin: { identity: "deleted-orig-id" } }),
+        "",
+      );
+      assert.equal(
+        fallbackOriginDisplayLabel({
+          active: true,
+          origin: { identity: "deleted-orig-id" },
+          originLabel: "deleted-orig-id",
+        }),
+        "",
+      );
+
+      // Matched covering identity without avatar image must render glyph instead of seat's origin avatar
+      const noCollision = resolveFallbackAvatarMeta({
+        source: {
+          identity: "backup-nopic",
+          overrideAvatar: "avatar://orig.png",
+          fallbackOrigin: { identity: "orig" },
+        },
+        fallbackStatus: { active: true, origin: { identity: "orig" } },
+        identities,
+        displayName: "席位名称",
+        fallbackPrimarySrc: "avatar://orig.png",
+      });
+      assert.equal(noCollision.primarySrc, undefined);
+      assert.equal(noCollision.primaryName, "无图顶班龙");
+      assert.equal(noCollision.originSrc, "avatar://orig.png");
+
+      // Chinese inline fallback badge tip must name fallback as covering and origin as original
+      assert.equal(
+        t("written.fallback.badge.activeTip", "", { origin: "主力猫猫" }),
+        "当前由备选身份顶班，原身份为「主力猫猫」",
+      );
+
+      i18n.set("en");
+      const enMissing = resolveFallbackAvatarMeta({
+        source: { identity: "ghost-id", fallbackOrigin: { identity: "deleted-orig-id" } },
+        fallbackStatus: { active: true, origin: { identity: "deleted-orig-id" } },
+        identities,
+        displayName: "Dev Seat",
+      });
+      assert.equal(enMissing.originName, "Original identity");
+      assert.ok(!enMissing.tooltip?.includes("deleted-orig-id"));
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("formats lifecycle feedback and relative/work durations cleanly in zh-CN and en (R-F6)", () => {
+    const prev = i18n.get();
+    try {
+      const now = Date.parse("2026-12-17T12:10:00Z");
+      const eightMinAgo = "2026-12-17T12:02:00Z";
+
+      i18n.set("zh-CN");
+      assert.equal(formatCompactRelativeTime(eightMinAgo, now), "8分钟前");
+      assert.equal(formatRunDuration(eightMinAgo, now), "工作 8m");
+      const zhPaused = formatLifecycleChangeFeedback("paused", "星河核心", { stopped: ["a", "b"] });
+      assert.equal(zhPaused.isError, false);
+      assert.equal(zhPaused.toastTone, "ok");
+      assert.ok(zhPaused.text.includes("星河核心") && zhPaused.text.includes("2"));
+
+      i18n.set("en");
+      assert.equal(formatCompactRelativeTime(eightMinAgo, now), "8m ago");
+      assert.equal(formatRunDuration(eightMinAgo, now), "Worked 8m");
+      const enPaused = formatLifecycleChangeFeedback("paused", "Galaxy", { stopped: ["a"] });
+      assert.equal(enPaused.isError, false);
+      assert.ok(enPaused.text.includes("Paused") && enPaused.text.includes("Galaxy"));
+      const enFailed = formatLifecycleChangeFeedback("paused", "Galaxy", {
+        failed: [{ memberId: "m1", memberName: "Lead", message: "timeout" }],
+      });
+      assert.equal(enFailed.isError, true);
+      assert.equal(enFailed.toastTone, "error");
+      assert.ok(enFailed.text.includes("Lead") && enFailed.text.includes("timeout"));
+      const enResumed = formatLifecycleChangeFeedback("active", "Galaxy");
+      assert.equal(enResumed.text, 'Resumed "Galaxy".');
     } finally {
       i18n.set(prev);
     }

@@ -16,90 +16,9 @@
   white-space: nowrap;
 }
 
-.written-usage-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  min-width: 0;
-  padding: 6px 9px;
-  margin-bottom: 6px;
-  border: 1px solid var(--sp-line);
-  border-radius: var(--sp-radius-m);
-  background: var(--sp-paper-raised);
-  color: var(--sp-ink-2);
-  font-family: var(--sp-font-body);
-  font-size: var(--sp-text-data-tiny);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease,
-    transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .written-usage-strip:hover {
-    border-color: var(--sp-line-gold, var(--sp-line-strong));
-    background: var(--sp-hover);
-    color: var(--sp-ink);
-  }
-}
-
-.written-usage-strip:active {
-  transform: scale(0.98);
-}
-
-.written-usage-strip:focus-visible,
 .wgu-seat-head:focus-visible {
   outline: 2px solid var(--sp-focus);
   outline-offset: -2px;
-}
-
-.written-usage-strip-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.written-usage-strip-left .icon {
-  flex: none;
-  width: 13px;
-  height: 13px;
-  color: var(--sp-gold);
-}
-
-.written-usage-strip-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 500;
-}
-
-.written-usage-strip-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  font-variant-numeric: tabular-nums;
-  color: var(--sp-ink);
-  font-weight: 600;
-}
-
-.written-usage-strip-right.is-empty {
-  color: var(--sp-ink-3);
-  font-weight: 400;
-}
-
-.written-usage-strip-right .icon {
-  width: 12px;
-  height: 12px;
-  color: var(--sp-ink-3);
 }
 
 /* ── GroupUsageDrawer interior ── */
@@ -545,23 +464,13 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .written-usage-strip,
   .wgu-seat-head,
   .wgu-seat-chevron {
     transition: none;
   }
-
-  .written-usage-strip:active {
-    transform: none;
-  }
 }
 
-:root[data-sp-reduced-motion="true"] .written-usage-strip,
 :root[data-sp-reduced-motion="true"] .wgu-seat-head,
 :root[data-sp-reduced-motion="true"] .wgu-seat-chevron {
   transition: none;
-}
-
-:root[data-sp-reduced-motion="true"] .written-usage-strip:active {
-  transform: none;
 }

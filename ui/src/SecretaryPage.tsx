@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { isEvaluationFeatureEnabled } from "@hikoo-core/ai-law-contracts";
+import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import {
   MarketPanel,
   AvatarBadge,
@@ -819,11 +820,18 @@ export function SecretaryPage({
       ...(modeBadge ? [modeBadge] : []),
       ...(patrolBadge ? [patrolBadge] : []),
     ];
-    const identityLabel =
-      sec.identity ||
-      (sec.harness
-        ? t("written.sec.card.defaultHarness", "{harness}（默认）", { harness: sec.harness })
-        : t("written.sec.card.noIdentity", "未选身份"));
+    const matchedIdentity = sec.identity
+      ? standardIdentities.find((item) => !item.default && item.ref?.identity === sec.identity) ??
+        standardIdentities.find((item) => item.ref?.identity === sec.identity)
+      : sec.harness
+        ? standardIdentities.find((item) => item.default && item.ref?.harness === sec.harness) ??
+          standardIdentities.find((item) => !item.ref?.identity && item.ref?.harness === sec.harness)
+        : undefined;
+    const identityLabel = matchedIdentity
+      ? stripHarnessDisplaySuffix(matchedIdentity.name).trim() || matchedIdentity.name
+      : sec.identity || sec.harness
+        ? t("written.sec.unknownIdentity", "已配置身份")
+        : t("written.sec.card.noIdentity", "未选身份");
     const countsLabel = formatSecretaryCardCounts(sec.groupCount, sec.channelCount ?? 0);
 
     return {

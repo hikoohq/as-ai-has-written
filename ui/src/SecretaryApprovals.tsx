@@ -24,7 +24,7 @@ const PROGRESS_STATUS_LABELS: Record<string, string> = {
 const START_MODE_LABELS: Record<string, string> = {
   none: "暂不自动启动成员",
   lead: "建组后仅启动负责人",
-  all: "建组后启动全部在岗成员",
+  all: "建组后启动全部已启用成员",
 };
 
 const APPROVAL_META: Record<SecretaryApproval["kind"], { badge: string; pillClass: string; approveLabel: string }> = {

@@ -37,6 +37,7 @@ import {
 import { defaultGroupFirstTask } from "./composer-drafts.js";
 import { GroupFormDrawer } from "./GroupFormDrawer.js";
 import { extractPortableSeed } from "./GroupSourceBar.js";
+import { scrollCardKeyIntoView } from "./identity-jump.js";
 import { resolveTemplatesTabNav } from "./identity-options.js";
 import { t } from "./i18n.js";
 import { resolveBrowseTemplatesTarget } from "./onboarding-nav.js";
@@ -130,6 +131,9 @@ export function TemplatesPage({
   const [instantiateTarget, setInstantiateTarget] = useState<GroupTemplateItem | null>(null);
   const pendingFirstTaskRef = useRef<string | undefined>(undefined);
   const handledHandoffSeqRef = useRef(0);
+  const fetchedHandoffSeqRef = useRef(0);
+  const templatesRootRef = useRef<HTMLDivElement | null>(null);
+  const [scrollToTemplateRequest, setScrollToTemplateRequest] = useState<{ id: string; seq: number } | null>(null);
   const [extractOpen, setExtractOpen] = useState(false);
   const [extractWsId, setExtractWsId] = useState("");
   const [extractName, setExtractName] = useState("");
@@ -620,7 +624,7 @@ export function TemplatesPage({
   const mobileBack = tier === "mobile" ? () => setMobileView("list") : undefined;
 
   const myTemplatesContent = (
-    <div className="sp-instrument written-instrument" id="written-templates">
+    <div ref={templatesRootRef} className="sp-instrument written-instrument" id="written-templates">
       <ListDetailLayout
         workbench
         persistKey="hikoo.split.templates"
@@ -1102,19 +1106,38 @@ export function TemplatesPage({
   useEffect(() => {
     if (!handoffRequest || handoffRequest.seq <= handledHandoffSeqRef.current) return;
     setActiveTab("mine");
+    setCreatingNew(false);
+    setCreateExiting(false);
     setSelectedId(handoffRequest.templateId);
+    if (mode === "list") setMode("split");
+    setMobileView("detail");
     const matched = templates.find((item) => item.id === handoffRequest.templateId);
     if (!matched) {
-      if (!loading) void loadTemplates([handoffRequest.templateId]);
+      if (!loading && fetchedHandoffSeqRef.current < handoffRequest.seq) {
+        fetchedHandoffSeqRef.current = handoffRequest.seq;
+        void loadTemplates();
+      } else if (!loading) {
+        handledHandoffSeqRef.current = handoffRequest.seq;
+        onHandoffHandled?.(handoffRequest.seq);
+      }
       return;
+    }
+    if (!filteredTemplates.some((item) => item.id === matched.id)) {
+      setFilter((prev) => ({ ...EMPTY_FILTER_STATE, sort: prev.sort }));
     }
     handledHandoffSeqRef.current = handoffRequest.seq;
     onHandoffHandled?.(handoffRequest.seq);
+    setScrollToTemplateRequest({ id: matched.id, seq: handoffRequest.seq });
     if (handoffRequest.instantiate) {
       pendingFirstTaskRef.current = handoffRequest.firstTask ?? defaultGroupFirstTask(matched.name);
       setInstantiateTarget(matched);
     }
-  }, [handoffRequest, templates, loading, loadTemplates, onHandoffHandled]);
+  }, [handoffRequest, templates, filteredTemplates, loading, loadTemplates, mode, onHandoffHandled]);
+
+  useEffect(() => {
+    if (!scrollToTemplateRequest || activeTab !== "mine") return;
+    scrollCardKeyIntoView(templatesRootRef.current, scrollToTemplateRequest.id);
+  }, [scrollToTemplateRequest, activeTab, filteredTemplates]);
 
   return (
     <PaperTabs

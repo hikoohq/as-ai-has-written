@@ -17,6 +17,7 @@ import {
   type IdentityOption as RichIdentityOption,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { formatIdentityDisplayName } from "./identity-jump.js";
 import { isIdentityItemPendingSetup } from "./pending-setup.js";
 import {
   formatQuotaResetCountdown,
@@ -372,7 +373,7 @@ export function toIdentityOption(
   const pendingSetup = isIdentityItemPendingSetup(item);
   return {
     id: idOverride ?? item.id ?? encodeIdentityKey(item.ref),
-    name: stripHarnessDisplaySuffix(item.name),
+    name: formatIdentityDisplayName(item.name),
     avatar: item.avatar,
     description: item.description,
     userTags: item.userTags,

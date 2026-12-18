@@ -29,6 +29,11 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
+  formatIdentityDisplayName,
+  navigateToLocalIdentity,
+  resolveLocalIdentityTarget,
+} from "./identity-jump.js";
+import {
   formatMarketIdentityHintSummary,
   formatRecommendedGovernanceSummary,
   inspectSecretarySetup,
@@ -1114,16 +1119,14 @@ export function SecretaryDetailEditor({
     setQuickReplaceOpen(true);
   };
   const openIdentityInPath = (identityId: string) => {
-    if (!bridge || !identityId.trim()) return;
-    void bridge
-      .invoke("shell.navigate", { pageId: "plugin-hikoo-path-of-ai", itemId: identityId.trim() })
-      .catch(() => {
-        toast.push({
-          tone: "info",
-          text: t("written.pendingSetup.openPathFallback", "请前往左侧「命途」为该身份配置 AI 引擎。"),
-        });
+    navigateToLocalIdentity(bridge, identityId, "written-secretary", () => {
+      toast.push({
+        tone: "info",
+        text: t("written.pendingSetup.openPathFallback", "请前往左侧「命途」为该身份配置 AI 引擎。"),
       });
+    });
   };
+  const localBoundIdentityTarget = resolveLocalIdentityTarget(d.identity, identities);
   const fallbackStatus = state.fallbackStatus;
   const fallbackOriginLabel = fallbackOriginDisplayLabel(fallbackStatus);
 
@@ -1188,8 +1191,10 @@ export function SecretaryDetailEditor({
         title={secretaryDisplayName}
         subtitle={
           matchedIdentity
-            ? [matchedIdentity.name, matchedIdentity.model].filter(Boolean).join(" · ")
-            : config.identity || config.harness || t("written.sec.unboundIdentity", "未绑定身份")
+            ? [formatIdentityDisplayName(matchedIdentity.name), matchedIdentity.model].filter(Boolean).join(" · ")
+            : config.identity || config.harness
+              ? config.identityHint?.name?.trim() || t("written.sec.pendingIdentity", "待匹配本机身份")
+              : t("written.sec.unboundIdentity", "未绑定身份")
         }
         actions={
           <>
@@ -1442,7 +1447,15 @@ export function SecretaryDetailEditor({
                     </Field>
                   </div>
 
-                  <IdentityEffectiveSummary identity={matchedIdentity} showTools />
+                  <IdentityEffectiveSummary
+                    identity={matchedIdentity}
+                    showTools
+                    onViewIdentity={
+                      bridge && localBoundIdentityTarget
+                        ? () => openIdentityInPath(localBoundIdentityTarget.itemId)
+                        : undefined
+                    }
+                  />
 
                   <MemberFallbackChainField
                     identityRef={d.identity}
@@ -1452,6 +1465,7 @@ export function SecretaryDetailEditor({
                     identities={identities}
                     interactiveOnly
                     disabled={savingAll}
+                    onViewIdentity={bridge ? openIdentityInPath : undefined}
                     onChange={(next) => patchDraft({ fallbackIdentities: next })}
                   />
 

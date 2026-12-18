@@ -15,6 +15,7 @@ import {
   subscribeDraftPrefill,
 } from "./composer-drafts.js";
 import { t } from "./i18n.js";
+import { formatIdentityDisplayName } from "./identity-jump.js";
 import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
 import { fallbackOriginDisplayLabel } from "./member-fallback.js";
 import { secretaryActionTitle } from "./secretary-action-titles.js";
@@ -379,8 +380,10 @@ export function SecretaryView({
       identities.find((i) => i.id === key) ??
       (cfg.identity ? identities.find((i) => i.ref?.identity === cfg.identity) : undefined) ??
       (cfg.harness ? identities.find((i) => !i.ref?.identity && i.ref?.harness === cfg.harness) : undefined);
-    if (found) return stripHarnessDisplaySuffix(found.name).trim() || found.name;
-    return t("written.sec.unknownIdentity", "已配置身份");
+    if (found) return formatIdentityDisplayName(found.name);
+    return identities.length > 0
+      ? t("written.sec.card.pendingIdentity", "待配身份")
+      : t("written.sec.unknownIdentity", "已配置身份");
   };
 
   const clearLiveTurn = useCallback(() => {

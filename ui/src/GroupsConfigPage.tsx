@@ -46,6 +46,7 @@ import {
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { useHistorianClosePrompt } from "./HistorianPrompt.js";
 import { t } from "./i18n.js";
+import { scrollCardKeyIntoView } from "./identity-jump.js";
 import type { GroupOrgChartUpdateInput } from "./OrgChartEditorSection.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
@@ -179,6 +180,8 @@ export function GroupsConfigPage({
   const justCreatedTimerRef = useRef<number | null>(null);
   const lastSignalRef = useRef(groupsConfigSignal);
   const consumedInitialWsRef = useRef<string | null>(null);
+  const groupsRootRef = useRef<HTMLDivElement | null>(null);
+  const [scrollToWsRequest, setScrollToWsRequest] = useState<{ id: string; seq: number } | null>(null);
   const view: ListDetailMode = tier === "mobile" ? mobileView : mode;
   const { density, setDensity } = useCardDensity(view);
 
@@ -263,8 +266,18 @@ export function GroupsConfigPage({
     if (consumedInitialWsRef.current === token) return;
     if (!catalog.groups.some((g) => g.workspaceId === initialWorkspaceId)) return;
     consumedInitialWsRef.current = token;
-    if (!createOpenRef.current && initialWorkspaceId === selectedWsIdRef.current) {
+    const revealGroup = () => {
+      setFilter((prev) =>
+        prev.query.trim() || Object.keys(prev.values).length > 0
+          ? { ...EMPTY_FILTER_STATE, sort: prev.sort }
+          : prev,
+      );
+      setMode((prev) => (prev === "list" ? "split" : prev));
       setMobileView("detail");
+      setScrollToWsRequest({ id: initialWorkspaceId, seq: initialWorkspaceSeq });
+    };
+    if (!createOpenRef.current && initialWorkspaceId === selectedWsIdRef.current) {
+      revealGroup();
       return;
     }
     guardUnsavedThenRef.current(() => {
@@ -274,9 +287,14 @@ export function GroupsConfigPage({
       editorDirtyRef.current = false;
       setEditorDirty(false);
       setSelectedWsId(initialWorkspaceId);
-      setMobileView("detail");
+      revealGroup();
     });
   }, [initialWorkspaceId, initialWorkspaceSeq, catalog.groups]);
+
+  useEffect(() => {
+    if (!scrollToWsRequest) return;
+    scrollCardKeyIntoView(groupsRootRef.current, scrollToWsRequest.id);
+  }, [scrollToWsRequest, filter, catalog.groups]);
 
   const closeCreatePane = useCallback((after?: () => void) => {
     createSeqRef.current += 1;
@@ -783,7 +801,7 @@ export function GroupsConfigPage({
   const mobileBack = tier === "mobile" ? () => setMobileView("list") : undefined;
 
   return (
-    <div className="sp-instrument written-instrument" id="written-groups">
+    <div ref={groupsRootRef} className="sp-instrument written-instrument" id="written-groups">
       <ListDetailLayout
         workbench
         persistKey="hikoo.split.groups"

@@ -1998,6 +1998,7 @@ export function GroupEditorForm({
 
   const membersSection = (
     <GroupMemberFields
+      returnPageId="written-groups"
       members={pageDraft.draft.members}
       leadMemberId={effectiveLeadId}
       leadDispatchOnly={pageDraft.draft.basic.leadDispatchOnly}

@@ -1,6 +1,7 @@
 import { useMemo } from "react";
-import { Field, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Field, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { formatIdentityDisplayName } from "./identity-jump.js";
 import {
   appendFallbackIdentity,
   isActiveFallbackCandidate,
@@ -26,6 +27,7 @@ export interface MemberFallbackChainFieldProps {
   identities: readonly (IdentityOption | StandardIdentityItem)[];
   interactiveOnly?: boolean;
   disabled?: boolean;
+  onViewIdentity?: (identityId: string) => void;
   onChange: (next: string[]) => void;
 }
 
@@ -37,6 +39,7 @@ export function MemberFallbackChainField({
   identities,
   interactiveOnly = false,
   disabled = false,
+  onViewIdentity,
   onChange,
 }: MemberFallbackChainFieldProps) {
   useUiLocale();
@@ -124,8 +127,16 @@ export function MemberFallbackChainField({
               const isPending = !info;
               const isDispatchOnly = Boolean(info && interactiveOnly && isDispatchOnlyIdentity(info, adapterCapabilities));
               const isHardInvalid = isSelfConflict || isDispatchOnly;
-              const displayName = info?.name || hint?.name || id;
-              const metaParts = info ? [info.targetId, info.model].filter(Boolean) : [];
+              const displayName = info
+                ? formatIdentityDisplayName(info.name) || id
+                : hint?.name?.trim() || t("written.sec.card.pendingIdentity", "待配身份");
+              const engineLabel = info?.targetId
+                ? targetLabel(info.targetId)
+                : info?.harnessId
+                  ? targetLabel(info.harnessId)
+                  : "";
+              const metaParts = info ? [engineLabel, info.model, info.reasoningEffort].filter(Boolean) : [];
+              const metaText = metaParts.join(" · ");
               const hintModel = hint?.model?.trim();
               return (
                 <li
@@ -175,13 +186,25 @@ export function MemberFallbackChainField({
                               id,
                             })}
                       </span>
-                    ) : (
-                      <span className="written-fb-chain-meta" title={[id, ...metaParts].join(" · ")}>
-                        {[id, ...metaParts].join(" · ")}
+                    ) : metaText ? (
+                      <span className="written-fb-chain-meta" title={metaText}>
+                        {metaText}
                       </span>
-                    )}
+                    ) : null}
                   </div>
                   <div className="written-fb-chain-ops">
+                    {onViewIdentity && !isPending && info?.ref?.identity && (
+                      <button
+                        type="button"
+                        className="written-fb-op-btn is-jump"
+                        data-action="view-fallback-identity"
+                        aria-label={t("written.identityJump.viewNamed", "查看身份「{name}」", { name: displayName })}
+                        title={t("written.identityJump.view", "查看身份 ↗")}
+                        onClick={() => onViewIdentity(info.ref!.identity!)}
+                      >
+                        ↗
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="written-fb-op-btn"

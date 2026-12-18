@@ -688,11 +688,7 @@ export function App() {
     } else if (nextSection === "groups") {
       if (payload.workspaceId) {
         const memberId = payload.memberId ?? (payload.tab === "members" ? payload.itemId : undefined);
-        setFocusWorkspace((prev) =>
-          !payload.memberId && prev && prev.id === payload.workspaceId && prev.tab === payload.tab && prev.memberId === memberId
-            ? prev
-            : { id: payload.workspaceId!, tab: payload.tab, memberId, seq: ++navSeqRef.current },
-        );
+        setFocusWorkspace({ id: payload.workspaceId, tab: payload.tab, memberId, seq: ++navSeqRef.current });
       }
     } else if (nextSection === "templates") {
       if (payload.tab) setFocusTemplatesTab({ tab: payload.tab, seq: ++navSeqRef.current });

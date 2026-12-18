@@ -744,6 +744,7 @@ export function TemplateEditorPane({
   const membersSection = (
     <GroupMemberFields
       portable
+      returnPageId="written-templates"
       title={t("written.templates.secMembers.title", "默认成员席位")}
       subtitle={t("written.templates.secMembers.sub", "维护蓝图成员岗位、员工手册与岗位工具，统一随页面底部「保存」落盘。")}
       members={pageDraft.draft.members}
@@ -1069,7 +1070,9 @@ export function TemplateEditorPane({
                       void bridge
                         .invoke("shell.navigate", {
                           pageId: "plugin-hikoo-path-of-ai",
+                          tab: "identities",
                           itemId: templateSetup.pendingIdentityIds[0],
+                          returnPageId: "written-templates",
                         })
                         .catch(() => {
                           toast.push({

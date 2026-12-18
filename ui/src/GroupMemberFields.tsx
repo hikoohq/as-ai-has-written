@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { ShellBookmarkPageId } from "@hikoo-core/ai-law-contracts";
 import {
   AiContextIndicator,
   Button,
@@ -24,6 +25,11 @@ import {
 import { AvatarPickerField } from "./AvatarPickerField.js";
 import { EffectiveToolsSection } from "./EffectiveToolsSection.js";
 import { t } from "./i18n.js";
+import {
+  formatIdentityDisplayName,
+  navigateToLocalIdentity,
+  resolveLocalIdentityTarget,
+} from "./identity-jump.js";
 import { IdentityEffectiveSummary } from "./IdentityEffectiveSummary.js";
 import { MemberFallbackChainField } from "./MemberFallbackChainField.js";
 import type { MarketIdentityHint } from "./market-identity-replace.js";
@@ -221,6 +227,7 @@ export interface GroupMemberFieldsProps {
   patrolMemberId?: string;
   /** When true (portable group templates), hides seat disable/enable controls and workspace-local cwd. */
   portable?: boolean;
+  returnPageId?: ShellBookmarkPageId;
   workspaceRoot?: string;
   identities: IdentityOption[];
   sharedTools: ToolSelection[];
@@ -254,6 +261,7 @@ export function GroupMemberFields({
   onSaveMembers,
   patrolMemberId,
   portable = false,
+  returnPageId,
   workspaceRoot,
   identities,
   sharedTools,
@@ -501,16 +509,15 @@ export function GroupMemberFields({
     }
   };
 
+  const effectiveReturnPageId: ShellBookmarkPageId = returnPageId ?? (portable ? "written-templates" : "written-groups");
+
   const openIdentityInPath = (identityId: string) => {
-    if (!bridge || !identityId.trim()) return;
-    void bridge
-      .invoke("shell.navigate", { pageId: "plugin-hikoo-path-of-ai", itemId: identityId.trim() })
-      .catch(() => {
-        toast.push({
-          tone: "info",
-          text: t("written.pendingSetup.openPathFallback", "请前往左侧「命途」为该身份配置 AI 引擎。"),
-        });
+    navigateToLocalIdentity(bridge, identityId, effectiveReturnPageId, () => {
+      toast.push({
+        tone: "info",
+        text: t("written.pendingSetup.openPathFallback", "请前往左侧「命途」为该身份配置 AI 引擎。"),
       });
+    });
   };
 
   const renderEditDialog = () => {
@@ -694,11 +701,21 @@ export function GroupMemberFields({
             )}
 
             {/* 2. 身份生效属性摘要（紧凑 1-2 行，系统提示词默认折叠） */}
-            <IdentityEffectiveSummary
-              identity={matchedIdentity}
-              workspaceRoot={workspaceRoot}
-              memberCwd={editingMember.cwd}
-            />
+            {(() => {
+              const editingLocalTarget = resolveLocalIdentityTarget(editingMember.identityRef, identities);
+              return (
+                <IdentityEffectiveSummary
+                  identity={matchedIdentity}
+                  workspaceRoot={workspaceRoot}
+                  memberCwd={editingMember.cwd}
+                  onViewIdentity={
+                    bridge && editingLocalTarget
+                      ? () => openIdentityInPath(editingLocalTarget.itemId)
+                      : undefined
+                  }
+                />
+              );
+            })()}
 
             {/* 3. 覆盖型属性原地合一：单一成员名称 + 成员 ID */}
             <div className="sp-form-row">
@@ -850,6 +867,7 @@ export function GroupMemberFields({
               fallbackIdentityHints={editingMember.fallbackIdentityHints}
               identities={identities}
               disabled={modalBusy}
+              onViewIdentity={bridge ? openIdentityInPath : undefined}
               onChange={(fallbackIdentities) => patchModalDraft({ fallbackIdentities })}
             />
 
@@ -1106,9 +1124,16 @@ export function GroupMemberFields({
                         : permissionModeBadgeLabel(effectivePerm)}
                     </span>
                   )}
-                  <span className="written-tile-tag">
-                    {matchedIdentity?.name ?? t("written.memberModal.tagUnbound", "未选身份")}
-                  </span>
+                  {(() => {
+                    const tagIdentityLabel = matchedIdentity
+                      ? formatIdentityDisplayName(matchedIdentity.name)
+                      : t("written.memberModal.tagUnbound", "未选身份");
+                    return (
+                      <span className="written-tile-tag" title={tagIdentityLabel}>
+                        {tagIdentityLabel}
+                      </span>
+                    );
+                  })()}
                   {member.fallbackIdentities.length > 0 && (
                     <span className="written-tile-tag">
                       {t("written.fallback.chain.tileTag", "备选 {n}", { n: member.fallbackIdentities.length })}
@@ -1123,6 +1148,22 @@ export function GroupMemberFields({
                 </div>
               </button>
               <div className="written-member-tile-ops">
+                {(() => {
+                  const localJumpTarget = resolveLocalIdentityTarget(member.identityRef, identities);
+                  if (!bridge || !localJumpTarget) return null;
+                  return (
+                    <Button
+                      size="small"
+                      variant="quiet"
+                      className="written-member-tile-jump"
+                      data-action="view-member-identity"
+                      title={t("written.identityJump.viewNamed", "查看身份「{name}」", { name: localJumpTarget.name })}
+                      onClick={() => openIdentityInPath(localJumpTarget.itemId)}
+                    >
+                      {t("written.identityJump.view", "查看身份 ↗")}
+                    </Button>
+                  );
+                })()}
                 <Button size="small" variant="quiet" onClick={() => openEditModal(member)}>
                   {t("written.action.edit", "编辑")}
                 </Button>

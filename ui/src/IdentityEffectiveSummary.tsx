@@ -1,5 +1,6 @@
 import { StatusBadge, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { formatIdentityDisplayName } from "./identity-jump.js";
 import { isIdentityItemPendingSetup } from "./pending-setup.js";
 import type { IdentityOption } from "./types.js";
 
@@ -35,6 +36,7 @@ export interface IdentityEffectiveSummaryProps {
   workspaceRoot?: string;
   memberCwd?: string;
   showTools?: boolean;
+  onViewIdentity?: () => void;
 }
 
 export function IdentityEffectiveSummary({
@@ -42,6 +44,7 @@ export function IdentityEffectiveSummary({
   workspaceRoot,
   memberCwd,
   showTools = false,
+  onViewIdentity,
 }: IdentityEffectiveSummaryProps) {
   useUiLocale();
   if (!identity) return null;
@@ -83,6 +86,19 @@ export function IdentityEffectiveSummary({
           <span className="written-id-summary-k">{t("written.idSummary.gateway", "网关")}</span>
           <span className="written-id-summary-v">{gatewayLabel}</span>
         </span>
+        {onViewIdentity && (
+          <button
+            type="button"
+            className="written-id-summary-jump"
+            data-action="view-bound-identity"
+            title={t("written.identityJump.viewNamed", "查看身份「{name}」", {
+              name: formatIdentityDisplayName(identity.name),
+            })}
+            onClick={onViewIdentity}
+          >
+            {t("written.identityJump.view", "查看身份 ↗")}
+          </button>
+        )}
       </div>
 
       {effectiveCwd && (

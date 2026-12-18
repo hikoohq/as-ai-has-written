@@ -4489,6 +4489,8 @@ b .written-mention-inline {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  min-width: 0;
+  max-width: 100%;
   border: 1px solid var(--sp-line-strong);
   border-radius: var(--sp-radius-m);
   background: var(--sp-paper-raised);
@@ -4510,8 +4512,11 @@ b .written-mention-inline {
 
 .written-member-tile-hit {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 10px 12px 8px;
   border: 0;
   background: transparent;
@@ -4525,6 +4530,11 @@ b .written-mention-inline {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
+}
+
+.written-member-tile-top > :last-child {
+  flex-shrink: 0;
 }
 
 .written-member-tile-titles {
@@ -4566,16 +4576,20 @@ b .written-mention-inline {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .written-tile-tag {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  vertical-align: middle;
   padding: 1px 6px;
   border-radius: 99px;
   background: var(--sp-pane-tint);
   color: var(--sp-ink-2);
   font-size: var(--sp-text-data-tiny);
+  line-height: 1.5;
+  min-width: 0;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4646,12 +4660,17 @@ b .written-mention-inline {
 
 .written-member-tile-ops {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 2px;
+  gap: 2px 4px;
   padding: 4px 8px;
   border-top: 1px solid var(--sp-line);
   background: var(--sp-pane-tint);
+}
+
+.written-member-tile-jump {
+  margin-inline-end: auto;
 }
 
 .written-member-drawer-foot {
@@ -4843,6 +4862,45 @@ b .written-mention-inline {
   color: var(--sp-ink);
   font-weight: 500;
   overflow-wrap: anywhere;
+}
+
+.written-id-summary-jump {
+  appearance: none;
+  margin-inline-start: auto;
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 99px;
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink-2);
+  font-family: inherit;
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 130ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .written-id-summary-jump:hover {
+    border-color: var(--sp-line-gold, var(--sp-line-hover));
+    background: var(--sp-hover);
+    color: var(--sp-ink);
+  }
+}
+
+.written-id-summary-jump:active {
+  transform: scale(0.97);
+}
+
+.written-id-summary-jump:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
 }
 
 .written-id-summary-cwd {
@@ -6320,6 +6378,10 @@ b .written-mention-inline {
   .written-fb-op-btn:hover:not(:disabled) {
     background: var(--sp-hover);
     border-color: var(--sp-line-hover);
+    color: var(--sp-ink);
+  }
+  .written-fb-op-btn.is-jump:hover:not(:disabled) {
+    border-color: var(--sp-line-gold, var(--sp-line-hover));
     color: var(--sp-ink);
   }
   .written-fb-op-btn.is-remove:hover:not(:disabled) {

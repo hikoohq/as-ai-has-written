@@ -38,6 +38,7 @@ import {
 import { ExternalChannelsTab } from "./ExternalChannelsTab.js";
 import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import { t } from "./i18n.js";
+import { formatIdentityDisplayName, scrollCardKeyIntoView } from "./identity-jump.js";
 import { inspectSecretarySetup } from "./pending-setup.js";
 import { approvalModeBadge } from "./SecretaryApprovalModeField.js";
 import {
@@ -273,6 +274,7 @@ export function SecretaryPage({
   }, [scopeActive]);
   const focusChannelSeqRef = useRef(0);
   const consumedInitialSecRef = useRef<string | null>(null);
+  const [scrollToSecRequest, setScrollToSecRequest] = useState<{ id: string; seq: number } | null>(null);
 
   const secretaries = catalog.secretaries ?? [];
   const currentChief = useMemo(() => secretaries.find((s) => s.isChief) ?? null, [secretaries]);
@@ -417,10 +419,22 @@ export function SecretaryPage({
       setCreateExiting(false);
       setActiveTab("mine");
       setMarketOpen(null);
+      setFilter((prev) =>
+        prev.query.trim() || Object.keys(prev.values).length > 0
+          ? { ...EMPTY_FILTER_STATE, sort: prev.sort }
+          : prev,
+      );
       setSelectedSecId(initialSecretaryId);
+      setMode((prev) => (prev === "list" ? "split" : prev));
       setMobileView("detail");
+      setScrollToSecRequest({ id: initialSecretaryId, seq: initialSecretarySeq });
     }
   }, [initialSecretaryId, initialSecretarySeq, secretaries]);
+
+  useEffect(() => {
+    if (!scrollToSecRequest || activeTab !== "mine" || marketOpen !== null) return;
+    scrollCardKeyIntoView(listWrapRef.current, scrollToSecRequest.id);
+  }, [scrollToSecRequest, activeTab, marketOpen, filter, secretaries]);
 
   useEffect(() => {
     setSelectedSecId((prev) => reconcileSecretaryPageSelection(prev, secretaries));
@@ -846,9 +860,11 @@ export function SecretaryPage({
       ...(patrolBadge ? [patrolBadge] : []),
     ];
     const identityLabel = matchedIdentity
-      ? stripHarnessDisplaySuffix(matchedIdentity.name).trim() || matchedIdentity.name
+      ? formatIdentityDisplayName(matchedIdentity.name)
       : sec.identity || sec.harness
-        ? t("written.sec.unknownIdentity", "已配置身份")
+        ? setup.pending
+          ? t("written.sec.card.pendingIdentity", "待配身份")
+          : t("written.sec.unknownIdentity", "已配置身份")
         : t("written.sec.card.noIdentity", "未选身份");
     const countsLabel = formatSecretaryCardCounts(sec.groupCount, sec.channelCount ?? 0);
 

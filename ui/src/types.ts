@@ -7,6 +7,7 @@ import {
   PROXY_NODE_DIRECT,
   PROXY_NODE_SYSTEM,
   hasIdentityNamePlaceholder,
+  isExecutionPermissionMode,
   isValidHikooId,
   resolveIdentityNameTemplate,
   type BuiltinMcpListResult,
@@ -24,6 +25,7 @@ import {
   type CoreIdentityRef,
   type CoreIdentityResolvedTool,
   type EffectiveHistorianConfig,
+  type ExecutionPermissionMode,
   type GatewayQuotaSnapshot,
   type GlobalHistorianConfig,
   type HarnessCapabilities,
@@ -264,6 +266,7 @@ export {
   type TuiTakeoverStatus,
   type CoreIdentityRef,
   type EffectiveHistorianConfig,
+  type ExecutionPermissionMode,
   type GlobalHistorianConfig,
   type HistorianConfigMode,
   type HistorianJobSnapshot,
@@ -346,7 +349,47 @@ export interface MemberFallbackStatus {
   recommendedLabel?: string;
 }
 
+export type ExplicitPermissionMode = Exclude<ExecutionPermissionMode, "inherit">;
+
+export function isExplicitPermissionMode(value: unknown): value is ExplicitPermissionMode {
+  return isExecutionPermissionMode(value) && value !== "inherit";
+}
+
+export function resolveEffectivePermissionMode(
+  target: {
+    permissionMode?: ExecutionPermissionMode;
+    legacyPermissionMode?: ExplicitPermissionMode;
+    identityRef?: string;
+    identity?: string | null;
+    harness?: string | null;
+    fallbackOrigin?: MemberFallbackOrigin;
+  },
+  identities?: readonly (IdentityOption | StandardIdentityItem)[],
+): ExplicitPermissionMode | undefined {
+  if (isExplicitPermissionMode(target.permissionMode)) return target.permissionMode;
+  if (target.permissionMode === "inherit") return undefined;
+  if (isExplicitPermissionMode(target.legacyPermissionMode)) return target.legacyPermissionMode;
+  if (!identities?.length) return undefined;
+  const fromRef = (ref: { identity?: string | null; harness?: string | null }) => {
+    const id = ref.identity?.trim();
+    const h = ref.harness?.trim();
+    const found = id
+      ? identities.find((i) => i.ref?.identity === id || ("id" in i && i.id === `identity:${id}`))
+      : h
+        ? identities.find((i) => (!i.ref?.identity && i.ref?.harness === h) || ("id" in i && i.id === `harness:${h}`))
+        : undefined;
+    return isExplicitPermissionMode(found?.legacyPermissionMode) ? found.legacyPermissionMode : undefined;
+  };
+  const primary = target.identityRef?.startsWith("identity:")
+    ? { identity: target.identityRef.slice(9) }
+    : target.identityRef?.startsWith("harness:")
+      ? { harness: target.identityRef.slice(8) }
+      : { identity: target.identity, harness: target.harness };
+  return fromRef(primary) ?? (target.fallbackOrigin ? fromRef(target.fallbackOrigin) : undefined);
+}
+
 export interface GroupMember extends RawProjectGroupMember {
+  permissionMode?: ExecutionPermissionMode;
   fallbackIdentities?: string[];
   fallbackIdentityHints?: Record<string, MarketIdentityHint>;
   fallbackOrigin?: MemberFallbackOrigin;
@@ -377,12 +420,15 @@ export type ChatMessage = Message & {
   xAttachmentOnly?: boolean;
 };
 export type SecretaryConfig = RawSecretaryConfig & {
+  permissionMode?: ExecutionPermissionMode;
   fallback?: GroupFallbackConfig;
   fallbackIdentities?: string[];
   fallbackIdentityHints?: Record<string, MarketIdentityHint>;
   fallbackOrigin?: MemberFallbackOrigin;
 };
 export type SecretarySummary = RawSecretarySummary & {
+  permissionMode?: ExecutionPermissionMode;
+  legacyPermissionMode?: ExplicitPermissionMode;
   lastCompletedSeq?: number;
   lastCompletedAt?: string;
   fallbackOrigin?: MemberFallbackOrigin;
@@ -731,6 +777,7 @@ export type AdapterCapabilitiesEntry = Pick<
   | "openDesktopDirectory"
   | "modelOverride"
   | "reasoningEfforts"
+  | "permissionModes"
   | "contextWindowOverride"
   | "supportedModelProtocols"
   | "nativeCommands"
@@ -986,6 +1033,7 @@ export type IdentityOption = Omit<CoreIdentityItem, "id" | "default" | "userTags
   fromMarket?: boolean;
   marketCategories?: string[];
   tools?: ToolSelection[];
+  legacyPermissionMode?: ExplicitPermissionMode;
   issues: unknown[];
 };
 
@@ -1142,6 +1190,7 @@ export interface StartConfirmRequest {
 
 export interface SecretaryStateResponse {
   config: SecretaryConfig;
+  legacyPermissionMode?: ExplicitPermissionMode;
   isChief?: boolean;
   permissions?: SecretaryPermissions;
   pendingSetup?: boolean;

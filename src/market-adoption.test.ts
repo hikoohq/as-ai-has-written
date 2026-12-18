@@ -74,6 +74,44 @@ test('Market group templates retain direct seat recommendations and local bindin
   assert.equal((await list()).find(row => row.id === 'direct')?.harness, 'test-cli');
 });
 
+test('Market permissions default safely, require confirmation for elevated access and preserve local upgrades', async t => {
+  const f = await fixture(t);
+  await writeResource(dirname(f.dir), 'identity', 'worker', { permissionMode: 'full-access' });
+  const secretary = (id: string, permissionMode: string, approved: boolean) => f.rpc('market.secretaries.apply', {
+    id, expectedRevision: null, document: { identity: 'worker', recommendedGovernance: { permissionMode } }, applyRecommendedGovernance: approved,
+  }, marketCaller);
+  await secretary('read', 'read-only', false);
+  await secretary('default', 'full-access', false);
+  await secretary('confirmed', 'full-access', true);
+  assert.deepEqual(await Promise.all(['read', 'default', 'confirmed'].map(async id => (await f.state(id)).config.permissionMode)),
+    ['read-only', 'inherit', 'full-access']);
+  await f.secretary('default', 'configure', { enabled: true });
+  await f.start('default');
+  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'inherit');
+  await f.secretary('confirmed', 'configure', { permissionMode: 'inherit' });
+  const before = await exportSecretary(f, 'confirmed');
+  assert.equal(Object.hasOwn(before.document, 'permissionMode'), false);
+  await f.rpc('market.secretaries.apply', { id: 'confirmed', expectedRevision: before.revision, applyRecommendedGovernance: true,
+    document: { ...before.document, recommendedGovernance: { permissionMode: 'edits' } } }, marketCaller);
+  assert.equal((await f.state('confirmed')).config.permissionMode, 'inherit');
+
+  const lead = { ...group.members[0], permissionMode: 'read-only' }, helper = { ...lead, id: 'helper', permissionMode: 'full-access' };
+  const id = 'permissions', inspect = () => f.rpc<Exported>('market.templates.export', { id }, marketCaller);
+  await f.rpc('market.templates.apply', { id, expectedRevision: null, document: { ...group, members: [lead, helper] } }, marketCaller);
+  const saved = await inspect();
+  assert.deepEqual((saved.document.members as Document[]).map(member => member.permissionMode), ['read-only', undefined]);
+  const installed = JSON.parse(await readFile(join(dirname(f.dir), 'templates', 'groups', `${id}.json`), 'utf8'));
+  assert.deepEqual(installed.members.map(({ permissionMode }: Document) => permissionMode), ['read-only', 'inherit']);
+  const root = await f.workspace('installed-team', { grouped: false });
+  await f.rpc('groups.create', { workspaceId: 'installed-team', group: saved.document });
+  assert.deepEqual((await readGroup(root))?.members.map(member => member.permissionMode), ['read-only', 'inherit']);
+  await f.rpc('market.templates.apply', { id, expectedRevision: saved.revision, applyRecommendedPermissions: true,
+    document: { ...group, members: [helper, { ...lead, permissionMode: 'edits' }, { ...helper, id: 'new' }] } }, marketCaller);
+  const upgraded = (await inspect()).document.members as Document[];
+  assert.deepEqual(upgraded.map(member => [member.id, member.permissionMode]),
+    [['helper', undefined], ['lead', 'read-only'], ['new', 'full-access']]);
+});
+
 test('deleting a project template clears receipt only for native requests', async t => {
   const f = await fixture(t), id = 'downloaded-team';
   const seed = () => f.rpc('market.templates.apply', { id, document: group, expectedRevision: null }, marketCaller);

@@ -1187,6 +1187,7 @@ export function GroupEditorForm({
         ...(m.overrideAvatar?.trim() ? { overrideAvatar: m.overrideAvatar.trim() } : {}),
         role: m.role.trim(),
         ...decoded,
+        ...(m.permissionMode !== undefined ? { permissionMode: m.permissionMode } : {}),
         ...(m.identityHint ? { identityHint: { ...m.identityHint } } : {}),
         ...(m.recommendedHarness ? { recommendedHarness: m.recommendedHarness } : {}),
         ...(fbCheck.ids.length > 0 ? { fallbackIdentities: fbCheck.ids } : !isCreate ? { fallbackIdentities: [] } : {}),

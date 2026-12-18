@@ -4,7 +4,9 @@ import { join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { busy, failedPrecondition, forbidden, HARNESS_STEER_REASONS, HOST_MCP_BY_SCOPE, invalidArgument, isValidQuotaBucket, isVortexError, notFound, notSupported, supportsTuiLaunch, supportsTuiResume, unavailable, VortexError, type HarnessCapabilities, type HarnessOpenDesktopResult, type HarnessRecoverResult, type HarnessRecoveryAction, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessSteerResult, type HarnessTargetKind, type HarnessTurnEvent, type HarnessTurnResult, type PluginHostBridge, type PluginLogger, type QuotaScopeRef, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
-import { parseSessionRoute, readCatalog, readResource, readSessionIndex, resolveIdentity, resolveSessionRoute, sameSessionRoute, type Catalog, type Document, type Group, type GroupMember, type Harness, type Identity, type SessionRecord } from '@hikoo-core/ai-scroll-spec';
+import { legacyPermissionIdentity, parseSessionRoute, readCatalog, readResource, readSessionIndex, resolveEffectivePermissionMode,
+  resolveIdentity, resolveSessionRoute, sameSessionRoute, type Catalog, type Document, type Group, type GroupMember, type Harness,
+  type Identity, type SessionRecord } from '@hikoo-core/ai-scroll-spec';
 import { readJsonValidated, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { GroupStore, id, isActiveGroup, requireLeadFullControl, sessionRotationSettings, type Project, type ProjectGroup, type ProjectGroupMember } from './store.js';
 import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRoot, loginTerminal, memberDisplayName, memberRef, memberTools, normalizePromptForResume, resolveMemberIdentityName, ROTATION_CONTEXT_HEADER, route, SECRETARY_ID, teamPrompt, type Message, type SecretaryAuthor } from './rules.js';
@@ -93,7 +95,7 @@ function memberStartFailure(error: unknown, memberId: string) {
 const unrecoverableResumeCodes = new Set(['RECORD_NOT_FOUND', 'SESSION_ROUTE_CHANGED', 'LOCATION_REMOVED', 'NATIVE_MODE_CHANGED']);
 const binding = (record: SessionRecord) => record['x-vortex'] as {
   extra?: { systemPrompt?: string }; ownerPluginId?: string; route?: unknown; resolvedTools?: unknown; cwd?: string;
-  quotaBucket?: unknown;
+  quotaBucket?: unknown; permissionMode?: unknown;
 } | undefined;
 const quotaBinding = (quotaScope?: QuotaScopeRef) => ({
   quotaScope, gatewayId: quotaScope?.scope === 'gateway' ? quotaScope.id : undefined,
@@ -105,12 +107,15 @@ function recordQuotaBinding(record: SessionRecord, quotaScope?: QuotaScopeRef) {
 }
 function resolvedBinding(member: GroupMember, catalog: Catalog) {
   const { identity, harness } = resolveIdentity(catalog.resources, memberRef(member), {}, true);
-  return { identity: member.identity, harness: member.harness, harnessId: harness?.id, targetId: harness?.targetId, route: resolveSessionRoute(identity) };
+  const permissionMode = resolveEffectivePermissionMode(member.permissionMode, legacyPermissionIdentity(member, catalog.resources)?.permissionMode);
+  return { identity: member.identity, harness: member.harness, harnessId: harness?.id, targetId: harness?.targetId,
+    route: resolveSessionRoute(identity), permissionMode };
 }
 type MemberBinding = ReturnType<typeof resolvedBinding>;
 function matchesBinding(record: SessionRecord, current: MemberBinding) {
   return record.identity === current.identity && record.harness === current.harness &&
     record.harnessId === current.harnessId && record.targetId === current.targetId &&
+    binding(record)?.permissionMode === current.permissionMode &&
     sameSessionRoute(binding(record)?.route ?? { mode: 'native' }, current.route);
 }
 const memberPrompt = (identityPrompt: string, group: Group, memberId: string, worktrees?: string, identityName?: string, sandboxEnabled = false) =>
@@ -1390,6 +1395,10 @@ export class Members {
       if (!old || member.disabled === true) return;
       const key = this.key(workspaceId, member.id);
       if (this.bindingChanges.has(key) || old.identity !== member.identity || old.harness !== member.harness) return member.id;
+      if (this.starting.has(key) && old.permissionMode !== member.permissionMode) {
+        const catalog = await (bindings ??= readCatalog(this.store.home, ['identity', 'harness', 'gateway']));
+        if (resolvedBinding(old, catalog).permissionMode !== resolvedBinding(member, catalog).permissionMode) return member.id;
+      }
       const known = this.sessions.get(key), sessionBinding = known && this.liveBindings.get(known);
       if (sessionBinding) {
         const current = resolvedBinding(member, await (bindings ??= readCatalog(this.store.home, ['identity', 'harness', 'gateway'])));

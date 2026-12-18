@@ -3,12 +3,13 @@ import { alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, is
 import { readCatalog, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
 import { bindChatImages, groupImageScope } from './attachments.js';
-import { chatSendSchema, memberIdsSchema, parseGroupTool, type GroupToolInput, type IdleWatchLane, type MemberRestartInput, type TeamPlanMemberSpec } from './contract.js';
+import { chatSendSchema, isElevatedExecutionPermission, memberIdsSchema, parseGroupTool, type GroupToolInput, type IdleWatchLane, type MemberRestartInput, type TeamPlanMemberSpec } from './contract.js';
 import { callEchoesReadMemberContext, callEchoesSearchWorkspace } from './context.js';
 import { deliveryKey, type ChatWindowInput } from './chat-events.js';
 import { canContactSecretary, enabledMembers, GroupStore, hasGroupSecretary, id, idleSettings, isActiveGroup, patrolSettings, requireLeadFullControl, text, validateMemberResources,
   validateWorktreeRepos, type GroupHistory, type InactiveGroupSaved, type Project, type ProjectGroup, type ProjectGroupMember, type Snapshot } from './store.js';
 import { DeliveryQueue } from './delivery.js';
+import { legacyBindingPermissionMode } from './fallback.js';
 import { listDocs, readDoc, writeDoc } from './docs.js';
 import { clearProgress, readProgress, writeProgressPatch } from './progress.js';
 import type { IdleWatcher } from './idle-watch.js';
@@ -21,7 +22,7 @@ import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastH
   mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
   type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
 
-type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities'>>;
+type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities' | 'permissionMode'>>;
 type AutoStart = { workspaceId: string; memberId: string; messageId: string; retryErrors: boolean;
   checking?: boolean; deferred?: boolean; retryRequested?: boolean };
 export type AfterGroupReceipt = (cleanup: () => Promise<void>) => void;
@@ -542,12 +543,15 @@ export class Chat {
     return { workspaceId, group, ...(stopped && { stopped, failed }), ...(pendingStop && { pendingStop }) };
   }
 
-  private async configureMember({ memberId, remove, instructions, ...patch }: GroupToolInput<'configure_member'>, c: RpcCallContext | undefined) {
+  private async configureMember({ memberId, remove, instructions, permissionMode, ...patch }: GroupToolInput<'configure_member'>, c: RpcCallContext | undefined) {
     const { snapshot: { workspaceId, group }, memberId: leadId } = await this.lead(c);
     requireLeadFullControl(group);
     if (remove && patch.disabled) throw invalidArgument('remove and disabled are mutually exclusive.');
     if (!remove) {
-      return this.updateMember(workspaceId, memberId, { ...patch, ...(instructions !== undefined && { instructions: instructions ?? undefined }) }, leadId);
+      return this.updateMember(workspaceId, memberId, { ...patch,
+        ...(instructions !== undefined && { instructions: instructions ?? undefined }),
+        ...(permissionMode !== undefined && { permissionMode: permissionMode ?? 'inherit' }),
+      }, leadId);
     }
     if (memberId === leadId) throw invalidArgument('The group lead cannot remove itself.');
     if (!group.members.some(member => member.id === memberId)) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
@@ -583,7 +587,8 @@ export class Chat {
       this.delivery.members.loadMemberWorktrees(snapshot.workspaceId, snapshot.root),
       Promise.all(snapshot.group.members.map(m => this.delivery.members.ownedRecords(snapshot.root, m.id).catch(() => undefined))),
       this.listSecretaries?.(snapshot.group) ?? [],
-      snapshot.group.members.some(member => (member.overrideName?.trim() || member.name).includes('{identity}'))
+      snapshot.group.members.some(member => (member.overrideName?.trim() || member.name).includes('{identity}') ||
+        (member.permissionMode === undefined && (member.identity || member.fallbackOrigin?.identity)))
         ? readCatalog(this.store.home, ['identity', 'harness']) : undefined,
     ]);
     const byId = new Map(statuses.map(s => [s.memberId, s]));
@@ -600,6 +605,7 @@ export class Chat {
       members: snapshot.group.members.map((m, index) => {
         const live = byId.get(m.id);
         const state = live?.status.state ?? 'stopped';
+        const legacyPermissionMode = m.permissionMode === undefined ? legacyBindingPermissionMode(m, catalog?.resources ?? []) : undefined;
         const history = generations[index];
         const currentIndex = history?.records.findIndex(record => record.id === (live?.recordId ?? history.current)) ?? -1;
         const predecessorRecordId = history && (live?.recordId && currentIndex === -1
@@ -609,6 +615,8 @@ export class Chat {
           id: m.id, name: memberDisplayName(m, resolveMemberIdentityName(m, catalog?.resources ?? [])), role: m.role,
           disabled: m.disabled === true,
           ...(m.identity ? { identity: m.identity } : { harness: m.harness }),
+          ...(m.permissionMode !== undefined && { permissionMode: m.permissionMode }),
+          ...(legacyPermissionMode !== undefined && { legacyPermissionMode }),
           cwd: m.cwd ?? '.',
           worktrees: worktrees === null ? null : worktrees[m.id] ?? [],
           state,
@@ -623,14 +631,15 @@ export class Chat {
   }
   private async addMember(input: GroupToolInput<'add_member'>, c: RpcCallContext | undefined) {
     const { snapshot: { workspaceId }, memberId: leadId } = await this.lead(c);
+    if (isElevatedExecutionPermission(input.permissionMode)) throw forbidden('请由用户审批后授予该执行权限。');
     return this.addMemberInternal(workspaceId, input, current => {
       if (current.leadMemberId !== leadId) throw forbidden('Only the group lead can manage members.');
     });
   }
 
   async addMemberInternal(workspaceId: string, input: TeamPlanMemberSpec, authorize: (group: ProjectGroup) => void) {
-    const { id: newId, name, identity, harness, role, cwd, instructions, tools, fallbackIdentities, worktrees = [] } = input;
-    const newMember: ProjectGroupMember = { id: newId, name, identity, harness, role, cwd, instructions, tools, fallbackIdentities };
+    const { id: newId, name, identity, harness, role, cwd, instructions, tools, fallbackIdentities, permissionMode, worktrees = [] } = input;
+    const newMember: ProjectGroupMember = { id: newId, name, identity, harness, role, cwd, instructions, tools, fallbackIdentities, permissionMode };
     const createdWorktrees: { repoId: string; branch: string; path: string }[] = [];
     const { group } = await this.store.updateGroup(workspaceId, current => {
       authorize(current);
@@ -677,12 +686,17 @@ export class Chat {
     return { member: group.members.find(m => m.id === newId)!, worktrees: createdWorktrees, started: Boolean(started), ...(started ? { session: started } : {}) };
   }
   private async updateMember(workspaceId: string, memberId: string, patch: MemberPatch, leadId?: string) {
+    let bindingChanges: string[] = [];
     const result = await this.store.updateGroup(
       workspaceId,
       current => {
         if (leadId !== undefined) this.requireLeadConfiguration(current, leadId);
         const target = current.members.find(m => m.id === memberId);
         if (!target) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+        if (leadId !== undefined && patch.permissionMode !== undefined) {
+          if (memberId === leadId) throw forbidden('组长不能修改自身席位的执行权限。');
+          if (isElevatedExecutionPermission(patch.permissionMode)) throw forbidden('请由用户审批后授予该执行权限。');
+        }
         if (patch.disabled && memberId === current.leadMemberId) {
           throw invalidArgument('The group lead cannot be disabled.');
         }
@@ -696,11 +710,21 @@ export class Chat {
           await this.delivery.failQueuedForMember(snapshot, memberId, 'MEMBER_DISABLED');
         }
       },
-      leadId !== undefined && (patch.disabled === false || patch.tools !== undefined) ? {
-        beforeWrite: async (catalog, group) => validateMemberResources(catalog, group.members.find(m => m.id === memberId)!),
-      } : undefined,
+      {
+        beforeWrite: leadId !== undefined && (patch.disabled === false || patch.tools !== undefined)
+          ? async (catalog, group) => validateMemberResources(catalog, group.members.find(m => m.id === memberId)!) : undefined,
+        stageBindings: patch.permissionMode === undefined ? undefined : async (project, group, catalog) => {
+          const { memberIds, rollback } = await this.delivery.members.stageBindingChanges(project, group, catalog);
+          bindingChanges = memberIds;
+          return rollback;
+        },
+      },
     );
     const stopped = patch.disabled === true && (await this.delivery.stop({ workspaceId, memberId }, { disabledOrRemovedOnly: true })).stopped;
+    for (const memberId of bindingChanges) {
+      await this.delivery.members.rebind(workspaceId, memberId);
+      this.delivery.kick(workspaceId, memberId);
+    }
     if (result.idleActivity) await this.idleWatch?.notifyActivity(workspaceId, undefined, result.idleActivityMembers);
     this.onGroupChanged?.(workspaceId);
     if (patch.fallbackIdentities !== undefined) void this.fallback?.reconcile(workspaceId, memberId);

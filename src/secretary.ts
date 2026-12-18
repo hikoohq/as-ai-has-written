@@ -8,15 +8,16 @@ import {
   type HistorianFeatureMode, type PluginLogger,
   type TerminalMode, type TerminalTuiExitedEvent, type UnifiedQuotaSnapshot, type UserTagsStoreFile,
 } from '@hikoo-core/ai-law-contracts';
-import { configDigest, issueCodes, normalizeUserTags, readCatalog, readMarketAdoptedIds, readUserTagsFile, resolveIdentity, resolveResourceUserTags, resolveSessionRoute, type Catalog, type Document } from '@hikoo-core/ai-scroll-spec';
+import { configDigest, issueCodes, legacyPermissionIdentity, normalizeUserTags, readCatalog, readGroup, readMarketAdoptedIds, readUserTagsFile,
+  resolveEffectivePermissionMode, resolveIdentity, resolveResourceUserTags, resolveSessionRoute, writeGroup, type Catalog, type Document } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema, SerialQueue, type KeyedSerialQueue, type z } from '@hikoo-core/ai-tide-core';
 import type { Chat } from './chat.js';
 import { askUserUnavailable, type AskUserCoordinator } from './ask-user.js';
 import type { UnboundChannelAccount } from './channel-bridge.js';
-import { SECRETARY_TOOLS, type GroupToolInput } from './contract.js';
+import { isElevatedExecutionPermission, SECRETARY_TOOLS, type GroupToolInput } from './contract.js';
 import type { DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
-import { resolveChainUsability } from './fallback.js';
+import { legacyBindingPermissionMode, resolveChainUsability } from './fallback.js';
 import { stripSessionSpeed, type SessionSummary } from './members.js';
 import { parseFallbackIdentityHints } from './market-identity-match.js';
 import { deliveries, displayLine, idleWatchNotice, memberDisplayName, memberRef, pendingBatch, resolveMemberIdentityName, SECRETARY_MENTION_PREFIX, type GroupReplyVia, type Message } from './rules.js';
@@ -54,17 +55,18 @@ type StopOptions = { deferStop?: AfterSecretaryReceipt };
 const patrolCooldownMs = 60 * 60_000;
 
 const missing = (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; };
-const secretaryMarketExclusions = ['memory', 'harness', 'approvalMode', 'permissions'] as const;
-export const secretaryMarketLocalOptions = secretaryMarketGovernanceSchema.extend({
+const secretaryMarketExclusions = ['memory', 'harness', 'approvalMode', 'permissions', 'permissionMode'] as const;
+export const secretaryMarketLocalOptions = secretaryMarketGovernanceSchema.omit({ permissionMode: true }).extend({
   memory: secretarySettingsSchema.shape.memory,
 });
 const marketSecretarySettings = secretarySettingsSchema.omit({
-  memory: true, harness: true, approvalMode: true, permissions: true, enabled: true, autonomousGroupControl: true, userTags: true, groupBindings: true,
+  memory: true, harness: true, approvalMode: true, permissions: true, permissionMode: true,
+  enabled: true, autonomousGroupControl: true, userTags: true, groupBindings: true,
 });
 
 function marketSecretaryFields(config: SecretaryConfig) {
   const {
-    id: _id, enabled: _enabled, harness: _harness, approvalMode: _approval, permissions: _permissions,
+    id: _id, enabled: _enabled, harness: _harness, approvalMode: _approval, permissions: _permissions, permissionMode: _permissionMode,
     autonomousGroupControl: _autonomy, tags: _tags, [MARKET_MARKER]: _market, marketTemplateTags: tags,
     fallbackOrigin: _origin, fallbackRun: _run, sessionId: _session, sessionRecordId: _record,
     previousRecordId: _previous, previousSessions: _history, chatAfterSeq: _chatAfterSeq, sessionQuotaScope: _quota,
@@ -77,7 +79,7 @@ function marketSecretaryFields(config: SecretaryConfig) {
 function marketSecretaryRevision(config: SecretaryConfig, soul: string, memory: string) {
   return configDigest({
     document: marketSecretaryFields(config), soul, memory, enabled: config.enabled, harness: config.fallbackOrigin?.harness ?? config.harness,
-    approvalMode: resolveApprovalMode(config), permissions: resolveSecretaryPermissions(config),
+    approvalMode: resolveApprovalMode(config), permissions: resolveSecretaryPermissions(config), permissionMode: config.permissionMode,
   });
 }
 
@@ -232,6 +234,7 @@ export class Secretary {
     const projection = this.quota && await scopedQuota(this.quota, config, catalog, slot.quotaSession(config));
     const { snapshot: quota, buckets: quotaBuckets } = projection ?? {};
     const fallbackStatus = fallback && await this.fallback?.status(config, slot, fallback);
+    const legacyPermissionMode = config.permissionMode === undefined ? legacyBindingPermissionMode(config, catalog.resources) : undefined;
     return {
       id: config.id, isChief, enabled: config.enabled, configured: Boolean(config.identity || config.harness),
       pendingSetup: secretaryPendingSetup(config, catalog, fallback),
@@ -251,6 +254,8 @@ export class Secretary {
       ...(activity?.lastCompletedSeq !== undefined && { lastCompletedSeq: activity.lastCompletedSeq, lastCompletedAt: activity.lastCompletedAt }),
       patrolIntervalMinutes: config.patrolIntervalMinutes ?? 0,
       permissions: resolveSecretaryPermissions(config),
+      ...(config.permissionMode !== undefined && { permissionMode: config.permissionMode }),
+      ...(legacyPermissionMode !== undefined && { legacyPermissionMode }),
       approvalMode, autonomousGroupControl: approvalMode === 'auto-all', nativeSessionId: config.nativeSessionId,
       ...(quota && { quota }),
       ...(quotaBuckets && { quotaBuckets }),
@@ -284,9 +289,11 @@ export class Secretary {
     const projection = this.quota && await scopedQuota(this.quota, config, catalog, slot.quotaSession(config));
     const { scope: quotaScope, snapshot: quota, buckets: quotaBuckets } = projection ?? {};
     const fallbackStatus = fallback && await this.fallback?.status(config, slot, fallback);
+    const legacyPermissionMode = config.permissionMode === undefined ? legacyBindingPermissionMode(config, catalog.resources) : undefined;
     return { config: { ...config, dispatchOnly: resolveSecretaryDispatchOnly(config),
       patrolIntervalMinutes: config.patrolIntervalMinutes ?? 0, approvalMode, autonomousGroupControl, permissions },
       isChief, approvalMode, autonomousGroupControl, permissions, pendingSetup: secretaryPendingSetup(config, catalog, fallback),
+      ...(legacyPermissionMode !== undefined && { legacyPermissionMode }),
       session, soul, memory, chat, hasMore, oldestSeq: chat[0]?.seq ?? null, approvals, pendingApprovals: pendingApprovalCount(approvals),
       ...(nativeCommands && { nativeCommands }), ...(tuiHistory && { tuiHistory }),
       managedGroupIds, coManagedGroupIds, fromMarket: Boolean(config[MARKET_MARKER] || adopted.secretary.has(id)), ...profileLabels(config, tags), nodeId: 'local' as const,
@@ -447,6 +454,7 @@ export class Secretary {
         settings.fallbackIdentities ?? old.fallbackIdentities ?? [],
       ),
       approvalMode,
+      permissionMode: settings.permissionMode === undefined ? old.permissionMode : settings.permissionMode ?? 'inherit',
       autonomousGroupControl: approvalMode === 'auto-all',
       permissions: settings.permissions ? { ...resolveSecretaryPermissions(old), ...settings.permissions } : old.permissions,
       updatedAt: new Date().toISOString(),
@@ -518,7 +526,7 @@ export class Secretary {
       const { items, chiefSecretaryId } = await this.registry.readRegistry();
       const secretaryId = id ?? 'secretary-' + randomUUID();
       if (items.some(item => item.id === secretaryId)) throw alreadyExists('秘书 ID 已存在。');
-      const { config, fallbackNotice } = await this.applySettings({ id: secretaryId, enabled: false }, settings);
+      const { config, fallbackNotice } = await this.applySettings({ id: secretaryId, enabled: false, permissionMode: 'inherit' }, settings);
       const saveBindings = groupBindings && await this.prepareBindings(secretaryId, groupBindings);
       const { item } = this.slot(secretaryId);
       if (fromMarket) {
@@ -588,12 +596,42 @@ export class Secretary {
     });
   }
 
-  async marketApply({ id, document, expectedRevision, initialLocalOptions }: {
+  pinLegacyIdentityPermission(identityId: string) {
+    return this.store.queue.run(async () => {
+      const { resources } = await readCatalog(this.store.home, ['identity']);
+      const legacy = legacyPermissionIdentity({ identity: identityId }, resources);
+      if (!legacy) return;
+      const usesLegacy = (slot: Pick<SecretaryConfig, 'identity' | 'permissionMode'> & { fallbackOrigin?: unknown }) =>
+        slot.permissionMode === undefined && legacyPermissionIdentity(slot, resources)?.id === identityId;
+      const { projects, issues } = await this.store.listGroupRows();
+      if (issues.length) throw failedPrecondition('无法核对已登记工作区的旧执行权限，请恢复工作区访问后重试。',
+        { workspaceIds: issues.map(issue => issue.workspaceId) });
+      const { items, chiefSecretaryId } = await this.registry.readRegistry();
+      const affectedSecretaries = items.filter(usesLegacy);
+      for (const { root, group, workspaceId } of projects) {
+        if (!group.members.some(usesLegacy)) continue;
+        const current = await readGroup(root);
+        if (!current?.members.some(usesLegacy)) continue;
+        const members = current.members.map(member => usesLegacy(member) ? { ...member, permissionMode: legacy.permissionMode } : member);
+        await writeGroup(root, { ...current, members });
+        this.store.changed(workspaceId, { groupChanged: true, secretaryId: group.secretaryId });
+      }
+      if (affectedSecretaries.length) {
+        await this.registry.saveConfigs(items.map(config => usesLegacy(config) ? { ...config, permissionMode: legacy.permissionMode } : config), chiefSecretaryId);
+        for (const { id } of affectedSecretaries) this.slot(id).changed();
+      }
+    });
+  }
+
+  async marketApply({ id, document, expectedRevision, initialLocalOptions, applyRecommendedGovernance = false }: {
     id: string; document: Document; expectedRevision: string | null; initialLocalOptions?: z.infer<typeof secretaryMarketLocalOptions>;
+    applyRecommendedGovernance?: boolean;
   }) {
     const supplied = parseWithSchema(marketSecretarySettings, document, 'market secretary document');
     if (expectedRevision === null) {
-      const { revision } = await this.createConfig({ ...supplied, ...initialLocalOptions, id }, true);
+      const recommended = supplied.recommendedGovernance?.permissionMode;
+      const permissionMode = recommended === 'read-only' || applyRecommendedGovernance ? recommended : undefined;
+      const { revision } = await this.createConfig({ ...supplied, ...initialLocalOptions, id, permissionMode }, true);
       this.slot(id).changed();
       return { revision: revision! };
     }
@@ -662,7 +700,7 @@ export class Secretary {
     if (options?.actor === 'secretary' && Object.entries(settings).some(([key, value]) =>
       value !== undefined && !Object.hasOwn(secretarySelfSettingsSchema.shape, key))) throw secretaryMetaLocked();
     const deferStop = options?.deferStop;
-    const { slot, config, stopped, reconcileFallback, ...saved } = await this.store.queue.run(async () => {
+    const { slot, config, stopped, restart, reconcileFallback, ...saved } = await this.store.queue.run(async () => {
       const old = await this.registry.requireConfig(id);
       const slot = this.slot(id), { config, fallbackNotice } = await this.applySettings(old, settings, options?.replaceIdentityHint);
       const saveBindings = settings.groupBindings && await this.prepareBindings(id, settings.groupBindings);
@@ -670,8 +708,15 @@ export class Secretary {
       const groupOperationsDisabled = resolveSecretaryPermissions(old).groupOperations && !resolveSecretaryPermissions(config).groupOperations;
       const identityChanged = old.identity !== config.identity || old.harness !== config.harness;
       const soulChanged = settings.soul !== undefined && settings.soul !== await slot.item.readMarkdown('SOUL.md');
-      const promptChanged = soulChanged || resolveSecretaryDispatchOnly(old) !== resolveSecretaryDispatchOnly(config);
-      if (identityChanged || disabled || promptChanged) {
+      const comparePermission = identityChanged || old.permissionMode !== config.permissionMode;
+      const resources = comparePermission && (old.permissionMode === undefined || config.permissionMode === undefined)
+        ? (await this.bindingCatalog()).resources : [];
+      const permissionChanged = comparePermission &&
+        resolveEffectivePermissionMode(old.permissionMode, legacyBindingPermissionMode(old, resources)) !==
+        resolveEffectivePermissionMode(config.permissionMode, legacyBindingPermissionMode(config, resources));
+      const restart = permissionChanged && config.enabled && slot.activeRecordId !== undefined;
+      const sessionSettingsChanged = soulChanged || resolveSecretaryDispatchOnly(old) !== resolveSecretaryDispatchOnly(config) || permissionChanged;
+      if (identityChanged || disabled || sessionSettingsChanged) {
         archiveSessionRecord(config, await slot.item.chatSequence());
         clearActiveSession(config, { clearNative: identityChanged });
       }
@@ -684,14 +729,14 @@ export class Secretary {
       const bindings = await saveBindings?.();
       slot.syncFallbackPause(config);
       this.schedulePatrol(config);
-      const stopped = disabled || identityChanged || promptChanged
-        ? await slot.invalidate(old.sessionId, identityChanged || promptChanged,
+      const stopped = disabled || identityChanged || sessionSettingsChanged
+        ? await slot.invalidate(old.sessionId, identityChanged || sessionSettingsChanged,
           { deferClose: Boolean(deferStop), askUserReason: identityChanged && !disabled ? 'session_switched' : 'session_stopped' }) : undefined;
       const reconcileFallback = () => {
         if (!slot.isDisposed && this.fallback && hasSecretaryFallback(config)) void this.fallback.reconcile(id);
       };
       if (stopped && deferStop) this.deferCleanup(id, deferStop, async () => {
-        try { await slot.finishStop(stopped); }
+        try { await slot.finishStop(stopped, restart); }
         finally { reconcileFallback(); }
       });
       if (disabled || groupOperationsDisabled || (old.autoEscalateIdle !== false && config.autoEscalateIdle === false)) {
@@ -702,13 +747,14 @@ export class Secretary {
         await this.idleWatch.handoffSecretaryCycles(groups, reason + '，原空闲提醒已转交您处理。');
       }
       slot.changed();
-      return { slot, config, stopped, reconcileFallback, ...(userTags !== undefined && { userTags }), ...(bindings && { groupBindings: bindings }) };
+      return { slot, config, stopped, restart, reconcileFallback, ...(userTags !== undefined && { userTags }), ...(bindings && { groupBindings: bindings }) };
     });
     if (!stopped || !deferStop) {
-      if (stopped) await slot.finishStop(stopped);
+      if (stopped) await slot.finishStop(stopped, restart);
       reconcileFallback();
     }
-    return { config, session: await slot.sessionInfo(config), ...saved };
+    const current = restart && !deferStop ? await this.registry.requireConfig(id) : config;
+    return { config: current, session: await slot.sessionInfo(current), ...saved };
   }
 
   // Called from the workspace store queue after either side changes a binding.
@@ -1074,7 +1120,8 @@ export class Secretary {
       }
       const draft = await prepareTeamPlan(this.store, project, leadId, input);
       const deps = this.toolDeps(this.slot(bound.id));
-      const approval = await savePendingApproval(deps, { ...draft, userOnly: resolveApprovalMode(bound) !== 'auto-all' });
+      const elevated = input.members.some(member => isElevatedExecutionPermission(member.permissionMode));
+      const approval = await savePendingApproval(deps, { ...draft, userOnly: elevated || resolveApprovalMode(bound) !== 'auto-all' });
       return { project, approval, deps };
     });
     notifyPendingApproval(deps, approval);

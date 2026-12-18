@@ -44,10 +44,11 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   assert.deepEqual([await service.runPatrolCheck('aster'), groupReads.mock.callCount()], [false, 0]);
   assert.equal((await approve(legacy.approval.id)).approval.status, 'failed');
   assert.equal((await f.secretary<{ approval: SecretaryApproval }>('aster', 'approvals.reject', { id: rejectable.approval.id })).approval.status, 'rejected');
-  for (const settings of [{ permissions: { groupOperations: true } }, { approvalMode: 'auto-all' }, { enabled: false }] as const) {
+  for (const settings of [{ permissions: { groupOperations: true } }, { approvalMode: 'auto-all' }, { enabled: false }, { permissionMode: 'full-access' }] as const) {
     await assert.rejects(invoke('self.configure', settings), denied('SECRETARY_META_LOCKED'));
     await assert.rejects(service.configure('aster', settings, { actor: 'secretary' }), denied('SECRETARY_META_LOCKED'));
   }
+  await assert.rejects(invoke('secretary.configure', { secretaryId: 'aster', permissionMode: 'full-access' }), denied('SECRETARY_META_LOCKED'));
   for (const [tool, params] of Object.entries({ list_groups: {}, list_setup_resources: {}, propose_create_group: {},
     decide_team_proposal: { ...ws, proposalId: 'draft', approve: true }, read_group_context: ws, read_group_doc: { ...ws, name: 'note.md' },
     read_member_context: { ...ws, memberId: 'lead' }, search_member_context: { ...ws, query: 'note' },
@@ -145,6 +146,25 @@ async function assertSecretaryHandoff(f: Fixture, handoffMessageId: string | und
     ['secretary', { id: 'aster', name: 'aster' }, handoffMessageId, [memberId]]);
   return handoff;
 }
+
+test('auto-all still requires approval for another secretary execution permission and restarts it after approval', async t => {
+  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' }, beryl: { permissionMode: 'full-access' } });
+  const { session: { recordId } } = await f.start('aster');
+  const original = await f.start('beryl');
+  const { approval } = await f.tool<{ approval: SecretaryApproval }>(recordId!, 'invoke_hikoo_action', {
+    action: 'secretary.configure', params: { secretaryId: 'beryl', permissionMode: 'read-only' },
+  });
+  assert.equal(approval.status, 'pending');
+  assert.equal((await f.state('beryl')).config.permissionMode, 'full-access');
+  assert.equal(f.live.has(original.session.sessionId!), true);
+  const decided = await f.secretary<{ approval: SecretaryApproval }>('aster', 'approvals.approve', { id: approval.id });
+  assert.equal(decided.approval.status, 'approved');
+  const updated = await f.state('beryl');
+  assert.equal(updated.config.permissionMode, 'read-only');
+  assert.ok(updated.session.sessionId && updated.session.sessionId !== original.session.sessionId);
+  assert.equal(f.live.has(original.session.sessionId!), false);
+  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'read-only');
+});
 
 test('background member management can stop, start and restart healthy sessions', async t => {
   const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' } });

@@ -8,7 +8,10 @@ import {
   Field,
   LockedPreviewGrid,
   PageSaveBar,
+  PermissionModeField,
+  permissionModeBadgeLabel,
   ResourceIdField,
+  targetLabel,
   focusFormField,
   useUiBridge,
   useUiLocale,
@@ -38,6 +41,7 @@ import {
 import {
   decodeSecretaryIdentityKey,
   secretaryDisplayName,
+  type ExecutionPermissionMode,
   type GroupFallbackConfig,
   type GroupFallbackMode,
   type SecretaryApprovalMode,
@@ -68,6 +72,7 @@ export interface SecretaryConfigPayload {
   autoEscalateIdle: boolean;
   autoStart: boolean;
   approvalMode: SecretaryApprovalMode;
+  permissionMode?: ExecutionPermissionMode;
   autonomousGroupControl: boolean;
   patrolIntervalMinutes?: number;
   fallback?: GroupFallbackConfig;
@@ -261,6 +266,7 @@ export function SecretaryCreatePane({
   const [autoEscalateIdle, setAutoEscalateIdle] = useState(true);
   const [autoStart, setAutoStart] = useState(false);
   const [approvalMode, setApprovalMode] = useState<SecretaryApprovalMode>("manual");
+  const [permissionMode, setPermissionMode] = useState<ExecutionPermissionMode>("inherit");
   const [patrolIntervalMinutes, setPatrolIntervalMinutes] = useState(0);
   const [fallbackIdentities, setFallbackIdentities] = useState<string[]>([]);
   const [fallbackMaxWaitHours, setFallbackMaxWaitHours] = useState(String(DEFAULT_FALLBACK_MAX_WAIT_HOURS));
@@ -298,6 +304,11 @@ export function SecretaryCreatePane({
     () => (identityKey ? identities.find((item) => item.id === identityKey) ?? null : null),
     [identities, identityKey],
   );
+  const matchedTargetId = matchedIdentity?.targetId;
+  const matchedAdapterCap = matchedTargetId ? adapterCapabilities?.[matchedTargetId] : undefined;
+  const permCapability = matchedAdapterCap ? { permissionModes: matchedAdapterCap.permissionModes } : undefined;
+  const engineDisplayName =
+    matchedAdapterCap?.displayName?.trim() || (matchedTargetId ? targetLabel(matchedTargetId) : undefined);
 
   const { options: richIdentityOptions } = useMemo(
     () => toInteractiveIdentityOptions(identities, quotaMap, adapterCapabilities, undefined, undefined, quotaAccounts),
@@ -328,6 +339,7 @@ export function SecretaryCreatePane({
     autoEscalateIdle !== true ||
     autoStart !== false ||
     approvalMode !== "manual" ||
+    permissionMode !== "inherit" ||
     patrolIntervalMinutes !== 0 ||
     fallbackIdentities.length > 0 ||
     fallbackMaxWaitHours.trim() !== String(DEFAULT_FALLBACK_MAX_WAIT_HOURS) ||
@@ -473,6 +485,7 @@ export function SecretaryCreatePane({
           autoEscalateIdle,
           autoStart,
           approvalMode,
+          permissionMode,
           autonomousGroupControl: approvalMode === "auto-all",
           patrolIntervalMinutes,
           ...(includeFallbackPolicy ? { fallback: parsedFallback.config } : {}),
@@ -530,6 +543,7 @@ export function SecretaryCreatePane({
       ? t("written.form.secSummaryEnabled", "默认启用")
       : t("written.form.secSummaryDisabled", "暂不启用"),
     approvalSummaryLabel,
+    ...(permissionMode !== "inherit" ? [permissionModeBadgeLabel(permissionMode)] : []),
     patrolIntervalMinutes > 0
       ? t("written.form.secSummaryPatrolOn", "每 {m} 分钟巡检", { m: patrolIntervalMinutes })
       : t("written.form.secSummaryPatrolOff", "不巡检"),
@@ -742,6 +756,17 @@ export function SecretaryCreatePane({
                     isChief={willBeChief}
                     onChange={setApprovalMode}
                     idPrefix="sec-create-approval"
+                  />
+
+                  <PermissionModeField
+                    idPrefix="sec-create-perm"
+                    scope="secretary"
+                    compact
+                    value={permissionMode}
+                    capability={permCapability}
+                    engineName={engineDisplayName}
+                    disabled={saving}
+                    onChange={setPermissionMode}
                   />
 
                   <SecretaryPatrolIntervalField

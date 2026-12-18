@@ -3,18 +3,19 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   busy, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, invalidArgument, isVortexError, notSupported, timeoutError,
-  type ChannelAttachment, type ChatImageAttachment, type CoreIdentityRef, type HarnessNativeCommand, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessTurnEvent, type PluginLogger,
+  type ChannelAttachment, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessNativeCommand, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessTurnEvent, type PluginLogger,
   type HistorianFeatureMode, type QuotaScopeRef, type TerminalMode, type TerminalTuiExitedEvent,
 } from '@hikoo-core/ai-law-contracts';
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
-import { readCatalog, resolveIdentity, resolveSessionRoute, type Catalog, type Document } from '@hikoo-core/ai-scroll-spec';
+import { readCatalog, resolveEffectivePermissionMode, resolveIdentity, resolveSessionRoute, type Catalog, type Document,
+  type Harness, type Identity } from '@hikoo-core/ai-scroll-spec';
 import { bindChatImages, storeSecretaryInboundMedia, storeSecretaryOutboundMedia, validateOutboundLocalFile } from './attachments.js';
 import { askUserUnavailable, askUserUnsupportedChannel, type AskUserCancelReason, type AskUserCoordinator } from './ask-user.js';
 import type { Chat } from './chat.js';
 import type { SecretaryToolInput } from './contract.js';
 import { safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
-import { fallbackSetupRequired, type FallbackRun } from './fallback.js';
+import { fallbackSetupRequired, legacyBindingPermissionMode, type FallbackRun } from './fallback.js';
 import { isOnline, mergeSessionMetrics, stripSessionSpeed, type Members, type SessionSummary } from './members.js';
 import { bucketedTargetsFromAdapters, liveQuotaScope, quotaScopeForRoute, scopedExhausted } from './quota.js';
 import { chatBody, composePromptWithQuotes, type MessageQuote } from './quotes.js';
@@ -153,8 +154,11 @@ export class SecretarySlot {
       prepare: async (_key, attach) => {
         const active = this.takeoverSession!;
         await this.tuiHistory.start(active.recordId);
-        const title = await resolveSecretaryDisplayName(this.chat.store.home, await this.config());
-        return remote.prepare({ secretaryId: id, recordId: active.recordId, title,
+        const config = await this.config();
+        const [title, permissionMode] = await Promise.all([
+          resolveSecretaryDisplayName(this.chat.store.home, config), this.effectivePermissionMode(config),
+        ]);
+        return remote.prepare({ secretaryId: id, recordId: active.recordId, title, permissionMode: permissionMode ?? 'inherit',
           ...(attach && { sessionId: active.id }) }, attach);
       },
       openTerminal: remote.openTerminal, closeTerminal: remote.closeTerminal,
@@ -384,9 +388,17 @@ export class SecretarySlot {
     }
   }
 
-  private async resume(config: SecretaryConfig, fingerprint: string) {
-    if (!config.sessionRecordId || config.identityFingerprint !== fingerprint) return;
-    try { return await this.members.call<Opened>('sessions.resume', { recordId: config.sessionRecordId }); }
+  private async effectivePermissionMode(config: SecretaryConfig, identity?: Identity | Harness) {
+    const current = resolveEffectivePermissionMode(config.permissionMode, identity?.kind === 'identity' ? identity.permissionMode : undefined);
+    if (current !== undefined || config.permissionMode !== undefined) return current;
+    if ((!identity && config.identity) || config.fallbackOrigin?.identity)
+      return legacyBindingPermissionMode(config, (await readCatalog(this.store.home, ['identity'])).resources);
+  }
+
+  private async resume(config: SecretaryConfig, fingerprint: string, permissionMode: ExecutionPermissionMode | undefined, legacyFingerprint?: string) {
+    if (!config.sessionRecordId || !config.identityFingerprint ||
+        (config.identityFingerprint !== fingerprint && config.identityFingerprint !== legacyFingerprint)) return;
+    try { return await this.members.call<Opened>('sessions.resume', { recordId: config.sessionRecordId, permissionMode: permissionMode ?? 'inherit' }); }
     catch (error) {
       const code = errorCode(error);
       if (code === 'RECORD_NOT_FOUND') return;
@@ -446,7 +458,12 @@ export class SecretarySlot {
           this.setActive();
         }
         const dispatchOnly = resolveSecretaryDispatchOnly(config);
-        const fingerprint = secretaryIdentityFingerprint(identity, soul, dispatchOnly), active = this.active;
+        const permissionMode = await this.effectivePermissionMode(config, identity);
+        const fingerprint = secretaryIdentityFingerprint(identity, soul, dispatchOnly, permissionMode), active = this.active;
+        // Older fingerprints only qualify for a fresh resume with the effective permission.
+        const legacyFingerprint = config.permissionMode === undefined && permissionMode !== undefined
+          ? secretaryIdentityFingerprint(identity, soul, dispatchOnly) : undefined;
+        if (!this.current(epoch)) return;
         const route = resolveSessionRoute(identity.kind === 'identity' ? identity : undefined);
         const configuredModel = identity.kind === 'identity' ? identity.model : undefined;
         const harnessId = identity.kind === 'identity' ? identity.harness : identity.id;
@@ -504,7 +521,7 @@ export class SecretarySlot {
         const cwd = (attachment ? attachment.cwd : config.cwd) || defaultCwd;
         if (cwd === defaultCwd) await mkdir(cwd, { recursive: true, mode: 0o700 });
         if (!this.current(epoch)) return;
-        if (!attachment && !handoff) opened = await this.resume(config, fingerprint);
+        if (!attachment && !handoff) opened = await this.resume(config, fingerprint, permissionMode, legacyFingerprint);
         if (!opened && this.current(epoch)) {
           if (!handoff) newChatAfterSeq = await this.item.newChatAfterSeq();
           const nativeSessionId = handoff ? undefined : attachment?.nativeSessionId ?? config.nativeSessionId;
@@ -522,7 +539,7 @@ export class SecretarySlot {
           if (!this.current(epoch)) return;
           opened = await this.members.call<Opened>('sessions.open', {
             ...(identity.kind === 'identity' ? { identity: identity.id } : { harness: identity.id }),
-            cwd, extra, hostMcp: [{ name: HOST_MCP_BY_SCOPE.secretary }],
+            cwd, extra, hostMcp: [{ name: HOST_MCP_BY_SCOPE.secretary }], permissionMode: permissionMode ?? 'inherit',
             ...(nativeSessionId ? { nativeSessionId } : {}),
             ...(predecessorRecordId && { predecessorRecordId }),
             ...(handoff && { handoff: { prompt: handoff.prompt, ...(predecessorRecordId && { previousRecordId: predecessorRecordId }) } }),
@@ -625,10 +642,11 @@ export class SecretarySlot {
     let closing: Promise<void> | undefined;
     const close = () => closing ??= this.tui.onMemberStop(this.id).finally(() => this.sessionQueue.run(() => this.close(sessionId)));
     this.clearLocal(clearMetrics, options?.askUserReason);
+    const epoch = this.sessionEpoch;
     const cancelled = options?.cancelledTurns ?? await this.turns.clearDisk();
     if (options?.emitChanged !== false) this.changed();
     if (!options?.deferClose) void close().catch(() => {});
-    return { cancelled, close };
+    return { cancelled, close, epoch };
   }
 
   retire(sessionId?: string, options?: InvalidateOptions) {
@@ -638,7 +656,7 @@ export class SecretarySlot {
     return stopped;
   }
 
-  async finishStop({ cancelled, close }: Awaited<ReturnType<SecretarySlot['invalidate']>>) {
+  async finishStop({ cancelled, close, epoch }: Awaited<ReturnType<SecretarySlot['invalidate']>>, reopen = false) {
     await Promise.all([
       close(),
       ...cancelled.map(turn => this.turns.handoff(turn.escalation, sessionChangedMessage)),
@@ -646,6 +664,8 @@ export class SecretarySlot {
         if (!this.disposed) await this.append({ role: 'system', text: sessionChangedMessage });
       }) : undefined,
     ]);
+    // A settings write can hold the same queue that start() uses for fallback.
+    if (reopen) await this.open(epoch);
   }
 
   async stop(message?: string, deferStop?: (cleanup: () => Promise<void>) => void) {
@@ -872,6 +892,7 @@ export class SecretarySlot {
   private fallbackCurrent(expected: SecretaryConfig, latest: SecretaryConfig, epoch: number) {
     return this.current(epoch) && latest.enabled === expected.enabled && latest.identity === expected.identity &&
       latest.harness === expected.harness && isDeepStrictEqual(latest.fallbackOrigin, expected.fallbackOrigin) &&
+      latest.permissionMode === expected.permissionMode &&
       latest.sessionId === expected.sessionId && latest.sessionRecordId === expected.sessionRecordId;
   }
 
@@ -942,7 +963,8 @@ export class SecretarySlot {
             previous = await this.open(epoch, { adoptOnly: true }).catch(error => { this.log(error); return undefined; });
           const quotaScope = config.sessionQuotaScope;
           const temporary = !previous && quotaScope && !await this.handoffQuotaExhausted(config)
-            ? await this.resume(config, config.identityFingerprint ?? '').catch(error => { this.log(error); return undefined; })
+            ? await this.effectivePermissionMode(config).then(mode => this.resume(config, config.identityFingerprint ?? '', mode))
+              .catch(error => { this.log(error); return undefined; })
             : undefined;
           if (temporary) previous = await this.activeSession(temporary, config.identityFingerprint!, this.cwd(config), quotaScope);
           try {
@@ -1006,7 +1028,7 @@ export class SecretarySlot {
 
   async rotate(focus?: string, approvalId?: string) {
     const epoch = this.sessionEpoch;
-    const { config, fingerprint, throughSeq } = await this.store.queue.run(async () => {
+    const { config, fingerprint, throughSeq, permissionMode, legacyFingerprint } = await this.store.queue.run(async () => {
       if (this.rotationBusy(epoch)) throw busy('请等待秘书会话空闲后再换代。');
       const config = await this.config();
       const [identity, soul, approvals] = await Promise.all([
@@ -1016,8 +1038,12 @@ export class SecretarySlot {
         throw busy('请等待秘书会话空闲并处理待审批事项后再换代。');
       if (!config.sessionRecordId) throw failedPrecondition('没有可用于换代的秘书会话记录。');
       const throughSeq = await this.item.chatSequence();
+      const permissionMode = await this.effectivePermissionMode(config, identity), dispatchOnly = resolveSecretaryDispatchOnly(config);
+      if (this.rotationBusy(epoch)) throw busy('请等待秘书会话空闲后再换代。');
       this.privateCommand = 'rotation';
-      return { config, fingerprint: secretaryIdentityFingerprint(identity, soul, resolveSecretaryDispatchOnly(config)), throughSeq };
+      return { config, fingerprint: secretaryIdentityFingerprint(identity, soul, dispatchOnly, permissionMode), throughSeq, permissionMode,
+        legacyFingerprint: config.permissionMode === undefined && permissionMode !== undefined
+          ? secretaryIdentityFingerprint(identity, soul, dispatchOnly) : undefined };
     });
     this.changed();
     let temporary: Opened | undefined, result: Awaited<ReturnType<SecretarySlot['replaceSession']>>;
@@ -1026,7 +1052,7 @@ export class SecretarySlot {
       if (!previous && config.sessionId) previous = await this.open(epoch, { adoptOnly: true });
       if (!this.current(epoch)) throw failedPrecondition(sessionChangedMessage);
       if (!previous) {
-        temporary = await this.resume(config, fingerprint);
+        temporary = await this.resume(config, fingerprint, permissionMode, legacyFingerprint);
         if (!temporary) throw failedPrecondition('没有可恢复的秘书会话记录。');
         previous = await this.activeSession(temporary, fingerprint, this.cwd(config), config.sessionQuotaScope);
       }

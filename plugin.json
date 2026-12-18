@@ -19,6 +19,7 @@
       "name": "groups",
       "version": 1,
       "methods": [
+        "groups.pinLegacyIdentityPermission",
         "workspaces.setArchived",
         "historian.jobs.enqueueEchoes",
         "market.templates.export",

@@ -6,7 +6,8 @@ import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { internalError, notFound, timeoutError, unavailable, type HarnessNativeCommand, type HarnessSessionStatus,
   type WorkspaceInspectTargetsInput, type WorkspaceInspectTargetsResult } from '@hikoo-core/ai-law-contracts';
-import { appendEvent, createWorkspace, readGroup, readResource, workspacePaths, writeGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { appendEvent, createWorkspace, readGroup, readResource, workspacePaths, writeGroup, writeResource,
+  type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { ChannelBridge } from './channel-bridge.js';
 import { PLUGIN_ID, type TeamPlanMemberSpec } from './contract.js';
@@ -19,7 +20,8 @@ import { GatewayQuota, quotaBucketLabel } from './quota.js';
 import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, pair, SECRETARY_DISPATCH_ONLY_RULE,
   SECRETARY_TOOL_DISCOVERY_RULE, type Message } from './rules.js';
 import { SecretarySlot } from './secretary-session.js';
-import { secretaryDisplayName, SecretaryItemStore, SecretaryStore, type PersistedTurn, type SecretaryChatEntry, type SecretarySummary } from './secretary-store.js';
+import { readSecretaryIdentity, secretaryDisplayName, secretaryIdentityFingerprint, SecretaryItemStore, SecretaryStore,
+  type PersistedTurn, type SecretaryChatEntry, type SecretarySummary } from './secretary-store.js';
 import { SecretaryTurns } from './secretary-turns.js';
 import { Secretary, type SecretaryApproval } from './secretary.js';
 import { GroupStore, type ProjectGroup } from './store.js';
@@ -1329,6 +1331,38 @@ test('secretary dispatch mode replaces the session only when its effective value
   }
 });
 
+test('legacy secretary execution access survives fallback and resume until explicitly reset to the engine default', async t => {
+  const f = await fixture(t, { profile: {} }), id = 'profile', home = dirname(f.dir);
+  await writeResource(home, 'identity', 'worker', { permissionMode: 'full-access' });
+  const store = new SecretaryStore(home);
+  const original = await store.requireConfig(id);
+  await store.saveConfig({ ...original, identity: 'replacement', fallbackOrigin: { identity: 'worker' }, permissionMode: undefined });
+  assert.equal((await f.state(id)).legacyPermissionMode, 'full-access');
+
+  const started = await f.start(id);
+  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'full-access');
+  await f.secretary(id, 'session.stop');
+  const oldConfig = await store.requireConfig(id);
+  oldConfig.identityFingerprint = secretaryIdentityFingerprint(await readSecretaryIdentity(home, oldConfig), '');
+  await store.saveConfig(oldConfig);
+  const resumed = await f.start(id);
+  assert.equal(resumed.session.recordId, started.session.recordId);
+  assert.equal(f.called('sessions.resume').at(-1)?.permissionMode, 'full-access');
+  assert.equal(resumed.config.identityFingerprint, started.config.identityFingerprint);
+  const pinned = await f.secretary(id, 'configure', { permissionMode: 'full-access' });
+  assert.equal(pinned.session.sessionId, resumed.session.sessionId);
+
+  const reset = await f.secretary(id, 'configure', { permissionMode: null });
+  assert.equal(reset.config.permissionMode, 'inherit');
+  assert.ok(reset.session.sessionId && reset.session.sessionId !== resumed.session.sessionId);
+  assert.equal(f.live.has(resumed.session.sessionId!), false);
+  const restarted = await f.start(id);
+  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'inherit');
+  assert.notEqual(restarted.config.identityFingerprint, resumed.config.identityFingerprint);
+  await f.reload();
+  assert.equal((await f.state(id)).config.permissionMode, 'inherit');
+});
+
 test('a pre-upgrade live secretary session is rebuilt with the dispatch prompt and prior conversation', async t => {
   const f = await fixture(t, { legacy: { dispatchOnly: false } }), id = 'legacy';
   const text = 'Remember the earlier decision';
@@ -1683,7 +1717,7 @@ test('H-5 discovers setup resources and executes create and team approvals', { t
   const display = { overrideName: '架构{identity}', overrideAvatar: 'avatar://review.png',
     fallbackIdentityHints: { replacement: { name: '备用', model: 'backup-model' } } };
   await f.rpc('groups.update', { workspaceId: 'main', group: {
-    ...group, fallback, members: group.members.map(member => ({ ...member, fallbackIdentities, ...display })),
+    ...group, fallback, members: group.members.map(member => ({ ...member, fallbackIdentities, permissionMode: 'edits', ...display })),
   } });
   const { id: templateId } = await f.rpc<{ id: string }>('templates.extract', {
     workspaceId: 'main', name: 'Extracted', description: 'Portable', userTags: [' 研发 ', '研发', '审校'], });
@@ -1695,6 +1729,9 @@ test('H-5 discovers setup resources and executes create and team approvals', { t
   await f.reload();
   const pending = (await f.state(secretaryId)).approvals.find(approval => approval.id === draft.id);
   assert.deepEqual(pending?.createGroup?.group.members[0].fallbackIdentityHints, display.fallbackIdentityHints);
+  assert.equal(pending?.createGroup?.group.members[0].permissionMode, 'edits');
+  assert.equal(pending?.summaryText, undefined);
+  assert.match(lastPush(), /新建项目组/u);
   assert.equal((await f.rpc<{ secretaries: SecretarySummary[] }>('secretary.list')).secretaries.find(row => row.id === secretaryId)?.pendingApprovals, 1);
   await f.rpc('templates.save', { id: templateId, group: { ...group, name: 'Changed' } });
   const { templates } = await f.rpc<{ templates: { userTags: string[]; source: string }[] }>('templates.list');
@@ -1703,11 +1740,12 @@ test('H-5 discovers setup resources and executes create and team approvals', { t
     await assert.rejects(f.rpc('templates.save', { group, userTags }), { code: 'INVALID_ARGUMENT' });
   const { approval: created } = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id: draft.id });
   assert.deepEqual([created.status, created.result?.workspaceId, created.result?.initialTaskId, created.result?.startedMembers], ['approved', 'free', 'step-1', []]);
-  const createdGroup = (await f.rpc<{ group: { name: string; fallback: unknown; members: ({ fallbackIdentities?: string[] } & typeof display)[] } }>(
+  const createdGroup = (await f.rpc<{ group: ProjectGroup }>(
     'groups.get', { workspaceId: 'free' })).group;
   const { overrideName, overrideAvatar, fallbackIdentityHints } = createdGroup.members[0];
   assert.deepEqual([createdGroup.name, createdGroup.fallback, createdGroup.members[0].fallbackIdentities, { overrideName, overrideAvatar, fallbackIdentityHints }],
     ['Extracted', fallback, fallbackIdentities, display]);
+  assert.equal(createdGroup.members[0].permissionMode, 'edits');
   const propose = (workspaceId: string) => f.tool<{ approval: SecretaryApproval }>('lead', 'propose_team_plan', { reason: '补充成员',
     members: [{ id: 'helper', name: 'Helper', harness: 'test-cli', role: 'Review', worktrees: [{ repoId: 'repo', branch: 'review' }], start: false }],
   }, groupCaller(workspaceId));
@@ -1730,11 +1768,11 @@ test('H-5 discovers setup resources and executes create and team approvals', { t
   assert.equal(f.calls.some(call => call.method === 'branches.create' || call.method === 'worktrees.create'), false);
 });
 
-test('team plan approval preserves fallback identities across reload and rejects primary self-reference', async t => {
+test('elevated team plans require the user and preserve the approved permissions across reload', async t => {
   const secretaryId = 'planner';
-  const f = await fixture(t, { [secretaryId]: {} });
+  const f = await fixture(t, { [secretaryId]: { approvalMode: 'auto-all' } });
   await f.bind(secretaryId, 'main');
-  const member = { id: 'helper', name: 'Helper', identity: 'worker', role: '', start: false };
+  const member = { id: 'helper', name: 'Helper', identity: 'worker', role: '', start: false, permissionMode: 'full-access' } as const;
   const propose = (members: TeamPlanMemberSpec[]) =>
     f.tool<{ approval: SecretaryApproval }>('lead', 'propose_team_plan', { members }, groupCaller('main'));
   await assert.rejects(propose([{ ...member, fallbackIdentities: ['worker'] }]),
@@ -1745,11 +1783,74 @@ test('team plan approval preserves fallback identities across reload and rejects
   const stored = JSON.parse(await readFile(join(f.dir, 'items', secretaryId, 'approvals.json'), 'utf8')) as SecretaryApproval[];
   const helper = stored.find(row => row.id === approval.id)?.teamPlan?.members.find(row => row.id === member.id);
   assert.deepEqual(helper?.fallbackIdentities, ['replacement', 'pending']);
+  assert.equal(helper?.permissionMode, 'full-access');
+  assert.equal(approval.summaryText, undefined);
+  assert.equal(approval.userOnly, true);
   await f.reload();
+  const { session: { recordId } } = await f.start(secretaryId);
+  await assert.rejects(f.tool(recordId!, 'decide_team_proposal', { workspaceId: 'main', proposalId: approval.id, approve: true }), forbidden);
   const { approval: approved } = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id: approval.id });
   assert.deepEqual(approved.result?.addedMembers, ['helper']);
   const { group } = await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId: 'main' });
   assert.deepEqual(group.members.find(row => row.id === 'helper')?.fallbackIdentities, ['replacement', 'pending']);
+  assert.equal(group.members.find(row => row.id === 'helper')?.permissionMode, 'full-access');
+});
+
+test('group member RPCs and templates preserve explicit access and distinguish the engine default from legacy fallback', async t => {
+  const f = await fixture(t), home = dirname(f.dir), groupId = 'main';
+  await writeResource(home, 'identity', 'worker', { permissionMode: 'full-access' });
+  const tool = <T>(method: string, params: Document = {}) => f.tool<T>('lead', method, params, groupCaller(groupId));
+  const helper = { id: 'helper', name: 'Helper', identity: 'worker', role: 'Review', start: false, permissionMode: 'read-only' };
+  await tool('add_member', helper);
+  await assert.rejects(tool('configure_member', { memberId: 'lead', permissionMode: null }), forbidden);
+  await assert.rejects(tool('configure_member', { memberId: 'helper', permissionMode: 'full-access' }), forbidden);
+  await assert.rejects(tool('add_member', { ...helper, id: 'new', permissionMode: 'edits' }), forbidden);
+  await tool('add_member', { ...helper, id: 'new', permissionMode: undefined });
+  const modes = async () => (await tool<{ members: { id: string; permissionMode?: string; legacyPermissionMode?: string }[] }>('list_members'))
+    .members.map(({ id, permissionMode, legacyPermissionMode }) => [id, permissionMode, legacyPermissionMode]);
+  assert.deepEqual(await modes(), [['lead', undefined, 'full-access'], ['helper', 'read-only', undefined], ['new', 'inherit', undefined]]);
+  const savedGroup = (await readGroup(f.root))!;
+  assert.deepEqual(savedGroup.members.map(row => row.permissionMode), [undefined, 'read-only', 'inherit']);
+  const { id } = await f.rpc<{ id: string }>('templates.save', { group: savedGroup });
+  const { templates } = await f.rpc<{ templates: { id: string; members: Document[] }[] }>('templates.list');
+  assert.deepEqual(templates.find(row => row.id === id)?.members.map(row => row.permissionMode), [undefined, 'read-only', undefined]);
+
+  const root = await f.workspace('setup', { grouped: false });
+  await f.rpc('groups.create', { workspaceId: 'setup', group: { ...group, members: [{ ...group.members[0], permissionMode: '' }] } });
+  assert.equal((await readGroup(root))?.members[0].permissionMode, 'inherit');
+  await f.rpc('groups.update', { workspaceId: 'setup', group: { ...group, members: [{ ...group.members[0], permissionMode: 'edits' }] } });
+  assert.equal((await readGroup(root))?.members[0].permissionMode, 'edits');
+  await f.rpc('groups.update', { workspaceId: 'setup', group: { ...group, members: [{ ...group.members[0], permissionMode: null }] } });
+  assert.equal((await readGroup(root))?.members[0].permissionMode, 'inherit');
+});
+
+test('host identity migration pins only seats and secretaries currently using that legacy permission', async t => {
+  const f = await fixture(t, { old: {}, explicit: {} }), home = dirname(f.dir);
+  await writeResource(home, 'identity', 'worker', { permissionMode: 'read-only' });
+  await writeResource(home, 'identity', 'other', { harness: 'test-cli', permissionMode: 'edits' });
+  const lead = group.members[0];
+  await writeGroup(f.root, { ...group, maxAutoForwards: 3, members: [lead,
+    { ...lead, id: 'covered-origin', identity: 'replacement', fallbackOrigin: { identity: 'worker' } },
+    { ...lead, id: 'current-wins', identity: 'other', fallbackOrigin: { identity: 'worker' } },
+    { ...lead, id: 'explicit', permissionMode: 'inherit' },
+  ] });
+  const registry = new SecretaryStore(home);
+  await registry.saveConfig({ ...await registry.requireConfig('old'), identity: 'replacement', fallbackOrigin: { identity: 'worker' }, permissionMode: undefined });
+  const input = { identityId: 'worker' };
+  await assert.rejects(f.rpc('groups.pinLegacyIdentityPermission', input), forbidden);
+  const core = { callerKind: 'host', callerId: 'vortex.core' } as const;
+  await f.rpc('groups.pinLegacyIdentityPermission', input, core);
+  const saved = (await readGroup(f.root))!, pinned = saved.members;
+  assert.equal(saved.maxAutoForwards, 3);
+  assert.deepEqual(pinned.map(row => [row.id, row.permissionMode]),
+    [['lead', 'read-only'], ['covered-origin', 'read-only'], ['current-wins', undefined], ['explicit', 'inherit']]);
+  assert.equal((await registry.requireConfig('old')).permissionMode, 'read-only');
+  assert.equal((await registry.requireConfig('explicit')).permissionMode, 'inherit');
+  await f.rpc('groups.pinLegacyIdentityPermission', input, core);
+  assert.deepEqual((await readGroup(f.root))?.members, pinned);
+  await writeResource(home, 'identity', 'worker', { permissionMode: undefined });
+  await f.start('old');
+  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'read-only');
 });
 
 test('secretary persists async-reply idempotently, forwards to channels, updates metrics, and leaves pending queue untouched', async t => {

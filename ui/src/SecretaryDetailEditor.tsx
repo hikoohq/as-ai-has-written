@@ -13,6 +13,7 @@ import {
   Field,
   MarketCategoryList,
   PageSaveBar,
+  PermissionModeField,
   StatusBadge,
   targetLabel,
   UserTagEditor,
@@ -80,11 +81,13 @@ import {
   Icon,
   isErrorSessionState,
   labelForSecretaryState,
+  resolveEffectivePermissionMode,
   resolveSecretaryAvatar,
   resolveSecretaryPermissions,
   secretaryDisplayName as formatSecretaryDisplayName,
   toneForSecretaryState,
   type ChannelPluginGroup,
+  type ExecutionPermissionMode,
   type GroupFallbackMode,
   type GroupSummary,
   type MainSectionNavPayload,
@@ -116,6 +119,7 @@ export interface SecretaryPageDraft {
   fallbackMode: GroupFallbackMode;
   permissions: SecretaryPermissions;
   approvalMode: SecretaryApprovalMode;
+  permissionMode?: ExecutionPermissionMode;
   userTags: string[];
   soul: string;
   memory: string;
@@ -166,6 +170,7 @@ function emptySecretaryDraft(): SecretaryPageDraft {
     fallbackMode: "prompt",
     permissions: { ...DEFAULT_SECRETARY_PERMISSIONS },
     approvalMode: "manual",
+    permissionMode: undefined,
     userTags: [],
     soul: "",
     memory: "",
@@ -205,6 +210,7 @@ function buildServerSecretaryDraft(
     fallbackMode: fb.mode,
     permissions: resolveSecretaryPermissions(cfg),
     approvalMode: resolveSecretaryApprovalMode(cfg),
+    permissionMode: cfg.permissionMode,
     userTags: state.userTags ? [...state.userTags] : [],
     soul: state.soul ?? "",
     memory: state.memory ?? "",
@@ -236,6 +242,7 @@ function equalSecretaryDraft(a: SecretaryPageDraft, b: SecretaryPageDraft): bool
   return (
     !isBasicDraftDirty(a, b) &&
     a.approvalMode === b.approvalMode &&
+    a.permissionMode === b.permissionMode &&
     secretaryPermissionsEqual(a.permissions, b.permissions) &&
     deepEqualSlice(a.userTags, b.userTags) &&
     a.soul === b.soul &&
@@ -290,6 +297,8 @@ export function mergeSecretaryServerRefresh(
       ? nextBaseline.permissions
       : draft.permissions,
     approvalMode: draft.approvalMode === prevBaseline.approvalMode ? nextBaseline.approvalMode : draft.approvalMode,
+    permissionMode:
+      draft.permissionMode === prevBaseline.permissionMode ? nextBaseline.permissionMode : draft.permissionMode,
     userTags: deepEqualSlice(draft.userTags, prevBaseline.userTags) ? nextBaseline.userTags : draft.userTags,
     soul: draft.soul === prevBaseline.soul ? nextBaseline.soul : draft.soul,
     memory: draft.memory === prevBaseline.memory ? nextBaseline.memory : draft.memory,
@@ -488,8 +497,10 @@ export function SecretaryDetailEditor({
   const permissionsDirty = useMemo(
     () =>
       isHydrated &&
-      (d.approvalMode !== b.approvalMode || !secretaryPermissionsEqual(d.permissions, b.permissions)),
-    [isHydrated, d.approvalMode, b.approvalMode, d.permissions, b.permissions],
+      (d.approvalMode !== b.approvalMode ||
+        d.permissionMode !== b.permissionMode ||
+        !secretaryPermissionsEqual(d.permissions, b.permissions)),
+    [isHydrated, d.approvalMode, b.approvalMode, d.permissionMode, b.permissionMode, d.permissions, b.permissions],
   );
   const tagsDirty = useMemo(
     () => isHydrated && !deepEqualSlice(d.userTags, b.userTags),
@@ -604,6 +615,21 @@ export function SecretaryDetailEditor({
 
   const effectiveFallbackOrigin =
     state?.config && d.identity === persistedIdentityKey ? state.config.fallbackOrigin : undefined;
+
+  const matchedTargetId = matchedIdentity?.targetId;
+  const matchedAdapterCap = matchedTargetId ? adapterCapabilities?.[matchedTargetId] : undefined;
+  const permCapability = matchedAdapterCap ? { permissionModes: matchedAdapterCap.permissionModes } : undefined;
+  const engineDisplayName =
+    matchedAdapterCap?.displayName?.trim() || (matchedTargetId ? targetLabel(matchedTargetId) : undefined);
+  const legacyPermissionMode = useMemo(() => {
+    if (!state || state.config.permissionMode !== undefined) return undefined;
+    if (d.identity !== persistedIdentityKey) {
+      return resolveEffectivePermissionMode({ identityRef: d.identity }, identities);
+    }
+    return state.legacyPermissionMode;
+  }, [state, d.identity, persistedIdentityKey, identities]);
+  const displayedPermissionMode: ExecutionPermissionMode =
+    d.permissionMode ?? legacyPermissionMode ?? "inherit";
 
   const reassigningGroups = useMemo(() => {
     const primarySet = new Set(d.primaryGroupIds);
@@ -794,13 +820,22 @@ export function SecretaryDetailEditor({
     }
 
     let widenedWithPending = false;
-    if (permissionsDirty) {
+    const permissionsOrApprovalChanged =
+      submitted.approvalMode !== base.approvalMode || !secretaryPermissionsEqual(submitted.permissions, base.permissions);
+    if (permissionsOrApprovalChanged) {
       const prevMode = state ? resolveSecretaryApprovalMode(state.config) : "manual";
       widenedWithPending =
         isWideningApprovalMode(prevMode, submitted.approvalMode) && (state?.pendingApprovals ?? 0) > 0;
       payload.permissions = submitted.permissions;
       payload.approvalMode = submitted.approvalMode;
       payload.autonomousGroupControl = submitted.approvalMode === "auto-all";
+    }
+    if (submitted.permissionMode !== base.permissionMode) {
+      payload.permissionMode = submitted.permissionMode ?? "inherit";
+      savedDraft.permissionMode = submitted.permissionMode ?? "inherit";
+    } else if (submitted.permissionMode === undefined && legacyPermissionMode) {
+      payload.permissionMode = legacyPermissionMode;
+      savedDraft.permissionMode = legacyPermissionMode;
     }
 
     if (tagsDirty) {
@@ -1673,7 +1708,7 @@ export function SecretaryDetailEditor({
                 <ConfigSectionCard
                   title={t("written.sec.cardPerms.title", "授权权限与审批")}
                   dirty={permissionsDirty}
-                  subtitle={t("written.sec.cardPerms.sub", "先选择秘书可触达的业务域，再设定写操作审批级别；修改后随页面底部「保存」统一生效。")}
+                  subtitle={t("written.sec.cardPerms.sub", "统一配置秘书可触达的业务域、写操作审批级别与底层 AI 引擎执行权限；修改后随页面底部「保存」统一生效。")}
                   ariaLabel={t("written.sec.cardPerms.title", "授权权限与审批")}
                 >
                   {govHintSummary && (
@@ -1698,6 +1733,17 @@ export function SecretaryDetailEditor({
                     onChange={(approvalMode) => patchDraft({ approvalMode })}
                     disabled={savingAll}
                     idPrefix={`sec-detail-approval-${secretaryId}`}
+                  />
+
+                  <PermissionModeField
+                    idPrefix={`sec-detail-perm-${secretaryId}`}
+                    scope="secretary"
+                    value={displayedPermissionMode}
+                    legacyInheritedMode={d.permissionMode === undefined ? legacyPermissionMode : undefined}
+                    capability={permCapability}
+                    engineName={engineDisplayName}
+                    disabled={savingAll}
+                    onChange={(permissionMode) => patchDraft({ permissionMode })}
                   />
 
                   <BuiltinMcpCard scope="secretary" />

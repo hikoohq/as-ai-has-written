@@ -18,11 +18,16 @@ import {
 } from "./SecretaryDetailEditor.js";
 import { pickPreservedTemplateGroupFlags } from "./TemplateEditorPane.js";
 import type { OrgChartDocument } from "./org-chart-types.js";
+import { extractPortableSeed } from "./GroupSourceBar.js";
+import { makeMemberDraft } from "./GroupMemberFields.js";
 import {
   DEFAULT_SECRETARY_PERMISSIONS,
+  resolveEffectivePermissionMode,
   type ChannelConfigField,
   type Group,
+  type IdentityOption,
 } from "./types.js";
+import { reconcileMemberModalEdit, type ReconcileMemberDraftLike } from "./member-fallback.js";
 
 function makeSecretaryDraft(overrides: Partial<SecretaryPageDraft> = {}): SecretaryPageDraft {
   return {
@@ -70,6 +75,96 @@ describe("Track 2 unified save bar behavioral logic", () => {
     const conflictMerged = mergeSecretaryServerRefresh(userEditedMemory, prevBase, nextBase);
     assert.equal(conflictMerged.memory, "user custom memory");
     assert.deepEqual(conflictMerged.primaryGroupIds, ["ws-alpha", "ws-beta"]);
+
+    // 3-way merge preserves untouched server permissionMode updates and user permissionMode edits
+    const nextWithPerm = makeSecretaryDraft({ permissionMode: "read-only" });
+    assert.equal(mergeSecretaryServerRefresh(userDraft, prevBase, nextWithPerm).permissionMode, "read-only");
+    const userSetInherit = makeSecretaryDraft({ permissionMode: "inherit" });
+    assert.equal(mergeSecretaryServerRefresh(userSetInherit, prevBase, nextWithPerm).permissionMode, "inherit");
+  });
+
+  it("resolves effective permissionMode via single helper, preserves portable seed permissions, and reconciles modal edits", () => {
+    const legacyIdent = {
+      ref: { identity: "old-dev" },
+      name: "Old Dev",
+      legacyPermissionMode: "full-access",
+      issues: [],
+    } as unknown as IdentityOption;
+    const cleanIdent = {
+      ref: { identity: "new-dev" },
+      name: "New Dev",
+      issues: [],
+    } as unknown as IdentityOption;
+
+    // 1. Explicit permissionMode always wins (and "inherit" stops legacy fallback)
+    assert.equal(
+      resolveEffectivePermissionMode({ identity: "old-dev", permissionMode: "read-only" }, [legacyIdent]),
+      "read-only",
+    );
+    assert.equal(
+      resolveEffectivePermissionMode({ identity: "old-dev", permissionMode: "inherit" }, [legacyIdent]),
+      undefined,
+    );
+
+    // 2. Undefined falls back to bound legacy identity, fallbackOrigin, or direct legacyPermissionMode (secretary summary)
+    assert.equal(resolveEffectivePermissionMode({ identity: "old-dev" }, [legacyIdent]), "full-access");
+    assert.equal(
+      resolveEffectivePermissionMode(
+        { identity: "new-dev", fallbackOrigin: { identity: "old-dev" } },
+        [legacyIdent, cleanIdent],
+      ),
+      "full-access",
+    );
+    assert.equal(resolveEffectivePermissionMode({ legacyPermissionMode: "full-access" }), "full-access");
+    // Portable templates omit identities to disable legacy fallback
+    assert.equal(resolveEffectivePermissionMode({ identity: "old-dev" }), undefined);
+
+    // 3. R7: extractPortableSeed -> makeMemberDraft preserves explicit read-only/edits/full-access and omits inherit
+    const portableSeed = extractPortableSeed({
+      name: "Dual Seats",
+      leadMemberId: "reviewer",
+      rules: "",
+      members: [
+        { id: "reviewer", name: "Reviewer", role: "Review", identity: "new-dev", permissionMode: "read-only" },
+        { id: "editor", name: "Editor", role: "Edit", identity: "new-dev", permissionMode: "edits" },
+        { id: "builder", name: "Builder", role: "Build", identity: "new-dev", permissionMode: "full-access" },
+        { id: "observer", name: "Observer", role: "Watch", identity: "new-dev", permissionMode: "inherit" },
+      ],
+    });
+    assert.deepEqual(
+      portableSeed.members.map((m) => m.permissionMode),
+      ["read-only", "edits", "full-access", undefined],
+    );
+    const drafts = portableSeed.members.map((m) => makeMemberDraft(m, "", [cleanIdent]));
+    assert.deepEqual(
+      drafts.map((d) => d.permissionMode),
+      ["read-only", "edits", "full-access", undefined],
+    );
+
+    // 4. Member modal 3-way reconciliation preserves user permissionMode edits cleanly
+    const baseMember: ReconcileMemberDraftLike = {
+      key: "m-1",
+      id: "dev",
+      name: "Dev",
+      identityRef: "identity:old-dev",
+      fallbackIdentities: [],
+      role: "Builder",
+      instructions: "",
+      tools: [],
+      cwd: "",
+    };
+    const userCleared: ReconcileMemberDraftLike = { ...baseMember, permissionMode: "inherit" };
+    const liveRebound: ReconcileMemberDraftLike = {
+      ...baseMember,
+      identityRef: "identity:new-dev",
+      fallbackOrigin: { identity: "old-dev" },
+    };
+    const rec = reconcileMemberModalEdit([liveRebound], baseMember, userCleared);
+    assert.equal(rec.status, "ok");
+    if (rec.status === "ok") {
+      assert.equal(rec.merged.permissionMode, "inherit");
+      assert.equal(rec.merged.identityRef, "identity:new-dev");
+    }
   });
 
   it("merges concurrent channel auto-enable and field refreshes without reverting enabled state (B1)", () => {

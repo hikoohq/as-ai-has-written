@@ -392,10 +392,17 @@ export function formatMarketIdentityHintSummary(
  * Formats optional market-recommended secretary governance hints.
  */
 export function formatRecommendedGovernanceSummary(
-  gov?: SecretaryConfig["recommendedGovernance"] | null,
+  gov?: (SecretaryConfig["recommendedGovernance"] & { permissionMode?: "read-only" | "edits" | "full-access" }) | null,
 ): string {
   if (!gov) return "";
   const parts: string[] = [];
+  if (gov.permissionMode === "read-only") {
+    parts.push(t("written.sec.recGov.permReadOnly", "执行权限：只读"));
+  } else if (gov.permissionMode === "edits") {
+    parts.push(t("written.sec.recGov.permEdits", "执行权限：改文件"));
+  } else if (gov.permissionMode === "full-access") {
+    parts.push(t("written.sec.recGov.permFullAccess", "执行权限：完全自主"));
+  }
   if (gov.approvalMode === "manual") {
     parts.push(t("written.sec.recGov.manual", "人工审批"));
   } else if (gov.approvalMode === "auto-routine") {

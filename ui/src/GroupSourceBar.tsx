@@ -11,12 +11,13 @@ import {
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
-import type {
-  Group,
-  GroupDetailResponse,
-  GroupSummary,
-  GroupTemplateItem,
-  TemplateListResponse,
+import {
+  isExplicitPermissionMode,
+  type Group,
+  type GroupDetailResponse,
+  type GroupSummary,
+  type GroupTemplateItem,
+  type TemplateListResponse,
 } from "./types.js";
 
 export type PortableGroupSeed = Pick<
@@ -96,6 +97,7 @@ export function extractPortableSeed(group: PortableGroupSeed, appendCopySuffix =
         ...(keptHints && Object.keys(keptHints).length > 0 ? { fallbackIdentityHints: keptHints } : {}),
         ...(m.overrideName === undefined ? {} : { overrideName: m.overrideName }),
         ...(m.overrideAvatar === undefined ? {} : { overrideAvatar: m.overrideAvatar }),
+        ...(isExplicitPermissionMode(m.permissionMode) ? { permissionMode: m.permissionMode } : {}),
         ...(m.instructions?.trim() ? { instructions: m.instructions } : {}),
         ...(m.tools?.length ? { tools: m.tools.map((t) => ({ ...t })) } : {}),
       };

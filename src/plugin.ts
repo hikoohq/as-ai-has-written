@@ -116,8 +116,11 @@ const marketApplySchema = marketIdSchema.extend({
 const marketTemplateApply = marketApplySchema.extend({
   initialMemberHarnesses: z.record(hikooIdSchema, hikooIdSchema).optional(),
   recommendedMemberHarnesses: z.record(hikooIdSchema, hikooIdSchema).optional(),
+  applyRecommendedPermissions: z.boolean().optional(),
 });
-const marketSecretaryApply = marketApplySchema.extend({ initialLocalOptions: secretaryMarketLocalOptions.optional() });
+const marketSecretaryApply = marketApplySchema.extend({
+  initialLocalOptions: secretaryMarketLocalOptions.optional(), applyRecommendedGovernance: z.boolean().optional(),
+});
 const templateExtractInput = templateInput.extend({ workspaceId: hikooIdSchema, name: nonEmptyStringSchema.optional() });
 const channelInput = z.object({ pluginId: nonEmptyStringSchema, accountId: hikooIdSchema.optional() });
 const channelOwner = hikooIdSchema.nullable();
@@ -717,6 +720,12 @@ export const createAsAiHasWrittenPlugin = (
   }));
 
   const methods = kit.rpc({
+    'groups.pinLegacyIdentityPermission': rpcMethod({
+      capability: 'groups',
+      access: caller => caller?.callerKind === 'host' && caller.callerId === 'vortex.core',
+      input: z.strictObject({ identityId: hikooIdSchema }),
+      handler: ({ identityId }) => secretary.pinLegacyIdentityPermission(identityId),
+    }),
     'channelBridge.listTargets': rpcMethod({
       capability: 'channel.bridge',
       access: channelBridgeAccess, forbiddenMessage: CHANNEL_FORBIDDEN, handler: () => channelBridge.listTargets(),
@@ -825,6 +834,7 @@ export const createAsAiHasWrittenPlugin = (
             openTui: capabilities?.openTui, tuiResume: capabilities?.tuiResume, openDesktop: capabilities?.openDesktop,
             openDesktopDirectory: capabilities?.openDesktopDirectory, modelOverride: capabilities?.modelOverride,
             reasoningEfforts: capabilities?.reasoningEfforts, contextWindowOverride: capabilities?.contextWindowOverride,
+            permissionModes: capabilities?.permissionModes,
             supportedModelProtocols: capabilities?.supportedModelProtocols, quotaMode: capabilities?.quotaMode,
             supportsOfflineQuota: 'supportsOfflineQuota' in adapter && adapter.supportsOfflineQuota === true }];
         }));

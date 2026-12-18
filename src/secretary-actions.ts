@@ -252,7 +252,8 @@ export function requireSecretaryAction(config: SecretaryConfig, name: string, is
   return action;
 }
 
-export function needsActionApproval(config: SecretaryConfig, { level }: SecretaryAction) {
+export function needsActionApproval(config: SecretaryConfig, { action, level }: SecretaryAction, params: Params = {}) {
+  if (action === 'secretary.configure' && params.permissionMode !== undefined) return true;
   const mode = resolveApprovalMode(config);
   return level === 'routine' ? mode === 'manual' : level === 'high' && mode !== 'auto-all';
 }
@@ -275,6 +276,8 @@ export function actionParams({ action, fixedParams }: SecretaryAction, params: P
     }
     return parseWithSchema(secretarySelfSettingsSchema, settings, action);
   }
+  if (action === 'secretary.configure' && params.secretaryId === secretaryId && params.permissionMode !== undefined)
+    throw secretaryMetaLocked();
   if (action === 'secretary.setGroups') return { ...params, secretaryId: isChief && params.secretaryId !== undefined ? params.secretaryId : secretaryId };
   if (action === 'groups.create') {
     const group = object(params.group, 'group');

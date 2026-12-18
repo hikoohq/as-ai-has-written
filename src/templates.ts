@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { alreadyExists, conflict, failedPrecondition, invalidArgument, isValidHikooId, MARKET_MARKER, notFound, type MarketProvenance } from '@hikoo-core/ai-law-contracts';
+import { alreadyExists, conflict, failedPrecondition, invalidArgument, isExecutionPermissionMode, isValidHikooId,
+  MARKET_MARKER, notFound, type MarketProvenance } from '@hikoo-core/ai-law-contracts';
 import { checkId, configDigest, normalizeUserTags, object, readMarketAdoptedIds, readUserTagsFile, resolveResourceUserTags,
   type Document, type Selection } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema, readJsonFile, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
@@ -31,13 +32,14 @@ export function extractPortableGroupTemplate(group: ProjectGroup) {
     ...(idleWatch && { idleWatch }),
     ...(fallback && { fallback: { ...fallback } }),
     members: group.members.filter(member => member.disabled !== true).map(member => {
-      const { id, name, role, overrideName, overrideAvatar, instructions, tools, identityHint, recommendedHarness,
+      const { id, name, role, overrideName, overrideAvatar, instructions, tools, identityHint, recommendedHarness, permissionMode,
         fallbackIdentities, fallbackOrigin } = member;
       const fallbackIdentityHints = parseFallbackIdentityHints(member.fallbackIdentityHints, fallbackIdentities ?? []);
       return {
         id, name, role, ...(fallbackOrigin ?? memberRef(member)),
         ...(identityHint && { identityHint }),
         ...(recommendedHarness && { recommendedHarness }),
+        ...(permissionMode && permissionMode !== 'inherit' && { permissionMode }),
         ...(fallbackIdentities && { fallbackIdentities: [...fallbackIdentities] }),
         ...(fallbackIdentityHints && { fallbackIdentityHints }),
         ...(overrideName === undefined ? {} : { overrideName }),
@@ -272,13 +274,15 @@ export class GroupTemplates {
     const dir = await this.directory();
     const current = dir ? await this.marketSnapshot(join(dir, checkId(id) + '.json')) : undefined;
     if (!current) return { exists: false, revision: null, document: null, excludedFields };
-    const members = (current.document.members as Document[]).map(({ harness: _harness, recommendedHarness: _recommendation, ...member }) => member);
+    const members = (current.document.members as Document[]).map(({ harness: _harness, recommendedHarness: _recommendation, permissionMode, ...member }) => ({
+      ...member, ...(isExecutionPermissionMode(permissionMode) && permissionMode !== 'inherit' && { permissionMode }),
+    }));
     return { exists: true, revision: current.revision, document: { ...marketTemplateFields(current.document), members }, excludedFields };
   }
 
-  marketApply({ id, document, expectedRevision, initialMemberHarnesses, recommendedMemberHarnesses }: {
+  marketApply({ id, document, expectedRevision, initialMemberHarnesses, recommendedMemberHarnesses, applyRecommendedPermissions = false }: {
     id: string; document: Document; expectedRevision: string | null; initialMemberHarnesses?: Record<string, string>;
-    recommendedMemberHarnesses?: Record<string, string>;
+    recommendedMemberHarnesses?: Record<string, string>; applyRecommendedPermissions?: boolean;
   }) {
     return this.queue.run(async () => {
       const filename = checkId(id) + '.json';
@@ -288,9 +292,13 @@ export class GroupTemplates {
       if (!Array.isArray(document.members)) throw invalidArgument('Group template members must be an array.');
       const previousMembers = new Map((previous?.document.members as Document[] | undefined)?.map(member => [member.id, member]));
       const members = document.members.map(value => {
-        const { harness: packageHarness, recommendedHarness: _fromPackage, ...member } = object(value, 'template member');
+        const { harness: packageHarness, recommendedHarness: _fromPackage, permissionMode, ...member } = object(value, 'template member');
+        if (permissionMode !== undefined && !isExecutionPermissionMode(permissionMode)) throw invalidArgument('Invalid member.permissionMode.');
         const memberId = checkId(member.id);
         const previous = previousMembers.get(memberId);
+        const localPermissionMode = previous ? previous.permissionMode
+          : (permissionMode === 'read-only' || applyRecommendedPermissions) ? permissionMode ?? 'inherit' : 'inherit';
+        if (localPermissionMode !== undefined) member.permissionMode = localPermissionMode;
         const harness = previous ? previous.harness : initialMemberHarnesses?.[memberId];
         if (harness !== undefined) {
           delete member.identity;

@@ -1,10 +1,22 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Notice, PopoverPortal, formatTargetDisplayLabel, formatVortexError, sound, usePaperToast, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  Button,
+  Notice,
+  PopoverPortal,
+  formatTargetDisplayLabel,
+  formatVortexError,
+  permissionModeBadgeLabel,
+  permissionModeLabel,
+  sound,
+  usePaperToast,
+  useUiLocale,
+} from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { secretaryActionTitle } from "./secretary-action-titles.js";
 import { secretaryDomainLabel } from "./SecretaryPermissionsField.js";
 import {
   Icon,
+  isExplicitPermissionMode,
   type SecretaryApproval,
   type SecretaryApprovalMode,
   type StandardIdentityItem,
@@ -268,9 +280,21 @@ function CreateGroupDetail({
         <ul className="written-sec-plan-members">
           {members.map((m) => {
             const idText = identityLine(m, identities);
+            const perm = isExplicitPermissionMode((m as { permissionMode?: unknown }).permissionMode)
+              ? ((m as { permissionMode: "read-only" | "edits" | "full-access" }).permissionMode)
+              : undefined;
             return (
               <li key={m.id} className="written-sec-plan-member">
                 <strong>{m.name}</strong>
+                {perm && (
+                  <span
+                    className={`written-sec-plan-perm is-${perm}`}
+                    data-seat-permission={perm}
+                    title={permissionModeLabel(perm)}
+                  >
+                    {permissionModeBadgeLabel(perm)}
+                  </span>
+                )}
                 <span className="written-sec-step-meta" title={m.id}>
                   （{[m.id === group.leadMemberId ? t("written.sec.approval.leadRole", "负责人") : "", idText].filter(Boolean).join(" · ")}）
                 </span>
@@ -327,9 +351,21 @@ function TeamPlanDetail({
           const startText = m.start === false
             ? t("written.sec.approval.startDeferred", "入组暂不启动")
             : t("written.sec.approval.startImmediate", "入组即启动");
+          const perm = isExplicitPermissionMode((m as { permissionMode?: unknown }).permissionMode)
+            ? ((m as { permissionMode: "read-only" | "edits" | "full-access" }).permissionMode)
+            : undefined;
           return (
             <li key={m.id} className="written-sec-plan-member">
               <strong>{m.name}</strong>
+              {perm && (
+                <span
+                  className={`written-sec-plan-perm is-${perm}`}
+                  data-seat-permission={perm}
+                  title={permissionModeLabel(perm)}
+                >
+                  {permissionModeBadgeLabel(perm)}
+                </span>
+              )}
               <span className="written-sec-step-meta" title={m.id}>
                 （{idText} · {startText}）
               </span>

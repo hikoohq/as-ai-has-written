@@ -3,7 +3,7 @@ import { failedPrecondition, forbidden, invalidArgument, isValidHikooId, isVorte
 import { object, readCatalog } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
 import type { Chat } from './chat.js';
-import { parseSecretaryTool, secretaryMemorySchema, type SecretaryToolCall, type SecretaryToolInput } from './contract.js';
+import { isElevatedExecutionPermission, parseSecretaryTool, secretaryMemorySchema, type SecretaryToolCall, type SecretaryToolInput } from './contract.js';
 import { callEchoesReadMemberContext, callEchoesSearchWorkspace } from './context.js';
 import { readPreviousContext, searchPreviousContext } from './secretary-context.js';
 import { listDocs, readDoc } from './docs.js';
@@ -383,7 +383,7 @@ async function executeClaimedApproval(deps: SecretaryToolsDeps, approval: Secret
       }
     } catch (cause) {
       error = cause;
-      const actionTitle = governed?.action.title ?? approval.summaryText ?? approvalLabels[approval.kind];
+      const actionTitle = governed?.action.title ?? approvalLabels[approval.kind];
       approval.result = { error: formatApprovalFailure(cause, actionTitle) };
     }
     if (note !== undefined) approval.result.note = note;
@@ -432,7 +432,7 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
       summaryText: action.action === 'market.install' ? `${action.title}：${params.id}@${params.version}` : action.title,
     };
     await assertActionWorkspace(deps.chat.store, action, params, context);
-    if (action.level === 'read' || !needsActionApproval(config, action)) return { action, params, draft, context };
+    if (action.level === 'read' || !needsActionApproval(config, action, params)) return { action, params, draft, context };
     const workspace = workspaceForDefaultDirectory(action.action, params);
     let plannedRootPath: string | undefined;
     let approvalParams = params;
@@ -624,7 +624,8 @@ export async function decideSecretaryApproval(
       if (approval.kind !== 'team-plan' || approval.workspaceId !== teamDecision.workspaceId) throw notFound('Team proposal not found.');
       assertIdleScope(deps.runningEscalation()?.workspaceId, teamDecision.workspaceId);
       assertManagedGroup(config.id, await store.project(teamDecision.workspaceId), isChief, 'decide_team_proposal');
-      if (approval.userOnly !== false || resolveApprovalMode(config) !== 'auto-all') {
+      if (approval.userOnly !== false || resolveApprovalMode(config) !== 'auto-all' ||
+          approval.teamPlan?.members.some(member => isElevatedExecutionPermission(member.permissionMode))) {
         throw forbidden('Ask the user to decide this team proposal in Hikoo.');
       }
       if (approve) requireForegroundAction(inBackground(deps));

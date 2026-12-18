@@ -2,13 +2,48 @@ import { strict as assert } from 'node:assert';
 import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import type { Document, GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { readGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { deferred, groupCaller, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
 import { Members } from './members.js';
 import { deliveries, pair } from './rules.js';
 
 const member = { workspaceId: 'main', memberId: 'lead' };
 type ChatPage = { events: GroupEvent[]; sending: string[] };
+
+test('groups.update and configure_member close an active seat and reopen it using the saved permission', async t => {
+  const f = await secretaryFixture(t), { workspaceId } = member, memberId = 'helper';
+  const liveBindings = new Map<string, { memberId: string; recordId: string; permissionMode?: string }>();
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'sessions.activeInWorkspace') return [...liveBindings].filter(([id]) => f.live.has(id)).map(([, row]) => row);
+    const result = await call.call(this, method, params);
+    if (method === 'sessions.openMember') {
+      const binding = (await readGroup(f.root))!.members.find(row => row.id === params.memberId)!;
+      const { id, recordId } = result as { id: string; recordId: string };
+      liveBindings.set(id, { memberId: binding.id, recordId, permissionMode: binding.permissionMode });
+    }
+    return result;
+  });
+  const helper = { ...secretaryGroup.members[0], id: memberId, name: 'Review', permissionMode: 'full-access' };
+  const setByUser = (permissionMode: string) => f.rpc('groups.update', {
+    workspaceId, group: { ...secretaryGroup, members: [...secretaryGroup.members, { ...helper, permissionMode }] },
+  });
+  await setByUser('full-access');
+  const start = () => f.rpc<{ id: string }>('members.start', { workspaceId, memberId });
+  const first = await start();
+  assert.equal(liveBindings.get(first.id)?.permissionMode, 'full-access');
+  await setByUser('read-only');
+  const second = await start();
+  assert.equal(f.live.has(first.id), false);
+  assert.equal(liveBindings.get(second.id)?.permissionMode, 'read-only');
+  await setByUser('full-access');
+  const third = await start();
+  await f.tool('lead', 'configure_member', { memberId, permissionMode: 'read-only' }, groupCaller(workspaceId));
+  const fourth = await start();
+  assert.equal(f.live.has(third.id), false);
+  assert.equal(liveBindings.get(fourth.id)?.permissionMode, 'read-only');
+  assert.equal(f.called('sessions.openMember').length, 4);
+});
 
 test('the first group message reports a cold start and is delivered once', async t => {
   const { called, rpc } = await secretaryFixture(t);

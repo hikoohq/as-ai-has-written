@@ -1,5 +1,5 @@
 import { classifyQuotaState, failedPrecondition, projectQuotaForBuckets, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
-import { resolveIdentity, type Catalog, type Selection } from '@hikoo-core/ai-scroll-spec';
+import { legacyPermissionIdentity, resolveIdentity, type Catalog, type Resource, type Selection } from '@hikoo-core/ai-scroll-spec';
 import { hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { fallbackConfigSchema, type GroupFallbackConfig } from './contract.js';
 import { isBlockingExhaustion, quotaBucketLabel, quotaWarning, scopedQuota, type GatewayQuota } from './quota.js';
@@ -70,6 +70,10 @@ export type FallbackDecision = {
 );
 
 type ChainSlot = { identity?: string; harness?: string; fallbackOrigin?: CoreIdentityRef; fallbackIdentities?: readonly string[] };
+
+export function legacyBindingPermissionMode(slot: Pick<ChainSlot, 'identity' | 'fallbackOrigin'>, resources: readonly Resource[]) {
+  return legacyPermissionIdentity(slot, resources)?.permissionMode;
+}
 
 export interface MemberFallbackStatus {
   active: boolean;

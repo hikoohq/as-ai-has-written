@@ -5,9 +5,13 @@ import {
   ConfigSectionCard,
   ConfirmDialog,
   deepEqualSlice,
+  evaluatePermissionModeSupport,
   Field,
   LightDialog,
   Notice,
+  PermissionModeField,
+  permissionModeBadgeLabel,
+  permissionModeLabel,
   ResourceIdField,
   StatusBadge,
   focusFormField,
@@ -61,7 +65,9 @@ export function LeadDispatchOnlySwitch({ id, checked, onChange }: { id: string; 
 import {
   Icon,
   memberDisplayName,
+  resolveEffectivePermissionMode,
   type AdapterCapabilitiesMap,
+  type ExecutionPermissionMode,
   type GroupMember,
   type IdentityOption,
   type MemberFallbackOrigin,
@@ -83,6 +89,7 @@ export interface MemberDraft {
   fallbackIdentities: string[];
   fallbackIdentityHints?: Record<string, MarketIdentityHint>;
   fallbackOrigin?: MemberFallbackOrigin;
+  permissionMode?: ExecutionPermissionMode;
   role: string;
   instructions: string;
   tools: ToolSelection[];
@@ -131,6 +138,7 @@ export function makeMemberDraft(
     fallbackIdentities: Array.isArray(seed?.fallbackIdentities) ? [...seed.fallbackIdentities] : [],
     ...(seed?.fallbackIdentityHints ? { fallbackIdentityHints: { ...seed.fallbackIdentityHints } } : {}),
     ...(seed?.fallbackOrigin ? { fallbackOrigin: { ...seed.fallbackOrigin } } : {}),
+    ...(seed?.permissionMode !== undefined ? { permissionMode: seed.permissionMode } : {}),
     role: seed?.role ?? "",
     instructions: seed?.instructions ?? "",
     tools: seed?.tools ? seed.tools.map((t) => ({ ...t })) : [],
@@ -363,6 +371,10 @@ export function GroupMemberFields({
     if (!modal || modalBusy) return;
     setModalSubmitAttempted(true);
     const nextItem = cloneMemberDraft(modal.draft);
+    if (!portable && modal.mode === "edit" && modal.initial.permissionMode === undefined && nextItem.permissionMode === undefined) {
+      const legacyMode = resolveEffectivePermissionMode(nextItem, identities);
+      if (legacyMode) nextItem.permissionMode = legacyMode;
+    }
     const otherMemberIds = members
       .filter((m) => m.key !== nextItem.key && (modal.mode === "add" || m.id.trim() !== modal.initial.id.trim()))
       .map((m) => m.id.trim())
@@ -505,6 +517,20 @@ export function GroupMemberFields({
     const editingMember = modal?.draft ?? null;
     const seatSetup = editingMember ? inspectMemberSeatSetup(editingMember, identities) : { pending: false };
     const matchedIdentity = editingMember ? identityByValue.get(editingMember.identityRef) : undefined;
+    const matchedTargetId = matchedIdentity?.targetId;
+    const matchedAdapterCap = matchedTargetId ? adapterCapabilities?.[matchedTargetId] : undefined;
+    const permCapability = matchedAdapterCap ? { permissionModes: matchedAdapterCap.permissionModes } : undefined;
+    const engineDisplayName = matchedAdapterCap?.displayName?.trim() || (matchedTargetId ? targetLabel(matchedTargetId) : undefined);
+    const legacyInheritedMode =
+      !portable &&
+      editingMember &&
+      modal?.mode === "edit" &&
+      modal.initial.permissionMode === undefined &&
+      editingMember.permissionMode === undefined
+        ? resolveEffectivePermissionMode(editingMember, identities)
+        : undefined;
+    const displayedPermissionMode: ExecutionPermissionMode =
+      editingMember?.permissionMode ?? legacyInheritedMode ?? "inherit";
     const missingIdentity = Boolean(editingMember?.identityRef && !matchedIdentity);
     const pendingLocalIdentity = Boolean(
       seatSetup.pending &&
@@ -827,6 +853,19 @@ export function GroupMemberFields({
               onChange={(fallbackIdentities) => patchModalDraft({ fallbackIdentities })}
             />
 
+            {/* 5c. 席位执行权限（按绑定身份的底层引擎能力展示提示；老遗留权限支持所见即所得迁移） */}
+            <PermissionModeField
+              idPrefix="member-modal-perm"
+              scope="seat"
+              compact
+              value={displayedPermissionMode}
+              legacyInheritedMode={legacyInheritedMode}
+              capability={permCapability}
+              engineName={engineDisplayName}
+              disabled={modalBusy}
+              onChange={(permissionMode) => patchModalDraft({ permissionMode })}
+            />
+
             <Field
               label={
                 <>
@@ -972,6 +1011,15 @@ export function GroupMemberFields({
             sharedTools.length +
             member.tools.length;
           const hasManual = Boolean(member.instructions.trim());
+          const effectivePerm = resolveEffectivePermissionMode(member, portable ? undefined : identities);
+          const seatTargetId = matchedIdentity?.targetId;
+          const seatCap = seatTargetId ? adapterCapabilities?.[seatTargetId] : undefined;
+          const seatPermUnsupported = Boolean(
+            effectivePerm &&
+              seatCap &&
+              !evaluatePermissionModeSupport(effectivePerm, { permissionModes: seatCap.permissionModes }).supported,
+          );
+          const seatEngineName = seatCap?.displayName?.trim() || (seatTargetId ? targetLabel(seatTargetId) : "");
           const tileHintSummary = formatMarketIdentityHintSummary(
             member.identityHint,
             member.recommendedHarness,
@@ -1036,6 +1084,28 @@ export function GroupMemberFields({
                 <div className="written-member-tile-tags">
                   {isLead && <span className="written-tile-tag is-lead">{t("written.memberModal.tagLead", "负责人")}</span>}
                   {isPatrol && <span className="written-tile-tag">{t("written.memberModal.tagPatrol", "巡检")}</span>}
+                  {effectivePerm && (
+                    <span
+                      className={`written-tile-tag written-tile-tag--perm ${seatPermUnsupported ? "is-unsupported" : `is-${effectivePerm}`}`}
+                      data-seat-permission={effectivePerm}
+                      data-seat-permission-unsupported={seatPermUnsupported ? "true" : undefined}
+                      title={
+                        seatPermUnsupported
+                          ? t(
+                              "written.perm.badgeUnsupportedTip",
+                              "{engine} 不支持「{mode}」，启动后按引擎默认权限运行",
+                              { engine: seatEngineName, mode: permissionModeLabel(effectivePerm) },
+                            )
+                          : permissionModeLabel(effectivePerm)
+                      }
+                    >
+                      {seatPermUnsupported
+                        ? t("written.perm.badgeUnsupported", "{mode} · 按引擎默认", {
+                            mode: permissionModeBadgeLabel(effectivePerm),
+                          })
+                        : permissionModeBadgeLabel(effectivePerm)}
+                    </span>
+                  )}
                   <span className="written-tile-tag">
                     {matchedIdentity?.name ?? t("written.memberModal.tagUnbound", "未选身份")}
                   </span>

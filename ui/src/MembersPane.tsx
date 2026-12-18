@@ -1,5 +1,15 @@
 import { memo, useState } from "react";
-import { ActionMenu, Button, PaperSegmented, StatusBadge, type ActionMenuItem } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  ActionMenu,
+  Button,
+  evaluatePermissionModeSupport,
+  PaperSegmented,
+  permissionModeBadgeLabel,
+  permissionModeLabel,
+  StatusBadge,
+  targetLabel,
+  type ActionMenuItem,
+} from "@hikoo-core/ai-weaver-ui/react";
 import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import { hasMemberQuotaScope, useWrittenIdentityContext } from "./v21-widgets.js";
 import { resolveFullQuotaSnapshotForProjected } from "./identity-options.js";
@@ -15,6 +25,7 @@ import {
   isErrorSessionState,
   memberAvatarTone,
   memberDisplayName,
+  resolveEffectivePermissionMode,
   statusLabel,
   statusTone,
   type Group,
@@ -78,7 +89,21 @@ const MemberCompactRow = memo(function MemberCompactRow({
   onRestoreFallback,
   onOpenContext,
 }: MemberCompactRowProps) {
-  const { identities, quotaMap } = useWrittenIdentityContext();
+  const { identities, quotaMap, adapterCapabilities } = useWrittenIdentityContext();
+  const effectivePerm = resolveEffectivePermissionMode(member, identities);
+  const matchedIdent = member.identity
+    ? identities?.find((i) => i.ref?.identity === member.identity)
+    : member.harness
+      ? identities?.find((i) => !i.ref?.identity && i.ref?.harness === member.harness)
+      : undefined;
+  const memberTargetId = matchedIdent?.targetId;
+  const memberCap = memberTargetId ? adapterCapabilities?.[memberTargetId] : undefined;
+  const permUnsupported = Boolean(
+    effectivePerm &&
+      memberCap &&
+      !evaluatePermissionModeSupport(effectivePerm, { permissionModes: memberCap.permissionModes }).supported,
+  );
+  const memberEngineName = memberCap?.displayName?.trim() || (memberTargetId ? targetLabel(memberTargetId) : "");
   const fullQuotaSnapshot = resolveFullQuotaSnapshotForProjected(live?.quota, quotaMap);
   const displayName = memberDisplayName(member, identities);
   const statusPending = !statusesLoaded && !live;
@@ -196,6 +221,28 @@ const MemberCompactRow = memo(function MemberCompactRow({
           <span className="written-mcompact-top">
             <span className="written-mcompact-name" title={displayName}>{displayName}</span>
             {isLead && <span className="written-mcompact-lead">{t("written.members.leadBadge", "负责")}</span>}
+            {effectivePerm && (
+              <span
+                className={`written-mcompact-perm ${permUnsupported ? "is-unsupported" : `is-${effectivePerm}`}`}
+                data-seat-permission={effectivePerm}
+                data-seat-permission-unsupported={permUnsupported ? "true" : undefined}
+                title={
+                  permUnsupported
+                    ? t(
+                        "written.perm.badgeUnsupportedTip",
+                        "{engine} 不支持「{mode}」，启动后按引擎默认权限运行",
+                        { engine: memberEngineName, mode: permissionModeLabel(effectivePerm) },
+                      )
+                    : permissionModeLabel(effectivePerm)
+                }
+              >
+                {permUnsupported
+                  ? t("written.perm.badgeUnsupported", "{mode} · 按引擎默认", {
+                      mode: permissionModeBadgeLabel(effectivePerm),
+                    })
+                  : permissionModeBadgeLabel(effectivePerm)}
+              </span>
+            )}
             {fallback?.active && (
               <span
                 className={`written-mcompact-fallback-pill${fallback.originRecovered ? " is-recovered" : ""}`}

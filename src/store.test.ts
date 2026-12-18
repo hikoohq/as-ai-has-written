@@ -302,12 +302,13 @@ test('groups provision through workspaces, reject tool conflicts and allow clear
   assert.equal(calls.mock.callCount(), 0);
   await f.store.create({ workspace: { ...f.workspace, repos: [{ id: 'repo', path: f.root }] }, group });
   await assert.rejects(f.chat.tool('add_member', { ...member, tools, worktrees: [{ repoId: 'repo', branch: 'new' }] }, f.caller('lead')), conflict);
-  assert.equal(calls.mock.callCount(), 1); assert.deepEqual((await f.snapshot()).group, group);
+  const created = { ...group, members: group.members.map(member => ({ ...member, permissionMode: 'inherit' })) };
+  assert.equal(calls.mock.callCount(), 1); assert.deepEqual((await f.snapshot()).group, created);
   const [lead, ...others] = group.members;
   const update = (instructions: string, tools: typeof tool[], rules: string) => f.store.update({ workspaceId: f.workspaceId,
     group: { ...group, rules, sharedTools: tools, members: [{ ...lead, instructions, tools }, ...others] } });
   await update('Instructions', [tool], 'Old rule'); await update(' \n ', [], '');
-  assert.deepEqual((await f.snapshot()).group, group);
+  assert.deepEqual((await f.snapshot()).group, created);
 });
 
 test('group RPCs round-trip avatars and clear them without reviving saved values', async t => {

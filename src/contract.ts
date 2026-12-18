@@ -1,4 +1,4 @@
-import { CHANNEL_ATTACHMENT_KINDS, CHANNEL_BRIDGE_CAPABILITY, invalidArgument, isValidHikooId, MARKET_RESOURCE_KINDS,
+import { CHANNEL_ATTACHMENT_KINDS, CHANNEL_BRIDGE_CAPABILITY, EXECUTION_PERMISSION_MODES, invalidArgument, isValidHikooId, MARKET_RESOURCE_KINDS,
   MAX_WORKSPACE_CLONED_PATHS, OFFICIAL_MARKET_CATEGORIES, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR,
   type MarketProvenance, type PluginManifest, type RuntimeUsageTotals, type UnifiedUsageRowSource } from '@hikoo-core/ai-law-contracts';
 import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
@@ -112,9 +112,12 @@ const selectionSchema = z.strictObject({
   id: hikooIdSchema,
   version: nonEmptyStringSchema.optional(),
 });
+export const executionPermissionModeSchema = z.enum(EXECUTION_PERMISSION_MODES);
+export const isElevatedExecutionPermission = (mode: unknown) => mode === 'edits' || mode === 'full-access';
 const memberFields = {
   id: hikooIdSchema, name: nonEmptyStringSchema, role: z.string(),
   instructions: z.string().optional(), tools: z.array(selectionSchema).optional(), cwd: nonEmptyStringSchema.optional(),
+  permissionMode: executionPermissionModeSchema.optional(),
 };
 export const teamPlanMemberSchema = z.strictObject({
   ...memberFields, identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional(), start: z.boolean().optional(),
@@ -328,6 +331,7 @@ const groupTools = {
   configure_member: mcpTool(z.strictObject({
     memberId: hikooIdSchema, name: nonEmptyStringSchema.optional(), role: z.string().optional(),
     instructions: z.string().nullable().optional(), tools: z.array(selectionSchema).optional(),
+    permissionMode: executionPermissionModeSchema.nullable().optional(),
     fallbackIdentities: fallbackIdentitiesSchema.optional(),
     disabled: z.boolean().optional(), remove: z.boolean().optional(),
   }), 'Lead full control only: update a member in this group. Use null to clear instructions. The Lead cannot disable or remove itself. Set fallbackIdentities to up to 8 distinct saved identity IDs in preference order, or pass [] to clear it.'),

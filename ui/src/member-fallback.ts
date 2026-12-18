@@ -1,4 +1,4 @@
-import { isValidHikooId } from "@hikoo-core/ai-law-contracts";
+import { isValidHikooId, type ExecutionPermissionMode } from "@hikoo-core/ai-law-contracts";
 import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
 import { memberDisplayName, type IdentityOption, type StandardIdentityItem } from "./types.js";
@@ -452,6 +452,7 @@ export interface ReconcileMemberDraftLike {
   identityRef: string;
   fallbackIdentities: string[];
   fallbackOrigin?: FallbackOriginRef;
+  permissionMode?: ExecutionPermissionMode;
   role: string;
   instructions: string;
   tools: readonly unknown[];
@@ -497,6 +498,7 @@ export function memberDraftContentSignature(member: ReconcileMemberDraftLike): s
     identityRef: member.identityRef,
     fallbackIdentities: member.fallbackIdentities,
     fallbackOrigin: member.fallbackOrigin ?? null,
+    permissionMode: member.permissionMode ?? null,
     role: member.role,
     instructions: member.instructions,
     tools: member.tools,
@@ -585,6 +587,14 @@ export function reconcileMemberModalEdit<T extends ReconcileMemberDraftLike>(
   const syntheticOverrideFromSwap =
     serverIdentityChanged && !(initial.overrideName ?? "") && (live.overrideName ?? "") === initial.name;
 
+  const nextPermissionMode = pickField(
+    "permissionMode",
+    initial.permissionMode,
+    draft.permissionMode,
+    live.permissionMode,
+    (a, b) => a === b,
+  );
+
   const merged = {
     ...live,
     key: live.key,
@@ -621,6 +631,12 @@ export function reconcileMemberModalEdit<T extends ReconcileMemberDraftLike>(
     cwd: pickField("cwd", initial.cwd, draft.cwd, live.cwd, strEq),
     disabled: pickField("disabled", Boolean(initial.disabled), Boolean(draft.disabled), Boolean(live.disabled), boolEq),
   } as T;
+
+  if (nextPermissionMode !== undefined) {
+    merged.permissionMode = nextPermissionMode;
+  } else {
+    delete merged.permissionMode;
+  }
 
   if (nextFallbackOrigin) {
     merged.fallbackOrigin = nextFallbackOrigin;

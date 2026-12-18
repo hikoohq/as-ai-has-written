@@ -4106,6 +4106,41 @@ b .written-mention-inline {
   line-height: 1.45;
 }
 
+.written-mcompact-perm {
+  flex: 0 1 auto;
+  max-width: 100%;
+  padding: 0 5px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 3px;
+  background: var(--sp-pane-tint);
+  color: var(--sp-ink-2);
+  font-size: 0.64rem;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.written-mcompact-perm.is-edits {
+  border-color: color-mix(in srgb, var(--sp-seal) 38%, transparent);
+  background: var(--sp-seal-soft);
+  color: var(--sp-seal);
+}
+
+.written-mcompact-perm.is-full-access {
+  border-color: var(--sp-tone-waiting-border);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-tone-waiting-ink);
+}
+
+.written-mcompact-perm.is-unsupported {
+  border-style: dashed;
+  border-color: var(--sp-tone-waiting-border);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-tone-waiting-ink);
+}
+
 .written-mcompact-warn {
   flex: none;
   padding: 0 4px;
@@ -4551,6 +4586,62 @@ b .written-mention-inline {
   background: var(--sp-tag-bg);
   color: var(--sp-gold);
   font-weight: 600;
+}
+
+.written-tile-tag--perm {
+  border: 1px solid var(--sp-line-strong);
+  font-weight: 600;
+}
+
+.written-tile-tag--perm.is-read-only {
+  background: var(--sp-pane-tint);
+  color: var(--sp-ink-2);
+}
+
+.written-tile-tag--perm.is-edits {
+  border-color: color-mix(in srgb, var(--sp-seal) 38%, transparent);
+  background: var(--sp-seal-soft);
+  color: var(--sp-seal);
+}
+
+.written-tile-tag--perm.is-full-access {
+  border-color: var(--sp-tone-waiting-border);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-tone-waiting-ink);
+}
+
+.written-tile-tag--perm.is-unsupported {
+  border-style: dashed;
+  border-color: var(--sp-tone-waiting-border);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-tone-waiting-ink);
+}
+
+.written-sec-plan-perm {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 99px;
+  background: var(--sp-pane-tint);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  line-height: 1.45;
+  vertical-align: middle;
+}
+
+.written-sec-plan-perm.is-edits {
+  border-color: color-mix(in srgb, var(--sp-seal) 38%, transparent);
+  background: var(--sp-seal-soft);
+  color: var(--sp-seal);
+}
+
+.written-sec-plan-perm.is-full-access {
+  border-color: var(--sp-tone-waiting-border);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-tone-waiting-ink);
 }
 
 .written-member-tile-ops {

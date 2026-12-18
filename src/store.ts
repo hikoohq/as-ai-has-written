@@ -210,9 +210,12 @@ const groupExtrasSchema = z.object({
   members: z.array(z.object({ disabled: z.boolean().optional() })),
 });
 export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored', transitionMemberId?: string): ProjectGroup {
-  if (previous !== 'stored' && value && typeof value === 'object' && !Array.isArray(value)
-    && 'avatar' in value && (value.avatar === '' || value.avatar === null)) {
-    const { avatar: _cleared, ...document } = value;
+  if (previous !== 'stored' && value && typeof value === 'object' && !Array.isArray(value)) {
+    const document = { ...value } as Document;
+    if (document.avatar === '' || document.avatar === null) delete document.avatar;
+    if (Array.isArray(document.members)) document.members = document.members.map(member =>
+      member && typeof member === 'object' && !Array.isArray(member) && (member.permissionMode === '' || member.permissionMode === null)
+        ? { ...member, permissionMode: 'inherit' } : member);
     value = document;
   }
   let group: ProjectGroup;
@@ -588,11 +591,12 @@ export class GroupStore {
     const catalogIssues = new Map([...workspaceIssues, ...catalog.errors, ...core.issues].map(issue => [`${issue.kind}:${issue.file}`, issue]));
     const issues = [...catalogIssues.values(), ...groupIssues];
     const identities = core.identities.map(({ ref, name, targetId, harnessId, gateway, gatewayName, issues, userTags,
-      avatar, tags, description, accountId, accountPool, model, quotaBuckets, quotaScopeBucket, reasoningEffort, contextWindowTokens, systemPrompt, tools, resolvedTools,
+      avatar, tags, description, accountId, accountPool, permissionMode, model, quotaBuckets, quotaScopeBucket, reasoningEffort, contextWindowTokens, systemPrompt, tools, resolvedTools,
       default: isDefault, fromMarket, marketCategories }) => ({
       ref, name, targetId, harnessId, gateway, gatewayName, issues, userTags, avatar, tags, description, accountId, model, reasoningEffort,
       ...(quotaBuckets?.length && { quotaBuckets }),
       ...(quotaScopeBucket && { quotaScopeBucket }), ...(accountPool === true && { accountPool }),
+      ...(permissionMode && permissionMode !== 'inherit' && { legacyPermissionMode: permissionMode }),
       contextWindowTokens, systemPrompt, tools, resolvedTools, default: isDefault, fromMarket, marketCategories,
     }));
     const toolSummary = ({ id, name, targetId, digest }: { id: string; name: string; targetId: string; digest: string }) =>
@@ -650,7 +654,10 @@ export class GroupStore {
   }
   async create(p: Document, validateSecretary?: (id: string) => Promise<void>) {
     const group = groupDocument(p.group);
-    for (const member of group.members) requireNewMemberId(member.id);
+    for (const member of group.members) {
+      requireNewMemberId(member.id);
+      member.permissionMode ??= 'inherit';
+    }
     return this.queue.run(async () => {
       await validateSecretaryBindings(group, validateSecretary);
       await validateGroupToolConflicts(this.home, group);
@@ -848,7 +855,10 @@ export class GroupStore {
         if (!old) requireNewMemberId(m.id);
         if (m.disabled !== true && (!old || old.disabled === true || old.identity !== m.identity
           || old.harness !== m.harness || !isDeepStrictEqual(old.tools, m.tools))) toolSourcesChanged = true;
-        const merged: ProjectGroupMember = { ...old, ...m };
+        const merged: ProjectGroupMember = {
+          ...old, ...m, permissionMode: m.permissionMode ?? (old ? old.permissionMode : 'inherit'),
+        };
+        if (merged.permissionMode === undefined) delete merged.permissionMode;
         if (m.identity !== undefined) delete merged.harness; else delete merged.identity;
         if (m.cwd === undefined) delete merged.cwd;
         if (m.disabled !== true) delete merged.disabled;

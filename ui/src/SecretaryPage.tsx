@@ -11,12 +11,14 @@ import {
   DualTagStrip,
   EmptyState,
   EMPTY_FILTER_STATE,
+  evaluatePermissionModeSupport,
   FilterBar,
   ListDetailLayout,
   openMarketPublishOverlay,
   originBadgeLabel,
   PaperDraftCard,
   PaperTabs,
+  permissionModeBadgeLabel,
   useCardDensity,
   usePaperToast,
   useSurfaceScopeActive,
@@ -65,6 +67,7 @@ import {
   flattenChannelAccounts,
   Icon,
   labelForSecretaryState,
+  resolveEffectivePermissionMode,
   resolveSecretaryAvatar,
   secretaryDisplayName,
   secretaryListKey,
@@ -799,6 +802,27 @@ export function SecretaryPage({
         : labelForSecretaryState(sec.state, sec.busy);
 
     const modeBadge = approvalModeBadge(sec);
+    const matchedIdentity = sec.identity
+      ? standardIdentities.find((item) => !item.default && item.ref?.identity === sec.identity) ??
+        standardIdentities.find((item) => item.ref?.identity === sec.identity)
+      : sec.harness
+        ? standardIdentities.find((item) => item.default && item.ref?.harness === sec.harness) ??
+          standardIdentities.find((item) => !item.ref?.identity && item.ref?.harness === sec.harness)
+        : undefined;
+    const effectiveExecPerm = resolveEffectivePermissionMode(sec);
+    const secCap = matchedIdentity?.targetId ? adapterCapabilities?.[matchedIdentity.targetId] : undefined;
+    const secPermUnsupported = Boolean(
+      effectiveExecPerm &&
+        secCap &&
+        !evaluatePermissionModeSupport(effectiveExecPerm, { permissionModes: secCap.permissionModes }).supported,
+    );
+    const execPermBadge = effectiveExecPerm
+      ? secPermUnsupported
+        ? t("written.perm.badgeUnsupported", "{mode} · 按引擎默认", {
+            mode: permissionModeBadgeLabel(effectiveExecPerm),
+          })
+        : permissionModeBadgeLabel(effectiveExecPerm)
+      : null;
     const patrolBadge =
       sec.patrolIntervalMinutes && sec.patrolIntervalMinutes > 0
         ? t("written.sec.card.patrolTag", "巡检 {minutes}m", { minutes: sec.patrolIntervalMinutes })
@@ -817,16 +841,10 @@ export function SecretaryPage({
     const runtimeTags = [
       ...(fallbackTag ? [fallbackTag] : []),
       ...(sec.hasMemory ? [t("written.sec.card.memoryTag", "记忆")] : []),
+      ...(execPermBadge ? [execPermBadge] : []),
       ...(modeBadge ? [modeBadge] : []),
       ...(patrolBadge ? [patrolBadge] : []),
     ];
-    const matchedIdentity = sec.identity
-      ? standardIdentities.find((item) => !item.default && item.ref?.identity === sec.identity) ??
-        standardIdentities.find((item) => item.ref?.identity === sec.identity)
-      : sec.harness
-        ? standardIdentities.find((item) => item.default && item.ref?.harness === sec.harness) ??
-          standardIdentities.find((item) => !item.ref?.identity && item.ref?.harness === sec.harness)
-        : undefined;
     const identityLabel = matchedIdentity
       ? stripHarnessDisplaySuffix(matchedIdentity.name).trim() || matchedIdentity.name
       : sec.identity || sec.harness

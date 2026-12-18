@@ -52,6 +52,7 @@ import {
 import {
   formatDocTime,
   Icon,
+  isExplicitPermissionMode,
   memberDisplayName,
   type AdapterCapabilitiesMap,
   type GroupFallbackConfig,
@@ -481,6 +482,7 @@ export function TemplateEditorPane({
         ...(m.overrideAvatar?.trim() ? { overrideAvatar: m.overrideAvatar.trim() } : {}),
         role: m.role.trim(),
         ...decoded,
+        ...(isExplicitPermissionMode(m.permissionMode) ? { permissionMode: m.permissionMode } : {}),
         ...(m.identityHint ? { identityHint: { ...m.identityHint } } : {}),
         ...(m.recommendedHarness ? { recommendedHarness: m.recommendedHarness } : {}),
         ...(fbCheck.ids.length > 0 ? { fallbackIdentities: fbCheck.ids } : {}),

@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { failedPrecondition, hasIdentityNamePlaceholder, isValidQuotaBucket, MARKET_MARKER, notFound, resolveIdentityNameTemplate, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
+import { failedPrecondition, hasIdentityNamePlaceholder, isValidQuotaBucket, MARKET_MARKER, notFound, resolveIdentityNameTemplate, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
   type QuotaAlertLevel, type QuotaScopeKind, type QuotaScopeRef, type QuotaUnit, type SecretarySoulSummary, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readResource, validateAvatarUri, type GroupEvent, type Harness, type Identity, type Resource } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, readJsonFile, readJsonValidated, hikooIdSchema, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { chatImagesSchema } from './attachments.js';
-import { fallbackConfigSchema, fallbackIdentitiesSchema, initialTaskSchema, marketProvenanceSchema, secretaryMemorySchema, sessionRotationConfigSchema,
+import { executionPermissionModeSchema, fallbackConfigSchema, fallbackIdentitiesSchema, initialTaskSchema, marketProvenanceSchema, secretaryMemorySchema, sessionRotationConfigSchema,
   setupGroupSchema, setupWorkspaceSchema, startModeSchema, teamPlanMemberSchema,
   type GroupFallbackConfig, type GroupSessionRotationConfig, type TeamPlanMemberSpec } from './contract.js';
 import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun, type MemberFallbackStatus } from './fallback.js';
@@ -54,6 +54,7 @@ export type SecretaryApprovalMode = z.infer<typeof secretaryApprovalModeSchema>;
 export const secretaryMarketGovernanceSchema = z.strictObject({
   approvalMode: secretaryApprovalModeSchema.optional(),
   permissions: secretaryPermissionsPatchSchema.pick({ workspaceAndRepos: true, groupOperations: true, channelsAndPlugins: true }).optional(),
+  permissionMode: executionPermissionModeSchema.exclude(['inherit']).optional(),
 });
 const secretaryMarketRecommendations = {
   identityHint: z.unknown().transform(parseMarketIdentityHint).optional(),
@@ -64,13 +65,15 @@ export const resolveApprovalMode = (config: Pick<SecretaryConfig, 'approvalMode'
 export const resolveSecretaryDispatchOnly = (config: Pick<SecretaryConfig, 'dispatchOnly'>) => config.dispatchOnly !== false;
 const seqField = new Set(['seq']);
 const quotaAlertFields = new Set(['ts', 'kind']);
-export const secretaryIdentityFingerprint = (identity: Identity | Harness, soul: string, dispatchOnly = true) => createHash('sha256').update(JSON.stringify({
+export const secretaryIdentityFingerprint = (identity: Identity | Harness, soul: string, dispatchOnly = true,
+  permissionMode?: Exclude<ExecutionPermissionMode, 'inherit'>) => createHash('sha256').update(JSON.stringify({
   ...(identity.kind === 'harness' ? { harness: identity.id, targetId: identity.targetId, entryPath: identity.entryPath } : {
     id: identity.id, harness: identity.harness, gateway: identity.gateway ?? null,
     model: identity.model ?? null, reasoningEffort: identity.reasoningEffort ?? null, systemPrompt: identity.systemPrompt ?? null,
   }),
   ...(soul.trim() ? { soul: soul.trim() } : {}),
   ...(dispatchOnly ? { dispatchOnly: true } : {}),
+  ...(permissionMode !== undefined && { permissionMode }),
 })).digest('hex');
 
 const chatSequence = z.number().int().nonnegative();
@@ -104,6 +107,7 @@ export interface SecretaryConfig {
   fallbackOrigin?: CoreIdentityRef;
   fallbackRun?: FallbackRun;
   approvalMode?: SecretaryApprovalMode;
+  permissionMode?: ExecutionPermissionMode;
   autonomousGroupControl?: boolean;
   permissions?: Partial<SecretaryPermissions>;
   sessionId?: string;
@@ -168,6 +172,8 @@ export interface SecretarySummary {
   autoStart: boolean;
   patrolIntervalMinutes?: number;
   approvalMode: SecretaryApprovalMode;
+  permissionMode?: ExecutionPermissionMode;
+  readonly legacyPermissionMode?: Exclude<ExecutionPermissionMode, 'inherit'>;
   autonomousGroupControl: boolean;
   permissions: SecretaryPermissions;
   nativeSessionId?: string;
@@ -361,6 +367,7 @@ const storedSettings = {
   fallbackOrigin: fallbackOriginSchema.optional(),
   fallbackRun: fallbackRunSchema.optional(),
   approvalMode: secretaryApprovalModeSchema.optional(),
+  permissionMode: executionPermissionModeSchema.optional(),
   autonomousGroupControl: z.boolean().optional(),
   permissions: secretaryPermissionsPatchSchema.optional(),
   sessionId: z.string().optional(),
@@ -476,6 +483,7 @@ export const secretarySettingsSchema = z.object({
   sessionRotation: sessionRotationConfigSchema.optional(),
   ...secretaryFallbackSettings,
   approvalMode: secretaryApprovalModeSchema.optional(),
+  permissionMode: executionPermissionModeSchema.nullable().optional(),
   autonomousGroupControl: z.boolean().optional(),
   permissions: secretaryPermissionsPatchSchema.optional(),
   groupBindings: groupBindingsSchema.optional(),

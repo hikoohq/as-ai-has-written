@@ -1334,7 +1334,7 @@ export const createAsAiHasWrittenPlugin = (
       let deletedSecretaryId: string | undefined;
       const result = await kit.queue.run('secretary-config', async () => {
         if (!(await secretary.activeGroupActor(secretaryId)).isChief) throw chiefSecretaryRequired(action.action);
-        if (method === 'secretary.create') return secretary.create(parseWithSchema(secretaryCreateInputSchema, params, method));
+        if (method === 'secretary.create') return secretary.create(parseWithSchema(secretaryCreateInputSchema, params, method), actor.idleScopeWorkspaceId);
         if (method === 'secretary.setChief') return secretary.setChief(parseWithSchema(secretaryTargetInputSchema, params, method).secretaryId);
         if (method === 'secretary.setUserTags') {
           const { secretaryId: targetId, tags } = parseWithSchema(secretarySetUserTagsInput, params, method);
@@ -1343,7 +1343,7 @@ export const createAsAiHasWrittenPlugin = (
         if (method === 'secretary.setGroups') {
           const { secretaryId: targetId, ...bindings } = parseWithSchema(secretarySetGroupsInputSchema, { ...params,
             secretaryId: params.secretaryId === undefined ? secretaryId : params.secretaryId }, method);
-          return secretary.setGroups(targetId, bindings);
+          return secretary.setGroups(targetId, bindings, actor.idleScopeWorkspaceId);
         }
         if (method === 'secretary.delete') {
           const input = parseWithSchema(secretaryDeleteInputSchema, params, method);
@@ -1352,7 +1352,9 @@ export const createAsAiHasWrittenPlugin = (
           return removed;
         }
         const { secretaryId: targetId, ...settings } = parseWithSchema(secretaryConfigureInputSchema, params, method);
-        return secretary.configure(targetId, settings, { actor: 'chief', deferStop: targetId === secretaryId ? actor.afterReceipt : undefined });
+        return secretary.configure(targetId, settings, {
+          actor: 'chief', idleScopeWorkspaceId: actor.idleScopeWorkspaceId, deferStop: targetId === secretaryId ? actor.afterReceipt : undefined,
+        });
       });
       if (deletedSecretaryId) await forgetMarketReceipt('secretary_template', deletedSecretaryId);
       return result;
@@ -1407,10 +1409,10 @@ export const createAsAiHasWrittenPlugin = (
       const input = parseWithSchema(memberRestartInput, params, method);
       return chat.restart(input, undefined, {
         secretaryAuthor: { id: secretaryId, name: secretaryName },
-        beforeExecute: actor.patrol || actor.idleScopeWorkspaceId ? latest => {
+        beforeExecute: latest => {
           assertManagedGroup(secretaryId, latest, actor.isChief, action.action, actor.patrol);
-          requireGroupActionMember(latest, input.memberId, true);
-        } : undefined,
+          requireGroupActionMember(latest, input.memberId);
+        },
       });
     }
     if (method === 'chat.steer') {
@@ -1456,7 +1458,7 @@ export const createAsAiHasWrittenPlugin = (
         const groups = await managedActionGroups(actor);
         return tasks.overview(groups.filter(group => !requested || requested.has(group.workspaceId)).map(group => group.workspaceId));
       }
-      if (method === 'relay.list' && params.workspaceId === undefined && (actor.patrol || actor.idleScopeWorkspaceId)) {
+      if (method === 'relay.list' && params.workspaceId === undefined && actor.idleScopeWorkspaceId) {
         const input = parseWithSchema(relayInputs.list, params, method);
         return relay.list(input, (await managedActionGroups(actor)).map(group => group.workspaceId));
       }

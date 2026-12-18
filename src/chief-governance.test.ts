@@ -182,13 +182,40 @@ test('T1 chief governance uses live RPCs, configured grants and approvals', { ti
   const { id: threadId } = applied(await invoke<{ id: string }>('relay.create', { workspaceId }));
   assert.deepEqual(applied(await invoke<{ subagents: unknown[] }>('relay.get', { workspaceId, threadId })).subagents, []);
 
-  const patrol = t.mock.getter(SecretarySlot.prototype, 'runningPatrol', () => true);
-  await assert.rejects(invoke('secretary.configure', { ...deputy, enabled: true }), forbidden('PATROL_HIGH_RISK_BLOCKED'));
+  const relays = async () => applied(await invoke<{ id: string }[]>('relay.list')).map(row => row.id);
+  let turn: 'patrol' | 'escalation' = 'patrol';
+  const patrol = t.mock.getter(SecretarySlot.prototype, 'runningPatrol', () => turn === 'patrol');
+  const escalation = t.mock.getter(SecretarySlot.prototype, 'runningEscalation', () => turn === 'escalation'
+    ? { ...main, groupName: 'Project', escalatedId: 'cycle', escalateMinutes: 1 } : undefined);
+  assert.deepEqual(await relays(), [threadId]);
+  assert.deepEqual(applied(await invoke<{ subagents: unknown[] }>('relay.get', { workspaceId, threadId })).subagents, []);
+  turn = 'escalation';
+  assert.deepEqual(await relays(), []);
+  await assert.rejects(invoke('relay.get', { workspaceId, threadId }), { code: 'FORBIDDEN', message: /triggering group/ });
+  pending(await invoke('secretary.configure', { ...deputy, permissionMode: 'full-access' }));
+  assert.notEqual((await f.state('deputy')).config.permissionMode, 'full-access');
+  for (const settings of [
+    { permissionMode: 'full-access' }, { permissions: { channelsAndPlugins: true } },
+    { approvalMode: 'auto-all' }, { autonomousGroupControl: true },
+  ]) {
+    await assert.rejects(invoke('secretary.configure', { ...chief, ...settings }), forbidden('SECRETARY_META_LOCKED'));
+  }
+
+  for (const background of ['patrol', 'escalation'] as const) {
+    turn = background;
+    await f.secretary('chief', 'configure', { approvalMode: 'auto-all' });
+    const enabled = background === 'patrol';
+    applied(await invoke('secretary.configure', { ...deputy, enabled }));
+    assert.equal((await f.state('deputy')).config.enabled, enabled);
+    for (const approvalMode of ['manual', 'auto-routine']) {
+      await f.secretary('chief', 'configure', { approvalMode });
+      pending(await invoke('secretary.configure', { ...deputy, enabled: !enabled }));
+      assert.equal((await f.state('deputy')).config.enabled, enabled);
+    }
+  }
   patrol.mock.restore();
-  const escalation = t.mock.getter(SecretarySlot.prototype, 'runningEscalation', () =>
-    ({ ...main, groupName: 'Project', escalatedId: 'cycle', escalateMinutes: 1 }));
-  await assert.rejects(invoke('secretary.delete', deputy), forbidden('PATROL_HIGH_RISK_BLOCKED'));
   escalation.mock.restore();
+  await f.secretary('chief', 'configure', { approvalMode: 'auto-all' });
 
   f.emit(session.sessionId, { type: 'turn-started', messageId: 'turn' });
   await assert.rejects(invoke('secretary.session.attach', { ...chief, nativeSessionId: 'candidate' }), { code: 'BUSY' });

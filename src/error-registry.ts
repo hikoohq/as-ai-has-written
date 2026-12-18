@@ -42,7 +42,6 @@ export const PLUGIN_ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   { code: 'NATIVE_SESSION_ALREADY_BOUND', ref: 'AW-1380', categories: ['ALREADY_EXISTS'], retryable: false },
   { code: 'ORG_CHART_CONFLICT', ref: 'AW-1399', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'ORG_CHART_TOO_LARGE', ref: 'AW-1400', categories: ['FAILED_PRECONDITION'], retryable: false },
-  { code: 'PATROL_HIGH_RISK_BLOCKED', ref: 'AW-1411', categories: ['FORBIDDEN'], retryable: false },
   { code: 'PERMISSION_DOMAIN_DISABLED', ref: 'AW-1421', categories: ['FORBIDDEN'], retryable: false },
   { code: 'QUOTA_EXHAUSTED', ref: 'AW-1433', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'RELAY_ACTIVE', ref: 'AW-1440', categories: ['FAILED_PRECONDITION'], retryable: false },

@@ -12,7 +12,7 @@ import { SecretarySlot } from './secretary-session.js';
 import { IdleWatcher } from './idle-watch.js';
 import { Members } from './members.js';
 import { GroupStore, type ProjectGroup } from './store.js';
-import { deferred, fixtureHost, secretaryFixture, secretaryGroup, stamp, until } from '../testing/groups.js';
+import { deferred, fixtureHost, groupCaller, secretaryFixture, secretaryGroup, stamp, until } from '../testing/groups.js';
 
 const enabledPlugin = createAsAiHasWrittenPlugin({ historianMode: 'enabled' });
 
@@ -114,7 +114,8 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
 
 const memberTarget = { workspaceId: 'main', memberId: 'lead' };
 const backgroundTurns = ['patrol', 'idle'] as const;
-type SecretaryTurn = typeof backgroundTurns[number] | 'foreground';
+const secretaryTurns = ['foreground', ...backgroundTurns] as const;
+type SecretaryTurn = typeof secretaryTurns[number];
 type Fixture = Awaited<ReturnType<typeof secretaryFixture>>;
 
 function mockSecretaryTurn(t: TestContext) {
@@ -398,38 +399,38 @@ test('stopping through manage_group_member cancels the deferred lead start', asy
   assert.equal(events.filter(event => event.type === 'delivery' && event.messageId === messageId).at(-1)?.status, 'queued');
 });
 
-test('background member actions enforce approval, group scope and active membership before dispatch', async t => {
-  const permissions = { workspaceAndRepos: true, aiInfraAndTooling: true, channelsAndPlugins: true };
-  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all', permissions }, beryl: {} });
+test('secretary member actions preserve group scope and active membership', async t => {
+  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' }, beryl: {} });
   const { workspaceId } = memberTarget, helper = { ...secretaryGroup.members[0], id: 'helper', disabled: true };
   await f.rpc('groups.update', { workspaceId, group: { ...secretaryGroup, secretaryId: 'aster', members: [...secretaryGroup.members, helper] } });
   await f.workspace('other', { secretaryId: 'beryl' });
   const recordId = (await f.start('aster')).session.recordId!, setTurn = mockSecretaryTurn(t);
   const manage = (action: string, params: Document = {}) => f.tool(recordId, 'manage_group_member', { ...memberTarget, action, ...params });
-  const invoke = (action: string, params: Document = {}) => f.tool<{ approval?: SecretaryApproval }>(recordId, 'invoke_hikoo_action', { action, params });
-  const blocked = { code: 'FORBIDDEN', details: { code: 'PATROL_HIGH_RISK_BLOCKED' } };
+  const invoke = (action: string, params: Document) => f.tool(recordId, 'invoke_hikoo_action', { action, params });
   const inactive = { code: 'FORBIDDEN', message: /active, unarchived project group/ };
   const notify = t.mock.method(IdleWatcher.prototype, 'notifyActivity');
   const effects = async () => {
-    const { chat, pendingApprovals } = await f.state('aster');
+    const { pendingApprovals } = await f.state('aster');
     const operations = ['sessions.openMember', 'sessions.resume', 'harness.closeSession', 'harness.interrupt', 'locations.recover', 'app.restart', 'secretary.delegate'];
-    return [chat.filter(row => row.kind === 'action-result'), pendingApprovals, notify.mock.callCount(),
+    return [pendingApprovals, notify.mock.callCount(),
       f.calls.filter(call => operations.includes(call.method))];
   };
-  const refusesMember = async (target: Document, error: { code: string; message?: RegExp }) => {
+  const refusesMember = async (target: typeof memberTarget, error: { code: string; message: RegExp }) => {
     await assert.rejects(manage('restart', target), error);
-    for (const action of ['members.stop', 'members.restart', 'members.fallback.apply']) await assert.rejects(invoke(action, target), error);
+    await assert.rejects(invoke('members.restart', target), error);
   };
 
   const before = await effects();
   for (const turn of backgroundTurns) {
     setTurn(turn);
-    await refusesMember({ ...memberTarget, workspaceId: 'other' }, { code: 'FORBIDDEN',
-      message: turn === 'patrol' ? /primary secretary/ : /triggering group/ });
+    const other = { ...memberTarget, workspaceId: 'other' }, outside = { code: 'FORBIDDEN',
+      message: turn === 'patrol' ? /primary secretary/ : /triggering group/ };
+    await assert.rejects(manage('restart', other), outside);
+    await assert.rejects(invoke('members.stopAll', { workspaceId: other.workspaceId }), outside);
+  }
+  for (const turn of secretaryTurns) {
+    setTurn(turn);
     await refusesMember({ ...memberTarget, memberId: 'helper' }, { code: 'FORBIDDEN', message: /enabled member/ });
-    for (const action of ['groups.delete', 'identities.delete', 'workspaces.unregister', 'app.restart', 'plugins.setEnabled', 'market.install',
-      'members.stopAll', 'members.setDisabled', 'members.directSend']) await assert.rejects(invoke(action, memberTarget), blocked);
-    await assert.rejects(f.tool(recordId, 'prepare_restart', { restartNow: true, handoffNote: 'Recover' }), blocked);
   }
   await assert.rejects(invoke('members.restart', { memberId: 'lead' }), { code: 'INVALID_ARGUMENT' });
   for (const action of ['start', 'stop']) {
@@ -443,25 +444,115 @@ test('background member actions enforce approval, group scope and active members
     await f.rpc('groups.setLifecycle', { workspaceId, lifecycle });
     if (lifecycle === 'active') await writeWorkspaceFile(f.root, { ...(await readWorkspaceFile(f.root))!, archived: true });
     const before = await effects();
-    for (const turn of backgroundTurns) {
+    for (const turn of secretaryTurns) {
       setTurn(turn);
       await refusesMember(memberTarget, inactive);
     }
     assert.deepEqual(await effects(), before);
   }
+});
 
+test('high-impact secretary tools use the configured approval mode in every turn', async t => {
+  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all', permissions: { workspaceAndRepos: true } }, beryl: {} });
+  const { workspaceId, memberId } = memberTarget;
+  await f.bind('aster', workspaceId);
+  await f.workspace('other', { secretaryId: 'beryl' });
+  const recordId = (await f.start('aster')).session.recordId!, setTurn = mockSecretaryTurn(t);
+  const restart = (resumeWorkspace = workspaceId) => f.tool<{ saved: boolean; restarted: boolean; requiresApproval?: boolean }>(recordId, 'prepare_restart', {
+    restartNow: true, handoffNote: 'Recover', resumeWorkspaces: [resumeWorkspace],
+  });
+  const invoke = <T>(action: string, params: Document) =>
+    f.tool<{ applied?: boolean; approval?: SecretaryApproval; result?: T }>(recordId, 'invoke_hikoo_action', { action, params });
+  const create = (id: string) => f.tool<{ approval: SecretaryApproval }>(recordId, 'propose_create_group', {
+    workspaceId: id, group: { members: secretaryGroup.members, leadMemberId: memberId }, startMode: 'none',
+  });
+  for (const turn of secretaryTurns) {
+    setTurn(turn);
+    assert.deepEqual(await restart(), { saved: true, restarted: true });
+    const { id } = await f.rpc<{ id: string }>('members.start', memberTarget);
+    const stopped = await invoke<{ stopped: string[] }>('members.stopAll', { workspaceId });
+    assert.deepEqual([stopped.applied, stopped.result?.stopped, f.live.has(id)], [true, [memberId], false]);
+    if (turn === 'idle') continue;
+    const newWorkspace = `create-${turn}`;
+    await f.workspace(newWorkspace, { grouped: false });
+    const { approval } = await create(newWorkspace);
+    assert.deepEqual([approval.status, approval.result?.workspaceId], ['approved', newWorkspace]);
+  }
+  setTurn('patrol');
+  const primaryOnly = { code: 'FORBIDDEN', message: /primary secretary/ };
+  await assert.rejects(restart('other'), primaryOnly);
+  assert.equal(f.called('app.restart').length, secretaryTurns.length);
+  setTurn('idle');
+  const outside = { code: 'FORBIDDEN', message: /triggering group/ };
+  await f.workspace('empty', { grouped: false });
+  await assert.rejects(create('empty'), outside);
+  await assert.rejects(invoke('groups.create', { workspaceId: 'empty', group: secretaryGroup }), outside);
+  await assert.rejects(invoke('groups.create', { workspace: { name: 'Unscoped' }, group: secretaryGroup }), outside);
+  await assert.rejects(invoke('secretary.setGroups', { workspaceIds: [workspaceId, 'other'] }), outside);
+  await assert.rejects(invoke('secretary.setGroups', { secretaryId: 'beryl', workspaceIds: [] }), outside);
   for (const approvalMode of ['manual', 'auto-routine']) {
     await f.secretary('aster', 'configure', { approvalMode });
-    const before = await effects();
-    for (const turn of backgroundTurns) {
+    for (const turn of secretaryTurns) {
       setTurn(turn);
-      for (const action of ['start', 'stop', 'restart']) await assert.rejects(manage(action), { code: 'FORBIDDEN', message: /Autonomous group control/ });
-      await assert.rejects(invoke('members.restart', memberTarget), blocked);
+      assert.equal((await invoke('members.restart', memberTarget)).approval?.status, 'pending');
+      assert.equal((await restart()).requiresApproval, true);
+      await assert.rejects(f.tool(recordId, 'manage_group_member', { ...memberTarget, action: 'restart' }),
+        { code: 'FORBIDDEN', message: /Autonomous group control/ });
     }
-    assert.deepEqual(await effects(), before);
-    setTurn('foreground');
-    assert.equal((await invoke('members.restart', memberTarget)).approval?.status, 'pending');
   }
+  assert.equal(f.called('app.restart').length, secretaryTurns.length);
+  await f.secretary('aster', 'configure', { approvalMode: 'auto-all' });
+  const propose = (id: string, permissionMode: 'read-only' | 'full-access', target = workspaceId) => f.tool<{ approval: SecretaryApproval }>(
+    'lead', 'propose_team_plan', { members: [{ id, name: id, identity: 'worker', role: 'Review', start: false, permissionMode }] }, groupCaller(target));
+  const decide = (proposalId: string, target = workspaceId) => f.tool<{ approval: SecretaryApproval }>(recordId, 'decide_team_proposal', {
+    workspaceId: target, proposalId, approve: true,
+  });
+  const elevated = await propose('elevated', 'full-access');
+  for (const turn of secretaryTurns) {
+    setTurn(turn);
+    const id = `helper-${turn}`, plan = await propose(id, 'read-only');
+    assert.deepEqual((await decide(plan.approval.id)).approval.result?.addedMembers, [id]);
+    await assert.rejects(decide(elevated.approval.id), { code: 'FORBIDDEN', message: /Ask the user/ });
+  }
+  await f.bind('aster', workspaceId, 'other');
+  const reassigned = await propose('reassigned', 'read-only', 'other');
+  await f.bind('beryl', 'other');
+  setTurn('patrol');
+  await assert.rejects(decide(reassigned.approval.id, 'other'), primaryOnly);
+});
+
+test('idle binding edits check actual primary and co-secretary changes through to the write', async t => {
+  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' }, beryl: {} });
+  const { workspaceId } = memberTarget;
+  await f.bind('aster', workspaceId);
+  await f.workspace('other', { secretaryId: 'beryl' });
+  await f.workspace('support');
+  await f.secretary('beryl', 'setGroups', { workspaceIds: ['other'], coWorkspaceIds: ['support'] });
+  const recordId = (await f.start('aster')).session.recordId!;
+  mockSecretaryTurn(t)('idle');
+  const invoke = (action: string, params: Document) => f.tool<{ applied: boolean }>(recordId, 'invoke_hikoo_action', { action, params });
+  const groupAt = async (id: string) => (await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId: id })).group;
+  const outside = { code: 'FORBIDDEN', message: /triggering group/ };
+  await assert.rejects(invoke('secretary.create', {
+    id: 'third', identity: 'worker', groupBindings: { workspaceIds: [], coWorkspaceIds: ['support'] },
+  }), outside);
+  await assert.rejects(invoke('secretary.configure', {
+    secretaryId: 'beryl', groupBindings: { workspaceIds: ['other'], coWorkspaceIds: [] },
+  }), outside);
+  assert.equal((await invoke('secretary.configure', {
+    secretaryId: 'beryl', groupBindings: { workspaceIds: ['other'], coWorkspaceIds: [workspaceId, 'support'] },
+  })).applied, true);
+  assert.equal((await invoke('secretary.setGroups', { secretaryId: 'beryl', workspaceIds: ['other'] })).applied, true);
+  assert.deepEqual((await groupAt(workspaceId)).coSecretaryIds, ['beryl']);
+  assert.deepEqual((await groupAt('support')).coSecretaryIds, ['beryl']);
+
+  const setGroups = Secretary.prototype.setGroups;
+  t.mock.method(Secretary.prototype, 'setGroups', async function (this: Secretary, ...args: Parameters<typeof setGroups>) {
+    await f.rpc('groups.update', { workspaceId: 'other', group: { ...await groupAt('other'), secretaryId: 'aster' } });
+    return setGroups.apply(this, args);
+  }, { times: 1 });
+  await assert.rejects(invoke('secretary.setGroups', { workspaceIds: [workspaceId] }), outside);
+  assert.equal((await groupAt('other')).secretaryId, 'aster');
 });
 
 test('market actions preview and install through secretary governance', async t => {

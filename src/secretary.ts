@@ -29,7 +29,7 @@ import type { MessageQuote } from './quotes.js';
 import { hasSecretaryFallback, SecretaryFallback } from './secretary-fallback.js';
 import { SecretarySlot, type ChannelSecretarySend } from './secretary-session.js';
 import type { PrivateCommandMode } from './native-command-policy.js';
-import { isSecretaryApprovalVisible, type AfterSecretaryReceipt, type LocalSecretaryActionCaller } from './secretary-actions.js';
+import { assertSecretaryBindingScope, isSecretaryApprovalVisible, type AfterSecretaryReceipt, type LocalSecretaryActionCaller } from './secretary-actions.js';
 import { prepareTeamPlan } from './secretary-h5.js';
 import { resolveSecretaryPermissions, secretaryMetaLocked } from './secretary-permissions.js';
 import {
@@ -521,13 +521,13 @@ export class Secretary {
     return saved;
   }
 
-  private createConfig({ id, groupBindings, ...settings }: SecretarySettings & { id?: string }, fromMarket = false) {
+  private createConfig({ id, groupBindings, ...settings }: SecretarySettings & { id?: string }, fromMarket = false, idleScopeWorkspaceId?: string) {
     return this.store.queue.run(async () => {
       const { items, chiefSecretaryId } = await this.registry.readRegistry();
       const secretaryId = id ?? 'secretary-' + randomUUID();
       if (items.some(item => item.id === secretaryId)) throw alreadyExists('秘书 ID 已存在。');
       const { config, fallbackNotice } = await this.applySettings({ id: secretaryId, enabled: false, permissionMode: 'inherit' }, settings);
-      const saveBindings = groupBindings && await this.prepareBindings(secretaryId, groupBindings);
+      const saveBindings = groupBindings && await this.prepareBindings(secretaryId, groupBindings, idleScopeWorkspaceId);
       const { item } = this.slot(secretaryId);
       if (fromMarket) {
         await mkdir(dirname(item.dir), { recursive: true, mode: 0o700 });
@@ -557,8 +557,8 @@ export class Secretary {
     });
   }
 
-  async create(settings: SecretarySettings & { id?: string }) {
-    const { config, revision: _revision, ...saved } = await this.createConfig(settings);
+  async create(settings: SecretarySettings & { id?: string }, idleScopeWorkspaceId?: string) {
+    const { config, revision: _revision, ...saved } = await this.createConfig(settings, false, idleScopeWorkspaceId);
     const slot = this.slot(config.id);
     slot.changed();
     return { config, session: await slot.sessionInfo(), ...saved };
@@ -696,14 +696,16 @@ export class Secretary {
     return { revision: result.revision, ...(result.cleanupFailed ? { warning: 'SECRETARY_SESSION_CLEANUP_FAILED' } : {}) };
   }
 
-  async configure(id: string, settings: SecretarySettings, options?: StopOptions & { actor?: 'ui' | 'secretary' | 'chief'; replaceIdentityHint?: boolean }) {
+  async configure(id: string, settings: SecretarySettings, options?: StopOptions & {
+    actor?: 'ui' | 'secretary' | 'chief'; replaceIdentityHint?: boolean; idleScopeWorkspaceId?: string;
+  }) {
     if (options?.actor === 'secretary' && Object.entries(settings).some(([key, value]) =>
       value !== undefined && !Object.hasOwn(secretarySelfSettingsSchema.shape, key))) throw secretaryMetaLocked();
     const deferStop = options?.deferStop;
     const { slot, config, stopped, restart, reconcileFallback, ...saved } = await this.store.queue.run(async () => {
       const old = await this.registry.requireConfig(id);
       const slot = this.slot(id), { config, fallbackNotice } = await this.applySettings(old, settings, options?.replaceIdentityHint);
-      const saveBindings = settings.groupBindings && await this.prepareBindings(id, settings.groupBindings);
+      const saveBindings = settings.groupBindings && await this.prepareBindings(id, settings.groupBindings, options?.idleScopeWorkspaceId);
       const disabled = old.enabled && !config.enabled;
       const groupOperationsDisabled = resolveSecretaryPermissions(old).groupOperations && !resolveSecretaryPermissions(config).groupOperations;
       const identityChanged = old.identity !== config.identity || old.harness !== config.harness;
@@ -764,9 +766,12 @@ export class Secretary {
     await this.idleWatch.handoffSecretaryCycles([workspaceId], '项目组负责秘书已调整，原空闲提醒已转交您处理。');
   }
 
-  private async prepareBindings(secretaryId: string, { workspaceIds, coWorkspaceIds }: SecretaryGroupBindings) {
+  private async prepareBindings(secretaryId: string, bindings: SecretaryGroupBindings, idleScopeWorkspaceId?: string) {
+    const { workspaceIds, coWorkspaceIds } = bindings;
     const desired = new Set(workspaceIds), coDesired = coWorkspaceIds && new Set(coWorkspaceIds.filter(id => !desired.has(id)));
-    const { managedGroupIds, coManagedGroupIds } = await this.store.secretaryGroupBindings(secretaryId);
+    const current = await this.store.secretaryGroupBindings(secretaryId);
+    if (idleScopeWorkspaceId) assertSecretaryBindingScope(idleScopeWorkspaceId, current, bindings);
+    const { managedGroupIds, coManagedGroupIds } = current;
     const unbound = managedGroupIds.filter(id => !desired.has(id));
     const affected = new Set([...desired, ...unbound, ...(coDesired ?? []), ...(coDesired ? coManagedGroupIds : [])]);
     const projects = await Promise.all([...affected].map(id => this.store.project(id)));
@@ -798,9 +803,9 @@ export class Secretary {
     };
   }
 
-  setGroups(id: string, bindings: SecretaryGroupBindings) {
+  setGroups(id: string, bindings: SecretaryGroupBindings, idleScopeWorkspaceId?: string) {
     return this.store.queue.run(async () => {
-      const config = await this.registry.requireConfig(id), saveBindings = await this.prepareBindings(id, bindings);
+      const config = await this.registry.requireConfig(id), saveBindings = await this.prepareBindings(id, bindings, idleScopeWorkspaceId);
       const result = await saveBindings();
       this.schedulePatrol(config);
       return result;

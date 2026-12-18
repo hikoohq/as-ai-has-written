@@ -1489,7 +1489,8 @@ test('hot replacement preserves patrol scope and resumes chat and recovery once'
     return adopt.apply(this, args);
   }, { times: 1 });
   await f.secretary(secretaryId, 'chat.send', { text: 'Queued private message' }); await f.reload(true);
-  await assert.rejects(f.tool(recordId!, 'propose_create_group', { workspaceId: 'other' }), forbidden);
+  await assert.rejects(f.tool(recordId!, 'invoke_hikoo_action', { action: 'members.stopAll', params: { workspaceId: 'other' } }),
+    { code: 'FORBIDDEN', message: /triggering group/ });
   await assert.rejects(f.tool(recordId!, 'search_member_context', { workspaceId: 'other', query: 'note' }), forbidden);
   await f.tool(recordId!, 'read_group_context', { workspaceId: 'main' }); assert.equal(f.called('harness.send').length, 0);
   f.emit(sessionId!, { type: 'text-delta', messageId: 'patrol', delta: 'Working' });

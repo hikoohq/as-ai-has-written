@@ -13,8 +13,8 @@ import { clearProgress, previewProgressUpdate, readProgress, updateProgress, typ
 import { memberDisplayName, memberRef, messageMemberIds, pendingBatch, SECRETARY_ID, type Message } from './rules.js';
 import { quotaWarning, scopedQuota } from './quota.js';
 import {
-  actionParams, allowsBackgroundAction, assertActionWorkspace, assertIdleScope, assertManagedGroup, executeSecretaryAction, governedActionDraft,
-  listSecretaryActions, needsActionApproval, redactSecretaryAction, requireCreateGroupWorkspaceAccess, requireForegroundAction,
+  actionParams, assertActionWorkspace, assertIdleScope, assertManagedGroup, executeSecretaryAction, governedActionDraft,
+  listSecretaryActions, needsActionApproval, redactSecretaryAction, requireCreateGroupWorkspaceAccess,
   requireGroupActionMember, requireSecretaryAction,
   type SecretaryAction, type SecretaryActionContext, type SecretaryActionServices,
 } from './secretary-actions.js';
@@ -52,8 +52,6 @@ export interface SecretaryToolsDeps {
   readonly sendAttachment?: (recordId: string, input: SecretaryToolInput<'send_attachment'>) => Promise<unknown>;
   readonly notifyChannel?: (text: string) => void;
 }
-
-const inBackground = (deps: SecretaryToolsDeps) => Boolean(deps.runningEscalation()) || deps.runningPatrol();
 
 async function listGroups(deps: SecretaryToolsDeps, isChief: boolean) {
   const { groups } = await deps.chat.store.list();
@@ -113,11 +111,10 @@ async function prepareRestart(deps: SecretaryToolsDeps, input: SecretaryToolInpu
     const { config, isChief } = await deps.requireToolSession(recordId);
     if (restartNow === true && !isChief) throw chiefSecretaryRequired('prepare_restart');
     requireSecretaryPermission(config, 'groupOperations');
-    const escalation = deps.runningEscalation();
-    if (restartNow) requireForegroundAction(inBackground(deps));
+    const escalation = deps.runningEscalation(), patrol = deps.runningPatrol();
     for (const workspaceId of resumeWorkspaces ?? []) {
       assertIdleScope(escalation?.workspaceId, workspaceId);
-      assertManagedGroup(config.id, await store.project(workspaceId), isChief, 'prepare_restart');
+      assertManagedGroup(config.id, await store.project(workspaceId), isChief, 'prepare_restart', patrol);
     }
     await deps.item.writeRecovery({
       specVersion: '1', id: config.id, createdAt: new Date().toISOString(), handoffNote,
@@ -153,10 +150,9 @@ async function manageGroupMember(deps: SecretaryToolsDeps, input: SecretaryToolI
     throw invalidArgument('newSession and handoffNote are only supported for action "restart".');
   }
   const idleScopeWorkspaceId = deps.runningEscalation()?.workspaceId, patrol = deps.runningPatrol();
-  const background = patrol || Boolean(idleScopeWorkspaceId);
   assertIdleScope(idleScopeWorkspaceId, workspaceId);
   const project = assertManagedGroup(config.id, await store.project(workspaceId), isChief, 'manage_group_member', patrol);
-  const member = requireGroupActionMember(project, memberId, background);
+  const member = requireGroupActionMember(project, memberId);
   const { group } = project;
   const target = { workspaceId, memberId };
   let result;
@@ -172,10 +168,10 @@ async function manageGroupMember(deps: SecretaryToolsDeps, input: SecretaryToolI
   } else {
     result = await deps.chat.restart({ ...target, newSession, handoffNote }, undefined, {
       secretaryAuthor: { id: config.id, name: await resolveSecretaryDisplayName(store.home, config) },
-      beforeExecute: background ? latest => {
+      beforeExecute: latest => {
         assertManagedGroup(config.id, latest, isChief, 'manage_group_member', patrol);
-        requireGroupActionMember(latest, memberId, true);
-      } : undefined,
+        requireGroupActionMember(latest, memberId);
+      },
     });
   }
   await store.queue.run(async () => {
@@ -422,7 +418,6 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     const inputParams = input.params ?? {};
     const action = requireSecretaryAction(config, input.action, isChief, inputParams, deps.historianMode);
     const idleScopeWorkspaceId = deps.runningEscalation()?.workspaceId, patrol = deps.runningPatrol();
-    if (!allowsBackgroundAction(config, action)) requireForegroundAction(patrol || Boolean(idleScopeWorkspaceId));
     const params = actionParams(action, inputParams, config.id, isChief);
     await assertGovernedInputAccess(deps.templates, config, isChief, action.action, params);
     const secretaryName = await resolveSecretaryDisplayName(deps.chat.store.home, config);
@@ -478,7 +473,7 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
 async function proposeCreateGroup(deps: SecretaryToolsDeps, input: SecretaryToolInput<'propose_create_group'>, recordId: string) {
   const { approval, execute } = await deps.chat.store.queue.run(async () => {
     const { config, isChief } = await deps.requireToolSession(recordId);
-    requireForegroundAction(inBackground(deps));
+    assertIdleScope(deps.runningEscalation()?.workspaceId, input.workspaceId ?? '');
     requireCreateGroupWorkspaceAccess(config, isChief, input, 'propose_create_group');
     const draft = await prepareCreateGroup(deps, input);
     if (resolveApprovalMode(config) !== 'auto-all') return { approval: await savePendingApproval(deps, draft), execute: false };
@@ -623,12 +618,11 @@ export async function decideSecretaryApproval(
     if (teamDecision) {
       if (approval.kind !== 'team-plan' || approval.workspaceId !== teamDecision.workspaceId) throw notFound('Team proposal not found.');
       assertIdleScope(deps.runningEscalation()?.workspaceId, teamDecision.workspaceId);
-      assertManagedGroup(config.id, await store.project(teamDecision.workspaceId), isChief, 'decide_team_proposal');
+      assertManagedGroup(config.id, await store.project(teamDecision.workspaceId), isChief, 'decide_team_proposal', deps.runningPatrol());
       if (approval.userOnly !== false || resolveApprovalMode(config) !== 'auto-all' ||
           approval.teamPlan?.members.some(member => isElevatedExecutionPermission(member.permissionMode))) {
         throw forbidden('Ask the user to decide this team proposal in Hikoo.');
       }
-      if (approve) requireForegroundAction(inBackground(deps));
     }
     if (approve && approval.kind === 'governed-action') {
       const draft = approval.governedAction;

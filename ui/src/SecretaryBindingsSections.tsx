@@ -30,13 +30,16 @@ import {
   formatTime,
   groupCoSecretaryIds,
   Icon,
+  isGroupArchived,
   shortNativeId,
   type ChannelPluginGroup,
   type GroupSummary,
+  type ListPrefs,
   type MainSectionNavPayload,
   type SecretaryConfig,
   type SecretarySummary,
 } from "./types.js";
+import { resolveBindableGroups } from "./secretary-archived-filter.js";
 
 type NativeSessionCandidate = { nativeSessionId: string; title?: string; updatedAt?: string; targetId: string };
 type NativeSessionsListResult = { items: NativeSessionCandidate[]; nextCursor?: string; status?: "unavailable" | "unsupported" };
@@ -55,6 +58,8 @@ export interface SecretaryBindingsSectionsProps {
   /** False while the group catalog is still loading; suppresses the "no groups yet" hint. */
   catalogLoaded?: boolean;
   groups: GroupSummary[];
+  /** Sidebar list prefs (pinned / archived) aligned with the global `isGroupArchived` check. */
+  listPrefs?: Pick<ListPrefs, "pinned" | "archived"> | null;
   secretaries: SecretarySummary[];
   channelGroups: ChannelPluginGroup[];
   onChangeGroupRole: (workspaceId: string, role: SecretaryGroupRoleValue) => void;
@@ -76,6 +81,7 @@ export function SecretaryBindingsSections({
   savingAll = false,
   catalogLoaded = true,
   groups,
+  listPrefs,
   secretaries,
   channelGroups,
   onChangeGroupRole,
@@ -227,6 +233,26 @@ export function SecretaryBindingsSections({
   const totalSelectedCount = useMemo(
     () => new Set([...selectedPrimaryGroups, ...selectedCoGroups]).size,
     [selectedPrimaryGroups, selectedCoGroups],
+  );
+  const [groupQuery, setGroupQuery] = useState("");
+  const [showArchivedGroups, setShowArchivedGroups] = useState(false);
+  useEffect(() => {
+    setGroupQuery("");
+    setShowArchivedGroups(false);
+  }, [secretaryId]);
+  const bindableGroups = useMemo(
+    () => resolveBindableGroups(groups, listPrefs, groupQuery, showArchivedGroups),
+    [groups, listPrefs, groupQuery, showArchivedGroups],
+  );
+  const archivedRows = useMemo(
+    () => groups.filter((g) => isGroupArchived(g, listPrefs)),
+    [groups, listPrefs],
+  );
+  const hiddenArchivedSelectedCount = useMemo(
+    () => (showArchivedGroups || bindableGroups.searching
+      ? 0
+      : archivedRows.filter((g) => selectedPrimarySet.has(g.workspaceId) || selectedCoSet.has(g.workspaceId)).length),
+    [archivedRows, bindableGroups.searching, showArchivedGroups, selectedPrimarySet, selectedCoSet],
   );
 
   const reassigningGroups = useMemo(
@@ -460,72 +486,142 @@ export function SecretaryBindingsSections({
             <p className="written-field-hint">当前还没有项目组，可前往「项目组」书签创建。</p>
           ) : (
             <>
-              <div className="written-sec-bind-list" role="list" aria-label="选择负责的项目组">
-                {groups.map((g) => {
-                  const role: SecretaryGroupRoleValue = selectedPrimarySet.has(g.workspaceId)
-                    ? "primary"
-                    : selectedCoSet.has(g.workspaceId)
-                      ? "co"
-                      : "none";
-                  const isSavedCo = g.secretaryId !== secretaryId && groupCoSecretaryIds(g).includes(secretaryId);
-                  const otherSec =
-                    g.secretaryId && g.secretaryId !== secretaryId
-                      ? (secNames.get(g.secretaryId) ?? g.secretaryId)
-                      : null;
-                  const subText = `${t("written.sec.cardGroups.membersCount", "{n} 人", { n: g.members })} · ${
-                    g.secretaryId === secretaryId
-                      ? t("written.sec.role.primaryCurrent", "当前为主秘书")
-                      : isSavedCo
-                        ? `${t("written.sec.role.coCurrent", "当前为协管副秘书")}${otherSec ? `（主秘书：${otherSec}）` : ""}`
-                        : otherSec
-                          ? t("written.sec.role.otherPrimary", "当前主秘书：{name}", { name: otherSec })
-                          : t("written.sec.role.unassigned", "未指定主秘书")
-                  }`;
-                  return (
-                    <div
-                      key={g.workspaceId}
-                      role="listitem"
-                      className={`written-sec-bind-row is-role-${role}`}
-                      data-bind-ws={g.workspaceId}
-                      data-bind-role={role}
+              <div className="written-sec-bind-toolbar">
+                <div className="written-sec-bind-search">
+                  <input
+                    type="search"
+                    className="sp-input written-sec-bind-search-input"
+                    value={groupQuery}
+                    placeholder={t("written.sec.cardGroups.searchPh", "搜索项目组名称（含已归档）…")}
+                    aria-label={t("written.sec.cardGroups.searchAria", "搜索项目组")}
+                    onChange={(e) => setGroupQuery(e.target.value)}
+                  />
+                  {groupQuery.trim().length > 0 && (
+                    <Button
+                      size="small"
+                      variant="quiet"
+                      className="written-sec-bind-search-clear"
+                      onClick={() => setGroupQuery("")}
                     >
-                      <div className="written-sec-bind-info">
-                        <span className="written-sec-bind-title" title={g.name}>
-                          {g.name}
-                        </span>
-                        <span className="written-sec-bind-sub" title={subText}>
-                          {subText}
-                        </span>
-                      </div>
-                      <div className="written-sec-bind-controls">
-                        <PaperSegmented<SecretaryGroupRoleValue>
-                          size="small"
-                          overflow="wrap"
-                          role="radiogroup"
-                          disabled={savingAll}
-                          className="written-sec-bind-seg"
-                          ariaLabel={`${g.name} 参与角色`}
-                          value={role}
-                          onChange={(next) => onChangeGroupRole(g.workspaceId, next)}
-                          options={[
-                            { value: "none", label: t("written.sec.role.segNone", "未参与") },
-                            { value: "co", label: t("written.sec.role.segCo", "副秘书") },
-                            { value: "primary", label: t("written.sec.role.segPrimary", "主秘书") },
-                          ]}
-                        />
-                        <Button
-                          size="small"
-                          variant="quiet"
-                          className="written-sec-bind-view-btn"
-                          onClick={() => onNavigateSection({ section: "groups", workspaceId: g.workspaceId })}
-                        >
-                          {t("written.sec.cardGroups.viewConfig", "查看组配置")}
-                        </Button>
-                      </div>
-                    </div>
-                  );
-                })}
+                      {t("written.sec.cardGroups.clearSearch", "清除搜索")}
+                    </Button>
+                  )}
+                </div>
+                {bindableGroups.searching && (
+                  <span className="written-sec-bind-search-meta" role="status">
+                    {t("written.sec.cardGroups.searchMeta", "匹配 {n} 项", { n: bindableGroups.visible.length })}
+                    {bindableGroups.matchedArchivedCount > 0 ? ` · ${t("written.sec.cardGroups.searchArchivedMeta", "含已归档 {n} 项", { n: bindableGroups.matchedArchivedCount })}` : ""}
+                  </span>
+                )}
               </div>
+              {bindableGroups.visible.length === 0 ? (
+                <p className="written-field-hint written-sec-bind-empty" role="status">
+                  {bindableGroups.searching
+                    ? t("written.sec.cardGroups.searchEmpty", "没有匹配「{query}」的项目组。", { query: groupQuery.trim() })
+                    : t("written.sec.cardGroups.noActiveHint", "当前没有活跃项目组；可搜索已归档项目组或展开查看。")}
+                </p>
+              ) : (
+                <div className="written-sec-bind-list" role="list" aria-label="选择负责的项目组">
+                  {bindableGroups.visible.map(({ group: g, archived }) => {
+                    const role: SecretaryGroupRoleValue = selectedPrimarySet.has(g.workspaceId)
+                      ? "primary"
+                      : selectedCoSet.has(g.workspaceId)
+                        ? "co"
+                        : "none";
+                    const isSavedCo = g.secretaryId !== secretaryId && groupCoSecretaryIds(g).includes(secretaryId);
+                    const otherSec =
+                      g.secretaryId && g.secretaryId !== secretaryId
+                        ? (secNames.get(g.secretaryId) ?? g.secretaryId)
+                        : null;
+                    const subText = `${t("written.sec.cardGroups.membersCount", "{n} 人", { n: g.members })} · ${
+                      g.secretaryId === secretaryId
+                        ? t("written.sec.role.primaryCurrent", "当前为主秘书")
+                        : isSavedCo
+                          ? `${t("written.sec.role.coCurrent", "当前为协管副秘书")}${otherSec ? `（主秘书：${otherSec}）` : ""}`
+                          : otherSec
+                            ? t("written.sec.role.otherPrimary", "当前主秘书：{name}", { name: otherSec })
+                            : t("written.sec.role.unassigned", "未指定主秘书")
+                    }`;
+                    return (
+                      <div
+                        key={g.workspaceId}
+                        role="listitem"
+                        className={`written-sec-bind-row is-role-${role}${archived ? " is-archived" : ""}`}
+                        data-bind-ws={g.workspaceId}
+                        data-bind-role={role}
+                        data-bind-archived={archived ? "true" : "false"}
+                      >
+                        <div className="written-sec-bind-info">
+                          <span className="written-sec-bind-title-line">
+                            <span className="written-sec-bind-title" title={g.name}>
+                              {g.name}
+                            </span>
+                            {archived && (
+                              <span className="written-archived-badge">
+                                {t("written.archived.badge", "已归档")}
+                              </span>
+                            )}
+                          </span>
+                          <span className="written-sec-bind-sub" title={subText}>
+                            {subText}
+                          </span>
+                        </div>
+                        <div className="written-sec-bind-controls">
+                          <PaperSegmented<SecretaryGroupRoleValue>
+                            size="small"
+                            overflow="wrap"
+                            role="radiogroup"
+                            disabled={savingAll}
+                            className="written-sec-bind-seg"
+                            ariaLabel={`${g.name} 参与角色`}
+                            value={role}
+                            onChange={(next) => onChangeGroupRole(g.workspaceId, next)}
+                            options={[
+                              { value: "none", label: t("written.sec.role.segNone", "未参与") },
+                              { value: "co", label: t("written.sec.role.segCo", "副秘书") },
+                              { value: "primary", label: t("written.sec.role.segPrimary", "主秘书") },
+                            ]}
+                          />
+                          <Button
+                            size="small"
+                            variant="quiet"
+                            className="written-sec-bind-view-btn"
+                            onClick={() => onNavigateSection({ section: "groups", workspaceId: g.workspaceId })}
+                          >
+                            {t("written.sec.cardGroups.viewConfig", "查看组配置")}
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {!bindableGroups.searching && bindableGroups.showArchivedToggle && (
+                <div className="written-sec-bind-archived-row">
+                  <button
+                    type="button"
+                    className="written-sec-bind-archived-toggle"
+                    aria-expanded={showArchivedGroups}
+                    data-bind-archived-toggle="true"
+                    onClick={() => setShowArchivedGroups((prev) => !prev)}
+                  >
+                    <span>
+                      {showArchivedGroups
+                        ? t("written.sec.cardGroups.hideArchived", "收起已归档（{count}）", { count: bindableGroups.archivedCount })
+                        : t("written.sec.cardGroups.showArchived", "显示已归档（{count}）", { count: bindableGroups.archivedCount })}
+                      {hiddenArchivedSelectedCount > 0
+                        ? ` · ${t("written.sec.cardGroups.hiddenSelected", "已绑定 {n}", { n: hiddenArchivedSelectedCount })}`
+                        : ""}
+                    </span>
+                    <span className="written-sec-bind-archived-chevron" data-open={showArchivedGroups ? "true" : "false"} aria-hidden="true">▾</span>
+                  </button>
+                  {!showArchivedGroups && hiddenArchivedSelectedCount > 0 && (
+                    <span className="written-sec-bind-archived-note">
+                      {t("written.sec.cardGroups.archivedDraftKept", "草稿绑定已保留，展开或搜索可查看")}
+                    </span>
+                  )}
+                </div>
+              )}
               {reassigningGroups.length > 0 && (
                 <Notice
                   tone="warn"

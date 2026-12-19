@@ -47,6 +47,7 @@ import { SecretaryApprovals } from "./SecretaryApprovals.js";
 import { SecretaryChatList } from "./SecretaryChatList.js";
 import { SecretaryManagedGroupsBar } from "./SecretaryManagedGroupsBar.js";
 import { partitionManagedGroups } from "./secretary-managed-groups.js";
+import { buildGroupInactiveReasons } from "./secretary-archived-filter.js";
 import { createChatRefreshRunner } from "./chat-refresh.js";
 import {
   resolveBindingQuotaScope,
@@ -85,7 +86,7 @@ import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { isLoginRequiredError, isSecretaryNotFoundError } from "./written-errors.js";
 import {
   Icon, isErrorSessionState, labelForSecretaryState, resolveSecretaryAvatar, resolveSecretaryIdentity, resolveTuiCapabilities, secretaryDisplayName, secretaryListKey, shortNativeId, toneForSecretaryState,
-  type ChatAttachmentItem, type GroupSummary, type HarnessNativeCommand, type HarnessSessionMetrics, type PrivateCommandMode, type PrivateCommandResult,
+  type ChatAttachmentItem, type GroupSummary, type HarnessNativeCommand, type HarnessSessionMetrics, type ListPrefs, type PrivateCommandMode, type PrivateCommandResult,
   type SecretaryApproval, type SecretaryApprovalMode, type SecretaryChatPageResponse, type SecretaryHandoffRequest,
   type SecretaryMessage, type SecretaryRotateResponse, type SecretaryStateResponse, type StandardIdentityItem,
   type TaskOverviewGroup, type TaskOverviewResponse,
@@ -106,6 +107,8 @@ function nextFrame(): Promise<void> {
 export interface SecretaryViewProps {
   secretaryId: string;
   groups: GroupSummary[];
+  /** Sidebar list preferences (pinned / archived) used by the global archive check. */
+  listPrefs?: Pick<ListPrefs, "pinned" | "archived"> | null;
   identities: StandardIdentityItem[];
   forwardTargets?: ForwardTargets;
   refreshSignal: number;
@@ -122,7 +125,7 @@ export interface SecretaryViewProps {
 }
 
 export function SecretaryView({
-  secretaryId, groups, identities, forwardTargets, refreshSignal, visible = true,
+  secretaryId, groups, listPrefs, identities, forwardTargets, refreshSignal, visible = true,
   handoffRequest, onHandoffHandled,
   onBack, onRefreshList, onOpenWorkspace, onOpenSecretaryConfig, onStatus, onAtBottomChange, onSessionDeleted,
 }: SecretaryViewProps) {
@@ -606,6 +609,11 @@ export function SecretaryView({
     [bridge, secretaryId, refreshRunner, runRefreshPass],
   );
 
+  const inactiveGroupReasons = useMemo(
+    () => buildGroupInactiveReasons(groups, listPrefs),
+    [groups, listPrefs],
+  );
+
   const managedGroups = useMemo(
     () =>
       partitionManagedGroups(
@@ -613,8 +621,9 @@ export function SecretaryView({
         secretaryId,
         state?.managedGroupIds,
         state?.coManagedGroupIds,
+        listPrefs,
       ),
-    [groups, secretaryId, state?.managedGroupIds, state?.coManagedGroupIds],
+    [groups, secretaryId, state?.managedGroupIds, state?.coManagedGroupIds, listPrefs],
   );
 
   const isCurrentSecretaryLoaded = Boolean(state) && loadedSecretaryId === secretaryId;
@@ -1823,6 +1832,7 @@ export function SecretaryView({
                 focusQuoteId={focusQuoteId}
                 forwardTargets={forwardTargets}
                 managedOverview={managedTaskOverview}
+                inactiveGroupReasons={inactiveGroupReasons}
                 onRefreshOverview={() => void loadTaskOverview()}
                 onScroll={handleChatScroll}
                 restoringAnchor={restoringAnchor}

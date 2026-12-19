@@ -1,14 +1,19 @@
+import { groupListKey, isGroupArchived, type ListPrefs } from "./types.js";
+
 export const SECRETARY_GROUPS_COLLAPSED_KEY = "written.sec-groups-collapsed";
 
-export type ManagedGroupLifecycle = "active" | "paused" | "completed";
+export type ManagedGroupLifecycle = "active" | "paused" | "completed" | "archived";
 
 export interface ManagedGroupLike {
   workspaceId: string;
   name: string;
   lifecycle?: string;
+  workspaceArchived?: boolean;
   secretaryId?: string;
   coSecretaryIds?: readonly string[];
 }
+
+export type ManagedGroupListPrefs = Pick<ListPrefs, "pinned" | "archived"> | null | undefined;
 
 export interface ManagedGroupEntry<T extends ManagedGroupLike = ManagedGroupLike> {
   group: T;
@@ -83,15 +88,43 @@ function hasCoSecretary(group: ManagedGroupLike, secretaryId: string): boolean {
 }
 
 /**
+ * Classifies a managed group into the active bucket or one of the inactive buckets.
+ * Aligns with the global `isGroupArchived` check (workspaceArchived / listPrefs.archived /
+ * completed) and also treats `lifecycle === "paused"` as inactive.
+ */
+export function classifyManagedGroup(
+  group: Pick<ManagedGroupLike, "workspaceId" | "lifecycle" | "workspaceArchived">,
+  listPrefs?: ManagedGroupListPrefs,
+): ManagedGroupLifecycle {
+  const raw = normalizeLifecycle(group.lifecycle);
+  const normalized: { workspaceId: string; lifecycle: "active" | "paused" | "completed"; workspaceArchived?: boolean } = {
+    workspaceId: group.workspaceId,
+    lifecycle: raw === "archived" ? "completed" : raw,
+    workspaceArchived: group.workspaceArchived,
+  };
+  if (isGroupArchived(normalized, listPrefs)) {
+    const key = groupListKey(group.workspaceId);
+    const pinned = Boolean(listPrefs?.pinned?.includes(key));
+    const sideArchived = !pinned && Boolean(listPrefs?.archived?.includes(key));
+    if (group.workspaceArchived === true || sideArchived) return "archived";
+    if (raw === "paused") return "paused";
+    return "completed";
+  }
+  if (raw === "paused") return "paused";
+  return "active";
+}
+
+/**
  * Deduplicates primary and co-secretary managed groups by workspaceId,
- * orders active groups first (primary before co), then archived groups
- * (paused before completed, primary before co within each tier).
+ * orders active groups first (primary before co), then inactive groups
+ * (paused before completed, then explicitly archived, primary before co within each tier).
  */
 export function partitionManagedGroups<T extends ManagedGroupLike>(
   groups: readonly T[],
   secretaryId: string,
   managedGroupIds?: readonly string[],
   coManagedGroupIds?: readonly string[],
+  listPrefs?: ManagedGroupListPrefs,
 ): PartitionedManagedGroups<T> {
   const primary = new Set(managedGroupIds ?? []);
   const co = new Set(
@@ -108,6 +141,8 @@ export function partitionManagedGroups<T extends ManagedGroupLike>(
   const pausedCo: ManagedGroupEntry<T>[] = [];
   const completedPrimary: ManagedGroupEntry<T>[] = [];
   const completedCo: ManagedGroupEntry<T>[] = [];
+  const archivedPrimary: ManagedGroupEntry<T>[] = [];
+  const archivedCo: ManagedGroupEntry<T>[] = [];
 
   for (const g of groups) {
     if (!g.workspaceId || seen.has(g.workspaceId)) continue;
@@ -117,20 +152,26 @@ export function partitionManagedGroups<T extends ManagedGroupLike>(
     if (!role) continue;
 
     seen.add(g.workspaceId);
-    const lifecycle = normalizeLifecycle(g.lifecycle);
+    const lifecycle = classifyManagedGroup(g, listPrefs);
     const entry: ManagedGroupEntry<T> = { group: g, role, lifecycle };
 
     if (lifecycle === "active") {
       (role === "primary" ? activePrimary : activeCo).push(entry);
     } else if (lifecycle === "paused") {
       (role === "primary" ? pausedPrimary : pausedCo).push(entry);
+    } else if (lifecycle === "archived") {
+      (role === "primary" ? archivedPrimary : archivedCo).push(entry);
     } else {
       (role === "primary" ? completedPrimary : completedCo).push(entry);
     }
   }
 
   const active = [...activePrimary, ...activeCo];
-  const archived = [...pausedPrimary, ...pausedCo, ...completedPrimary, ...completedCo];
+  const archived = [
+    ...pausedPrimary, ...pausedCo,
+    ...completedPrimary, ...completedCo,
+    ...archivedPrimary, ...archivedCo,
+  ];
   const all = [...active, ...archived];
   const allManagedGroupIds = new Set<string>([...primary, ...co]);
 

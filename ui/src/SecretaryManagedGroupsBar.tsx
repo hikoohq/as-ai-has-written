@@ -86,9 +86,11 @@ export function SecretaryManagedGroupsBar({
     const statusLabel =
       lifecycle === "paused"
         ? t("written.sec.groups.statusPaused", "暂停")
-        : lifecycle === "completed"
-          ? t("written.sec.groups.statusCompleted", "完成")
-          : "";
+        : lifecycle === "archived"
+          ? t("written.sec.groups.statusArchived", "已归档")
+          : lifecycle === "completed"
+            ? t("written.sec.groups.statusCompleted", "完成")
+            : "";
     const chipTitle = statusLabel
       ? t("written.sec.groups.chipTitleWithStatus", "{name}（{role} · {status}）", {
           name: g.name,
@@ -178,10 +180,10 @@ export function SecretaryManagedGroupsBar({
               >
                 <span>
                   {showArchived
-                    ? t("written.sec.groups.archivedHide", "已暂停/已完成（{count}）· 收起", {
+                    ? t("written.sec.groups.archivedHide", "已暂停/已完成/已归档（{count}）· 收起", {
                         count: partitioned.archivedCount,
                       })
-                    : t("written.sec.groups.archivedShow", "已暂停/已完成（{count}）· 显示", {
+                    : t("written.sec.groups.archivedShow", "已暂停/已完成/已归档（{count}）· 显示", {
                         count: partitioned.archivedCount,
                       })}
                 </span>

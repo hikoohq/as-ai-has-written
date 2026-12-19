@@ -734,6 +734,7 @@ export function ChatWorkbenchPage({
               key={selectedSecretary.id}
               secretaryId={selectedSecretary.id}
               groups={catalog.groups}
+              listPrefs={catalog.listPrefs}
               identities={standardIdentities}
               forwardTargets={forwardTargets}
               refreshSignal={secretarySignal}

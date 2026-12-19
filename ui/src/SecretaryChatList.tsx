@@ -88,6 +88,8 @@ export interface SecretaryChatListProps {
   focusQuoteId?: string | null;
   forwardTargets?: ForwardTargets;
   managedOverview: readonly TaskOverviewGroup[];
+  /** workspaceId → inactive reason (archived / paused) computed from groups + listPrefs. */
+  inactiveGroupReasons?: ReadonlyMap<string, import("./secretary-archived-filter.js").GroupInactiveReason>;
   onRefreshOverview: () => void;
   onScroll: () => void;
   restoringAnchor?: boolean;
@@ -776,6 +778,7 @@ export function SecretaryChatList({
   focusQuoteId = null,
   forwardTargets,
   managedOverview,
+  inactiveGroupReasons,
   onRefreshOverview,
   onScroll,
   restoringAnchor = false,
@@ -1059,6 +1062,7 @@ export function SecretaryChatList({
         quotes={quotes}
         focusQuoteId={focusQuoteId}
         managedOverview={managedOverview}
+        inactiveGroupReasons={inactiveGroupReasons}
         onRefreshOverview={onRefreshOverview}
         onOpenWorkspace={onOpenWorkspace}
         onDraftChange={onDraftChange}

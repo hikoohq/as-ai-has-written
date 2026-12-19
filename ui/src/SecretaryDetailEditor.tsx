@@ -95,6 +95,7 @@ import {
   type ExecutionPermissionMode,
   type GroupFallbackMode,
   type GroupSummary,
+  type ListPrefs,
   type MainSectionNavPayload,
   type SecretaryApprovalMode,
   type SecretaryPermissions,
@@ -315,6 +316,8 @@ export function mergeSecretaryServerRefresh(
 export interface SecretaryDetailEditorProps {
   secretaryId: string;
   groups: GroupSummary[];
+  /** Sidebar list prefs (pinned / archived) used by the global `isGroupArchived` check. */
+  listPrefs?: Pick<ListPrefs, "pinned" | "archived"> | null;
   /** False while the group catalog is still loading its first snapshot. */
   catalogLoaded?: boolean;
   secretaries: SecretarySummary[];
@@ -404,6 +407,7 @@ export function useSecretaryDetailLoader(params: {
 export function SecretaryDetailEditor({
   secretaryId,
   groups,
+  listPrefs,
   catalogLoaded = true,
   secretaries,
   identities,
@@ -1863,6 +1867,7 @@ export function SecretaryDetailEditor({
               groupsDirty={groupsDirty}
               savingAll={savingAll}
               groups={groups}
+              listPrefs={listPrefs}
               catalogLoaded={catalogLoaded}
               secretaries={secretaries}
               channelGroups={channelGroups}

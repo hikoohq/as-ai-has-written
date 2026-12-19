@@ -24,6 +24,11 @@ import {
   type ProgressStepStatus,
   type TaskOverviewGroup,
 } from "./types.js";
+import {
+  resolveMentionPickerData,
+  resolveStatusOverview,
+  type GroupInactiveReason,
+} from "./secretary-archived-filter.js";
 
 const GROUP_STATUS_META: Record<ProgressStatus, { label: string; tone: StatusTone }> = {
   in_progress: { label: "进行中", tone: "working" },
@@ -40,6 +45,36 @@ const STEP_STATUS_SHORT: Record<ProgressStepStatus, string> = {
   blocked: "阻塞",
 };
 
+function statusMetaLabel(status: ProgressStatus): string {
+  switch (status) {
+    case "in_progress": return t("written.sec.status.progressInProgress", "进行中");
+    case "waiting": return t("written.sec.status.progressWaiting", "等待中");
+    case "blocked": return t("written.sec.status.progressBlocked", "阻塞");
+    case "paused": return t("written.sec.status.progressPaused", "已暂停");
+    default: return t("written.sec.status.progressCompleted", "已完成");
+  }
+}
+
+function stepStatusLabel(status: ProgressStepStatus): string {
+  switch (status) {
+    case "done": return t("written.sec.status.stepDone", "已完成");
+    case "in_progress": return t("written.sec.status.stepInProgress", "进行中");
+    case "queued": return t("written.sec.status.stepQueued", "排队中");
+    default: return t("written.sec.status.stepBlocked", "阻塞");
+  }
+}
+
+function ownerDisplayName(group: TaskOverviewGroup, owner?: string): string {
+  if (!owner) return "";
+  return group.members?.find((m) => m.id === owner)?.name ?? owner;
+}
+
+function archivedReasonLabel(reason: GroupInactiveReason | null): string {
+  return reason === "paused"
+    ? t("written.sec.groups.statusPaused", "暂停")
+    : t("written.archived.badge", "已归档");
+}
+
 export interface SecretaryComposerProps {
   secretaryId: string;
   identityScopeKey?: string;
@@ -51,6 +86,8 @@ export interface SecretaryComposerProps {
   quotes?: readonly DraftQuoteItem[];
   focusQuoteId?: string | null;
   managedOverview: readonly TaskOverviewGroup[];
+  /** workspaceId → inactive reason for groups archived / paused / completed (from groups + listPrefs). */
+  inactiveGroupReasons?: ReadonlyMap<string, GroupInactiveReason>;
   onRefreshOverview: () => void;
   onOpenWorkspace: (workspaceId: string) => void;
   onDraftChange: (value: string) => void;
@@ -79,6 +116,7 @@ export function SecretaryComposer({
   quotes = [],
   focusQuoteId = null,
   managedOverview,
+  inactiveGroupReasons,
   onRefreshOverview,
   onOpenWorkspace,
   onDraftChange,
@@ -150,7 +188,11 @@ export function SecretaryComposer({
       setStatusQuery(query);
       onRefreshOverview();
       onDraftChange("");
-      onStatus(query ? `已速览「${query}」相关所管项目组进展。` : "已本地展开所管项目组进展速览。");
+      onStatus(
+        query
+          ? t("written.sec.status.noticeFiltered", "已速览「{query}」相关所管项目组进展。", { query })
+          : t("written.sec.status.noticeAll", "已本地展开所管项目组进展速览。"),
+      );
     },
     onExecuteCommand: async (rawText, mode) => {
       if (!canSend || sending) return;
@@ -201,49 +243,13 @@ export function SecretaryComposer({
     };
   }, [refOpen]);
 
-  const q = refQuery.trim().toLowerCase();
-
-  const filteredProjects = useMemo(() => {
-    if (!q) return managedOverview;
-    return managedOverview.filter(
-      (g) => g.groupName.toLowerCase().includes(q) || g.workspaceId.toLowerCase().includes(q),
-    );
-  }, [managedOverview, q]);
-
-  const filteredTasks = useMemo(() => {
-    const rows: { group: TaskOverviewGroup; step: TaskOverviewGroup["steps"][number] }[] = [];
-    for (const group of managedOverview) {
-      for (const step of group.steps) {
-        if (
-          !q
-          || group.groupName.toLowerCase().includes(q)
-          || step.id.toLowerCase().includes(q)
-          || step.title.toLowerCase().includes(q)
-          || (step.owner && step.owner.toLowerCase().includes(q))
-        ) {
-          rows.push({ group, step });
-        }
-      }
-    }
-    return rows;
-  }, [managedOverview, q]);
-
-  const filteredMembers = useMemo(() => {
-    const rows: { workspaceId: string; groupName: string; id: string; name: string }[] = [];
-    for (const group of managedOverview) {
-      for (const member of group.members ?? []) {
-        if (
-          !q
-          || group.groupName.toLowerCase().includes(q)
-          || member.id.toLowerCase().includes(q)
-          || member.name.toLowerCase().includes(q)
-        ) {
-          rows.push({ workspaceId: group.workspaceId, groupName: group.groupName, id: member.id, name: member.name });
-        }
-      }
-    }
-    return rows;
-  }, [managedOverview, q]);
+  const mentionData = useMemo(
+    () => resolveMentionPickerData(managedOverview, refQuery, inactiveGroupReasons),
+    [managedOverview, refQuery, inactiveGroupReasons],
+  );
+  const filteredProjects = mentionData.projects;
+  const filteredTasks = mentionData.tasks;
+  const filteredMembers = mentionData.members;
 
   const insertReference = (refText: string) => {
     const el = textareaRef.current;
@@ -273,58 +279,62 @@ export function SecretaryComposer({
     await sendPlainWithAttachments();
   };
 
-  const statusGroups = useMemo(() => {
-    if (statusQuery === null) return [];
-    const filter = statusQuery.trim().toLowerCase();
-    if (!filter) return managedOverview;
-    const [, groupName, stepId] = /^「([^」]+)」(?:#([^（(]+)(?:[（(].*)?)?$/.exec(statusQuery) ?? [];
-    return managedOverview
-      .map((g) => {
-        if (groupName) {
-          if (g.groupName !== groupName) return null;
-          const steps = stepId ? g.steps.filter((s) => s.id === stepId.trim()) : g.steps;
-          return !stepId || steps.length ? { ...g, steps } : null;
-        }
-        const groupMatches = g.groupName.toLowerCase().includes(filter) || g.workspaceId.toLowerCase().includes(filter);
-        const steps = groupMatches
-          ? g.steps
-          : g.steps.filter(
-              (s) =>
-                s.id.toLowerCase().includes(filter)
-                || s.title.toLowerCase().includes(filter)
-                || (s.owner && s.owner.toLowerCase().includes(filter)),
-            );
-        return groupMatches || steps.length > 0 ? { ...g, steps } : null;
-      })
-      .filter((g): g is TaskOverviewGroup => Boolean(g));
-  }, [statusQuery, managedOverview]);
+  const statusData = useMemo(
+    () => (statusQuery === null
+      ? null
+      : resolveStatusOverview(managedOverview, statusQuery, inactiveGroupReasons)),
+    [statusQuery, managedOverview, inactiveGroupReasons],
+  );
+  const statusGroups = statusData?.groups ?? [];
 
   const isSlashDraft = slash.isSlashDraft;
 
   return (
     <>
-      {statusQuery !== null && (
-        <div className="written-sec-status-card" role="region" aria-label="所管项目组进展速览">
+      {statusData !== null && (
+        <div
+          className="written-sec-status-card"
+          role="region"
+          aria-label={t("written.sec.status.cardAria", "所管项目组进展速览")}
+        >
           <div className="written-sec-status-head">
             <span className="written-sec-status-title">
-              所管项目组进展速览{statusQuery ? ` · 筛选「${statusQuery}」` : ""}（纯本地查看，未发消息）
+              {statusData.searching
+                ? t("written.sec.status.titleFiltered", "所管项目组进展速览 · 筛选「{query}」", { query: statusQuery ?? "" })
+                : t("written.sec.status.title", "所管项目组进展速览")}
+              {t("written.sec.status.localOnly", "（纯本地查看，未发消息）")}
             </span>
-            <Button size="small" variant="quiet" onClick={() => setStatusQuery(null)}>关闭</Button>
+            <Button size="small" variant="quiet" onClick={() => setStatusQuery(null)}>
+              {t("written.sec.status.close", "关闭")}
+            </Button>
           </div>
           {statusGroups.length === 0 ? (
             <p className="written-sec-status-empty">
-              {managedOverview.length === 0 ? "该秘书暂未绑定任何项目组。" : "没有匹配的项目组或任务。"}
+              {statusData.emptyReason === "no-bindings"
+                ? t("written.sec.status.emptyNoBindings", "该秘书暂未绑定任何项目组。")
+                : statusData.emptyReason === "no-active"
+                  ? t("written.sec.status.emptyNoActive", "当前无活跃项目，输入关键词可搜索已归档项目。")
+                  : t("written.sec.status.emptyNoMatch", "没有匹配的项目组或任务。")}
             </p>
           ) : (
             <div className="written-sec-status-list">
-              {statusGroups.map((group) => {
+              {statusGroups.map(({ group, inactive, reason }) => {
                 const meta = group.status ? GROUP_STATUS_META[group.status] : null;
                 return (
-                  <div key={group.workspaceId} className="written-sec-status-group">
+                  <div
+                    key={group.workspaceId}
+                    className={`written-sec-status-group${inactive ? " is-archived" : ""}`}
+                    data-group-inactive={inactive ? "true" : "false"}
+                  >
                     <div className="written-sec-status-group-head">
                       <span className="written-sec-status-group-name">{group.groupName}</span>
-                      {meta ? <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge> : <span className="written-sec-status-none">无进展记录</span>}
-                      <Button size="small" variant="quiet" onClick={() => onOpenWorkspace(group.workspaceId)}>前往</Button>
+                      {inactive && (
+                        <span className="written-archived-badge">
+                          {archivedReasonLabel(reason)}
+                        </span>
+                      )}
+                      {meta ? <StatusBadge tone={meta.tone}>{statusMetaLabel(group.status!)}</StatusBadge> : <span className="written-sec-status-none">{t("written.sec.status.noProgress", "无进展记录")}</span>}
+                      <Button size="small" variant="quiet" onClick={() => onOpenWorkspace(group.workspaceId)}>{t("written.sec.status.open", "前往")}</Button>
                     </div>
                     {group.steps.length > 0 && (
                       <ul className="written-sec-status-steps">
@@ -333,8 +343,8 @@ export function SecretaryComposer({
                             <span className="written-progress-step-id">#{step.id}</span>
                             <span>{step.title}</span>
                             <span className="written-mention-option-meta">
-                              {STEP_STATUS_SHORT[step.status]}
-                              {step.owner ? ` · ${step.owner}` : ""}
+                              {stepStatusLabel(step.status)}
+                              {step.owner ? ` · ${ownerDisplayName(group, step.owner)}` : ""}
                             </span>
                           </li>
                         ))}
@@ -377,24 +387,31 @@ export function SecretaryComposer({
                   <div className="written-mention-popover" role="dialog" aria-label="引用所管项目、任务或成员">
                     <input
                       ref={searchRef}
-                      className="sp-input"
+                      className="sp-input written-mention-search"
+                      type="search"
                       value={refQuery}
-                      placeholder="筛选所管项目、任务或成员…"
+                      placeholder={t("written.sec.mention.searchPh", "搜索所管项目、任务或成员（含已归档）…")}
+                      aria-label={t("written.sec.mention.searchPh", "搜索所管项目、任务或成员（含已归档）…")}
                       onChange={(e) => setRefQuery(e.target.value)}
                     />
                     <div className="written-mention-list">
                       {filteredProjects.length > 0 && (
                         <>
-                          <div className="written-mention-section">所管项目</div>
-                          {filteredProjects.map((g) => (
+                          <div className="written-mention-section">{t("written.sec.mention.activeSection", "所管项目")}</div>
+                          {filteredProjects.map(({ group: g, inactive, reason }) => (
                             <button
                               key={`sec-p:${g.workspaceId}`}
                               type="button"
-                              className="written-mention-option"
+                              className={`written-mention-option${inactive ? " is-archived" : ""}`}
+                              data-mention-archived={inactive ? "true" : "false"}
                               onClick={() => insertReference(`「${g.groupName}」`)}
                             >
                               <span className="written-mention-ref-title">{g.groupName}</span>
-                              <span className="written-mention-option-meta">{g.workspaceId}</span>
+                              {inactive ? (
+                                <span className="written-archived-badge">{archivedReasonLabel(reason)}</span>
+                              ) : (
+                                <span className="written-mention-option-tag">{t("written.sec.mention.activeTag", "活跃")}</span>
+                              )}
                             </button>
                           ))}
                         </>
@@ -402,19 +419,23 @@ export function SecretaryComposer({
 
                       {filteredTasks.length > 0 && (
                         <>
-                          <div className="written-mention-section">所管任务</div>
-                          {filteredTasks.map(({ group, step }) => (
+                          <div className="written-mention-section">{t("written.sec.mention.tasksSection", "所管任务")}</div>
+                          {filteredTasks.map(({ group, step, inactive, reason }) => (
                             <button
                               key={`sec-t:${group.workspaceId}:${step.id}`}
                               type="button"
-                              className="written-mention-option"
+                              className={`written-mention-option${inactive ? " is-archived" : ""}`}
+                              data-mention-archived={inactive ? "true" : "false"}
                               onClick={() => insertReference(`「${group.groupName}」#${step.id}（${step.title}）`)}
                             >
                               <span className="written-mention-ref-badge">#{step.id}</span>
                               <span className="written-mention-ref-title">{step.title}</span>
                               <span className="written-mention-option-meta">
-                                {group.groupName} · {STEP_STATUS_SHORT[step.status]}
+                                {group.groupName} · {stepStatusLabel(step.status)}
                               </span>
+                              {inactive && (
+                                <span className="written-archived-badge">{archivedReasonLabel(reason)}</span>
+                              )}
                             </button>
                           ))}
                         </>
@@ -422,23 +443,31 @@ export function SecretaryComposer({
 
                       {filteredMembers.length > 0 && (
                         <>
-                          <div className="written-mention-section">所管成员</div>
+                          <div className="written-mention-section">{t("written.sec.mention.membersSection", "所管成员")}</div>
                           {filteredMembers.map((m) => (
                             <button
                               key={`sec-m:${m.workspaceId}:${m.id}`}
                               type="button"
-                              className="written-mention-option"
+                              className={`written-mention-option${m.inactive ? " is-archived" : ""}`}
+                              data-mention-archived={m.inactive ? "true" : "false"}
                               onClick={() => insertReference(`@${m.name}（${m.groupName}）`)}
                             >
                               <span className="written-mention-ref-title">{m.name}</span>
-                              <span className="written-mention-option-meta">{m.groupName} · {m.id}</span>
+                              <span className="written-mention-option-meta">{m.groupName}</span>
+                              {m.inactive && (
+                                <span className="written-archived-badge">{archivedReasonLabel(m.reason)}</span>
+                              )}
                             </button>
                           ))}
                         </>
                       )}
 
-                      {filteredProjects.length === 0 && filteredTasks.length === 0 && filteredMembers.length === 0 && (
-                        <div className="written-mention-empty">无匹配项</div>
+                      {!mentionData.hasResults && (
+                        <div className="written-mention-empty" role="status">
+                          {mentionData.showAllArchivedHint
+                            ? t("written.sec.mention.emptyAllArchived", "当前无活跃项目，输入关键词可搜索已归档项目")
+                            : t("written.sec.mention.emptyNoMatch", "无匹配项")}
+                        </div>
                       )}
                     </div>
                   </div>

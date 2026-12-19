@@ -133,6 +133,49 @@ describe("partitionManagedGroups (#4)", () => {
     assert.equal(result.archivedCount, 0);
     assert.deepEqual(result.all, []);
   });
+
+  it("moves workspaceArchived and sidebar-archived groups into the inactive bucket (#AH)", () => {
+    const groupsWithArchived: ManagedGroupLike[] = [
+      { workspaceId: "ws-active", name: "活跃组", lifecycle: "active", secretaryId: "sec-chief" },
+      { workspaceId: "ws-ws-archived", name: "工作区归档组", lifecycle: "active", workspaceArchived: true, secretaryId: "sec-chief" },
+      { workspaceId: "ws-side-archived", name: "侧栏归档组", lifecycle: "active", secretaryId: "sec-chief" },
+      { workspaceId: "ws-pinned", name: "置顶覆盖侧栏归档", lifecycle: "active", secretaryId: "sec-chief" },
+      { workspaceId: "ws-co-side", name: "协管侧栏归档", lifecycle: "active", secretaryId: "sec-other", coSecretaryIds: ["sec-chief"] },
+    ];
+    const listPrefs = {
+      pinned: ["group:ws-pinned"],
+      archived: ["group:ws-side-archived", "group:ws-pinned", "group:ws-co-side"],
+    };
+    const result = partitionManagedGroups(
+      groupsWithArchived,
+      "sec-chief",
+      ["ws-active", "ws-ws-archived", "ws-side-archived", "ws-pinned"],
+      ["ws-co-side"],
+      listPrefs,
+    );
+    assert.equal(result.activeCount, 2);
+    assert.equal(result.archivedCount, 3);
+    assert.deepEqual(result.active.map((e) => [e.group.workspaceId, e.lifecycle]), [
+      ["ws-active", "active"],
+      ["ws-pinned", "active"],
+    ]);
+    assert.deepEqual(result.archived.map((e) => [e.group.workspaceId, e.lifecycle]), [
+      ["ws-ws-archived", "archived"],
+      ["ws-side-archived", "archived"],
+      ["ws-co-side", "archived"],
+    ]);
+    assert.equal(result.totalCount, 5);
+  });
+
+  it("respects workspaceArchived=false overriding legacy completed lifecycle when unpinned", () => {
+    const groupsOverride: ManagedGroupLike[] = [
+      { workspaceId: "ws-restored", name: "已恢复组", lifecycle: "completed", workspaceArchived: false, secretaryId: "sec-chief" },
+      { workspaceId: "ws-completed", name: "已完成组", lifecycle: "completed", secretaryId: "sec-chief" },
+    ];
+    const result = partitionManagedGroups(groupsOverride, "sec-chief", ["ws-restored", "ws-completed"]);
+    assert.deepEqual(result.active.map((e) => [e.group.workspaceId, e.lifecycle]), [["ws-restored", "active"]]);
+    assert.deepEqual(result.archived.map((e) => [e.group.workspaceId, e.lifecycle]), [["ws-completed", "completed"]]);
+  });
 });
 
 describe("resolveArchivedVisibility (#4)", () => {

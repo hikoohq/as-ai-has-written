@@ -1133,6 +1133,7 @@ export function SecretaryPage({
               key={`${effectiveSelectedSecId}:${detailReloadTick}`}
               secretaryId={effectiveSelectedSecId}
               groups={catalog.groups}
+              listPrefs={catalog.listPrefs}
               catalogLoaded={loaded}
               secretaries={secretaries}
               identities={standardIdentities}

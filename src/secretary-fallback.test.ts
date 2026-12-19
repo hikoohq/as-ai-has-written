@@ -75,7 +75,7 @@ async function fixture(t: TestContext, modelFamilies = false) {
     snapshots.set(quotaScopeKey({ scope, id: scopeId, bucket }), snapshot);
     for (const listener of listeners) listener({ scope, scopeId, bucket, snapshot });
   }
-  return { home, rpc, reload, quota, target, opened, closed, archived, sent, ungranted,
+  return { home, rpc, reload, quota, target, opened, closed, archived, sent, ungranted, host,
     recoveryPath: join(home, 'secretary', 'items', 'writer', 'recovery.json'),
     installIdentity: (id: string) => writeResource(home, 'identity', id, { harness: 'backup-cli' }),
     create: (settings: Document = {}) => rpc('secretary.create', { id: 'writer', identity: 'primary', enabled: true, fallbackIdentities: ['backup'], ...settings }),
@@ -88,6 +88,59 @@ async function fixture(t: TestContext, modelFamilies = false) {
     failBackup: (fail: boolean) => { failBackup = fail; },
   };
 }
+
+test('secretary runtime fallback retains the queued message identity and supports explicit restoration', async t => {
+  const f = await fixture(t);
+  await f.create({ fallback: { mode: 'auto' } });
+  const started = await f.rpc<View>('secretary.session.start', f.target);
+  const call = f.host.callCapability, failed = t.mock.fn();
+  const error = "API Error: 400 Model 'fixture' isn't included in subscribed plan";
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'harness.send' && params && params.sessionId === started.config.sessionId) {
+      failed(params.messageId, params.text);
+      return { accepted: true, complete: false, error };
+    }
+    return call(...args);
+  });
+  const original = await f.rpc<{ messageId: string }>('secretary.chat.send', { ...f.target, text: 'Finish the same request' });
+  await until(async () => (await f.state()).chat.some(row => row.replyToMessageId === original.messageId && row.text === 'Completed reply'));
+  assert.deepEqual(failed.mock.calls.map(row => row.arguments), [[original.messageId, 'Finish the same request']]);
+  assert.equal(f.sent.filter(row => row.messageId === original.messageId).length, 1);
+  assert.equal((await f.state()).config.fallbackRun?.originRuntimeFault?.kind, 'model_unsupported');
+  f.quota('primary', 'ok');
+  assert.equal((await f.state()).fallbackStatus?.originAutoRestoreReady, false);
+  await f.rpc('secretary.fallback.restore', f.target);
+  assert.equal((await f.state()).config.identity, 'primary');
+  assert.equal((await f.state()).config.fallbackRun, undefined);
+});
+
+test('manual secretary fallback validates the requested backup and holds it with healthy quota', async t => {
+  const f = await fixture(t);
+  await f.create({ fallback: { mode: 'auto' } });
+  await assert.rejects(f.rpc('secretary.fallback.apply', { ...f.target, identityId: 'missing' }),
+    { details: { code: 'FALLBACK_RECOMMENDATION_CHANGED', secretaryId: 'writer' } });
+  await f.rpc('secretary.fallback.apply', { ...f.target, identityId: 'backup' });
+  assert.equal((await f.state()).config.identity, 'backup');
+  assert.equal((await f.state()).config.fallbackRun?.manualOverride, true);
+  assert.equal((await f.state()).fallbackStatus?.originAutoRestoreReady, false);
+});
+
+test('secretary pauses an exhausted runtime chain and finalizes the failed message', async t => {
+  const f = await fixture(t);
+  await f.create({ fallback: { mode: 'auto' } });
+  await f.rpc('secretary.session.start', f.target);
+  f.ungranted.add('backup-cli');
+  const call = f.host.callCapability;
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) =>
+    args[1] === 'harness.send' ? { accepted: true, complete: false, error: 'HTTP status 403' } : call(...args));
+  await f.rpc('secretary.chat.send', { ...f.target, text: 'Request with no usable fallback' });
+  await until(async () => (await f.state()).chat.some(row => row.kind === 'turn-failed' && row.text.includes('403')));
+  const state = await f.state();
+  assert.equal(state.config.fallbackRun?.stopped, true);
+  assert.equal(state.config.fallbackRun?.originRuntimeFault?.kind, 'auth_failed');
+  assert.ok(state.chat.some(row => row.text.includes('暂无可用备选身份，已暂停运行')));
+});
 
 test('the secretary automatically switches model families on one harness and pauses for the exhausted backup family', async t => {
   const f = await fixture(t, true);

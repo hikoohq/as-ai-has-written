@@ -29,6 +29,7 @@ import { hasGroupSecretary, id, text as requiredText, type Project } from './sto
 import type { Tasks } from './tasks.js';
 import type { GroupTemplates } from './templates.js';
 import type { RestartIntentHandle } from './secretary-turns.js';
+import type { ScheduledTasksService } from './scheduled-tasks.js';
 
 export interface SecretaryToolsDeps {
   readonly chat: Chat;
@@ -36,6 +37,7 @@ export interface SecretaryToolsDeps {
   readonly templates: GroupTemplates;
   readonly tasks: Tasks;
   readonly item: SecretaryItemStore;
+  readonly scheduledTasks?: ScheduledTasksService;
   readonly historianMode?: HistorianFeatureMode;
   readonly requireToolSession: (recordId: string) => Promise<SecretaryProfile>;
   readonly isDisposed: () => boolean;
@@ -537,6 +539,18 @@ export async function runSecretaryTool(deps: SecretaryToolsDeps, toolName: unkno
   const tool = parseSecretaryTool(toolName, args);
   const { name, input } = tool;
   if (name === 'ask_user') return deps.askQuestion(recordId, input);
+  if (name === 'schedule_task' || name === 'list_scheduled_tasks' || name === 'cancel_scheduled_task') {
+    const schedules = deps.scheduledTasks;
+    if (!schedules) throw failedPrecondition('定时任务服务暂不可用。');
+    return deps.chat.store.queue.run(async () => {
+      await deps.requireToolSession(recordId);
+      const host = { kind: 'secretary', secretaryId: deps.item.id } as const;
+      const actor = { actorId: deps.item.id };
+      if (name === 'schedule_task') return schedules.schedule(host, input, actor);
+      if (name === 'list_scheduled_tasks') return schedules.list(host, input.includeInactive);
+      return schedules.cancel(host, input.taskId, actor);
+    });
+  }
   if (name === 'send_attachment') {
     if (!deps.sendAttachment) throw failedPrecondition('Secretary attachment delivery is unavailable.');
     return deps.sendAttachment(recordId, input);
@@ -577,7 +591,7 @@ export async function runSecretaryTool(deps: SecretaryToolsDeps, toolName: unkno
 
 type GroupTool = Exclude<SecretaryToolCall, {
   name: 'ask_user' | 'send_attachment' | 'read_memory' | 'read_previous_context' | 'search_previous_context' | 'update_memory' |
-    'list_hikoo_actions' | 'invoke_hikoo_action' | 'prepare_restart';
+    'list_hikoo_actions' | 'invoke_hikoo_action' | 'prepare_restart' | 'schedule_task' | 'list_scheduled_tasks' | 'cancel_scheduled_task';
 }>;
 
 async function runGroupTool(deps: SecretaryToolsDeps, tool: GroupTool, recordId: string) {

@@ -1,6 +1,8 @@
-import { classifyQuotaState, failedPrecondition, projectQuotaForBuckets, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
-import { legacyPermissionIdentity, resolveIdentity, type Catalog, type Resource, type Selection } from '@hikoo-core/ai-scroll-spec';
-import { hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
+import { classifyQuotaState, failedPrecondition, projectQuotaForBuckets, type CoreIdentityRef, type HarnessTurnEvent, type HarnessTurnResult,
+  type IdentitiesListResult, type PluginHostBridge, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { configDigest, gatewayDestinationDigest, legacyPermissionIdentity, resolveIdentity, type Catalog, type Gateway, type Resource,
+  type Selection } from '@hikoo-core/ai-scroll-spec';
+import { hikooIdSchema, redactLogText, z } from '@hikoo-core/ai-tide-core';
 import { fallbackConfigSchema, type GroupFallbackConfig } from './contract.js';
 import { isBlockingExhaustion, quotaBucketLabel, quotaWarning, scopedQuota, type GatewayQuota } from './quota.js';
 import { memberRef, memberTools } from './rules.js';
@@ -50,11 +52,98 @@ export class AutoRestoreCooldown {
 }
 
 export const fallbackOriginSchema = z.union([z.strictObject({ identity: hikooIdSchema }), z.strictObject({ harness: hikooIdSchema })]);
+const runtimeFaultSchema = z.object({
+  kind: z.enum(['model_unsupported', 'auth_failed', 'rate_limited', 'consecutive_failures']),
+  summary: z.string().max(160),
+  identityFingerprint: z.string(),
+  at: z.string(),
+});
+export type RuntimeFallbackFault = z.output<typeof runtimeFaultSchema>;
+export type RuntimeFallbackErrorKind = RuntimeFallbackFault['kind'];
+export type RuntimeTurnObservation = { sessionId: string; messageId: string; failed: boolean; error?: string };
+export type RuntimeFallbackOutcome = 'switched' | 'stopped' | undefined;
+export const RUNTIME_FAILURE_THRESHOLD = 2;
+
+export function sanitizeRuntimeErrorSummary(raw: string): string {
+  const text = raw.replace(/\u001b\[[\d;]*[A-Za-z]/g, '').replace(/[\p{Cc}\s]+/gu, ' ').trim();
+  return redactLogText(text).replace(/\b(?:sk|rk|ghp|github_pat|xox[baprs])[-_][a-z0-9_-]{6,}/gi, '[REDACTED]')
+    .replace(/(?<![\w:/])(?:\/(?:Users|home|private|Volumes|tmp|var)\/)[^\s"']+/g, '[REDACTED]').slice(0, 160);
+}
+
+export function runtimeTurnInterrupted(error?: string) {
+  return !!error && /\b(?:turn interrupted|aborted|cancelled|canceled)\b/i.test(error);
+}
+
+export function classifyRuntimeTurnError(errorText?: string): {
+  kind: Exclude<RuntimeFallbackErrorKind, 'consecutive_failures'>; summary: string;
+} | undefined {
+  if (!errorText || runtimeTurnInterrupted(errorText)) return;
+  const summary = sanitizeRuntimeErrorSummary(errorText);
+  if (/\bmodel[_ -]not[_ -]found\b|\bmodel\b[^\r\n]{0,200}(?:isn['’]t included|not (?:included|found|supported|available)|does not exist|unsupported)|\bunsupported model\b/i.test(errorText))
+    return { kind: 'model_unsupported', summary };
+  if (/\b(?:401|403)\b|\b(?:unauthorized|forbidden|authentication[_ -](?:failed|error)|invalid[_ -]api[_ -]key|incorrect api key)\b/i.test(errorText))
+    return { kind: 'auth_failed', summary };
+  if (/\b429\b|\brate[_ -]limit(?:ed| exceeded|_error)?\b|\btoo many requests\b/i.test(errorText))
+    return { kind: 'rate_limited', summary };
+}
+
+export function runtimeResult(sessionId: string, messageId: string, result?: HarnessTurnResult): RuntimeTurnObservation | undefined {
+  if (result?.error) return result.complete === true ? undefined : { sessionId, messageId, failed: true, error: result.error };
+  if (result?.accepted && result.complete !== false) return { sessionId, messageId, failed: false };
+}
+
+export function runtimeTerminal(sessionId: string, event: Extract<HarnessTurnEvent, { type: 'turn-failed' | 'turn-completed' }>) {
+  return event.type === 'turn-failed' ? { sessionId, messageId: event.messageId, failed: true, error: event.error }
+    : runtimeResult(sessionId, event.result.messageId, event.result);
+}
+
+export class RuntimeFailures {
+  private readonly seats = new Map<string, { fingerprint: string; streak: number; seen: Set<string>; prompted?: string }>();
+
+  observe(key: string, turn: RuntimeTurnObservation, fingerprint?: string): RuntimeFallbackFault | undefined {
+    let state = this.seats.get(key);
+    if (fingerprint !== undefined && state?.fingerprint !== fingerprint) {
+      state = { fingerprint, streak: 0, seen: new Set() };
+      this.seats.set(key, state);
+    }
+    if (!state) return;
+    const id = turn.sessionId + '\0' + turn.messageId;
+    if (state.seen.has(id)) return;
+    state.seen.add(id);
+    if (state.seen.size > 128) state.seen.delete(state.seen.values().next().value!);
+    if (!turn.failed) { state.streak = 0; return; }
+    if (runtimeTurnInterrupted(turn.error)) return;
+    state.streak += 1;
+    const fault = classifyRuntimeTurnError(turn.error) ?? (state.streak >= RUNTIME_FAILURE_THRESHOLD
+      ? { kind: 'consecutive_failures' as const, summary: sanitizeRuntimeErrorSummary(turn.error ?? '') || '连续两次回合失败' } : undefined);
+    return fault && { ...fault, identityFingerprint: state.fingerprint, at: new Date().toISOString() };
+  }
+
+  shouldPrompt(key: string, sessionId: string) { return this.seats.get(key)?.prompted !== sessionId; }
+  prompted(key: string, sessionId: string) {
+    const state = this.seats.get(key);
+    if (state) state.prompted = sessionId;
+  }
+  reset(key: string) { this.seats.delete(key); }
+}
+
+export function bindingConfigFingerprint(ref: CoreIdentityRef, catalog: Catalog) {
+  const { identity, harness } = resolveIdentity(catalog.resources, ref, {}, true);
+  const gateway = identity?.gateway && catalog.resources.find((row): row is Gateway => row.kind === 'gateway' && row.id === identity.gateway);
+  return configDigest({ identity: ref.identity, harness: harness && { id: harness.id, targetId: harness.targetId, entryPath: harness.entryPath },
+    model: identity?.model ?? harness?.defaultModel, reasoningEffort: identity?.reasoningEffort ?? harness?.defaultReasoningEffort,
+    gateway: identity?.gateway, gatewayDestination: gateway ? gatewayDestinationDigest(gateway) : undefined,
+    accountId: identity?.accountId, accountPool: identity?.accountPool });
+}
+
 export const fallbackRunSchema = z.object({
   tried: z.array(hikooIdSchema),
   recoveryNotified: z.literal(true).optional(),
   stopped: z.literal(true).optional(),
   switchedAt: z.string().optional(),
+  originRuntimeFault: runtimeFaultSchema.optional(),
+  manualOverride: z.literal(true).optional(),
+  runtimePromptNotifiedAt: z.string().optional(),
 });
 export type FallbackRun = z.output<typeof fallbackRunSchema>;
 
@@ -63,13 +152,20 @@ export type FallbackDecision = {
   maxWaitHours: number;
   waitHours: number | null;
   resetsAt: string | null;
+  runtimeFault?: RuntimeFallbackFault;
 } & (
   { decision: 'wait'; reason: 'within_threshold' } |
-  { decision: 'fallback'; reason: 'threshold_exceeded' | 'primary_unavailable'; recommendedFallback: string } |
+  { decision: 'fallback'; reason: 'threshold_exceeded' | 'primary_unavailable' | 'runtime_error'; recommendedFallback: string } |
   { decision: 'none_available'; reason: 'no_candidates_configured' | 'all_candidates_unavailable'; primaryUnavailable?: true }
 );
 
-type ChainSlot = { identity?: string; harness?: string; fallbackOrigin?: CoreIdentityRef; fallbackIdentities?: readonly string[] };
+type ChainSlot = { identity?: string; harness?: string; fallbackOrigin?: CoreIdentityRef; fallbackIdentities?: readonly string[]; fallbackRun?: FallbackRun };
+
+export function runtimeFallbackPaused(slot: ChainSlot, ref: CoreIdentityRef, catalog: Catalog) {
+  const fault = slot.fallbackRun?.stopped && slot.fallbackRun.originRuntimeFault;
+  return Boolean(fault && [ref, slot.fallbackOrigin].some(binding => binding &&
+    bindingConfigFingerprint(binding, catalog) === fault.identityFingerprint));
+}
 
 export function legacyBindingPermissionMode(slot: Pick<ChainSlot, 'identity' | 'fallbackOrigin'>, resources: readonly Resource[]) {
   return legacyPermissionIdentity(slot, resources)?.permissionMode;
@@ -126,18 +222,20 @@ export function fallbackSetupRequired(details?: { memberId: string }) {
 
 export async function memberFallbackStatus(group: ProjectGroup, member: ProjectGroupMember, catalog: Catalog,
   adapterTargets: ReadonlySet<string>, unavailable: ReadonlySet<string>, quota: GatewayQuota,
-  session?: Parameters<typeof scopedQuota>[3], bucketedTargets = quota.bucketedTargets()): Promise<MemberFallbackStatus | undefined> {
+  session?: Parameters<typeof scopedQuota>[3], bucketedTargets = quota.bucketedTargets(),
+  runtimeFault?: RuntimeFallbackFault): Promise<MemberFallbackStatus | undefined> {
   if (member.disabled) return;
   return bindingFallbackStatus(member, group.fallback, memberRef(member), catalog, adapterTargets, unavailable, quota, session, bucketedTargets,
-    member.fallbackRun?.stopped ? [] : member.fallbackRun?.tried, memberTools(group, member));
+    member.fallbackRun?.stopped && !runtimeFault ? [] : member.fallbackRun?.tried, memberTools(group, member), runtimeFault);
 }
 
 export async function secretaryFallbackStatus(config: SecretaryConfig, catalog: Catalog,
   interactiveTargets: ReadonlySet<string>, unavailable: ReadonlySet<string>, quota: GatewayQuota,
-  session?: Parameters<typeof scopedQuota>[3], bucketedTargets = quota.bucketedTargets()): Promise<MemberFallbackStatus | undefined> {
+  session?: Parameters<typeof scopedQuota>[3], bucketedTargets = quota.bucketedTargets(),
+  runtimeFault?: RuntimeFallbackFault): Promise<MemberFallbackStatus | undefined> {
   if (!config.enabled) return;
   return bindingFallbackStatus(config, config.fallback, config, catalog, interactiveTargets, unavailable, quota, session,
-    bucketedTargets, config.fallbackRun?.tried);
+    bucketedTargets, config.fallbackRun?.tried, undefined, runtimeFault);
 }
 
 function quotaCoversModel(snapshot: UnifiedQuotaSnapshot, buckets?: readonly string[]) {
@@ -151,13 +249,13 @@ async function bindingFallbackStatus(slot: ChainSlot,
   policy: Partial<GroupFallbackConfig> | undefined, current: { identity?: string; harness?: string }, catalog: Catalog,
   adapterTargets: ReadonlySet<string>, unavailable: ReadonlySet<string>, quota: GatewayQuota,
   session: Parameters<typeof scopedQuota>[3], bucketedTargets: ReadonlySet<string>,
-  triedIdentities?: readonly string[], tools?: Selection[]): Promise<MemberFallbackStatus | undefined> {
+  triedIdentities?: readonly string[], tools?: Selection[], runtimeFault?: RuntimeFallbackFault): Promise<MemberFallbackStatus | undefined> {
   const { fallbackOrigin: origin } = slot;
   const primaryUnavailable = !resolveChainUsability(current, catalog, adapterTargets, unavailable).currentAvailable;
-  if (!primaryUnavailable && !origin && !slot.fallbackIdentities?.length && !policy) return;
+  if (!runtimeFault && !primaryUnavailable && !origin && !slot.fallbackIdentities?.length && !policy) return;
   const { scope, snapshot: currentQuota } = primaryUnavailable ? {} : await scopedQuota(quota, current, catalog, session, bucketedTargets);
   const available = (ref: CoreIdentityRef) => !bindingUnavailableReason(ref, catalog, adapterTargets, unavailable, tools);
-  const candidates = new Map(await Promise.all((primaryUnavailable || isBlockingExhaustion(currentQuota) ? slot.fallbackIdentities ?? [] : []).map(async identity => {
+  const candidates = new Map(await Promise.all((runtimeFault || primaryUnavailable || isBlockingExhaustion(currentQuota) ? slot.fallbackIdentities ?? [] : []).map(async identity => {
     const ref = { identity };
     const exists = available(ref);
     const projected = exists ? await scopedQuota(quota, ref, catalog, undefined, bucketedTargets) : undefined;
@@ -165,7 +263,7 @@ async function bindingFallbackStatus(slot: ChainSlot,
   })));
   const decision = decideFallback({
     nowMs: Date.now(), groupFallback: policy, member: slot, currentQuota,
-    triedIdentities, primaryUnavailable,
+    triedIdentities, primaryUnavailable, runtimeFault,
     resolveCandidate: identity => candidates.get(identity) ?? { exists: false },
   });
   if (!origin && !decision) return;
@@ -177,7 +275,8 @@ async function bindingFallbackStatus(slot: ChainSlot,
   const originBucket = originProjected?.scope?.bucket;
   const originBuckets = originProjected?.buckets ?? (originBucket ? [originBucket] : undefined);
   const autoQuota = originQuota && projectQuotaForBuckets(originQuota, originBuckets);
-  const originAutoRestoreReady = originRecovered && (autoQuota
+  const blockedOrigin = origin && slot.fallbackRun?.originRuntimeFault?.identityFingerprint === bindingConfigFingerprint(origin, catalog);
+  const originAutoRestoreReady = !runtimeFault && !blockedOrigin && !slot.fallbackRun?.manualOverride && originRecovered && (autoQuota
     ? !autoQuota.stale && !autoQuota.errorKind && quotaCoversModel(autoQuota, originBuckets) && (autoQuota.state === 'unsupported' ||
       (autoQuota.state === 'ok' && quotaWarning(autoQuota, false) === undefined))
     : !originTracksQuota);
@@ -195,6 +294,24 @@ async function bindingFallbackStatus(slot: ChainSlot,
   };
 }
 
+export async function resolveManualFallbackTarget({ slot, requestedIdentityId, decision, catalog, adapterTargets, unavailable, quota, bucketedTargets,
+  tools }: {
+  slot: ChainSlot; requestedIdentityId?: string; decision?: FallbackDecision; catalog: Catalog; adapterTargets: ReadonlySet<string>;
+  unavailable: ReadonlySet<string>; quota: GatewayQuota; bucketedTargets: ReadonlySet<string>; tools?: Selection[];
+}) {
+  const configured = slot.fallbackIdentities ?? [];
+  if (requestedIdentityId !== undefined && !configured.includes(requestedIdentityId)) return;
+  const recommended = decision?.decision === 'fallback' ? decision.recommendedFallback : undefined;
+  const candidates = requestedIdentityId ? [requestedIdentityId] : recommended ? [...new Set([recommended, ...configured])] : configured;
+  for (const identity of candidates) {
+    const ref = { identity };
+    if (identity === slot.identity || identity === slot.fallbackOrigin?.identity ||
+        bindingUnavailableReason(ref, catalog, adapterTargets, unavailable, tools)) continue;
+    const projected = await scopedQuota(quota, ref, catalog, undefined, bucketedTargets);
+    if (!projected.poolExhausted && !isBlockingExhaustion(projected.snapshot)) return identity;
+  }
+}
+
 export function fallbackWaitNotice({ waitHours, maxWaitHours }: FallbackDecision, bucket?: string) {
   const quota = bucket ? `的 ${quotaBucketLabel(bucket)} 模型额度` : '的额度';
   if (waitHours === null) return quota + '恢复时间未定';
@@ -203,20 +320,22 @@ export function fallbackWaitNotice({ waitHours, maxWaitHours }: FallbackDecision
 }
 
 export function fallbackSwitchNotice(name: string, label: string, decision: Extract<FallbackDecision, { decision: 'fallback' }>, bucket?: string) {
-  const reason = decision.reason === 'primary_unavailable' ? '当前身份未配置或不可用' : fallbackWaitNotice(decision, bucket);
+  const reason = decision.runtimeFault ? `运行时出错（${decision.runtimeFault.summary}）`
+    : decision.reason === 'primary_unavailable' ? '当前身份未配置或不可用' : fallbackWaitNotice(decision, bucket);
   return `${name} ${reason}，已切换至备选身份 ${label} 续跑。`;
 }
 
-export function decideFallback({ nowMs, groupFallback, member, currentQuota, resolveCandidate, triedIdentities = [], primaryUnavailable = false }: {
+export function decideFallback({ nowMs, groupFallback, member, currentQuota, resolveCandidate, triedIdentities = [], primaryUnavailable = false, runtimeFault }: {
   nowMs: number; groupFallback?: Partial<GroupFallbackConfig>;
   member: { identity?: string; fallbackOrigin?: CoreIdentityRef; fallbackIdentities?: readonly string[] };
   currentQuota?: UnifiedQuotaSnapshot;
   resolveCandidate: (id: string) => { exists: boolean; quota?: UnifiedQuotaSnapshot };
   triedIdentities?: readonly string[];
   primaryUnavailable?: boolean;
+  runtimeFault?: RuntimeFallbackFault;
 }): FallbackDecision | undefined {
-  if (!primaryUnavailable && !isBlockingExhaustion(currentQuota, nowMs)) return;
-  const blockedQuota = primaryUnavailable ? undefined : currentQuota;
+  if (!runtimeFault && !primaryUnavailable && !isBlockingExhaustion(currentQuota, nowMs)) return;
+  const blockedQuota = runtimeFault || primaryUnavailable ? undefined : currentQuota;
   const windows = blockedQuota?.windows?.filter(window => classifyQuotaState({ windows: [window] }) === 'exhausted') ?? [];
   const reset = windows.length ? Math.max(...windows.map(window => Date.parse(window.resetsAt ?? '')))
     : Date.parse(blockedQuota?.resetsAt ?? '');
@@ -224,7 +343,7 @@ export function decideFallback({ nowMs, groupFallback, member, currentQuota, res
   const waitHours = resetsAt === null ? null : Math.max(0, (reset - nowMs) / 3_600_000);
   const maxWaitHours = groupFallback?.maxWaitHours ?? defaultFallbackConfig.maxWaitHours;
   const mode = groupFallback?.mode ?? defaultFallbackConfig.mode;
-  const timing = { waitHours, resetsAt, maxWaitHours, mode };
+  const timing = { waitHours, resetsAt, maxWaitHours, mode, ...(runtimeFault && { runtimeFault }) };
   if (waitHours !== null && waitHours <= maxWaitHours) return { ...timing, decision: 'wait', reason: 'within_threshold' };
   const { fallbackIdentities = [], fallbackOrigin, identity: current } = member;
   const recommendedFallback = fallbackIdentities.find(id => {
@@ -232,7 +351,8 @@ export function decideFallback({ nowMs, groupFallback, member, currentQuota, res
     const { exists, quota } = resolveCandidate(id);
     return exists && !isBlockingExhaustion(quota, nowMs);
   });
-  return recommendedFallback ? { ...timing, decision: 'fallback', reason: primaryUnavailable ? 'primary_unavailable' : 'threshold_exceeded', recommendedFallback }
+  return recommendedFallback ? { ...timing, decision: 'fallback',
+    reason: runtimeFault ? 'runtime_error' : primaryUnavailable ? 'primary_unavailable' : 'threshold_exceeded', recommendedFallback }
     : { ...timing, decision: 'none_available', reason: fallbackIdentities.length ? 'all_candidates_unavailable' : 'no_candidates_configured',
-      ...(primaryUnavailable && { primaryUnavailable: true }) };
+      ...(!runtimeFault && primaryUnavailable && { primaryUnavailable: true }) };
 }

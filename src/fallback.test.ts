@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, readGroup, writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { GROUP_TOOLS, type TeamPlanMemberSpec } from './contract.js';
-import { decideFallback, memberFallbackStatus, resolveChainUsability } from './fallback.js';
+import { classifyRuntimeTurnError, decideFallback, memberFallbackStatus, resolveChainUsability, RuntimeFailures } from './fallback.js';
 import { bucketedTargetsFromAdapters, quotaScopeOf, scopedQuota } from './quota.js';
 import { GroupTemplates, extractPortableGroupTemplate } from './templates.js';
 import { capabilityStub, group, groupFixture, stamp, until } from '../testing/groups.js';
@@ -17,6 +17,32 @@ const policyInput = {
   nowMs, member: { identity: 'primary', fallbackIdentities: ['gone', 'limited', 'backup'] },
   resolveCandidate: (id: string) => ({ exists: id !== 'gone', quota: id === 'limited' ? exhausted : undefined }),
 };
+
+test('runtime failures bypass quota waiting, redact diagnostics, and count each failed turn once', () => {
+  const error = "API Error: 400 Model 'claude-opus' isn't included in subscribed plan, authorization=Bearer sk-fixture-secret";
+  const model = classifyRuntimeTurnError(error)!;
+  assert.equal(model.kind, 'model_unsupported');
+  assert.match(model.summary, /claude-opus.*REDACTED/);
+  assert.doesNotMatch(model.summary, /sk-fixture-secret/);
+  assert.equal(classifyRuntimeTurnError('HTTP 401 invalid API key')?.kind, 'auth_failed');
+  assert.equal(classifyRuntimeTurnError('HTTP status 403')?.kind, 'auth_failed');
+  assert.equal(classifyRuntimeTurnError('API Error: 429 Too Many Requests')?.kind, 'rate_limited');
+  assert.equal(classifyRuntimeTurnError('Turn interrupted.'), undefined);
+  const runtimeFault = { ...model, at: after(0), identityFingerprint: 'original-model' };
+  const decision = decideFallback({ ...policyInput, currentQuota: { ...exhausted, resetsAt: after(1) }, runtimeFault });
+  assert.equal(decision?.decision === 'fallback' && decision.recommendedFallback, 'backup');
+
+  const failures = new RuntimeFailures();
+  const record = (messageId: string, error?: string, failed = true, fingerprint = 'first') =>
+    failures.observe('seat', { sessionId: 'session', messageId, failed, error }, fingerprint);
+  assert.equal(record('one', 'engine error'), undefined);
+  assert.equal(record('one', 'engine error'), undefined);
+  assert.equal(record('interrupt', 'Turn interrupted.'), undefined);
+  assert.equal(record('two', 'engine error')?.kind, 'consecutive_failures');
+  assert.equal(record('three', undefined, false), undefined);
+  assert.equal(record('four', 'engine error'), undefined);
+  assert.equal(record('five', 'engine error', true, 'other-model'), undefined);
+});
 
 test('decides from blocking windows only and treats a missing blocking reset as indefinite', () => {
   const windows = [{ key: '5h', usedPercent: 100, resetsAt: after(2) }, { key: '7d', remaining: 0, resetsAt: after(18) },

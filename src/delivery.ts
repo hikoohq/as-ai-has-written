@@ -4,12 +4,14 @@ import { readCatalog, writeCursors, type Document, type Group } from '@hikoo-cor
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
 import { formatAttachmentPromptBlock, groupImageScope, resolveHarnessImages } from './attachments.js';
 import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage } from './delivery-errors.js';
+import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, runtimeTurnInterrupted, sanitizeRuntimeErrorSummary,
+  type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { GroupStore, id, idleSettings, isActiveGroup, type GroupHistory, type Project, type Snapshot } from './store.js';
 import { Members, type SessionSummary } from './members.js';
 import { effectiveModelBuckets, isBlockingExhaustion, liveQuotaScope, quotaBucketLabel, quotaWarning, type GatewayQuota } from './quota.js';
 import type { FallbackTrigger } from './member-fallback.js';
 import { composePromptWithQuotes } from './quotes.js';
-import { AUTO_ROTATE_HANDOFF, canDispatch, ccContext, deliveries, deliveryResult, displayLine, IDLE_WATCH_LEAD, isIdleReminderCancelled, memberDisplayName, memberRef, mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, secretaryAuthor, type Delivery, type DeliveryIntent, type Message } from './rules.js';
+import { AUTO_ROTATE_HANDOFF, canDispatch, ccContext, deliveries, deliveryResult, displayLine, IDLE_WATCH_LEAD, isIdleReminderCancelled, memberDisplayName, memberRef, mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, RUNTIME_FALLBACK_REQUEUE, secretaryAuthor, type Delivery, type DeliveryIntent, type Message } from './rules.js';
 import type { SessionAutoRotator } from './session-rotation.js';
 import type { LiveTurnTracker } from './live-turns.js';
 
@@ -40,11 +42,12 @@ const hardDeliveryFailure = ({ code, detailCode }: ReturnType<typeof deliveryIss
   hardDeliveryCodes.has(code) || (detailCode !== undefined && hardDeliveryCodes.has(detailCode));
 
 function sendReceipt(result?: HarnessTurnResult): Receipt {
+  if (result?.error && result.complete !== true && !runtimeTurnInterrupted(result.error))
+    return { status: 'failed', reason: sanitizeRuntimeErrorSummary(result.error) || deliveryInterruptedMessage };
   const status = deliveryResult(result);
   const reason = status === 'failed' ? deliveryIssue(undefined, false).reason
     : status === 'unverified' ? deliveryUnverifiedMessage
-    : result?.complete === false ? deliveryInterruptedMessage
-    : result?.error ? deliveryFollowUpMessage : undefined;
+    : result?.complete === false ? deliveryInterruptedMessage : result?.error ? deliveryFollowUpMessage : undefined;
   return { status, reason };
 }
 
@@ -125,6 +128,7 @@ export class DeliveryQueue {
   private readonly failureNotices = new Map<string, number>();
   private readonly pendingTurns = new Set<string>();
   private readonly settledTurns = new Map<string, FinishedTurn>();
+  private readonly runtimeSettling = new Set<string>();
   private sessionRotator?: Pick<SessionAutoRotator, 'checkAndRotate' | 'isRotating'>;
   private closed = false;
 
@@ -132,6 +136,7 @@ export class DeliveryQueue {
     private readonly options: { failureCooldownMs?: number; onMemberStopping?: (workspaceId: string, memberId: string) => void;
       onMemberStopped?: (workspaceId: string) => Promise<void>;
       onFallbackCheck?: (workspaceId: string, memberId: string, trigger?: FallbackTrigger) => Promise<boolean | void>;
+      onRuntimeTurn?: (workspaceId: string, memberId: string, turn: RuntimeTurnObservation, requeue?: () => Promise<void>) => Promise<RuntimeFallbackOutcome>;
       liveTurns?: LiveTurnTracker } = {}) {}
 
   get liveTurns() { return this.options.liveTurns; }
@@ -153,6 +158,20 @@ export class DeliveryQueue {
     return this.options.onFallbackCheck?.(workspaceId, memberId, trigger);
   }
 
+  private async reconcileRuntimeTurn(workspaceId: string, memberId: string, turn?: RuntimeTurnObservation, requeue?: () => Promise<void>) {
+    if (!turn || !this.options.onRuntimeTurn) return;
+    const key = this.members.key(workspaceId, memberId);
+    if (!turn.failed) return this.options.onRuntimeTurn(workspaceId, memberId, turn);
+    if (this.runtimeSettling.has(key)) return;
+    this.runtimeSettling.add(key);
+    const wasSending = this.sending.delete(key);
+    try { return await this.options.onRuntimeTurn(workspaceId, memberId, turn, requeue); }
+    finally {
+      if (wasSending) this.sending.add(key);
+      this.runtimeSettling.delete(key);
+    }
+  }
+
   setSessionRotator(rotator: Pick<SessionAutoRotator, 'checkAndRotate' | 'isRotating'>) { this.sessionRotator = rotator; }
   isRotating(workspaceId: string, memberId: string) { return this.sessionRotator?.isRotating(workspaceId, memberId) ?? false; }
 
@@ -162,6 +181,7 @@ export class DeliveryQueue {
     this.failureNotices.clear();
     this.pendingTurns.clear();
     this.settledTurns.clear();
+    this.runtimeSettling.clear();
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
   }
@@ -189,7 +209,7 @@ export class DeliveryQueue {
     if (this.closed) return;
     const owner = recovery && this.members.ownerOf(recovery.sessionId);
     let turn = recovery?.event;
-    if (recovery && owner && this.sending.has(this.members.key(owner.workspaceId, owner.memberId))) {
+    if (recovery && owner) {
       const key = sendTurnKey(recovery.sessionId, finishedTurnId(recovery.event));
       if (this.pendingTurns.has(key)) {
         this.settledTurns.set(key, recovery.event);
@@ -197,7 +217,7 @@ export class DeliveryQueue {
         turn = undefined;
       }
     }
-    if (owner && recovery?.event.type === 'turn-completed') {
+    if (owner && recovery?.event.type === 'turn-completed' && recovery.event.result.accepted && !recovery.event.result.error) {
       const { workspaceId, memberId } = owner;
       await this.store.queue.run(workspaceId, async () => {
         if (this.closed) return;
@@ -212,8 +232,8 @@ export class DeliveryQueue {
       const project = await this.store.workspaceGroup(workspaceId).catch(() => undefined);
       if (!project) continue;
       const active = isActiveGroup(project);
-      if (turn && (owner ? owner.workspaceId === workspaceId : active)) {
-        await this.recoverTurn(workspaceId, turn, owner?.memberId).catch(error => {
+      if (turn && recovery && (owner ? owner.workspaceId === workspaceId : active)) {
+        await this.recoverTurn(workspaceId, recovery.sessionId, turn, owner?.memberId).catch(error => {
           if (!this.closed) this.logger.error('Could not recover a group delivery receipt.', { workspaceId, message: String(error) });
         });
       }
@@ -273,15 +293,15 @@ export class DeliveryQueue {
     if (confirmed) this.kick(workspaceId, memberId);
   }
 
-  private recoverTurn(workspaceId: string, event: FinishedTurn, ownerId?: string) {
-    return this.store.queue.run(workspaceId, async () => {
-      if (this.closed) return;
-      const turnId = finishedTurnId(event), snapshot = await this.store.snapshot(workspaceId);
-      const { events } = snapshot;
+  private async recoverTurn(workspaceId: string, sessionId: string, event: FinishedTurn, ownerId?: string) {
+    if (this.closed) return;
+    const turnId = finishedTurnId(event);
+    const batch = await this.store.queue.run(workspaceId, async () => {
+      const { events } = await this.store.snapshot(workspaceId);
       const first = events.find((row): row is Delivery => row.type === 'delivery' && row.id === turnId
         && row.status === 'unverified' && row.reason === 'SENDING');
       if (!first || (ownerId !== undefined && first.to !== ownerId)) return;
-      const confirmed = event.type === 'turn-completed' && event.result.accepted;
+      const confirmed = event.type === 'turn-completed' && event.result.accepted && !event.result.error;
       const messages = new Map(events.filter((row): row is Message => row.type === 'message').map(row => [row.id, row]));
       const attempts: Attempt[] = [];
       for (const delivery of deliveries(events).values()) {
@@ -292,10 +312,21 @@ export class DeliveryQueue {
         const message = messages.get(delivery.messageId);
         if (message) attempts.push({ message, delivery });
       }
-      const receipt: Receipt = event.type === 'turn-failed' ? { status: 'failed', reason: deliveryUnverifiedMessage, xTurnId: turnId }
-        : sendReceipt(event.result);
-      if (attempts.length) await this.finish(snapshot, first.to, attempts, () => receipt, { advanceCursor: true });
+      return { attempts, memberId: first.to };
     });
+    const observation = runtimeTerminal(sessionId, event);
+    if (ownerId) {
+      const outcome = await this.reconcileRuntimeTurn(workspaceId, ownerId, observation,
+        batch?.attempts.length ? () => this.requeueRuntimeBatch(workspaceId, ownerId, turnId, batch.attempts) : undefined);
+      if (outcome === 'switched') return;
+      void this.reconcileFallback(workspaceId, ownerId);
+    }
+    if (batch?.attempts.length) {
+      const receipt: Receipt = event.type === 'turn-failed'
+        ? { status: 'failed', reason: sanitizeRuntimeErrorSummary(event.error) || deliveryUnverifiedMessage, xTurnId: turnId }
+        : sendReceipt(event.result);
+      await this.finishQueued(workspaceId, batch.memberId, batch.attempts, () => receipt, { advanceCursor: true });
+    }
   }
 
   async pump(workspaceId: string, memberId?: string) {
@@ -422,7 +453,7 @@ export class DeliveryQueue {
   private async dispatch(workspaceId: string, memberId: string, steerable: boolean) {
     const key = this.members.key(workspaceId, memberId);
     if (this.closed || this.store.isArchiving(workspaceId) || this.isRotating(workspaceId, memberId) || this.members.isInTui(workspaceId, memberId) ||
-      this.steering.has(key) || (this.sending.has(key) && !steerable)) return;
+      this.runtimeSettling.has(key) || this.steering.has(key) || (this.sending.has(key) && !steerable)) return;
     if (this.members.isChanging(workspaceId, memberId)) { this.scheduleRecheck(workspaceId, memberId); return; }
     const previous = this.checks.get(key);
     if (previous) { previous.again = true; return; }
@@ -576,6 +607,12 @@ export class DeliveryQueue {
     });
   }
 
+  // The fallback controller holds the workspace queue while staging the new binding.
+  private async requeueRuntimeBatch(workspaceId: string, memberId: string, turnId: string, attempts: Attempt[]) {
+    const snapshot = await this.store.snapshot(workspaceId);
+    await this.finish(snapshot, memberId, attempts, () => ({ status: 'queued', reason: RUNTIME_FALLBACK_REQUEUE, xTurnId: turnId }));
+  }
+
   private submitWhileActive<T>(workspaceId: string, memberId: string, send: () => Promise<T> | undefined) {
     return this.store.queue.run(workspaceId, async () => {
       const project = await this.store.workspaceGroup(workspaceId);
@@ -678,6 +715,7 @@ export class DeliveryQueue {
     const messageId = batch.attempts[0].delivery.id, turnKey = sendTurnKey(sessionId, messageId);
     let result: HarnessTurnResult | undefined, queuedReason: string | undefined, attempted = false;
     let failure: DeliveryFailure | undefined;
+    let runtimeError: string | undefined;
     let endTurn: (() => void) | undefined;
     try {
       const images = new Map<string, HarnessImageAttachment[]>(), recent = new Map<string, HarnessImageAttachment>();
@@ -716,9 +754,28 @@ export class DeliveryQueue {
       const retryable = issue.outcome === 'not-sent' && (err?.code === 'BUSY' || err?.code === 'CONFLICT'
         || (err?.code === 'UNAVAILABLE' && err.details?.code === 'NOT_SENT'));
       if (retryable) queuedReason = issue.reason;
-      else failure = { sessionId, ...issue, hard: attempted && hardDeliveryFailure(issue) };
+      else {
+        const detail = err?.message && classifyRuntimeTurnError(err.message);
+        if (attempted && detail) runtimeError = err.message;
+        failure = { sessionId, ...issue, ...(detail && { reason: detail.summary }), hard: attempted && hardDeliveryFailure(issue) };
+      }
     }
     try {
+      const terminal = this.settledTurns.get(turnKey);
+      const reported = terminal && runtimeTerminal(sessionId, terminal);
+      const response = runtimeResult(sessionId, messageId, result);
+      const outcome = response?.failed ? response : reported?.failed ? reported : response ?? reported ??
+        (runtimeError ? { sessionId, messageId, error: runtimeError, failed: true } : undefined);
+      let requeued = false;
+      const runtime = await this.reconcileRuntimeTurn(workspaceId, memberId, outcome, async () => {
+        await this.requeueRuntimeBatch(workspaceId, memberId, messageId, batch.attempts);
+        requeued = true;
+      });
+      if (runtime === 'switched') {
+        endTurn?.();
+        endTurn = undefined;
+        return 'drain';
+      }
       await this.store.queue.run(workspaceId, async () => {
         if (this.closed) return;
         const snapshot = await this.store.snapshot(workspaceId);
@@ -726,15 +783,23 @@ export class DeliveryQueue {
         const settled = this.settledTurns.get(turnKey);
         this.pendingTurns.delete(turnKey);
         this.settledTurns.delete(turnKey);
-        if (settled?.type === 'turn-completed' && settled.result.accepted) {
+        if (settled?.type === 'turn-completed' && settled.result.accepted && !outcome?.failed) {
           result = settled.result;
           queuedReason = undefined;
           failure = undefined;
         }
         if (result && !result.accepted) failure = { sessionId, ...deliveryIssue(undefined, false, 'DELIVERY_REJECTED') };
-        await this.finish(snapshot, memberId, batch.attempts, ({ previousReason }) => {
+        const latest = requeued && deliveries(snapshot.events);
+        const attempts = latest ? batch.attempts.map(attempt => {
+          const receipt = latest.get(pair(attempt.message.id, memberId));
+          return receipt?.reason === RUNTIME_FALLBACK_REQUEUE && receipt.xTurnId === messageId ? { ...attempt, delivery: receipt } : attempt;
+        }) : batch.attempts;
+        await this.finish(snapshot, memberId, attempts, ({ previousReason }) => {
           if (queuedReason) return { status: 'queued', reason: mustDeliverBehindCursor(previousReason) || previousReason === IDLE_WATCH_LEAD
             ? previousReason : queuedReason };
+          if (outcome?.failed && outcome.error && !runtimeTurnInterrupted(outcome.error) && !result?.error) return {
+            status: 'failed', reason: sanitizeRuntimeErrorSummary(outcome.error) || deliveryInterruptedMessage,
+          };
           if (!failure) return sendReceipt(result);
           const unverified = failure.outcome === 'unverified';
           return { status: failure.outcome === 'follow-up-failed' ? 'delivered' : 'failed', reason: failure.reason,

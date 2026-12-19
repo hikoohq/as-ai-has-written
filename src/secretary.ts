@@ -27,6 +27,7 @@ import { bucketedTargetsFromAdapters, isSameQuotaAlertCycle, quotaAlertCooldownM
   type GatewayQuota, type QuotaAlertMeta } from './quota.js';
 import type { MessageQuote } from './quotes.js';
 import { hasSecretaryFallback, SecretaryFallback } from './secretary-fallback.js';
+import type { ScheduledTaskRecord } from './scheduled-tasks.js';
 import { SecretarySlot, type ChannelSecretarySend } from './secretary-session.js';
 import type { PrivateCommandMode } from './native-command-policy.js';
 import { assertSecretaryBindingScope, isSecretaryApprovalVisible, type AfterSecretaryReceipt, type LocalSecretaryActionCaller } from './secretary-actions.js';
@@ -140,7 +141,8 @@ export class Secretary {
           const proposalId = row?.kind === 'team-plan' ? row.teamProposal?.proposalId : undefined;
           if (proposalId) return this.handoffTeamProposalToUser(slot, proposalId);
         }).catch(error => this.logger.error('Could not hand off a team proposal to the user.', { secretaryId: id, message: String(error) }));
-      }, trigger => this.fallback?.reconcile(id, trigger) ?? Promise.resolve(), this.historianMode);
+      }, trigger => this.fallback?.reconcile(id, trigger) ?? Promise.resolve(), this.historianMode,
+      (turn, requeue) => this.fallback?.runtimeTurn(id, turn, requeue) ?? Promise.resolve(undefined));
     this.slots.set(id, slot);
     return slot;
   }
@@ -151,6 +153,11 @@ export class Secretary {
   }
 
   configs() { return this.registry.readConfigs(); }
+
+  async deliverScheduledTask(id: string, task: ScheduledTaskRecord) {
+    if (this.disposed || !(await this.configs()).some(config => config.id === id && config.enabled)) return 'inactive';
+    return this.slot(id).enqueueScheduledTask(task);
+  }
 
   async activeGroupActor(id: string) {
     const { items, chiefSecretaryId } = await this.registry.readRegistry();
@@ -727,6 +734,11 @@ export class Secretary {
       if (settings.memory !== undefined) await slot.item.writeMarkdown('MEMORY.md', settings.memory);
       if (soulChanged) await slot.item.writeMarkdown('SOUL.md', settings.soul!);
       await this.registry.saveConfig(config);
+      const schedules = this.chat.scheduledTasks, host = { kind: 'secretary', secretaryId: id } as const;
+      if (disabled) schedules?.disarmHost(host);
+      if (!old.enabled && config.enabled && schedules) {
+        await schedules.reloadHost(host).catch(error => this.logger.error('Could not reload secretary schedules.', { secretaryId: id, message: String(error) }));
+      }
       await this.appendSetupNotice(slot, fallbackNotice);
       const bindings = await saveBindings?.();
       slot.syncFallbackPause(config);
@@ -886,6 +898,7 @@ export class Secretary {
       }
 
       const stopped = await slot.retire(config.sessionId, { deferClose: Boolean(selfDelete), emitChanged: false, cancelledTurns });
+      this.chat.scheduledTasks?.removeHost({ kind: 'secretary', secretaryId: id });
       this.stopPatrol(id);
       if (!archiveData) await this.registry.removeItem(id).catch(error => {
         this.logger.error('Could not remove deleted secretary data.', { secretaryId: id, message: String(error) });
@@ -1177,6 +1190,7 @@ export class Secretary {
   private toolDeps(slot: SecretarySlot, afterReceipt?: AfterSecretaryReceipt): SecretaryToolsDeps {
     return {
       chat: this.chat, idleWatch: this.idleWatch, tasks: this.tasks, templates: this.templates, item: slot.item,
+      scheduledTasks: this.chat.scheduledTasks,
       historianMode: this.historianMode,
       requireToolSession: recordId => slot.requireToolSession(recordId),
       isDisposed: () => slot.isDisposed,

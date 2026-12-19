@@ -15,15 +15,16 @@ import type { Chat } from './chat.js';
 import type { SecretaryToolInput } from './contract.js';
 import { safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
-import { fallbackSetupRequired, legacyBindingPermissionMode, type FallbackRun } from './fallback.js';
+import { fallbackSetupRequired, legacyBindingPermissionMode, type FallbackRun, type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { isOnline, mergeSessionMetrics, stripSessionSpeed, type Members, type SessionSummary } from './members.js';
 import { bucketedTargetsFromAdapters, liveQuotaScope, quotaScopeForRoute, scopedExhausted } from './quota.js';
 import { chatBody, composePromptWithQuotes, type MessageQuote } from './quotes.js';
-import { INTERACTIVE_ASK_USER_RULE, memberDisplayName, SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE,
+import { INTERACTIVE_ASK_USER_RULE, memberDisplayName, NO_BLOCKING_SCHEDULE_RULE, SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE,
   type GroupReplyVia, type Message } from './rules.js';
 import { isSecretaryApprovalVisible } from './secretary-actions.js';
 import { managedGroupsSnapshot, recentHandoffChat, secretaryColdStartContext, secretaryHandoffPrompt } from './secretary-context.js';
 import { requireSecretaryPermission, resolveSecretaryPermissions } from './secretary-permissions.js';
+import type { ScheduledTaskRecord } from './scheduled-tasks.js';
 import {
   archiveSessionRecord, clearSessionBinding, continuityStartSeq, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly,
   resolveSecretaryDisplayName, secretaryDisplayName, secretaryIdentityFingerprint, SecretaryItemStore,
@@ -45,7 +46,7 @@ interface Opened {
 }
 interface Active extends Opened { fingerprint: string; interrupt: boolean; cwd: string }
 type Attachment = { nativeSessionId: string; cwd?: string };
-type FallbackBinding = { ref: CoreIdentityRef; origin?: CoreIdentityRef; run?: FallbackRun };
+type FallbackBinding = { ref: CoreIdentityRef; origin?: CoreIdentityRef; run?: FallbackRun; runtimeFailure?: true };
 type FallbackTransition = FallbackBinding & { expected: SecretaryConfig };
 export type SecretaryFallbackTrigger = 'start' | 'queued' | 'idle';
 export type ChannelSecretarySend = { source: SecretaryChannelSource; attachments?: unknown[]; onQueued(id: string): void };
@@ -115,13 +116,14 @@ export class SecretarySlot {
     private readonly onReply?: (text: string, messageId?: string, attachments?: ChannelAttachment[]) =>
       void | Promise<{ deliveredChannels: string[]; warnings: string[] }>, onFailure?: (messageId: string, outcome: DeliveryOutcome) => void,
     private readonly checkFallback?: (trigger: SecretaryFallbackTrigger) => Promise<boolean | void>,
-    private readonly historianMode?: HistorianFeatureMode) {
+    private readonly historianMode?: HistorianFeatureMode,
+    checkRuntime?: (turn: RuntimeTurnObservation, requeue: () => Promise<boolean>) => Promise<RuntimeFallbackOutcome>) {
     this.item = new SecretaryItemStore(registry, id, logger);
     this.tuiHistory = new TuiHistory(this.store.host, logger);
     this.turns = new SecretaryTurns(this.item, askUser, chat, idleWatch, epoch => this.open(epoch), () => this.changed(),
       error => this.log(error), reason => this.logger.warn('Secretary reply image was skipped.', { secretaryId: this.id, reason }),
       onReply, onFailure, () => !this.disposed && !this.tui.isInTui(id) && !this.privateCommand && !this.fallbackPaused,
-      () => this.onIdle(), checkFallback && (() => checkFallback('queued')), () => this.disposed);
+      () => this.onIdle(), checkFallback && (() => checkFallback('queued')), () => this.disposed, checkRuntime);
     const remote = remoteTui(this.store.host);
     this.tui = new TuiTakeover<Document>({
       isRunning: async () => {
@@ -532,7 +534,8 @@ export class SecretarySlot {
             title: secretaryDisplayName(config, identity.kind === 'identity' ? identity.name : identity.label ?? identity.name),
             systemPrompt: [identity.kind === 'identity' && identity.systemPrompt?.trim(), soul ? '# 秘书人格（SOUL.md）\n\n' + soul : '',
               memory ? '# 个人长期记忆（MEMORY.md）\n\n' + memory : '', continuity,
-              dispatchOnly && SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE, INTERACTIVE_ASK_USER_RULE].filter(Boolean).join('\n\n'),
+              dispatchOnly && SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE, INTERACTIVE_ASK_USER_RULE,
+              NO_BLOCKING_SCHEDULE_RULE].filter(Boolean).join('\n\n'),
           };
           if (handoff?.previous && handoff.automaticBytes !== undefined &&
             !await this.rotationAllowed(await this.config(), epoch, handoff.previous, handoff.automaticBytes)) return;
@@ -906,7 +909,7 @@ export class SecretarySlot {
     const throughSeq = await this.store.queue.run(async () => {
       if (!this.fallbackCurrent(expected, await this.config(), epoch)) throw failedPrecondition(sessionChangedMessage);
       const busyNow = () => this.openingEpoch === epoch || this.privateCommand || this.tui.isInTui(this.id) ||
-        this.turns.inFlight || this.turnRunning;
+        this.turns.inFlight || (this.turnRunning && !this.turns.isSettlingRuntime);
       if (busyNow() || (checkApprovals && this.hasPendingApproval(await this.item.readApprovals(), approvalId)))
         throw busy('请等待秘书会话空闲并处理待审批事项后再切换身份。');
       const seq = await this.item.chatSequence();
@@ -962,7 +965,7 @@ export class SecretarySlot {
           if (!previous && live?.state === 'idle' && config.sessionRecordId)
             previous = await this.open(epoch, { adoptOnly: true }).catch(error => { this.log(error); return undefined; });
           const quotaScope = config.sessionQuotaScope;
-          const temporary = !previous && quotaScope && !await this.handoffQuotaExhausted(config)
+          const temporary = !binding.runtimeFailure && !previous && quotaScope && !await this.handoffQuotaExhausted(config)
             ? await this.effectivePermissionMode(config).then(mode => this.resume(config, config.identityFingerprint ?? '', mode))
               .catch(error => { this.log(error); return undefined; })
             : undefined;
@@ -1092,7 +1095,7 @@ export class SecretarySlot {
     const recent = chat.length ? chat : groupReplies;
     const fallback = async () => recent.length ? ['## 交接状态', '自动摘要不可用。以下为最近私聊记录。', ...recent].join('\n')
       : '## 交接状态\n- 自动摘要和近期对话均不可用。\n\n## 下一步\n- 等待用户提供当前任务和未完成事项。';
-    const skipModel = previous && await this.handoffQuotaExhausted(config, previous);
+    const skipModel = transition?.runtimeFailure || (previous && await this.handoffQuotaExhausted(config, previous));
     if (!this.current(epoch)) throw failedPrecondition(sessionChangedMessage);
     const summary = previous ? await privateHandoffSummary(this.members, previous.id, focus, {
       skipModel, fallback,
@@ -1191,6 +1194,19 @@ export class SecretarySlot {
 
   private async advanceCcCursors(sequences: Record<string, number>) {
     if (!this.disposed) await this.item.advanceCcCursors(sequences).catch(error => this.log(error));
+  }
+
+  enqueueScheduledTask(task: ScheduledTaskRecord) {
+    return this.store.queue.run(async () => {
+      if (this.disposed) return 'inactive';
+      const config = await this.config();
+      if (!config.enabled || !(config.identity || config.harness)) return 'inactive';
+      if (this.turns.busy || this.turnRunning || this.privateCommand || this.fallbackPaused ||
+          this.openingEpoch === this.sessionEpoch || this.tui.isInTui(this.id)) return 'busy';
+      await this.turns.enqueue({ role: 'system', kind: 'scheduled-task', text: task.prompt },
+        `【Hikoo 定时任务】${task.label ? task.label + '\n\n' : ''}${task.prompt}`, this.sessionEpoch);
+      return 'delivered';
+    });
   }
 
   async enqueuePatrol(patrolWorkspaceIds: string[], displayText: string, buildPrompt: (mode: SecretaryApprovalMode) => string,
@@ -1381,7 +1397,7 @@ export class SecretarySlot {
     };
     const turn = questionTurn();
     if (!turn) return askUserUnavailable('scope_inactive');
-    if (turn.patrol || turn.escalation || turn.groupReplyWorkspaceId) return askUserUnavailable('background_turn');
+    if (turn.patrol || turn.escalation || turn.groupReplyWorkspaceId || turn.scheduledTask) return askUserUnavailable('background_turn');
     const source = turn.channelSource;
     if (source) return askUserUnsupportedChannel(source);
 

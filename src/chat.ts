@@ -15,6 +15,7 @@ import { clearProgress, readProgress, writeProgressPatch } from './progress.js';
 import type { IdleWatcher } from './idle-watch.js';
 import type { LiveTurnTracker } from './live-turns.js';
 import type { MemberFallback } from './member-fallback.js';
+import type { ScheduledTaskRecord, ScheduledTasksService } from './scheduled-tasks.js';
 import { isColdSession, memberWakeCancelled, type MemberRestartOptions } from './members.js';
 import { scopedExhausted } from './quota.js';
 import { createWorkspaceWorktree, listWorkspaceWorktrees } from './worktree-fallback.js';
@@ -73,7 +74,46 @@ export class Chat {
     private readonly liveTurns?: LiveTurnTracker,
     private readonly fallback?: MemberFallback,
     private readonly applyGroupUpdate?: ApplyGroupUpdate,
+    readonly scheduledTasks?: ScheduledTasksService,
   ) {}
+
+  async syncScheduledTasks(workspaceId: string, completed = false) {
+    const schedules = this.scheduledTasks;
+    if (!schedules) return;
+    const host = { kind: 'group', workspaceId } as const;
+    try {
+      const project = await this.store.workspaceGroup(workspaceId);
+      if (!project) schedules.removeHost(host);
+      else if (completed && project.group.lifecycle === 'completed') await schedules.cancelHost(host);
+      else if (!isActiveGroup(project) || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId)) schedules.disarmHost(host);
+      else await schedules.reloadHost(host);
+    } catch (error) {
+      this.delivery.logger.error('Could not synchronize group schedules.', { workspaceId, message: String(error) });
+    }
+  }
+
+  async deliverScheduledTask(workspaceId: string, task: ScheduledTaskRecord) {
+    const queued = await this.store.queue.run(workspaceId, async () => {
+      if (this.store.isDeleting(workspaceId) || this.store.isArchiving(workspaceId)) return;
+      const project = await this.store.workspaceGroup(workspaceId);
+      if (!project || !isActiveGroup(project)) return;
+      const members = enabledMembers(project.group);
+      const target = members.find(member => member.id === (task.targetMemberId ?? task.createdBy)) ??
+        members.find(member => member.id === project.group.leadMemberId);
+      if (!target) return;
+      const message = await this.store.appendSystemNotice(project,
+        `@${target.id} 【Hikoo 定时任务】${task.label ? task.label + '\n\n' : ''}${task.prompt}`, target.id, 'SCHEDULED_TASK');
+      const starts = this.queueAutoStarts(project, message, [{
+        type: 'delivery', messageId: message.id, to: target.id, auto: false, status: 'queued',
+      }]);
+      return { message, starts, targetId: target.id };
+    });
+    if (!queued) return 'inactive';
+    void this.finishUserActivity(workspaceId, queued.message, queued.targetId)
+      .then(() => this.autoStartMembers(queued.starts))
+      .catch(error => this.delivery.logger.error('Could not wake a scheduled group member.', { workspaceId, message: String(error) }));
+    return 'delivered';
+  }
   async list({ workspaceId, ...input }: ChatWindowInput & { workspaceId: string }) {
     const page = await this.store.chatPage(workspaceId, input);
     const unreportedTurns = this.liveTurns?.noticesFor(workspaceId);
@@ -328,6 +368,21 @@ export class Chat {
   }
   async tool(name: unknown, args: unknown, c: RpcCallContext | undefined, afterReceipt?: AfterGroupReceipt): Promise<unknown> {
     const { name: tool, input } = parseGroupTool(name, args);
+    if (tool === 'schedule_task' || tool === 'list_scheduled_tasks' || tool === 'cancel_scheduled_task') {
+      const schedules = this.scheduledTasks;
+      if (!schedules) throw failedPrecondition('定时任务服务暂不可用。');
+      const { workspaceId } = this.memberCaller(c);
+      return this.store.queue.run(workspaceId, async () => {
+        const { snapshot, memberId } = await this.member(c);
+        const host = { kind: 'group', workspaceId } as const;
+        const actor = { actorId: memberId, isLead: memberId === snapshot.group.leadMemberId };
+        if (tool === 'list_scheduled_tasks') return schedules.list(host, input.includeInactive);
+        if (tool === 'cancel_scheduled_task') return schedules.cancel(host, input.taskId, actor);
+        if (!isActiveGroup(snapshot) || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId))
+          throw failedPrecondition('请先恢复项目组再创建定时任务。');
+        return schedules.schedule(host, input, { ...actor, validMemberIds: new Set(enabledMembers(snapshot.group).map(member => member.id)) });
+      });
+    }
     if (tool === 'list_members') return this.listMembers(c);
     if (tool === 'list_services' || tool === 'manage_service' || tool === 'manage_port') {
       const { snapshot: { workspaceId } } = await this.member(c);
@@ -534,6 +589,7 @@ export class Chat {
       ? await this.applyGroupUpdate(workspaceId, save, { memberId, afterReceipt })
       : await save();
     const { group, idleActivityMembers, stopped, failed, pendingStop } = result;
+    if (patch.lifecycle && !(this.applyGroupUpdate && afterReceipt)) await this.syncScheduledTasks(workspaceId, patch.lifecycle === 'completed');
     await this.idleWatch?.notifyActivity(workspaceId, undefined, idleActivityMembers);
     this.onGroupChanged?.(workspaceId);
     if (patch.lifecycle === 'active') {

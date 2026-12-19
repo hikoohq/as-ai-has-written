@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, MARKET_CAPABILITY, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type ChannelAccountBindSecretaryInput, type ChannelAccountBindSecretaryResponse, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type QuotaScopeRef, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { configDigest, object, readCatalog, resolveHikooHome, resolveWorkspaceArchived, workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
@@ -10,7 +11,8 @@ import { AskUserCoordinator, askUserInputs } from './ask-user.js';
 import { GROUP_TOOLS, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS,
   setupWorkspaceSchema, workspaceInspectTargetsSchema, type WorkspaceCleanupSummary, type WorkspaceInspectTargetsResult } from './contract.js';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
-import { createStoreQueue, GroupStore, hasGroupSecretary, id, text, type InactiveGroupSaved, type ProjectGroup } from './store.js';
+import { createStoreQueue, GroupStore, hasGroupSecretary, id, isActiveGroup, text, type InactiveGroupSaved, type ProjectGroup } from './store.js';
+import { ScheduledTasksService, type ScheduledTaskHost } from './scheduled-tasks.js';
 import { getGroupUsage } from './group-usage.js';
 import { HistorianService, historianInputs } from './historian.js';
 import {
@@ -222,6 +224,31 @@ export const createAsAiHasWrittenPlugin = (
       kit.events.emit('changed', payload);
     },
   );
+  const scheduledTasks: ScheduledTasksService = new ScheduledTasksService({
+    async resolveFile(host) {
+      if (host.kind === 'secretary') return await secretary.has(host.secretaryId)
+        ? join(store.home, 'secretary', 'items', host.secretaryId, 'schedules.json') : undefined;
+      const location = await store.location(host.workspaceId).catch(error => {
+        if (isVortexError(error) && error.details?.code === 'WORKSPACE_NOT_FOUND') return undefined;
+        throw error;
+      });
+      return location && join(workspacePaths(location.root).hikoo, 'schedules.json');
+    },
+    async listBootHosts() {
+      const [configs, catalog] = await Promise.all([secretary.configs(), readCatalog(store.home, ['workspace'])]);
+      const groups = await Promise.all(catalog.resources.flatMap(entry => entry.kind !== 'workspace' ? [] : [
+        store.workspaceGroup(entry.id).then(project => project && isActiveGroup(project) ? entry.id : undefined).catch(() => undefined),
+      ]));
+      return [
+        ...configs.filter(config => config.enabled && (config.identity || config.harness))
+          .map(({ id }): ScheduledTaskHost => ({ kind: 'secretary', secretaryId: id })),
+        ...groups.flatMap((workspaceId): ScheduledTaskHost[] => workspaceId ? [{ kind: 'group', workspaceId }] : []),
+      ];
+    },
+    triggerSecretary: (id, task) => secretary.deliverScheduledTask(id, task),
+    triggerGroup: (id, task) => chat.deliverScheduledTask(id, task),
+    logger: context.logger,
+  });
   const hasActiveSessions = async (workspaceId: string) => {
     const active = await members.call<unknown[]>('sessions.activeInWorkspace',
       { workspaceId, includePending: true });
@@ -296,22 +323,28 @@ export const createAsAiHasWrittenPlugin = (
       return result;
     };
     let previousGroup: ProjectGroup | undefined;
+    let completed = false;
     let saved: T;
     try {
       saved = await save((previous, group) => {
+        scheduledTasks.disarmHost({ kind: 'group', workspaceId });
         if (!explicit && previous.lifecycle === group.lifecycle) return;
         previousGroup = previous;
+        completed = group.lifecycle === 'completed';
         chat.cancelWorkspaceDeferredStarts(workspaceId);
       });
     } catch (error) {
+      if (previousGroup) await chat.syncScheduledTasks(workspaceId, completed);
       if (previousGroup) await stop(previousGroup).catch(stopError => {
         context.logger.error('Could not stop members after the lifecycle write.', { workspaceId, message: String(stopError) });
       });
       throw error;
     }
+    await chat.syncScheduledTasks(workspaceId, completed);
     return { ...saved, ...(previousGroup ? await stop(previousGroup) : { stopped: [], failed: [] }) };
   };
   const prepareWorkspaceArchive = async (workspaceId: string, stopActive = false) => {
+    scheduledTasks.disarmHost({ kind: 'group', workspaceId });
     await pendingSelfStops.get(workspaceId);
     const { root } = await store.location(workspaceId);
     const project = await store.workspaceGroup(workspaceId);
@@ -332,6 +365,7 @@ export const createAsAiHasWrittenPlugin = (
   };
   const listPrefs = new ListPrefsStore(store, context.dataDir, async (workspaceId, archived) => {
     groupList = undefined;
+    await chat.syncScheduledTasks(workspaceId);
     await idleWatch.notifyActivity(workspaceId);
     await patrol.onGroupChanged(workspaceId);
     if (!archived) {
@@ -350,10 +384,14 @@ export const createAsAiHasWrittenPlugin = (
   });
   store.setArchiveRuntimeHooks({
     committed: workspaceId => {
+      scheduledTasks.disarmHost({ kind: 'group', workspaceId });
       chat.cancelWorkspaceDeferredStarts(workspaceId);
       members.clearWorkspaceProblems(workspaceId, new Set());
     },
-    released: workspaces => chat.resumeDeferredLeadStarts(new Set(workspaces)),
+    released: workspaces => {
+      chat.resumeDeferredLeadStarts(new Set(workspaces));
+      for (const workspaceId of workspaces) void chat.syncScheduledTasks(workspaceId);
+    },
   });
   const setListPrefs = (items: Parameters<ListPrefsStore['setMany']>[0]) => {
     const workspaces = new Set(items.filter(item => typeof item.archived === 'boolean' && item.key.startsWith('group:'))
@@ -441,6 +479,12 @@ export const createAsAiHasWrittenPlugin = (
     if (!data) return;
     if (typeof data.workspaceId === 'string' && (data.removed === true || data.archived === true))
       chat.cancelWorkspaceDeferredStarts(data.workspaceId);
+    if (typeof data.workspaceId === 'string') {
+      const host = { kind: 'group', workspaceId: data.workspaceId } as const;
+      if (data.removed) scheduledTasks.removeHost(host);
+      else if (data.archived === true) scheduledTasks.disarmHost(host);
+      else if (data.archived === false) void chat.syncScheduledTasks(data.workspaceId);
+    }
     if (typeof data.workspaceId === 'string' && (data.removed === true || (data.archived === true && !data.servicesStopped)))
       void reclaimWorkspaceServices(data.workspaceId);
     if (typeof data.workspaceId === 'string' && data.removed === true) {
@@ -472,6 +516,7 @@ export const createAsAiHasWrittenPlugin = (
     onMemberStopping: (workspaceId, memberId) => chat.cancelDeferredLeadStart(workspaceId, memberId),
     onMemberStopped: workspaceId => idleWatch.finishCompletedGroup(workspaceId),
     onFallbackCheck: (workspaceId, memberId, trigger) => fallback.reconcile(workspaceId, memberId, trigger),
+    onRuntimeTurn: (workspaceId, memberId, turn, requeue) => fallback.runtimeTurn(workspaceId, memberId, turn, requeue),
     liveTurns,
   });
   const fallback = new MemberFallback(delivery, quota, kit.queue);
@@ -482,6 +527,7 @@ export const createAsAiHasWrittenPlugin = (
     onSnapshot: (snapshot, states, escalatedToL2) => patrol.onSnapshot(snapshot, states, escalatedToL2),
     onCompleted: async workspaceId => {
       chat.cancelWorkspaceDeferredStarts(workspaceId);
+      await chat.syncScheduledTasks(workspaceId, true);
       await reclaimWorkspaceServices(workspaceId);
       await patrol.onGroupChanged(workspaceId);
     },
@@ -505,6 +551,7 @@ export const createAsAiHasWrittenPlugin = (
     liveTurns,
     fallback,
     (workspaceId, save, caller) => runWorkspaceLifecycle(workspaceId, () => saveGroupAndStop(workspaceId, save, { explicit: true, caller })),
+    scheduledTasks,
   );
   const tasks = new Tasks(chat);
   const secretary: Secretary = new Secretary(chat, idleWatch, context.logger, liveTurns, tasks, templates, askUser,
@@ -877,6 +924,7 @@ export const createAsAiHasWrittenPlugin = (
           return store.setWorkspaceArchived(workspaceId, archived, { hasActiveSessions });
         });
         if (result.hasGroup) {
+          await chat.syncScheduledTasks(workspaceId);
           await idleWatch.notifyActivity(workspaceId);
           await patrol.onGroupChanged(workspaceId);
           if (!archived) {
@@ -964,6 +1012,8 @@ export const createAsAiHasWrittenPlugin = (
       input: workspaceInput,
       handler: async ({ workspaceId }) => {
         chat.cancelWorkspaceDeferredStarts(workspaceId);
+        const host = { kind: 'group', workspaceId } as const;
+        scheduledTasks.removeHost(host);
         const result = await store.delete(workspaceId, async memberIds => {
           for (const memberId of memberIds) await delivery.stop({ workspaceId, memberId });
         }, async group => {
@@ -973,7 +1023,9 @@ export const createAsAiHasWrittenPlugin = (
           members.forgetWorkspaceMetrics(workspaceId);
           await secretary.groupBindingChanged(workspaceId, group.secretaryId);
           groupList = undefined;
-        });
+        }).catch(async error => { await chat.syncScheduledTasks(workspaceId); throw error; });
+        await scheduledTasks.cancelHost(host).catch(error =>
+          context.logger.error('Could not cancel schedules after group deletion.', { workspaceId, message: String(error) }));
         await listPrefs.remove('group:' + workspaceId);
         return result;
       },
@@ -1492,8 +1544,6 @@ export const createAsAiHasWrittenPlugin = (
         context.logger.error('Could not confirm group steering receipt.', { sessionId, message: String(error) }));
     if (event?.type === 'turn-completed' && !event.result.error && data.sessionId) sessionRotator.onTurnCompleted(data.sessionId);
     if (event?.type === 'turn-completed' || event?.type === 'turn-failed') {
-      const owner = data.sessionId && members.ownerOf(data.sessionId);
-      if (owner) void delivery.reconcileFallback(owner.workspaceId, owner.memberId);
       resumeDeliveries(data.sessionId ? { sessionId: data.sessionId, event } : undefined);
     } else if (event?.type === 'session-closed') {
       resumeDeliveries();
@@ -1506,11 +1556,13 @@ export const createAsAiHasWrittenPlugin = (
       context.logger.error('Could not hand back the TUI session.', { message: String(error) }));
   });
   void quota.syncAll().then(() => resumeDeliveries());
-  void secretary.bootAutoStart().catch(error => context.logger.error('Could not start secretaries.', { message: String(error) }));
+  void secretary.bootAutoStart().catch(error => context.logger.error('Could not start secretaries.', { message: String(error) }))
+    .then(() => scheduledTasks.bootstrap()).catch(error => context.logger.error('Could not restore scheduled tasks.', { message: String(error) }));
   refreshHistorian(() => historian.start());
 
   kit.onDispose(() => { sessionRotator.close(); });
   kit.onDispose(() => { patrol.close(); });
+  kit.onDispose(() => scheduledTasks.dispose());
   kit.onDispose(() => historian.dispose());
   kit.onDispose(() => { idleWatch.close(); });
   kit.onDispose(() => { secretaryFallback.close(); });

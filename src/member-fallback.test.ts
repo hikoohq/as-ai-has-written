@@ -9,7 +9,7 @@ import type { MemberFallbackStatus } from './fallback.js';
 import { MemberFallback } from './member-fallback.js';
 import { Members } from './members.js';
 import type { Secretary } from './secretary.js';
-import { deliveries, pair, type Message } from './rules.js';
+import { deliveries, pair, RUNTIME_FALLBACK_REQUEUE, type Message } from './rules.js';
 import type { ProjectGroup } from './store.js';
 import { deferred, fixtureContext, fixtureHost, fixturePlugin, group, stamp, until } from '../testing/groups.js';
 
@@ -92,8 +92,78 @@ async function fixture(t: TestContext, mode: 'auto' | 'prompt', memberIds = ['wo
     'chat.send', { workspaceId, text: 'Continue the queued task', mentions: [memberId] })).messageId;
   const events = async () => (await rpc<{ events: Message[] }>('chat.list', { workspaceId })).events;
   return { home, root, configured, host, rpc, input, quota, status, opened, closed, sent, live, errors, send, events,
+    emit: (sessionId: string, event: unknown) => listeners.get('harness.session.event')?.forEach(handler => handler({ sessionId, event })),
     failOpen: () => { failNextOpen = true; }, failClose: () => { failNextClose = true; } };
 }
+
+test('an accepted model error requeues the original group message and blocks restoration until the binding changes', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await fixture(t, 'auto');
+  const { id: original } = await f.rpc<{ id: string }>('members.start', f.input());
+  const call = f.host.callCapability, first = t.mock.fn();
+  const error = "API Error: 400 Model 'claude-opus' isn't included in subscribed plan";
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'harness.send' && params?.sessionId === original && !first.mock.callCount()) {
+      first(params.messageId);
+      f.emit(original, { type: 'turn-failed', messageId: params.messageId, error });
+      return { accepted: true, complete: false, error };
+    }
+    return call(...args);
+  });
+  const messageId = await f.send();
+  await until(async () => deliveries(await f.events()).get(pair(messageId, 'worker'))?.status === 'delivered');
+  const receipts = (await readEvents(workspacePaths(f.root).events)).filter(row => row.type === 'delivery' && row.messageId === messageId);
+  assert.ok(receipts.some(row => row.status === 'queued' && row.reason === RUNTIME_FALLBACK_REQUEUE));
+  assert.equal(receipts.some(row => row.status === 'failed'), false);
+  assert.deepEqual(f.opened.map(row => row.identity), ['original', 'backup']);
+  assert.deepEqual(f.sent, [f.opened[1].id]);
+  assert.equal((await readGroup(f.root) as ProjectGroup).members[1].fallbackRun?.originRuntimeFault?.kind, 'model_unsupported');
+  t.mock.timers.tick(60_001);
+  f.quota('original', 'ok');
+  assert.equal((await f.status()).fallback?.originAutoRestoreReady, false);
+  await writeResource(f.home, 'identity', 'original', { model: 'fixed-model' });
+  assert.equal((await f.status()).fallback?.originAutoRestoreReady, true);
+});
+
+test('runtime prompt recommends once and manual fallback can select a usable backup with healthy quota', async t => {
+  const f = await fixture(t, 'prompt');
+  await f.rpc('members.start', f.input());
+  const call = f.host.callCapability;
+  const error = 'HTTP 401 authentication failed: api_key=sk-fixture-secret-value';
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) =>
+    args[1] === 'harness.send' ? { accepted: true, complete: false, error } : call(...args));
+  for (let index = 0; index < 2; index++) {
+    const messageId = await f.send();
+    await until(async () => deliveries(await f.events()).get(pair(messageId, 'worker'))?.status === 'failed');
+  }
+  const notices = (await f.events()).filter(event => event.from === 'system' && event.text.includes('建议切换至备选身份'));
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /HTTP 401.*REDACTED/);
+  assert.equal(f.opened.length, 1);
+  await assert.rejects(f.rpc('members.fallback.apply', { ...f.input(), identityId: 'missing' }),
+    { details: { code: 'FALLBACK_RECOMMENDATION_CHANGED', memberId: 'worker' } });
+  await f.rpc('members.fallback.apply', { ...f.input(), identityId: 'other' });
+  const active = (await readGroup(f.root) as ProjectGroup).members[1];
+  assert.equal(active.identity, 'other');
+  assert.equal(active.fallbackRun?.manualOverride, true);
+  assert.equal((await f.status()).fallback?.originAutoRestoreReady, false);
+});
+
+test('an exhausted runtime fallback chain stops the member and keeps the failed receipt', async t => {
+  const f = await fixture(t, 'auto');
+  await f.rpc('members.start', f.input());
+  f.errors.set('backup', 'ACCOUNT_NOT_FOUND');
+  f.errors.set('other', 'ACCOUNT_NOT_FOUND');
+  const call = f.host.callCapability;
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) =>
+    args[1] === 'harness.send' ? { accepted: true, complete: false, error: 'API Error: 429 Too Many Requests' } : call(...args));
+  const messageId = await f.send();
+  await until(async () => deliveries(await f.events()).get(pair(messageId, 'worker'))?.status === 'failed');
+  assert.equal((await readGroup(f.root) as ProjectGroup).members[1].fallbackRun?.stopped, true);
+  assert.equal(f.opened.length, 1);
+  assert.ok((await f.events()).some(row => row.from === 'system' && row.text.includes('暂无可用备选身份，已暂停运行')));
+});
 
 test('a create-429 queues the original message and delivers it after automatic Claude fallback', async t => {
   const f = await fixture(t, 'auto', ['worker'], true);

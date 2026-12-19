@@ -242,7 +242,8 @@ export interface SecretaryMessage {
   attachments?: ChatImageAttachment[];
   mediaAttachments?: SecretaryMediaAttachment[];
   xAttachmentOnly?: true;
-  kind?: 'chat' | 'escalation' | 'action-result' | 'group-reply' | 'recovery' | 'patrol' | 'team-plan' | 'quota-alert' | 'channel-delivery-failed' | 'turn-failed';
+  kind?: 'chat' | 'escalation' | 'action-result' | 'group-reply' | 'recovery' | 'patrol' | 'team-plan' | 'quota-alert' |
+    'channel-delivery-failed' | 'turn-failed' | 'scheduled-task';
   channelSource?: SecretaryChannelSource;
   quotaAlert?: SecretaryQuotaAlert;
   escalation?: { workspaceId: string; groupName: string; escalatedId: string; escalateMinutes: number };
@@ -326,7 +327,7 @@ function isCompletedSecretaryTurn({ role, kind }: SecretaryChatEntry) {
 }
 export type ApprovalDraft = Omit<SecretaryApproval, 'id' | 'createdAt' | 'status'>;
 export type PersistedTurn = { messageId: string; chatSeq?: number; prompt: string; sent?: boolean; escalation?: SecretaryMessage['escalation']; patrol?: true;
-  patrolWorkspaceIds?: string[]; groupReplyWorkspaceId?: string; channelSource?: SecretaryChannelSource;
+  patrolWorkspaceIds?: string[]; groupReplyWorkspaceId?: string; channelSource?: SecretaryChannelSource; scheduledTask?: true;
   attachments?: ChatImageAttachment[]; mediaAttachments?: SecretaryMediaAttachment[]; xAttachmentOnly?: true };
 
 const versionSchema = z.string().regex(/^1(?:\.\d+){0,2}$/);

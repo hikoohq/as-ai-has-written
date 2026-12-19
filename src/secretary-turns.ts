@@ -4,6 +4,8 @@ import { extractMarkdownLocalImages, formatAttachmentPromptBlock, resolveHarness
 import type { AskUserCancelReason, AskUserCoordinator } from './ask-user.js';
 import type { Chat } from './chat.js';
 import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
+import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, sanitizeRuntimeErrorSummary,
+  type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import type { IdleWatcher } from './idle-watch.js';
 import type { SessionSummary } from './members.js';
 import { resolveSecretaryPermissions } from './secretary-permissions.js';
@@ -13,11 +15,12 @@ import { hasGroupSecretary } from './store.js';
 type Turn = PersistedTurn & {
   epoch: number; foreground?: boolean; timer?: NodeJS.Timeout; sentAttachmentPaths?: Set<string>; restartIntent?: RestartIntent;
 };
-type Running = { turn: Turn; sessionId: string; adopted?: boolean; questionsClosed?: true };
-type Reply = { entry?: SecretaryChatEntry; attachments?: ChannelAttachment[]; failure?: { message: string; outcome: DeliveryOutcome } };
+type Running = { turn: Turn; sessionId: string; adopted?: boolean; questionsClosed?: true; terminal?: FinishedTurn };
+type Reply = { entry?: SecretaryChatEntry; attachments?: ChannelAttachment[]; failure?: { message: string; outcome: DeliveryOutcome }; runtime?: RuntimeTurnObservation };
 type RestartIntent = { confirmed?: boolean; deferred?: Reply };
 export type RestartIntentHandle = { commit: () => Promise<void>; rollback: () => Promise<void> };
-type TerminalEvent = Extract<HarnessTurnEvent, { type: 'turn-completed' | 'turn-failed' | 'session-closed' }>;
+type FinishedTurn = Extract<HarnessTurnEvent, { type: 'turn-completed' | 'turn-failed' }>;
+type TerminalEvent = FinishedTurn | Extract<HarnessTurnEvent, { type: 'session-closed' }>;
 type AdoptionCompletion = { turn: PersistedTurn; reply: Reply };
 type Session = { id: string; warnings: { code: string }[] };
 
@@ -27,10 +30,11 @@ const failedReply = (message: string, outcome: DeliveryOutcome = 'unverified'): 
 
 function turnReply(result: HarnessTurnResult): Reply {
   if (!result.accepted) {
-    return failedReply('消息没发出，所选 AI 引擎暂未接收请求。请先检查秘书对应的 AI 引擎状态后重试。', 'not-sent');
+    return failedReply(sanitizeRuntimeErrorSummary(result.error ?? '') ||
+      '消息没发出，所选 AI 引擎暂未接收请求。请先检查秘书对应的 AI 引擎状态后重试。', 'not-sent');
   }
   if (result.complete === false || result.error) {
-    const message = result.complete === false ? deliveryInterruptedMessage : deliveryFollowUpMessage;
+    const message = result.complete === false ? sanitizeRuntimeErrorSummary(result.error ?? '') || deliveryInterruptedMessage : deliveryFollowUpMessage;
     const outcome = result.complete === false ? 'unverified' : 'follow-up-failed';
     return result.text ? { entry: { role: 'secretary', kind: 'chat', text: result.text + '\n\n' + message },
       failure: { message, outcome } } : failedReply(message, outcome);
@@ -43,7 +47,8 @@ const isTerminal = (event: HarnessTurnEvent): event is TerminalEvent =>
 const terminalId = (event: TerminalEvent) => event.type === 'turn-completed' ? event.result.messageId
   : event.type === 'turn-failed' ? event.messageId : undefined;
 const terminalReply = (event: TerminalEvent) => event.type === 'turn-completed'
-  ? turnReply(event.result) : failedReply(deliveryUnverifiedMessage);
+  ? turnReply(event.result) : failedReply(event.type === 'turn-failed' ? sanitizeRuntimeErrorSummary(event.error) || deliveryUnverifiedMessage
+    : deliveryUnverifiedMessage);
 
 export class SecretaryTurns {
   private readonly pending = new Map<string, Turn>();
@@ -54,6 +59,7 @@ export class SecretaryTurns {
   private unknownSessionId?: string;
   private pumping = false;
   private checkingDispatch = false;
+  private settlingRuntime = false;
 
   constructor(private readonly item: SecretaryItemStore, private readonly askUser: AskUserCoordinator, private readonly chat: Chat, private readonly idleWatch: IdleWatcher,
     private readonly open: (epoch: number) => Promise<Session | undefined>, private readonly changed: () => void,
@@ -61,12 +67,14 @@ export class SecretaryTurns {
     private readonly onReply?: (text: string, messageId?: string, attachments?: ChannelAttachment[]) => void | Promise<unknown>,
     private readonly onFailure?: (messageId: string, outcome: DeliveryOutcome) => void, private readonly canDispatch = () => true,
     private readonly onIdle?: () => void, private readonly beforeDispatch?: () => Promise<boolean | void>,
-    private readonly isDisposed = () => false) {}
+    private readonly isDisposed = () => false,
+    private readonly checkRuntime?: (turn: RuntimeTurnObservation, requeue: () => Promise<boolean>) => Promise<RuntimeFallbackOutcome>) {}
 
   private get queue() { return this.chat.store.queue; }
   get busy() { return this.pending.size > 0 || !!this.unknownSessionId; }
-  get dispatching() { return this.pumping || !!this.running || !!this.unknownSessionId || !!this.restartTurn; }
-  get inFlight() { return this.pumping && !this.checkingDispatch || !!this.running || !!this.unknownSessionId; }
+  get dispatching() { return this.settlingRuntime || this.pumping || !!this.running || !!this.unknownSessionId || !!this.restartTurn; }
+  get inFlight() { return this.pumping && !this.checkingDispatch && !this.settlingRuntime || !!this.running || !!this.unknownSessionId; }
+  get isSettlingRuntime() { return this.settlingRuntime; }
   get firstPendingSeq() { return this.pending.values().next().value?.chatSeq; }
   get escalation() { return this.running?.turn.escalation; }
   get isPatrol() { return this.running?.turn.patrol === true; }
@@ -125,6 +133,7 @@ export class SecretaryTurns {
       const pending = await this.item.readPendingTurns();
       const row = await this.item.appendChat(entry);
       const turn: PersistedTurn = { messageId: row.id, chatSeq: row.seq, prompt, escalation: row.escalation, ...(entry.kind === 'patrol' && { patrol: true }),
+        ...(entry.kind === 'scheduled-task' && { scheduledTask: true }),
         ...(patrolWorkspaceIds && { patrolWorkspaceIds }), ...(row.groupReply && { groupReplyWorkspaceId: row.groupReply.workspaceId }),
         ...(row.channelSource && { channelSource: row.channelSource }),
         ...(row.attachments && { attachments: row.attachments }), ...(row.mediaAttachments && { mediaAttachments: row.mediaAttachments }),
@@ -161,6 +170,11 @@ export class SecretaryTurns {
         ?? this.adoptionEvents.find((event): event is TerminalEvent => event.type === 'session-closed');
       const running = status.state === 'running' || Boolean(turn?.sent && this.adoptionEvents.some(event =>
         event.type === 'turn-started' && event.messageId === turn.messageId));
+      if (turn?.sent && this.checkRuntime && terminal && terminal.type !== 'session-closed' && runtimeTerminal(id, terminal)?.failed) {
+        this.load(pending, epoch);
+        this.adoptRunning(turn.messageId, id);
+        return;
+      }
       if (turn?.sent && (terminal || !running)) {
         pending.shift();
         const reply = await this.prepareReply(terminal ? terminalReply(terminal) : failedReply(deliveryUnverifiedMessage), this.pending.get(turn.messageId));
@@ -337,6 +351,7 @@ export class SecretaryTurns {
 
   private async send(turn: Turn): Promise<Reply | undefined> {
     let attempted = false;
+    let sessionId: string | undefined;
     try {
       if (turn.escalation && !(await this.escalationActive(turn.escalation))) return {};
       if (turn.patrol && !await this.patrolEnabled()) return {};
@@ -359,17 +374,33 @@ export class SecretaryTurns {
       const claimed = await this.claim(turn, session.id);
       if (claimed === 'revoked') return {};
       if (!claimed) return;
+      sessionId = session.id;
       const text = turn.prompt + formatAttachmentPromptBlock(images) + media.prompt;
       attempted = true;
       const result = await this.chat.delivery.members.call<HarnessTurnResult>('harness.send', {
         sessionId: session.id, messageId: turn.messageId, text,
         ...(images.length && { attachments: images }),
       });
-      return turnReply(result);
+      const reported = this.runtimeFromEvent(turn, session.id);
+      const response = runtimeResult(session.id, turn.messageId, result);
+      const runtime = response?.failed ? response : reported?.failed ? reported : response ?? reported;
+      const reply = runtime?.failed && reported?.failed && !result.error ? failedReply(
+        sanitizeRuntimeErrorSummary(reported.error ?? '') || deliveryInterruptedMessage,
+      ) : turnReply(result);
+      return { ...reply, runtime };
     } catch (error) {
       const { outcome, reason } = deliveryIssue(error, attempted);
-      return failedReply(outcome === 'not-sent' ? '消息没发出，' + reason + '。' : reason, outcome);
+      const detail = error instanceof Error ? classifyRuntimeTurnError(error.message) : undefined;
+      const runtime = sessionId ? this.runtimeFromEvent(turn, sessionId) ?? (detail
+        ? { sessionId, messageId: turn.messageId, failed: true, error: error instanceof Error ? error.message : undefined } : undefined) : undefined;
+      const summary = detail?.summary || (runtime && sanitizeRuntimeErrorSummary(runtime.error ?? ''));
+      return { ...failedReply(summary || (outcome === 'not-sent' ? '消息没发出，' + reason + '。' : reason), outcome), runtime };
     }
+  }
+
+  private runtimeFromEvent(turn: Turn, sessionId: string) {
+    const terminal = this.running?.turn === turn ? this.running.terminal : undefined;
+    return terminal && runtimeTerminal(sessionId, terminal);
   }
 
   private async finalize(turn: Turn, reply: Reply) {
@@ -462,8 +493,32 @@ export class SecretaryTurns {
 
   private async finish(turn: Turn, reply: Reply) {
     if (this.running?.turn === turn) this.stopQuestions('session_closed');
+    if (reply.runtime && this.checkRuntime && this.pending.has(turn.messageId) && !turn.restartIntent) {
+      if (!reply.runtime.failed) await this.checkRuntime(reply.runtime, async () => false);
+      else if (!this.settlingRuntime) {
+        this.settlingRuntime = true;
+        if (this.running?.turn === turn) this.running = undefined;
+        try {
+          const outcome = await this.checkRuntime(reply.runtime, () => this.requeueRuntimeTurn(turn));
+          if (outcome === 'switched') return;
+        } finally { this.settlingRuntime = false; }
+      }
+    }
     const prepared = await this.queue.run(() => this.finalize(turn, reply));
     if (prepared) await this.publishReply(turn, prepared);
+  }
+
+  private requeueRuntimeTurn(turn: Turn) {
+    return this.queue.run(() => this.item.withWriteLock(async () => {
+      if (this.isDisposed() || !this.pending.has(turn.messageId)) return false;
+      const pending = await this.item.readPendingTurns();
+      const head = pending[0];
+      if (head?.messageId !== turn.messageId) return false;
+      head.sent = false;
+      await this.item.savePendingTurns(pending);
+      turn.sent = false;
+      return true;
+    }));
   }
 
   private notifyReply(text: string, messageId?: string, attachments?: ChannelAttachment[]) {
@@ -518,6 +573,14 @@ export class SecretaryTurns {
     const running = this.running;
     const matches = running?.sessionId === sessionId && (event.type === 'session-closed' || terminalId(event) === running.turn.messageId);
     if (matches) this.stopQuestions('session_closed');
+    if (matches && event.type !== 'session-closed') {
+      running.terminal = event;
+      if (running.adopted && !running.turn.restartIntent) {
+        void this.finish(running.turn, { ...terminalReply(event), runtime: runtimeTerminal(sessionId, event) })
+          .catch(this.log).finally(() => this.kick());
+        return;
+      }
+    }
     void this.queue.run(async () => {
       if (this.unknownSessionId === sessionId) {
         this.unknownSessionId = undefined;

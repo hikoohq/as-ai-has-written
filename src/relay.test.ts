@@ -13,7 +13,7 @@ import { GatewayQuota } from './quota.js';
 import { RelayStore, type RelayThreadState } from './relay-store.js';
 import { RelayService } from './relay-runner.js';
 import type { RelayEventInput } from './relay-types.js';
-import { INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_QUESTION_TOOL_RULE } from './rules.js';
+import { INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, NO_BLOCKING_SCHEDULE_RULE } from './rules.js';
 import { deferred, fixtureContext, fixtureHost, fixtureMcp, fixturePlugin, harnessEvents, pngUpload, secretaryFixture, stamp, until } from '../testing/groups.js';
 
 async function completionFixture(t: TestContext) {
@@ -237,8 +237,8 @@ test('relay opens native sessions, reuses warm identities and rebuilds when resu
   assert.equal((await f.turn('switch', b)).syncMode, 'full');
   const firstOpen = f.called('sessions.open')[0];
   assert.deepEqual(firstOpen.hostMcp, [{ name: 'hikoo-relay' }]);
-  assert.equal((firstOpen.extra as Document).systemPrompt, firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE);
-  assert.equal((f.called('sessions.open')[1].extra as Document).systemPrompt, secondPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE);
+  assert.equal((firstOpen.extra as Document).systemPrompt, firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE + '\n\n' + NO_BLOCKING_SCHEDULE_RULE);
+  assert.equal((f.called('sessions.open')[1].extra as Document).systemPrompt, secondPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE + '\n\n' + NO_BLOCKING_SCHEDULE_RULE);
   const builtin = await f.rpc<BuiltinMcpListResult>('hostMcp.builtin.list');
   assert.deepEqual(new Set(builtin.items.map(({ name, scope }) => `${name}:${scope}`)),
     new Set(['hikoo-group-chat:member', 'hikoo-secretary:secretary', 'hikoo-relay:relay']));
@@ -504,7 +504,7 @@ test('relay uses plain-text questions when the engine does not support host MCP'
   await f.turn('choose', b);
   const opened = f.called('sessions.open').at(-1)!;
   assert.equal(opened.hostMcp, undefined);
-  assert.equal((opened.extra as Document).systemPrompt, secondPrompt + '\n\n' + NO_BLOCKING_QUESTION_TOOL_RULE);
+  assert.equal((opened.extra as Document).systemPrompt, secondPrompt + '\n\n' + NO_BLOCKING_QUESTION_TOOL_RULE + '\n\n' + NO_BLOCKING_SCHEDULE_RULE);
 });
 
 test('warm return excludes the target identity’s own reply after its sync cursor', async t => {
@@ -535,7 +535,7 @@ test('relay stages per-identity overrides and rebuilds on the next turn that cha
   await f.rpc('relay.send', { ...f.key, text: 'use staged parameters', contextWindowTokens: override.contextWindowTokens });
   const { meta, events } = await f.idle();
   assert.deepEqual(f.called('sessions.open').at(-1)?.extra,
-    { title: staged.title, systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE, ...override });
+    { title: staged.title, systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE + '\n\n' + NO_BLOCKING_SCHEDULE_RULE, ...override });
   assert.match(f.sent(), /original decision[\s\S]*use staged parameters/);
   const applied = meta.participantSessions['identity:first'];
   assert.notEqual(applied.recordId, original.recordId);
@@ -564,7 +564,7 @@ test('relay stages per-identity overrides and rebuilds on the next turn that cha
   assert.ok(defaultReply?.type === 'assistant');
   assert.deepEqual([defaultReply.syncMode, defaultReply.model], ['rebuild', presetModel]);
   assert.deepEqual(f.called('sessions.open').at(-1)?.extra,
-    { title: meta.title, systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE });
+    { title: meta.title, systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE + '\n\n' + NO_BLOCKING_SCHEDULE_RULE });
 });
 
 test('relay rejects invalid overrides in send and updatePolicy with INVALID_ARGUMENT', async t => {
@@ -613,11 +613,11 @@ test('relay validates override targets and filters saved values after adapter ca
   const rebuilt = await f.turn('Continue with supported parameters');
   assert.deepEqual([rebuilt.syncMode, rebuilt.model], ['rebuild', presetModel]);
   assert.deepEqual(f.called('sessions.open').at(-1)?.extra, { title: (await f.get()).meta.title,
-    systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE });
+    systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE + '\n\n' + NO_BLOCKING_SCHEDULE_RULE });
   await f.send('/handoff');
   const after = await f.get();
   assert.deepEqual(f.called('sessions.open').at(-1)?.extra, { title: after.meta.title,
-    systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE });
+    systemPrompt: firstPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE + '\n\n' + NO_BLOCKING_SCHEDULE_RULE });
   assert.equal(after.meta.participantSessions['identity:first'].appliedOverride, undefined);
   assert.deepEqual(after.meta.identityOverrides?.['identity:first'], saved);
 
@@ -977,7 +977,7 @@ test('/handoff seeds once, switches to a new identity and records the shared anc
   assert.ok(seeds.every(row => row.predecessorRecordId === before.meta.participantSessions['identity:first'].recordId));
   assert.ok(seeds.every(row => String((row.handoff as Document).prompt).length <= 11_000));
   const override = { model: 'second/custom', reasoningEffort: 'high', contextWindowTokens: 256_000 };
-  assert.deepEqual(seeds.at(-1)?.extra, { title: before.meta.title, systemPrompt: secondPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE, ...override });
+  assert.deepEqual(seeds.at(-1)?.extra, { title: before.meta.title, systemPrompt: secondPrompt + '\n\n' + INTERACTIVE_ASK_USER_RULE + '\n\n' + NO_BLOCKING_SCHEDULE_RULE, ...override });
   assert.deepEqual(rotated.meta.identityOverrides?.['harness:second'], override);
   assert.deepEqual(rotated.meta.participantSessions['harness:second'].appliedOverride, override);
   f.intercept();

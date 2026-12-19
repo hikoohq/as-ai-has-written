@@ -19,7 +19,7 @@ import { privateHandoffSummary } from './session-rotation.js';
 import { remoteTui, TuiHistory, TuiTakeover } from './tui-takeover.js';
 import { chatBody, composePromptWithQuotes } from './quotes.js';
 import { buildRelayContext, planRelaySync, relayReply } from './relay-context.js';
-import { INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_QUESTION_TOOL_RULE } from './rules.js';
+import { INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, NO_BLOCKING_SCHEDULE_RULE } from './rules.js';
 import { RelayStore, type RelayThreadState } from './relay-store.js';
 import { removeWorkspaceWorktree } from './worktree-fallback.js';
 import { identityKey, threadKey,
@@ -122,7 +122,7 @@ function updateIdentityOverride(meta: RelayThreadMeta, ref: CoreIdentityRef, pat
 }
 
 function buildRelaySystemPrompt(identity: CoreIdentityItem, askUserMounted: boolean) {
-  return [identity.systemPrompt?.trim(), askUserMounted ? INTERACTIVE_ASK_USER_RULE : NO_BLOCKING_QUESTION_TOOL_RULE]
+  return [identity.systemPrompt?.trim(), askUserMounted ? INTERACTIVE_ASK_USER_RULE : NO_BLOCKING_QUESTION_TOOL_RULE, NO_BLOCKING_SCHEDULE_RULE]
     .filter(Boolean).join('\n\n');
 }
 

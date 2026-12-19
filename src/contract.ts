@@ -9,6 +9,7 @@ import { askUserToolSchema } from './ask-user.js';
 import { parseFallbackIdentityHints } from './market-identity-match.js';
 import { SECRETARY_MENTION_PREFIX } from './rules.js';
 import { SECRETARY_PERMISSION_DOMAINS } from './secretary-permissions.js';
+import { scheduleTaskInputSchema } from './scheduled-tasks.js';
 export type { SecretaryMediaAttachment } from './secretary-store.js';
 export type { AskUserAnswerEntry, AskUserPendingItem, AskUserQuestion, AskUserScope } from './ask-user.js';
 export type { WorkspaceCleanupSummary, WorkspaceInspectTargetsResult, WorkspaceOwnership, WorkspaceTargetMode } from '@hikoo-core/ai-law-contracts';
@@ -207,7 +208,15 @@ const searchContextSchema = z.strictObject({
 export const secretaryMemorySchema = z.string().refine(value => Buffer.byteLength(value) <= 64 * 1024, 'MEMORY.md must be at most 64 KiB.');
 const askUserTool = mcpTool(askUserToolSchema,
   'Ask the user one or more questions with selectable options in Hikoo. Waits for the user to answer or cancel. If unavailable, ask in plain text.');
+const scheduleDescription = 'Schedule a one-time or recurring Hikoo prompt. Provide exactly one of delayMinutes, runAt, or intervalMinutes. Returns immediately after saving.';
+const scheduleActions = {
+  list_scheduled_tasks: mcpTool(z.strictObject({ includeInactive: z.boolean().optional() }),
+    'List scheduled prompts for this conversation.', { readOnlyHint: true }),
+  cancel_scheduled_task: mcpTool(z.strictObject({ taskId: hikooIdSchema }), 'Cancel a scheduled prompt.'),
+};
 const secretaryTools = {
+  schedule_task: mcpTool(scheduleTaskInputSchema.omit({ targetMemberId: true }), scheduleDescription),
+  ...scheduleActions,
   ask_user: askUserTool,
   send_attachment: mcpTool(z.strictObject({
     path: z.string().min(1).max(4096), kind: z.enum(CHANNEL_ATTACHMENT_KINDS).optional(),
@@ -284,6 +293,8 @@ export function parseSecretaryTool(tool: unknown, input: unknown): SecretaryTool
 }
 
 const groupTools = {
+  schedule_task: mcpTool(scheduleTaskInputSchema, scheduleDescription + ' The lead can name another enabled member as the target.'),
+  ...scheduleActions,
   send_message: mcpTool(z.strictObject({
     ...messageFields, mentions: z.array(groupMentionSchema).optional(), cc: z.array(groupMentionSchema).optional(), handledMessageId: nonEmptyStringSchema.optional(),
   }), 'Publish a group message. Only text sent with this tool reaches the group; ordinary session output does not. Provide text, parts, or both (when both are given, text is the shared preamble). Optional parts is an array of { to: string[], text: string } segments rendered in one merged bubble while delivering only the shared preamble plus each recipient’s own segments (members in parts[].to are automatically added to mentions; recipients woken only via mentions or replyTo without a matching segment receive the shared preamble, or the full flattened text if no preamble is given). Member IDs in mentions queue delivery to idle members or steer running members. In an active, unarchived group, an explicit mention also starts an enabled standby member with no session error or quota pause. Use cc to copy recipients without waking them or creating deliveries. The lead and members in groups with allowNonLeadSecretaryContact enabled may also use secretary contact tokens from list_members: mentions wake the secretary, and cc silently supplies context when the secretary next handles this group. Other members should report to the lead. Include only recipients who need to act now. Optional replyTo references an existing message ID to quote and notify its author (distinct from handledMessageId). handledMessageId is the ID of the message being handled; it defaults to the latest message delivered to you.'),

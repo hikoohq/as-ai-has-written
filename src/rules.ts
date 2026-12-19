@@ -162,9 +162,11 @@ export function readWindow(events: GroupEvent[], cursor: number, ackSeq?: number
   return { cursor: nextCursor, messages, endSeq: messages.at(-1)?.seq ?? nextCursor };
 }
 export function mustDeliverBehindCursor(reason?: string): boolean {
-  return reason === 'USER_REQUESTED_RESEND' || reason === 'STEER_FALLBACK_QUEUED' || reason === AUTO_ROTATE_HANDOFF;
+  return reason === 'USER_REQUESTED_RESEND' || reason === 'STEER_FALLBACK_QUEUED' ||
+    reason === AUTO_ROTATE_HANDOFF || reason === RUNTIME_FALLBACK_REQUEUE;
 }
 export const AUTO_ROTATE_HANDOFF = 'AUTO_ROTATE_HANDOFF';
+export const RUNTIME_FALLBACK_REQUEUE = 'RUNTIME_FALLBACK_REQUEUE';
 export function pendingBatch(events: GroupEvent[], memberId: string, cursor: number): { pending: Delivery[]; messages: Message[]; endSeq: number } {
   const pending = [...deliveries(events).values()].filter(d => d.to === memberId && d.status === 'queued');
   const byMessage = new Map(pending.map(d => [d.messageId, d]));
@@ -262,6 +264,8 @@ const secretaryContactRestriction = (leadMemberId: string) =>
   `本组未开放普通成员直接联系秘书，汇报进展或升级请 @ 本组负责人（${leadMemberId}）。`;
 export const NO_BLOCKING_QUESTION_TOOL_RULE =
   '【对话交互约束】当前对话经由 Hikoo 转发，用户看不到原生客户端的交互式弹窗。严禁调用 ask_question、AskUserQuestion 等阻塞式提问工具；如需用户确认、选择或补充信息，请一律以纯文本列出选项并结束本轮，等待用户回复。';
+export const NO_BLOCKING_SCHEDULE_RULE =
+  '【定时与等待约束】严禁调用引擎私有 schedule、CronCreate、CronList、CronDelete、ScheduleWakeup 等会话内定时/轮询工具，禁止在当前回合用 sleep 循环死等异步任务。需要定时检查或延时提醒时，请调用已挂载的 Hikoo 原生定时工具（schedule_task / list_scheduled_tasks / cancel_scheduled_task）；等待外部或成员异步回复时直接结束本轮，等待系统自动唤醒。';
 export const GROUP_CHAT_CHANNEL_RULE =
   '【群聊通道约束】普通文本输出群聊与组长不可见；任何汇报、交棒或收到确认必须调用 hikoo-group-chat 的 send_message 或 ack_message。';
 export const INTERACTIVE_ASK_USER_RULE =
@@ -302,7 +306,7 @@ export function teamPrompt(group: Group, memberId: string, worktrees?: string, i
   lines.push(WORKSPACE_SERVICES_MCP_RULE);
   lines.push(TEAM_TOOL_REQUEST_RULE);
   if (sandboxEnabled) lines.push(WORKSPACE_SANDBOX_PREVIEW_RULE);
-  lines.push(NO_BLOCKING_QUESTION_TOOL_RULE, GROUP_CHAT_CHANNEL_RULE);
+  lines.push(NO_BLOCKING_QUESTION_TOOL_RULE, NO_BLOCKING_SCHEDULE_RULE, GROUP_CHAT_CHANNEL_RULE);
   return lines.join('\n');
 }
 
@@ -311,11 +315,12 @@ export function normalizePromptForResume(prompt: string | undefined, identityPro
   if (!prompt?.startsWith(identityPrefix)) return prompt;
   let team = prompt.slice(identityPrefix.length);
   const contextStart = team.lastIndexOf('\n\n' + ROTATION_CONTEXT_HEADER + '\n');
-  if (contextStart >= 0 && [GROUP_CHAT_CHANNEL_RULE, NO_BLOCKING_QUESTION_TOOL_RULE]
+  if (contextStart >= 0 && [GROUP_CHAT_CHANNEL_RULE, NO_BLOCKING_SCHEDULE_RULE, NO_BLOCKING_QUESTION_TOOL_RULE]
     .some(rule => team.slice(0, contextStart).endsWith('\n' + rule)))
     team = team.slice(0, contextStart);
   for (const rule of [
-    GROUP_CHAT_CHANNEL_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, WORKSPACE_SANDBOX_PREVIEW_RULE, TEAM_TOOL_REQUEST_RULE, WORKSPACE_SERVICES_MCP_RULE,
+    GROUP_CHAT_CHANNEL_RULE, NO_BLOCKING_SCHEDULE_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, WORKSPACE_SANDBOX_PREVIEW_RULE,
+    TEAM_TOOL_REQUEST_RULE, WORKSPACE_SERVICES_MCP_RULE,
   ]) {
     if (team.endsWith('\n' + rule)) team = team.slice(0, -rule.length - 1);
   }

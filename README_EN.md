@@ -1,7 +1,7 @@
 [简体中文](./README.md) | English
 
 [![Hikoo](https://img.shields.io/badge/Project-Hikoo-blue)](https://github.com/hikoohq/hikoo)
-[![Releases](https://img.shields.io/badge/Desktop-Releases-blue)](https://github.com/hikoohq/hikoo/releases)
+[![Releases](https://img.shields.io/badge/Desktop-Releases-blue)](https://github.com/hikoohq/hikoo/releases/latest)
 [![Website](https://img.shields.io/badge/Hikoo-Website-555)](https://hikoohq.com)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-green)](./LICENSE)
 
@@ -19,9 +19,9 @@ As AI Has Written is Hikoo's built-in collaboration plugin. Its workbench brings
 
 ## Download & Install
 
-Choose the installer for your operating system and architecture on [Hikoo Releases](https://github.com/hikoohq/hikoo/releases) or the [Hikoo download page](https://hikoohq.com/download). Choose the `Hikoo-` installer. As AI Has Written comes with the main app.
+The Hikoo main app is published in `hikoohq/hikoo`. Choose the `Hikoo-` installer for your operating system and architecture from [Hikoo Releases](https://github.com/hikoohq/hikoo/releases/latest).
 
-All six desktop apps are released through `hikoohq/hikoo`. This repository hosts the plugin source.
+As AI Has Written comes with the Hikoo main app. This repository hosts the source for the built-in plugin.
 
 ## Build from Source
 
@@ -52,6 +52,6 @@ To run a step separately, use `pnpm run build` to build the plugin, `pnpm run ty
 
 ## Related Repositories & License
 
-- [Hikoo](https://github.com/hikoohq/hikoo) hosts the product overview and desktop releases.
+- [Hikoo](https://github.com/hikoohq/hikoo) hosts the product overview and main app installers.
 - [Vortex of AI](https://github.com/hikoohq/vortex-of-ai) supplies the desktop foundation and plugin runtime.
 - This repository is licensed under [AGPL-3.0-only](./LICENSE).

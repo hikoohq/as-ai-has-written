@@ -1,7 +1,7 @@
 简体中文 | [English](./README_EN.md)
 
 [![Hikoo](https://img.shields.io/badge/Project-Hikoo-blue)](https://github.com/hikoohq/hikoo)
-[![Releases](https://img.shields.io/badge/Desktop-Releases-blue)](https://github.com/hikoohq/hikoo/releases)
+[![Releases](https://img.shields.io/badge/Desktop-Releases-blue)](https://github.com/hikoohq/hikoo/releases/latest)
 [![Website](https://img.shields.io/badge/Hikoo-Website-555)](https://hikoohq.com)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-green)](./LICENSE)
 
@@ -19,9 +19,9 @@
 
 ## 下载安装
 
-从 [Hikoo Releases](https://github.com/hikoohq/hikoo/releases) 或 [Hikoo 下载页](https://hikoohq.com/download) 选择适合系统与架构的安装包。请选择 `Hikoo-` 主应用安装包，如AI所书随主应用安装。
+Hikoo 主应用在 `hikoohq/hikoo` 发布。请从 [Hikoo Releases](https://github.com/hikoohq/hikoo/releases/latest) 选择适合系统与架构的 `Hikoo-` 安装包。
 
-Hikoo 的六款桌面应用统一在 `hikoohq/hikoo` 发布，本仓提供插件源码。
+如AI所书随 Hikoo 主应用安装，本仓提供该内置插件的源码。
 
 ## 从源码构建
 
@@ -52,6 +52,6 @@ Hikoo 的六款桌面应用统一在 `hikoohq/hikoo` 发布，本仓提供插件
 
 ## 相关仓库与许可
 
-- [Hikoo 主仓](https://github.com/hikoohq/hikoo) 提供产品总览与桌面发版。
+- [Hikoo 主仓](https://github.com/hikoohq/hikoo) 提供产品总览与主应用安装包。
 - [Vortex of AI](https://github.com/hikoohq/vortex-of-ai) 提供桌面基座与插件运行时。
 - 本仓采用 [AGPL-3.0-only](./LICENSE) 许可。

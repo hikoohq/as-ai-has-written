@@ -1,5 +1,6 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { i18n } from "@hikoo-core/ai-weaver-ui";
 import type {
   GatewayQuotaSnapshot,
   HarnessAccountSummary,
@@ -17,6 +18,9 @@ import type { QuotaSnapshotMap } from "./identity-options.js";
 import {
   collectUsageOverviewAutoQuotaTargets,
   collectWorkspaceAutoQuotaDescriptors,
+  formatQuotaRefreshFeedback,
+  hasAnyPriorQuotaCache,
+  resolveQuotaRefreshOutcome,
   resolveSecretaryAutoQuotaDescriptor,
   resolveUsageRowQuotaSnapshot,
   selectRefreshedWorkspaceQuotaKeys,
@@ -381,5 +385,136 @@ describe("As AI Has Written quota auto-refresh frontend helpers", () => {
       ),
       ["account:acc-fresh", "gateway:gw-fresh"],
     );
+  });
+});
+
+describe("quota refresh feedback cache-aware copy (TODO #AE)", () => {
+  it("distinguishes first-time no-cache failures from cached fallbacks in zh-CN and en", () => {
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      // Never had any cache: must NOT claim a prior cache was kept
+      const noCacheMembers = formatQuotaRefreshFeedback({
+        target: "members",
+        totalSnapshots: 1,
+        freshCount: 0,
+        hasPriorCache: false,
+      });
+      assert.equal(noCacheMembers.outcome, "no-cache");
+      assert.equal(noCacheMembers.error, true);
+      assert.equal(noCacheMembers.text, "暂未获取到额度记录，请发起一次对话或稍后再试。");
+      assert.equal(noCacheMembers.text.includes("已保留上次缓存"), false);
+
+      const noCacheSec = formatQuotaRefreshFeedback({
+        target: "secretary",
+        totalSnapshots: 1,
+        freshCount: 0,
+        hasPriorCache: false,
+      });
+      assert.equal(noCacheSec.outcome, "no-cache");
+      assert.equal(noCacheSec.error, true);
+      assert.equal(noCacheSec.text, "暂未获取到额度记录，请发起一次对话或稍后再试。");
+
+      // Prior cache existed: keep the legacy "cached fallback kept" wording
+      const cached = formatQuotaRefreshFeedback({
+        target: "members",
+        totalSnapshots: 1,
+        freshCount: 0,
+        hasPriorCache: true,
+      });
+      assert.equal(cached.outcome, "kept-cache");
+      assert.equal(cached.error, true);
+      assert.equal(cached.text, "未取得最新额度，已保留上次缓存。");
+
+      // Fresh data: success with no error tone
+      const fresh = formatQuotaRefreshFeedback({
+        target: "members",
+        totalSnapshots: 2,
+        freshCount: 1,
+        hasPriorCache: false,
+      });
+      assert.equal(fresh.outcome, "refreshed");
+      assert.equal(fresh.error, false);
+      assert.equal(fresh.text, "已刷新成员额度。");
+      const freshSec = formatQuotaRefreshFeedback({
+        target: "secretary",
+        totalSnapshots: 1,
+        freshCount: 1,
+        hasPriorCache: true,
+      });
+      assert.equal(freshSec.outcome, "refreshed");
+      assert.equal(freshSec.text, "已刷新秘书额度。");
+
+      // Zero queryable snapshots for members keeps the dedicated empty message
+      const emptyMembers = formatQuotaRefreshFeedback({
+        target: "members",
+        totalSnapshots: 0,
+        freshCount: 0,
+        hasPriorCache: false,
+      });
+      assert.equal(emptyMembers.outcome, "empty");
+      assert.equal(emptyMembers.text, "当前没有可查询的成员额度。");
+
+      i18n.set("en");
+      const enNoCache = formatQuotaRefreshFeedback({
+        target: "members",
+        totalSnapshots: 1,
+        freshCount: 0,
+        hasPriorCache: false,
+      });
+      assert.equal(enNoCache.error, true);
+      assert.equal(/[\u4e00-\u9fff]/.test(enNoCache.text), false);
+      assert.equal(enNoCache.text.includes("cache"), false);
+      assert.equal(enNoCache.text, "No quota record available yet. Start a conversation or try again later.");
+      const enCached = formatQuotaRefreshFeedback({
+        target: "secretary",
+        totalSnapshots: 1,
+        freshCount: 0,
+        hasPriorCache: true,
+      });
+      assert.equal(enCached.text, "Couldn't fetch the latest quota; kept the last cached record.");
+      assert.equal(/[\u4e00-\u9fff]/.test(enCached.text), false);
+      const enEmpty = formatQuotaRefreshFeedback({
+        target: "secretary",
+        totalSnapshots: 1,
+        freshCount: 0,
+        hasPriorCache: false,
+      });
+      assert.equal(enEmpty.outcome, "no-cache");
+      assert.equal(enEmpty.text, "No quota record available yet. Start a conversation or try again later.");
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("detects prior cache only from non-empty checkedAt stamps and classifies outcomes strictly", () => {
+    assert.equal(hasAnyPriorQuotaCache(new Map<string, string | null>()), false);
+    assert.equal(
+      hasAnyPriorQuotaCache(new Map<string, string | null | undefined>([["account:a", null], ["gateway:g", "  "], ["harness:h", undefined]])),
+      false,
+    );
+    assert.equal(
+      hasAnyPriorQuotaCache(new Map<string, string | null>([["account:a", null], ["gateway:g", "2026-12-16T00:00:00.000Z"]])),
+      true,
+    );
+
+    assert.equal(resolveQuotaRefreshOutcome({ totalSnapshots: 0, freshCount: 0, hasPriorCache: true }), "empty");
+    assert.equal(resolveQuotaRefreshOutcome({ totalSnapshots: 3, freshCount: 0, hasPriorCache: false }), "no-cache");
+    assert.equal(resolveQuotaRefreshOutcome({ totalSnapshots: 3, freshCount: 0, hasPriorCache: true }), "kept-cache");
+    assert.equal(resolveQuotaRefreshOutcome({ totalSnapshots: 3, freshCount: 1, hasPriorCache: false }), "refreshed");
+  });
+
+  it("wires both workspace and secretary manual refresh callbacks through cache-aware feedback (no unconditional cache claim)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const root = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
+    const wsSrc = readFileSync(resolve(root, "ui/src/useWorkspaceData.ts"), "utf8");
+    const secSrc = readFileSync(resolve(root, "ui/src/SecretaryView.tsx"), "utf8");
+    for (const [name, src] of [["useWorkspaceData.ts", wsSrc], ["SecretaryView.tsx", secSrc]] as const) {
+      assert.equal(src.includes('"未取得最新额度，已保留上次缓存。"'), false, `${name} must not hardcode cached-fallback copy`);
+      assert.equal(src.includes("hasAnyPriorQuotaCache"), true, `${name} must check prior cache before claiming it was kept`);
+      assert.equal(src.includes("formatQuotaRefreshFeedback"), true, `${name} must use shared cache-aware feedback`);
+    }
   });
 });

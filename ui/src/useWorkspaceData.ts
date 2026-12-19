@@ -17,6 +17,8 @@ import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   collectWorkspaceAutoQuotaDescriptors,
+  formatQuotaRefreshFeedback,
+  hasAnyPriorQuotaCache,
   isIncomingQuotaNotOlder,
   projectIncomingQuotaForIdentity,
   selectRefreshedWorkspaceQuotaKeys,
@@ -868,6 +870,7 @@ export function useWorkspaceData({
           })) {
             prevCheckedAtByKey.set(desc.key, desc.checkedAt);
           }
+          const hasPriorCache = hasAnyPriorQuotaCache(prevCheckedAtByKey);
           const res = await bridge.invoke<{ snapshots?: (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[] }>(
             "members.quota.refresh",
             {
@@ -888,13 +891,8 @@ export function useWorkspaceData({
           await loadStatuses();
           if (seq !== wsLoadSeqRef.current) return;
           const total = Array.isArray(res?.snapshots) ? res.snapshots.length : 0;
-          if (total === 0) {
-            onStatus("当前没有可查询的成员额度。");
-          } else if (freshCount === 0) {
-            onStatus("未取得最新额度，已保留上次缓存。", true);
-          } else {
-            onStatus("已刷新成员额度。");
-          }
+          const feedback = formatQuotaRefreshFeedback({ target: "members", totalSnapshots: total, freshCount, hasPriorCache });
+          onStatus(feedback.text, feedback.error);
         } catch (err) {
           if (seq === wsLoadSeqRef.current) onStatus(formatVortexError(err), true);
         }

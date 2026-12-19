@@ -6,13 +6,11 @@ import {
   ConfigSectionCard,
   ConfirmDialog,
   deepEqualSlice,
-  evaluatePermissionModeSupport,
   Field,
   LightDialog,
   Notice,
+  PaperTooltip,
   PermissionModeField,
-  permissionModeBadgeLabel,
-  permissionModeLabel,
   ResourceIdField,
   StatusBadge,
   focusFormField,
@@ -26,7 +24,6 @@ import { AvatarPickerField } from "./AvatarPickerField.js";
 import { EffectiveToolsSection } from "./EffectiveToolsSection.js";
 import { t } from "./i18n.js";
 import {
-  formatIdentityDisplayName,
   navigateToLocalIdentity,
   resolveLocalIdentityTarget,
 } from "./identity-jump.js";
@@ -35,6 +32,7 @@ import { MemberFallbackChainField } from "./MemberFallbackChainField.js";
 import type { MarketIdentityHint } from "./market-identity-replace.js";
 import { formatMarketIdentityHintSummary, inspectMemberSeatSetup } from "./pending-setup.js";
 import {
+  buildMemberFallbackChainSummary,
   findMemberIndexByKeyOrId,
   memberDraftContentSignature,
   normalizeFallbackIdentities,
@@ -1030,14 +1028,15 @@ export function GroupMemberFields({
             member.tools.length;
           const hasManual = Boolean(member.instructions.trim());
           const effectivePerm = resolveEffectivePermissionMode(member, portable ? undefined : identities);
-          const seatTargetId = matchedIdentity?.targetId;
-          const seatCap = seatTargetId ? adapterCapabilities?.[seatTargetId] : undefined;
-          const seatPermUnsupported = Boolean(
-            effectivePerm &&
-              seatCap &&
-              !evaluatePermissionModeSupport(effectivePerm, { permissionModes: seatCap.permissionModes }).supported,
-          );
-          const seatEngineName = seatCap?.displayName?.trim() || (seatTargetId ? targetLabel(seatTargetId) : "");
+          const chain = buildMemberFallbackChainSummary({
+            identityRef: member.identityRef,
+            fallbackOrigin: portable ? undefined : member.fallbackOrigin,
+            fallbackIdentities: member.fallbackIdentities,
+            fallbackIdentityHints: member.fallbackIdentityHints,
+            identities,
+            primaryHint: member.identityHint,
+            primaryPending: seatSetup.pending,
+          });
           const tileHintSummary = formatMarketIdentityHintSummary(
             member.identityHint,
             member.recommendedHarness,
@@ -1094,6 +1093,43 @@ export function GroupMemberFields({
                   </StatusBadge>
                 </div>
                 {member.role && <div className="written-member-tile-role">{member.role}</div>}
+                <div
+                  className="written-member-chain"
+                  data-member-fallback-chain="true"
+                  data-chain-fallback-count={chain.fallbacks.length}
+                  data-chain-preview-count={chain.preview.length}
+                >
+                  <PaperTooltip label={chain.tooltip} className="written-member-chain-tip-anchor">
+                    <span className="written-member-chain-rail" aria-label={chain.tooltip}>
+                      {chain.preview.map((node, nodeIdx) => (
+                        <span key={`${node.role}-${node.id}-${node.rank}`} className="written-chain-seg">
+                          {nodeIdx > 0 && (
+                            <span className="written-chain-arrow" aria-hidden="true">→</span>
+                          )}
+                          <span
+                            className={`written-chain-node${node.role === "primary" ? " is-primary" : " is-fallback"}${node.active ? " is-active" : ""}${node.pending ? " is-pending" : ""}`}
+                            data-chain-role={node.role}
+                          >
+                            {node.role === "fallback" && (
+                              <span className="written-chain-rank" aria-hidden="true">{node.rank}</span>
+                            )}
+                            <span className="written-chain-name">{node.displayName}</span>
+                          </span>
+                        </span>
+                      ))}
+                      {chain.hiddenFallbackCount > 0 && (
+                        <span
+                          className="written-chain-more"
+                          aria-label={t("written.fallback.chain.moreHidden", "另有 {n} 个备用身份", {
+                            n: chain.hiddenFallbackCount,
+                          })}
+                        >
+                          +{chain.hiddenFallbackCount}
+                        </span>
+                      )}
+                    </span>
+                  </PaperTooltip>
+                </div>
                 {tileHintSummary && seatSetup.pending && (
                   <div className="written-member-tile-rec" title={`${t("written.pendingSetup.recPrefix", "模板推荐：")}${tileHintSummary}`}>
                     {t("written.pendingSetup.recInline", "模板推荐：{summary}", { summary: tileHintSummary })}
@@ -1102,43 +1138,6 @@ export function GroupMemberFields({
                 <div className="written-member-tile-tags">
                   {isLead && <span className="written-tile-tag is-lead">{t("written.memberModal.tagLead", "负责人")}</span>}
                   {isPatrol && <span className="written-tile-tag">{t("written.memberModal.tagPatrol", "巡检")}</span>}
-                  {effectivePerm && (
-                    <span
-                      className={`written-tile-tag written-tile-tag--perm ${seatPermUnsupported ? "is-unsupported" : `is-${effectivePerm}`}`}
-                      data-seat-permission={effectivePerm}
-                      data-seat-permission-unsupported={seatPermUnsupported ? "true" : undefined}
-                      title={
-                        seatPermUnsupported
-                          ? t(
-                              "written.perm.badgeUnsupportedTip",
-                              "{engine} 不支持「{mode}」，启动后按引擎默认权限运行",
-                              { engine: seatEngineName, mode: permissionModeLabel(effectivePerm) },
-                            )
-                          : permissionModeLabel(effectivePerm)
-                      }
-                    >
-                      {seatPermUnsupported
-                        ? t("written.perm.badgeUnsupported", "{mode} · 按引擎默认", {
-                            mode: permissionModeBadgeLabel(effectivePerm),
-                          })
-                        : permissionModeBadgeLabel(effectivePerm)}
-                    </span>
-                  )}
-                  {(() => {
-                    const tagIdentityLabel = matchedIdentity
-                      ? formatIdentityDisplayName(matchedIdentity.name)
-                      : t("written.memberModal.tagUnbound", "未选身份");
-                    return (
-                      <span className="written-tile-tag" title={tagIdentityLabel}>
-                        {tagIdentityLabel}
-                      </span>
-                    );
-                  })()}
-                  {member.fallbackIdentities.length > 0 && (
-                    <span className="written-tile-tag">
-                      {t("written.fallback.chain.tileTag", "备选 {n}", { n: member.fallbackIdentities.length })}
-                    </span>
-                  )}
                   {effectiveToolCount > 0 && (
                     <span className="written-tile-tag">
                       {t("written.memberModal.tagTools", "{n} 工具", { n: effectiveToolCount })}

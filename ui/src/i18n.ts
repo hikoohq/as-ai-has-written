@@ -1656,6 +1656,23 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.fallback.chain.noMoreCandidates": { "zh-CN": "暂无其他可添加的命名身份", en: "No other named identities available" },
   "written.fallback.chain.emptyHint": { "zh-CN": "仅支持在「命途」已配置的命名身份", en: "Only named identities configured in Path of AI are supported" },
   "written.fallback.chain.tileTag": { "zh-CN": "备选 {n}", en: "{n} fallback" },
+  "written.fallback.chain.pendingNode": { "zh-CN": "待配身份", en: "Pending identity" },
+  "written.fallback.chain.moreHidden": { "zh-CN": "另有 {n} 个备用身份", en: "{n} more backup identities" },
+  "written.fallback.chain.tipPrimary": { "zh-CN": "主担当：{name}", en: "Primary: {name}" },
+  "written.fallback.chain.tipFallback": { "zh-CN": "备用 {n}：{name}", en: "Backup {n}: {name}" },
+  "written.fallback.chain.tipPendingSuffix": { "zh-CN": "（待配）", en: " (pending)" },
+  "written.fallback.chain.tipActiveSuffix": { "zh-CN": "（当前顶班）", en: " (currently covering)" },
+  "written.quota.refreshPendingNoCache": {
+    "zh-CN": "暂未获取到额度记录，请发起一次对话或稍后再试。",
+    en: "No quota record available yet. Start a conversation or try again later.",
+  },
+  "written.quota.refreshPendingWithCache": {
+    "zh-CN": "未取得最新额度，已保留上次缓存。",
+    en: "Couldn't fetch the latest quota; kept the last cached record.",
+  },
+  "written.quota.refreshMembersDone": { "zh-CN": "已刷新成员额度。", en: "Member quotas refreshed." },
+  "written.quota.refreshMembersNone": { "zh-CN": "当前没有可查询的成员额度。", en: "No member quotas available to check." },
+  "written.quota.refreshSecretaryDone": { "zh-CN": "已刷新秘书额度。", en: "Secretary quota refreshed." },
   "written.memberModal.conflictOverwrite": {
     "zh-CN": "该成员在编辑期间已被更新（例如后台自动降级切换了身份），当前草稿已保留；请核对后关闭重开，或再次点击保存以当前草稿覆盖。",
     en: "This member changed while you were editing (for example, via automatic fallback). Your draft is preserved; close and reopen to review, or click Save again to overwrite.",

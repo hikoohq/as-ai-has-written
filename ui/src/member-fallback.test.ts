@@ -17,6 +17,7 @@ import { t } from "./i18n.js";
 import { formatLifecycleChangeFeedback } from "./group-runtime-status.js";
 import {
   appendFallbackIdentity,
+  buildMemberFallbackChainSummary,
   collectChatFallbackAlerts,
   DEFAULT_FALLBACK_MAX_WAIT_HOURS,
   DEFAULT_FALLBACK_MODE,
@@ -878,5 +879,153 @@ describe("member modal edit reconciliation across regenerated keys & concurrent 
     } finally {
       i18n.set(prev);
     }
+  });
+});
+
+describe("member card flattened fallback chain display (TODO #AB)", () => {
+  const identities: IdentityOption[] = [
+    { name: "主力猫猫 (CLI / Desktop)", ref: { identity: "raw-primary-id" }, harnessId: "claude-code", targetId: "claude-code-cli", issues: [] },
+    { name: "备用仓鼠", ref: { identity: "raw-backup-one" }, harnessId: "codex", targetId: "codex-cli", issues: [] },
+    { name: "备用熊猫", ref: { identity: "raw-backup-two" }, harnessId: "gemini", targetId: "gemini-cli", issues: [] },
+    { name: "备用狐狸", ref: { identity: "raw-backup-three" }, harnessId: "qwen", targetId: "qwen-code", issues: [] },
+    { name: "Codex (Desktop / CLI)", ref: { harness: "native-harness-hidden-id" }, default: true, harnessId: "native-harness-hidden-id", issues: [] },
+  ];
+
+  it("flattens primary + backups into display names and never leaks raw identity/harness IDs", () => {
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const chain = buildMemberFallbackChainSummary({
+        identityRef: "identity:raw-primary-id",
+        fallbackIdentities: ["raw-backup-one", "raw-backup-two", "raw-backup-three"],
+        identities,
+      });
+      assert.equal(chain.primary.role, "primary");
+      assert.equal(chain.primary.displayName, "主力猫猫");
+      assert.equal(chain.primary.pending, false);
+      assert.deepEqual(
+        chain.fallbacks.map((f) => ({ rank: f.rank, name: f.displayName, pending: f.pending })),
+        [
+          { rank: 1, name: "备用仓鼠", pending: false },
+          { rank: 2, name: "备用熊猫", pending: false },
+          { rank: 3, name: "备用狐狸", pending: false },
+        ],
+      );
+      // Inline preview shows primary + up to 2 backups; the rest collapse into "+N"
+      assert.equal(chain.preview.length, 3);
+      assert.equal(chain.hiddenFallbackCount, 1);
+      assert.equal(chain.tooltip, "主担当：主力猫猫 → 备用 1：备用仓鼠 → 备用 2：备用熊猫 → 备用 3：备用狐狸");
+
+      const flattened = [
+        chain.tooltip,
+        ...chain.preview.map((n) => n.displayName),
+      ].join(" | ");
+      for (const rawId of ["raw-primary-id", "raw-backup-one", "raw-backup-two", "raw-backup-three", "claude-code", "identity:", "harness:"]) {
+        assert.equal(flattened.includes(rawId), false, `raw id leaked: ${rawId}`);
+      }
+
+      i18n.set("en");
+      const enChain = buildMemberFallbackChainSummary({
+        identityRef: "identity:raw-primary-id",
+        fallbackIdentities: ["raw-backup-one"],
+        identities,
+      });
+      assert.equal(enChain.tooltip, "Primary: 主力猫猫 → Backup 1: 备用仓鼠");
+      assert.equal(enChain.hiddenFallbackCount, 0);
+      assert.equal(enChain.preview.length, 2);
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("stays concise with only the primary when no fallbacks are configured", () => {
+    const chain = buildMemberFallbackChainSummary({
+      identityRef: "identity:raw-primary-id",
+      fallbackIdentities: [],
+      identities,
+    });
+    assert.equal(chain.preview.length, 1);
+    assert.equal(chain.fallbacks.length, 0);
+    assert.equal(chain.hiddenFallbackCount, 0);
+    assert.equal(chain.tooltip, "主担当：主力猫猫");
+  });
+
+  it("uses human-readable pending/unbound labels for missing, hinted, harness-only, and active-covering chains", () => {
+    const pendingChain = buildMemberFallbackChainSummary({
+      identityRef: "identity:ghost-primary-secret-id",
+      fallbackIdentities: ["ghost-backup-secret-id", "raw-backup-one"],
+      fallbackIdentityHints: { "ghost-backup-secret-id": { name: "远方的龙" } },
+      primaryHint: { name: "待安装主力" },
+      identities,
+    });
+    assert.equal(pendingChain.primary.displayName, "待安装主力");
+    assert.equal(pendingChain.primary.pending, true);
+    assert.equal(pendingChain.fallbacks[0].displayName, "远方的龙");
+    assert.equal(pendingChain.fallbacks[0].pending, true);
+    assert.equal(pendingChain.fallbacks[1].displayName, "备用仓鼠");
+    assert.equal(pendingChain.tooltip, "主担当：待安装主力（待配） → 备用 1：远方的龙（待配） → 备用 2：备用仓鼠");
+    assert.equal(pendingChain.tooltip.includes("ghost-primary-secret-id"), false);
+    assert.equal(pendingChain.tooltip.includes("ghost-backup-secret-id"), false);
+
+    // No hint at all -> pending label, never the raw id
+    const noHint = buildMemberFallbackChainSummary({
+      identityRef: "identity:ghost-primary-secret-id",
+      fallbackIdentities: ["ghost-backup-secret-id"],
+      identities,
+    });
+    assert.equal(noHint.primary.displayName, "待配身份");
+    assert.equal(noHint.fallbacks[0].displayName, "待配身份");
+    assert.equal(noHint.tooltip.includes("ghost-"), false);
+
+    // Unbound seat -> localized unbound label
+    const unbound = buildMemberFallbackChainSummary({ identityRef: "", fallbackIdentities: [], identities });
+    assert.equal(unbound.primary.displayName, "未选身份");
+    assert.equal(unbound.tooltip, "主担当：未选身份（待配）");
+
+    // Harness-only binding resolves the native default display name without the raw harness id
+    const harnessOnly = buildMemberFallbackChainSummary({
+      identityRef: "harness:native-harness-hidden-id",
+      fallbackIdentities: [],
+      identities,
+    });
+    assert.equal(harnessOnly.primary.displayName, "Codex");
+    assert.equal(harnessOnly.primary.pending, false);
+
+    // While covering on a fallback, the original primary stays shown and the active backup is tagged
+    const covering = buildMemberFallbackChainSummary({
+      identityRef: "identity:raw-backup-one",
+      fallbackOrigin: { identity: "raw-primary-id" },
+      fallbackIdentities: ["raw-backup-one", "raw-backup-two"],
+      identities,
+    });
+    assert.equal(covering.primary.displayName, "主力猫猫");
+    assert.equal(covering.fallbacks[0].active, true);
+    assert.equal(covering.fallbacks[1].active, false);
+    assert.equal(covering.tooltip, "主担当：主力猫猫 → 备用 1：备用仓鼠（当前顶班） → 备用 2：备用熊猫");
+  });
+
+  it("removes the low-frequency permission capsule and legacy fallback count chip from member cards", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const root = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
+    const src = readFileSync(resolve(root, "ui/src/GroupMemberFields.tsx"), "utf8");
+    // Card list must not render the permission capsule or the old "备选 N" chip
+    const cardStart = src.indexOf("written-member-summary-grid");
+    assert.ok(cardStart > 0);
+    const cardSrc = src.slice(cardStart);
+    assert.equal(cardSrc.includes("written-tile-tag--perm"), false);
+    assert.equal(cardSrc.includes("permissionModeBadgeLabel"), false);
+    assert.equal(cardSrc.includes("written.fallback.chain.tileTag"), false);
+    assert.equal(cardSrc.includes("permissionModeLabel"), false);
+    // Edit modal keeps the permission editor control intact
+    assert.equal(src.includes("<PermissionModeField"), true);
+    // Card renders the flattened chain with a hover tooltip
+    assert.equal(cardSrc.includes("written-member-chain"), true);
+    assert.equal(cardSrc.includes("<PaperTooltip label={chain.tooltip}"), true);
+
+    const css = readFileSync(resolve(root, "ui/src/styles.css"), "utf8");
+    assert.equal(css.includes(".written-tile-tag--perm"), false);
+    assert.equal(css.includes(".written-member-chain-rail"), true);
   });
 });

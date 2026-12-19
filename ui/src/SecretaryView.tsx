@@ -54,6 +54,8 @@ import {
   type SecretaryQuotaChangedPayload,
 } from "./secretary-refresh.js";
 import {
+  formatQuotaRefreshFeedback,
+  hasAnyPriorQuotaCache,
   projectIncomingQuotaForIdentity,
   resolveSecretaryAutoQuotaDescriptor,
   shouldApplySecretaryQuotaUpdate,
@@ -1227,6 +1229,16 @@ export function SecretaryView({
             : resolveBindingQuotaScope(curState?.config, identities);
         if (scope) {
           const req = buildSecretaryQuotaRefreshCall(scope);
+          const scopeKey = quotaScopeKey(scope);
+          const prevCacheSnapshot =
+            scope.scope === "gateway"
+              ? quotaMap.get(scopeKey)
+              : (quotaMap.get(scopeKey) ??
+                quotaMap.get(`${scope.scope}:${scope.id}`) ??
+                (curState?.quota?.state !== "unsupported" ? curState?.quota : undefined));
+          const hasPriorCache = hasAnyPriorQuotaCache(
+            new Map([[scopeKey, prevCacheSnapshot?.checkedAt ?? null]]),
+          );
           const res = await bridge.invoke<QuotaGetResult>(req.method, req.params);
           const snap = res?.snapshot ?? null;
           const fresh = isFreshValidQuotaSnapshot(snap, prevCheckedAt);
@@ -1234,7 +1246,14 @@ export function SecretaryView({
             autoQuota.markRefreshed(quotaScopeKey(scope));
           }
           await refresh({ silent: true });
-          onStatus(fresh ? "已刷新秘书额度。" : "未取得最新额度，已保留上次缓存。", !fresh);
+          const feedback = formatQuotaRefreshFeedback({
+            target: "secretary",
+            // A scoped refresh was attempted; `fresh` tells whether a usable snapshot came back.
+            totalSnapshots: 1,
+            freshCount: fresh ? 1 : 0,
+            hasPriorCache,
+          });
+          onStatus(feedback.text, feedback.error);
         }
       }
     } catch (err) {

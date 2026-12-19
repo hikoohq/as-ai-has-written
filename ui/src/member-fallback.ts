@@ -1,7 +1,190 @@
 import { isValidHikooId, type ExecutionPermissionMode } from "@hikoo-core/ai-law-contracts";
 import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
+import { formatIdentityDisplayName } from "./identity-jump.js";
 import { memberDisplayName, type IdentityOption, type StandardIdentityItem } from "./types.js";
+
+/** Max fallback seats rendered inline on a member card before collapsing into "+N". */
+export const MEMBER_CARD_INLINE_FALLBACK_LIMIT = 2;
+
+export interface MemberChainIdentityCandidate {
+  id?: string;
+  name?: string;
+  default?: boolean;
+  harnessId?: string;
+  ref?: { identity?: string; harness?: string };
+}
+
+export interface MemberChainHintLike {
+  name?: string;
+}
+
+export interface FallbackChainNodeView {
+  /** Stable lookup id (never rendered as visible text). */
+  id: string;
+  role: "primary" | "fallback";
+  /** 1-based fallback order; 0 for the primary seat. */
+  rank: number;
+  /** Human-readable identity display name; never a raw ID. */
+  displayName: string;
+  pending: boolean;
+  active: boolean;
+}
+
+export interface MemberFallbackChainSummary {
+  primary: FallbackChainNodeView;
+  fallbacks: FallbackChainNodeView[];
+  /** Inline preview nodes: primary + up to 2 fallbacks. */
+  preview: FallbackChainNodeView[];
+  /** Fallbacks beyond the inline preview (complete list lives in `tooltip`). */
+  hiddenFallbackCount: number;
+  /** Complete primary + backup chain detail for hover tooltip. */
+  tooltip: string;
+}
+
+function parseRefForChain(identityRef: string): { identity?: string; harness?: string } {
+  const trimmed = identityRef.trim();
+  if (trimmed.startsWith("identity:")) {
+    const id = trimmed.slice("identity:".length).trim();
+    return id ? { identity: id } : {};
+  }
+  if (trimmed.startsWith("harness:")) {
+    const harness = trimmed.slice("harness:".length).trim();
+    return harness ? { harness } : {};
+  }
+  return {};
+}
+
+function cleanChainDisplayName(name: string | null | undefined): string {
+  return formatIdentityDisplayName(name).trim();
+}
+
+/**
+ * Builds the flattened, human-readable fallback chain shown on member cards:
+ * 主担当 → 备用 1 → 备用 2 … . Every visible string is a display name (or a
+ * localized "pending/unbound" label); raw identity/harness IDs never leak.
+ */
+export function buildMemberFallbackChainSummary(input: {
+  identityRef: string;
+  fallbackOrigin?: FallbackOriginRef;
+  fallbackIdentities: readonly string[];
+  fallbackIdentityHints?: Readonly<Record<string, MemberChainHintLike>>;
+  identities: readonly MemberChainIdentityCandidate[];
+  primaryHint?: MemberChainHintLike;
+  primaryPending?: boolean;
+}): MemberFallbackChainSummary {
+  const pendingLabel = t("written.fallback.chain.pendingNode", "待配身份");
+  const unboundLabel = t("written.memberModal.tagUnbound", "未选身份");
+
+  const namedById = new Map<string, MemberChainIdentityCandidate>();
+  const harnessCandidates: MemberChainIdentityCandidate[] = [];
+  for (const item of input.identities) {
+    const identityId = item.ref?.identity?.trim();
+    if (identityId && !namedById.has(identityId)) namedById.set(identityId, item);
+    const harness = item.ref?.harness?.trim() || item.harnessId?.trim();
+    if (harness) harnessCandidates.push(item);
+  }
+
+  const primaryId = resolvePrimaryIdentityId({
+    identityRef: input.identityRef,
+    fallbackOrigin: input.fallbackOrigin,
+  });
+  let primary: FallbackChainNodeView;
+  if (primaryId) {
+    const info = namedById.get(primaryId);
+    const displayName =
+      (info && cleanChainDisplayName(info.name)) ||
+      input.primaryHint?.name?.trim() ||
+      pendingLabel;
+    primary = {
+      id: primaryId,
+      role: "primary",
+      rank: 0,
+      displayName,
+      pending: Boolean(input.primaryPending) || !info,
+      active: false,
+    };
+  } else {
+    const decoded = parseRefForChain(input.identityRef);
+    if (decoded.harness) {
+      const info = harnessCandidates.find((item) => {
+        const h = item.ref?.harness?.trim() || item.harnessId?.trim();
+        return h === decoded.harness;
+      });
+      const displayName =
+        (info && cleanChainDisplayName(info.name)) ||
+        input.primaryHint?.name?.trim() ||
+        pendingLabel;
+      primary = {
+        id: decoded.harness,
+        role: "primary",
+        rank: 0,
+        displayName,
+        pending: Boolean(input.primaryPending) || !info,
+        active: false,
+      };
+    } else {
+      primary = {
+        id: "",
+        role: "primary",
+        rank: 0,
+        displayName: input.primaryHint?.name?.trim() || unboundLabel,
+        pending: true,
+        active: false,
+      };
+    }
+  }
+
+  const seen = new Set<string>();
+  if (primaryId) seen.add(primaryId);
+  const fallbacks: FallbackChainNodeView[] = [];
+  for (const raw of input.fallbackIdentities) {
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const info = namedById.get(id);
+    const hintName = input.fallbackIdentityHints?.[id]?.name?.trim();
+    const displayName = (info && cleanChainDisplayName(info.name)) || hintName || pendingLabel;
+    const rank = fallbacks.length + 1;
+    fallbacks.push({
+      id,
+      role: "fallback",
+      rank,
+      displayName,
+      pending: !info,
+      active: isActiveFallbackCandidate(id, {
+        identityRef: input.identityRef,
+        fallbackOrigin: input.fallbackOrigin,
+      }),
+    });
+  }
+
+  const preview: FallbackChainNodeView[] = [
+    primary,
+    ...fallbacks.slice(0, MEMBER_CARD_INLINE_FALLBACK_LIMIT),
+  ];
+
+  const pendingSuffix = t("written.fallback.chain.tipPendingSuffix", "（待配）");
+  const activeSuffix = t("written.fallback.chain.tipActiveSuffix", "（当前顶班）");
+  const describeNode = (node: FallbackChainNodeView): string => {
+    const base =
+      node.role === "primary"
+        ? t("written.fallback.chain.tipPrimary", "主担当：{name}", { name: node.displayName })
+        : t("written.fallback.chain.tipFallback", "备用 {n}：{name}", { n: node.rank, name: node.displayName });
+    if (node.active) return `${base}${activeSuffix}`;
+    if (node.pending) return `${base}${pendingSuffix}`;
+    return base;
+  };
+  const tooltip = [primary, ...fallbacks].map(describeNode).join(" → ");
+
+  return {
+    primary,
+    fallbacks,
+    preview,
+    hiddenFallbackCount: Math.max(0, fallbacks.length - MEMBER_CARD_INLINE_FALLBACK_LIMIT),
+    tooltip,
+  };
+}
 
 export const DEFAULT_FALLBACK_MAX_WAIT_HOURS = 10;
 export const DEFAULT_FALLBACK_MODE = "prompt" as const;

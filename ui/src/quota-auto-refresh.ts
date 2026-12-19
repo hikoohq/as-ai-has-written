@@ -20,6 +20,7 @@ import {
   resolveIdentityQuotaScope,
   type QuotaSnapshotMap,
 } from "./identity-options.js";
+import { t } from "./i18n.js";
 import { resolveBindingQuotaScope } from "./secretary-refresh.js";
 import {
   resolveSecretaryIdentity,
@@ -358,4 +359,72 @@ export function selectRefreshedWorkspaceQuotaKeys(
     }
   }
   return keys;
+}
+
+export type QuotaRefreshOutcome = "refreshed" | "kept-cache" | "no-cache" | "empty";
+
+/**
+ * Classifies the manual quota refresh result:
+ * - `refreshed`: at least one fresh valid snapshot came back.
+ * - `kept-cache`: nothing fresher than before, and a prior cached snapshot existed.
+ * - `no-cache`: nothing fresher and no cached snapshot was ever held (first query failed / empty record).
+ * - `empty`: the backend reported zero queryable snapshots.
+ */
+export function resolveQuotaRefreshOutcome(input: {
+  totalSnapshots: number;
+  freshCount: number;
+  hasPriorCache: boolean;
+}): QuotaRefreshOutcome {
+  if (input.totalSnapshots === 0) return "empty";
+  if (input.freshCount > 0) return "refreshed";
+  return input.hasPriorCache ? "kept-cache" : "no-cache";
+}
+
+/** Whether any cached (non-empty `checkedAt`) quota snapshot was held before the manual refresh. */
+export function hasAnyPriorQuotaCache(checkedAtByKey: ReadonlyMap<string, string | null | undefined>): boolean {
+  for (const checkedAt of checkedAtByKey.values()) {
+    if (typeof checkedAt === "string" && checkedAt.trim()) return true;
+  }
+  return false;
+}
+
+export function formatQuotaRefreshFeedback(input: {
+  target: "members" | "secretary";
+  totalSnapshots: number;
+  freshCount: number;
+  hasPriorCache: boolean;
+}): { text: string; error: boolean; outcome: QuotaRefreshOutcome } {
+  const outcome = resolveQuotaRefreshOutcome(input);
+  if (outcome === "refreshed") {
+    return {
+      outcome,
+      error: false,
+      text:
+        input.target === "secretary"
+          ? t("written.quota.refreshSecretaryDone", "已刷新秘书额度。")
+          : t("written.quota.refreshMembersDone", "已刷新成员额度。"),
+    };
+  }
+  if (outcome === "kept-cache") {
+    return {
+      outcome,
+      error: true,
+      text: t("written.quota.refreshPendingWithCache", "未取得最新额度，已保留上次缓存。"),
+    };
+  }
+  if (outcome === "empty" && input.target === "members") {
+    return {
+      outcome,
+      error: false,
+      text: t("written.quota.refreshMembersNone", "当前没有可查询的成员额度。"),
+    };
+  }
+  return {
+    outcome,
+    error: true,
+    text: t(
+      "written.quota.refreshPendingNoCache",
+      "暂未获取到额度记录，请发起一次对话或稍后再试。",
+    ),
+  };
 }

@@ -154,9 +154,9 @@ export class Secretary {
 
   configs() { return this.registry.readConfigs(); }
 
-  async deliverScheduledTask(id: string, task: ScheduledTaskRecord) {
+  async deliverScheduledTask(id: string, task: ScheduledTaskRecord, isFlightActive: () => boolean) {
     if (this.disposed || !(await this.configs()).some(config => config.id === id && config.enabled)) return 'inactive';
-    return this.slot(id).enqueueScheduledTask(task);
+    return this.slot(id).enqueueScheduledTask(task, isFlightActive);
   }
 
   async activeGroupActor(id: string) {
@@ -898,7 +898,7 @@ export class Secretary {
       }
 
       const stopped = await slot.retire(config.sessionId, { deferClose: Boolean(selfDelete), emitChanged: false, cancelledTurns });
-      this.chat.scheduledTasks?.removeHost({ kind: 'secretary', secretaryId: id });
+      this.chat.scheduledTasks?.disarmHost({ kind: 'secretary', secretaryId: id });
       this.stopPatrol(id);
       if (!archiveData) await this.registry.removeItem(id).catch(error => {
         this.logger.error('Could not remove deleted secretary data.', { secretaryId: id, message: String(error) });
@@ -1207,7 +1207,7 @@ export class Secretary {
         },
       },
       append: entry => slot.append(entry), changed: () => slot.changed(),
-      onApprovalSettled: () => slot.onIdle(),
+      onApprovalSettled: () => { void slot.approvalSettled(); },
       askQuestion: (recordId, input) => slot.askQuestion(recordId, input),
       onGroupCreated: this.onGroupCreated,
       sendAttachment: (recordId, input) => slot.sendAttachment(recordId, input),

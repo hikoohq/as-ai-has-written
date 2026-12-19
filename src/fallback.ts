@@ -61,8 +61,9 @@ const runtimeFaultSchema = z.object({
 export type RuntimeFallbackFault = z.output<typeof runtimeFaultSchema>;
 export type RuntimeFallbackErrorKind = RuntimeFallbackFault['kind'];
 export type RuntimeTurnObservation = { sessionId: string; messageId: string; failed: boolean; error?: string };
-export type RuntimeFallbackOutcome = 'switched' | 'stopped' | undefined;
+export type RuntimeFallbackOutcome = 'switched' | 'stopped' | 'deferred' | undefined;
 export const RUNTIME_FAILURE_THRESHOLD = 2;
+export const fallbackApprovalPending = Symbol('fallback approval pending');
 
 export function sanitizeRuntimeErrorSummary(raw: string): string {
   const text = raw.replace(/\u001b\[[\d;]*[A-Za-z]/g, '').replace(/[\p{Cc}\s]+/gu, ' ').trim();
@@ -120,6 +121,9 @@ export class RuntimeFailures {
   }
 
   shouldPrompt(key: string, sessionId: string) { return this.seats.get(key)?.prompted !== sessionId; }
+  allowRetry(key: string, { sessionId, messageId }: RuntimeTurnObservation) {
+    this.seats.get(key)?.seen.delete(sessionId + '\0' + messageId);
+  }
   prompted(key: string, sessionId: string) {
     const state = this.seats.get(key);
     if (state) state.prompted = sessionId;
@@ -143,7 +147,6 @@ export const fallbackRunSchema = z.object({
   switchedAt: z.string().optional(),
   originRuntimeFault: runtimeFaultSchema.optional(),
   manualOverride: z.literal(true).optional(),
-  runtimePromptNotifiedAt: z.string().optional(),
 });
 export type FallbackRun = z.output<typeof fallbackRunSchema>;
 

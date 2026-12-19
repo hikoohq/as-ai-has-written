@@ -11,11 +11,13 @@ import { Members, type SessionSummary } from './members.js';
 import { effectiveModelBuckets, isBlockingExhaustion, liveQuotaScope, quotaBucketLabel, quotaWarning, type GatewayQuota } from './quota.js';
 import type { FallbackTrigger } from './member-fallback.js';
 import { composePromptWithQuotes } from './quotes.js';
-import { AUTO_ROTATE_HANDOFF, canDispatch, ccContext, deliveries, deliveryResult, displayLine, IDLE_WATCH_LEAD, isIdleReminderCancelled, memberDisplayName, memberRef, mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, RUNTIME_FALLBACK_REQUEUE, secretaryAuthor, type Delivery, type DeliveryIntent, type Message } from './rules.js';
+import { AUTO_ROTATE_HANDOFF, canDispatch, ccContext, deliveries, deliveryResult, displayLine, IDLE_WATCH_LEAD, isIdleReminderCancelled, memberDisplayName, memberRef, mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, RUNTIME_FALLBACK_REQUEUE, SCHEDULED_TASK, secretaryAuthor, type Delivery, type DeliveryIntent, type Message } from './rules.js';
 import type { SessionAutoRotator } from './session-rotation.js';
 import type { LiveTurnTracker } from './live-turns.js';
 
 const FALLBACK = 'STEER_FALLBACK_QUEUED';
+const waitsForIdle = (reason?: string) =>
+  reason === FALLBACK || reason === IDLE_WATCH_LEAD || reason === AUTO_ROTATE_HANDOFF || reason === SCHEDULED_TASK;
 const UNSUPPORTED = 'STEER_UNSUPPORTED';
 const RECHECK_MS = 1500;
 const steerStateUnknown = () => failedPrecondition('Member run state could not be confirmed.', { code: HARNESS_STEER_REASONS.STATE_UNKNOWN });
@@ -341,7 +343,7 @@ export class DeliveryQueue {
     for (const d of deliveries(snapshot.events).values()) {
       if (d.reason === IDLE_WATCH_LEAD && !idleWatchActive) continue;
       if (d.status === 'queued' && images.has(d.messageId)) imageTargets.add(d.to);
-      if (d.status === 'queued') queued.set(d.to, queued.get(d.to) === true || (d.reason !== FALLBACK && d.reason !== IDLE_WATCH_LEAD && d.reason !== AUTO_ROTATE_HANDOFF));
+      if (d.status === 'queued') queued.set(d.to, queued.get(d.to) === true || !waitsForIdle(d.reason));
     }
     for (const member of members) {
       const key = this.members.key(workspaceId, member.id);
@@ -574,7 +576,7 @@ export class DeliveryQueue {
       const pending = batch.pending.sort((a, b) => priority(a) - priority(b) ||
         (messages.get(a.messageId)?.seq ?? 0) - (messages.get(b.messageId)?.seq ?? 0));
       for (const previous of pending) {
-        if (mode === 'steer' && (previous.reason === FALLBACK || previous.reason === IDLE_WATCH_LEAD || previous.reason === AUTO_ROTATE_HANDOFF)) continue;
+        if (mode === 'steer' && waitsForIdle(previous.reason)) continue;
         if (previous.reason === IDLE_WATCH_LEAD && !idleWatchActive) continue;
         const message = messages.get(previous.messageId);
         if (!message) {
@@ -776,6 +778,7 @@ export class DeliveryQueue {
         endTurn = undefined;
         return 'drain';
       }
+      if (requeued) return 'recheck';
       await this.store.queue.run(workspaceId, async () => {
         if (this.closed) return;
         const snapshot = await this.store.snapshot(workspaceId);
@@ -789,12 +792,7 @@ export class DeliveryQueue {
           failure = undefined;
         }
         if (result && !result.accepted) failure = { sessionId, ...deliveryIssue(undefined, false, 'DELIVERY_REJECTED') };
-        const latest = requeued && deliveries(snapshot.events);
-        const attempts = latest ? batch.attempts.map(attempt => {
-          const receipt = latest.get(pair(attempt.message.id, memberId));
-          return receipt?.reason === RUNTIME_FALLBACK_REQUEUE && receipt.xTurnId === messageId ? { ...attempt, delivery: receipt } : attempt;
-        }) : batch.attempts;
-        await this.finish(snapshot, memberId, attempts, ({ previousReason }) => {
+        await this.finish(snapshot, memberId, batch.attempts, ({ previousReason }) => {
           if (queuedReason) return { status: 'queued', reason: mustDeliverBehindCursor(previousReason) || previousReason === IDLE_WATCH_LEAD
             ? previousReason : queuedReason };
           if (outcome?.failed && outcome.error && !runtimeTurnInterrupted(outcome.error) && !result?.error) return {

@@ -131,6 +131,7 @@ export class MemberFallback {
     const key = members.key(workspaceId, memberId);
     const retry = () => { void this.reconcile(workspaceId, memberId); };
     let change: Change | undefined;
+    let runtimeBackup: ((member: ProjectGroupMember, identity: string) => Change) | undefined;
     let previous: ProjectGroupMember | undefined;
     let alreadyStopped = false;
     let unconfigured = false;
@@ -199,16 +200,19 @@ export class MemberFallback {
         if (action === 'apply' && !identity)
           throw failedPrecondition('额度或备选身份状态已变化，请刷新后重试。', { code: 'FALLBACK_RECOMMENDATION_CHANGED', memberId });
         if (identity) {
-          const origin = member.fallbackOrigin ?? memberRef(member);
           const manual = action === 'apply' && identity !== recommendation?.recommendedFallback;
-          const label = catalog.resources.find(row => row.kind === 'identity' && row.id === identity)?.name ?? identity;
-          const originFault = member.fallbackRun?.originRuntimeFault ?? (member.fallbackOrigin ? undefined : runtime?.fault);
-          change = { kind: 'switch', switchedToBackup: true, startIfStopped: true, member: {
-            ...withBinding(member, { identity }), fallbackOrigin: origin,
-            fallbackRun: { ...member.fallbackRun, tried: [...new Set([...(member.fallbackRun?.tried ?? []), identity])], stopped: undefined,
-              ...(originFault && { originRuntimeFault: originFault }), ...(manual && { manualOverride: true }) },
-          }, message: manual || !recommendation ? `${name} 已手动切换至备选身份 ${label} 续跑。`
-            : fallbackSwitchNotice(name, label, recommendation, bucket) };
+          const backup = (from: ProjectGroupMember, identity: string): Change => {
+            const label = catalog.resources.find(row => row.kind === 'identity' && row.id === identity)?.name ?? identity;
+            const originFault = from.fallbackRun?.originRuntimeFault ?? (from.fallbackOrigin ? undefined : runtime?.fault);
+            return { kind: 'switch', switchedToBackup: true, startIfStopped: true, member: {
+              ...withBinding(from, { identity }), fallbackOrigin: from.fallbackOrigin ?? memberRef(from),
+              fallbackRun: { ...from.fallbackRun, tried: [...new Set([...(from.fallbackRun?.tried ?? []), identity])], stopped: undefined,
+                ...(originFault && { originRuntimeFault: originFault }), ...(manual && { manualOverride: true }) },
+            }, message: manual || !recommendation ? `${name} 已手动切换至备选身份 ${label} 续跑。`
+              : fallbackSwitchNotice(name, label, recommendation, bucket) };
+          };
+          if (runtime) runtimeBackup = backup;
+          change = backup(member, identity);
         } else if (decision?.decision === 'none_available' && decision.primaryUnavailable) {
           unconfigured = true;
         } else if (decision?.decision === 'none_available' && auto) {
@@ -219,8 +223,9 @@ export class MemberFallback {
           message: runtime ? `${name} 运行时出错（${runtime.fault.summary}），且暂无可用备选身份，已暂停运行。请检查模型或身份配置后重试。`
             : `${name} ${quota}耗尽，暂无可用备选身份，已暂停运行。待额度恢复后可继续处理排队消息。` };
         } else if (runtime && mode === 'prompt' && recommendation && this.runtime.shouldPrompt(key, runtime.sessionId)) {
-          change = { kind: 'notice', member: { ...member, fallbackRun: { tried: [], ...member.fallbackRun, runtimePromptNotifiedAt: runtime.fault.at } },
+          change = { kind: 'notice', member,
             message: `${name} 运行时出错（${runtime.fault.summary}），建议切换至备选身份 ${status?.recommendedLabel ?? recommendation.recommendedFallback} 续跑。` };
+          return false;
         } else if (startStopped && member.fallbackRun?.stopped && !decision && group.fallback?.mode === 'auto') {
           change = { kind: 'switch', startIfStopped: true, member: {
             ...member, fallbackRun: { ...member.fallbackRun, stopped: undefined },
@@ -256,20 +261,49 @@ export class MemberFallback {
         await this.updateBinding(workspaceId, memberId, row => ({ ...row, identity: original.identity, harness: original.harness,
           fallbackOrigin: original.fallbackOrigin, fallbackRun: original.fallbackRun }));
       } : undefined;
-      try {
-        await members.rebind(workspaceId, memberId, {
-          startIfStopped: change.startIfStopped,
-          deferOpen: change.pausedRestore || Boolean(validateColdStart),
-          validateWake,
-          rollbackBeforeClose,
-          beforeExecute: action === 'auto' ? undefined : latest => {
-            if (!isActiveGroup(latest) && (action !== 'restore' || latest.workspaceArchived || latest.group.lifecycle !== 'paused'))
-              throw fallbackMemberInactive(memberId);
-          },
-        });
-      } catch (error) {
-        if (change.autoRestore && !this.closed) this.cooldown.failed(key, retry);
-        throw error;
+      for (;;) {
+        try {
+          await members.rebind(workspaceId, memberId, {
+            startIfStopped: change.startIfStopped,
+            deferOpen: change.pausedRestore || Boolean(validateColdStart),
+            validateWake,
+            rollbackBeforeClose,
+            beforeExecute: action === 'auto' ? undefined : latest => {
+              if (!isActiveGroup(latest) && (action !== 'restore' || latest.workspaceArchived || latest.group.lifecycle !== 'paused'))
+                throw fallbackMemberInactive(memberId);
+            },
+          });
+          break;
+        } catch (error) {
+          if (change.autoRestore && !this.closed) this.cooldown.failed(key, retry);
+          if (!runtimeBackup || !savedMember?.identity || members.isChanging(workspaceId, memberId) ||
+              (isVortexError(error) && error.code === 'BUSY')) throw error;
+          const backup = runtimeBackup, failedIdentity = savedMember.identity;
+          let next: Change | undefined;
+          const result = await store.updateGroup(workspaceId, group => ({
+            ...group, members: group.members.map(member => member.id === memberId ? next!.member : member),
+          }), undefined, {
+            fallbackTransitionMemberId: memberId,
+            when: async project => {
+              const { group } = project, member = group.members.find(row => row.id === memberId);
+              if (!isActiveGroup(project) || !member || member.disabled || member.identity !== failedIdentity) return false;
+              const chain = member.fallbackIdentities ?? [];
+              const remaining = chain.slice(chain.indexOf(failedIdentity) + 1).filter(id => !member.fallbackRun?.tried.includes(id));
+              const identity = await resolveManualFallbackTarget({
+                slot: { ...member, fallbackIdentities: remaining },
+                catalog, adapterTargets, unavailable, quota: this.quota, bucketedTargets, tools: memberTools(group, member),
+              });
+              if (!identity) return false;
+              next = backup(member, identity);
+              return true;
+            },
+            stageBindings: async (project, group) => (await members.stageBindingChanges(project, group, catalog, { memberId })).rollback,
+          });
+          if (!next) throw error;
+          this.log(error, workspaceId);
+          change = next;
+          savedMember = result.group.members.find(row => row.id === memberId);
+        }
       }
       if (change.switchedToBackup) {
         savedMember = await this.updateBinding(workspaceId, memberId, row => ({

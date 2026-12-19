@@ -23,6 +23,7 @@ type FinishedTurn = Extract<HarnessTurnEvent, { type: 'turn-completed' | 'turn-f
 type TerminalEvent = FinishedTurn | Extract<HarnessTurnEvent, { type: 'session-closed' }>;
 type AdoptionCompletion = { turn: PersistedTurn; reply: Reply };
 type Session = { id: string; warnings: { code: string }[] };
+type EnqueueOptions = { deadline?: number; onQueued?: (id: string) => void; patrolWorkspaceIds?: string[] };
 
 export const idleTimeoutMessage = '秘书在 30 秒内未能完成空闲巡检。';
 const failedReply = (message: string, outcome: DeliveryOutcome = 'unverified'): Reply =>
@@ -126,12 +127,16 @@ export class SecretaryTurns {
     return !!this.unknownSessionId || (this.running?.turn.escalation && !this.pending.has(this.running.turn.messageId));
   }
 
+  enqueue(entry: SecretaryChatEntry, prompt: string, epoch: number, options?: EnqueueOptions): Promise<SecretaryMessage>;
+  enqueue(entry: SecretaryChatEntry, prompt: string, epoch: number,
+    options: EnqueueOptions & { shouldWrite: () => boolean }): Promise<SecretaryMessage | undefined>;
   async enqueue(entry: SecretaryChatEntry, prompt: string, epoch: number,
-    { deadline, onQueued, patrolWorkspaceIds }: { deadline?: number; onQueued?: (id: string) => void; patrolWorkspaceIds?: string[] } = {}) {
+    { deadline, onQueued, patrolWorkspaceIds, shouldWrite }: EnqueueOptions & { shouldWrite?: () => boolean } = {}) {
     if (this.isDisposed()) throw failedPrecondition('Secretary session has been retired.');
     const row = await this.item.withWriteLock(async () => {
       const pending = await this.item.readPendingTurns();
-      const row = await this.item.appendChat(entry);
+      const row = await this.item.appendChat(entry, shouldWrite);
+      if (!row) return;
       const turn: PersistedTurn = { messageId: row.id, chatSeq: row.seq, prompt, escalation: row.escalation, ...(entry.kind === 'patrol' && { patrol: true }),
         ...(entry.kind === 'scheduled-task' && { scheduledTask: true }),
         ...(patrolWorkspaceIds && { patrolWorkspaceIds }), ...(row.groupReply && { groupReplyWorkspaceId: row.groupReply.workspaceId }),
@@ -146,6 +151,7 @@ export class SecretaryTurns {
       }, Math.max(0, deadline - Date.now())).unref();
       return row;
     });
+    if (!row) return;
     onQueued?.(row.id);
     this.changed();
     this.kick();
@@ -500,7 +506,7 @@ export class SecretaryTurns {
         if (this.running?.turn === turn) this.running = undefined;
         try {
           const outcome = await this.checkRuntime(reply.runtime, () => this.requeueRuntimeTurn(turn));
-          if (outcome === 'switched') return;
+          if (outcome === 'switched' || outcome === 'deferred') return;
         } finally { this.settlingRuntime = false; }
       }
     }

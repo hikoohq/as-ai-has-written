@@ -15,7 +15,7 @@ import type { Chat } from './chat.js';
 import type { SecretaryToolInput } from './contract.js';
 import { safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
-import { fallbackSetupRequired, legacyBindingPermissionMode, type FallbackRun, type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
+import { fallbackApprovalPending, fallbackSetupRequired, legacyBindingPermissionMode, type FallbackRun, type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { isOnline, mergeSessionMetrics, stripSessionSpeed, type Members, type SessionSummary } from './members.js';
 import { bucketedTargetsFromAdapters, liveQuotaScope, quotaScopeForRoute, scopedExhausted } from './quota.js';
 import { chatBody, composePromptWithQuotes, type MessageQuote } from './quotes.js';
@@ -205,6 +205,20 @@ export class SecretarySlot {
   }
   get hasSessionActivity() { return Boolean(this.active || this.problem); }
   syncFallbackPause(config: SecretaryConfig) { this.fallbackPaused = config.fallbackRun?.stopped === true; }
+
+  async waitingForFallbackApproval(config: SecretaryConfig) {
+    return this.fallbackPaused && !config.fallbackRun?.stopped && this.hasPendingApproval(await this.item.readApprovals());
+  }
+
+  async approvalSettled() {
+    try {
+      const config = await this.config();
+      if (await this.waitingForFallbackApproval(config)) return;
+      this.syncFallbackPause(config);
+      if (this.turns.busy && !this.fallbackPaused) this.turns.kick();
+      else this.onIdle();
+    } catch (error) { this.log(error); }
+  }
   get runningEscalation() { return this.turns.escalation; }
   get runningPatrol() { return this.turns.isPatrol; }
   get activeSince() { return this.activityStartedAt; }
@@ -904,14 +918,22 @@ export class SecretarySlot {
   }
 
   private async withFallbackRotation<T>(expected: SecretaryConfig, task: (epoch: number, throughSeq: number) => Promise<T>,
-    { checkApprovals = false, kickOnFailure = true, approvalId }: { checkApprovals?: boolean; kickOnFailure?: boolean; approvalId?: string } = {}) {
+    { checkApprovals = false, kickOnFailure = true, approvalId, deferForApproval = false }:
+    { checkApprovals?: boolean; kickOnFailure?: boolean; approvalId?: string; deferForApproval?: boolean } = {}) {
     const epoch = this.sessionEpoch;
     const throughSeq = await this.store.queue.run(async () => {
       if (!this.fallbackCurrent(expected, await this.config(), epoch)) throw failedPrecondition(sessionChangedMessage);
       const busyNow = () => this.openingEpoch === epoch || this.privateCommand || this.tui.isInTui(this.id) ||
         this.turns.inFlight || (this.turnRunning && !this.turns.isSettlingRuntime);
-      if (busyNow() || (checkApprovals && this.hasPendingApproval(await this.item.readApprovals(), approvalId)))
+      if (busyNow()) throw busy('请等待秘书会话空闲后再切换身份。');
+      if (checkApprovals && this.hasPendingApproval(await this.item.readApprovals(), approvalId)) {
+        if (deferForApproval) {
+          this.fallbackPaused = true;
+          this.changed();
+          throw fallbackApprovalPending;
+        }
         throw busy('请等待秘书会话空闲并处理待审批事项后再切换身份。');
+      }
       const seq = await this.item.chatSequence();
       if (busyNow()) throw busy('请等待秘书会话空闲后再切换身份。');
       this.privateCommand = 'rotation';
@@ -993,7 +1015,7 @@ export class SecretarySlot {
       this.fallbackPaused = false;
       await this.append({ role: 'system', text: message }).catch(error => this.log(error));
       if (config.fallbackRun?.stopped) await this.queueBootRecovery(epoch).catch(error => this.log(error));
-    }, { checkApprovals: true, kickOnFailure: !automatic, approvalId });
+    }, { checkApprovals: true, kickOnFailure: !automatic, approvalId, deferForApproval: automatic && binding.runtimeFailure });
     return this.state();
   }
 
@@ -1196,16 +1218,17 @@ export class SecretarySlot {
     if (!this.disposed) await this.item.advanceCcCursors(sequences).catch(error => this.log(error));
   }
 
-  enqueueScheduledTask(task: ScheduledTaskRecord) {
+  enqueueScheduledTask(task: ScheduledTaskRecord, isFlightActive: () => boolean) {
     return this.store.queue.run(async () => {
       if (this.disposed) return 'inactive';
       const config = await this.config();
       if (!config.enabled || !(config.identity || config.harness)) return 'inactive';
-      if (this.turns.busy || this.turnRunning || this.privateCommand || this.fallbackPaused ||
-          this.openingEpoch === this.sessionEpoch || this.tui.isInTui(this.id)) return 'busy';
-      await this.turns.enqueue({ role: 'system', kind: 'scheduled-task', text: task.prompt },
-        `【Hikoo 定时任务】${task.label ? task.label + '\n\n' : ''}${task.prompt}`, this.sessionEpoch);
-      return 'delivered';
+      if (task.scheduleType === 'interval' && (this.turns.busy || this.turnRunning || this.privateCommand || this.fallbackPaused ||
+          this.openingEpoch === this.sessionEpoch || this.tui.isInTui(this.id))) return 'busy';
+      if (!isFlightActive()) return 'inactive';
+      const row = await this.turns.enqueue({ role: 'system', kind: 'scheduled-task', text: task.prompt },
+        `【Hikoo 定时任务】${task.label ? task.label + '\n\n' : ''}${task.prompt}`, this.sessionEpoch, { shouldWrite: isFlightActive });
+      return row ? 'delivered' : 'inactive';
     });
   }
 

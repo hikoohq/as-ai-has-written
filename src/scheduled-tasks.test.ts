@@ -6,9 +6,10 @@ import { test, type TestContext } from 'node:test';
 import { ChannelBridge } from './channel-bridge.js';
 import { Members } from './members.js';
 import { deliveries, pair, type Message } from './rules.js';
+import { SecretaryItemStore, type SecretaryChatEntry } from './secretary-store.js';
 import { MAX_ACTIVE_SCHEDULED_TASKS, ScheduledTasksService, type ScheduledTasksDeps, type ScheduledTaskHost,
   type ScheduledTaskRecord } from './scheduled-tasks.js';
-import { deferred, fixtureMcp, groupCaller, logger, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
+import { deferred, fixtureMcp, groupCaller, groupFixture, logger, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
 
 const baseTime = Date.UTC(2026, 0, 1);
 const minute = 60_000;
@@ -17,16 +18,17 @@ const group = { kind: 'group', workspaceId: 'project' } as const;
 const actor = { actorId: 'writer' };
 const member = { actorId: 'worker', validMemberIds: new Set(['lead', 'worker']) };
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, triggerGroup: ScheduledTasksDeps['triggerGroup'] = async () => 'delivered') {
   const dir = await mkdtemp(join(tmpdir(), 'hikoo-schedules-'));
   const file = (host: ScheduledTaskHost) => host.kind === 'secretary'
     ? join(dir, 'Users', 'alice', '.hikoo', 'secretary', 'items', host.secretaryId, 'schedules.json')
     : join(dir, 'workspace', host.workspaceId, '.hikoo', 'schedules.json');
   let now = baseTime;
   const secretaryTurns = t.mock.fn<ScheduledTasksDeps['triggerSecretary']>(async () => 'delivered');
-  const groupTurns = t.mock.fn<ScheduledTasksDeps['triggerGroup']>(async () => 'delivered');
+  const groupTurns = t.mock.fn(triggerGroup);
+  const resolveFile = t.mock.fn<ScheduledTasksDeps['resolveFile']>(async host => file(host));
   const deps: ScheduledTasksDeps = {
-    resolveFile: async host => file(host), listBootHosts: async () => [secretary, group],
+    resolveFile, listBootHosts: async () => [secretary, group],
     triggerSecretary: secretaryTurns, triggerGroup: groupTurns, logger, now: () => now,
   };
   const services: ScheduledTasksService[] = [];
@@ -39,7 +41,7 @@ async function fixture(t: TestContext) {
     for (const service of services) service.dispose();
     await rm(dir, { recursive: true, force: true });
   });
-  return { start, file, secretaryTurns, groupTurns, advance: (ms: number) => { now += ms; } };
+  return { start, file, secretaryTurns, groupTurns, resolveFile, advance: (ms: number) => { now += ms; } };
 }
 
 test('scheduled tools persist private per-host records and enforce the timing, capacity and actor contracts', async t => {
@@ -119,7 +121,7 @@ test('pausing, removing, completing and disposing prevent already armed timers f
   await service.schedule(group, input, member);
   await service.schedule(secretary, input, actor);
   service.disarmHost(group);
-  service.removeHost(secretary);
+  service.disarmHost(secretary);
   f.advance(minute);
   t.mock.timers.tick(minute);
   await service.cancelHost(group);
@@ -129,6 +131,78 @@ test('pausing, removing, completing and disposing prevent already armed timers f
   assert.equal(f.groupTurns.mock.callCount() + f.secretaryTurns.mock.callCount(), 0);
   assert.equal((await service.list(group, true)).tasks[0]?.status, 'cancelled');
   assert.equal((await service.list(secretary)).activeCount, 1);
+});
+
+test('a transient schedule read failure leaves the host timer armed', async t => {
+  const f = await fixture(t), service = f.start();
+  const { taskId } = await service.schedule(group, { prompt: 'Recover this timer', delayMinutes: 1 }, member);
+  f.advance(minute);
+  await service.reloadHost(group);
+  let failures = 2;
+  f.resolveFile.mock.mockImplementation(async host => {
+    if (failures > 0) { failures--; throw new Error('Temporary schedule read failure'); }
+    return f.file(host);
+  });
+  await until(() => f.groupTurns.mock.callCount() === 1);
+  assert.equal(f.groupTurns.mock.calls[0].arguments[1].id, taskId);
+  await until(async () => (await service.list(group, true)).tasks[0]?.status === 'completed');
+});
+
+test('a running member skips recurring work and receives a queued one-shot after the turn', async t => {
+  const group = await groupFixture(t);
+  const call = group.store.host.callCapability, steer = t.mock.fn();
+  t.mock.method(group.store.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    if (args[1] === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: true } }];
+    if (args[1] === 'harness.steer') { steer(); return { accepted: true, mode: 'native' }; }
+    return call(...args);
+  });
+  group.states.set('lead', 'running');
+  const f = await fixture(t, (workspaceId, task, isFlightActive) => group.chat.deliverScheduledTask(workspaceId, task, isFlightActive));
+  const service = f.start(), host = { kind: 'group', workspaceId: group.workspaceId } as const, lead = { actorId: 'lead' };
+  await service.schedule(host, { prompt: 'Check periodically', intervalMinutes: 1, maxRuns: 1 }, lead);
+  await service.schedule(host, { prompt: 'Remind me once', delayMinutes: 1 }, lead);
+  f.advance(minute);
+  await service.reloadHost(host);
+  await until(async () => {
+    const { tasks } = await service.list(host, true);
+    return tasks.some(row => row.scheduleType === 'once' && row.status === 'completed') &&
+      tasks.some(row => row.scheduleType === 'interval' && row.runCount === 0 && row.nextRunAt === new Date(baseTime + 2 * minute).toISOString());
+  });
+  const { events } = await group.snapshot();
+  const notice = events.find((row): row is Message => row.type === 'message' && row.text.includes('Remind me once'));
+  assert.ok(notice);
+  await group.chat.tool('read_unread', { ackSeq: notice.seq }, group.caller('lead'));
+  assert.equal((await group.receipts()).get(pair(notice.id, 'lead'))?.status, 'queued');
+  assert.equal(events.some(row => row.type === 'message' && row.text.includes('Check periodically')), false);
+  assert.equal(steer.mock.callCount() + group.sent.length, 0);
+  group.states.set('lead', 'idle');
+  group.delivery.kick(group.workspaceId, 'lead');
+  assert.match(await group.deliveredPrompt(notice.id, 'lead'), /Remind me once/);
+});
+
+test('cancelling a secretary task before the chat write leaves no notice or turn', { timeout: 6000 }, async t => {
+  const f = await secretaryFixture(t, { writer: {} });
+  const recordId = (await f.start('writer')).session.recordId!, append = SecretaryItemStore.prototype.appendChat;
+  const release = deferred();
+  let waiting = false, finished = false;
+  t.mock.method(SecretaryItemStore.prototype, 'appendChat', async function (
+    this: SecretaryItemStore, entry: SecretaryChatEntry, shouldWrite?: () => boolean,
+  ) {
+    if (entry.kind !== 'scheduled-task') return append.call(this, entry, shouldWrite);
+    waiting = true;
+    await release.promise;
+    try { return await append.call(this, entry, shouldWrite); }
+    finally { finished = true; }
+  });
+  const { taskId } = await f.tool<{ taskId: string }>(recordId, 'schedule_task',
+    { prompt: 'Cancel before dispatch', runAt: new Date(Date.now() + 1100).toISOString() });
+  try {
+    await until(() => waiting);
+    assert.deepEqual(await f.tool(recordId, 'cancel_scheduled_task', { taskId }), { taskId, cancelled: true, status: 'cancelled' });
+  } finally { release.resolve(); }
+  await until(() => finished);
+  assert.equal((await f.state('writer')).chat.some(row => row.kind === 'scheduled-task'), false);
+  assert.equal(f.called('harness.send').length, 0);
 });
 
 test('a recovered group timer queues a real delivery to the lead when the original target is disabled', async t => {
@@ -179,7 +253,7 @@ test('a secretary scheduled turn uses the existing outbound channel path and ref
   assert.ok((await f.state('writer')).chat.some(row => row.kind === 'scheduled-task' && row.text === 'Check my deadline'));
 });
 
-test('workspace pause and archive retain future work, while removing a host cancels it', async t => {
+test('workspace pause and archive retain future work, while removal disarms the host', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: baseTime });
   const f = await secretaryFixture(t, { writer: {} }), workspaceId = 'main';
   const call = Members.prototype.call;
@@ -203,7 +277,10 @@ test('workspace pause and archive retain future work, while removing a host canc
   assert.equal((await tasks())[1].status, 'active');
   await f.rpc('workspaces.setArchived', { workspaceId, archived: false });
   await f.rpc('groups.delete', { workspaceId });
-  assert.equal((await tasks())[1].status, 'cancelled');
+  t.mock.timers.tick(minute + 1);
+  await f.reload();
+  assert.equal((await tasks())[1].status, 'active');
+  assert.equal(f.called('harness.send').some(row => String(row.text).includes('retain across archive')), false);
 
   const recordId = (await f.start('writer')).session.recordId!;
   await f.tool(recordId, 'schedule_task', { prompt: 'retain while disabled', delayMinutes: 1 });

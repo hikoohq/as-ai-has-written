@@ -126,6 +126,28 @@ test('an accepted model error requeues the original group message and blocks res
   assert.equal((await f.status()).fallback?.originAutoRestoreReady, true);
 });
 
+test('a startup failure on the first backup keeps the 400 batch queued for the next backup', async t => {
+  const f = await fixture(t, 'auto');
+  const { id: original } = await f.rpc<{ id: string }>('members.start', f.input());
+  const call = f.host.callCapability;
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'harness.send' && params?.sessionId === original) {
+      f.failOpen();
+      return { accepted: true, complete: false, error: "API Error: 400 Model 'fixture' isn't included in subscribed plan" };
+    }
+    return call(...args);
+  });
+  const messageId = await f.send();
+  await until(async () => deliveries(await f.events()).get(pair(messageId, 'worker'))?.status === 'delivered');
+  const receipts = (await readEvents(workspacePaths(f.root).events)).filter(row => row.type === 'delivery' && row.messageId === messageId);
+  assert.ok(receipts.some(row => row.status === 'queued' && row.reason === RUNTIME_FALLBACK_REQUEUE));
+  assert.equal(receipts.some(row => row.status === 'failed'), false);
+  const active = (await readGroup(f.root) as ProjectGroup).members[1];
+  assert.deepEqual([active.identity, active.fallbackRun?.tried], ['other', ['backup', 'other']]);
+  assert.deepEqual(f.sent, [f.opened.at(-1)?.id]);
+});
+
 test('runtime prompt recommends once and manual fallback can select a usable backup with healthy quota', async t => {
   const f = await fixture(t, 'prompt');
   await f.rpc('members.start', f.input());

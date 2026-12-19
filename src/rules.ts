@@ -163,10 +163,11 @@ export function readWindow(events: GroupEvent[], cursor: number, ackSeq?: number
 }
 export function mustDeliverBehindCursor(reason?: string): boolean {
   return reason === 'USER_REQUESTED_RESEND' || reason === 'STEER_FALLBACK_QUEUED' ||
-    reason === AUTO_ROTATE_HANDOFF || reason === RUNTIME_FALLBACK_REQUEUE;
+    reason === AUTO_ROTATE_HANDOFF || reason === RUNTIME_FALLBACK_REQUEUE || reason === SCHEDULED_TASK;
 }
 export const AUTO_ROTATE_HANDOFF = 'AUTO_ROTATE_HANDOFF';
 export const RUNTIME_FALLBACK_REQUEUE = 'RUNTIME_FALLBACK_REQUEUE';
+export const SCHEDULED_TASK = 'SCHEDULED_TASK';
 export function pendingBatch(events: GroupEvent[], memberId: string, cursor: number): { pending: Delivery[]; messages: Message[]; endSeq: number } {
   const pending = [...deliveries(events).values()].filter(d => d.to === memberId && d.status === 'queued');
   const byMessage = new Map(pending.map(d => [d.messageId, d]));

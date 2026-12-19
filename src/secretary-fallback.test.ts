@@ -343,6 +343,40 @@ test('the chief can approve their own fallback switch and restore', async t => {
   }
 });
 
+test('a pending approval keeps the runtime-failed turn queued until the approved switch can replay it', async t => {
+  const f = await fixture(t);
+  await f.create({ approvalMode: 'manual', fallback: { mode: 'auto' } });
+  const started = await f.rpc<View>('secretary.session.start', f.target);
+  const caller: RpcCallContext = { callerKind: 'member', callerId: 'secretary',
+    member: { scope: 'secretary', workspaceId: '', memberId: '', recordId: started.session.recordId!, ownerPluginId: PLUGIN_ID } };
+  const { approval } = await fixtureMcp<{ approval: SecretaryApproval }>(f.rpc, caller, 'hikoo-secretary',
+    'invoke_hikoo_action', { action: 'secretary.fallback.apply', params: f.target });
+  assert.equal(approval.status, 'pending');
+
+  const call = f.host.callCapability, failed = t.mock.fn();
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'harness.send' && params?.sessionId === started.config.sessionId) {
+      failed();
+      return { accepted: true, complete: false, error: "API Error: 400 Model 'fixture' isn't included in subscribed plan" };
+    }
+    return call(...args);
+  });
+  const { messageId } = await f.rpc<{ messageId: string }>('secretary.chat.send', { ...f.target, text: 'Keep the approval-blocked request' });
+  const pendingFile = join(f.home, 'secretary', 'items', 'writer', 'pending-turns.json');
+  await until(async () => {
+    const [head] = JSON.parse(await readFile(pendingFile, 'utf8').catch(() => '[]'));
+    return failed.mock.callCount() === 1 && head?.messageId === messageId && head.sent === false;
+  });
+  const result = await f.rpc<{ approval: SecretaryApproval }>('secretary.approvals.approve', { ...f.target, id: approval.id });
+  assert.equal(result.approval.status, 'approved', result.approval.result?.error);
+  await until(async () => (await f.state()).chat.some(row => row.replyToMessageId === messageId && row.text === 'Completed reply'));
+  const state = await f.state();
+  assert.equal(state.config.identity, 'backup');
+  assert.equal(state.chat.some(row => row.kind === 'turn-failed'), false);
+  assert.deepEqual(f.sent.map(row => row.messageId), [messageId]);
+});
+
 test('auto mode pauses queued delivery while exhausted and sends it once after recovery', async t => {
   const f = await fixture(t);
   await f.create({ fallback: { mode: 'auto' } });

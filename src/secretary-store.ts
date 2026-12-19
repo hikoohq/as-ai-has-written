@@ -923,7 +923,9 @@ export class SecretaryItemStore {
   }
 
   // Writes to chat and pending turns share the item lock during plugin replacement.
-  async appendChat(entry: SecretaryChatEntry): Promise<SecretaryMessage> {
+  appendChat(entry: SecretaryChatEntry): Promise<SecretaryMessage>;
+  appendChat(entry: SecretaryChatEntry, shouldWrite?: () => boolean): Promise<SecretaryMessage | undefined>;
+  async appendChat(entry: SecretaryChatEntry, shouldWrite?: () => boolean) {
     const path = join(this.dir, 'chat.jsonl');
     const tail = await withJsonlFile(path, (file, { size }) => this.readChatTail(file, size)) ?? { size: 0, seq: 0 };
     const { mediaAttachments, ...fields } = entry;
@@ -931,6 +933,7 @@ export class SecretaryItemStore {
       ...(mediaAttachments && { mediaAttachments: mediaAttachments.map(({ path: _path, ...item }) => item) }),
       id: randomUUID(), ts: new Date().toISOString(), seq: tail.seq + 1 };
     const line = JSON.stringify(row) + '\n';
+    if (shouldWrite && !shouldWrite()) return;
     await appendFile(path, line, { mode: 0o600 });
     this.chatTail = { ...tail, size: tail.size + Buffer.byteLength(line), seq: row.seq,
       ...(isCompletedSecretaryTurn(row) && { completedSeq: row.seq, completedAt: row.ts }) };

@@ -9,6 +9,7 @@ export const ONCE_OVERDUE_GRACE_MS = 10 * 60_000;
 const minute = 60_000;
 const maxInterval = 43_200;
 const maxTimerDelay = 2_147_483_647;
+const timerRetryMs = 1000;
 const optionalDate = z.iso.datetime({ offset: true }).optional();
 const intervalMinutes = z.number().int().min(MIN_SCHEDULE_INTERVAL_MINUTES).max(maxInterval);
 const maxRuns = z.number().int().min(1).max(1000);
@@ -29,19 +30,19 @@ const recordSchema = z.object({
   nextRunAt: z.iso.datetime({ offset: true }).nullable(), lastRunAt: optionalDate, createdBy: hikooIdSchema,
   targetMemberId: hikooIdSchema.optional(), status: z.enum(['active', 'completed', 'cancelled']),
   createdAt: z.iso.datetime({ offset: true }), updatedAt: z.iso.datetime({ offset: true }),
-}).refine(row => (row.status === 'active') === (row.nextRunAt !== null) &&
-  (row.scheduleType === 'interval' ? row.intervalMinutes !== undefined : row.runAt !== undefined));
+});
 const tasksSchema = z.array(recordSchema);
 export type ScheduledTaskRecord = z.output<typeof recordSchema>;
 type TriggerResult = 'delivered' | 'busy' | 'inactive';
 type Actor = { actorId: string; isLead?: boolean; validMemberIds?: ReadonlySet<string> };
 type ArmedHost = { host: ScheduledTaskHost; key: string; timer?: NodeJS.Timeout };
+type DueTask = ScheduledTaskRecord & { nextRunAt: string };
 
 export interface ScheduledTasksDeps {
   resolveFile(host: ScheduledTaskHost): Promise<string | undefined>;
   listBootHosts(): Promise<ScheduledTaskHost[]>;
-  triggerSecretary(secretaryId: string, task: ScheduledTaskRecord): Promise<TriggerResult>;
-  triggerGroup(workspaceId: string, task: ScheduledTaskRecord): Promise<TriggerResult>;
+  triggerSecretary(secretaryId: string, task: ScheduledTaskRecord, isFlightActive: () => boolean): Promise<TriggerResult>;
+  triggerGroup(workspaceId: string, task: ScheduledTaskRecord, isFlightActive: () => boolean): Promise<TriggerResult>;
   logger: PluginLogger;
   now?: () => number;
   overdueGraceMs?: number;
@@ -56,7 +57,7 @@ const taskForbidden = () => forbidden('无权指定该成员或取消该定时�
 export class ScheduledTasksService {
   private readonly writes = new KeyedSerialQueue();
   private readonly armed = new Map<string, ArmedHost>();
-  private readonly inFlight = new Set<string>();
+  private readonly inFlight = new Map<string, string>();
   private disposed = false;
   constructor(private readonly deps: ScheduledTasksDeps) {}
 
@@ -84,7 +85,7 @@ export class ScheduledTasksService {
         throw failedPrecondition('活跃定时任务已达上限。', { code: 'SCHEDULED_TASK_LIMIT_REACHED' });
       const now = this.now(), createdAt = iso(now);
       const due = runAt === undefined ? now + (delayMinutes ?? intervalMinutes!) * minute : Date.parse(runAt);
-      if (!Number.isFinite(due) || due <= now + 1000 || due > now + 365 * 24 * 60 * minute)
+      if (due <= now + 1000 || due > now + 365 * 24 * 60 * minute)
         throw invalidArgument('定时时间须至少晚于当前时间 1 秒且在未来 365 天内。');
       const id = randomUUID(), scheduleType = intervalMinutes === undefined ? 'once' : 'interval', nextRunAt = iso(due);
       const target = host.kind === 'group' ? targetMemberId ?? actor.actorId : undefined;
@@ -109,15 +110,17 @@ export class ScheduledTasksService {
   }
 
   cancel(host: ScheduledTaskHost, taskId: string, actor: Actor) {
-    return this.writes.run(hostKey(host), async () => {
+    const key = hostKey(host);
+    return this.writes.run(key, async () => {
       const { file, rows } = await this.read(host);
       const task = rows.find(row => row.id === taskId);
       if (!file || !task) throw taskNotFound();
       if (task.createdBy !== actor.actorId && !actor.isLead) throw taskForbidden();
       if (task.status !== 'active') return { taskId, cancelled: false, status: task.status };
+      this.inFlight.delete(key + ':' + taskId);
       this.finish(task, 'cancelled', this.now());
       await this.write(file, rows);
-      const state = this.armed.get(hostKey(host));
+      const state = this.armed.get(key);
       if (state) this.arm(state, rows);
       return { taskId, cancelled: true, status: 'cancelled' as const };
     });
@@ -133,6 +136,7 @@ export class ScheduledTasksService {
     const key = hostKey(host), state = this.armed.get(key);
     clearTimeout(state?.timer);
     this.armed.delete(key);
+    for (const flightKey of this.inFlight.keys()) if (flightKey.startsWith(key + ':')) this.inFlight.delete(flightKey);
   }
 
   async cancelHost(host: ScheduledTaskHost) {
@@ -146,12 +150,11 @@ export class ScheduledTasksService {
     });
   }
 
-  removeHost(host: ScheduledTaskHost) { this.disarmHost(host); }
-
   dispose() {
     this.disposed = true;
     for (const state of this.armed.values()) clearTimeout(state.timer);
     this.armed.clear();
+    this.inFlight.clear();
   }
 
   private attach(host: ScheduledTaskHost) {
@@ -166,25 +169,29 @@ export class ScheduledTasksService {
   private async read(host: ScheduledTaskHost) {
     const file = await this.deps.resolveFile(host);
     const rows = file ? await readJsonValidated(file, tasksSchema) ?? [] : [];
-    if (rows.some(row => row.hostId !== hostId(host) || row.hostKind !== host.kind))
-      throw failedPrecondition('定时任务存档归属发生变化。');
     return { file, rows };
   }
 
   private write(file: string, rows: ScheduledTaskRecord[]) { return writeJsonAtomic(file, rows, { mode: 0o600 }); }
 
   private ready(state: ArmedHost, rows: ScheduledTaskRecord[]) {
-    return rows.filter(row => row.status === 'active' && !this.inFlight.has(state.key + ':' + row.id))
-      .sort((a, b) => Date.parse(a.nextRunAt!) - Date.parse(b.nextRunAt!))[0];
+    return rows.filter((row): row is DueTask =>
+      row.status === 'active' && row.nextRunAt !== null && !this.inFlight.has(state.key + ':' + row.id))
+      .sort((a, b) => Date.parse(a.nextRunAt) - Date.parse(b.nextRunAt))[0];
   }
 
   private arm(state: ArmedHost, rows: ScheduledTaskRecord[]) {
     if (!this.current(state)) return;
     clearTimeout(state.timer);
     const next = this.ready(state, rows);
-    state.timer = next ? setTimeout(() => {
+    state.timer = next ? this.startTimer(state, Date.parse(next.nextRunAt) - this.now()) : undefined;
+  }
+
+  private startTimer(state: ArmedHost, delay: number) {
+    return setTimeout(() => {
+      state.timer = undefined;
       void this.fire(state).catch(error => this.log(state.host, error));
-    }, Math.min(maxTimerDelay, Math.max(0, Date.parse(next.nextRunAt!) - this.now()))).unref() : undefined;
+    }, Math.min(maxTimerDelay, Math.max(0, delay))).unref();
   }
 
   private log(host: ScheduledTaskHost, error: unknown) {
@@ -199,42 +206,55 @@ export class ScheduledTasksService {
 
   private async fire(state: ArmedHost) {
     const { host, key } = state;
-    const task = await this.writes.run(key, async () => {
-      if (!this.current(state)) return;
-      const { file, rows } = await this.read(host);
-      if (!file || !this.current(state)) return;
-      const next = this.ready(state, rows), now = this.now();
-      if (!next || Date.parse(next.nextRunAt!) > now) return this.arm(state, rows);
-      if (now - Date.parse(next.nextRunAt!) > (this.deps.overdueGraceMs ?? ONCE_OVERDUE_GRACE_MS)) {
-        this.advance(next, 'busy', now);
-        await this.write(file, rows);
-        return this.arm(state, rows);
-      }
-      this.inFlight.add(key + ':' + next.id);
-      return next;
-    });
-    if (!task) return;
-    let outcome: TriggerResult = 'inactive';
+    let flightKey: string | undefined;
     try {
-      if (this.current(state)) outcome = host.kind === 'group'
-        ? await this.deps.triggerGroup(host.workspaceId, task)
-        : await this.deps.triggerSecretary(host.secretaryId, task);
-    } catch (error) {
-      this.log(host, error);
-      outcome = 'busy';
-    }
-    await this.writes.run(key, async () => {
-      this.inFlight.delete(key + ':' + task.id);
-      if (outcome === 'inactive' && this.current(state)) this.disarmHost(host);
-      const { file, rows } = await this.read(host);
-      const current = rows.find(row => row.id === task.id && row.status === 'active' && row.nextRunAt === task.nextRunAt);
-      if (file && current && outcome !== 'inactive') {
+      const task = await this.writes.run(key, async () => {
+        if (!this.current(state)) return;
+        const { file, rows } = await this.read(host);
+        if (!file || !this.current(state)) return;
+        const next = this.ready(state, rows), now = this.now();
+        if (!next || Date.parse(next.nextRunAt) > now) return;
+        if (now - Date.parse(next.runAt ?? next.nextRunAt) > (this.deps.overdueGraceMs ?? ONCE_OVERDUE_GRACE_MS)) {
+          if (next.scheduleType === 'once') this.finish(next, 'cancelled', now);
+          else this.advance(next, 'busy', now);
+          await this.write(file, rows);
+          return;
+        }
+        this.inFlight.set(key + ':' + next.id, next.nextRunAt);
+        return next;
+      });
+      if (!task) return;
+      const selectedKey = flightKey = key + ':' + task.id;
+      const isFlightActive = () => this.current(state) && this.inFlight.get(selectedKey) === task.nextRunAt;
+      if (!isFlightActive()) return;
+      let outcome: TriggerResult;
+      try {
+        outcome = host.kind === 'group'
+          ? await this.deps.triggerGroup(host.workspaceId, task, isFlightActive)
+          : await this.deps.triggerSecretary(host.secretaryId, task, isFlightActive);
+      } catch (error) {
+        this.log(host, error);
+        outcome = 'busy';
+      }
+      await this.writes.run(key, async () => {
+        if (!isFlightActive()) return;
+        if (outcome === 'inactive') return this.disarmHost(host);
+        const { file, rows } = await this.read(host);
+        const current = rows.find(row => row.id === task.id && row.status === 'active' && row.nextRunAt === task.nextRunAt);
+        if (!file || !current || !isFlightActive()) return;
         this.advance(current, outcome, this.now());
         await this.write(file, rows);
+      });
+    } finally {
+      if (this.current(state)) {
+        if (flightKey) this.inFlight.delete(flightKey);
+        try { await this.reloadHost(host); }
+        catch (error) {
+          if (this.current(state) && !state.timer) state.timer = this.startTimer(state, timerRetryMs);
+          this.log(host, error);
+        }
       }
-      const armed = this.armed.get(key);
-      if (armed) this.arm(armed, rows);
-    });
+    }
   }
 
   private advance(task: ScheduledTaskRecord, outcome: Exclude<TriggerResult, 'inactive'>, now: number) {
@@ -242,11 +262,11 @@ export class ScheduledTasksService {
       task.runCount += 1;
       task.lastRunAt = iso(now);
     }
-    if (task.scheduleType === 'once' || (task.maxRuns !== undefined && task.runCount >= task.maxRuns))
-      this.finish(task, outcome === 'delivered' ? 'completed' : 'cancelled', now);
+    if (outcome === 'delivered' && (task.scheduleType === 'once' || (task.maxRuns !== undefined && task.runCount >= task.maxRuns)))
+      this.finish(task, 'completed', now);
     else {
       task.updatedAt = iso(now);
-      task.nextRunAt = iso(now + task.intervalMinutes! * minute);
+      task.nextRunAt = iso(now + (task.intervalMinutes ?? 1) * minute);
     }
   }
 }

@@ -228,11 +228,11 @@ export const createAsAiHasWrittenPlugin = (
     async resolveFile(host) {
       if (host.kind === 'secretary') return await secretary.has(host.secretaryId)
         ? join(store.home, 'secretary', 'items', host.secretaryId, 'schedules.json') : undefined;
-      const location = await store.location(host.workspaceId).catch(error => {
+      const project = await store.workspaceGroup(host.workspaceId).catch(error => {
         if (isVortexError(error) && error.details?.code === 'WORKSPACE_NOT_FOUND') return undefined;
         throw error;
       });
-      return location && join(workspacePaths(location.root).hikoo, 'schedules.json');
+      return project && join(workspacePaths(project.root).hikoo, 'schedules.json');
     },
     async listBootHosts() {
       const [configs, catalog] = await Promise.all([secretary.configs(), readCatalog(store.home, ['workspace'])]);
@@ -245,8 +245,8 @@ export const createAsAiHasWrittenPlugin = (
         ...groups.flatMap((workspaceId): ScheduledTaskHost[] => workspaceId ? [{ kind: 'group', workspaceId }] : []),
       ];
     },
-    triggerSecretary: (id, task) => secretary.deliverScheduledTask(id, task),
-    triggerGroup: (id, task) => chat.deliverScheduledTask(id, task),
+    triggerSecretary: (id, task, isFlightActive) => secretary.deliverScheduledTask(id, task, isFlightActive),
+    triggerGroup: (id, task, isFlightActive) => chat.deliverScheduledTask(id, task, isFlightActive),
     logger: context.logger,
   });
   const hasActiveSessions = async (workspaceId: string) => {
@@ -323,28 +323,27 @@ export const createAsAiHasWrittenPlugin = (
       return result;
     };
     let previousGroup: ProjectGroup | undefined;
-    let completed = false;
+    let savedGroup: ProjectGroup | undefined;
     let saved: T;
     try {
       saved = await save((previous, group) => {
-        scheduledTasks.disarmHost({ kind: 'group', workspaceId });
+        savedGroup = group;
         if (!explicit && previous.lifecycle === group.lifecycle) return;
         previousGroup = previous;
-        completed = group.lifecycle === 'completed';
         chat.cancelWorkspaceDeferredStarts(workspaceId);
       });
+      savedGroup = saved.group;
     } catch (error) {
-      if (previousGroup) await chat.syncScheduledTasks(workspaceId, completed);
       if (previousGroup) await stop(previousGroup).catch(stopError => {
         context.logger.error('Could not stop members after the lifecycle write.', { workspaceId, message: String(stopError) });
       });
       throw error;
+    } finally {
+      if (savedGroup) await chat.syncScheduledTasks(workspaceId, savedGroup.lifecycle === 'completed');
     }
-    await chat.syncScheduledTasks(workspaceId, completed);
     return { ...saved, ...(previousGroup ? await stop(previousGroup) : { stopped: [], failed: [] }) };
   };
   const prepareWorkspaceArchive = async (workspaceId: string, stopActive = false) => {
-    scheduledTasks.disarmHost({ kind: 'group', workspaceId });
     await pendingSelfStops.get(workspaceId);
     const { root } = await store.location(workspaceId);
     const project = await store.workspaceGroup(workspaceId);
@@ -365,7 +364,7 @@ export const createAsAiHasWrittenPlugin = (
   };
   const listPrefs = new ListPrefsStore(store, context.dataDir, async (workspaceId, archived) => {
     groupList = undefined;
-    await chat.syncScheduledTasks(workspaceId);
+    if (!archived) await chat.syncScheduledTasks(workspaceId);
     await idleWatch.notifyActivity(workspaceId);
     await patrol.onGroupChanged(workspaceId);
     if (!archived) {
@@ -390,7 +389,6 @@ export const createAsAiHasWrittenPlugin = (
     },
     released: workspaces => {
       chat.resumeDeferredLeadStarts(new Set(workspaces));
-      for (const workspaceId of workspaces) void chat.syncScheduledTasks(workspaceId);
     },
   });
   const setListPrefs = (items: Parameters<ListPrefsStore['setMany']>[0]) => {
@@ -481,8 +479,7 @@ export const createAsAiHasWrittenPlugin = (
       chat.cancelWorkspaceDeferredStarts(data.workspaceId);
     if (typeof data.workspaceId === 'string') {
       const host = { kind: 'group', workspaceId: data.workspaceId } as const;
-      if (data.removed) scheduledTasks.removeHost(host);
-      else if (data.archived === true) scheduledTasks.disarmHost(host);
+      if (data.removed || data.archived === true) scheduledTasks.disarmHost(host);
       else if (data.archived === false) void chat.syncScheduledTasks(data.workspaceId);
     }
     if (typeof data.workspaceId === 'string' && (data.removed === true || (data.archived === true && !data.servicesStopped)))
@@ -924,7 +921,7 @@ export const createAsAiHasWrittenPlugin = (
           return store.setWorkspaceArchived(workspaceId, archived, { hasActiveSessions });
         });
         if (result.hasGroup) {
-          await chat.syncScheduledTasks(workspaceId);
+          if (!archived) await chat.syncScheduledTasks(workspaceId);
           await idleWatch.notifyActivity(workspaceId);
           await patrol.onGroupChanged(workspaceId);
           if (!archived) {
@@ -1012,8 +1009,6 @@ export const createAsAiHasWrittenPlugin = (
       input: workspaceInput,
       handler: async ({ workspaceId }) => {
         chat.cancelWorkspaceDeferredStarts(workspaceId);
-        const host = { kind: 'group', workspaceId } as const;
-        scheduledTasks.removeHost(host);
         const result = await store.delete(workspaceId, async memberIds => {
           for (const memberId of memberIds) await delivery.stop({ workspaceId, memberId });
         }, async group => {
@@ -1023,9 +1018,8 @@ export const createAsAiHasWrittenPlugin = (
           members.forgetWorkspaceMetrics(workspaceId);
           await secretary.groupBindingChanged(workspaceId, group.secretaryId);
           groupList = undefined;
-        }).catch(async error => { await chat.syncScheduledTasks(workspaceId); throw error; });
-        await scheduledTasks.cancelHost(host).catch(error =>
-          context.logger.error('Could not cancel schedules after group deletion.', { workspaceId, message: String(error) }));
+        });
+        scheduledTasks.disarmHost({ kind: 'group', workspaceId });
         await listPrefs.remove('group:' + workspaceId);
         return result;
       },

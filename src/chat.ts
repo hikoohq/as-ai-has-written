@@ -20,7 +20,7 @@ import { isColdSession, memberWakeCancelled, type MemberRestartOptions } from '.
 import { scopedExhausted } from './quota.js';
 import { createWorkspaceWorktree, listWorkspaceWorktrees } from './worktree-fallback.js';
 import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
-  mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
+  mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
   type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
 
 type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities' | 'permissionMode'>>;
@@ -83,7 +83,7 @@ export class Chat {
     const host = { kind: 'group', workspaceId } as const;
     try {
       const project = await this.store.workspaceGroup(workspaceId);
-      if (!project) schedules.removeHost(host);
+      if (!project) schedules.disarmHost(host);
       else if (completed && project.group.lifecycle === 'completed') await schedules.cancelHost(host);
       else if (!isActiveGroup(project) || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId)) schedules.disarmHost(host);
       else await schedules.reloadHost(host);
@@ -92,22 +92,32 @@ export class Chat {
     }
   }
 
-  async deliverScheduledTask(workspaceId: string, task: ScheduledTaskRecord) {
+  async deliverScheduledTask(workspaceId: string, task: ScheduledTaskRecord, isFlightActive: () => boolean) {
     const queued = await this.store.queue.run(workspaceId, async () => {
-      if (this.store.isDeleting(workspaceId) || this.store.isArchiving(workspaceId)) return;
+      if (this.store.isDeleting(workspaceId) || this.store.isArchiving(workspaceId)) return 'busy' as const;
       const project = await this.store.workspaceGroup(workspaceId);
       if (!project || !isActiveGroup(project)) return;
       const members = enabledMembers(project.group);
       const target = members.find(member => member.id === (task.targetMemberId ?? task.createdBy)) ??
         members.find(member => member.id === project.group.leadMemberId);
       if (!target) return;
+      if (task.scheduleType === 'interval') {
+        const { members, sending, steering } = this.delivery;
+        const key = members.key(workspaceId, target.id);
+        const state = (await members.find(workspaceId, target.id, undefined, project.root))?.status.state;
+        if (state === 'running' || state === 'starting' || sending.has(key) || steering.has(key) ||
+            members.hasDirectTurn(workspaceId, target.id) || members.isInTui(workspaceId, target.id)) return 'busy' as const;
+      }
+      if (!isFlightActive()) return;
       const message = await this.store.appendSystemNotice(project,
-        `@${target.id} 【Hikoo 定时任务】${task.label ? task.label + '\n\n' : ''}${task.prompt}`, target.id, 'SCHEDULED_TASK');
+        `@${target.id} 【Hikoo 定时任务】${task.label ? task.label + '\n\n' : ''}${task.prompt}`, target.id, SCHEDULED_TASK, isFlightActive);
+      if (!message) return;
       const starts = this.queueAutoStarts(project, message, [{
         type: 'delivery', messageId: message.id, to: target.id, auto: false, status: 'queued',
       }]);
       return { message, starts, targetId: target.id };
     });
+    if (queued === 'busy') return 'busy';
     if (!queued) return 'inactive';
     void this.finishUserActivity(workspaceId, queued.message, queued.targetId)
       .then(() => this.autoStartMembers(queued.starts))
@@ -372,16 +382,17 @@ export class Chat {
       const schedules = this.scheduledTasks;
       if (!schedules) throw failedPrecondition('定时任务服务暂不可用。');
       const { workspaceId } = this.memberCaller(c);
-      return this.store.queue.run(workspaceId, async () => {
+      const actor = await this.store.queue.run(workspaceId, async () => {
         const { snapshot, memberId } = await this.member(c);
-        const host = { kind: 'group', workspaceId } as const;
-        const actor = { actorId: memberId, isLead: memberId === snapshot.group.leadMemberId };
-        if (tool === 'list_scheduled_tasks') return schedules.list(host, input.includeInactive);
-        if (tool === 'cancel_scheduled_task') return schedules.cancel(host, input.taskId, actor);
-        if (!isActiveGroup(snapshot) || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId))
+        if (tool === 'schedule_task' && (!isActiveGroup(snapshot) || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId)))
           throw failedPrecondition('请先恢复项目组再创建定时任务。');
-        return schedules.schedule(host, input, { ...actor, validMemberIds: new Set(enabledMembers(snapshot.group).map(member => member.id)) });
+        return { actorId: memberId, isLead: memberId === snapshot.group.leadMemberId,
+          validMemberIds: new Set(enabledMembers(snapshot.group).map(member => member.id)) };
       });
+      const host = { kind: 'group', workspaceId } as const;
+      if (tool === 'list_scheduled_tasks') return schedules.list(host, input.includeInactive);
+      if (tool === 'cancel_scheduled_task') return schedules.cancel(host, input.taskId, actor);
+      return schedules.schedule(host, input, actor);
     }
     if (tool === 'list_members') return this.listMembers(c);
     if (tool === 'list_services' || tool === 'manage_service' || tool === 'manage_port') {

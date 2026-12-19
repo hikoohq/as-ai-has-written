@@ -978,21 +978,28 @@ export class GroupStore {
   appendEvent(project: Project, input: EventInput, eventId: string = randomUUID()) {
     return this.appendAt(project, input, eventId);
   }
-  async appendSystemNotice(project: Project, text: string, to?: string, reason?: string) {
+  appendSystemNotice(project: Project, text: string, to?: string, reason?: string): Promise<Message>;
+  appendSystemNotice(project: Project, text: string, to: string, reason: string, shouldWrite: () => boolean): Promise<Message | undefined>;
+  async appendSystemNotice(project: Project, text: string, to?: string, reason?: string, shouldWrite?: () => boolean) {
     const messageId = randomUUID();
-    const message = await this.appendEvent(project, {
+    const message = await this.appendAt(project, {
       type: 'message', from: 'system', text, mentions: to ? [to] : [], rootUserMessageId: messageId,
-    }, messageId) as Message;
+    }, messageId, undefined, shouldWrite) as Message | undefined;
+    if (!message) return;
     if (to) await this.appendEvent(project, { type: 'delivery', messageId, to, auto: false, status: 'queued', reason });
     return message;
   }
-  private async appendAt(project: Project, input: EventInput, eventId: string, snapshot?: GroupHistory): Promise<GroupEvent> {
+  private appendAt(project: Project, input: EventInput, eventId: string, snapshot?: GroupHistory): Promise<GroupEvent>;
+  private appendAt(project: Project, input: EventInput, eventId: string, snapshot: GroupHistory | undefined,
+    shouldWrite?: () => boolean): Promise<GroupEvent | undefined>;
+  private async appendAt(project: Project, input: EventInput, eventId: string, snapshot?: GroupHistory, shouldWrite?: () => boolean) {
     const file = workspacePaths(project.root).events;
     const event = await withAppendLock(project.root, async () => {
       const log = snapshot ? await this.eventLog(snapshot) : await this.eventLog(project, false);
       const lastSeq = log ? (log.events.at(-1)?.seq ?? 0) : await this.lastEventSeq(project);
       if (snapshot && log && snapshot.events.at(-1) !== log.events.at(-1)) snapshot.events = log.events.slice();
       const event: GroupEvent = { ...input, seq: lastSeq + 1, id: eventId, ts: new Date().toISOString() };
+      if (shouldWrite && !shouldWrite()) return;
       await appendEvent(file, event);
       if (log) {
         log.size = await fileSize(file);
@@ -1001,7 +1008,7 @@ export class GroupStore {
       snapshot?.events.push(event);
       return event;
     });
-    this.changed(project.workspaceId, { chatChanged: true, eventType: event.type, lastActivityAt: event.ts });
+    if (event) this.changed(project.workspaceId, { chatChanged: true, eventType: event.type, lastActivityAt: event.ts });
     return event;
   }
   changed(workspaceId: string, details?: { idleAlert?: boolean; docsChanged?: boolean; progressChanged?: boolean; secretaryChanged?: boolean; groupChanged?: boolean; secretaryId?: string; listPrefsChanged?: boolean; orgChartChanged?: boolean;

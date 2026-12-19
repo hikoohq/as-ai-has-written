@@ -542,14 +542,12 @@ export async function runSecretaryTool(deps: SecretaryToolsDeps, toolName: unkno
   if (name === 'schedule_task' || name === 'list_scheduled_tasks' || name === 'cancel_scheduled_task') {
     const schedules = deps.scheduledTasks;
     if (!schedules) throw failedPrecondition('定时任务服务暂不可用。');
-    return deps.chat.store.queue.run(async () => {
-      await deps.requireToolSession(recordId);
-      const host = { kind: 'secretary', secretaryId: deps.item.id } as const;
-      const actor = { actorId: deps.item.id };
-      if (name === 'schedule_task') return schedules.schedule(host, input, actor);
-      if (name === 'list_scheduled_tasks') return schedules.list(host, input.includeInactive);
-      return schedules.cancel(host, input.taskId, actor);
-    });
+    await deps.requireToolSession(recordId);
+    const host = { kind: 'secretary', secretaryId: deps.item.id } as const;
+    const actor = { actorId: deps.item.id };
+    if (name === 'schedule_task') return schedules.schedule(host, input, actor);
+    if (name === 'list_scheduled_tasks') return schedules.list(host, input.includeInactive);
+    return schedules.cancel(host, input.taskId, actor);
   }
   if (name === 'send_attachment') {
     if (!deps.sendAttachment) throw failedPrecondition('Secretary attachment delivery is unavailable.');

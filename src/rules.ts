@@ -33,15 +33,8 @@ export function snapshotAvatar(value?: string) {
 
 export function secretaryAuthor(message: GroupEvent): SecretaryAuthor | undefined {
   if (message.type !== 'message' || message.from !== SECRETARY_ID) return;
-  const author = message.xSecretary as Partial<SecretaryAuthor> | undefined;
-  if (typeof author?.name === 'string' && author.name.trim()) {
-    const { name, id, identity, harnessId, targetId } = author;
-    const avatar = typeof author.avatar === 'string' ? snapshotAvatar(author.avatar) : undefined;
-    return { name, ...(typeof id === 'string' && id.trim() && { id }),
-      ...(typeof identity === 'string' && identity.trim() && { identity }),
-      ...(typeof harnessId === 'string' && harnessId.trim() && { harnessId }),
-      ...(typeof targetId === 'string' && targetId.trim() && { targetId }), ...(avatar && { avatar }) };
-  }
+  const author = message.xSecretary as SecretaryAuthor | undefined;
+  if (typeof author?.name === 'string' && author.name.trim()) return author;
 }
 export type IdleWatchNotice = { cycleId: string; level: 1; laneId?: string } | { cycleId: string; level: 2; recipient: 'user' | 'secretary'; secretaryId?: string };
 export const IDLE_WATCH_LEAD = 'IDLE_WATCH_LEAD';

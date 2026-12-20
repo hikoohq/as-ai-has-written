@@ -390,14 +390,14 @@ export type { ProjectGroup, ProjectGroupMember, GroupPatrolConfig } from './stor
 export { DEFAULT_SECRETARY_PERMISSIONS, SECRETARY_PERMISSION_DOMAINS, resolveSecretaryPermissions, secretaryPermissionsPatchSchema } from './secretary-permissions.js';
 export type { SecretaryPermissionDomain, SecretaryPermissions } from './secretary-permissions.js';
 export type {
-  SecretaryApprovalMode, SecretaryConfig, SecretarySessionInfo, SecretarySummary, SecretaryMessage, SecretaryChannelSource, CreateGroupDraft, SecretaryApproval, GovernedActionDraft,
+  AuthorSnapshot, SecretaryApprovalMode, SecretaryConfig, SecretarySessionInfo, SecretarySummary, SecretaryMessage, SecretaryChannelSource, CreateGroupDraft, SecretaryApproval, GovernedActionDraft,
 } from './secretary-store.js';
 export type {
   RelayCheckpoint, RelayCheckpointSource, RelayIdentityOverride, RelayParticipantSession, RelayThreadMeta, RelayThreadSummary, RelaySyncMode, RelaySubagentStatus,
   RelayEventTool, RelayEvent, RelaySubagentRun, RelayThreadDetailResponse, RelayCommandReceipt,
 } from './relay-types.js';
 export type { MessageQuote } from './quotes.js';
-export type { MessagePart, Message, Delivery } from './rules.js';
+export type { MessagePart, Message, Delivery, SecretaryAuthor } from './rules.js';
 export type { ProgressStatus, ProgressStepStatus, ProgressStep, ProgressDocument, ProgressReadResult } from './progress.js';
 export type { DocSummary, DocThreadGroup } from './docs.js';
 export type { LocalFileReadInput, LocalFileReadResult } from './local-file.js';

@@ -150,7 +150,8 @@ test('secretary chat and group announcements retain their authors across fallbac
     await until(async () => (await f.state(id)).chat.some(row => row.replyToMessageId === messageId));
   };
   const announce = (recordId: string, text: string) => f.tool<{ messageId: string }>(recordId, 'propose_group_message', { workspaceId, text });
-  const primary = { name: '秘书Worker', identity: 'worker', harnessId: 'test-cli', targetId: 'test-cli', avatar };
+  const primaryBinding = { name: '秘书Worker', identity: 'worker', harnessId: 'test-cli', targetId: 'test-cli' };
+  const primary = { ...primaryBinding, avatar };
   const backup = { name: '秘书Replacement', identity: 'replacement', harnessId: 'test-cli', targetId: 'test-cli' };
   const original = await f.start(id);
   await reply('Original question');
@@ -164,14 +165,18 @@ test('secretary chat and group announcements retain their authors across fallbac
   const during = await announce(acting.session.recordId!, 'Backup announcement');
   await f.secretary(id, 'fallback.restore');
   await reply('Restored question');
+  await f.secretary(id, 'configure', { avatar: inlineAvatar });
+  await reply('Question with inline seat avatar');
+  const inline = await announce((await f.state(id)).session.recordId!, 'Announcement with inline seat avatar');
 
   const raw = await readFile(join(f.dir, 'items', id, 'chat.jsonl'), 'utf8');
   const rows = raw.trimEnd().split('\n').map(row => JSON.parse(row) as SecretaryMessage);
-  assert.deepEqual(rows.filter(row => row.role === 'secretary').map(row => row.xAuthorSnapshot), [primary, primary, primary, backup, primary]);
+  assert.deepEqual(rows.filter(row => row.role === 'secretary').map(row => row.xAuthorSnapshot), [primary, primary, primary, backup, primary, primaryBinding]);
   assert.doesNotMatch(raw, /data:image/);
+  assert.doesNotMatch(await readFile(workspacePaths(f.root).events, 'utf8'), /data:image/);
   const { events } = await f.rpc<{ events: Message[] }>('chat.list', { workspaceId });
-  assert.deepEqual([before, during].map(({ messageId }) => events.find(row => row.id === messageId)?.xSecretary),
-    [{ id, ...primary }, { id, ...backup }]);
+  assert.deepEqual([before, during, inline].map(({ messageId }) => events.find(row => row.id === messageId)?.xSecretary),
+    [{ id, ...primary }, { id, ...backup }, { id, ...primaryBinding }]);
 });
 
 test('governed workspace creation approves the displayed directory and rejects an occupied or changed target', async t => {

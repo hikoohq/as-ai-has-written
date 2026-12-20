@@ -114,6 +114,7 @@ import type {
   RelayThreadSummary as RawRelayThreadSummary,
   SecretaryApproval,
   SecretaryApprovalMode,
+  SecretaryAuthor,
   SecretaryChannelSource,
   SecretaryConfig as RawSecretaryConfig,
   SecretaryMediaAttachment,
@@ -413,26 +414,8 @@ export type GroupTemplateItem = Omit<ListedTemplate, "members" | "userTags"> & {
 };
 export type IdleAlertItem = Omit<IdleAlert, "idleSinceMs"> & { idleSinceMs?: number };
 export type TeamPlanApprovalData = NonNullable<SecretaryApproval["teamPlan"]>;
-export interface AuthorSnapshot {
-  name: string;
-  identity?: string;
-  harnessId?: string;
-  targetId?: string;
-  avatar?: string;
-}
-
-export interface SecretaryAuthorSnapshot {
-  id?: string;
-  name?: string;
-  identity?: string;
-  harnessId?: string;
-  targetId?: string;
-  avatar?: string;
-}
-
 export type ChatMessage = Message & {
-  xAuthorSnapshot?: AuthorSnapshot;
-  xSecretary?: SecretaryAuthorSnapshot;
+  xSecretary?: Partial<SecretaryAuthor>;
   xSecretaryCc?: string[];
   attachments?: ChatAttachmentItem[];
   xAttachmentOnly?: boolean;
@@ -462,7 +445,6 @@ export type SecretaryMessage = RawSecretaryMessage & {
   attachments?: ChatAttachmentItem[];
   mediaAttachments?: SecretaryMediaAttachment[];
   xAttachmentOnly?: boolean;
-  xAuthorSnapshot?: AuthorSnapshot;
 };
 
 export type WorkspaceFileGitStatus = "M" | "A" | "D" | "R" | "U" | "dirty";
@@ -860,10 +842,7 @@ export function resolveMemberAvatar(
     ? identities.find(
         (item) =>
           (member.identity && item.ref.identity === member.identity) ||
-          (!member.identity && member.harness && !item.ref.identity && item.ref.harness === member.harness),
-      ) ??
-      identities.find(
-        (item) => !member.identity && member.harness && item.ref.harness === member.harness,
+          (!member.identity && member.harness && item.ref.harness === member.harness),
       )
     : undefined;
   const identityAvatar = matched?.avatar?.trim() || undefined;
@@ -1096,7 +1075,7 @@ export interface ReplyPreview {
   seq: number;
   from: string;
   text: string;
-  xSecretary?: SecretaryAuthorSnapshot;
+  xSecretary?: Partial<SecretaryAuthor>;
   xAuthorSnapshot?: ChatMessage["xAuthorSnapshot"];
 }
 

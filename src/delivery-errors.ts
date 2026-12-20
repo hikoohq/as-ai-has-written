@@ -5,14 +5,13 @@ export type DeliveryOutcome = 'not-sent' | 'unverified' | 'follow-up-failed';
 export const deliveryUnverifiedMessage = '暂时无法确认消息是否送达。请先查看对应会话，确认没收到再重发。';
 export const deliveryInterruptedMessage = '回复意外中断。请先查看对应会话中已有的内容，再决定是否继续。';
 export const deliveryFollowUpMessage = '消息已处理，后续操作未能完成。请先查看已有结果，无需重发。';
-export const idleTimeoutMessage = '秘书在 30 秒内未能完成空闲巡检。';
 
 const rejectedCodes = new Set(['BUSY', 'CONFLICT', 'INVALID_ARGUMENT', 'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'NOT_SUPPORTED']);
 const rejectedDetails = new Set([
   'NOT_SENT', 'LOGIN_REQUIRED', 'CLI_UNSUPPORTED', 'MODEL_REQUIRED', 'HARNESS_UNAVAILABLE',
   'TURN_NOT_ACTIVE', 'MACOS_PERMISSION_DENIED', 'CHANNEL_ROUTES_UNAVAILABLE', 'WECHAT_CONTEXT_TOKEN_REJECTED', 'WECHAT_SESSION_EXPIRED',
 ]);
-export const reviewedNotSentMessages = new Set([
+const reviewedNotSentMessages = new Set([
   '未连接到 Antigravity 桌面端（可能尚未启动）。请打开 Antigravity Desktop 并确认 Hikoo 桥接已启用后重试。',
   '无法连接 Antigravity 桌面端（应用可能已退出或未就绪）。请重新打开 Antigravity Desktop 后重试。',
   '与 Antigravity 桌面端的连接已中断，请确认 Antigravity Desktop 正在运行。',

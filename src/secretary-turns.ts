@@ -3,7 +3,7 @@ import { extractMarkdownLocalImages, formatAttachmentPromptBlock, resolveHarness
   storeSecretaryOutboundMedia, validateOutboundLocalFile } from './attachments.js';
 import type { AskUserCancelReason, AskUserCoordinator } from './ask-user.js';
 import type { Chat } from './chat.js';
-import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, idleTimeoutMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
+import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, sanitizeRuntimeErrorSummary, withCaughtRuntimeError,
   type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import type { IdleWatcher } from './idle-watch.js';
@@ -25,6 +25,7 @@ type AdoptionCompletion = { turn: PersistedTurn; reply: Reply };
 type Session = { id: string; warnings: { code: string }[] };
 type EnqueueOptions = { deadline?: number; onQueued?: (id: string) => void; patrolWorkspaceIds?: string[] };
 
+export const idleTimeoutMessage = '秘书在 30 秒内未能完成空闲巡检。';
 const failedReply = (message: string, outcome: DeliveryOutcome = 'unverified'): Reply =>
   ({ entry: { role: 'system', kind: 'turn-failed', text: message }, failure: { message, outcome } });
 

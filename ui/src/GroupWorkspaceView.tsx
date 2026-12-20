@@ -37,7 +37,7 @@ import { ChatTimeline } from "./ChatTimeline.js";
 import { Composer } from "./Composer.js";
 import { DocsPanel } from "./DocsPanel.js";
 import { GroupFallbackBanner } from "./GroupFallbackBanner.js";
-import { resolveSeatPrimaryOrigin, type PrimarySeatAvatarHint } from "./member-fallback.js";
+import { primarySeatAvatarHint, type PrimarySeatAvatarHint } from "./member-fallback.js";
 import { GroupServicesDrawer } from "./GroupServicesDrawer.js";
 import { formatUsageCompactTokens, GroupUsageDrawer } from "./GroupUsageDrawer.js";
 import type { ForwardTargets } from "./ForwardPopover.js";
@@ -771,10 +771,8 @@ export function GroupWorkspaceView({
   const secretaryPrimarySeats = useMemo(() => {
     const map = new Map<string, PrimarySeatAvatarHint>();
     for (const sec of secretaries) {
-      const customAvatar = sec.avatar?.trim();
-      if (!customAvatar) continue;
-      const origin = resolveSeatPrimaryOrigin(sec);
-      if (origin) map.set(sec.id, { origin, customAvatar });
+      const hint = primarySeatAvatarHint(sec, sec.avatar);
+      if (hint) map.set(sec.id, hint);
     }
     return map;
   }, [secretaries]);

@@ -20,7 +20,7 @@ import { isColdSession, memberWakeCancelled, type MemberRestartOptions } from '.
 import { scopedExhausted } from './quota.js';
 import { createWorkspaceWorktree, listWorkspaceWorktrees } from './worktree-fallback.js';
 import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
-  mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor, snapshotAvatar,
+  mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
   type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
 
 type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities' | 'permissionMode'>>;
@@ -369,12 +369,12 @@ export class Chat {
     return c.member;
   }
   async member(c: RpcCallContext | undefined) {
-    const { workspaceId, memberId } = this.memberCaller(c);
+    const { workspaceId, memberId, recordId } = this.memberCaller(c);
     const snapshot = await this.store.snapshot(workspaceId);
     const member = snapshot.group.members.find(m => m.id === memberId);
     if (!member) throw forbidden('This member has been removed.');
     if (member.disabled === true) throw forbidden('This member has been disabled.');
-    return { snapshot, memberId };
+    return { snapshot, memberId, recordId };
   }
   async tool(name: unknown, args: unknown, c: RpcCallContext | undefined, afterReceipt?: AfterGroupReceipt): Promise<unknown> {
     const { name: tool, input } = parseGroupTool(name, args);
@@ -427,9 +427,10 @@ export class Chat {
     if (tool === 'stop_member') return this.stopMember(input, c);
     if (tool === 'set_idle_watch_lanes') return this.setIdleWatchLanes(input, c);
     if (tool === 'interrupt_member' || tool === 'restart_member') {
-      const { snapshot: { workspaceId }, memberId } = await this.lead(c);
+      const { snapshot: { workspaceId }, memberId, recordId } = await this.lead(c);
       const target = { workspaceId, ...input };
-      return tool === 'interrupt_member' ? this.delivery.members.interrupt(target, memberId) : this.restart(target, memberId);
+      return tool === 'interrupt_member' ? this.delivery.members.interrupt(target, memberId)
+        : this.restart(target, memberId, { requesterRecordId: recordId });
     }
     if (tool === 'list_docs' || tool === 'read_doc') {
       const { snapshot: { root, group } } = await this.member(c);
@@ -884,18 +885,13 @@ export class Chat {
     }
     const cc = ccTargets.memberIds.filter(memberId => memberId !== from && !deliveredSet.has(memberId));
     const secretaryCc = ccTargets.secretaryIds.filter(id => !secretaryIds.includes(id));
-    const member = snapshot.group.members.find(row => row.id === from)!;
-    const binding = await this.delivery.members.authorBinding(snapshot, from, recordId);
-    const avatar = member.fallbackOrigin ? undefined : snapshotAvatar(member.overrideAvatar);
-    const identityName = (member.overrideName?.trim() || member.name).includes('{identity}')
-      ? resolveMemberIdentityName(binding ? { identity: binding.identity, harness: binding.harnessId } : member,
-        (await readCatalog(this.store.home, ['identity', 'harness'])).resources) : undefined;
+    const xAuthorSnapshot = await this.delivery.members.authorSnapshot(snapshot, from, recordId);
     const sessionId = this.activeMemberSession(snapshot, from, recordId);
     if (explicitHandled) await this.confirmUnverified(snapshot, handled.id, from, sessionId);
     else if (sessionId) await this.delivery.advanceUnverifiedSteerCursor(snapshot, from, sessionId);
     const draft: Message = {
       type: 'message', id: randomUUID(), seq: 0, ts: '', from, text: content, mentions,
-      xAuthorSnapshot: { name: memberDisplayName(member, identityName), ...binding, ...(avatar && { avatar }) },
+      xAuthorSnapshot,
       ...(secretaryIds.length ? { xSecretaryMentions: secretaryIds } : {}),
       ...(secretaryCc.length ? { xSecretaryCc: secretaryCc } : {}),
       ...(cc.length ? { cc } : {}),

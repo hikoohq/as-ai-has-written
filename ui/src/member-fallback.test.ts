@@ -34,15 +34,14 @@ import {
   moveFallbackIdentity,
   normalizeFallbackIdentities,
   parseGroupFallbackInput,
+  primarySeatAvatarHint,
   reconcileMemberModalEdit,
   removeFallbackIdentity,
   resolveFallbackAvatarMeta,
   resolveFallbackDraftValues,
   resolveGroupMessageAvatar,
   resolvePrimaryIdentityId,
-  resolveSeatPrimaryOrigin,
   resolveSecretaryMessageAuthor,
-  resolveSecretaryRowPresentation,
   resolveSnapshotAvatar,
   validateMemberFallbackIdentities,
   type FallbackStatusSnapshot,
@@ -1124,11 +1123,10 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
     );
 
     // 6. Primary seat inline customAvatar is reused only when snapshot matches primary origin and identity lacks own avatar
-    const primarySeat = {
-      origin: resolveSeatPrimaryOrigin({ identity: "whale", fallbackOrigin: { identity: "plain" } }),
-      customAvatar: "data:image/png;base64,INLINE_PRIMARY",
-    };
-    assert.deepEqual(primarySeat.origin, { identity: "plain" });
+    const primarySeat = primarySeatAvatarHint(
+      { identity: "whale", fallbackOrigin: { identity: "plain" } },
+      "data:image/png;base64,INLINE_PRIMARY",
+    );
     assert.equal(
       resolveSnapshotAvatar({ identity: "plain", harnessId: "h-plain" }, identities, "avatar://whale.png", primarySeat),
       "data:image/png;base64,INLINE_PRIMARY",
@@ -1204,28 +1202,18 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
     );
   });
 
-  it("renders per-row secretary private chat presentation and group timeline avatars without cross-contamination", () => {
-    const base = { id: "m1", seq: 1, ts: "2026-12-20T10:00:00.000Z", text: "你好" };
-
-    // 1. Secretary private chat: original neko message stays neko while currently covered by whale
-    const origRow = resolveSecretaryRowPresentation({
-      msg: {
-        ...base,
-        role: "secretary",
-        kind: "chat",
-        xAuthorSnapshot: { name: "秘书猫猫", identity: "neko", harnessId: "h-neko", targetId: "antigravity-cli" },
-      },
-      secretaryName: "秘书大肥鱼",
-      secretaryAvatar: "avatar://whale.png",
-      identities,
-    });
-    assert.deepEqual(origRow, {
-      author: "秘书猫猫",
-      rowSecretaryName: "秘书猫猫",
-      rowAvatar: "avatar://neko.png",
-    });
-
-    // 2. Secretary escalation uses snapshot name
+  it("routes secretary author labels and group timeline member/secretary avatars including legacy xSecretary", () => {
+    assert.equal(
+      resolveSecretaryMessageAuthor(
+        {
+          role: "secretary",
+          kind: "chat",
+          xAuthorSnapshot: { name: "秘书猫猫", identity: "neko" },
+        },
+        "秘书大肥鱼",
+      ),
+      "秘书猫猫",
+    );
     assert.equal(
       resolveSecretaryMessageAuthor(
         {
@@ -1238,47 +1226,16 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
       ),
       "秘书猫猫 · 研发组",
     );
+    assert.equal(
+      resolveSecretaryMessageAuthor({ role: "secretary", kind: "chat" }, "秘书大肥鱼"),
+      "秘书大肥鱼",
+    );
 
-    // 3. Deleted identity falls back to initial badge (rowAvatar = undefined), preserving historical name
-    const deletedRow = resolveSecretaryRowPresentation({
-      msg: {
-        ...base,
-        role: "secretary",
-        kind: "chat",
-        xAuthorSnapshot: { name: "秘书小狐狸", identity: "deleted-fox", harnessId: "h-deleted" },
-      },
-      secretaryName: "秘书大肥鱼",
-      secretaryAvatar: "avatar://whale.png",
-      identities,
-    });
-    assert.deepEqual(deletedRow, {
-      author: "秘书小狐狸",
-      rowSecretaryName: "秘书小狐狸",
-      rowAvatar: undefined,
-    });
-
-    // 4. Legacy secretary message without xAuthorSnapshot falls back to live name & avatar
-    const legacyRow = resolveSecretaryRowPresentation({
-      msg: { ...base, role: "secretary", kind: "chat" },
-      secretaryName: "秘书大肥鱼",
-      secretaryAvatar: "avatar://whale.png",
-      identities,
-    });
-    assert.deepEqual(legacyRow, {
-      author: "秘书大肥鱼",
-      rowSecretaryName: "秘书大肥鱼",
-      rowAvatar: "avatar://whale.png",
-    });
-
-    // 5. Group timeline: member snapshot, group secretary snapshot, and legacy xSecretary without cues
     const memberAvatars = new Map([["dev", "avatar://whale.png"]]);
     const secretaryAvatars = new Map([["sec-main", "avatar://whale.png"]]);
     assert.equal(
       resolveGroupMessageAvatar({
-        msg: {
-          from: "dev",
-          xAuthorSnapshot: { identity: "neko", harnessId: "h-neko" },
-        },
+        msg: { from: "dev", xAuthorSnapshot: { identity: "neko", harnessId: "h-neko" } },
         identities,
         memberAvatars,
         secretaryAvatars,
@@ -1287,22 +1244,7 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
     );
     assert.equal(
       resolveGroupMessageAvatar({
-        msg: {
-          from: "dev",
-          xAuthorSnapshot: { identity: "whale", harnessId: "h-whale" },
-        },
-        identities,
-        memberAvatars,
-        secretaryAvatars,
-      }),
-      "avatar://whale.png",
-    );
-    assert.equal(
-      resolveGroupMessageAvatar({
-        msg: {
-          from: "secretary",
-          xSecretary: { id: "sec-main", identity: "neko", harnessId: "h-neko" },
-        },
+        msg: { from: "secretary", xSecretary: { id: "sec-main", identity: "neko", harnessId: "h-neko" } },
         identities,
         memberAvatars,
         secretaryAvatars,
@@ -1311,10 +1253,7 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
     );
     assert.equal(
       resolveGroupMessageAvatar({
-        msg: {
-          from: "secretary",
-          xSecretary: { id: "sec-main" },
-        },
+        msg: { from: "secretary", xSecretary: { id: "sec-main" } },
         identities,
         memberAvatars,
         secretaryAvatars,

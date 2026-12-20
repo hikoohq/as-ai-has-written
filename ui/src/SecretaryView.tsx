@@ -17,7 +17,7 @@ import {
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
 import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
-import { fallbackOriginDisplayLabel, resolveSeatPrimaryOrigin, type PrimarySeatAvatarHint } from "./member-fallback.js";
+import { fallbackOriginDisplayLabel, primarySeatAvatarHint } from "./member-fallback.js";
 import { secretaryActionTitle } from "./secretary-action-titles.js";
 import type { ForwardTargets } from "./ForwardPopover.js";
 import {
@@ -1426,12 +1426,7 @@ export function SecretaryView({
   const { config, session } = state;
   const approvalMode = resolveSecretaryApprovalMode(config);
   const secretaryAvatar = resolveSecretaryAvatar(config, identities);
-  const primarySeatAvatar: PrimarySeatAvatarHint | undefined = (() => {
-    const customAvatar = config.avatar?.trim();
-    if (!customAvatar) return undefined;
-    const origin = resolveSeatPrimaryOrigin(config);
-    return origin ? { origin, customAvatar } : undefined;
-  })();
+  const primarySeatAvatar = primarySeatAvatarHint(config, config.avatar);
   const running = ["idle", "running", "starting"].includes(session.state) || Boolean(session.busy);
   const sessionError = isErrorSessionState(session.state);
   const tone = config.enabled ? toneForSecretaryState(session.state, session.busy) : "idle";

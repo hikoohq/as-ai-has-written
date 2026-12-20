@@ -45,12 +45,12 @@ export async function resolveSecretaryDisplayName(
 }
 export const secretaryBinding = ({ identity, harness }: Pick<SecretaryConfig, 'identity' | 'harness'>): CoreIdentityRef | undefined =>
   identity ? { identity } : harness ? { harness } : undefined;
-export async function resolveSecretaryAuthorSnapshot(home: string, config: SecretaryConfig, liveTargetId?: string): Promise<AuthorSnapshot> {
+export async function resolveSecretaryAuthorSnapshot(home: string, config: SecretaryConfig): Promise<AuthorSnapshot> {
   const ref = secretaryBinding(config);
   const resources = ref ? (await readCatalog(home, ['identity', 'harness'])).resources : [];
   const binding = ref && resolveIdentity(resources, ref, {}, true);
   const harnessId = binding?.harness?.id ?? binding?.identity?.harness ?? ref?.harness;
-  const targetId = liveTargetId ?? binding?.harness?.targetId;
+  const targetId = binding?.harness?.targetId;
   const avatar = config.fallbackOrigin ? undefined : snapshotAvatar(config.avatar);
   return {
     name: secretaryDisplayName(config, resolveMemberIdentityName(config, resources)),
@@ -347,7 +347,7 @@ function compactDecidedApproval({ id, kind, createdAt, status, workspaceId, grou
   };
 }
 
-export type SecretaryChatEntry = Omit<SecretaryMessage, 'seq' | 'id' | 'ts'>;
+export type SecretaryChatEntry = Omit<SecretaryMessage, 'seq' | 'id' | 'ts' | 'xAuthorSnapshot'>;
 
 function isCompletedSecretaryTurn({ role, kind }: SecretaryChatEntry) {
   return role === 'secretary' ? kind === undefined || kind === 'chat' : role === 'system' && kind === 'turn-failed';
@@ -960,15 +960,11 @@ export class SecretaryItemStore {
   async appendChat(entry: SecretaryChatEntry, shouldWrite?: () => boolean) {
     const path = join(this.dir, 'chat.jsonl');
     const tail = await withJsonlFile(path, (file, { size }) => this.readChatTail(file, size)) ?? { size: 0, seq: 0 };
-    const { mediaAttachments, xAuthorSnapshot, ...fields } = entry;
+    const { mediaAttachments, ...fields } = entry;
     const row: SecretaryMessage = { ...fields,
       ...(mediaAttachments && { mediaAttachments: mediaAttachments.map(({ path: _path, ...item }) => item) }),
       id: randomUUID(), ts: new Date().toISOString(), seq: tail.seq + 1 };
-    if (entry.role === 'secretary') {
-      const { avatar, ...author } = xAuthorSnapshot ?? await this.resolveAuthorSnapshot();
-      const uri = snapshotAvatar(avatar);
-      row.xAuthorSnapshot = { ...author, ...(uri && { avatar: uri }) };
-    }
+    if (entry.role === 'secretary') row.xAuthorSnapshot = await this.resolveAuthorSnapshot();
     const line = JSON.stringify(row) + '\n';
     if (shouldWrite && !shouldWrite()) return;
     await appendFile(path, line, { mode: 0o600 });

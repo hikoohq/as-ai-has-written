@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { mkdir, stat } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_STEER_REASONS, timeoutError, unavailable, type GatewayQuotaSnapshot, type HarnessTurnResult, type QuotaScopeKind, type QuotaSource, type QuotaState } from '@hikoo-core/ai-law-contracts';
@@ -191,6 +191,7 @@ test('historical member messages and reply previews keep the posting session sna
     { name: 'worker', harnessId: 'test-cli', targetId: 'old-engine', avatar });
   const message = page.events.find(row => row.type === 'message' && row.from === memberId);
   assert.deepEqual(message?.xAuthorSnapshot, { name: 'Renamed' });
+  assert.doesNotMatch(await readFile(workspacePaths(f.root).events, 'utf8'), /data:image/);
 });
 
 test('member lists and new author snapshots follow the current seat identity after replacement', async t => {
@@ -215,6 +216,33 @@ test('member lists and new author snapshots follow the current seat identity aft
     .map(row => row.xAuthorSnapshot?.name),
     ['架构大圣女', '架构猫猫']);
   assert.equal(snapshot.group.members.find(member => member.id === memberId)?.overrideName, '架构{identity}');
+});
+
+test('lead restart handoffs retain the posting identity after the lead changes bindings', async t => {
+  const f = await groupFixture(t), avatar = 'https://example.test/lead.png';
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'identity', 'primary-lead', { name: 'Primary', harness: 'test-cli' });
+  await writeResource(f.home, 'identity', 'replacement-lead', { name: 'Replacement', harness: 'test-cli' });
+  const setLead = (identity: string) => f.store.updateGroup(f.workspaceId, current => ({ ...current, members: current.members.map(row =>
+    row.id === 'lead' ? { ...row, harness: undefined, identity, overrideName: '组长{identity}', overrideAvatar: avatar } : row) }));
+  await setLead('primary-lead');
+  const leadIndex = (await readSessionIndex(f.root, 'lead'))!;
+  await writeSessionIndex(f.root, 'lead', { ...leadIndex, records: [{ ...leadIndex.records[0], harness: undefined,
+    identity: 'primary-lead', targetId: 'original-engine', 'x-vortex': { ownerPluginId: PLUGIN_ID } }] });
+  const workerIndex = (await readSessionIndex(f.root, 'worker'))!;
+  await writeSessionIndex(f.root, 'worker', { ...workerIndex, records: [{ ...workerIndex.records[0], 'x-vortex': { ownerPluginId: PLUGIN_ID } }] });
+  stubCapabilities(t, f, { 'sessions.openMember': () => f.open('worker-next') });
+  const root = await f.send({ text: 'Existing request' });
+  const { handoffMessageId } = await f.chat.tool('restart_member', { memberId: 'worker', handoffNote: 'Continue this request' }, f.caller('lead')) as {
+    handoffMessageId: string;
+  };
+  const readHandoff = async () => (await f.chat.list({ workspaceId: f.workspaceId })).events.find((row): row is Message =>
+    row.type === 'message' && row.id === handoffMessageId);
+  const before = await readHandoff();
+  assert.deepEqual([before?.from, before?.rootUserMessageId, before?.xAuthorSnapshot], ['lead', root.messageId,
+    { name: '组长Primary', identity: 'primary-lead', harnessId: 'test-cli', targetId: 'original-engine', avatar }]);
+  await setLead('replacement-lead');
+  assert.deepEqual((await readHandoff())?.xAuthorSnapshot, before?.xAuthorSnapshot);
 });
 
 test('unreported turn history is bounded per workspace and captures only the last assistant text', () => {

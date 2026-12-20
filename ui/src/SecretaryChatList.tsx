@@ -17,7 +17,7 @@ import type { AttachmentScope } from "./attachment-cache.js";
 import { t } from "./i18n.js";
 import {
   resolveSecretaryMessageAuthor,
-  resolveSecretaryRowPresentation,
+  resolveSnapshotAvatar,
   type PrimarySeatAvatarHint,
 } from "./member-fallback.js";
 import { MessageActionsBar } from "./MessageActionsBar.js";
@@ -953,49 +953,53 @@ export function SecretaryChatList({
             )
           ) : (
             (() => {
-              const rows: ReactNode[] = renderItems.map((item) =>
-                item.type === "patrol-run" ? (
-                  <PatrolRunBlock
-                    key={item.key}
-                    day={item.day}
-                    older={item.older}
-                    latest={item.latest}
-                  />
-                ) : (
-                  (() => {
-                    const { rowSecretaryName, rowAvatar } = resolveSecretaryRowPresentation({
-                      msg: item.msg,
-                      secretaryName,
+              const rows: ReactNode[] = renderItems.map((item) => {
+                if (item.type === "patrol-run") {
+                  return (
+                    <PatrolRunBlock
+                      key={item.key}
+                      day={item.day}
+                      older={item.older}
+                      latest={item.latest}
+                    />
+                  );
+                }
+                const isSecretaryRow = item.msg.role === "secretary";
+                const rowSecretaryName = isSecretaryRow
+                  ? item.msg.xAuthorSnapshot?.name?.trim() || secretaryName
+                  : secretaryName;
+                const rowAvatar = isSecretaryRow
+                  ? resolveSnapshotAvatar(
+                      item.msg.xAuthorSnapshot,
+                      effectiveIdentities,
                       secretaryAvatar,
-                      identities: effectiveIdentities,
                       primarySeatAvatar,
-                    });
-                    return (
-                      <SecretaryMessageRow
-                        key={item.key}
-                        msg={item.msg}
-                        attachmentScope={attachmentScope}
-                        day={item.day}
-                        secretaryName={rowSecretaryName}
-                        secretaryAvatar={rowAvatar}
-                        quoteFlashed={quoteFlashedId === item.msg.id}
-                        actionsOpen={openActionsMsgId === item.msg.id}
-                        canReply={canSend}
-                        forwardTargets={forwardTargets}
-                        onOpenWorkspace={onOpenWorkspace}
-                        onFileLink={onFileLink}
-                        onExternalLink={onExternalLink}
-                        onQuote={onQuote}
-                        onJumpToQuote={jumpToQuote}
-                        onForwardOpenChange={handleForwardOpenChange}
-                        onForwarded={onForwarded}
-                        onStatus={onStatus}
-                        onOpenLightbox={handleOpenLightbox}
-                      />
-                    );
-                  })()
-                ),
-              );
+                    )
+                  : undefined;
+                return (
+                  <SecretaryMessageRow
+                    key={item.key}
+                    msg={item.msg}
+                    attachmentScope={attachmentScope}
+                    day={item.day}
+                    secretaryName={rowSecretaryName}
+                    secretaryAvatar={rowAvatar}
+                    quoteFlashed={quoteFlashedId === item.msg.id}
+                    actionsOpen={openActionsMsgId === item.msg.id}
+                    canReply={canSend}
+                    forwardTargets={forwardTargets}
+                    onOpenWorkspace={onOpenWorkspace}
+                    onFileLink={onFileLink}
+                    onExternalLink={onExternalLink}
+                    onQuote={onQuote}
+                    onJumpToQuote={jumpToQuote}
+                    onForwardOpenChange={handleForwardOpenChange}
+                    onForwarded={onForwarded}
+                    onStatus={onStatus}
+                    onOpenLightbox={handleOpenLightbox}
+                  />
+                );
+              });
               if (liveTurnHost) {
                 const insertAt = Math.max(0, Math.min(liveInsertIndex, rows.length));
                 rows.splice(insertAt, 0, liveTurnHost);

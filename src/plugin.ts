@@ -436,6 +436,7 @@ export const createAsAiHasWrittenPlugin = (
     busy: key => delivery.sending.has(key) || delivery.steering.has(key),
     rotating: (workspaceId, memberId) => delivery.isRotating(workspaceId, memberId),
     fallbackBeforeStart: (workspaceId, memberId, guards) => fallback.reconcile(workspaceId, memberId, 'start', guards),
+    runtimeTurn: (workspaceId, memberId, turn) => delivery.reconcileRuntimeTurn(workspaceId, memberId, turn),
     onIdle: (workspaceId, memberId) => { void fallback.reconcile(workspaceId, memberId); },
     kick: (workspaceId, memberId) => delivery.kick(workspaceId, memberId),
   }, context.logger, context.dataDir || undefined);

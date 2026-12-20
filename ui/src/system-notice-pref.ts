@@ -113,17 +113,17 @@ export function authorSnapshotEngineTag(author: string, snapshot?: { targetId?: 
 
 export function messageSenderKey(msg: {
   from: string;
-  xSecretary?: { id?: string; name?: string; identity?: string; harnessId?: string; targetId?: string; avatar?: string };
-  xAuthorSnapshot?: { name?: string; identity?: string; harnessId?: string; targetId?: string; avatar?: string };
+  xSecretary?: { id?: string; name?: string; identity?: string; harnessId?: string };
+  xAuthorSnapshot?: { name?: string; identity?: string; harnessId?: string; targetId?: string };
 }): string {
   if (msg.from === "secretary") {
     const sec = msg.xSecretary;
-    const identityKey = sec?.identity?.trim() || sec?.harnessId?.trim() || "";
+    const identityKey = sec?.identity || sec?.harnessId || "";
     return `secretary:${sec?.id ?? ""}:${sec?.name ?? "sec"}:${identityKey}`;
   }
   if (msg.from === "user" || msg.from === "system") return msg.from;
   const snap = msg.xAuthorSnapshot;
-  const identityKey = snap?.identity?.trim() || snap?.harnessId?.trim() || "";
+  const identityKey = snap?.identity || snap?.harnessId || "";
   return `${msg.from}:${snap?.name ?? ""}:${identityKey}:${snap?.targetId ?? ""}`;
 }
 

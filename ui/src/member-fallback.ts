@@ -559,16 +559,16 @@ function findIdentityByRef(
   return undefined;
 }
 
-export function resolveSeatPrimaryOrigin(
+export function primarySeatAvatarHint(
   seat: { identity?: string; harness?: string; fallbackOrigin?: FallbackOriginRef } | null | undefined,
-): FallbackOriginRef | undefined {
-  if (!seat) return undefined;
-  if (seat.fallbackOrigin) return seat.fallbackOrigin;
-  const identity = seat.identity?.trim();
-  if (identity) return { identity };
-  const harness = seat.harness?.trim();
-  if (harness) return { harness };
-  return undefined;
+  customAvatar?: string,
+): PrimarySeatAvatarHint | undefined {
+  const trimmed = customAvatar?.trim();
+  if (!seat || !trimmed) return undefined;
+  const origin: FallbackOriginRef | undefined =
+    seat.fallbackOrigin ??
+    (seat.identity ? { identity: seat.identity } : seat.harness ? { harness: seat.harness } : undefined);
+  return origin ? { origin, customAvatar: trimmed } : undefined;
 }
 
 function snapshotMatchesPrimaryOrigin(
@@ -576,12 +576,8 @@ function snapshotMatchesPrimaryOrigin(
   origin: FallbackOriginRef | undefined,
 ): boolean {
   if (!origin) return false;
-  if (origin.identity) {
-    return snapshot.identity?.trim() === origin.identity.trim();
-  }
-  if (origin.harness) {
-    return !snapshot.identity?.trim() && snapshot.harnessId?.trim() === origin.harness.trim();
-  }
+  if (origin.identity) return snapshot.identity === origin.identity;
+  if (origin.harness) return !snapshot.identity && snapshot.harnessId === origin.harness;
   return false;
 }
 
@@ -603,22 +599,18 @@ export function resolveSnapshotAvatar(
   legacyFallbackAvatar?: string,
   primarySeat?: PrimarySeatAvatarHint,
 ): string | undefined {
-  if (!snapshot) return legacyFallbackAvatar?.trim() || undefined;
+  if (!snapshot) return legacyFallbackAvatar || undefined;
   const explicitAvatar = snapshot.avatar?.trim();
   if (explicitAvatar) return explicitAvatar;
-  const identityId = snapshot.identity?.trim();
-  const harnessId = snapshot.harnessId?.trim();
-  if (identityId || harnessId) {
-    const matched = findIdentityByRef({ identity: identityId, harness: harnessId }, identities);
+  if (snapshot.identity || snapshot.harnessId) {
+    const matched = findIdentityByRef({ identity: snapshot.identity, harness: snapshot.harnessId }, identities);
     if (matched) {
       const matchedAvatar = matched.avatar?.trim();
       if (matchedAvatar) return matchedAvatar;
-      const customAvatar = primarySeat?.customAvatar?.trim();
-      if (customAvatar && snapshotMatchesPrimaryOrigin({ identity: identityId, harnessId }, primarySeat?.origin)) {
-        return customAvatar;
+      if (primarySeat?.customAvatar && snapshotMatchesPrimaryOrigin(snapshot, primarySeat.origin)) {
+        return primarySeat.customAvatar;
       }
     }
-    return undefined;
   }
   return undefined;
 }
@@ -645,27 +637,6 @@ export function resolveSecretaryMessageAuthor(
   return "系统";
 }
 
-export function resolveSecretaryRowPresentation(opts: {
-  msg: Pick<SecretaryMessage, "role" | "kind" | "escalation" | "groupReply" | "xAuthorSnapshot">;
-  secretaryName: string;
-  secretaryAvatar?: string;
-  identities?: readonly AvatarIdentityCandidate[] | null;
-  primarySeatAvatar?: PrimarySeatAvatarHint;
-}): { author: string; rowSecretaryName: string; rowAvatar?: string } {
-  const { msg, secretaryName, secretaryAvatar, identities, primarySeatAvatar } = opts;
-  const rowSecretaryName =
-    msg.role === "secretary" ? msg.xAuthorSnapshot?.name?.trim() || secretaryName : secretaryName;
-  const rowAvatar =
-    msg.role === "secretary"
-      ? resolveSnapshotAvatar(msg.xAuthorSnapshot, identities, secretaryAvatar, primarySeatAvatar)
-      : undefined;
-  return {
-    author: resolveSecretaryMessageAuthor(msg, rowSecretaryName),
-    rowSecretaryName,
-    rowAvatar,
-  };
-}
-
 export function resolveGroupMessageAvatar(opts: {
   msg: {
     from: string;
@@ -682,9 +653,7 @@ export function resolveGroupMessageAvatar(opts: {
   if (msg.from === "secretary") {
     const sec = msg.xSecretary;
     const legacySecAvatar = sec?.id ? secretaryAvatars?.get(sec.id) : undefined;
-    const hasSnapshotCue = Boolean(
-      sec?.identity?.trim() || sec?.harnessId?.trim() || sec?.avatar?.trim(),
-    );
+    const hasSnapshotCue = Boolean(sec?.identity || sec?.harnessId || sec?.avatar);
     return resolveSnapshotAvatar(
       hasSnapshotCue ? sec : undefined,
       identities,
@@ -692,7 +661,6 @@ export function resolveGroupMessageAvatar(opts: {
       sec?.id ? secretaryPrimarySeats?.get(sec.id) : undefined,
     );
   }
-  if (msg.from === "user" || msg.from === "system") return undefined;
   return resolveSnapshotAvatar(
     msg.xAuthorSnapshot,
     identities,

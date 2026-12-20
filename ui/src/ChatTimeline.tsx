@@ -35,8 +35,8 @@ import { SelectionQuoteBar } from "./SelectionQuoteBar.js";
 import { t } from "./i18n.js";
 import {
   getFallbackActionGuard,
+  primarySeatAvatarHint,
   resolveGroupMessageAvatar,
-  resolveSeatPrimaryOrigin,
   type PrimarySeatAvatarHint,
 } from "./member-fallback.js";
 import {
@@ -169,16 +169,8 @@ function areChatRowPropsEqual(prev: ChatMessageRowProps, next: ChatMessageRowPro
         a.msg.xQuoteOnly !== b.msg.xQuoteOnly ||
         a.msg.xAttachmentOnly !== b.msg.xAttachmentOnly ||
         a.msg.xAuthorSnapshot?.name !== b.msg.xAuthorSnapshot?.name ||
-        a.msg.xAuthorSnapshot?.identity !== b.msg.xAuthorSnapshot?.identity ||
-        a.msg.xAuthorSnapshot?.harnessId !== b.msg.xAuthorSnapshot?.harnessId ||
         a.msg.xAuthorSnapshot?.targetId !== b.msg.xAuthorSnapshot?.targetId ||
-        a.msg.xAuthorSnapshot?.avatar !== b.msg.xAuthorSnapshot?.avatar ||
-        a.msg.xSecretary?.id !== b.msg.xSecretary?.id ||
         a.msg.xSecretary?.name !== b.msg.xSecretary?.name ||
-        a.msg.xSecretary?.identity !== b.msg.xSecretary?.identity ||
-        a.msg.xSecretary?.harnessId !== b.msg.xSecretary?.harnessId ||
-        a.msg.xSecretary?.targetId !== b.msg.xSecretary?.targetId ||
-        a.msg.xSecretary?.avatar !== b.msg.xSecretary?.avatar ||
         !sameQuotes(a.msg.quotes, b.msg.quotes) ||
         !sameStrings(a.msg.mentions, b.msg.mentions) ||
         !sameStrings(a.msg.xSecretaryMentions, b.msg.xSecretaryMentions) ||
@@ -195,8 +187,10 @@ function areChatRowPropsEqual(prev: ChatMessageRowProps, next: ChatMessageRowPro
       a.continued !== b.continued ||
       a.replyInWindow !== b.replyInWindow ||
       a.replyTarget?.id !== b.replyTarget?.id ||
+      a.replyTarget?.from !== b.replyTarget?.from ||
       a.replyTarget?.text !== b.replyTarget?.text ||
       a.replyTarget?.xAuthorSnapshot?.name !== b.replyTarget?.xAuthorSnapshot?.name ||
+      a.replyTarget?.xSecretary?.name !== b.replyTarget?.xSecretary?.name ||
       !sameDeliveries(a.deliveries, b.deliveries) ||
       !sameStrings(a.acks, b.acks)
     ) {
@@ -961,10 +955,8 @@ export function ChatTimeline({
   const memberPrimarySeats = useMemo(() => {
     const map = new Map<string, PrimarySeatAvatarHint>();
     for (const m of group.members) {
-      const customAvatar = m.overrideAvatar?.trim();
-      if (!customAvatar) continue;
-      const origin = resolveSeatPrimaryOrigin(m);
-      if (origin) map.set(m.id, { origin, customAvatar });
+      const hint = primarySeatAvatarHint(m, m.overrideAvatar);
+      if (hint) map.set(m.id, hint);
     }
     return map;
   }, [group.members]);

@@ -1,9 +1,11 @@
 import { strict as assert } from 'node:assert';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, timeoutError, unavailable, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_ACCOUNTS_CHANGED_EVENT, timeoutError, unavailable, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, readGroup, writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
+import { JsonRpcPeer, LineTransport } from '@hikoo-core/ai-tide-core';
 import { GROUP_TOOLS, type TeamPlanMemberSpec } from './contract.js';
-import { classifyRuntimeTurnError, decideFallback, memberFallbackStatus, resolveChainUsability, RuntimeFailures, withCaughtRuntimeError } from './fallback.js';
+import { classifyRuntimeTurnError, decideFallback, memberFallbackStatus, resolveChainUsability, runtimeResult, RuntimeFailures, withCaughtRuntimeError } from './fallback.js';
 import { bucketedTargetsFromAdapters, quotaScopeOf, scopedQuota } from './quota.js';
 import { GroupTemplates, extractPortableGroupTemplate } from './templates.js';
 import { capabilityStub, group, groupFixture, stamp, until } from '../testing/groups.js';
@@ -38,6 +40,10 @@ test('runtime failures bypass quota waiting, redact diagnostics, and count each 
   assert.equal(record('one', 'engine error'), undefined);
   assert.equal(record('one', 'engine error'), undefined);
   assert.equal(record('interrupt', 'Turn interrupted.'), undefined);
+  const cancelled = runtimeResult('session', 'before-dispatch', { messageId: 'before-dispatch', nativeSessionId: 'native',
+    accepted: false, complete: false, error: 'The turn was interrupted before dispatch.' });
+  assert.ok(cancelled);
+  assert.equal(failures.observe('seat', cancelled, 'first'), undefined);
   assert.equal(record('two', 'engine error')?.kind, 'consecutive_failures');
   assert.equal(record('three', undefined, false), undefined);
   assert.equal(record('four', 'engine error'), undefined);
@@ -47,7 +53,8 @@ test('runtime failures bypass quota waiting, redact diagnostics, and count each 
 test('local transport faults leave the streak alone while structured upstream statuses still classify', () => {
   const failures = new RuntimeFailures(), sessionId = 'session', fingerprint = 'primary';
   const local = [timeoutError('Request timed out'), unavailable('Background service closed', { code: 'DAEMON_STOPPED' }),
-    unavailable('Command was not sent', { code: 'NOT_SENT' }), unavailable('Transport stalled', { sysCode: 'ETIMEDOUT' })];
+    unavailable('Command was not sent', { code: 'NOT_SENT' }), unavailable('Transport stalled', { sysCode: 'ETIMEDOUT' }),
+    failedPrecondition('Desktop permission denied', { code: 'MACOS_PERMISSION_DENIED' })];
   for (const [index, error] of local.entries()) {
     const messageId = 'local-' + index;
     const observed = { sessionId, messageId, failed: true, error: 'Request failed' };
@@ -59,6 +66,24 @@ test('local transport faults leave the streak alone while structured upstream st
   assert.equal(failed('upstream-two', 'Unexpected upstream timeout')?.kind, 'consecutive_failures');
   const denied = withCaughtRuntimeError(sessionId, 'denied', unavailable('Request rejected', { status: 401, code: 'NOT_SENT' }))!;
   assert.equal(failures.observe('other-seat', denied, fingerprint)?.kind, 'auth_failed');
+});
+
+test('Node pipe failures wrapped by JsonRpcPeer do not count against the member binding', async () => {
+  const failures = new RuntimeFailures();
+  for (const [syscall, code] of [['write', 'EPIPE'], ['read', 'ECONNRESET'], ['read', 'ETIMEDOUT']]) {
+    const input = new PassThrough(), output = new PassThrough();
+    const rpc = new JsonRpcPeer(new LineTransport({ input, output }));
+    const pending = rpc.call('adapter.session.send');
+    const message = `${syscall} ${code}`;
+    output.destroy(Object.assign(new Error(message), { code, syscall }));
+    await assert.rejects(pending, (error: unknown) => {
+      const turn = withCaughtRuntimeError('session', code, error, { sessionId: 'session', messageId: code, failed: true, error: 'Request failed' });
+      assert.deepEqual([turn?.code, turn?.error, turn?.sysCode], ['UNAVAILABLE', message, undefined]);
+      assert.equal(failures.observe('seat', turn!, 'primary'), undefined);
+      return true;
+    });
+  }
+  assert.equal(failures.observe('seat', { sessionId: 'session', messageId: 'engine-error', failed: true, error: 'Engine failed' }, 'primary'), undefined);
 });
 
 test('decides from blocking windows only and treats a missing blocking reset as indefinite', () => {

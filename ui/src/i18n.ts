@@ -2770,6 +2770,30 @@ const WRITTEN_MESSAGES: MessageBundle = {
     "zh-CN": "例如：架构排查与补丁联调（留空自动取首条消息）",
     en: "e.g. Architecture debugging & patch verification (defaults to first message)",
   },
+  "written.relay.permission.label": { "zh-CN": "执行权限", en: "Execution Permission" },
+  "written.relay.permission.aria": { "zh-CN": "线程执行权限", en: "Thread execution permission" },
+  "written.relay.permission.createHint": {
+    "zh-CN": "控制接力线程内 AI 身份读写文件与执行终端命令的授权级别；默认完全自主执行，创建后可在空闲时随时切换。",
+    en: "Controls file editing and shell command permissions for identities in this thread. Defaults to Full Autonomous and can be changed while idle.",
+  },
+  "written.relay.permission.morePrefix": { "zh-CN": "执行权限：", en: "Permission: " },
+  "written.relay.permission.titleIdle": {
+    "zh-CN": "执行权限：{mode}（切换后将在下一次发言时生效）",
+    en: "Execution permission: {mode} (applies on next turn)",
+  },
+  "written.relay.permission.disabledRunning": {
+    "zh-CN": "运行中不可切换执行权限，请先停止当前回合",
+    en: "Cannot change execution permission while running; stop the current turn first",
+  },
+  "written.relay.permission.disabledTui": {
+    "zh-CN": "TUI 接管中不可切换执行权限，请先退出 TUI",
+    en: "Cannot change execution permission during TUI takeover; exit TUI first",
+  },
+  "written.relay.permission.switching": { "zh-CN": "正在切换执行权限…", en: "Updating execution permission…" },
+  "written.relay.permission.changed": {
+    "zh-CN": "已将执行权限切换为「{mode}」，下一次发言时生效。",
+    en: "Execution permission switched to “{mode}”; applies on next turn.",
+  },
   "written.relay.create.submit": { "zh-CN": "创建接力线程", en: "Create Relay Thread" },
   "written.relay.create.success": {
     "zh-CN": "已新建多身份接力线程「{title}」。",

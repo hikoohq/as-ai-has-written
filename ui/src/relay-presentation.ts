@@ -1,6 +1,47 @@
-import type { StatusTone } from "@hikoo-core/ai-weaver-ui/react";
+import { EXECUTION_PERMISSION_MODES, isExecutionPermissionMode, type ExecutionPermissionMode } from "@hikoo-core/ai-law-contracts";
+import { tr } from "@hikoo-core/ai-weaver-ui";
+import { permissionModeLabel, type SelectOptionItem, type StatusTone } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import type { CoreIdentityRef, RelaySubagentRun, RelaySubagentStatus } from "./types.js";
+
+export const RELAY_DEFAULT_PERMISSION_MODE: ExecutionPermissionMode = "full-access";
+
+export function resolveRelayPermissionMode(mode: unknown): ExecutionPermissionMode {
+  return isExecutionPermissionMode(mode) ? mode : RELAY_DEFAULT_PERMISSION_MODE;
+}
+
+function permissionModeDescription(mode: ExecutionPermissionMode): string {
+  switch (mode) {
+    case "read-only":
+      return tr(
+        "shared.identity.perm.readOnlyDesc",
+        "引擎层仅读取与分析代码，不直接修改工作区文件（已挂载的 MCP 等外部工具仍按自身权限运行）。",
+      );
+    case "edits":
+      return tr(
+        "shared.identity.perm.editsDesc",
+        "自动放行工作区内文件读写，敏感命令仍按引擎规则确认。",
+      );
+    case "full-access":
+      return tr(
+        "shared.identity.perm.fullAccessDesc",
+        "跳过授权弹窗，允许直接修改文件并执行终端命令。",
+      );
+    default:
+      return tr(
+        "shared.identity.perm.inheritDesc",
+        "沿用底层 AI 引擎原本的授权弹窗与默认安全策略。",
+      );
+  }
+}
+
+export function buildRelayPermissionOptions(): SelectOptionItem[] {
+  return EXECUTION_PERMISSION_MODES.map((mode) => ({
+    value: mode,
+    label: permissionModeLabel(mode),
+    description: permissionModeDescription(mode),
+  }));
+}
 
 export type RelaySyncModeLike = "reuse" | "delta" | "full" | "rebuild" | "fallback-full";
 export type RelayCheckpointSourceLike = "auto-switch" | "handoff";

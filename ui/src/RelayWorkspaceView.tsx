@@ -1,5 +1,10 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  EXECUTION_PERMISSION_MODES,
+  isExecutionPermissionMode,
+  type ExecutionPermissionMode,
+} from "@hikoo-core/ai-law-contracts";
+import {
   ActionMenu,
   Button,
   ConfirmDialog,
@@ -7,12 +12,14 @@ import {
   EmptyState,
   MarkdownContent,
   Notice,
+  Select,
   SessionTranscriptView,
   StatusBadge,
   TranscriptMessage,
   TranscriptQuoteList,
   TranscriptStream,
   formatVortexError,
+  permissionModeLabel,
   supportsTuiResume,
   targetLabel,
   usePaperToast,
@@ -66,6 +73,7 @@ import { useChatAttachments } from "./useChatAttachments.js";
 import { t } from "./i18n.js";
 import { buildScopedPreviewId } from "./preview-helpers.js";
 import {
+  buildRelayPermissionOptions,
   classifyHandoffEvent,
   formatCheckpointAnchor,
   formatCheckpointCardTitle,
@@ -75,6 +83,7 @@ import {
   formatSyncModeBrief,
   resolveHistoricalSubagentRun,
   resolveRelayActivityState,
+  resolveRelayPermissionMode,
   shouldShowCommandReceipt,
   shouldSuppressAssistantSyncChip,
 } from "./relay-presentation.js";
@@ -126,6 +135,7 @@ import {
   type RelayEvent,
   type RelayIdentityRef,
   type RelayThreadDetailResponse,
+  type RelayThreadMeta,
   type StandardIdentityItem,
   type WorkspaceFilesSignal,
 } from "./types.js";
@@ -219,6 +229,7 @@ export function RelayWorkspaceView({
   const [sending, setSending] = useState(false);
   const [handoffPending, setHandoffPending] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [permissionBusy, setPermissionBusy] = useState(false);
   const [tuiBusy, setTuiBusy] = useState<"enter" | "exit" | null>(null);
   const [confirmInterruptTui, setConfirmInterruptTui] = useState(false);
   const [dismissedReceiptId, setDismissedReceiptId] = useState<string | null>(null);
@@ -340,6 +351,7 @@ export function RelayWorkspaceView({
     setRenameOpen(false);
     setConfirmDelete(false);
     setHandoffPending(false);
+    setPermissionBusy(false);
     setComposerExpanded(false);
     setSwitchedNativeCommands(null);
     nativeCommandsSeqRef.current++;
@@ -1069,6 +1081,59 @@ export function RelayWorkspaceView({
     onStatus(t("written.relay.rename.success", "已将接力线程重命名为「{title}」。", { title: nextTitle }));
   };
 
+  const handleChangePermissionMode = async (next: ExecutionPermissionMode) => {
+    if (!bridge || !freshDetail || previewing || permissionBusy) return;
+    const currentMode = resolveRelayPermissionMode(freshDetail.meta.permissionMode);
+    if (next === currentMode) return;
+    const targetWs = workspaceId;
+    const targetTid = threadId;
+    setPermissionBusy(true);
+    try {
+      const nextMeta = await bridge.invoke<RelayThreadMeta>("relay.updatePolicy", {
+        workspaceId: targetWs,
+        threadId: targetTid,
+        permissionMode: next,
+      });
+      if (
+        mountedRef.current &&
+        relayScopeRef.current.workspaceId === targetWs &&
+        relayScopeRef.current.threadId === targetTid
+      ) {
+        if (nextMeta) {
+          setDetail((prev) => {
+            if (!prev) return prev;
+            const updated = { ...prev, meta: nextMeta };
+            previews.saveRelay(updated);
+            return updated;
+          });
+        }
+        onStatus(
+          t("written.relay.permission.changed", "已将执行权限切换为「{mode}」，下一次发言时生效。", {
+            mode: permissionModeLabel(next),
+          }),
+        );
+        void onRefreshCatalog();
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        relayScopeRef.current.workspaceId === targetWs &&
+        relayScopeRef.current.threadId === targetTid
+      ) {
+        onStatus(formatVortexError(err), true);
+        void refresh({ silent: true });
+      }
+    } finally {
+      if (
+        mountedRef.current &&
+        relayScopeRef.current.workspaceId === targetWs &&
+        relayScopeRef.current.threadId === targetTid
+      ) {
+        setPermissionBusy(false);
+      }
+    }
+  };
+
   const handleDeleteThread = async () => {
     if (!bridge || deleting) return;
     setDeleting(true);
@@ -1168,6 +1233,33 @@ export function RelayWorkspaceView({
       ? { messageId: meta.activeTurnId ?? "pending", role: "assistant", parts: [], status: "running" }
       : null);
 
+  const threadPermissionMode = resolveRelayPermissionMode(meta.permissionMode);
+  const permissionOptions = buildRelayPermissionOptions();
+  const hasQueuedTurns = Boolean(meta.queuedUserSeqs?.length);
+  const permissionDisabledReason = tuiStatus
+    ? t("written.relay.permission.disabledTui", "TUI 接管中不可切换执行权限，请先退出 TUI")
+    : isRunning || handoffPending || hasQueuedTurns || sending || stopping
+      ? t("written.relay.permission.disabledRunning", "运行中不可切换执行权限，请先停止当前回合")
+      : permissionBusy
+        ? t("written.relay.permission.switching", "正在切换执行权限…")
+        : "";
+  const permissionDisabled = previewing || Boolean(permissionDisabledReason);
+  const permissionSelectTitle =
+    permissionDisabledReason ||
+    t("written.relay.permission.titleIdle", "执行权限：{mode}（切换后将在下一次发言时生效）", {
+      mode: permissionModeLabel(threadPermissionMode),
+    });
+
+  const permissionMenuItems: ActionMenuItem[] = EXECUTION_PERMISSION_MODES.map((modeValue, index) => ({
+    id: `permission-${modeValue}`,
+    label: `${t("written.relay.permission.morePrefix", "执行权限：")}${permissionModeLabel(modeValue)}`,
+    description: permissionDisabledReason || undefined,
+    checked: threadPermissionMode === modeValue,
+    disabled: permissionDisabled,
+    separatorBefore: index === 0,
+    onSelect: () => void handleChangePermissionMode(modeValue),
+  }));
+
   const relayMoreItems: ActionMenuItem[] = [
     {
       id: "enter-tui",
@@ -1188,6 +1280,7 @@ export function RelayWorkspaceView({
           transcriptLayout: preferences.transcriptLayout === "editorial" ? "bubble" : "editorial",
         }),
     },
+    ...permissionMenuItems,
     {
       id: "refresh",
       label: t("written.relay.more.refresh", "刷新线程"),
@@ -1289,6 +1382,23 @@ export function RelayWorkspaceView({
               )}
               <StatusBadge tone={activity.badgeTone}>{activity.badgeLabel}</StatusBadge>
               {detail.activeMetrics && <MemberTelemetryChip metrics={detail.activeMetrics} variant="header" />}
+              <span
+                className={`relay-permission-select-wrap${permissionDisabled ? " is-disabled" : ""}`}
+                title={permissionSelectTitle}
+              >
+                <Select
+                  size="small"
+                  align="end"
+                  ariaLabel={t("written.relay.permission.aria", "线程执行权限")}
+                  className="relay-permission-select"
+                  options={permissionOptions}
+                  value={threadPermissionMode}
+                  disabled={permissionDisabled}
+                  onChange={(next) => {
+                    if (isExecutionPermissionMode(next)) void handleChangePermissionMode(next);
+                  }}
+                />
+              </span>
             </>
           )
         }

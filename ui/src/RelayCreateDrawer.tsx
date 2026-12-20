@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isExecutionPermissionMode, type ExecutionPermissionMode } from "@hikoo-core/ai-law-contracts";
 import {
   Button,
   Field,
   LightDialog,
   Notice,
+  Select,
   focusFormField,
   formatVortexError,
   usePaperToast,
@@ -11,6 +13,7 @@ import {
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { buildRelayPermissionOptions, RELAY_DEFAULT_PERMISSION_MODE } from "./relay-presentation.js";
 import {
   EmptyEngineScanBar,
   IdentitySelect,
@@ -75,6 +78,7 @@ export function RelayCreateDrawer({
   const toast = usePaperToast();
   const [workspaceId, setWorkspaceId] = useState("");
   const [identityKey, setIdentityKey] = useState("");
+  const [permissionMode, setPermissionMode] = useState<ExecutionPermissionMode>(RELAY_DEFAULT_PERMISSION_MODE);
   const [title, setTitle] = useState("");
   const [saving, setSaving] = useState(false);
   const [submitAttempted, setSubmitAttempted] = useState(false);
@@ -137,6 +141,7 @@ export function RelayCreateDrawer({
       });
       setWorkspaceId(preferredWs);
       setIdentityKey(preferredIdentity);
+      setPermissionMode(RELAY_DEFAULT_PERMISSION_MODE);
       setTitle("");
       setSubmitAttempted(false);
       return;
@@ -234,6 +239,7 @@ export function RelayCreateDrawer({
       }
       const meta = await bridge.invoke<RelayThreadMeta>("relay.create", {
         workspaceId: resolvedWorkspaceId,
+        permissionMode,
         ...(title.trim() ? { title: title.trim() } : {}),
         ...(identityRef ? { identityRef } : {}),
       });
@@ -255,9 +261,26 @@ export function RelayCreateDrawer({
       onClose={onClose}
       eyebrow={t("written.relay.create.eyebrow", "多身份接力工作台 · <workspace>/.hikoo/relay/")}
       title={t("written.relay.create.title", "新建多身份接力线程")}
+      footer={
+        <>
+          <Button size="small" disabled={saving} onClick={onClose}>
+            {t("written.action.cancel", "取消")}
+          </Button>
+          <Button
+            size="small"
+            variant="primary"
+            type="submit"
+            form="relay-create-form"
+            busy={saving}
+            disabled={!workspaceId}
+          >
+            {t("written.relay.create.submit", "创建接力线程")}
+          </Button>
+        </>
+      }
     >
       <div className="written-drawer-form">
-        <form className="sp-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
+        <form id="relay-create-form" className="sp-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
           <Notice
             tone="info"
             text={t(
@@ -343,6 +366,26 @@ export function RelayCreateDrawer({
             <EmptyEngineScanBar visible={richIdentityOptions.length === 0} onScan={handleScanHarness} />
           </Field>
 
+          <Field
+            label={t("written.relay.permission.label", "执行权限")}
+            htmlFor="relay-create-permission"
+            hint={t(
+              "written.relay.permission.createHint",
+              "控制接力线程内 AI 身份读写文件与执行终端命令的授权级别；默认完全自主执行，创建后可在空闲时随时切换。",
+            )}
+          >
+            <Select
+              id="relay-create-permission"
+              ariaLabel={t("written.relay.permission.aria", "线程执行权限")}
+              options={buildRelayPermissionOptions()}
+              value={permissionMode}
+              disabled={saving}
+              onChange={(next) => {
+                if (isExecutionPermissionMode(next)) setPermissionMode(next);
+              }}
+            />
+          </Field>
+
           <Field label={t("written.relay.create.titleLabel", "线程标题（可选）")} htmlFor="relay-create-title">
             <input
               id="relay-create-title"
@@ -354,21 +397,6 @@ export function RelayCreateDrawer({
               onChange={(e) => setTitle(e.target.value)}
             />
           </Field>
-
-          <div className="sp-form-actions">
-            <Button size="small" disabled={saving} onClick={onClose}>
-              {t("written.action.cancel", "取消")}
-            </Button>
-            <Button
-              size="small"
-              variant="primary"
-              type="submit"
-              busy={saving}
-              disabled={!workspaceId}
-            >
-              {t("written.relay.create.submit", "创建接力线程")}
-            </Button>
-          </div>
         </form>
       </div>
     </LightDialog>

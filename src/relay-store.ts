@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rm, type FileHandle } from 'node:fs/promises';
-import { failedPrecondition, isValidHikooId, notFound } from '@hikoo-core/ai-law-contracts';
+import { failedPrecondition, isExecutionPermissionMode, isValidHikooId, notFound } from '@hikoo-core/ai-law-contracts';
 import { relayThreadPaths, workspacePaths } from '@hikoo-core/ai-scroll-spec';
 import { SerialQueue, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { jsonlRows, withJsonlFile } from './jsonl.js';
@@ -104,7 +104,11 @@ export class RelayStore {
     const saved = raw as (RelayThreadMeta & { subagentPolicy?: unknown }) | undefined;
     if (saved?.specVersion !== '1' || saved.id !== scope.threadId || saved.workspaceId !== scope.workspaceId)
       throw notFound('接力线程不存在。');
-    const { subagentPolicy: _legacyPolicy, ...meta } = saved;
+    const { subagentPolicy: _legacyPolicy, permissionMode, ...rest } = saved;
+    const meta: RelayThreadMeta = {
+      ...rest,
+      permissionMode: isExecutionPermissionMode(permissionMode) ? permissionMode : 'full-access',
+    };
     return { paths, meta };
   }
 

@@ -203,6 +203,16 @@ async function writerSummary(f: Awaited<ReturnType<typeof fixture>>) {
   return writer;
 }
 
+test('groups.list reuses its core identities for a configured secretary', async t => {
+  const f = await fixture(t, { writer: {} });
+  const previous = f.called('identities.list').length;
+  const writer = await writerSummary(f);
+  assert.equal(writer.configured, true);
+  assert.deepEqual(f.called('identities.list').slice(previous), [
+    { includeDefault: true, includeResolvedTools: true, includeSystemPrompt: true },
+  ]);
+});
+
 test('secretary catalog progresses on a formal reply and a failed turn', async t => {
   const f = await fixture(t, { writer: {} }), call = Members.prototype.call;
   let fail = false;

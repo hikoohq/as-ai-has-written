@@ -1,4 +1,4 @@
-import { classifyQuotaState, failedPrecondition, projectQuotaForBuckets, type CoreIdentityRef, type HarnessTurnEvent, type HarnessTurnResult,
+import { classifyQuotaState, failedPrecondition, projectQuotaForBuckets, type CoreIdentityItem, type CoreIdentityRef, type HarnessTurnEvent, type HarnessTurnResult,
   type IdentitiesListResult, type PluginHostBridge, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { configDigest, gatewayDestinationDigest, legacyPermissionIdentity, resolveIdentity, type Catalog, type Gateway, type Resource,
   type Selection } from '@hikoo-core/ai-scroll-spec';
@@ -187,18 +187,28 @@ export interface MemberFallbackStatus {
 
 const identityKey = (ref: CoreIdentityRef) => ref.identity ? 'identity:' + ref.identity : 'harness:' + ref.harness;
 
-export async function unavailableFallbackBindings(host: PluginHostBridge) {
-  const [{ identities }, engines] = await Promise.all([
-    host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list', { includeDefault: true }),
+export type FallbackIdentity = Pick<CoreIdentityItem, 'ref' | 'pendingSetup' | 'issues'>;
+const fallbackBindingsInFlight = new WeakMap<PluginHostBridge, Promise<Set<string>>>();
+
+export function unavailableFallbackBindings(host: PluginHostBridge, identities?: readonly FallbackIdentity[]) {
+  const pending = fallbackBindingsInFlight.get(host);
+  if (pending) return pending;
+
+  const result = Promise.all([
+    identities ?? host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list', { includeDefault: true })
+      .then(result => result.identities),
     host.callCapability<{ harnesses: { id: string; available: boolean; granted?: boolean }[] }>(
       'hikoo.core', 'harnesses.list', {}).catch(() => undefined),
-  ]);
-  const unavailable = new Set(identities.filter(item => item.pendingSetup || item.issues.some(issue => issue.severity === 'error'))
-    .map(item => identityKey(item.ref)));
-  for (const engine of engines?.harnesses ?? []) {
-    if (!engine.available || engine.granted === false) unavailable.add(identityKey({ harness: engine.id }));
-  }
-  return unavailable;
+  ]).then(([items, engines]) => {
+    const unavailable = new Set(items.filter(item => item.pendingSetup || item.issues.some(issue => issue.severity === 'error'))
+      .map(item => identityKey(item.ref)));
+    for (const engine of engines?.harnesses ?? []) {
+      if (!engine.available || engine.granted === false) unavailable.add(identityKey({ harness: engine.id }));
+    }
+    return unavailable;
+  }).finally(() => fallbackBindingsInFlight.delete(host));
+  fallbackBindingsInFlight.set(host, result);
+  return result;
 }
 
 function bindingUnavailableReason(ref: CoreIdentityRef, catalog: Catalog, adapterTargets: ReadonlySet<string>,

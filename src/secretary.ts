@@ -17,7 +17,7 @@ import type { UnboundChannelAccount } from './channel-bridge.js';
 import { isElevatedExecutionPermission, SECRETARY_TOOLS, type GroupToolInput } from './contract.js';
 import type { DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
-import { legacyBindingPermissionMode, resolveChainUsability } from './fallback.js';
+import { legacyBindingPermissionMode, resolveChainUsability, type FallbackIdentity } from './fallback.js';
 import { stripSessionSpeed, type SessionSummary } from './members.js';
 import { parseFallbackIdentityHints } from './market-identity-match.js';
 import { deliveries, displayLine, idleWatchNotice, memberDisplayName, memberRef, pendingBatch, resolveMemberIdentityName, SECRETARY_MENTION_PREFIX, type GroupReplyVia, type Message } from './rules.js';
@@ -203,12 +203,12 @@ export class Secretary {
     return readCatalog(this.store.home, this.quota ? ['identity', 'harness', 'gateway'] : ['identity', 'harness']);
   }
 
-  private fallbackContext(configs: SecretaryConfig[], catalog?: Catalog, adapters?: AdapterList) {
+  private fallbackContext(configs: SecretaryConfig[], catalog?: Catalog, adapters?: AdapterList, identities?: readonly FallbackIdentity[]) {
     return configs.some(config => config.identity || config.harness || config.fallbackIdentities?.length)
-      ? this.fallback?.context(catalog, adapters).catch(() => undefined) : undefined;
+      ? this.fallback?.context(catalog, adapters, identities).catch(() => undefined) : undefined;
   }
 
-  async list(groups?: GroupBinding[]) {
+  async list(groups?: GroupBinding[], identities?: readonly FallbackIdentity[]) {
     const [{ items: configs, chiefSecretaryId }, bindings, tags, catalog, adopted] = await Promise.all([
       this.registry.readRegistry(), groups ?? this.store.list().then(result => result.groups),
       readUserTagsFile(this.store.home), this.bindingCatalog(), readMarketAdoptedIds(this.store.home),
@@ -218,7 +218,7 @@ export class Secretary {
       for (const id of new Set([...(coSecretaryIds ?? []), ...(secretaryId ? [secretaryId] : [])]))
         counts.set(id, (counts.get(id) ?? 0) + 1);
     }
-    const [channelCounts, fallback] = await Promise.all([this.countChannelBindings?.(configs), this.fallbackContext(configs, catalog)]);
+    const [channelCounts, fallback] = await Promise.all([this.countChannelBindings?.(configs), this.fallbackContext(configs, catalog, undefined, identities)]);
     return { chiefSecretaryId, secretaries: await Promise.all(configs.map(config =>
       this.summary(config, config.id === chiefSecretaryId, counts.get(config.id) ?? 0, channelCounts?.get(config.id) ?? 0, tags, catalog, fallback, adopted.secretary))) };
   }

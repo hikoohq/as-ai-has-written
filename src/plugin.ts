@@ -854,7 +854,7 @@ export const createAsAiHasWrittenPlugin = (
         const relayIds = rawWorkspaces.filter(ws => ws.hasRelay).map(ws => ws.id);
         const versions = members.captureVersions();
         const [idleAlerts, summaries, adapters, relayThreads, prefs, memberSummaries, activities] = await Promise.all([
-          idleWatch.alerts(rows), secretary.list(rows), members.adapters().catch(() => []),
+          idleWatch.alerts(rows), secretary.list(rows, result.identities), members.adapters().catch(() => []),
           relayIds.length ? relay.list({}, relayIds).catch(() => []) : Promise.resolve([]),
           listPrefs.read().catch(() => ({ pinned: [], archived: [] })),
           members.call<SessionSummary[]>('harness.listSessions').catch(() => undefined)

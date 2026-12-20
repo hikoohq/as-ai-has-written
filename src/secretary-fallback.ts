@@ -4,7 +4,7 @@ import type { KeyedSerialQueue } from '@hikoo-core/ai-tide-core';
 import type { DeliveryQueue } from './delivery.js';
 import { AutoRestoreCooldown, bindingConfigFingerprint, defaultFallbackConfig, fallbackApprovalPending, fallbackSetupRequired, fallbackSwitchNotice, resolveChainUsability,
   resolveManualFallbackTarget, runtimeFallbackPaused, runtimeTurnInterrupted, RuntimeFailures, secretaryFallbackStatus, unavailableFallbackBindings,
-  type FallbackDecision, type RuntimeFallbackFault, type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
+  type FallbackDecision, type FallbackIdentity, type RuntimeFallbackFault, type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { bucketedTargetsFromAdapters, quotaBucketLabel, scopedQuota, type GatewayQuota } from './quota.js';
 import { resolveMemberIdentityName } from './rules.js';
 import type { SecretaryFallbackTrigger, SecretarySlot } from './secretary-session.js';
@@ -36,10 +36,12 @@ export class SecretaryFallback {
     this.delivery.logger.error('Could not update a secretary identity fallback.', { secretaryId, message: String(error) });
   }
 
-  async context(catalog?: Catalog, adapterList?: Awaited<ReturnType<DeliveryQueue['members']['adapters']>>): Promise<FallbackContext> {
+  async context(catalog?: Catalog, adapterList?: Awaited<ReturnType<DeliveryQueue['members']['adapters']>>,
+    identities?: readonly FallbackIdentity[]): Promise<FallbackContext> {
     const { store, members } = this.delivery;
     const [resources, adapters, unavailable] = await Promise.all([
-      catalog ?? readCatalog(store.home, ['identity', 'harness', 'gateway']), adapterList ?? members.adapters(), unavailableFallbackBindings(store.host),
+      catalog ?? readCatalog(store.home, ['identity', 'harness', 'gateway']), adapterList ?? members.adapters(),
+      unavailableFallbackBindings(store.host, identities),
     ]);
     return { catalog: resources, targets: new Set(adapters.filter(row => row.capabilities?.dispatchOnly !== true).map(row => row.targetId)),
       unavailable, bucketedTargets: bucketedTargetsFromAdapters(adapters) };

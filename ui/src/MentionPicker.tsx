@@ -7,7 +7,9 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { isModifiedCommandKey } from "./slash-commands.js";
-import { memberDisplayName, type GroupMember, type GroupSummary, type ProgressStep } from "./types.js";
+import { resolveMentionMemberLabel } from "./chat-ux-helpers.js";
+import type { GroupMember, GroupSummary, ProgressStep } from "./types.js";
+export { resolveMentionMemberLabel };
 
 const STEP_STATUS_SHORT: Record<ProgressStep["status"], string> = {
   done: "已完成",
@@ -88,7 +90,7 @@ export function MentionPicker({
     if (!q) return enabledMembers;
     return enabledMembers.filter(
       (m) =>
-        memberDisplayName(m, identities).toLowerCase().includes(q) ||
+        resolveMentionMemberLabel(m, identities).toLowerCase().includes(q) ||
         m.name.toLowerCase().includes(q) ||
         m.id.toLowerCase().includes(q) ||
         m.role.toLowerCase().includes(q),
@@ -125,7 +127,7 @@ export function MentionPicker({
         icon: !commandMode && !inlineMode ? (
           <input type="checkbox" readOnly checked={picked} tabIndex={-1} aria-hidden="true" />
         ) : undefined,
-        label: memberDisplayName(member, identities),
+        label: resolveMentionMemberLabel(member, identities),
         badge: (
           <span className="written-mention-option-meta">
             {member.id === leadMemberId ? "负责人" : member.id}
@@ -148,7 +150,7 @@ export function MentionPicker({
       const id = `task:${step.id}`;
       const ownerLabel = step.owner
         ? memberMap.get(step.owner)
-          ? memberDisplayName(memberMap.get(step.owner)!, identities)
+          ? resolveMentionMemberLabel(memberMap.get(step.owner)!, identities)
           : step.owner
         : "";
       items.push({
@@ -261,7 +263,7 @@ export function MentionPicker({
                         : undefined
                     }
                   >
-                    @{member ? memberDisplayName(member, identities) : id}
+                    @{member ? resolveMentionMemberLabel(member, identities) : id}
                     {isDisabled ? "（已停用 ×）" : ""}
                   </span>
                 );

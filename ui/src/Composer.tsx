@@ -39,6 +39,15 @@ import {
   type SlashCommandSpec,
 } from "./slash-commands.js";
 import { buildSlashCommandMenuItems, SlashCommandMenu } from "./SlashCommandMenu.js";
+import {
+  buildInlineMentionTargets,
+  formatMentionsToDisplayNames,
+} from "./chat-mentions.js";
+import {
+  readBusySendMode,
+  resolveBusySendControls,
+  type BusySendMode,
+} from "./busy-send-mode.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   Icon,
@@ -51,6 +60,7 @@ import {
   type ChatMessage,
   type GroupMember,
   type GroupSummary,
+  type MemberStatusItem,
   type MessagePart,
   type MessageQuote,
   type ProgressStep,
@@ -59,6 +69,7 @@ import {
 export interface ComposerProps {
   workspaceId: string;
   members: GroupMember[];
+  statuses?: ReadonlyMap<string, MemberStatusItem>;
   leadMemberId: string;
   lifecycle?: "active" | "paused" | "completed";
   steps: readonly ProgressStep[];
@@ -81,6 +92,7 @@ export interface ComposerProps {
     parts?: MessagePart[],
     quotes?: MessageQuote[],
     attachments?: ChatAttachmentItem[],
+    options?: { busyMode?: BusySendMode; interruptMemberId?: string },
   ) => Promise<void>;
   onSteer: (memberId: string, text: string) => Promise<void>;
   onSlashCommand: (command: ParsedSlashCommand) => Promise<void>;
@@ -91,6 +103,7 @@ export interface ComposerProps {
 export function Composer({
   workspaceId,
   members,
+  statuses,
   leadMemberId,
   lifecycle = "active",
   steps,
@@ -115,6 +128,7 @@ export function Composer({
   useUiLocale();
   const { preferences } = useUiPreferences();
   const sendShortcut = preferences.sendShortcut ?? "enter";
+  const preferredBusyMode = readBusySendMode(preferences);
   const sendKeyLabel = sendShortcutLabel(sendShortcut);
   const sendHintPair =
     sendShortcut === "mod-enter"
@@ -435,7 +449,80 @@ export function Composer({
     });
   };
 
-  const handleSubmit = async () => {
+  const effectiveTargetIds = useMemo(() => {
+    if (steerTarget || isSlashDraft) return [] as string[];
+    const targets = new Set<string>();
+    if (isSingleMember && singleMember) {
+      targets.add(singleMember.id);
+    } else {
+      for (const id of mentions) targets.add(id);
+      if (activeParts) {
+        for (const id of activeParts.recipientIds) targets.add(id);
+      }
+      if (targets.size === 0 && quotes.length > 0) {
+        for (const q of quotes) {
+          const from = q.sourceFrom;
+          if (!from || from === "user" || from === "system" || from === "secretary") continue;
+          const m = memberMap.get(from);
+          if (m && m.disabled !== true) targets.add(m.id);
+        }
+      }
+      if (targets.size === 0 && replyWillNotify && replyTarget) {
+        targets.add(replyTarget.from);
+      }
+      if (targets.size === 0 && !replyIsSecretary && leadMemberId) {
+        targets.add(leadMemberId);
+      }
+    }
+    return [...targets];
+  }, [steerTarget, isSlashDraft, isSingleMember, singleMember, mentions, activeParts, quotes, memberMap, replyWillNotify, replyTarget, replyIsSecretary, leadMemberId]);
+
+  const busyTargets = useMemo(() => {
+    if (!statuses || effectiveTargetIds.length === 0) return [] as GroupMember[];
+    const list: GroupMember[] = [];
+    for (const id of effectiveTargetIds) {
+      const m = memberMap.get(id);
+      if (!m || m.disabled === true) continue;
+      const st = statuses.get(id);
+      if (st?.status.state === "running" && !st.tui) list.push(m);
+    }
+    return list;
+  }, [statuses, effectiveTargetIds, memberMap]);
+
+  const singleBusyTarget = busyTargets.length === 1 ? busyTargets[0] : null;
+  const canSteerBusyTarget = Boolean(
+    singleBusyTarget &&
+      !activeParts &&
+      quotes.length === 0 &&
+      attachments.items.length === 0 &&
+      statuses?.get(singleBusyTarget.id)?.capabilities?.steer === true,
+  );
+  const canInterruptBusyTarget = busyTargets.some(
+    (m) => statuses?.get(m.id)?.capabilities?.interrupt === true,
+  );
+  const busyPlan = useMemo(
+    () =>
+      resolveBusySendControls({
+        busy: !steerTarget && !isSlashDraft && lifecycle === "active" && busyTargets.length > 0,
+        preferredMode: preferredBusyMode,
+        canSteer: canSteerBusyTarget,
+        canInterrupt: canInterruptBusyTarget,
+      }),
+    [steerTarget, isSlashDraft, lifecycle, busyTargets.length, preferredBusyMode, canSteerBusyTarget, canInterruptBusyTarget],
+  );
+  const busyTargetLabel =
+    busyTargets.length === 1
+      ? memberDisplayName(busyTargets[0], identities)
+      : busyTargets.length > 1
+        ? t("written.composer.busyMulti", "{n} 位成员", { n: busyTargets.length })
+        : "";
+  const busyActionLabel = (mode: BusySendMode): string => {
+    if (mode === "steer") return t("written.composer.btnSteerNow", "中途插话");
+    if (mode === "interrupt") return t("written.composer.btnInterruptSend", "打断并立即发送");
+    return t("written.composer.btnQueueSend", "排队发送");
+  };
+
+  const handleSubmit = async (explicitBusyMode?: BusySendMode) => {
     if (isDraftSending(draftKey)) return;
     const content = text;
     const activeQuotes = !steerTarget && quotes.length > 0 ? toPayloadQuotes(quotes) : undefined;
@@ -528,12 +615,39 @@ export function Composer({
       saveChatDraft(sentWsId, "", [], false);
     }
 
+    const effectiveBusyMode: BusySendMode | undefined =
+      !targetId && busyPlan.busy ? (explicitBusyMode ?? busyPlan.primaryMode) : !targetId ? "queue" : undefined;
+    const shouldDirectSteer =
+      !targetId &&
+      effectiveBusyMode === "steer" &&
+      Boolean(singleBusyTarget && canSteerBusyTarget && content.trim());
+
     setDraftSending(key, true);
     try {
       if (targetId) {
         await onSteer(targetId, content);
+      } else if (shouldDirectSteer && singleBusyTarget) {
+        await onSteer(singleBusyTarget.id, content);
+        onStatus(t("written.composer.toastSteered", "已中途插话注入当前回合。"));
       } else {
-        await onSend(sentText, sentMentions, sentReplyTo, sentParts, activeQuotes, activeAttachments);
+        await onSend(
+          sentText,
+          sentMentions,
+          sentReplyTo,
+          sentParts,
+          activeQuotes,
+          activeAttachments,
+          effectiveBusyMode
+            ? {
+                busyMode: effectiveBusyMode,
+                ...(effectiveBusyMode === "interrupt" &&
+                effectiveTargetIds.length === 1 &&
+                singleBusyTarget
+                  ? { interruptMemberId: singleBusyTarget.id }
+                  : {}),
+              }
+            : undefined,
+        );
         if (detachedAttachments) attachments.commitSubmit(detachedAttachments);
       }
     } catch {
@@ -564,6 +678,22 @@ export function Composer({
       setDraftSending(key, false);
     }
   };
+
+  const replyMentionTargets = useMemo(
+    () =>
+      buildInlineMentionTargets({
+        memberNames,
+        secretaryFallback: t("written.chat.secretaryFallback", "秘书"),
+      }),
+    [memberNames],
+  );
+  const replyPreviewText = useMemo(
+    () =>
+      replyTarget
+        ? messagePreview(formatMentionsToDisplayNames(replyTarget.text, replyMentionTargets), 80)
+        : "",
+    [replyTarget, replyMentionTargets],
+  );
 
   const mentionPlaceholder = isSingleMember
     ? t("written.composer.mentionSingle", "输入 @ 或点此引用任务 / 项目")
@@ -651,7 +781,7 @@ export function Composer({
                   {t("written.composer.replyRouteSecretary", "将回推该发信秘书")}
                 </span>
               )}
-              <span className="written-reply-preview-text">：{messagePreview(replyTarget.text, 80)}</span>
+              <span className="written-reply-preview-text">：{replyPreviewText}</span>
             </div>
             <Button size="small" variant="quiet" onClick={onCancelReply} aria-label="取消回复">取消</Button>
           </div>
@@ -790,6 +920,21 @@ export function Composer({
                     ? t("written.composer.hintPaused", "{shortcut} · 当前项目组已暂停，消息仅留存不自动唤醒成员", { shortcut: sendHintPair })
                     : lifecycle === "completed"
                       ? t("written.composer.hintArchived", "{shortcut} · 当前项目组已归档，恢复后才可唤醒成员", { shortcut: sendHintPair })
+                      : busyPlan.busy
+                        ? busyPlan.primaryMode === "steer"
+                          ? t("written.composer.groupBusyHintSteer", "「{name}」忙碌中 · {key} 默认中途插话", {
+                              name: busyTargetLabel,
+                              key: sendKeyLabel,
+                            })
+                          : busyPlan.primaryMode === "interrupt"
+                            ? t("written.composer.groupBusyHintInterrupt", "「{name}」忙碌中 · {key} 默认打断并立即发送", {
+                                name: busyTargetLabel,
+                                key: sendKeyLabel,
+                              })
+                            : t("written.composer.groupBusyHintQueue", "「{name}」忙碌中 · {key} 默认排队等本轮结束", {
+                                name: busyTargetLabel,
+                                key: sendKeyLabel,
+                              })
                       : isSingleMember
                         ? t("written.composer.hintSingle", "{shortcut} · 待命时发消息自动唤醒 · 输入 / 可用任务命令", { shortcut: sendHintPair })
                         : t("written.composer.hintGroup", "{shortcut} · 待命成员被 @ 时自动唤醒", { shortcut: sendHintPair })}
@@ -801,14 +946,37 @@ export function Composer({
               controlsId="chat-composer"
               onToggle={() => setComposerExpanded((prev) => !prev)}
             />
-            <Button size="small" variant="primary" id="btn-send-chat" busy={sending} onClick={() => void handleSubmit()}>
+            {busyPlan.busy &&
+              busyPlan.secondaryModes.map((mode) => (
+                <Button
+                  key={mode}
+                  size="small"
+                  variant="quiet"
+                  className="written-busy-alt-btn"
+                  data-busy-send-action={mode}
+                  disabled={sending}
+                  onClick={() => void handleSubmit(mode)}
+                >
+                  <span>{busyActionLabel(mode)}</span>
+                </Button>
+              ))}
+            <Button
+              size="small"
+              variant="primary"
+              id="btn-send-chat"
+              data-busy-send-primary={busyPlan.busy ? busyPlan.primaryMode : steerTarget ? "steer" : "send"}
+              busy={sending}
+              onClick={() => void handleSubmit()}
+            >
               <Icon name="send" />
               <span>
                 {steerTarget
                   ? t("written.composer.btnSteer", "实时引导")
                   : isSlashDraft
                     ? t("written.composer.btnExec", "执行")
-                    : t("written.composer.btnSend", "发送")}
+                    : busyPlan.busy
+                      ? busyActionLabel(busyPlan.primaryMode)
+                      : t("written.composer.btnSend", "发送")}
               </span>
             </Button>
           </div>

@@ -268,6 +268,63 @@ export function formatQuotaTelemetrySnippet(
   return { inlineLabel, inlineValue, tone, tooltip: lines.join(" · ") };
 }
 
+export interface MemberQuotaPillData {
+  level: "ok" | "low" | "exhausted";
+  shortLabel: string;
+  compactLabel: string;
+  tooltip: string;
+}
+
+/**
+ * Formats a persistent remaining-quota pill for the workspace member list:
+ * - Normal (`ok`): shows concise remaining percentage (e.g. `剩 82%`) or balance (`剩 $12.50`).
+ * - `low` / `exhausted`: reuses alert emphasis & color semantics.
+ * - Engines without quota data (`unsupported` or `unknown` without numeric readings): returns `null` (zero footprint).
+ */
+export function formatMemberQuotaPill(
+  quota?: UnifiedQuotaSnapshot | null,
+  fullSnapshot?: UnifiedQuotaSnapshot | null,
+  nowMs = Date.now(),
+): MemberQuotaPillData | null {
+  if (!quota || quota.state === "unsupported") return null;
+  if (isQuotaAlertState(quota)) {
+    const summary = formatQuotaAlertSummary(quota, fullSnapshot, nowMs);
+    return {
+      level: quota.state,
+      shortLabel: summary.shortLabel,
+      compactLabel: summary.compactLabel,
+      tooltip: summary.tooltip,
+    };
+  }
+  const primaryKey = primaryQuotaWindowKey(quota);
+  const primaryWin = quota.windows?.find((w) => w.key === primaryKey) ?? quota.windows?.[0];
+  const primaryRemPct = primaryWin ? windowRemainingPercent(primaryWin) : undefined;
+  const hasRemaining = typeof quota.remaining === "number" && Number.isFinite(quota.remaining);
+  const balanceText = hasRemaining ? formatQuotaUnitValue(quota.remaining!, quota.unit) : undefined;
+  if (primaryRemPct === undefined && !balanceText) return null;
+
+  const snippet = formatQuotaTelemetrySnippet(quota, fullSnapshot, nowMs);
+  const tooltip = snippet?.tooltip ?? `${quotaScopeLabel(quota.scope)} · ${quota.scopeId}`;
+
+  if (primaryRemPct !== undefined) {
+    const label = t("written.quota.memberRemPct", "剩 {pct}%", { pct: primaryRemPct });
+    return {
+      level: "ok",
+      shortLabel: label,
+      compactLabel: label,
+      tooltip,
+    };
+  }
+
+  const balLabel = t("written.quota.memberRemBalance", "剩 {value}", { value: balanceText! });
+  return {
+    level: "ok",
+    shortLabel: balLabel,
+    compactLabel: balLabel,
+    tooltip,
+  };
+}
+
 export function formatQuotaAlertSummary(
   quota: UnifiedQuotaSnapshot,
   fullSnapshot?: UnifiedQuotaSnapshot | null,

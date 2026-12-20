@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   Notice,
@@ -11,6 +11,10 @@ import {
   usePaperToast,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  buildInlineMentionTargets,
+  formatMentionsToDisplayNames,
+} from "./chat-mentions.js";
 import { t } from "./i18n.js";
 import { secretaryActionTitle } from "./secretary-action-titles.js";
 import { secretaryDomainLabel } from "./SecretaryPermissionsField.js";
@@ -20,6 +24,7 @@ import {
   type SecretaryApproval,
   type SecretaryApprovalMode,
   type StandardIdentityItem,
+  type TaskOverviewGroup,
 } from "./types.js";
 import { useFloatingPanel } from "./useFloatingPanel.js";
 
@@ -139,7 +144,13 @@ function GovernedActionDetail({ approval }: { approval: SecretaryApproval }) {
   );
 }
 
-function ProgressPatchDetail({ approval }: { approval: SecretaryApproval }) {
+function ProgressPatchDetail({
+  approval,
+  memberNames,
+}: {
+  approval: SecretaryApproval;
+  memberNames?: ReadonlyMap<string, string>;
+}) {
   if (approval.clearProgress) {
     return (
       <div className="written-sec-approval-summary">
@@ -185,8 +196,12 @@ function ProgressPatchDetail({ approval }: { approval: SecretaryApproval }) {
                   typeof step.status === "string"
                     ? (STEP_STATUS_LABELS[step.status] ?? step.status)
                     : "";
+                const ownerName =
+                  typeof step.owner === "string" && step.owner
+                    ? (memberNames?.get(step.owner)?.trim() || step.owner)
+                    : "";
                 const meta = [
-                  typeof step.owner === "string" && step.owner ? `负责人：${step.owner}` : "",
+                  ownerName ? `负责人：${ownerName}` : "",
                   typeof step.doc === "string" && step.doc ? `文档：${step.doc}` : "",
                   typeof step.note === "string" && step.note ? `备注：${step.note}` : "",
                 ].filter(Boolean);
@@ -309,7 +324,9 @@ function CreateGroupDetail({
           <span>初始交办任务：</span>
           <span>
             {initialTask.title}
-            {initialTask.owner ? `（负责：${initialTask.owner}）` : ""}
+            {initialTask.owner
+              ? `（负责：${members.find((m) => m.id === initialTask.owner)?.name?.trim() || initialTask.owner}）`
+              : ""}
             {initialTask.note ? ` · ${initialTask.note}` : ""}
           </span>
         </div>
@@ -400,6 +417,7 @@ export interface SecretaryApprovalsProps {
   secretaryId: string;
   approvals: SecretaryApproval[];
   identities?: readonly StandardIdentityItem[];
+  managedOverview?: readonly TaskOverviewGroup[];
   approvalMode?: SecretaryApprovalMode;
   approvalBusy?: boolean;
   onQuickChangeApprovalMode?: (next: SecretaryApprovalMode) => void;
@@ -413,6 +431,7 @@ export function SecretaryApprovals({
   secretaryId,
   approvals,
   identities,
+  managedOverview,
   approvalMode = "manual",
   approvalBusy = false,
   onQuickChangeApprovalMode,
@@ -509,6 +528,35 @@ export function SecretaryApprovals({
       return changed ? next : prev;
     });
   }, [pendingKey, prefix, secretaryId]);
+
+  const memberNamesByWorkspace = useMemo(() => {
+    const byWs = new Map<string, Map<string, string>>();
+    for (const g of managedOverview ?? []) {
+      const m = new Map<string, string>();
+      for (const member of g.members ?? []) {
+        if (member.id && member.name?.trim()) m.set(member.id, member.name.trim());
+      }
+      byWs.set(g.workspaceId, m);
+    }
+    return byWs;
+  }, [managedOverview]);
+
+  const resolveApprovalMemberNames = (item: SecretaryApproval): Map<string, string> => {
+    const map = new Map<string, string>(memberNamesByWorkspace.get(item.workspaceId) ?? []);
+    if (item.mentions?.length && item.mentionNames?.length) {
+      for (let i = 0; i < item.mentions.length; i += 1) {
+        const id = item.mentions[i];
+        const name = item.mentionNames[i]?.trim();
+        if (id && name && !map.has(id)) map.set(id, name);
+      }
+    }
+    if (item.createGroup?.group?.members?.length) {
+      for (const m of item.createGroup.group.members) {
+        if (m.id && m.name?.trim() && !map.has(m.id)) map.set(m.id, m.name.trim());
+      }
+    }
+    return map;
+  };
 
   if (pending.length === 0) return null;
 
@@ -690,12 +738,25 @@ export function SecretaryApprovals({
                 const meta = approvalMetaOf(item.kind);
                 const handledBySecretary = isSecretaryHandledApproval(item, approvalMode);
                 const isGroupMessage = item.kind === "group-message";
+                const itemMemberNames = resolveApprovalMemberNames(item);
+                const itemMentionTargets = buildInlineMentionTargets({
+                  memberNames: itemMemberNames,
+                  secretaryFallback: t("written.chat.secretaryFallback", "秘书"),
+                });
                 const recipients = item.mentionNames?.length
                   ? item.mentionNames.map((n) => `@${n}`).join(" ")
                   : item.mentions?.length
-                    ? item.mentions.map((id) => `@${id}`).join(" ")
+                    ? item.mentions.map((id) => `@${itemMemberNames.get(id)?.trim() || id}`).join(" ")
                     : "";
                 const draftVal = Object.hasOwn(drafts, item.id) ? drafts[item.id] : (item.text ?? "");
+                const translatedGroupPreview =
+                  isGroupMessage && itemMentionTargets.length > 0 && draftVal.includes("@")
+                    ? formatMentionsToDisplayNames(draftVal, itemMentionTargets)
+                    : "";
+                const showTranslatedPreview = Boolean(translatedGroupPreview && translatedGroupPreview !== draftVal);
+                const formattedReason = item.reason
+                  ? formatMentionsToDisplayNames(item.reason, itemMentionTargets)
+                  : "";
                 const isBusy = Boolean(busy[item.id]);
                 const canJumpGroup = item.kind !== "create-group" && Boolean(item.workspaceId);
                 const cardTitle =
@@ -738,14 +799,14 @@ export function SecretaryApprovals({
                         </Button>
                       )}
                     </div>
-                    {item.reason && (
+                    {formattedReason && (
                       <p className="written-sec-approval-reason">
                         {t("written.sec.approval.reasonPrefix", "原因：")}
-                        {item.reason}
+                        {formattedReason}
                       </p>
                     )}
                     {item.kind === "progress-update" ? (
-                      <ProgressPatchDetail approval={item} />
+                      <ProgressPatchDetail approval={item} memberNames={itemMemberNames} />
                     ) : item.kind === "create-group" ? (
                       <CreateGroupDetail approval={item} identities={identities} />
                     ) : item.kind === "team-plan" ? (
@@ -753,18 +814,25 @@ export function SecretaryApprovals({
                     ) : item.kind === "governed-action" ? (
                       <GovernedActionDetail approval={item} />
                     ) : (
-                      <textarea
-                        className="sp-textarea written-sec-approval-editor"
-                        rows={3}
-                        aria-label="审批消息正文"
-                        value={draftVal}
-                        disabled={isBusy}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          persistedApprovalDrafts.set(draftKey(item.id), val);
-                          setDrafts((prev) => ({ ...prev, [item.id]: val }));
-                        }}
-                      />
+                      <>
+                        {showTranslatedPreview && (
+                          <div className="written-sec-approval-preview-note" data-approval-translated-preview="">
+                            {translatedGroupPreview}
+                          </div>
+                        )}
+                        <textarea
+                          className="sp-textarea written-sec-approval-editor"
+                          rows={3}
+                          aria-label="审批消息正文"
+                          value={draftVal}
+                          disabled={isBusy}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            persistedApprovalDrafts.set(draftKey(item.id), val);
+                            setDrafts((prev) => ({ ...prev, [item.id]: val }));
+                          }}
+                        />
+                      </>
                     )}
                     <div className="written-sec-approval-actions">
                       <Button

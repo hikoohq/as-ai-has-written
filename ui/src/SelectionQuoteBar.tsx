@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { dialogStack, PopoverPortal } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  computeSelectionBarPosition,
+  type SelectionBarPlacement,
+  type SelectionBoxRect,
+} from "./chat-ux-helpers.js";
 import { Icon } from "./types.js";
+export { computeSelectionBarPosition, type SelectionBarPlacement, type SelectionBoxRect };
 import {
   copyPlainText,
   MAX_QUOTE_ANCHOR,
@@ -204,21 +210,30 @@ export function SelectionQuoteBar({
     if (!selection || !bar) return;
     const viewW = document.documentElement.clientWidth;
     const viewH = window.innerHeight;
-    const pad = 8;
-    const gap = 8;
     const w = bar.offsetWidth;
     const h = bar.offsetHeight;
-    const centerX = selection.rect.left + selection.rect.width / 2;
-    const left = Math.min(Math.max(pad, Math.round(centerX - w / 2)), Math.max(pad, viewW - w - pad));
-    const openBelow = selection.rect.top - h - gap < pad && selection.rect.bottom + h + gap <= viewH - pad;
-    const top = openBelow
-      ? Math.min(viewH - h - pad, Math.round(selection.rect.bottom + gap))
-      : Math.max(pad, Math.round(selection.rect.top - h - gap));
-    bar.style.left = `${left}px`;
-    bar.style.top = `${top}px`;
-    bar.dataset.placement = openBelow ? "bottom" : "top";
+    const obstacles: SelectionBoxRect[] = [];
+    const container = containerRef.current;
+    if (container) {
+      const actionBars = Array.from(container.querySelectorAll<HTMLElement>(".spt-actions, [data-msg-actions-bar='true']"));
+      for (const el of actionBars) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && r.bottom >= 0 && r.top <= viewH) {
+          obstacles.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+        }
+      }
+    }
+    const pos = computeSelectionBarPosition(
+      selection.rect,
+      { width: w, height: h },
+      { width: viewW, height: viewH },
+      obstacles,
+    );
+    bar.style.left = `${pos.left}px`;
+    bar.style.top = `${pos.top}px`;
+    bar.dataset.placement = pos.placement;
     bar.dataset.placed = "true";
-  }, [selection]);
+  }, [selection, containerRef]);
 
   const hasSelection = Boolean(selection);
   useEffect(() => {

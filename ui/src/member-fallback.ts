@@ -2,7 +2,7 @@ import { isValidHikooId, type ExecutionPermissionMode } from "@hikoo-core/ai-law
 import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
-import { memberDisplayName, type IdentityOption, type SecretaryMessage, type StandardIdentityItem } from "./types.js";
+import { memberDisplayName, type IdentityOption, type MemberMemoryMode, type SecretaryMessage, type StandardIdentityItem } from "./types.js";
 
 /** Max fallback seats rendered inline on a member card before collapsing into "+N". */
 export const MEMBER_CARD_INLINE_FALLBACK_LIMIT = 2;
@@ -757,6 +757,7 @@ export interface ReconcileMemberDraftLike {
   fallbackIdentities: string[];
   fallbackOrigin?: FallbackOriginRef;
   permissionMode?: ExecutionPermissionMode;
+  memoryMode?: MemberMemoryMode;
   role: string;
   instructions: string;
   tools: readonly unknown[];
@@ -803,6 +804,7 @@ export function memberDraftContentSignature(member: ReconcileMemberDraftLike): s
     fallbackIdentities: member.fallbackIdentities,
     fallbackOrigin: member.fallbackOrigin ?? null,
     permissionMode: member.permissionMode ?? null,
+    memoryMode: member.memoryMode ?? "continuous",
     role: member.role,
     instructions: member.instructions,
     tools: member.tools,
@@ -898,6 +900,13 @@ export function reconcileMemberModalEdit<T extends ReconcileMemberDraftLike>(
     live.permissionMode,
     (a, b) => a === b,
   );
+  const nextMemoryMode = pickField(
+    "memoryMode",
+    initial.memoryMode ?? "continuous",
+    draft.memoryMode ?? "continuous",
+    live.memoryMode ?? "continuous",
+    (a, b) => a === b,
+  );
 
   const merged = {
     ...live,
@@ -940,6 +949,11 @@ export function reconcileMemberModalEdit<T extends ReconcileMemberDraftLike>(
     merged.permissionMode = nextPermissionMode;
   } else {
     delete merged.permissionMode;
+  }
+  if (nextMemoryMode === "stateless") {
+    merged.memoryMode = "stateless";
+  } else {
+    delete merged.memoryMode;
   }
 
   if (nextFallbackOrigin) {

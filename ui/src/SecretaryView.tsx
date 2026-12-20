@@ -86,7 +86,7 @@ import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { isLoginRequiredError, isSecretaryNotFoundError } from "./written-errors.js";
 import {
   Icon, isErrorSessionState, labelForSecretaryState, resolveSecretaryAvatar, resolveSecretaryIdentity, resolveTuiCapabilities, secretaryDisplayName, secretaryListKey, shortNativeId, toneForSecretaryState,
-  type ChatAttachmentItem, type GroupSummary, type HarnessNativeCommand, type HarnessSessionMetrics, type ListPrefs, type PrivateCommandMode, type PrivateCommandResult,
+  type BusySendMode, type ChatAttachmentItem, type GroupSummary, type HarnessNativeCommand, type HarnessSessionMetrics, type ListPrefs, type PrivateCommandMode, type PrivateCommandResult,
   type SecretaryApproval, type SecretaryApprovalMode, type SecretaryChatPageResponse, type SecretaryHandoffRequest,
   type SecretaryMessage, type SecretaryRotateResponse, type SecretaryStateResponse, type StandardIdentityItem,
   type TaskOverviewGroup, type TaskOverviewResponse,
@@ -967,6 +967,7 @@ export function SecretaryView({
     attachments?: ChatAttachmentItem[],
     commandMode?: PrivateCommandMode,
     overrideText?: string,
+    busyMode?: BusySendMode,
   ): Promise<boolean> => {
     if (!bridge || !state || sending) return false;
     const text = overrideText ?? draftRef.current;
@@ -1003,15 +1004,33 @@ export function SecretaryView({
 
     setSending(true);
     try {
-      const res = await bridge.invoke<{ commandResult?: PrivateCommandResult }>("secretary.chat.send", {
+      const res = await bridge.invoke<{
+        messageId?: string;
+        seq?: number;
+        message?: SecretaryMessage;
+        deliveryMode?: "queued" | "steered" | "interrupted";
+        commandResult?: PrivateCommandResult;
+      }>("secretary.chat.send", {
         secretaryId: sentSecId,
         ...(text.trim() ? { text } : {}),
         ...(activeQuotes ? { quotes: activeQuotes } : {}),
         ...(hasAttachments ? { attachments } : {}),
         ...(commandMode ? { commandMode } : {}),
+        ...(!isSlashExec && busyMode ? { busyMode } : {}),
       });
       if (!mountedRef.current) return true;
       setLoginRequired(false);
+      // Merge the real persisted user/system message directly into the timeline before background refresh,
+      // ensuring causal order: user message lands first, liveTurn renders strictly after it.
+      if (res?.message && secretaryIdRef.current === sentSecId) {
+        const merged = mergeSequencedPages(chatMessagesRef.current, [res.message]);
+        chatMessagesRef.current = merged;
+        if (oldestSeqRef.current === null || res.message.seq < oldestSeqRef.current) {
+          oldestSeqRef.current = merged[0]?.seq ?? res.message.seq;
+          setOldestSeq(oldestSeqRef.current);
+        }
+        setChatMessages(merged);
+      }
       if (res?.commandResult) {
         const cr = res.commandResult;
         onStatus(
@@ -1022,6 +1041,10 @@ export function SecretaryView({
                   cmd: cr.command.startsWith("/") ? cr.command : `/${cr.command}`,
                 })),
         );
+      } else if (res?.deliveryMode === "steered") {
+        onStatus(t("written.composer.toastSteered", "已中途插话注入当前回合。"));
+      } else if (res?.deliveryMode === "interrupted") {
+        onStatus(t("written.composer.toastInterruptedSent", "已打断上一回合并立即发送。"));
       }
       scrollAnchor.scrollToBottom({ behavior: "auto" });
       await syncBoth();
@@ -1617,7 +1640,7 @@ export function SecretaryView({
                   {t("written.action.interrupt", "中断")}
                 </Button>
               )}
-              {(!config.enabled || running || sessionError) && (
+              {(!config.enabled || running || (sessionError && !needsLogin)) && (
                 <Button
                   size="small"
                   variant={config.enabled ? "quiet" : "primary"}
@@ -1745,7 +1768,7 @@ export function SecretaryView({
           {hasConflict && (
             <Notice tone="warn" text="当前身份包含名为 hikoo-secretary 的自定义 MCP，底座保留了您的配置，未注入内置秘书工具；空闲自动跟进将直接转交您处理。" />
           )}
-          {hasSessionError && (
+          {hasSessionError && !needsLogin && (
             <Notice
               tone="error"
               title="秘书会话异常"
@@ -1756,11 +1779,20 @@ export function SecretaryView({
           {needsLogin && (
             <Notice
               tone="warn"
-              title="需要先完成 CLI 登录"
-              text="当前秘书绑定的原生订阅身份尚未登录，请先在终端完成登录后重试。"
+              title={t("written.sec.loginNotice.title", "需要先完成 CLI 登录")}
+              text={t(
+                "written.sec.loginNotice.text",
+                "当前秘书绑定的原生订阅身份尚未登录，完成登录后发消息即可自动恢复对话。",
+              )}
               actions={
-                <Button size="small" variant="primary" busy={busyAction === "open-terminal"} onClick={() => void runHeaderAction("open-terminal")}>
-                  <Icon name="terminal" /><span>打开登录终端</span>
+                <Button
+                  size="small"
+                  variant="primary"
+                  data-sec-login-recovery="primary"
+                  busy={busyAction === "open-terminal"}
+                  onClick={() => void runHeaderAction("open-terminal")}
+                >
+                  <Icon name="terminal" /><span>{t("written.sec.loginNotice.action", "去登录")}</span>
                 </Button>
               }
             />
@@ -1802,6 +1834,7 @@ export function SecretaryView({
                 secretaryId={secretaryId}
                 approvals={state.approvals}
                 identities={identities}
+                managedOverview={managedTaskOverview}
                 approvalMode={approvalMode}
                 approvalBusy={approvalBusy}
                 onQuickChangeApprovalMode={handleRequestApprovalMode}
@@ -1819,12 +1852,15 @@ export function SecretaryView({
                 identities={identities}
                 primarySeatAvatar={primarySeatAvatar}
                 messages={visibleChatMessages}
+                allMessages={chatMessages}
                 hideSystemNotices={hideSystemNotices}
                 hiddenSystemCount={hiddenSystemCount}
                 onShowSystemNotices={() => setHideSystemNotices(false)}
                 hasMore={hasMore}
                 loadingMore={loadingMore}
-                activeBusy={Boolean(session.busy) || sending}
+                activeBusy={Boolean(session.busy)}
+                canSteer={Boolean(session.capabilities?.steer)}
+                canInterrupt={Boolean(session.capabilities?.interrupt)}
                 liveTurn={liveTurn}
                 tuiHistory={state.tuiHistory}
                 nativeCommands={effectiveNativeCommands}
@@ -1859,7 +1895,9 @@ export function SecretaryView({
                 onForwarded={handleForwarded}
                 onOpenDesktop={handleOpenDesktop}
                 alternativeActions={slashAlternativeActions}
-                onSend={(attachments, commandMode, overrideText) => handleSend(attachments, commandMode, overrideText)}
+                onSend={(attachments, commandMode, overrideText, busyMode) =>
+                  handleSend(attachments, commandMode, overrideText, busyMode)
+                }
                 onStatus={onStatus}
               />
             </div>

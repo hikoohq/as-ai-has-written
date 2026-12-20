@@ -28,11 +28,19 @@ import {
   type PrivateSlashAlternativeHandlers,
 } from "./usePrivateSlash.js";
 import {
+  readBusySendMode,
+  resolveBusySendControls,
+  type BusySendMode,
+} from "./busy-send-mode.js";
+import { resolveMentionMemberLabel } from "./chat-ux-helpers.js";
+import { useWrittenIdentityContext } from "./v21-widgets.js";
+import {
   Icon,
   isSendShortcutTriggered,
   sendShortcutHintPair,
   sendShortcutLabel,
   type ChatAttachmentItem,
+  type IdentityOption,
   type PrivateCommandMode,
   type PrivateNativeCommandsSnapshot,
   type ProgressStatus,
@@ -79,9 +87,15 @@ function stepStatusLabel(status: ProgressStepStatus): string {
   }
 }
 
-function ownerDisplayName(group: TaskOverviewGroup, owner?: string): string {
+function ownerDisplayName(
+  group: TaskOverviewGroup,
+  owner?: string,
+  identities?: readonly IdentityOption[],
+): string {
   if (!owner) return "";
-  return group.members?.find((m) => m.id === owner)?.name ?? owner;
+  const matched = group.members?.find((m) => m.id === owner);
+  if (!matched) return owner;
+  return resolveMentionMemberLabel({ id: matched.id, name: matched.name }, identities);
 }
 
 function archivedReasonLabel(reason: GroupInactiveReason | null): string {
@@ -95,6 +109,8 @@ export interface SecretaryComposerProps {
   identityScopeKey?: string;
   canSend: boolean;
   busy?: boolean;
+  canSteer?: boolean;
+  canInterrupt?: boolean;
   sending: boolean;
   draft: string;
   nativeCommands?: PrivateNativeCommandsSnapshot;
@@ -116,6 +132,7 @@ export interface SecretaryComposerProps {
     attachments?: ChatAttachmentItem[],
     commandMode?: PrivateCommandMode,
     overrideText?: string,
+    busyMode?: BusySendMode,
   ) => Promise<boolean> | boolean | void;
   onStatus: (text: string, error?: boolean) => void;
 }
@@ -125,6 +142,8 @@ export function SecretaryComposer({
   identityScopeKey,
   canSend,
   busy = false,
+  canSteer = false,
+  canInterrupt = false,
   sending,
   draft,
   nativeCommands,
@@ -145,8 +164,10 @@ export function SecretaryComposer({
   onStatus,
 }: SecretaryComposerProps) {
   useUiLocale();
+  const { identities } = useWrittenIdentityContext();
   const { preferences } = useUiPreferences();
   const sendShortcut = preferences.sendShortcut ?? "enter";
+  const preferredBusyMode = readBusySendMode(preferences);
   const sendKeyLabel = sendShortcutLabel(sendShortcut);
   const sendHintPair = sendShortcutHintPair(sendShortcut);
   const [refOpen, setRefOpen] = useState(false);
@@ -167,7 +188,11 @@ export function SecretaryComposer({
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
-  const sendPlainWithAttachments = async (commandMode?: PrivateCommandMode, overrideText?: string) => {
+  const sendPlainWithAttachments = async (
+    commandMode?: PrivateCommandMode,
+    overrideText?: string,
+    busyMode?: BusySendMode,
+  ) => {
     if (!canSend || sending) return;
     if (attachments.hasPending) {
       onStatus(t("written.attach.waitUpload", "图片正在处理或上传，请稍候再发送。"));
@@ -180,7 +205,7 @@ export function SecretaryComposer({
     const activeAttachments = attachments.readyAttachments.length > 0 ? attachments.readyAttachments : undefined;
     const detached = activeAttachments ? attachments.detachForSubmit() : null;
     try {
-      const ok = await onSend(activeAttachments, commandMode, overrideText);
+      const ok = await onSend(activeAttachments, commandMode, overrideText, busyMode);
       if (detached) {
         if (ok === false) attachments.restoreSubmitIfEmpty(detached);
         else attachments.commitSubmit(detached);
@@ -349,20 +374,21 @@ export function SecretaryComposer({
 
     for (const m of filteredMembers) {
       const id = `sec-m:${m.workspaceId}:${m.id}`;
+      const cleanName = resolveMentionMemberLabel({ id: m.id, name: m.name }, identities);
       items.push({
         id,
         group: membersSectionLabel,
-        label: m.name,
+        label: cleanName,
         subtitle: m.groupName,
         badge: m.inactive ? (
           <span className="written-archived-badge">{archivedReasonLabel(m.reason)}</span>
         ) : undefined,
       });
-      actions.set(id, () => insertReference(`@${m.name}（${m.groupName}）`));
+      actions.set(id, () => insertReference(`@${cleanName}（${m.groupName}）`));
     }
 
     return { refMenuItems: items, refActionById: actions };
-  }, [filteredProjects, filteredTasks, filteredMembers, insertReference]);
+  }, [filteredProjects, filteredTasks, filteredMembers, identities, insertReference]);
 
   const safeRefActiveIndex = refMenuItems.length > 0 ? Math.min(refActiveIndex, refMenuItems.length - 1) : 0;
 
@@ -388,9 +414,28 @@ export function SecretaryComposer({
     [refOpen, refMenuItems, safeRefActiveIndex, handleSelectRef, closeRefPopover],
   );
 
-  const handleSubmit = async () => {
+  const isSlashDraft = slash.isSlashDraft;
+  const busyPlan = useMemo(
+    () =>
+      resolveBusySendControls({
+        busy: Boolean(busy && !isSlashDraft),
+        preferredMode: preferredBusyMode,
+        canSteer,
+        canInterrupt,
+      }),
+    [busy, isSlashDraft, preferredBusyMode, canSteer, canInterrupt],
+  );
+
+  const handleSubmit = async (explicitBusyMode?: BusySendMode) => {
     if (await slash.interceptSubmit()) return;
-    await sendPlainWithAttachments();
+    const modeToUse = busyPlan.busy ? (explicitBusyMode ?? busyPlan.primaryMode) : undefined;
+    await sendPlainWithAttachments(undefined, undefined, modeToUse);
+  };
+
+  const busyActionLabel = (mode: BusySendMode): string => {
+    if (mode === "steer") return t("written.composer.btnSteerNow", "中途插话");
+    if (mode === "interrupt") return t("written.composer.btnInterruptSend", "打断并立即发送");
+    return t("written.composer.btnQueueSend", "排队发送");
   };
 
   const statusData = useMemo(
@@ -400,8 +445,6 @@ export function SecretaryComposer({
     [statusQuery, managedOverview, inactiveGroupReasons],
   );
   const statusGroups = statusData?.groups ?? [];
-
-  const isSlashDraft = slash.isSlashDraft;
 
   return (
     <>
@@ -458,7 +501,7 @@ export function SecretaryComposer({
                             <span>{step.title}</span>
                             <span className="written-mention-option-meta">
                               {stepStatusLabel(step.status)}
-                              {step.owner ? ` · ${ownerDisplayName(group, step.owner)}` : ""}
+                              {step.owner ? ` · ${ownerDisplayName(group, step.owner, identities)}` : ""}
                             </span>
                           </li>
                         ))}
@@ -600,11 +643,17 @@ export function SecretaryComposer({
                       "输入回复内容或上方填单条批注…（{key} 发送）",
                       { key: sendKeyLabel },
                     )
-                : t(
-                    "written.sec.composer.placeholder",
-                    "和秘书私聊，输入 @ 引用项目/任务/成员，或输入 / 使用指令与引擎原生能力…（{key} 发送）",
-                    { key: sendKeyLabel },
-                  )
+                : managedOverview.length > 0
+                  ? t(
+                      "written.sec.composer.placeholder",
+                      "和秘书私聊，输入 @ 引用项目/任务/成员，或输入 / 使用指令与引擎原生能力…（{key} 发送）",
+                      { key: sendKeyLabel },
+                    )
+                  : t(
+                      "written.sec.composer.placeholderNoGroups",
+                      "和秘书私聊，输入 / 使用指令与引擎原生能力…（{key} 发送）",
+                      { key: sendKeyLabel },
+                    )
             }
             onChange={(e) => {
               const nextVal = e.target.value;
@@ -663,9 +712,15 @@ export function SecretaryComposer({
               <span className="written-composer-hint">
                 {isSlashDraft
                   ? t("written.slash.execHint", "{key} 执行斜杠命令", { key: sendKeyLabel })
-                  : t("written.sec.composer.hint", "{shortcut} · 待命时发消息自动唤醒", {
-                      shortcut: sendHintPair,
-                    })}
+                  : busyPlan.busy
+                    ? busyPlan.primaryMode === "steer"
+                      ? t("written.composer.busyHintSteer", "秘书回复中 · {key} 默认中途插话", { key: sendKeyLabel })
+                      : busyPlan.primaryMode === "interrupt"
+                        ? t("written.composer.busyHintInterrupt", "秘书回复中 · {key} 默认打断并立即发送", { key: sendKeyLabel })
+                        : t("written.composer.busyHintQueue", "秘书回复中 · {key} 默认排队等本轮结束", { key: sendKeyLabel })
+                    : t("written.sec.composer.hint", "{shortcut} · 待命时发消息自动唤醒", {
+                        shortcut: sendHintPair,
+                      })}
               </span>
             </div>
             <div className="written-composer-foot-end">
@@ -674,10 +729,25 @@ export function SecretaryComposer({
                 controlsId="secretary-composer"
                 onToggle={() => setComposerExpanded((prev) => !prev)}
               />
+              {busyPlan.busy &&
+                busyPlan.secondaryModes.map((mode) => (
+                  <Button
+                    key={mode}
+                    size="small"
+                    variant="quiet"
+                    className="written-busy-alt-btn"
+                    data-busy-send-action={mode}
+                    disabled={!canSend || sending}
+                    onClick={() => void handleSubmit(mode)}
+                  >
+                    <span>{busyActionLabel(mode)}</span>
+                  </Button>
+                ))}
               <Button
                 size="small"
                 variant="primary"
                 id="btn-sec-send"
+                data-busy-send-primary={busyPlan.busy ? busyPlan.primaryMode : "send"}
                 disabled={!canSend || sending}
                 busy={sending}
                 onClick={() => void handleSubmit()}
@@ -686,7 +756,9 @@ export function SecretaryComposer({
                 <span>
                   {isSlashDraft
                     ? t("written.slash.execBtn", "执行")
-                    : t("written.composer.btnSend", "发送")}
+                    : busyPlan.busy
+                      ? busyActionLabel(busyPlan.primaryMode)
+                      : t("written.composer.btnSend", "发送")}
                 </span>
               </Button>
             </div>

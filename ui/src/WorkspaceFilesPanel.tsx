@@ -1227,6 +1227,15 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
             )}
           </div>
         )}
+
+        <div className="written-files-boundary-hint" data-workspace-boundary-hint="">
+          <span>
+            {t(
+              "written.files.boundaryHint",
+              "成员仅可写入本工作区及名下 worktree；方案、评审与交付文档统一沉淀在共享 docs/。",
+            )}
+          </span>
+        </div>
       </div>
 
       <div ref={listRef} className="written-files-tree paper-scroll-body" role="tree">

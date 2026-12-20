@@ -47,9 +47,15 @@ export function QuoteQueueTray({
   }, [focusQuoteId, onFocusHandled]);
 
   if (items.length === 0) return null;
+  const dense = items.length >= 3;
 
   return (
-    <div className="written-quote-tray" role="region" aria-label={`待发出引用队列（${items.length} 条）`}>
+    <div
+      className={`written-quote-tray${dense ? " is-dense" : ""}`}
+      data-dense={dense ? "true" : undefined}
+      role="region"
+      aria-label={`待发出引用队列（${items.length} 条）`}
+    >
       <div className="written-quote-tray-head">
         <span className="written-quote-tray-count">
           已引用 {items.length} 段{items.length > 1 ? "（可逐段选填批注，或底部统一补充）" : "（批注选填）"}

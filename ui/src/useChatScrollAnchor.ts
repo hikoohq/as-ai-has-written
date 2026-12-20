@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { isTouchingChatBottom, NEAR_BOTTOM_PX, TOUCH_BOTTOM_PX } from "./chat-ux-helpers.js";
 import { computeTailUnread, resolveVisibleAnchorId } from "./system-notice-pref.js";
 
-export { computeTailUnread, resolveVisibleAnchorId };
+export { computeTailUnread, isTouchingChatBottom, NEAR_BOTTOM_PX, resolveVisibleAnchorId, TOUCH_BOTTOM_PX };
 
 export const CHAT_SCROLL_STORAGE_KEY = "written.scroll-anchors.v1";
 export const CHAT_SCROLL_LRU_LIMIT = 50;
-export const NEAR_BOTTOM_PX = 80;
 export const SHOW_FAB_DISTANCE_PX = 160;
 
 const PERSIST_DEBOUNCE_MS = 150;
@@ -653,10 +653,22 @@ export function useChatScrollAnchor({
     const observed = new Set<Element>();
     const ro = new ResizeObserver(() => {
       if (el.clientHeight > 0) stableHeightRef.current = el.clientHeight;
-      if (!atBottomRef.current || !visibleRef.current || !readyRef.current) return;
+      if (!visibleRef.current || !readyRef.current) return;
       if (restoredKeyRef.current !== sessionKeyRef.current || prependSnapshotRef.current) return;
       if (smoothToBottomRef.current || el.clientHeight <= 0) return;
-      if (distanceFromBottom(el) > 1) {
+      const curDist = distanceFromBottom(el);
+      if (!atBottomRef.current) {
+        // Container grew or content shrank so the user is now at the bottom: immediately hide the ↓ button.
+        if (curDist <= TOUCH_BOTTOM_PX) {
+          updateAtBottom(true);
+          const keys = itemKeysRef.current;
+          if (keys.length > 0) lastSeenKeyRef.current = keys[keys.length - 1];
+          setUnreadCount(0);
+          updateShowButton(false);
+        }
+        return;
+      }
+      if (curDist > 1) {
         runProgrammaticScroll(el, () => {
           el.scrollTop = el.scrollHeight;
         });
@@ -920,7 +932,7 @@ export function useChatScrollAnchor({
         smoothToBottomRef.current = false;
         programmaticRef.current = false;
         updateAtBottom(false);
-      } else if (dist <= 2) {
+      } else if (dist <= TOUCH_BOTTOM_PX) {
         smoothToBottomRef.current = false;
         programmaticRef.current = false;
         updateAtBottom(true);
@@ -945,8 +957,9 @@ export function useChatScrollAnchor({
       } else {
         return;
       }
-    } else if (dist <= 2) {
+    } else if (dist <= TOUCH_BOTTOM_PX) {
       updateAtBottom(true);
+      updateShowButton(false);
     } else if (scrollingUp && dist > 4) {
       updateAtBottom(false);
     } else if (scrollingDown && dist <= NEAR_BOTTOM_PX) {
@@ -968,7 +981,7 @@ export function useChatScrollAnchor({
       if (node.clientHeight <= 0 || node.scrollHeight <= 0) return;
 
       const curDist = distanceFromBottom(node);
-      const isNearBottom = curDist <= 2 || (atBottomRef.current && curDist <= NEAR_BOTTOM_PX);
+      const isNearBottom = isTouchingChatBottom(curDist, atBottomRef.current);
       updateAtBottom(isNearBottom);
 
       if (isNearBottom) {

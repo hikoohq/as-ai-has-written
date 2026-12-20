@@ -3,6 +3,12 @@
 
 /* ---- Message action bar buttons (inside TranscriptMessage.actions) ------- */
 
+.written-msg-actions-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
 .written-msg-action-btn {
   display: inline-flex;
   align-items: center;
@@ -140,7 +146,14 @@
   border: 1px solid var(--sp-line);
   border-radius: var(--sp-radius-m);
   background: var(--sp-paper);
+  flex: 0 1 auto;
   min-width: 0;
+  min-height: 0;
+}
+
+.written-quote-tray.is-dense {
+  gap: 4px;
+  padding: 5px 7px 5px;
 }
 
 .written-quote-tray-head {
@@ -176,10 +189,32 @@
 .written-quote-tray-list {
   display: grid;
   gap: 6px;
-  max-height: 210px;
+  max-height: min(148px, 22vh);
   overflow-y: auto;
   overscroll-behavior: contain;
   min-width: 0;
+  scrollbar-width: thin;
+}
+
+.written-quote-tray.is-dense .written-quote-tray-list {
+  gap: 4px;
+  max-height: min(132px, 20vh);
+}
+
+.written-quote-tray.is-dense .written-quote-card {
+  gap: 3px;
+  padding: 4px 7px;
+}
+
+.written-quote-tray.is-dense .written-quote-card-excerpt {
+  -webkit-line-clamp: 1;
+}
+
+@media (max-height: 760px) {
+  .written-quote-tray-list,
+  .written-quote-tray.is-dense .written-quote-tray-list {
+    max-height: 112px;
+  }
 }
 
 .written-quote-card {

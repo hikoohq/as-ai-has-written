@@ -484,6 +484,7 @@ export function TemplateEditorPane({
         role: m.role.trim(),
         ...decoded,
         ...(isExplicitPermissionMode(m.permissionMode) ? { permissionMode: m.permissionMode } : {}),
+        ...(m.memoryMode === "stateless" ? { memoryMode: "stateless" as const } : {}),
         ...(m.identityHint ? { identityHint: { ...m.identityHint } } : {}),
         ...(m.recommendedHarness ? { recommendedHarness: m.recommendedHarness } : {}),
         ...(fbCheck.ids.length > 0 ? { fallbackIdentities: fbCheck.ids } : {}),

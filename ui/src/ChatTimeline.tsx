@@ -16,6 +16,8 @@ import {
   buildInlineMentionTargets,
   buildTopMentionBadges,
   findInlineMentionMatches,
+  formatMentionsToDisplayNames,
+  normalizeBacktickMentionsInMarkdown,
   stripLeadingMentionPrefix,
   type InlineMentionTarget,
 } from "./chat-mentions.js";
@@ -447,13 +449,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
     [knownDocNames, inlineMentionTargets, memberNames, secretaryNames],
   );
 
-  const displayText = useMemo(
-    () =>
+  const displayText = useMemo(() => {
+    const stripped =
       !isSystem && !msg.parts?.length
         ? stripLeadingMentionPrefix(msg.text, msg.mentions, msg.xSecretaryMentions)
-        : msg.text,
-    [isSystem, msg.parts?.length, msg.text, msg.mentions, msg.xSecretaryMentions],
-  );
+        : msg.text;
+    return normalizeBacktickMentionsInMarkdown(stripped, inlineMentionTargets);
+  }, [isSystem, msg.parts?.length, msg.text, msg.mentions, msg.xSecretaryMentions, inlineMentionTargets]);
 
   const rawMarkdownText = useMemo(
     () => composeGroupMessageMarkdown(msg, memberNames),
@@ -466,7 +468,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
         <div className="written-parts">
           {msg.preamble && (
             <MarkdownContent
-              text={msg.preamble}
+              text={normalizeBacktickMentionsInMarkdown(msg.preamble, inlineMentionTargets)}
               variant="chat"
               className="spt-text written-parts-preamble"
               onDocLink={onOpenDoc}
@@ -485,7 +487,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 ))}
               </div>
               <MarkdownContent
-                text={part.text}
+                text={normalizeBacktickMentionsInMarkdown(part.text, inlineMentionTargets)}
                 variant="chat"
                 className="spt-text"
                 onDocLink={onOpenDoc}
@@ -528,6 +530,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
     appendText,
   ]);
 
+  const replyPreviewText = useMemo(
+    () =>
+      replyTarget
+        ? messagePreview(formatMentionsToDisplayNames(replyTarget.text, inlineMentionTargets), 90)
+        : "",
+    [replyTarget, inlineMentionTargets],
+  );
+
   const quoteHeader = msg.quotes?.length ? (
     <TranscriptQuoteList quotes={msg.quotes} onJump={onJumpToQuote} />
   ) : msg.replyTo ? (
@@ -542,14 +552,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
           <span className="written-reply-quote-meta">
             {messageAuthorLabel(replyTarget, memberNames)} #{replyTarget.seq}
           </span>
-          <span className="written-reply-quote-text">{messagePreview(replyTarget.text, 90)}</span>
+          <span className="written-reply-quote-text">{replyPreviewText}</span>
         </button>
       ) : (
         <div className="written-reply-quote">
           <span className="written-reply-quote-meta">
             {messageAuthorLabel(replyTarget, memberNames)} #{replyTarget.seq}
           </span>
-          <span className="written-reply-quote-text">{messagePreview(replyTarget.text, 90)}</span>
+          <span className="written-reply-quote-text">{replyPreviewText}</span>
         </div>
       )
     ) : (

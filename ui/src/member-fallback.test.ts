@@ -1010,29 +1010,27 @@ describe("member card flattened fallback chain display (TODO #AB)", () => {
     assert.equal(covering.tooltip, "主担当：主力猫猫 → 备用 1：备用仓鼠（当前顶班） → 备用 2：备用熊猫");
   });
 
-  it("removes the low-frequency permission capsule and legacy fallback count chip from member cards", async () => {
+  it("renders role-first member sections with chained tier cards and removes legacy fallback count chip", async () => {
     const { readFileSync } = await import("node:fs");
     const { resolve } = await import("node:path");
     const { fileURLToPath } = await import("node:url");
     const root = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
     const src = readFileSync(resolve(root, "ui/src/GroupMemberFields.tsx"), "utf8");
-    // Card list must not render the permission capsule or the old "备选 N" chip
-    const cardStart = src.indexOf("written-member-summary-grid");
+    // Wave C1 role-first config keeps permissions visible inside member config while removing old "备选 N" chip
+    const cardStart = src.indexOf("written-role-list");
     assert.ok(cardStart > 0);
     const cardSrc = src.slice(cardStart);
     assert.equal(cardSrc.includes("written-tile-tag--perm"), false);
-    assert.equal(cardSrc.includes("permissionModeBadgeLabel"), false);
     assert.equal(cardSrc.includes("written.fallback.chain.tileTag"), false);
-    assert.equal(cardSrc.includes("permissionModeLabel"), false);
     // Edit modal keeps the permission editor control intact
     assert.equal(src.includes("<PermissionModeField"), true);
-    // Card renders the flattened chain with a hover tooltip
-    assert.equal(cardSrc.includes("written-member-chain"), true);
+    // Role section renders chained tier cards with a hover tooltip
+    assert.equal(cardSrc.includes("written-role-tier-rail"), true);
     assert.equal(cardSrc.includes("<PaperTooltip label={chain.tooltip}"), true);
 
     const css = readFileSync(resolve(root, "ui/src/styles.css"), "utf8");
     assert.equal(css.includes(".written-tile-tag--perm"), false);
-    assert.equal(css.includes(".written-member-chain-rail"), true);
+    assert.equal(css.includes(".written-role-tier-rail"), true);
   });
 });
 

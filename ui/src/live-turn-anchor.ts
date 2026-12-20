@@ -63,19 +63,86 @@ export function sortSequencedChatByAnchor<T extends AnchoredSequencedMessage>(
   });
 }
 
+export interface LiveTurnCausalGuardOptions {
+  /**
+   * Complete persisted message IDs & sequence numbers in the current window (including any rows
+   * hidden by UI filters like "hide system notices"). When omitted, `items` itself is inspected.
+   */
+  allPersistedSeqs?: readonly number[];
+  allPersistedIds?: ReadonlySet<string>;
+  /** True when the user is still submitting a message whose persisted row has not landed yet. */
+  submitting?: boolean;
+}
+
+/**
+ * Causal rendering guardrail: returns `false` if a running `liveTurn` must NOT be rendered yet
+ * because its triggering user/system message has not appeared in the persisted timeline yet.
+ * Prevents "running card renders before the triggering message appears".
+ */
+export function isLiveTurnCausallyReady<T>(
+  items: readonly T[],
+  liveTurn: SessionLiveTurn | null | undefined,
+  getInfo: (item: T) => SequencedItemInfo,
+  options?: LiveTurnCausalGuardOptions,
+): boolean {
+  if (!liveTurn) return false;
+
+  let minWindowSeq = Infinity;
+  let maxWindowSeq = -Infinity;
+  const knownIds = options?.allPersistedIds ? new Set(options.allPersistedIds) : new Set<string>();
+  if (options?.allPersistedSeqs && options.allPersistedSeqs.length > 0) {
+    for (const s of options.allPersistedSeqs) {
+      if (s < minWindowSeq) minWindowSeq = s;
+      if (s > maxWindowSeq) maxWindowSeq = s;
+    }
+  } else {
+    for (const item of items) {
+      const info = getInfo(item);
+      if (info.maxSeq < minWindowSeq) minWindowSeq = info.maxSeq;
+      if (info.maxSeq > maxWindowSeq) maxWindowSeq = info.maxSeq;
+      if (info.ids) {
+        for (const id of info.ids) knownIds.add(id);
+      }
+    }
+  }
+
+  const hasWindow = Number.isFinite(maxWindowSeq);
+
+  if (typeof liveTurn.anchorSeq === "number" && Number.isFinite(liveTurn.anchorSeq)) {
+    if (!hasWindow) return false;
+    if (liveTurn.anchorSeq > maxWindowSeq) return false;
+    return true;
+  }
+
+  const anchorId =
+    liveTurn.anchorMessageId?.trim() ||
+    (liveTurn.messageId && liveTurn.messageId !== "pending" ? liveTurn.messageId : "");
+  if (anchorId) {
+    return knownIds.has(anchorId);
+  }
+
+  // Generic placeholder (`messageId === "pending"` with no anchor): never render while a submission
+  // is still in flight or when no persisted message exists in the timeline yet.
+  if (options?.submitting) return false;
+  return hasWindow;
+}
+
 /**
  * Resolves the insertion index for an active `liveTurn` inside a sequenced message list.
  * Uses the same effective-anchor ordering as `sortSequencedChatByAnchor` so streaming, persisted,
  * and reloaded timelines produce the exact same order across back-to-back interjections.
  * When `anchorSeq` falls outside (before) the currently loaded page window, appends at `items.length`
  * so streaming matches persisted fallback order without jumping from top to bottom on completion.
+ * Returns `-1` when the causal guardrail determines the triggering message is not yet in the list.
  */
 export function resolveSequencedLiveTurnIndex<T>(
   items: readonly T[],
   liveTurn: SessionLiveTurn | null | undefined,
   getInfo: (item: T) => SequencedItemInfo,
+  guardOptions?: LiveTurnCausalGuardOptions,
 ): number {
   if (!liveTurn) return -1;
+  if (!isLiveTurnCausallyReady(items, liveTurn, getInfo, guardOptions)) return -1;
   if (typeof liveTurn.anchorSeq === "number" && Number.isFinite(liveTurn.anchorSeq)) {
     if (items.length === 0) return 0;
     let minWindowSeq = Infinity;

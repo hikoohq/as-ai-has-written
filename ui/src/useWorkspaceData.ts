@@ -26,8 +26,12 @@ import {
 import {
   groupLifecycle,
   memberDisplayName,
+  type BusySendMode,
   type ChatListResponse,
+  type ChatMessage,
+  type DeliveryEvent,
   type Group,
+  type GroupEvent,
   type GroupDetailResponse,
   type GroupSummary,
   type HarnessRecoverResult,
@@ -470,6 +474,28 @@ export function useWorkspaceData({
     [bridge, workspaceId, applyStatusRows],
   );
 
+  const mergePersistedEvents = useCallback((incoming: readonly GroupEvent[]) => {
+    const valid = incoming.filter((e): e is GroupEvent => Boolean(e && typeof e.seq === "number"));
+    if (valid.length === 0) return;
+    const latest = chatRef.current;
+    if (!latest) return;
+    const seen = new Set(latest.events.map((e) => e.seq));
+    const fresh = valid.filter((e) => !seen.has(e.seq));
+    if (fresh.length === 0) return;
+    const events = [...latest.events, ...fresh].sort((a, b) => a.seq - b.seq);
+    const addedMsgCount = fresh.filter((e) => e.type === "message").length;
+    const next: ChatListResponse = {
+      ...latest,
+      events,
+      oldestSeq: latest.oldestSeq ?? events[0]?.seq,
+      ...(typeof latest.totalMessages === "number"
+        ? { totalMessages: latest.totalMessages + addedMsgCount }
+        : {}),
+    };
+    chatRef.current = next;
+    setChat(next);
+  }, []);
+
   const sendChat = useCallback(
     async (
       text: string,
@@ -478,21 +504,37 @@ export function useWorkspaceData({
       parts?: MessagePart[],
       quotes?: MessageQuote[],
       attachments?: import("./types.js").ChatAttachmentItem[],
+      options?: { busyMode?: BusySendMode; interruptMemberId?: string },
     ) => {
       if (!bridge) return;
       const hasQuotes = Boolean(quotes?.length);
+      let res: {
+        messageId?: string;
+        seq?: number;
+        message?: ChatMessage;
+        deliveries?: DeliveryEvent[];
+        interruptedMemberIds?: string[];
+      } | undefined;
       try {
-        await bridge.invoke("chat.send", {
+        res = await bridge.invoke("chat.send", {
           workspaceId,
           ...(text.trim() ? { text } : {}),
           ...(parts?.length ? { parts } : {}),
           mentions,
           ...(hasQuotes ? { quotes } : replyTo ? { replyTo } : {}),
           ...(attachments?.length ? { attachments } : {}),
+          ...(options?.busyMode ? { busyMode: options.busyMode } : {}),
+          ...(options?.interruptMemberId ? { interruptMemberId: options.interruptMemberId } : {}),
         });
       } catch (err) {
         onStatus(formatVortexError(err), true);
         throw err;
+      }
+      if (res?.message) {
+        mergePersistedEvents([res.message, ...(res.deliveries ?? [])]);
+      }
+      if (options?.busyMode === "interrupt" && res?.interruptedMemberIds?.length) {
+        onStatus(t("written.composer.toastInterruptedSent", "已打断上一回合并立即发送。"));
       }
       setScrollSignal((n) => n + 1);
       await Promise.all([
@@ -500,27 +542,31 @@ export function useWorkspaceData({
         loadStatuses().catch(() => undefined),
       ]);
     },
-    [bridge, workspaceId, loadChat, loadStatuses, onStatus],
+    [bridge, workspaceId, loadChat, loadStatuses, mergePersistedEvents, onStatus],
   );
 
   const steerChat = useCallback(
     async (memberId: string, text: string) => {
       if (!bridge) return;
+      let res: { messageId?: string; seq?: number; message?: ChatMessage; deliveries?: DeliveryEvent[] } | undefined;
       try {
-        await bridge.invoke("chat.steer", { workspaceId, memberId, text });
+        res = await bridge.invoke("chat.steer", { workspaceId, memberId, text });
       } catch (err) {
         const msg = formatVortexError(err);
         onStatus(msg, true);
         onNotice({ tone: "warn", text: msg });
         throw err;
       }
+      if (res?.message) {
+        mergePersistedEvents([res.message, ...(res.deliveries ?? [])]);
+      }
       setScrollSignal((n) => n + 1);
       await Promise.all([
         loadChat().catch((err) => onStatus(formatVortexError(err), true)),
         loadStatuses().catch(() => undefined),
       ]);
     },
-    [bridge, workspaceId, loadChat, loadStatuses, onStatus, onNotice],
+    [bridge, workspaceId, loadChat, loadStatuses, mergePersistedEvents, onStatus, onNotice],
   );
 
   const resendMessage = useCallback(

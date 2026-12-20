@@ -82,14 +82,47 @@ export function MemberFallbackChainField({
     return fallbackOrigin.harness ?? "";
   }, [fallbackOrigin, namedIdentitiesById]);
 
+  const primaryIdentityInfo = useMemo(() => {
+    if (primaryIdentityId) return namedIdentitiesById.get(primaryIdentityId);
+    const trimmed = identityRef.trim();
+    if (trimmed.startsWith("harness:")) {
+      const harness = trimmed.slice("harness:".length).trim();
+      return identities.find((item) => item.ref?.harness === harness || item.harnessId === harness);
+    }
+    return undefined;
+  }, [primaryIdentityId, identityRef, namedIdentitiesById, identities]);
+
+  const primaryDisplayName = useMemo(() => {
+    if (primaryIdentityInfo) return formatIdentityDisplayName(primaryIdentityInfo.name) || primaryIdentityId || "";
+    if (primaryIdentityId) return primaryIdentityId;
+    if (identityRef.startsWith("harness:")) return identityRef.slice("harness:".length) || t("written.memberModal.tagUnbound", "未选身份");
+    return t("written.memberModal.tagUnbound", "未选身份");
+  }, [primaryIdentityInfo, primaryIdentityId, identityRef]);
+
+  const primaryMetaText = useMemo(() => {
+    if (!primaryIdentityInfo) return "";
+    const engineLabel = primaryIdentityInfo.targetId
+      ? targetLabel(primaryIdentityInfo.targetId)
+      : primaryIdentityInfo.harnessId
+        ? targetLabel(primaryIdentityInfo.harnessId)
+        : "";
+    return [engineLabel, primaryIdentityInfo.model, primaryIdentityInfo.reasoningEffort].filter(Boolean).join(" · ");
+  }, [primaryIdentityInfo]);
+
+  const isFallbackActive = Boolean(
+    fallbackOrigin ||
+      fallbackIdentities.some((id) => isActiveFallbackCandidate(id, { identityRef, fallbackOrigin })),
+  );
+  const isPrimaryOnDuty = Boolean(primaryIdentityInfo && !isFallbackActive);
+
   return (
     <Field
       label={
         <span className="written-fb-chain-label-row">
-          <span>{t("written.fallback.chain.label", "备选身份链（选填）")}</span>
+          <span>{t("written.fallback.chain.tierLabel", "身份降级梯队")}</span>
           {fallbackIdentities.length > 0 && (
             <span className="written-fb-chain-count">
-              {fallbackIdentities.length} / {MAX_FALLBACK_IDENTITIES}
+              {t("written.fallback.chain.tierCount", "主 + {n} 替补", { n: fallbackIdentities.length })}
             </span>
           )}
         </span>
@@ -98,72 +131,133 @@ export function MemberFallbackChainField({
         interactiveOnly
           ? t(
               "written.fallback.chain.hintSecretary",
-              "按顺序配置额度超阈值耗尽时的顶班身份；留空则不启用降级（最多 8 项，自动排除当前主身份与仅群聊派发引擎）。",
+              "按梯队顺序配置额度超阈值耗尽时的顶班身份；留空则不启用降级（最多 8 位替补，自动排除主身份与仅群聊派发引擎）。",
             )
           : t(
               "written.fallback.chain.hint",
-              "按顺序配置额度超阈值耗尽时的顶班身份；留空则本席位不启用降级（最多 8 项，自动排除当前主身份）。",
+              "按梯队顺序配置额度超阈值耗尽时的顶班身份；留空则本岗位不启用降级（最多 8 位替补，自动排除主身份）。",
             )
       }
     >
-      <div className="written-fb-chain">
+      <div className="written-fb-chain" data-tier-cards="true">
         {originText && (
           <div className="written-fb-origin-note" role="status">
             {t(
               "written.fallback.chain.originActive",
-              "当前正由原身份「{origin}」降级顶班中；若手动修改上方绑定身份，将自动清除原身份顶班记录。",
+              "当前正由原身份「{origin}」降级顶班中；若手动修改上方主身份，将自动清除原身份顶班记录。",
               { origin: originText },
             )}
           </div>
         )}
 
-        {fallbackIdentities.length > 0 && (
-          <ol className="written-fb-chain-list" aria-label={t("written.fallback.chain.listAria", "已选备选身份顺序")}>
-            {fallbackIdentities.map((id, idx) => {
-              const info = namedIdentitiesById.get(id);
-              const hint = fallbackIdentityHints?.[id];
-              const isSelfConflict = Boolean(primaryIdentityId && id === primaryIdentityId);
-              const isCurrentFallback = isActiveFallbackCandidate(id, { identityRef, fallbackOrigin });
-              const isPending = !info;
-              const isDispatchOnly = Boolean(info && interactiveOnly && isDispatchOnlyIdentity(info, adapterCapabilities));
-              const isHardInvalid = isSelfConflict || isDispatchOnly;
-              const displayName = info
-                ? formatIdentityDisplayName(info.name) || id
-                : hint?.name?.trim() || t("written.sec.card.pendingIdentity", "待配身份");
-              const engineLabel = info?.targetId
-                ? targetLabel(info.targetId)
-                : info?.harnessId
-                  ? targetLabel(info.harnessId)
-                  : "";
-              const metaParts = info ? [engineLabel, info.model, info.reasoningEffort].filter(Boolean) : [];
-              const metaText = metaParts.join(" · ");
-              const hintModel = hint?.model?.trim();
-              return (
-                <li
-                  key={`${id}-${idx}`}
-                  className={`written-fb-chain-item${isHardInvalid ? " is-invalid" : isPending ? " is-pending" : ""}`}
+        <ol
+          className="written-fb-chain-list written-fb-tier-rail"
+          aria-label={t("written.fallback.chain.listAria", "身份降级梯队顺序")}
+        >
+          {/* Card 0: Primary identity */}
+          <li
+            className={`written-fb-tier-card is-primary${isPrimaryOnDuty ? " is-active" : ""}${!primaryIdentityInfo ? " is-pending" : ""}`}
+            data-tier-role="primary"
+            data-tier-active={isPrimaryOnDuty ? "true" : undefined}
+          >
+            <div className="written-fb-tier-head">
+              <span className="written-fb-tier-badge is-primary">
+                {fallbackOrigin
+                  ? t("written.fallback.chain.primaryOriginTag", "原身份")
+                  : t("written.fallback.chain.primaryTag", "主身份")}
+              </span>
+              {isPrimaryOnDuty && (
+                <span className="written-fb-tier-state is-on-duty">
+                  {t("written.fallback.chain.tagOnDuty", "在岗")}
+                </span>
+              )}
+              {!primaryIdentityInfo && (
+                <span className="written-fb-pending-pill">
+                  {identityRef ? t("written.fallback.chain.pillPending", "待配") : t("written.memberModal.tagUnbound", "未选")}
+                </span>
+              )}
+              {onViewIdentity && primaryIdentityInfo?.ref?.identity && (
+                <button
+                  type="button"
+                  className="written-fb-op-btn is-jump written-fb-tier-head-jump"
+                  aria-label={t("written.identityJump.viewNamed", "查看身份「{name}」", { name: primaryDisplayName })}
+                  title={t("written.identityJump.view", "查看身份 ↗")}
+                  onClick={() => onViewIdentity(primaryIdentityInfo.ref!.identity!)}
+                >
+                  ↗
+                </button>
+              )}
+            </div>
+            <div className="written-fb-tier-body">
+              <span className="written-fb-chain-name" title={primaryDisplayName}>
+                {primaryDisplayName}
+              </span>
+              {primaryMetaText ? (
+                <span className="written-fb-chain-meta" title={primaryMetaText}>
+                  {primaryMetaText}
+                </span>
+              ) : !primaryIdentityInfo ? (
+                <span className="written-fb-chain-tag is-pending">
+                  {t("written.fallback.chain.pickPrimaryHint", "请在上方选择主身份")}
+                </span>
+              ) : null}
+            </div>
+          </li>
+
+          {/* Cards 1..N: Fallback candidates */}
+          {fallbackIdentities.map((id, idx) => {
+            const info = namedIdentitiesById.get(id);
+            const hint = fallbackIdentityHints?.[id];
+            const isSelfConflict = Boolean(primaryIdentityId && id === primaryIdentityId);
+            const isCurrentFallback = isActiveFallbackCandidate(id, { identityRef, fallbackOrigin });
+            const isPending = !info;
+            const isDispatchOnly = Boolean(info && interactiveOnly && isDispatchOnlyIdentity(info, adapterCapabilities));
+            const isHardInvalid = isSelfConflict || isDispatchOnly;
+            const displayName = info
+              ? formatIdentityDisplayName(info.name) || id
+              : hint?.name?.trim() || t("written.sec.card.pendingIdentity", "待配身份");
+            const engineLabel = info?.targetId
+              ? targetLabel(info.targetId)
+              : info?.harnessId
+                ? targetLabel(info.harnessId)
+                : "";
+            const metaParts = info ? [engineLabel, info.model, info.reasoningEffort].filter(Boolean) : [];
+            const metaText = metaParts.join(" · ");
+            const hintModel = hint?.model?.trim();
+            return (
+              <li
+                key={`${id}-${idx}`}
+                className={`written-fb-tier-seg`}
+              >
+                <span className="written-fb-tier-arrow" aria-hidden="true">→</span>
+                <div
+                  className={`written-fb-chain-item written-fb-tier-card${isCurrentFallback ? " is-active" : ""}${isHardInvalid ? " is-invalid" : isPending ? " is-pending" : ""}`}
                   data-fallback-identity={id}
                   data-fallback-active={isCurrentFallback ? "true" : undefined}
                   data-fallback-pending={isPending && !isHardInvalid ? "true" : undefined}
+                  data-tier-role="fallback"
+                  data-tier-active={isCurrentFallback ? "true" : undefined}
                 >
-                  <span className="written-fb-chain-rank" aria-hidden="true">
-                    {idx + 1}
-                  </span>
-                  <div className="written-fb-chain-info">
+                  <div className="written-fb-tier-head">
+                    <span className="written-fb-tier-badge">
+                      {t("written.fallback.chain.backupRank", "替补 {n}", { n: idx + 1 })}
+                    </span>
+                    {isCurrentFallback && (
+                      <span className="written-mcompact-fallback-pill">
+                        {t("written.fallback.chain.tagActive", "顶班中")}
+                      </span>
+                    )}
+                    {isPending && !isHardInvalid && (
+                      <span className="written-fb-pending-pill">
+                        {t("written.fallback.chain.pillPending", "待配")}
+                      </span>
+                    )}
+                  </div>
+                  <div className="written-fb-chain-info written-fb-tier-body">
                     <div className="written-fb-chain-name-row">
                       <span className="written-fb-chain-name" title={displayName}>
                         {displayName}
                       </span>
-                      {isCurrentFallback && (
-                        <span className="written-mcompact-fallback-pill">
-                          {t("written.fallback.chain.tagActive", "当前顶班")}
-                        </span>
-                      )}
-                      {isPending && !isHardInvalid && (
-                        <span className="written-fb-pending-pill">
-                          {t("written.fallback.chain.pillPending", "待配")}
-                        </span>
-                      )}
                     </div>
                     {isSelfConflict ? (
                       <span className="written-fb-chain-tag is-error">
@@ -179,10 +273,10 @@ export function MemberFallbackChainField({
                         title={hintModel ? `${id} · ${hintModel}` : id}
                       >
                         {hintModel
-                          ? t("written.fallback.chain.tagPendingModel", "暂不可用 · 目标模型 {model}（配齐后自动生效）", {
+                          ? t("written.fallback.chain.tagPendingModel", "暂不可用 · 目标模型 {model}", {
                               model: hintModel,
                             })
-                          : t("written.fallback.chain.tagPending", "暂不可用 · 待配（{id}，配齐后自动生效）", {
+                          : t("written.fallback.chain.tagPending", "暂不可用 · 待配（{id}）", {
                               id,
                             })}
                       </span>
@@ -192,7 +286,7 @@ export function MemberFallbackChainField({
                       </span>
                     ) : null}
                   </div>
-                  <div className="written-fb-chain-ops">
+                  <div className="written-fb-chain-ops written-fb-tier-ops">
                     {onViewIdentity && !isPending && info?.ref?.identity && (
                       <button
                         type="button"
@@ -210,20 +304,20 @@ export function MemberFallbackChainField({
                       className="written-fb-op-btn"
                       disabled={disabled || idx === 0}
                       aria-label={t("written.fallback.chain.moveUp", "上移 {name}", { name: info?.name || id })}
-                      title={t("written.fallback.chain.moveUpShort", "上移")}
+                      title={t("written.fallback.chain.movePrev", "前移")}
                       onClick={() => onChange(moveFallbackIdentity(fallbackIdentities, idx, -1))}
                     >
-                      ↑
+                      ←
                     </button>
                     <button
                       type="button"
                       className="written-fb-op-btn"
                       disabled={disabled || idx === fallbackIdentities.length - 1}
                       aria-label={t("written.fallback.chain.moveDown", "下移 {name}", { name: info?.name || id })}
-                      title={t("written.fallback.chain.moveDownShort", "下移")}
+                      title={t("written.fallback.chain.moveNext", "后移")}
                       onClick={() => onChange(moveFallbackIdentity(fallbackIdentities, idx, 1))}
                     >
-                      ↓
+                      →
                     </button>
                     <button
                       type="button"
@@ -236,36 +330,40 @@ export function MemberFallbackChainField({
                       ×
                     </button>
                   </div>
-                </li>
-              );
-            })}
-          </ol>
-        )}
+                </div>
+              </li>
+            );
+          })}
 
-        <div className="written-fb-chain-picker">
-          <IdentitySelect
-            size="small"
-            options={candidateOptions}
-            value=""
-            disabled={disabled || atLimit || candidateOptions.length === 0}
-            placeholder={
-              atLimit
-                ? t("written.fallback.chain.limitReached", "已达上限（最多 8 个备选身份）")
-                : candidateOptions.length === 0
-                  ? t("written.fallback.chain.noMoreCandidates", "暂无其他可添加的命名身份")
-                  : t("written.fallback.chain.addPlaceholder", "＋ 添加备选身份…")
-            }
-            emptyHint={
-              interactiveOnly
-                ? t("written.fallback.chain.emptyHintSecretary", "仅支持在「命途」已配置且支持对话的命名身份")
-                : t("written.fallback.chain.emptyHint", "仅支持在「命途」已配置的命名身份")
-            }
-            onChange={(pickedId) => {
-              if (!pickedId) return;
-              onChange(appendFallbackIdentity(fallbackIdentities, pickedId, primaryIdentityId));
-            }}
-          />
-        </div>
+          {/* Trailing Add Backup Card */}
+          <li className="written-fb-tier-seg written-fb-tier-seg--add">
+            <span className="written-fb-tier-arrow" aria-hidden="true">→</span>
+            <div className="written-fb-chain-picker written-fb-tier-add-card">
+              <IdentitySelect
+                size="small"
+                options={candidateOptions}
+                value=""
+                disabled={disabled || atLimit || candidateOptions.length === 0}
+                placeholder={
+                  atLimit
+                    ? t("written.fallback.chain.limitReached", "已达上限（最多 8 位替补）")
+                    : candidateOptions.length === 0
+                      ? t("written.fallback.chain.noMoreCandidates", "暂无可添加的替补身份")
+                      : t("written.fallback.chain.addBackupCard", "+ 添加替补")
+                }
+                emptyHint={
+                  interactiveOnly
+                    ? t("written.fallback.chain.emptyHintSecretary", "仅支持在「身份」已配置且支持对话的命名身份")
+                    : t("written.fallback.chain.emptyHint", "仅支持在「身份」已配置的命名身份")
+                }
+                onChange={(pickedId) => {
+                  if (!pickedId) return;
+                  onChange(appendFallbackIdentity(fallbackIdentities, pickedId, primaryIdentityId));
+                }}
+              />
+            </div>
+          </li>
+        </ol>
       </div>
     </Field>
   );

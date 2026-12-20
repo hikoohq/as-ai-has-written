@@ -121,7 +121,7 @@ import type {
   SecretaryMessage as RawSecretaryMessage,
   SecretaryPermissionDomain,
   SecretaryPermissions,
-  SecretarySessionInfo,
+  SecretarySessionInfo as RawSecretarySessionInfo,
   SecretarySummary as RawSecretarySummary,
   TeamPlanMemberSpec,
   TemplateIssue,
@@ -190,6 +190,7 @@ export function resolveSecretaryPermissions(
 export {
   PROXY_NODE_DIRECT,
   PROXY_NODE_SYSTEM,
+  hasIdentityNamePlaceholder,
   type AskUserAnswerEntry,
   type AskUserPendingItem,
   type AskUserQuestion,
@@ -262,7 +263,6 @@ export {
   type SecretaryMediaAttachment,
   type SecretaryPermissionDomain,
   type SecretaryPermissions,
-  type SecretarySessionInfo,
   type TuiHistorySupplement,
   type TuiTakeoverStatus,
   type CoreIdentityRef,
@@ -389,8 +389,18 @@ export function resolveEffectivePermissionMode(
   return fromRef(primary) ?? (target.fallbackOrigin ? fromRef(target.fallbackOrigin) : undefined);
 }
 
+export type MemberMemoryMode = "continuous" | "stateless";
+export type BusySendMode = "queue" | "steer" | "interrupt";
+
+export type SecretarySessionInfo = Omit<RawSecretarySessionInfo, "capabilities"> & {
+  capabilities: Omit<RawSecretarySessionInfo["capabilities"], "steer"> & {
+    steer?: boolean;
+  };
+};
+
 export interface GroupMember extends RawProjectGroupMember {
   permissionMode?: ExecutionPermissionMode;
+  memoryMode?: MemberMemoryMode;
   fallbackIdentities?: string[];
   fallbackIdentityHints?: Record<string, MarketIdentityHint>;
   fallbackOrigin?: MemberFallbackOrigin;
@@ -1113,6 +1123,7 @@ export interface MemberStatusItem {
   memberId: string;
   sessionId?: string;
   recordId?: string;
+  memoryMode?: MemberMemoryMode;
   status: { state: string; reason?: string };
   warnings?: { code: string; name?: string }[];
   capabilities?: {

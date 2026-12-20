@@ -648,6 +648,7 @@ export function GroupWorkspaceView({
       parts?: MessagePart[],
       quotes?: MessageQuote[],
       attachments?: import("./types.js").ChatAttachmentItem[],
+      options?: { busyMode?: import("./types.js").BusySendMode; interruptMemberId?: string },
     ) => {
       const sentKey = quoteDraftKeyRef.current;
       const sentQuotes = quotes?.length ? [...quoteQueueRef.current] : null;
@@ -663,7 +664,7 @@ export function GroupWorkspaceView({
         setReplyTarget(null);
       }
       try {
-        await sendChat(text, mentions, replyTo, parts, quotes, attachments);
+        await sendChat(text, mentions, replyTo, parts, quotes, attachments, options);
       } catch (err) {
         if (sentQuotes && readQuoteDraft(sentKey).length === 0) {
           saveQuoteDraft(sentKey, sentQuotes);
@@ -1322,6 +1323,7 @@ export function GroupWorkspaceView({
             <Composer
               workspaceId={workspaceId}
               members={data.group.members}
+              statuses={data.statuses}
               leadMemberId={data.group.leadMemberId}
               lifecycle={groupLifecycle(data.group)}
               steps={data.progress?.steps ?? []}

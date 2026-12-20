@@ -205,6 +205,7 @@ export function SecretaryCreatePane({
   pageDraftRef.current = pageDraft;
 
   const [identityTouched, setIdentityTouched] = useState(false);
+  const [nameTouched, setNameTouched] = useState(false);
   const identityTouchedRef = useRef(false);
   const enabledTouchedRef = useRef(false);
   const appliedPreferredSeqRef = useRef(0);
@@ -666,7 +667,7 @@ export function SecretaryCreatePane({
                     required={enabled}
                     reserveMessageSlot
                     error={
-                      (submitAttempted || identityTouched) && enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness
+                      (submitAttempted || identityTouched || dirty) && enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness
                         ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
                         : undefined
                     }
@@ -709,11 +710,12 @@ export function SecretaryCreatePane({
                 <IdentityEffectiveSummary identity={matchedIdentity} showTools />
 
                 <Field
+                  fieldId="sec-create-name"
                   label={t("written.sec.field.name", "秘书名称")}
                   htmlFor="sec-create-name"
                   reserveMessageSlot
                   error={
-                    submitAttempted && !(name.trim() || matchedIdentity?.name.trim())
+                    (submitAttempted || nameTouched || dirty) && !(name.trim() || matchedIdentity?.name.trim())
                       ? t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。")
                       : undefined
                   }
@@ -722,9 +724,10 @@ export function SecretaryCreatePane({
                     ref={nameInputRef}
                     id="sec-create-name"
                     className="sp-input"
-                    aria-invalid={submitAttempted && !(name.trim() || matchedIdentity?.name.trim()) ? "true" : undefined}
+                    aria-invalid={(submitAttempted || nameTouched || dirty) && !(name.trim() || matchedIdentity?.name.trim()) ? "true" : undefined}
                     value={name}
                     placeholder={matchedIdentity?.name || t("written.sec.field.namePh", "例如：主研发秘书")}
+                    onBlur={() => setNameTouched(true)}
                     onChange={(e) => patchDraft({ name: e.target.value })}
                   />
                   <div className="written-inherit-status">

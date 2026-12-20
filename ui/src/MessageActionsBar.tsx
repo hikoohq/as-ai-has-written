@@ -72,7 +72,7 @@ export const MessageActionsBar = memo(function MessageActionsBar({
   const copiedLabel = t("written.msgAction.copied", "已复制");
 
   return (
-    <>
+    <span className="written-msg-actions-group" data-msg-actions-bar="true">
       {canReply && onReply && (
         <PaperTooltip label={t("written.msgAction.reply", "回复整条")}>
           <button
@@ -157,6 +157,6 @@ export const MessageActionsBar = memo(function MessageActionsBar({
           />
         </>
       )}
-    </>
+    </span>
   );
 });

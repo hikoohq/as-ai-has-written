@@ -774,7 +774,13 @@ export function RelayWorkspaceView({
 
     if (isHandoffCommand) setHandoffPending(true);
     try {
-      const res = await bridge.invoke<{ accepted?: boolean; queued?: boolean; commandResult?: PrivateCommandResult }>("relay.send", {
+      const res = await bridge.invoke<{
+        accepted?: boolean;
+        queued?: boolean;
+        meta?: RelayThreadDetailResponse["meta"];
+        userEvent?: RelayEvent;
+        commandResult?: PrivateCommandResult;
+      }>("relay.send", {
         workspaceId: sentWsId,
         threadId: sentThreadId,
         ...(text ? { text } : {}),
@@ -784,6 +790,25 @@ export function RelayWorkspaceView({
         identityRef,
       });
       if (detached) attachments.commitSubmit(detached);
+      if (
+        (res?.userEvent || res?.meta) &&
+        mountedRef.current &&
+        relayScopeRef.current.workspaceId === sentWsId &&
+        relayScopeRef.current.threadId === sentThreadId
+      ) {
+        setDetail((prev) => {
+          if (!prev) return prev;
+          const nextEvents =
+            res.userEvent && !prev.events.some((ev) => ev.seq === res.userEvent!.seq)
+              ? [...prev.events, res.userEvent].sort((a, b) => a.seq - b.seq)
+              : prev.events;
+          return {
+            ...prev,
+            ...(res.meta ? { meta: res.meta } : {}),
+            events: nextEvents,
+          };
+        });
+      }
       if (res?.commandResult) {
         const cr = res.commandResult;
         setDismissedReceiptId(null);
@@ -1230,7 +1255,7 @@ export function RelayWorkspaceView({
       : "";
   const effectiveLiveTurn: SessionLiveTurn | null =
     liveTurn ??
-    (isRunning && !summarizingFrom
+    (isRunning && !summarizingFrom && !sending
       ? { messageId: meta.activeTurnId ?? "pending", role: "assistant", parts: [], status: "running" }
       : null);
 
@@ -1494,15 +1519,20 @@ export function RelayWorkspaceView({
               const relayRoleRank = (ev: RelayEvent) =>
                 ev.type === "assistant" ? 2 : ev.type === "handoff" ? 1 : 0;
               const orderedEvents = sortSequencedChatByAnchor(events, relayRoleRank);
-              const liveInsertIndex = resolveSequencedLiveTurnIndex(orderedEvents, effectiveLiveTurn, (ev) => ({
-                maxSeq: ev.seq,
-                anchorSeq:
-                  ev.type === "assistant" || ev.type === "handoff"
-                    ? (ev as { anchorSeq?: number }).anchorSeq
-                    : undefined,
-                ids: ev.type === "user" && ev.messageId ? [ev.messageId] : undefined,
-              }));
-              const liveHost = effectiveLiveTurn ? (
+              const liveInsertIndex = resolveSequencedLiveTurnIndex(
+                orderedEvents,
+                effectiveLiveTurn,
+                (ev) => ({
+                  maxSeq: ev.seq,
+                  anchorSeq:
+                    ev.type === "assistant" || ev.type === "handoff"
+                      ? (ev as { anchorSeq?: number }).anchorSeq
+                      : undefined,
+                  ids: ev.type === "user" && ev.messageId ? [ev.messageId] : undefined,
+                }),
+                { submitting: sending },
+              );
+              const liveHost = effectiveLiveTurn && liveInsertIndex >= 0 ? (
                 <div
                   key="live-turn"
                   className="written-sec-stream-host"

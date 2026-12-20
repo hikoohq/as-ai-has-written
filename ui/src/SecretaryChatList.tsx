@@ -45,6 +45,7 @@ import { TuiHistoryCard } from "./TuiHistoryCard.js";
 import {
   formatDay,
   formatTime,
+  type BusySendMode,
   type ChatAttachmentItem,
   type MessageQuote,
   type PrivateCommandMode,
@@ -68,12 +69,16 @@ export interface SecretaryChatListProps {
   identities?: readonly StandardIdentityItem[];
   primarySeatAvatar?: PrimarySeatAvatarHint;
   messages: SecretaryMessage[];
+  /** Unfiltered persisted messages (including hidden system notices) for causal liveTurn guarding. */
+  allMessages?: readonly SecretaryMessage[];
   hideSystemNotices?: boolean;
   hiddenSystemCount?: number;
   onShowSystemNotices?: () => void;
   hasMore: boolean;
   loadingMore: boolean;
   activeBusy: boolean;
+  canSteer?: boolean;
+  canInterrupt?: boolean;
   liveTurn: SessionLiveTurn | null;
   tuiHistory?: TuiHistorySupplement;
   nativeCommands?: PrivateNativeCommandsSnapshot;
@@ -109,6 +114,7 @@ export interface SecretaryChatListProps {
     attachments?: ChatAttachmentItem[],
     commandMode?: PrivateCommandMode,
     overrideText?: string,
+    busyMode?: BusySendMode,
   ) => Promise<boolean> | boolean | void;
   onStatus: (text: string, error?: boolean) => void;
 }
@@ -757,12 +763,15 @@ export function SecretaryChatList({
   identities,
   primarySeatAvatar,
   messages,
+  allMessages,
   hideSystemNotices = true,
   hiddenSystemCount = 0,
   onShowSystemNotices,
   hasMore,
   loadingMore,
   activeBusy,
+  canSteer = false,
+  canInterrupt = false,
   liveTurn,
   tuiHistory,
   nativeCommands,
@@ -873,26 +882,39 @@ export function SecretaryChatList({
     onStatus("未找到对应原消息（可能超出历史加载范围）。");
   }, [messages.length, loadingMore, hasMore, scrollRef, onLoadOlder, onStatus]);
   const effectiveLiveTurn: SessionLiveTurn | null =
-    liveTurn ?? (activeBusy ? { messageId: "pending", role: "assistant", parts: [], status: "running" } : null);
+    liveTurn ?? (activeBusy && !sending ? { messageId: "pending", role: "assistant", parts: [], status: "running" } : null);
+
+  const causalGuardOptions = useMemo(() => {
+    const source = allMessages ?? messages;
+    return {
+      allPersistedSeqs: source.map((m) => m.seq),
+      allPersistedIds: new Set(source.map((m) => m.id)),
+      submitting: sending,
+    };
+  }, [allMessages, messages, sending]);
 
   const liveInsertIndex = useMemo(
     () =>
-      resolveSequencedLiveTurnIndex(renderItems, effectiveLiveTurn, (item) =>
-        item.type === "patrol-run"
-          ? {
-              maxSeq: item.latest.seq,
-              ids: [...item.older.map((m) => m.id), item.latest.id],
-            }
-          : {
-              maxSeq: item.msg.seq,
-              anchorSeq: item.msg.role === "secretary" ? item.msg.anchorSeq : undefined,
-              ids: [item.msg.id],
-            },
+      resolveSequencedLiveTurnIndex(
+        renderItems,
+        effectiveLiveTurn,
+        (item) =>
+          item.type === "patrol-run"
+            ? {
+                maxSeq: item.latest.seq,
+                ids: [...item.older.map((m) => m.id), item.latest.id],
+              }
+            : {
+                maxSeq: item.msg.seq,
+                anchorSeq: item.msg.role === "secretary" ? item.msg.anchorSeq : undefined,
+                ids: [item.msg.id],
+              },
+        causalGuardOptions,
       ),
-    [renderItems, effectiveLiveTurn],
+    [renderItems, effectiveLiveTurn, causalGuardOptions],
   );
 
-  const liveTurnHost = effectiveLiveTurn ? (
+  const liveTurnHost = effectiveLiveTurn && liveInsertIndex >= 0 ? (
     <div
       key="live-turn"
       className="written-sec-stream-host"
@@ -1068,6 +1090,8 @@ export function SecretaryChatList({
         identityScopeKey={identityScopeKey}
         canSend={canSend}
         busy={activeBusy}
+        canSteer={canSteer}
+        canInterrupt={canInterrupt}
         sending={sending}
         draft={draft}
         nativeCommands={nativeCommands}

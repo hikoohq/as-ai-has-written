@@ -356,6 +356,10 @@ export function stripLeadingMentionPrefix(
 function isMentionRightBoundaryOk(text: string, end: number, token: string): boolean {
   if (end >= text.length) return true;
   const next = text[end]!;
+  // Allow slash-delimited parallel mentions like `@judge-a/@judge-b` without matching package paths like `@scope/pkg`.
+  if (next === "/" && end + 1 < text.length && text[end + 1] === "@") {
+    return true;
+  }
   if (MENTION_RIGHT_DISALLOWED.test(next)) return false;
   if (next === "." && end + 1 < text.length && MENTION_DOT_FOLLOW_DISALLOWED.test(text[end + 1]!)) {
     return false;
@@ -381,8 +385,13 @@ export function findInlineMentionMatches(
     if (atIdx === -1 || atIdx >= rangeEnd) break;
 
     if (atIdx > 0 && MENTION_LEFT_DISALLOWED.test(text[atIdx - 1]!)) {
-      pos = atIdx + 1;
-      continue;
+      // Allow `@judge-b` immediately following `@judge-a/` (slash-joined parallel mentions).
+      const prevMatch = matches.at(-1);
+      const isSlashJoined = text[atIdx - 1] === "/" && prevMatch !== undefined && prevMatch.end === atIdx - 1;
+      if (!isSlashJoined) {
+        pos = atIdx + 1;
+        continue;
+      }
     }
 
     const tokenStart = atIdx + 1;
@@ -413,4 +422,120 @@ export function findInlineMentionMatches(
   }
 
   return matches;
+}
+
+const BACKTICK_MENTION_DELIM_RE = /^[\s/,，、;；]+$/;
+
+/**
+ * Checks whether an inline backtick payload consists exclusively of one or more known `@mentions`
+ * separated only by whitespace or delimiters (e.g. `` `@backend` `` or `` `@judge-a/@judge-b` ``).
+ * Code snippets like `` `git @backend` `` return `null` so code stays untouched.
+ */
+function matchPureMentionBacktickInner(
+  inner: string,
+  targets: readonly InlineMentionTarget[],
+): InlineMentionSpan[] | null {
+  const trimmed = inner.trim();
+  if (!trimmed.startsWith("@")) return null;
+  const spans = findInlineMentionMatches(trimmed, targets, 0, trimmed.length);
+  if (spans.length === 0) return null;
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start > cursor) {
+      const gap = trimmed.slice(cursor, span.start);
+      if (!BACKTICK_MENTION_DELIM_RE.test(gap)) return null;
+    }
+    cursor = span.end;
+  }
+  if (cursor < trimmed.length) return null;
+  return spans;
+}
+
+/**
+ * Transforms inline code spans that ONLY wrap known `@member` / `@a/@b` mentions in Markdown
+ * (outside fenced code blocks) into plain `@member` tokens so `MarkdownContent`'s `appendText`
+ * renders them as unified Chinese display-name mention badges. Real code spans remain intact.
+ */
+export function normalizeBacktickMentionsInMarkdown(
+  markdown: string,
+  targets: readonly InlineMentionTarget[],
+): string {
+  if (!markdown || targets.length === 0 || !markdown.includes("`") || !markdown.includes("@")) {
+    return markdown;
+  }
+  const lines = markdown.split("\n");
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  let changed = false;
+
+  const outLines = lines.map((line) => {
+    const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const ch = marker[0] as "`" | "~";
+      if (!fenceChar) {
+        fenceChar = ch;
+        fenceLen = marker.length;
+      } else if (fenceChar === ch && marker.length >= fenceLen && /^[ \t]*$/.test(line.slice(fenceMatch[0].length))) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      return line;
+    }
+    if (fenceChar || !line.includes("`") || !line.includes("@")) return line;
+
+    // Replace single-backtick inline spans whose content is purely known `@mention` token(s).
+    let out = "";
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] !== "`") {
+        out += line[i];
+        i += 1;
+        continue;
+      }
+      let tickEnd = i;
+      while (tickEnd < line.length && line[tickEnd] === "`") tickEnd += 1;
+      const tickCount = tickEnd - i;
+      const closeIdx = line.indexOf("`".repeat(tickCount), tickEnd);
+      if (closeIdx === -1) {
+        out += line.slice(i);
+        break;
+      }
+      const inner = line.slice(tickEnd, closeIdx);
+      if (tickCount === 1 && matchPureMentionBacktickInner(inner, targets)) {
+        out += inner.trim();
+        changed = true;
+      } else {
+        out += line.slice(i, closeIdx + tickCount);
+      }
+      i = closeIdx + tickCount;
+    }
+    return out;
+  });
+
+  return changed ? outLines.join("\n") : markdown;
+}
+
+/**
+ * Single unified mention display translator for plain-text contexts (reply previews, quote previews,
+ * approval summaries, search snippets). Translates plain `@id`, slash-joined `@a/@b`, and
+ * mention-only backticks `` `@id` `` into `@DisplayName` while leaving code/paths/emails intact.
+ */
+export function formatMentionsToDisplayNames(
+  text: string,
+  targets: readonly InlineMentionTarget[],
+): string {
+  if (!text || targets.length === 0 || !text.includes("@")) return text;
+  const unwrapped = normalizeBacktickMentionsInMarkdown(text, targets);
+  const matches = findInlineMentionMatches(unwrapped, targets, 0, unwrapped.length);
+  if (matches.length === 0) return unwrapped;
+  let out = "";
+  let cursor = 0;
+  for (const span of matches) {
+    if (span.start > cursor) out += unwrapped.slice(cursor, span.start);
+    out += `@${span.label}`;
+    cursor = span.end;
+  }
+  if (cursor < unwrapped.length) out += unwrapped.slice(cursor);
+  return out;
 }

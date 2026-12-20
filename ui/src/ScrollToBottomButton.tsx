@@ -23,6 +23,7 @@ export function ScrollToBottomButton({
     <div
       className={`cs-fab-wrap${visible ? " is-visible" : ""}${className ? ` ${className}` : ""}`}
       data-visible={visible ? "true" : "false"}
+      hidden={!visible}
       aria-hidden={!visible}
       inert={!visible}
     >

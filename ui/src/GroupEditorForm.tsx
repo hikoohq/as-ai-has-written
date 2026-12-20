@@ -367,6 +367,10 @@ export function GroupEditorForm({
   const [unarchivedWorkspaceIds, setUnarchivedWorkspaceIds] = useState<string[]>([]);
   const [prefillCreateRoot, setPrefillCreateRoot] = useState("");
   const [openCreateSeq, setOpenCreateSeq] = useState(0);
+  const [initialTaskTitle, setInitialTaskTitle] = useState("");
+  const [initialTaskNote, setInitialTaskNote] = useState("");
+  const [createStartMode, setCreateStartMode] = useState<"none" | "lead" | "all">("none");
+  const [createStartModeTouched, setCreateStartModeTouched] = useState(false);
 
   const lifecycleOptions = useMemo(
     () => [
@@ -1195,6 +1199,11 @@ export function GroupEditorForm({
         role: m.role.trim(),
         ...decoded,
         ...(m.permissionMode !== undefined ? { permissionMode: m.permissionMode } : {}),
+        ...(m.memoryMode === "stateless"
+          ? { memoryMode: "stateless" as const }
+          : !isCreate
+            ? { memoryMode: "continuous" as const }
+            : {}),
         ...(m.identityHint ? { identityHint: { ...m.identityHint } } : {}),
         ...(m.recommendedHarness ? { recommendedHarness: m.recommendedHarness } : {}),
         ...(fbCheck.ids.length > 0 ? { fallbackIdentities: fbCheck.ids } : !isCreate ? { fallbackIdentities: [] } : {}),
@@ -1594,10 +1603,31 @@ export function GroupEditorForm({
         );
         return;
       }
-      const params: Record<string, unknown> = { workspaceId: resolvedWorkspaceId, group: built };
+      const trimmedInitialTaskTitle = initialTaskTitle.trim();
+      const trimmedInitialTaskNote = initialTaskNote.trim();
+      const effectiveStartMode =
+        trimmedInitialTaskTitle && !createStartModeTouched ? "lead" : createStartMode;
+      const params: Record<string, unknown> = {
+        workspaceId: resolvedWorkspaceId,
+        group: built,
+        ...(trimmedInitialTaskTitle
+          ? {
+              initialTask: {
+                title: trimmedInitialTaskTitle,
+                owner: resolvedLead,
+                ...(trimmedInitialTaskNote ? { note: trimmedInitialTaskNote } : {}),
+              },
+            }
+          : {}),
+        ...(effectiveStartMode !== "none" ? { startMode: effectiveStartMode } : {}),
+      };
       await onSubmitCreate(params);
       recordRecentWorkspace(resolvedWorkspaceId);
       if (reqId !== genRef.current) return;
+      setInitialTaskTitle("");
+      setInitialTaskNote("");
+      setCreateStartMode("none");
+      setCreateStartModeTouched(false);
       onDirtyChange?.(false);
       if (closeOnCreate) onCancel?.();
     } catch (err) {
@@ -2349,6 +2379,70 @@ export function GroupEditorForm({
 
         {basicSection}
         <div data-field-id="grp-members-card">{membersSection}</div>
+        <ConfigSectionCard
+          title={t("written.groups.initialTask.cardTitle", "首个任务与自动启动（选填）")}
+          subtitle={t(
+            "written.groups.initialTask.cardSub",
+            "填写首个交办任务后，建组即自动入队并默认唤醒负责人接单开工。",
+          )}
+        >
+          <div className="sp-form-row">
+            <Field
+              label={t("written.groups.initialTask.titleLabel", "首个任务标题")}
+              htmlFor="grp-create-initial-task"
+            >
+              <input
+                id="grp-create-initial-task"
+                className="sp-input"
+                maxLength={160}
+                value={initialTaskTitle}
+                placeholder={t("written.groups.initialTask.titlePh", "留空则建组后手动发消息开工")}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setInitialTaskTitle(nextVal);
+                  if (!createStartModeTouched) {
+                    setCreateStartMode(nextVal.trim() ? "lead" : "none");
+                  }
+                }}
+              />
+            </Field>
+            <Field
+              label={t("written.groups.initialTask.startModeLabel", "建组后启动")}
+              htmlFor="grp-create-start-mode"
+            >
+              <Select
+                id="grp-create-start-mode"
+                value={createStartMode}
+                options={[
+                  { value: "none", label: t("written.groups.startMode.none", "暂不自动启动") },
+                  { value: "lead", label: t("written.groups.startMode.lead", "自动启动负责人") },
+                  { value: "all", label: t("written.groups.startMode.all", "启动全部已启用成员") },
+                ]}
+                onChange={(val) => {
+                  if (val === "none" || val === "lead" || val === "all") {
+                    setCreateStartModeTouched(true);
+                    setCreateStartMode(val);
+                  }
+                }}
+              />
+            </Field>
+          </div>
+          {initialTaskTitle.trim() && (
+            <Field
+              label={t("written.groups.initialTask.noteLabel", "任务补充说明（选填）")}
+              htmlFor="grp-create-initial-task-note"
+            >
+              <input
+                id="grp-create-initial-task-note"
+                className="sp-input"
+                maxLength={240}
+                value={initialTaskNote}
+                placeholder={t("written.groups.initialTask.notePh", "可补充目标分支、验收标准或参考路径…")}
+                onChange={(e) => setInitialTaskNote(e.target.value)}
+              />
+            </Field>
+          )}
+        </ConfigSectionCard>
         <AdvancedConfigDisclosure
           open={advancedOpen}
           onToggle={setAdvancedOpen}

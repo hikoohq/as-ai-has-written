@@ -7,15 +7,17 @@ import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_STEER_REASONS, ti
 import { readSessionIndex, workspacePaths, writeResource, writeSessionIndex, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { groupImageScope, uploadImage } from './attachments.js';
+import type { Chat } from './chat.js';
+import type { readMemberContextView } from './context.js';
 import { PLUGIN_ID } from './contract.js';
 import { LiveTurnTracker, type UnreportedTurnNotice } from './live-turns.js';
 import { Members } from './members.js';
 import { writeProgressPatch } from './progress.js';
-import { deliveries, pair, route, type Message } from './rules.js';
+import { deliveries, pair, route, teamPrompt, type Message } from './rules.js';
 import { DEFAULT_HANDOFF_TIMEOUT_MS, SessionAutoRotator } from './session-rotation.js';
 import { patrolSettings } from './store.js';
 import { Secretary } from './secretary.js';
-import { capabilityStub, deferred, fixtureContext, fixturePlugin, groupCaller, groupFixture, group, pngUpload, secretaryFixture, stamp, until } from '../testing/groups.js';
+import { capabilityStub, deferred, fixtureContext, fixturePlugin, groupCaller, groupFixture, group, pngUpload, secretaryFixture, secretaryGroup, stamp, until } from '../testing/groups.js';
 
 function emitQuota(f: Awaited<ReturnType<typeof groupFixture>>, scope: QuotaScopeKind, scopeId: string, state: QuotaState, resetsAt?: string,
   source: QuotaSource = 'harness-event', usedPercent?: number, windowKey = '5h') {
@@ -34,6 +36,149 @@ function quotaAlertContext(t: TestContext) {
   });
   return { context, warning };
 }
+
+test('stateless members debounce reclaim after group and direct turns and reopen without history', { timeout: 5000 }, async t => {
+  const f = await secretaryFixture(t), workspaceId = 'main', memberId = 'reviewer', seat = { workspaceId, memberId };
+  const reviewer = { ...secretaryGroup.members[0], id: memberId, memoryMode: 'stateless' as const };
+  const group = { ...secretaryGroup, members: [...secretaryGroup.members, reviewer] };
+  await f.rpc('groups.update', { workspaceId, group });
+  const prior = 'previous-review';
+  await writeSessionIndex(f.root, memberId, { specVersion: '1', current: prior, records: [{
+    id: prior, identity: 'worker', harnessId: 'test-cli', targetId: 'test-cli', harnessDir: f.root, nativeSessionId: prior, createdAt: stamp,
+    'x-vortex': { ownerPluginId: PLUGIN_ID, extra: { systemPrompt: 'Standard prompt\n\n' + teamPrompt(group, memberId) } },
+  }] });
+  const scheduled = [deferred(), deferred(), deferred()], starts = scheduled.map(() => deferred<Document>());
+  const completions = scheduled.map(() => deferred<{ accepted: true; complete: true }>());
+  const stops = [deferred(), deferred()];
+  let turn = 0, idle = 0, stop = 0, members: Members | undefined;
+  const schedule = Members.prototype.scheduleIdleReclaim, call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'scheduleIdleReclaim', async function (this: Members, ...args: Parameters<typeof schedule>) {
+    members = this;
+    await schedule.apply(this, args);
+    scheduled[idle++].resolve();
+  });
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.send') {
+      const index = turn++;
+      starts[index].resolve(params);
+      return completions[index].promise;
+    }
+    const result = await call.call(this, method, params);
+    if (method === 'harness.closeSession') stops[stop++]?.resolve();
+    return result;
+  });
+  const send = (text: string) => f.rpc('chat.send', { workspaceId, mentions: [memberId], text });
+  const finish = (index: number) => completions[index].resolve({ accepted: true, complete: true });
+  const status = async () => (await f.rpc<Awaited<ReturnType<Members['status']>>>('members.status', { workspaceId }))
+    .find(row => row.memberId === memberId)!;
+  t.after(() => completions.forEach((_, index) => finish(index)));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  await send('Review once');
+  const first = await starts[0].promise;
+  finish(0);
+  await scheduled[0].promise;
+  assert.equal((await status()).memoryMode, 'stateless');
+  const roster = await f.tool<{ members: { id: string; memoryMode: string }[] }>('lead', 'list_members', {}, groupCaller(workspaceId));
+  assert.equal(roster.members.find(member => member.id === memberId)?.memoryMode, 'stateless');
+  t.mock.timers.tick(1000);
+  await send('Add one detail');
+  assert.equal((await starts[1].promise).sessionId, first.sessionId);
+  finish(1);
+  await scheduled[1].promise;
+  t.mock.timers.tick(1000);
+  assert.equal((await status()).status.state, 'idle');
+  assert.equal(stop, 0);
+  t.mock.timers.tick(1000);
+  await stops[0].promise;
+  await members!.store.queue.run(workspaceId, async () => {});
+  assert.deepEqual((await status()).status, { state: 'stopped' });
+
+  const direct = f.rpc('members.directSend', { ...seat, text: 'Review privately' });
+  assert.notEqual((await starts[2].promise).sessionId, first.sessionId);
+  finish(2);
+  await direct;
+  await scheduled[2].promise;
+  t.mock.timers.tick(2000);
+  await stops[1].promise;
+  await members!.store.queue.run(workspaceId, async () => {});
+  assert.deepEqual((await status()).status, { state: 'stopped' });
+  assert.equal(f.called('sessions.resume').length, 0);
+  const opened = f.called('sessions.openMember');
+  assert.equal(opened.length, 2);
+  for (const params of opened) {
+    assert.ok(!params.nativeSessionId && !params.predecessorRecordId && !params.handoff);
+    assert.doesNotMatch(String((params.extra as Document).systemPrompt), /previous-review|Review once|近期群聊/);
+  }
+  await f.tool('lead', 'configure_member', { memberId, memoryMode: 'continuous' }, groupCaller(workspaceId));
+  assert.equal((await status()).memoryMode, 'continuous');
+});
+
+test('group queue keeps busy messages out of steer and interrupts only after writing the next delivery', { timeout: 5000 }, async t => {
+  const f = await secretaryFixture(t), workspaceId = 'main', memberId = 'lead', seat = { workspaceId, memberId };
+  const { id: sessionId } = await f.rpc<{ id: string }>('members.start', seat);
+  const started = deferred<Document>(), finished = deferred<Document>(), next = deferred<Document>(), steered = deferred<Document>();
+  const drained = deferred<Document>();
+  const sent: string[] = [], call = Members.prototype.call;
+  const page = () => f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId });
+  let supportsInterrupt = false, interruptCount = 0, eventsAtInterrupt: GroupEvent[] = [];
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: true, interrupt: supportsInterrupt } }];
+    if (method === 'harness.steer') {
+      steered.resolve(params);
+      return { accepted: true, mode: 'native' };
+    }
+    if (method === 'harness.interrupt') {
+      interruptCount++;
+      eventsAtInterrupt = (await page()).events;
+      throw unavailable('Interrupt temporarily unavailable');
+    }
+    if (method !== 'harness.send') return call.call(this, method, params);
+    sent.push(String(params.text));
+    if (sent.length === 1) {
+      started.resolve(params);
+      return finished.promise;
+    }
+    if (sent.length === 2) next.resolve(params);
+    else drained.resolve(params);
+    return { accepted: true, complete: true };
+  });
+  t.after(() => finished.resolve({ accepted: true, complete: true }));
+  const send = (text: string, options: Document = {}) =>
+    f.rpc<Awaited<ReturnType<Chat['send']>>>('chat.send', { workspaceId, text, ...options });
+  const first = await send('First group turn');
+  const { messageId } = await started.promise;
+  f.live.get(sessionId)!.status = { state: 'running', nativeSessionId: 'thread' };
+  f.emit(sessionId, { type: 'turn-started', messageId });
+  const context = await f.rpc<Awaited<ReturnType<typeof readMemberContextView>>>('members.context', seat);
+  assert.deepEqual([context.liveTurn?.messageId, context.liveTurn?.anchorMessageId, context.liveTurn?.anchorSeq],
+    [messageId, first.message.id, first.message.seq]);
+
+  const queued = await send('Wait until idle', { busyMode: 'queue' });
+  const legacy = await send('Steer now', { busyMode: 'steer' });
+  assert.match(String((await steered.promise).text), /Steer now/);
+  assert.doesNotMatch(String((await steered.promise).text), /Wait until idle/);
+  const disk = (await page()).events;
+  assert.deepEqual(disk.find(event => event.id === queued.messageId), queued.message);
+  assert.equal(queued.deliveries[0].reason, 'USER_QUEUED');
+  assert.equal(legacy.deliveries[0].reason, undefined);
+  const interrupt = { busyMode: 'interrupt', interruptMemberId: memberId };
+  await assert.rejects(send('Unsupported interrupt', interrupt), { code: 'NOT_SUPPORTED' });
+  supportsInterrupt = true;
+  const receipt = await send('Start next', interrupt);
+  assert.equal(interruptCount, 1);
+  assert.deepEqual(eventsAtInterrupt.find(event => event.id === receipt.messageId), receipt.message);
+  assert.equal(deliveries(eventsAtInterrupt).get(pair(receipt.messageId, memberId))?.reason, 'USER_INTERRUPT_QUEUED');
+  assert.equal(receipt.interruptedMemberIds, undefined);
+  assert.equal(receipt.deliveries[0].status, 'queued');
+  f.live.get(sessionId)!.status = { state: 'idle', nativeSessionId: 'thread' };
+  finished.resolve({ accepted: true, complete: true });
+  const following = await next.promise;
+  assert.match(String(following.text), /Start next/);
+  assert.doesNotMatch(String(following.text), /Wait until idle|Unsupported interrupt/);
+  assert.match(String((await drained.promise).text), /Wait until idle/);
+  assert.equal(sent.length, 3);
+});
 
 test('ordinary group turns return unreported cards via chat.list without persisting or delivering them', async t => {
   const f = await secretaryFixture(t), workspaceId = 'main', memberId = 'lead';
@@ -249,7 +394,8 @@ test('unreported turn history is bounded per workspace and captures only the las
   const tracker = new LiveTurnTracker(), sessionId = 'live';
   for (let turn = 0; turn < 21; turn++) {
     const messageId = `turn-${turn}`;
-    tracker.groupTurn(sessionId, { workspaceId: 'first', memberId: 'worker', recordId: 'worker-record', messageId });
+    tracker.groupTurn(sessionId, { workspaceId: 'first', memberId: 'worker', recordId: 'worker-record', messageId,
+      anchor: { messageId: `user-${turn}`, seq: turn + 1 } });
     const result: HarnessTurnResult = { messageId, nativeSessionId: 'native', accepted: true, complete: true, text: 'summary', messages: [{
       id: 'assistant', role: 'assistant', parts: [{ type: 'text', text: 'credential=omitted\n\n' + '长'.repeat(3000) }, { type: 'reasoning', text: 'hidden' }],
     }] };
@@ -500,10 +646,11 @@ test('a window limits delivery and quota alerts to its model bucket, and recover
   const checkedAt = new Date().toISOString();
   const claudeReset = new Date(Date.now() + 3_600_000).toISOString(), geminiReset = new Date(Date.now() + 7_200_000).toISOString();
   const change = (cl: number, ge: number) => f.emit(CORE_QUOTA_CHANGED_EVENT, {
-    scope: 'harness', scopeId: harnessId, snapshot: { scope: 'harness', scopeId: harnessId, checkedAt, source: 'adapter-query', state: 'exhausted',
+    scope: 'harness', scopeId: harnessId, snapshot: { scope: 'harness', scopeId: harnessId, checkedAt, source: 'adapter-query',
+      state: cl === 100 || ge === 100 ? 'exhausted' : 'ok',
       resetsAt: cl === 100 ? claudeReset : geminiReset, windows: [
-        { key: '3p-5h', bucket: '3p', label: 'GPT 5h', usedPercent: cl, resetsAt: claudeReset },
-        { key: 'gemini-5h', bucket: 'gemini', usedPercent: ge, resetsAt: geminiReset },
+        { key: '3p-5h', bucket: '3p', label: 'GPT 5h', usedPercent: cl, remaining: 100 - cl, limit: 100, unit: 'requests', resetsAt: claudeReset },
+        { key: 'gemini-5h', bucket: 'gemini', usedPercent: ge, remaining: 100 - ge, limit: 100, unit: 'requests', resetsAt: geminiReset },
       ] },
   });
   change(100, 20);
@@ -518,6 +665,11 @@ test('a window limits delivery and quota alerts to its model bucket, and recover
   change(25, 100);
   await f.deliveredPrompt(messageId, 'lead');
   await Promise.all(warning.mock.calls.map(call => call.result));
+  change(25, 20);
+  const [lead, worker] = await rpc<Awaited<ReturnType<Members['status']>>>('members.status', { workspaceId: f.workspaceId });
+  assert.deepEqual([lead, worker].map(({ quota }) => [quota?.state, ...quota?.windows?.map(
+    ({ usedPercent, remaining, limit, unit, resetsAt }) => [usedPercent, remaining, limit, unit, resetsAt]) ?? []]),
+    [['ok', [25, 75, 100, 'requests', claudeReset]], ['ok', [20, 80, 100, 'requests', geminiReset]]]);
 });
 
 test('an exhausted quota warning suppresses a delayed low warning in the same window', { timeout: 5000 }, async t => {

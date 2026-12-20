@@ -22,9 +22,10 @@ import { scopedExhausted } from './quota.js';
 import { createWorkspaceWorktree, listWorkspaceWorktrees } from './worktree-fallback.js';
 import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
   mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
+  USER_INTERRUPT_QUEUED, USER_QUEUED,
   type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
 
-type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities' | 'permissionMode'>>;
+type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities' | 'permissionMode' | 'memoryMode'>>;
 type AutoStart = { workspaceId: string; memberId: string; messageId: string; retryErrors: boolean;
   checking?: boolean; deferred?: boolean; retryRequested?: boolean };
 export type AfterGroupReceipt = (cleanup: () => Promise<void>) => void;
@@ -144,7 +145,7 @@ export class Chat {
   async send(input: unknown) {
     const p = parseWithSchema(chatSendSchema, input, 'chat.send');
     const { workspaceId } = p;
-    const { message, starts, target } = await this.store.queue.run(workspaceId, async () => {
+    const { message, deliveries, interrupts, starts, target } = await this.store.queue.run(workspaceId, async () => {
       const snapshot = await this.store.snapshot(workspaceId), eventId = randomUUID();
       const target = p.quotes ? undefined : this.replyTarget(p.replyTo, snapshot);
       const { content, preamble, parts, partTargets, ...flags } = composeMessage(p, snapshot.group.members);
@@ -162,16 +163,25 @@ export class Chat {
         rootUserMessageId: eventId,
       };
       const intents = route(snapshot.events, snapshot.group, draft).deliveries;
-      return {
-        message: await this.appendMessage(snapshot, draft, undefined, intents),
-        starts: this.queueAutoStarts(snapshot, draft, intents, true),
-        target,
+      const save = async (interruptTargets: { memberId: string; sessionId: string }[] = []) => {
+        if (p.busyMode === 'queue' || p.busyMode === 'interrupt') {
+          const priority = new Set(interruptTargets.map(row => row.memberId));
+          for (const intent of intents) intent.reason = priority.has(intent.to) ? USER_INTERRUPT_QUEUED : USER_QUEUED;
+        }
+        const saved = await this.appendMessage(snapshot, draft, undefined, intents);
+        return { ...saved, target, starts: this.queueAutoStarts(snapshot, saved.message, intents, true),
+          interrupts: interruptTargets.map(({ memberId, sessionId }) => this.delivery.interruptQueuedTurn(workspaceId, memberId, sessionId)) };
       };
+      return p.busyMode === 'interrupt'
+        ? this.delivery.withInterruptTargets(snapshot, intents.map(intent => intent.to), p.interruptMemberId, save)
+        : save();
     });
     await this.finishUserActivity(workspaceId, message);
     if (target?.from === SECRETARY_ID) await this.onSecretaryReply?.(workspaceId, message, secretaryAuthor(target)?.id);
     await this.autoStartMembers(starts);
-    return { messageId: message.id, seq: message.seq };
+    const interruptedMemberIds = (await Promise.all(interrupts)).filter(memberId => memberId !== undefined);
+    return { messageId: message.id, seq: message.seq, message, deliveries,
+      ...(interruptedMemberIds.length && { interruptedMemberIds }) };
   }
   cancelDeferredLeadStart(workspaceId: string, memberId: string) {
     this.automaticStarts.delete(this.delivery.members.key(workspaceId, memberId));
@@ -291,7 +301,7 @@ export class Chat {
       mentions: this.mentions(mentions, snapshot), rootUserMessageId: eventId, xSecretary: author,
     };
     const intents = route(snapshot.events, snapshot.group, draft).deliveries;
-    const message = await this.appendMessage(snapshot, draft, existing, intents);
+    const { message } = await this.appendMessage(snapshot, draft, existing, intents);
     const starts = this.queueAutoStarts(snapshot, message, intents);
     if (intents.length) {
       // Queue release is independent of the caller's approval and history writes.
@@ -317,7 +327,7 @@ export class Chat {
     if (!member) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
     if (member.disabled === true) throw failedPrecondition('Member is disabled.', { code: 'MEMBER_DISABLED', memberId });
     const session = await this.delivery.requireSteerSession(workspaceId, memberId);
-    const message = await this.store.queue.run(workspaceId, async () => {
+    const { message, delivery } = await this.store.queue.run(workspaceId, async () => {
       const snapshot = await this.store.snapshot(workspaceId);
       if (!isActiveGroup(snapshot)) throw failedPrecondition('请先恢复项目组再调整当前回合。');
       const currentMember = snapshot.group.members.find(m => m.id === memberId);
@@ -333,15 +343,15 @@ export class Chat {
         xSteerSessionId: session.id,
       }) as Delivery;
       this.delivery.enqueueSteer(workspaceId, memberId, session, { message, delivery, group: snapshot.group });
-      return message;
+      return { message, delivery };
     });
     await this.idleWatch?.notifyActivity(workspaceId, message);
     void this.onGroupMessage?.(workspaceId, message);
-    return { messageId: message.id, seq: message.seq };
+    return { messageId: message.id, seq: message.seq, message, deliveries: [delivery] };
   }
   // Caller holds the store queue while writing the message and its delivery intents.
   async appendMessage(snapshot: GroupHistory, message: Message, existing?: Message,
-    intents = route(snapshot.events, snapshot.group, message).deliveries): Promise<Message> {
+    intents = route(snapshot.events, snapshot.group, message).deliveries) {
     const author = secretaryAuthor(message);
     const saved = existing ?? await this.store.append(snapshot, {
       type: 'message', from: message.from, text: message.text, mentions: message.mentions,
@@ -361,8 +371,12 @@ export class Chat {
       ...(message.xTask ? { xTask: message.xTask } : {}),
       ...(message.xAuthorSnapshot && { xAuthorSnapshot: message.xAuthorSnapshot }),
     }, message.id) as Message;
-    for (const intent of intents) await this.store.append(snapshot, intent);
-    return saved;
+    const deliveries: Delivery[] = [];
+    for (const intent of intents) {
+      deliveries.push(await this.store.append(snapshot, intent) as Delivery);
+      if (intent.status === 'queued') this.delivery.members.cancelIdleReclaim(snapshot.workspaceId, intent.to);
+    }
+    return { message: saved, deliveries };
   }
   private memberCaller(c: RpcCallContext | undefined) {
     if (c?.callerKind !== 'member' || c.member?.ownerPluginId !== this.pluginId || c.member.scope === 'secretary')
@@ -683,6 +697,7 @@ export class Chat {
         return {
           id: m.id, name: memberDisplayName(m, resolveMemberIdentityName(m, catalog?.resources ?? [])), role: m.role,
           disabled: m.disabled === true,
+          memoryMode: m.memoryMode ?? 'continuous',
           ...(m.identity ? { identity: m.identity } : { harness: m.harness }),
           ...(m.permissionMode !== undefined && { permissionMode: m.permissionMode }),
           ...(legacyPermissionMode !== undefined && { legacyPermissionMode }),
@@ -707,8 +722,8 @@ export class Chat {
   }
 
   async addMemberInternal(workspaceId: string, input: TeamPlanMemberSpec, authorize: (group: ProjectGroup) => void) {
-    const { id: newId, name, identity, harness, role, cwd, instructions, tools, fallbackIdentities, permissionMode, worktrees = [] } = input;
-    const newMember: ProjectGroupMember = { id: newId, name, identity, harness, role, cwd, instructions, tools, fallbackIdentities, permissionMode };
+    const { id: newId, name, identity, harness, role, cwd, instructions, tools, fallbackIdentities, permissionMode, memoryMode, worktrees = [] } = input;
+    const newMember: ProjectGroupMember = { id: newId, name, identity, harness, role, cwd, instructions, tools, fallbackIdentities, permissionMode, memoryMode };
     const createdWorktrees: { repoId: string; branch: string; path: string }[] = [];
     const { group } = await this.store.updateGroup(workspaceId, current => {
       authorize(current);
@@ -904,7 +919,7 @@ export class Chat {
       rootUserMessageId: handled.rootUserMessageId, handledMessageId: handled.id,
     };
     const intents = route(snapshot.events, snapshot.group, draft).deliveries;
-    const message = await this.appendMessage(snapshot, draft, undefined, intents);
+    const { message } = await this.appendMessage(snapshot, draft, undefined, intents);
     return { message, starts: this.queueAutoStarts(snapshot, message, intents) };
   }
   async resend(p: Document) {

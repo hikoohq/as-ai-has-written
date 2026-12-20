@@ -8,7 +8,7 @@ import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
 import { groupImageScope, imageReadInput, imageUploadInput, readImage, uploadImage, type AttachmentScope } from './attachments.js';
 import { AskUserCoordinator, askUserInputs } from './ask-user.js';
-import { GROUP_TOOLS, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS,
+import { GROUP_TOOLS, initialTaskSchema, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS, startModeSchema,
   setupWorkspaceSchema, workspaceInspectTargetsSchema, type WorkspaceCleanupSummary, type WorkspaceInspectTargetsResult } from './contract.js';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
 import { createStoreQueue, GroupStore, hasGroupSecretary, id, isActiveGroup, text, type InactiveGroupSaved, type ProjectGroup } from './store.js';
@@ -89,6 +89,8 @@ const groupsCreateInput = z.object({
   workspace: z.record(z.string(), z.unknown()).optional(),
   group: z.unknown(),
   orgChart: z.unknown().optional(),
+  initialTask: initialTaskSchema.optional(),
+  startMode: startModeSchema.optional(),
 });
 const groupsUpdateInput = workspaceInput.extend({ group: z.unknown(), orgChart: orgChartChangeInput.optional() });
 const labelValues = z.array(z.string());
@@ -433,7 +435,7 @@ export const createAsAiHasWrittenPlugin = (
     resumeDeliveries();
   });
   const members: Members = new Members(store, context.host, PLUGIN_ID, liveTurns, quota, payload => kit.events.emit('direct.failed', payload), {
-    busy: key => delivery.sending.has(key) || delivery.steering.has(key),
+    busy: key => delivery.sending.has(key) || delivery.steering.has(key) || delivery.isInterrupting(key),
     rotating: (workspaceId, memberId) => delivery.isRotating(workspaceId, memberId),
     fallbackBeforeStart: (workspaceId, memberId, guards) => fallback.reconcile(workspaceId, memberId, 'start', guards),
     runtimeTurn: (workspaceId, memberId, turn) => delivery.reconcileRuntimeTurn(workspaceId, memberId, turn),
@@ -1000,7 +1002,16 @@ export const createAsAiHasWrittenPlugin = (
             : undefined
         );
         await onGroupCreated(created.workspaceId, templateOrgChart);
-        return created;
+        const { initialTask, startMode } = p;
+        if (!initialTask && startMode === undefined) return created;
+        let initialTaskId: string | undefined;
+        const owner = initialTask && (initialTask.owner ?? created.group.leadMemberId);
+        if (initialTask && owner) {
+          const { step } = await tasks.assign({ workspaceId: created.workspaceId, title: initialTask.title, note: initialTask.note,
+            owner, status: 'queued', notify: true });
+          initialTaskId = step.id;
+        }
+        return { ...created, ...(initialTaskId && { initialTaskId }), ...await tasks.startNewGroupMembers(created, startMode, owner) };
       },
     }),
     'groups.update': ownUi({ input: groupsUpdateInput, handler: p => updateGroupSettings(p) }),
@@ -1248,7 +1259,7 @@ export const createAsAiHasWrittenPlugin = (
       input: secretarySetGroupsInputSchema, handler: ({ secretaryId, ...bindings }) => secretary.setGroups(secretaryId, bindings),
     }, 'secretary-config'),
     'secretary.chat.send': ownUi({ input: secretarySendInputSchema,
-      handler: p => secretary.send(p.secretaryId, p.text ?? '', p.quotes, p.attachments, undefined, p.commandMode) }),
+      handler: p => secretary.send(p.secretaryId, p.text ?? '', p.quotes, p.attachments, undefined, p.commandMode, p.busyMode) }),
     'secretary.openDesktop': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.openDesktop(p.secretaryId) }),
     'secretary.session.start': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.start(p.secretaryId) }),
     'secretary.session.stop': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.stop(p.secretaryId) }),

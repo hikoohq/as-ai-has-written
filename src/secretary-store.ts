@@ -6,7 +6,7 @@ import { failedPrecondition, hasIdentityNamePlaceholder, isValidQuotaBucket, MAR
 import { readCatalog, readResource, resolveIdentity, validateAvatarUri, type GroupEvent, type Harness, type Identity, type Resource } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, readJsonFile, readJsonValidated, hikooIdSchema, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { chatImagesSchema } from './attachments.js';
-import { executionPermissionModeSchema, fallbackConfigSchema, fallbackIdentitiesSchema, initialTaskSchema, marketProvenanceSchema, secretaryMemorySchema, sessionRotationConfigSchema,
+import { busySendModeSchema, executionPermissionModeSchema, fallbackConfigSchema, fallbackIdentitiesSchema, initialTaskSchema, marketProvenanceSchema, secretaryMemorySchema, sessionRotationConfigSchema,
   setupGroupSchema, setupWorkspaceSchema, startModeSchema, teamPlanMemberSchema,
   type GroupFallbackConfig, type GroupSessionRotationConfig, type TeamPlanMemberSpec } from './contract.js';
 import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun, type MemberFallbackStatus } from './fallback.js';
@@ -150,7 +150,7 @@ export interface SecretarySessionInfo {
   reason?: string;
   warnings: { code: string }[];
   busy: boolean;
-  capabilities: { interrupt: boolean };
+  capabilities: { interrupt: boolean; steer: boolean };
   metrics?: HarnessSessionMetrics;
   tui?: Omit<TuiTakeoverInfo, 'key'>;
 }
@@ -354,7 +354,7 @@ function isCompletedSecretaryTurn({ role, kind }: SecretaryChatEntry) {
 }
 export type ApprovalDraft = Omit<SecretaryApproval, 'id' | 'createdAt' | 'status'>;
 export type PersistedTurn = { messageId: string; chatSeq?: number; prompt: string; sent?: boolean; escalation?: SecretaryMessage['escalation']; patrol?: true;
-  patrolWorkspaceIds?: string[]; groupReplyWorkspaceId?: string; channelSource?: SecretaryChannelSource; scheduledTask?: true;
+  patrolWorkspaceIds?: string[]; groupReplyWorkspaceId?: string; channelSource?: SecretaryChannelSource; scheduledTask?: true; priority?: true;
   attachments?: ChatImageAttachment[]; mediaAttachments?: SecretaryMediaAttachment[]; xAttachmentOnly?: true };
 
 const versionSchema = z.string().regex(/^1(?:\.\d+){0,2}$/);
@@ -533,6 +533,7 @@ export const secretarySendInputSchema = secretaryTargetInputSchema.extend({
   quotes: messageQuotesSchema.optional(),
   attachments: chatImagesSchema,
   commandMode: z.enum(['confirm', 'text']).optional(),
+  busyMode: busySendModeSchema.optional(),
 }).refine(({ text, quotes, attachments }) => Boolean(text?.trim() || hasQuoteNotes(quotes) || attachments?.length),
   'text, a quote note or an image is required.');
 
@@ -907,8 +908,9 @@ export class SecretaryItemStore {
 
   newChatAfterSeq() {
     return this.withWriteLock(async () => {
-      const first = (await this.readPendingTurns()).find(turn => !turn.sent);
-      return first?.chatSeq !== undefined ? first.chatSeq - 1 : await this.chatSequence();
+      const first = (await this.readPendingTurns()).reduce((seq, turn) =>
+        turn.sent || turn.chatSeq === undefined ? seq : Math.min(seq, turn.chatSeq), Infinity);
+      return Number.isFinite(first) ? first - 1 : await this.chatSequence();
     });
   }
 

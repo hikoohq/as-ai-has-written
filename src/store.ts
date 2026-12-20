@@ -10,7 +10,7 @@ import { isPathWithin, KeyedSerialQueue, hikooIdSchema, z, parseWithSchema, runP
 import { appendEvent, canonicalSandboxPath, checkId, createWorkspace, createWorkspaceInDefaultDir, inspectRelayCleanupGuard, normalizeUserTags, object, otherWorkspaceLocations, readCatalog, readCursors, readEvents, readGroup, readResource, readUserTagsFile, readWorkspaceFile, resolveIdentity, resolveResourceUserTags, resolveTools, resolveWorkspaceArchived, validateGroup, validateWorkspaceFile, workspacePaths, writeGroup, writeWorkspaceFile, type Catalog, type Cursors, type Document, type Group, type GroupEvent, type GroupMember, type WorkspaceEntry, type WorkspaceRepo } from '@hikoo-core/ai-scroll-spec';
 import { DEFAULT_GROUP_RULES, memberDisplayName, memberRef, memberTools, SECRETARY_ID, type DeliveryIntent, type IdleWatchNotice, type Message, type MessagePart, type SecretaryAuthor } from './rules.js';
 import { ChatEventLog, ChatEventReader, type ChatWindowInput, type InspectChatEvents } from './chat-events.js';
-import { fallbackConfigSchema, fallbackIdentitiesSchema, idleWatchConfigSchema, sessionRotationConfigSchema,
+import { fallbackConfigSchema, fallbackIdentitiesSchema, idleWatchConfigSchema, initialTaskSchema, memberMemoryModeSchema, sessionRotationConfigSchema,
   workspaceTargetFields, type GroupFallbackConfig, type GroupSessionRotationConfig } from './contract.js';
 import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun } from './fallback.js';
 import { parseFallbackIdentityHints, parseMarketIdentityHint, type MarketIdentityHint } from './market-identity-match.js';
@@ -59,6 +59,7 @@ export type EventInput = DeliveryIntent | {
 } | { type: 'ack'; from: string; messageId: string };
 export interface ProjectGroupMember extends GroupMember {
   disabled?: boolean;
+  memoryMode?: z.output<typeof memberMemoryModeSchema>;
   identityHint?: MarketIdentityHint;
   recommendedHarness?: string;
   fallbackIdentities?: string[];
@@ -239,6 +240,8 @@ export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored'
   }
   group = { ...group, members: group.members.map(member => {
     const { fallbackRun: run, fallbackOrigin: origin, ...normalized } = member;
+    const memoryMode = parseWithSchema(memberMemoryModeSchema.optional(), member.memoryMode, 'member.memoryMode');
+    if (memoryMode !== undefined) normalized.memoryMode = memoryMode;
     const old = previous === 'stored' ? undefined : previous?.members.find(row => row.id === member.id);
     const sameBinding = old && old.identity === member.identity && old.harness === member.harness;
     const readRuntime = previous === 'stored' || transitionMemberId === member.id;
@@ -650,6 +653,9 @@ export class GroupStore {
   }
   async create(p: Document, validateSecretary?: (id: string) => Promise<void>) {
     const group = groupDocument(p.group);
+    const initialTask = parseWithSchema(initialTaskSchema.optional(), p.initialTask, 'initialTask');
+    if (initialTask?.owner && !enabledMembers(group).some(member => member.id === initialTask.owner))
+      throw invalidArgument('The initial task owner must be an enabled member of the new group.');
     for (const member of group.members) {
       requireNewMemberId(member.id);
       member.permissionMode ??= 'inherit';

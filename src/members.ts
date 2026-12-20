@@ -9,7 +9,7 @@ import { legacyPermissionIdentity, parseSessionRoute, readCatalog, readResource,
   type Identity, type SessionRecord } from '@hikoo-core/ai-scroll-spec';
 import { readJsonValidated, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { GroupStore, id, isActiveGroup, requireLeadFullControl, sessionRotationSettings, type Project, type ProjectGroup, type ProjectGroupMember } from './store.js';
-import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRoot, loginTerminal, memberDisplayName, memberRef, memberTools, normalizePromptForResume, resolveMemberIdentityName, ROTATION_CONTEXT_HEADER, route, SECRETARY_ID, snapshotAvatar, teamPrompt, type Message, type SecretaryAuthor } from './rules.js';
+import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRoot, loginTerminal, memberDisplayName, memberRef, memberTools, normalizePromptForResume, resolveMemberIdentityName, ROTATION_CONTEXT_HEADER, route, SECRETARY_ID, snapshotAvatar, teamPrompt, USER_INTERRUPT_QUEUED, type Message, type SecretaryAuthor } from './rules.js';
 import { readProgress } from './progress.js';
 import { fallbackSetupRequired, memberFallbackStatus, unavailableFallbackBindings, withCaughtRuntimeError, type RuntimeTurnObservation } from './fallback.js';
 import type { FallbackStartGuards, ValidateColdStart } from './member-fallback.js';
@@ -77,6 +77,7 @@ const directFailureFallback = '成员未能接收该条直发消息。';
 const cancelledDirectMessage = '成员会话已停止或变更，排队中的消息已取消。';
 const AUTO_RECOVER_DELAYS_MS = [3_000, 10_000, 30_000] as const;
 const AUTO_RECOVER_STABLE_MS = 60_000;
+const STATELESS_IDLE_MS = 2000;
 const permanentRecoveryErrors = new Set(['FORBIDDEN', 'NOT_FOUND', 'FAILED_PRECONDITION']);
 const isNormalExitReason = (reason?: string) => reason !== undefined && /\(code=0,\s*signal=null\)/i.test(reason);
 function directReceiptIssue(receipt: HarnessTurnResult): DirectIssue | undefined {
@@ -180,6 +181,7 @@ export class Members {
   private readonly directTurns = new Map<string, DirectDispatch>();
   private readonly membersWithQueuedMessages = new Set<string>();
   private readonly directQueueWrites = new Set<Promise<void>>();
+  private readonly idleReclaims = new Map<string, { timer?: NodeJS.Timeout }>();
   private readonly intentionalCloses = new Set<string>();
   private readonly autoRecoveries = new Map<string, AutoRecovery>();
   private readonly autoRecoveryRuns = new Map<string, Promise<void>>();
@@ -196,7 +198,8 @@ export class Members {
     private readonly liveTurns?: LiveTurnTracker, private readonly quota?: GatewayQuota,
     private readonly onDirectFailure?: (failure: DirectFailure & { workspaceId: string; memberId: string }) => void,
     private readonly takeoverDelivery?: TakeoverDelivery, private readonly logger: Pick<PluginLogger, 'warn'> = console,
-    private readonly dataDir = join(store.home, 'data', pluginId)) {
+    private readonly dataDir = join(store.home, 'data', pluginId),
+    private readonly options: { statelessIdleMs?: number } = {}) {
     this.workspaceServices = new WorkspaceServices(host, logger);
     const remote = remoteTui(host);
     const target = (key: string) => this.takeoverTargets.get(key)!;
@@ -268,6 +271,55 @@ export class Members {
   hasDirectTurn(workspaceId: string, memberId: string) {
     return this.directTurns.has(this.key(workspaceId, memberId));
   }
+  cancelIdleReclaim(workspaceId: string, memberId: string) {
+    const key = this.key(workspaceId, memberId);
+    this.clearIdleReclaim(key);
+  }
+  private clearIdleReclaim(key: string) {
+    clearTimeout(this.idleReclaims.get(key)?.timer);
+    this.idleReclaims.delete(key);
+  }
+  async scheduleIdleReclaim(workspaceId: string, memberId: string, sessionId: string) {
+    if (this.disposed || !this.isCurrentSession(workspaceId, memberId, sessionId)) return;
+    const key = this.key(workspaceId, memberId);
+    this.clearIdleReclaim(key);
+    const reclaim: { timer?: NodeJS.Timeout } = {};
+    this.idleReclaims.set(key, reclaim);
+    const current = () => !this.disposed && this.idleReclaims.get(key) === reclaim && this.isCurrentSession(workspaceId, memberId, sessionId);
+    const eligible = (project: Project | undefined) => project && isActiveGroup(project) &&
+      project.group.members.some(member => member.id === memberId && !member.disabled && member.memoryMode === 'stateless');
+    const clear = () => { if (this.idleReclaims.get(key) === reclaim) this.idleReclaims.delete(key); };
+    const failed = (error: unknown) => {
+      clear();
+      this.logger.warn('Could not reclaim an idle member session.', { workspaceId, memberId, reason: problemReason(error) });
+    };
+    await this.store.workspaceGroup(workspaceId).then(project => {
+      if (!current() || !eligible(project)) return clear();
+      reclaim.timer = setTimeout(() => {
+        const ready = () => current() && !this.store.isArchiving(workspaceId) && !this.store.isDeleting(workspaceId) &&
+          !this.starting.has(key) && !this.bindingChanges.has(key) && !this.tui.isInTui(key) && !this.directTurns.has(key) &&
+          !this.takeoverDelivery?.busy(key) && !this.takeoverDelivery?.rotating?.(workspaceId, memberId);
+        void this.change(key, () => this.store.queue.run(workspaceId, async () => {
+          if (!ready()) return;
+          const latest = await this.store.workspaceGroup(workspaceId);
+          if (!latest || !eligible(latest)) return;
+          const session = await this.find(workspaceId, memberId, undefined, latest.root);
+          if (session?.id !== sessionId || session.status.state !== 'idle') return;
+          const queued = await this.store.inspectEvents(latest, log => [...log.queuedDeliveries.values()].some(row => row.to === memberId));
+          if (queued || !ready()) return;
+          const direct = await this.readDirectQueue(workspaceId, memberId);
+          if (direct?.pending.length || direct?.claimed || !ready() || this.sessions.get(key)?.status.state !== 'idle') return;
+          await this.closeSession(sessionId);
+          this.forgetSession(key);
+          this.cancelAutoRecovery(key);
+          this.problems.delete(key);
+          this.setMetrics(key, stripSessionSpeed(session.status.metrics ?? this.memberMetrics.get(key)));
+          this.reconcileGroupActivity(workspaceId);
+          this.store.changed(workspaceId);
+        })).then(clear, failed);
+      }, this.options.statelessIdleMs ?? STATELESS_IDLE_MS).unref();
+    }).catch(failed);
+  }
   captureDirectRuntimeTurn(workspaceId: string, memberId: string, turn: RuntimeTurnObservation) {
     const dispatch = this.directTurns.get(this.key(workspaceId, memberId));
     if (dispatch?.sessionId !== turn.sessionId || dispatch.messageId !== turn.messageId) return false;
@@ -338,6 +390,7 @@ export class Members {
   }
 
   private forgetSession(key: string) {
+    this.clearIdleReclaim(key);
     this.sessions.delete(key);
     this.deliveryErrors.delete(key);
     this.bumpVersion(key);
@@ -482,6 +535,7 @@ export class Members {
     const current = this.sessions.get(key);
     if (current && current.id !== sessionId) return;
     const [workspaceId, memberId] = key.split('/');
+    if (closed || event.type === 'turn-started') this.clearIdleReclaim(key);
     if (closed) {
       void this.change(key, () => this.cancelDirectQueue(workspaceId, memberId, sessionId)).catch(error => this.logDirectQueueError(error));
     } else if (event.type === 'turn-completed') {
@@ -529,6 +583,9 @@ export class Members {
     } else return;
     this.bumpVersion(key);
     this.reconcileGroupActivity(workspaceId);
+    if (event.type === 'turn-completed' || event.type === 'turn-cancelled')
+      void this.scheduleIdleReclaim(workspaceId, memberId, sessionId);
+    if (event.type === 'turn-cancelled') this.takeoverDelivery?.kick(workspaceId, memberId);
     if (recovered || (closed && !intentional)) this.store.changed(workspaceId);
   }
 
@@ -920,7 +977,7 @@ export class Members {
       }
     }
     const finish = this.beginStarting(workspaceId, memberId);
-    try { return await this.open(current.project, current.member, false, undefined, { recovery, beforeOpen: validateWake }); }
+    try { return await this.open(current.project, current.member, current.member.memoryMode === 'stateless', undefined, { recovery, beforeOpen: validateWake }); }
     finally { finish(); }
   }
 
@@ -1027,7 +1084,10 @@ export class Members {
     if (this.disposed) throw failedPrecondition('成员会话服务已关闭。');
     const key = this.key(workspaceId, memberId), file = this.directQueueFile(workspaceId, memberId);
     const write = queue && (queue.pending.length || queue.claimed)
-      ? writeJsonAtomic(file, queue, { mode: 0o600 }).then(() => { this.membersWithQueuedMessages.add(key); })
+      ? writeJsonAtomic(file, queue, { mode: 0o600 }).then(() => {
+        this.membersWithQueuedMessages.add(key);
+        this.cancelIdleReclaim(workspaceId, memberId);
+      })
       : rm(file, { force: true }).then(() => { this.membersWithQueuedMessages.delete(key); });
     this.directQueueWrites.add(write);
     try { await write; }
@@ -1089,7 +1149,7 @@ export class Members {
       const project = await this.store.workspaceGroup(workspaceId);
       const session = project && await this.find(workspaceId, memberId, undefined, project.root);
       const enabled = project?.group.members.some(member => member.id === memberId && member.disabled !== true);
-      if (session?.id !== queue.sessionId || !enabled || project?.workspaceArchived) {
+      if (!project || session?.id !== queue.sessionId || !enabled || project.workspaceArchived) {
         await this.cancelDirectQueue(workspaceId, memberId, queue.sessionId);
         return;
       }
@@ -1098,6 +1158,12 @@ export class Members {
         return;
       }
       if (session.status.state !== 'idle' || blocked()) return;
+      if (queue.pending.length && this.takeoverDelivery && isActiveGroup(project) &&
+        await this.store.inspectEvents(project, log => [...log.queuedDeliveries.values()]
+          .some(row => row.to === memberId && row.reason === USER_INTERRUPT_QUEUED))) {
+        this.takeoverDelivery.kick(workspaceId, memberId);
+        return;
+      }
       if (queue.claimed) {
         const issue = terminal?.sessionId === queue.sessionId && terminal.messageId === queue.claimed.messageId
           ? terminal.issue : { reason: deliveryUnverifiedMessage, outcome: 'unverified' as const };
@@ -1107,7 +1173,7 @@ export class Members {
       const [next, ...pending] = queue.pending;
       await this.writeDirectQueue(workspaceId, memberId, { ...queue, pending, claimed: next });
       if (next) {
-        if (blocked()) await this.writeDirectQueue(workspaceId, memberId, queue);
+        if (blocked() || this.takeoverDelivery?.busy(key)) await this.writeDirectQueue(workspaceId, memberId, queue);
         else this.dispatchDirect(workspaceId, memberId, queue.sessionId, next, true);
       }
       this.store.changed(workspaceId);
@@ -1116,6 +1182,7 @@ export class Members {
 
   private dispatchDirect(workspaceId: string, memberId: string, sessionId: string, { text, messageId }: DirectMessage, queued = false) {
     const key = this.key(workspaceId, memberId), dispatch: DirectDispatch = { sessionId, messageId };
+    this.cancelIdleReclaim(workspaceId, memberId);
     this.directTurns.set(key, dispatch);
     let acknowledged = queued;
     let caught: RuntimeTurnObservation | undefined;
@@ -1125,6 +1192,7 @@ export class Members {
     const release = () => {
       if (this.directTurns.get(key) !== dispatch) return;
       this.directTurns.delete(key);
+      void this.scheduleIdleReclaim(workspaceId, memberId, sessionId);
       this.takeoverDelivery?.onIdle?.(workspaceId, memberId);
       this.kickDirectQueue(workspaceId, memberId);
       this.takeoverDelivery?.kick(workspaceId, memberId);
@@ -1282,20 +1350,20 @@ export class Members {
     });
   }
 
-  private async open(project: Project, member: GroupMember, newSession = false, catalog?: Catalog,
+  private async open(project: Project, member: ProjectGroupMember, newSession = false, catalog?: Catalog,
     { handoff, includeRecentContext, predecessorRecordId, recovery, beforeOpen }: {
       handoff?: { previous: Pick<Opened, 'id' | 'recordId'>; prompt: string; requireCurrent(): void };
       includeRecentContext?: boolean; predecessorRecordId?: string;
       recovery?: AutoRecovery;
       beforeOpen?: ValidateColdStart;
     } = {}) {
-    const { workspaceId, group, root } = project, memberId = member.id;
+    const { workspaceId, group, root } = project, memberId = member.id, stateless = member.memoryMode === 'stateless';
     let opened: Opened | undefined;
     try {
       const existing = await this.currentRecord(root, memberId);
       const ownedExisting = existing && binding(existing)?.ownerPluginId === this.pluginId ? existing : undefined;
       catalog ??= await readCatalog(this.store.home);
-      if (!newSession && ownedExisting && this.canResumeRecord(ownedExisting, project, member, catalog)) {
+      if (!newSession && !stateless && ownedExisting && this.canResumeRecord(ownedExisting, project, member, catalog)) {
         if (beforeOpen) await beforeOpen(await this.store.project(workspaceId));
         opened = await this.resumeForStart(project, memberId, ownedExisting);
         if (opened) {
@@ -1313,7 +1381,7 @@ export class Members {
       const identityName = resolveMemberIdentityName(member, catalog.resources);
       let systemPrompt = memberPrompt(identity?.systemPrompt ?? '', group, memberId, mountedWorktrees, identityName,
         process.platform === 'darwin' && project.sandboxEnabled !== false);
-      if (includeRecentContext ?? Boolean(ownedExisting && !handoff)) {
+      if (!stateless && (includeRecentContext ?? Boolean(ownedExisting && !handoff))) {
         const [history, progress] = await Promise.all([this.store.history(project).catch(() => undefined), readProgress(root).catch(() => undefined)]);
         const context = buildRotationContext(history?.events ?? [], progress?.progress, memberId, group.leadMemberId);
         const predecessor = ownedExisting && `前任会话记录 ID：${ownedExisting.id}（如需回看更早上下文可调用 read_member_context）。`;
@@ -1321,9 +1389,9 @@ export class Members {
         if (body) systemPrompt += '\n\n' + ROTATION_CONTEXT_HEADER + '\n' + body;
       }
       const title = displayLine(memberDisplayName(member, identityName));
-      const predecessor = handoff ? undefined : predecessorRecordId ?? ownedExisting?.id;
+      const predecessor = stateless || handoff ? undefined : predecessorRecordId ?? ownedExisting?.id;
       handoff?.requireCurrent();
-      if (newSession) {
+      if (newSession || stateless) {
         const key = this.key(workspaceId, memberId);
         this.directFailures.delete(key);
         this.directTurns.delete(key);
@@ -1617,12 +1685,12 @@ export class Members {
       const record = await ownedRecord(project);
       const running = await this.find(workspaceId, memberId);
       if (automatic && (!running || (expectedSessionId !== undefined && running.id !== expectedSessionId)
-        || !sessionRotationSettings(project.group).enabled))
+        || member.memoryMode === 'stateless' || !sessionRotationSettings(project.group).enabled))
         throw failedPrecondition('Member is no longer eligible for session rotation.');
       if (running) await this.requireActiveRecord(workspaceId, memberId, running.recordId);
       this.cancelAutoRecovery(key);
       if (!automatic && isColdSession(running)) beforeColdStart?.(member);
-      const predecessorRecordId = rotate ? (automatic ? running?.recordId : record?.id) : undefined;
+      const predecessorRecordId = rotate && member.memoryMode !== 'stateless' ? (automatic ? running?.recordId : record?.id) : undefined;
       const previous = predecessorRecordId ? `\n（前任会话记录 recordId=${predecessorRecordId}，可用 read_member_context 回看）` : '';
       const handoffText = handoffNote && `[换代交接] ${handoffNote}${previous}`;
       let handoff: Message | undefined;
@@ -1635,7 +1703,7 @@ export class Members {
       }
       const catalog = await readCatalog(this.store.home);
       let opened: Opened | undefined;
-      if (!rotate && record && (!running || record.id === running.recordId) && this.canResumeRecord(record, project, member, catalog)) {
+      if (!rotate && member.memoryMode !== 'stateless' && record && (!running || record.id === running.recordId) && this.canResumeRecord(record, project, member, catalog)) {
         const session = await this.resumeForStart(project, memberId, record).catch(error => {
           this.recordError(workspaceId, memberId, error);
           throw error;
@@ -1687,6 +1755,7 @@ export class Members {
     return this.change(key, async () => {
       const { group } = await this.store.project(workspaceId);
       if (!canStop(group)) return { stopped: false };
+      this.cancelIdleReclaim(workspaceId, memberId);
       if (guarded) options.onStopping?.();
       await this.tui.onMemberStop(key);
       const opened = options.knownSessionsOnly ? this.sessions.get(key) : await this.find(workspaceId, memberId);
@@ -1788,6 +1857,8 @@ export class Members {
   }
   async dispose() {
     this.disposed = true;
+    for (const { timer } of this.idleReclaims.values()) clearTimeout(timer);
+    this.idleReclaims.clear();
     for (const key of this.autoRecoveries.keys()) this.cancelAutoRecovery(key);
     this.directTurns.clear();
     for (const key of this.cancelHandoffs.keys()) this.cancelMemberHandoff(key);
@@ -1819,7 +1890,8 @@ export class Members {
     const sessions = liveSessions ?? await this.listSessions();
     return Promise.all(members.map(async member => {
       const { session, warnings, status } = await this.liveStatus(snapshot.workspaceId, member.id, sessions, snapshot.root, versionSnapshot);
-      return { memberId: member.id, session, sessionId: session?.id, recordId: session?.recordId, warnings, status };
+      return { memberId: member.id, memoryMode: member.memoryMode ?? 'continuous',
+        session, sessionId: session?.id, recordId: session?.recordId, warnings, status };
     }));
   }
   async status(p: Document) {

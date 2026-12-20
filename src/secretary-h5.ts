@@ -174,33 +174,26 @@ export async function applySetupApproval(deps: SecretaryToolsDeps, approval: Sec
     const { workspaceId: existingId, workspace, plannedRootPath, orgChart, group, initialTask, startMode } = approval.createGroup;
     await validateSetupGroup(chat.store.home, group);
     const create = (target: typeof workspace) => chat.store.create({ workspaceId: existingId, workspace: target,
-      group: { ...group, secretaryId: item.id } });
-    const { workspaceId } = workspace && !workspace.rootPath && plannedRootPath
+      group: { ...group, secretaryId: item.id }, initialTask });
+    const created = workspace && !workspace.rootPath && plannedRootPath
       ? await create({ ...workspace, ...await approvedWorkspaceLocation(chat.store.home, plannedRootPath, workspace.storageParentDir) })
       : await create(workspace);
+    const { workspaceId } = created;
     const result: SetupResult = { workspaceId, createdGroup: true, startedMembers: [], failedStarts: [] };
     const chartSaved = await deps.onGroupCreated?.(workspaceId, orgChart);
     if (orgChart != null && !chartSaved) result.error = '组织架构落盘失败。';
-    if (initialTask) {
+    const owner = initialTask && (initialTask.owner ?? group.leadMemberId);
+    if (initialTask && owner) {
       try {
         const author = await resolveSecretaryAuthor(chat.store.home, await item.requireConfig());
         const { step } = await tasks.assign({ workspaceId, title: initialTask.title, note: initialTask.note,
-          owner: initialTask.owner ?? group.leadMemberId, status: 'queued', notify: true }, { kind: 'secretary', author });
+          owner, status: 'queued', notify: true }, { kind: 'secretary', author });
         result.initialTaskId = step.id;
       } catch (error) {
         return { ...result, error: (result.error ?? '') + '初始任务交办失败：' + messageOf(error) };
       }
     }
-    const targets = startMode === 'all' ? enabledMembers(group).map(m => m.id) : startMode === 'lead' ? [group.leadMemberId] : [];
-    for (const memberId of targets) {
-      try {
-        await startMember(deps, workspaceId, memberId);
-        result.startedMembers!.push(memberId);
-      } catch (error) {
-        result.failedStarts!.push({ memberId, error: messageOf(error) });
-      }
-    }
-    return result;
+    return { ...result, ...await tasks.startNewGroupMembers(created, startMode, owner) };
   }
   if (approval.kind !== 'team-plan' || !approval.teamPlan) throw invalidArgument('Approval setup details are missing.');
   const { workspaceId } = approval;

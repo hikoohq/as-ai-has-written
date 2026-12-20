@@ -3,16 +3,16 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   busy, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, invalidArgument, isVortexError, notSupported, timeoutError,
-  type ChannelAttachment, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessNativeCommand, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessTurnEvent, type PluginLogger,
+  type ChannelAttachment, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessNativeCommand, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessSteerResult, type HarnessTurnEvent, type PluginLogger,
   type HistorianFeatureMode, type QuotaScopeRef, type TerminalMode, type TerminalTuiExitedEvent,
 } from '@hikoo-core/ai-law-contracts';
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
 import { readCatalog, resolveEffectivePermissionMode, resolveIdentity, resolveSessionRoute, type Catalog, type Document,
   type Harness, type Identity } from '@hikoo-core/ai-scroll-spec';
-import { bindChatImages, storeSecretaryInboundMedia, storeSecretaryOutboundMedia, validateOutboundLocalFile } from './attachments.js';
+import { bindChatImages, formatAttachmentPromptBlock, resolveHarnessImages, storeSecretaryInboundMedia, storeSecretaryOutboundMedia, validateOutboundLocalFile } from './attachments.js';
 import { askUserUnavailable, askUserUnsupportedChannel, type AskUserCancelReason, type AskUserCoordinator } from './ask-user.js';
 import type { Chat } from './chat.js';
-import type { SecretaryToolInput } from './contract.js';
+import type { BusySendMode, SecretaryToolInput } from './contract.js';
 import { safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
 import { fallbackApprovalPending, fallbackSetupRequired, legacyBindingPermissionMode, type FallbackRun, type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
@@ -29,7 +29,7 @@ import {
   archiveSessionRecord, clearSessionBinding, continuityStartSeq, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly,
   resolveSecretaryDisplayName, secretaryDisplayName, secretaryIdentityFingerprint, SecretaryItemStore,
   type PersistedTurn, type SecretaryApproval, type SecretaryApprovalMode, type SecretaryChatEntry, type SecretaryConfig,
-  type SecretarySessionInfo, type SecretaryStore,
+  type SecretaryMessage, type SecretarySessionInfo, type SecretaryStore,
   type SecretaryChannelSource,
 } from './secretary-store.js';
 import { idleTimeoutMessage, SecretaryTurns } from './secretary-turns.js';
@@ -44,7 +44,7 @@ interface Opened {
   id: string; recordId: string; targetId: string; warnings: SecretarySessionInfo['warnings'];
   quotaScope?: QuotaScopeRef; status?: HarnessSessionStatus;
 }
-interface Active extends Opened { fingerprint: string; interrupt: boolean; cwd: string }
+interface Active extends Opened { fingerprint: string; interrupt: boolean; steer: boolean; cwd: string }
 type Attachment = { nativeSessionId: string; cwd?: string };
 type FallbackBinding = { ref: CoreIdentityRef; origin?: CoreIdentityRef; run?: FallbackRun; runtimeFailure?: true };
 type FallbackTransition = FallbackBinding & { expected: SecretaryConfig };
@@ -340,7 +340,7 @@ export class SecretarySlot {
       return { info: {
         state: this.openingEpoch === this.sessionEpoch ? 'starting' : this.problem?.state ?? 'stopped',
         reason: this.problem?.reason, warnings: this.problem?.warnings ?? [],
-        busy: (!this.fallbackPaused && this.turns.busy) || Boolean(this.privateCommand), capabilities: { interrupt: false },
+        busy: (!this.fallbackPaused && this.turns.busy) || Boolean(this.privateCommand), capabilities: { interrupt: false, steer: false },
         tui: this.tui.status(this.id),
         ...(metrics && { metrics }),
       } };
@@ -351,14 +351,18 @@ export class SecretarySlot {
     const metrics = isOnline(state) ? this.sessionMetrics : stripSessionSpeed(this.sessionMetrics);
     return { rawStatus, info: {
       state, reason: rawStatus.reason, sessionId: active.id, recordId: active.recordId, targetId: active.targetId,
-      warnings: active.warnings, busy: this.turns.busy || Boolean(this.privateCommand) || state === 'running', capabilities: { interrupt: active.interrupt },
+      warnings: active.warnings, busy: this.turns.busy || Boolean(this.privateCommand) || state === 'running',
+      capabilities: { interrupt: active.interrupt, steer: active.steer },
       tui: this.tui.status(this.id),
       ...(metrics && { metrics }),
     } };
   }
 
-  liveTurnSnapshot(sessionId?: string) {
-    return this.liveTurns.snapshot(sessionId, this.turns.runningAnchor(sessionId)).liveTurn;
+  liveTurnSnapshot(sessionId: string | undefined, chat: readonly SecretaryMessage[]) {
+    const live = this.liveTurns.snapshot(sessionId, this.turns.runningAnchor(sessionId)).liveTurn;
+    if (!live || live.anchorSeq !== undefined) return live;
+    const row = chat.find(message => message.id === live.messageId && message.role !== 'secretary');
+    if (row) return { ...live, anchorSeq: row.seq, anchorMessageId: row.id };
   }
 
   scheduleStatusRefresh() {
@@ -426,10 +430,11 @@ export class SecretarySlot {
 
   private async activeSession(opened: Opened, fingerprint: string, cwd: string, quotaScope?: QuotaScopeRef, configuredModel?: string): Promise<Active> {
     const adapters = await this.members.adapters().catch(() => undefined);
+    const capabilities = adapters?.find(adapter => adapter.targetId === opened.targetId)?.capabilities;
     const session = { ...opened, quotaScope: opened.quotaScope ?? quotaScope };
     return { ...session, fingerprint, cwd,
       quotaScope: adapters ? liveQuotaScope(session, bucketedTargetsFromAdapters(adapters), configuredModel) : session.quotaScope,
-      interrupt: adapters?.some(a => a.targetId === opened.targetId && a.capabilities?.interrupt === true) ?? false };
+      interrupt: capabilities?.interrupt === true, steer: capabilities?.steer === true };
   }
 
   adoptLive(liveSessions: SessionSummary[]) {
@@ -815,7 +820,8 @@ export class SecretarySlot {
     }
   }
 
-  send(content: string, quotes?: MessageQuote[], images?: ChatImageAttachment[], channel?: ChannelSecretarySend, commandMode?: PrivateCommandMode) {
+  send(content: string, quotes?: MessageQuote[], images?: ChatImageAttachment[], channel?: ChannelSecretarySend,
+    commandMode?: PrivateCommandMode, busyMode: BusySendMode = 'queue') {
     const command = channel ? undefined : privateSendCommand(content, commandMode);
     if (command) return this.sendCommand(command, commandMode, quotes, images);
     const enqueue = () => this.store.queue.run(async () => {
@@ -827,17 +833,63 @@ export class SecretarySlot {
       const body = inbound?.notices.length ? [content, ...inbound.notices].filter(part => part.trim()).join('\n\n') : content;
       const { text, ...flags } = chatBody(body, quotes, attachments?.length, mediaAttachments || undefined);
       const prompt = channel || commandMode === 'text' ? plainCommandText(text) : text;
-      const row = await this.turns.enqueue({
+      const entry: SecretaryChatEntry = {
         role: 'user', kind: 'chat', text, ...flags, ...(quotes && { quotes }), ...(attachments && { attachments }),
         ...(mediaAttachments?.length && { mediaAttachments }), ...(channel && { channelSource: channel.source }),
-      }, composePromptWithQuotes(prompt, quotes, flags.xQuoteOnly), this.sessionEpoch, { onQueued: channel?.onQueued });
-      return { messageId: row.id, seq: row.seq };
+      };
+      const task = composePromptWithQuotes(prompt, quotes, flags.xQuoteOnly);
+      const active = this.active;
+      const running = active && !this.privateCommand && !this.tui.isInTui(this.id) &&
+        (this.turns.runningCheck(active.id) ?? (this.turnRunning ? () => this.turnRunning : undefined));
+      if (active && running && busyMode !== 'queue') {
+        if (busyMode === 'interrupt' && !active.interrupt) throw notSupported('这个身份的 AI 引擎不支持中断。');
+        if (active[busyMode]) {
+          const release = this.turns.holdDispatch();
+          try {
+            const message = await this.turns.enqueue(entry, task, this.sessionEpoch, { priority: busyMode === 'interrupt' });
+            const delivery = this.deliverBusyMessage(active, running, busyMode, message, task, scope).finally(release);
+            return { message, delivery };
+          } catch (error) {
+            release();
+            throw error;
+          }
+        }
+      }
+      const message = await this.turns.enqueue(entry, task, this.sessionEpoch, { onQueued: channel?.onQueued });
+      return { message };
     });
     return enqueue().catch(async error => {
       if (!this.checkFallback || errorCode(error) !== 'HARNESS_UNCONFIGURED') throw error;
       await this.checkFallback('start');
       return enqueue();
+    }).then(async ({ message, delivery }) => {
+      return { messageId: message.id, seq: message.seq, message, deliveryMode: await delivery ?? 'queued' as const };
     });
+  }
+
+  private async deliverBusyMessage(active: Active, running: () => boolean, mode: 'interrupt' | 'steer', message: SecretaryMessage, prompt: string,
+    scope: { root: string; parent: string }): Promise<'queued' | 'interrupted' | 'steered'> {
+    const current = () => this.active === active && running() && !this.tui.isInTui(this.id);
+    try {
+      if (!current()) return 'queued';
+      if (mode === 'interrupt') {
+        this.turns.stopQuestions('turn_interrupted');
+        await this.members.call('harness.interrupt', { sessionId: active.id });
+        return 'interrupted';
+      }
+      const attachments = await resolveHarnessImages(scope, message.attachments);
+      if (!current()) return 'queued';
+      const receipt = await this.members.call<HarnessSteerResult>('harness.steer', {
+        sessionId: active.id, text: prompt + formatAttachmentPromptBlock(attachments), messageId: message.id,
+        ...(attachments.length && { attachments }),
+      });
+      if (!receipt.accepted) return 'queued';
+      await this.turns.confirmSteered(message.id);
+      return 'steered';
+    } catch (error) {
+      this.log(error);
+      return 'queued';
+    }
   }
 
 

@@ -23,7 +23,7 @@ type FinishedTurn = Extract<HarnessTurnEvent, { type: 'turn-completed' | 'turn-f
 type TerminalEvent = FinishedTurn | Extract<HarnessTurnEvent, { type: 'session-closed' }>;
 type AdoptionCompletion = { turn: PersistedTurn; reply: Reply };
 type Session = { id: string; warnings: { code: string }[] };
-type EnqueueOptions = { deadline?: number; onQueued?: (id: string) => void; patrolWorkspaceIds?: string[] };
+type EnqueueOptions = { deadline?: number; onQueued?: (id: string) => void; patrolWorkspaceIds?: string[]; priority?: boolean };
 
 export const idleTimeoutMessage = '秘书在 30 秒内未能完成空闲巡检。';
 const failedReply = (message: string, outcome: DeliveryOutcome = 'unverified'): Reply =>
@@ -61,6 +61,7 @@ export class SecretaryTurns {
   private pumping = false;
   private checkingDispatch = false;
   private settlingRuntime = false;
+  private immediateDeliveries = 0;
 
   constructor(private readonly item: SecretaryItemStore, private readonly askUser: AskUserCoordinator, private readonly chat: Chat, private readonly idleWatch: IdleWatcher,
     private readonly open: (epoch: number) => Promise<Session | undefined>, private readonly changed: () => void,
@@ -73,10 +74,16 @@ export class SecretaryTurns {
 
   private get queue() { return this.chat.store.queue; }
   get busy() { return this.pending.size > 0 || !!this.unknownSessionId; }
-  get dispatching() { return this.settlingRuntime || this.pumping || !!this.running || !!this.unknownSessionId || !!this.restartTurn; }
+  get dispatching() {
+    return this.immediateDeliveries > 0 || this.settlingRuntime || this.pumping || !!this.running || !!this.unknownSessionId || !!this.restartTurn;
+  }
   get inFlight() { return this.pumping && !this.checkingDispatch && !this.settlingRuntime || !!this.running || !!this.unknownSessionId; }
   get isSettlingRuntime() { return this.settlingRuntime; }
-  get firstPendingSeq() { return this.pending.values().next().value?.chatSeq; }
+  get firstPendingSeq() {
+    let seq = Infinity;
+    for (const turn of this.pending.values()) if (turn.chatSeq !== undefined) seq = Math.min(seq, turn.chatSeq);
+    return Number.isFinite(seq) ? seq : undefined;
+  }
   get escalation() { return this.running?.turn.escalation; }
   get isPatrol() { return this.running?.turn.patrol === true; }
   beginIntentionalRestart(): RestartIntentHandle | undefined {
@@ -107,6 +114,18 @@ export class SecretaryTurns {
       return { messageId: running.turn.messageId, seq: running.turn.chatSeq };
   }
 
+  runningCheck(sessionId: string) {
+    const running = this.running;
+    if (running?.sessionId === sessionId && !running.terminal)
+      return () => this.running === running && !running.terminal;
+    if (this.unknownSessionId === sessionId) return () => this.unknownSessionId === sessionId;
+  }
+
+  holdDispatch() {
+    this.immediateDeliveries++;
+    return () => { this.immediateDeliveries--; this.kick(); };
+  }
+
   questionTurn(sessionId: string) {
     const running = this.running;
     if (running?.sessionId === sessionId && !running.questionsClosed && this.pending.has(running.turn.messageId)) return running.turn;
@@ -131,21 +150,25 @@ export class SecretaryTurns {
   enqueue(entry: SecretaryChatEntry, prompt: string, epoch: number,
     options: EnqueueOptions & { shouldWrite: () => boolean }): Promise<SecretaryMessage | undefined>;
   async enqueue(entry: SecretaryChatEntry, prompt: string, epoch: number,
-    { deadline, onQueued, patrolWorkspaceIds, shouldWrite }: EnqueueOptions & { shouldWrite?: () => boolean } = {}) {
+    { deadline, onQueued, patrolWorkspaceIds, priority, shouldWrite }: EnqueueOptions & { shouldWrite?: () => boolean } = {}) {
     if (this.isDisposed()) throw failedPrecondition('Secretary session has been retired.');
     const row = await this.item.withWriteLock(async () => {
       const pending = await this.item.readPendingTurns();
       const row = await this.item.appendChat(entry, shouldWrite);
       if (!row) return;
       const turn: PersistedTurn = { messageId: row.id, chatSeq: row.seq, prompt, escalation: row.escalation, ...(entry.kind === 'patrol' && { patrol: true }),
+        ...(priority && { priority: true }),
         ...(entry.kind === 'scheduled-task' && { scheduledTask: true }),
         ...(patrolWorkspaceIds && { patrolWorkspaceIds }), ...(row.groupReply && { groupReplyWorkspaceId: row.groupReply.workspaceId }),
         ...(row.channelSource && { channelSource: row.channelSource }),
         ...(row.attachments && { attachments: row.attachments }), ...(row.mediaAttachments && { mediaAttachments: row.mediaAttachments }),
         ...(row.xAttachmentOnly && { xAttachmentOnly: true }) };
-      await this.item.savePendingTurns([...pending, turn]);
+      const behind = priority ? pending.findIndex(other => !other.sent && !other.priority) : -1;
+      pending.splice(behind < 0 ? pending.length : behind, 0, turn);
+      await this.item.savePendingTurns(pending);
       const local: Turn = { ...turn, epoch, foreground: row.role === 'user' };
       this.pending.set(row.id, local);
+      if (priority) this.load(pending, epoch);
       if (deadline !== undefined) local.timer = setTimeout(() => {
         void this.finish(local, failedReply(idleTimeoutMessage)).catch(this.log);
       }, Math.max(0, deadline - Date.now())).unref();
@@ -156,6 +179,15 @@ export class SecretaryTurns {
     this.changed();
     this.kick();
     return row;
+  }
+
+  confirmSteered(messageId: string) {
+    return this.item.withWriteLock(async () => {
+      const pending = await this.item.readPendingTurns();
+      await this.item.savePendingTurns(pending.filter(turn => turn.messageId !== messageId));
+      this.pending.delete(messageId);
+      this.changed();
+    });
   }
 
   bufferAdoptionEvent(event: HarnessTurnEvent) {
@@ -316,7 +348,7 @@ export class SecretaryTurns {
 
   private claimPending(turn: Turn, sessionId: string) {
     return this.item.withWriteLock(async () => {
-      if (!this.canDispatch() || this.running || this.unknownSessionId || !this.pending.has(turn.messageId)) return false;
+      if (!this.canDispatch() || this.immediateDeliveries || this.running || this.unknownSessionId || !this.pending.has(turn.messageId)) return false;
       if ((await this.item.requireConfig()).sessionId !== sessionId) return false;
       if (!await this.groupTurnAllowed(turn)) return 'revoked' as const;
       let pending = await this.item.readPendingTurns();

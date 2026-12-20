@@ -103,12 +103,14 @@ export async function readMemberContextView(
     sessionId: live?.id,
   }) : undefined;
   const tui = isLatest ? members.tuiStatus(workspaceId, memberId) : undefined;
+  const cwd = resolve(project.root, member.cwd ?? '.');
   const nativeCommands = isLatest && !beforeId ? await members.privateCommands.snapshot(targetId,
-    resolve(project.root, member.cwd ?? '.'), live?.status, route.mode === 'native', adapters).catch(() => undefined) : undefined;
+    cwd, live?.status, route.mode === 'native', adapters).catch(() => undefined) : undefined;
   return {
     ...(metrics ? { metrics } : {}),
     ...(tui && { tui }), ...(nativeCommands && { nativeCommands }),
     workspaceId, memberId, memberName: memberDisplayName(member), ...(member.disabled === true ? { disabled: true } : {}),
+    cwd, workspaceRoot: project.root, sandboxEnabled: project.sandboxEnabled !== false, memoryMode: member.memoryMode ?? 'continuous',
     ...(targetId ? { targetId } : {}), state: status.state, ...(status.reason ? { reason: status.reason } : {}),
     ...(live ? { sessionId: live.id } : {}), ...(selectedRecordId ? { recordId: selectedRecordId } : {}),
     origin, activeViewMode, source, nodeId: nodeId || 'local',

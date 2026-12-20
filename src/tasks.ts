@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { failedPrecondition, invalidArgument, notFound } from '@hikoo-core/ai-law-contracts';
 import { nonEmptyStringSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import type { Chat } from './chat.js';
+import type { startModeSchema } from './contract.js';
 import { MAX_STEPS, STEP_STATUSES, optionalDocName, optionalSingleLine, readProgress, singleLine, writeProgressPatch,
   type ProgressDocument, type ProgressStep } from './progress.js';
 import { deliveries, SECRETARY_ID, type Message, type SecretaryAuthor } from './rules.js';
-import type { GroupHistory, ProjectGroup } from './store.js';
+import { enabledMembers, type GroupHistory, type Project, type ProjectGroup } from './store.js';
 
 const taskFields = { workspaceId: hikooIdSchema, note: optionalSingleLine('step.note', 240) };
 const ownerFields = { owner: hikooIdSchema, notify: z.boolean().default(true) };
@@ -51,6 +52,25 @@ const ownerChanged = (expectedOwner: string, currentOwner?: string) =>
 
 export class Tasks {
   constructor(private readonly chat: Chat) {}
+
+  async startNewGroupMembers({ workspaceId, group }: Pick<Project, 'workspaceId' | 'group'>,
+    startMode: z.output<typeof startModeSchema> = 'none', taskOwner?: string) {
+    const targets = new Set(startMode === 'all' ? enabledMembers(group).map(member => member.id)
+      : startMode === 'lead' ? [group.leadMemberId] : []);
+    if (taskOwner) targets.add(taskOwner);
+    const startedMembers: string[] = [], failedStarts: { memberId: string; error: string }[] = [];
+    const { delivery } = this.chat;
+    for (const memberId of targets) {
+      try {
+        await delivery.members.start({ workspaceId, memberId });
+        delivery.kick(workspaceId, memberId);
+        startedMembers.push(memberId);
+      } catch (error) {
+        failedStarts.push({ memberId, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return { startedMembers, failedStarts };
+  }
 
   async assign({ workspaceId, owner, title, note, doc, status, notify }: z.output<typeof taskAssignSchema>, actor?: TaskActor) {
     const { store } = this.chat;
@@ -144,12 +164,13 @@ export class Tasks {
     }
   }
 
-  private queueNotice(snapshot: GroupHistory, stepId: string, owner: string, lines: (string | undefined)[], actor?: TaskActor, cc?: string) {
+  private async queueNotice(snapshot: GroupHistory, stepId: string, owner: string, lines: (string | undefined)[], actor?: TaskActor, cc?: string) {
     const id = randomUUID();
     const author = actor?.kind === 'secretary' ? actor.author : undefined;
-    return this.chat.appendMessage(snapshot, { id, type: 'message', seq: 0, ts: '', from: author ? SECRETARY_ID : 'user',
+    const { message } = await this.chat.appendMessage(snapshot, { id, type: 'message', seq: 0, ts: '', from: author ? SECRETARY_ID : 'user',
       text: lines.filter(Boolean).join('\n'), mentions: [owner], ...(cc ? { cc: [cc] } : {}),
       ...(author ? { xSecretary: author } : {}), rootUserMessageId: id, xTask: { stepId } });
+    return message;
   }
 
   private progressChanged(workspaceId: string, notified?: Message, memberId?: string, activityMemberId = memberId) {

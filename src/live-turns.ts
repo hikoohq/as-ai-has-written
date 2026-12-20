@@ -31,7 +31,8 @@ export interface UnreportedTurnNotice {
   text: string;
 }
 
-type GroupTurn = { workspaceId: string; memberId: string; memberName?: string; recordId: string; messageId: string; reported?: boolean };
+type TurnAnchor = { messageId: string; seq: number };
+type GroupTurn = { workspaceId: string; memberId: string; memberName?: string; recordId: string; messageId: string; reported?: boolean; anchor: TurnAnchor };
 type SessionContext = { liveTurn?: LiveTurnSnapshot; recentNotices?: ContextNotice[] };
 const maxTextBytes = 256 * 1024;
 
@@ -169,13 +170,16 @@ export class LiveTurnTracker {
     else this.sessions.delete(sessionId);
   }
 
-  snapshot(sessionId?: string, anchor?: { messageId: string; seq: number }): SessionContext {
+  snapshot(sessionId?: string, anchor?: TurnAnchor): SessionContext {
     const entry = sessionId ? this.sessions.get(sessionId) : undefined;
     if (!sessionId || !entry) return {};
     this.touch(sessionId, entry);
     const live = entry.liveTurn;
+    const groupTurn = this.groupTurns.get(sessionId);
+    const cause = anchor ? (anchor.messageId === live?.messageId ? anchor : undefined)
+      : groupTurn && groupTurn.messageId === live?.messageId ? groupTurn.anchor : undefined;
     return {
-      ...(live && { liveTurn: { ...live, parts: [...live.parts], ...(anchor?.messageId === live.messageId && { anchorSeq: anchor.seq }) } }),
+      ...(live && { liveTurn: { ...live, parts: [...live.parts], ...(cause && { anchorSeq: cause.seq, anchorMessageId: cause.messageId }) } }),
       ...(entry.recentNotices ? { recentNotices: [...entry.recentNotices] } : {}),
     };
   }

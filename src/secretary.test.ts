@@ -37,15 +37,17 @@ test('secretary approvals claim the planned workspace and apply template governa
   await writeJsonAtomic(join(home, 'desktop', 'ui-preferences.json'), { defaultWorkspacesDir: base });
   const patrol = { enabled: true, memberId: 'lead', intervalMinutes: 17 };
   const idleWatch = { enabled: true, leadMinutes: 10, escalateMinutes: 20 };
+  const reviewer = { ...group.members[0], id: 'reviewer', memoryMode: 'stateless' };
+  const members = [...group.members, reviewer];
   const orgChart = { summary: 'Template chart', top: { leadId: 'lead', staffIds: [] }, roles: [], squads: [], nodes: {}, relations: [] };
   const { id: templateId } = await f.rpc<{ id: string }>('templates.save', {
-    id: 'governed', group: { ...group, leadDispatchOnly: true, patrol, idleWatch, orgChart },
+    id: 'governed', group: { ...group, members, leadDispatchOnly: true, patrol, idleWatch, orgChart },
   });
   const recordId = (await f.start(secretaryId)).session.recordId!;
   const setup = await f.tool<{ defaultWorkspacesDir: string }>(recordId, 'list_setup_resources');
   assert.equal(setup.defaultWorkspacesDir, base);
   const propose = (name: string, overrides?: Document) => f.tool<{ approval: SecretaryApproval }>(recordId, 'propose_create_group', {
-    workspace: { name }, templateId, startMode: 'none', initialTask: { title: 'Review' }, ...(overrides && { group: overrides }),
+    workspace: { name }, templateId, startMode: 'none', initialTask: { title: 'Review', owner: reviewer.id }, ...(overrides && { group: overrides }),
   }).then(({ approval }) => approval);
   const approve = (id: string) => f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id });
 
@@ -60,6 +62,8 @@ test('secretary approvals claim the planned workspace and apply template governa
   assert.equal(workspace.kind === 'workspace' && workspace.rootPath, root);
   const saved = await readGroup(root) as ProjectGroup;
   assert.deepEqual([saved.leadDispatchOnly, saved.patrol, saved.idleWatch], [true, patrol, idleWatch]);
+  assert.equal(saved.members[1].memoryMode, 'stateless');
+  assert.deepEqual(approval.result?.startedMembers, [reviewer.id]);
   assert.equal(JSON.parse(await readFile(orgChartPath(root), 'utf8')).summary, orgChart.summary);
   const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId: workspace.id });
   const initialTask = events.find((event): event is Message => event.type === 'message' && Boolean(event.xTask));
@@ -82,10 +86,15 @@ test('secretary approvals claim the planned workspace and apply template governa
   assert.match(failed.result?.error ?? '', /组织架构落盘失败/);
   assert.ok(await readGroup(partial.createGroup!.plannedRootPath!));
 
-  const direct = await f.rpc<{ workspaceId: string }>('groups.create', { workspace: { name: 'Direct project' }, group });
+  const direct = await f.rpc<{ workspaceId: string; initialTaskId: string; startedMembers: string[]; failedStarts: unknown[] }>('groups.create', {
+    workspace: { name: 'Direct project' }, group: { ...group, members }, startMode: 'lead',
+    initialTask: { title: 'Check the new project', owner: reviewer.id },
+  });
   const registered = await readResource(home, 'workspace', direct.workspaceId);
   assert.equal(registered.kind === 'workspace' && registered.rootPath, join(base, 'direct-project'));
   assert.equal(Object.hasOwn(f.called('workspaces.create').at(-1)!, 'rootPath'), false);
+  assert.deepEqual([direct.initialTaskId, direct.startedMembers, direct.failedStarts], ['step-1', ['lead', reviewer.id], []]);
+  assert.equal((await readProgress(join(base, 'direct-project'))).progress?.steps[0].owner, reviewer.id);
 });
 
 test('secretary task and steer actions add an authenticated author while manual RPCs use the user', async t => {
@@ -116,7 +125,7 @@ test('secretary task and steer actions add an authenticated author while manual 
   });
   const { id } = await f.rpc<{ id: string }>('members.start', { workspaceId, memberId });
   f.live.get(id)!.listedStatus = { state: 'running', nativeSessionId: 'thread' };
-  type Steered = { messageId: string };
+  type Steered = { messageId: string; message: Message };
   const userSteer = await f.rpc<Steered>('chat.steer', { workspaceId, memberId, text: 'Manual steering' });
   const secretarySteer = await invoke<Steered>('chat.steer', { workspaceId, memberId, text: 'Secretary steering' });
   const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId });
@@ -127,8 +136,9 @@ test('secretary task and steer actions add an authenticated author while manual 
   const taskNotices = messages.filter(row => row.xTask?.stepId === assigned.step.id);
   assert.deepEqual(taskNotices.map(who), [planner, planner]);
   assert.deepEqual(taskNotices[1].cc, [memberId]);
-  assert.deepEqual([userSteer, secretarySteer].map(({ messageId }) => {
+  assert.deepEqual([userSteer, secretarySteer].map(({ messageId, message }) => {
     const row = messages.find(message => message.id === messageId)!;
+    assert.deepEqual(row, message);
     return [row.kind, who(row)];
   }), [['steer', ['user', undefined]], ['steer', planner]]);
 });
@@ -289,22 +299,29 @@ test('secretary persists the live anchor through interjection, completion and re
   const call = Members.prototype.call;
   let once = true;
   t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method === 'harness.listAdapters') return Promise.resolve([{ targetId: 'test-cli', capabilities: { steer: true } }]);
+    if (method === 'harness.steer') return Promise.resolve({ accepted: true, mode: 'native' });
     if (method !== 'harness.send' || !once) return call.call(this, method, params);
     once = false;
     started.resolve(params!);
     return finish.promise;
   });
   t.after(() => finish.resolve({ accepted: true, complete: true, text: 'Answer' }));
-  const first = await f.secretary<{ messageId: string }>('writer', 'chat.send', { text: 'First question' });
+  type Receipt = { messageId: string; message: SecretaryMessage; deliveryMode: string };
+  const first = await f.secretary<Receipt>('writer', 'chat.send', { text: 'First question' });
   const { sessionId, messageId } = await started.promise;
   assert.ok(typeof sessionId === 'string' && typeof messageId === 'string');
   f.emit(sessionId, { type: 'turn-started', messageId });
   f.emit(sessionId, { type: 'reasoning-delta', messageId, delta: 'Thinking' });
-  await f.secretary('writer', 'chat.send', { text: 'Interjection' });
+  await assert.rejects(f.secretary('writer', 'chat.send', { text: 'Cannot interrupt', busyMode: 'interrupt' }), { code: 'NOT_SUPPORTED' });
+  const injected = await f.secretary<Receipt>('writer', 'chat.send', { text: 'Interjection', busyMode: 'steer' });
 
-  const { chat, liveTurn } = await f.state('writer');
+  const { chat, liveTurn, session } = await f.state('writer');
   const trigger = chat.find(row => row.id === first.messageId)!;
   const interjection = chat.find(row => row.text === 'Interjection')!;
+  assert.deepEqual([session.capabilities, first.message, injected.message, injected.deliveryMode],
+    [{ interrupt: false, steer: true }, trigger, interjection, 'steered']);
+  assert.deepEqual(chat.filter(row => row.role === 'user').map(row => row.id), [trigger.id, interjection.id]);
   assert.ok(interjection.seq > trigger.seq);
   assert.deepEqual([liveTurn?.anchorSeq, liveTurn?.anchorMessageId, liveTurn?.parts[0]],
     [trigger.seq, trigger.id, { type: 'reasoning', text: 'Thinking' }]);
@@ -317,6 +334,47 @@ test('secretary persists the live anchor through interjection, completion and re
   await f.reload();
   assert.deepEqual(await answer(), persisted);
 });
+
+for (const interruptFails of [false, true]) {
+  test(`secretary sends the durable interrupt request next even if interruption ${interruptFails ? 'fails' : 'succeeds'}`,
+    { timeout: 5000 }, async t => {
+      const f = await fixture(t, { writer: {} }), call = Members.prototype.call;
+      const firstStarted = deferred<Document>(), firstFinished = deferred<Document>(), nextStarted = deferred<Document>(), drained = deferred<Document>();
+      const questions = t.mock.method(SecretaryTurns.prototype, 'stopQuestions');
+      let turn = 0, savedAtInterrupt: SecretaryMessage | undefined;
+      t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+        if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: true, interrupt: true } }];
+        if (method === 'harness.steer') return { accepted: false, outcome: 'not-sent', reason: 'STEER_TURN_ENDED' };
+        if (method === 'harness.interrupt') {
+          savedAtInterrupt = (await f.state('writer')).chat.find(row => row.text === 'Priority instruction');
+          if (interruptFails) throw unavailable('Interrupt failed');
+          firstFinished.resolve({ accepted: true, complete: false });
+          return;
+        }
+        if (method !== 'harness.send') return call.call(this, method, params);
+        if (++turn === 1) {
+          firstStarted.resolve(params);
+          return firstFinished.promise;
+        }
+        if (turn === 2) nextStarted.resolve(params);
+        else drained.resolve(params);
+        return { accepted: true, complete: true };
+      });
+      t.after(() => firstFinished.resolve({ accepted: true, complete: true }));
+      type Receipt = { message: SecretaryMessage; deliveryMode: string };
+      const send = (text: string, busyMode?: string) => f.secretary<Receipt>('writer', 'chat.send', { text, busyMode });
+      await send('First instruction');
+      await firstStarted.promise;
+      const fallback = await send('Queue after the missed steer', 'steer');
+      const priority = await send('Priority instruction', 'interrupt');
+      assert.deepEqual([fallback.deliveryMode, priority.deliveryMode], ['queued', interruptFails ? 'queued' : 'interrupted']);
+      assert.deepEqual(savedAtInterrupt, priority.message);
+      assert.ok(questions.mock.calls.some(row => row.arguments[0] === 'turn_interrupted'));
+      firstFinished.resolve({ accepted: true, complete: false });
+      assert.equal((await nextStarted.promise).messageId, priority.message.id);
+      assert.equal((await drained.promise).messageId, fallback.message.id);
+    });
+}
 
 test('own UI workspace proxies pin Library and return only the cleanup summary fields', async t => {
   const base = await mkdtemp(join(tmpdir(), 'workspace-proxies-'));
@@ -1537,8 +1595,10 @@ test('hot replacement preserves patrol scope and resumes chat and recovery once'
   await f.workspace('other'); await f.bind(secretaryId, 'main', 'other');
   const { session: { sessionId, recordId } } = await f.start(secretaryId); Object.assign(f.live.get(sessionId!)!, { status: { ...idle, state: 'running', metrics: { contextPercent: 52 } }, listedStatus: idle });
   const pending = join(f.dir, 'items', secretaryId, 'pending-turns.json');
-  await writeJsonAtomic(pending, [{ messageId: 'patrol', prompt: 'Inspect', sent: true,
-    escalation: { workspaceId: 'main', groupName: 'Project', escalatedId: 'cycle', escalateMinutes: 10 } }]);
+  const item = new SecretaryItemStore(new SecretaryStore(dirname(f.dir)), secretaryId, logger);
+  const escalation = { workspaceId: 'main', groupName: 'Project', escalatedId: 'cycle', escalateMinutes: 10 };
+  const patrol = await item.withWriteLock(() => item.appendChat({ role: 'system', kind: 'escalation', text: 'Inspect', escalation }));
+  await writeJsonAtomic(pending, [{ messageId: patrol.id, prompt: 'Inspect', sent: true, escalation }]);
   const adopt = SecretaryTurns.prototype.adopt;
   t.mock.method(SecretaryTurns.prototype, 'adopt', function (this: SecretaryTurns, ...args: Parameters<typeof adopt>) {
     f.emit(sessionId, { type: 'metrics', metrics: { contextPercent: 91 } });
@@ -1549,17 +1609,17 @@ test('hot replacement preserves patrol scope and resumes chat and recovery once'
     { code: 'FORBIDDEN', message: /triggering group/ });
   await assert.rejects(f.tool(recordId!, 'search_member_context', { workspaceId: 'other', query: 'note' }), forbidden);
   await f.tool(recordId!, 'read_group_context', { workspaceId: 'main' }); assert.equal(f.called('harness.send').length, 0);
-  f.emit(sessionId!, { type: 'text-delta', messageId: 'patrol', delta: 'Working' });
+  f.emit(sessionId!, { type: 'text-delta', messageId: patrol.id, delta: 'Working' });
   const changes = t.mock.method(SecretarySlot.prototype, 'changed');
   f.emit(sessionId, { type: 'metrics', metrics: { tokensPerSec: 41 } });
   const latest = await f.state(secretaryId);
   const older = await f.secretary<Awaited<ReturnType<Secretary['getPage']>>>(secretaryId, 'get', { beforeSeq: 1 });
-  assert.deepEqual([latest.liveTurn?.messageId, Object.hasOwn(older, 'liveTurn')], ['patrol', false]);
+  assert.deepEqual([latest.liveTurn?.anchorMessageId, latest.liveTurn?.anchorSeq, Object.hasOwn(older, 'liveTurn')], [patrol.id, patrol.seq, false]);
   assert.deepEqual([latest.session.metrics?.contextPercent, latest.session.metrics?.tokensPerSec, changes.mock.callCount()], [91, 41, 0]);
   Object.assign(f.live.get(sessionId!)!, { status: { ...idle, metrics: { tokensPerSec: 45.5, speedBasis: 'turn' } } });
   f.emit(sessionId, { type: 'turn-failed', messageId: 'failed-turn', error: 'Fixture failure' });
   const failed = (await f.state(secretaryId)).session.metrics;
-  const completed = { type: 'turn-completed', result: { messageId: 'patrol', nativeSessionId: 'thread', accepted: true, complete: true, text: 'Patrol reply' } };
+  const completed = { type: 'turn-completed', result: { messageId: patrol.id, nativeSessionId: 'thread', accepted: true, complete: true, text: 'Patrol reply' } };
   for (const event of [{ type: 'metrics', metrics: { tokensPerSec: 41 } }, completed, completed]) f.emit(sessionId, event);
   await until(async () => f.called('harness.send').length === 1 && !(await f.state(secretaryId)).session.busy);
   assert.deepEqual([failed?.contextPercent, failed?.tokensPerSec, f.called('harness.send').map(params => params.text)], [91, undefined, ['Queued private message']]);
@@ -1796,7 +1856,7 @@ test('H-5 discovers setup resources and executes create and team approvals', { t
   for (const userTags of [['长'.repeat(41)], Array.from({ length: 33 }, (_, i) => String(i))])
     await assert.rejects(f.rpc('templates.save', { group, userTags }), { code: 'INVALID_ARGUMENT' });
   const { approval: created } = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id: draft.id });
-  assert.deepEqual([created.status, created.result?.workspaceId, created.result?.initialTaskId, created.result?.startedMembers], ['approved', 'free', 'step-1', []]);
+  assert.deepEqual([created.status, created.result?.workspaceId, created.result?.initialTaskId, created.result?.startedMembers], ['approved', 'free', 'step-1', ['lead']]);
   const createdGroup = (await f.rpc<{ group: ProjectGroup }>(
     'groups.get', { workspaceId: 'free' })).group;
   const { overrideName, overrideAvatar, fallbackIdentityHints } = createdGroup.members[0];

@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { conflict, forbidden, HARNESS_STEER_REASONS, notFound, notSupported, timeoutError, unavailable, type HarnessSteerResult, type HarnessTurnEvent, type HarnessTurnResult, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
@@ -67,7 +67,7 @@ async function fixture(t: TestContext) {
   });
   plugin = await asAiHasWrittenPlugin.activate(fixtureContext(home, host, root));
   const rpc = fixtureRpc(() => plugin!);
-  return { faults, rpc, caller, states, host, home, snapshot: f.snapshot,
+  return { faults, rpc, caller, states, host, home, root, snapshot: f.snapshot,
     reloadPlugin: async () => {
       await plugin?.dispose?.();
       plugin = await asAiHasWrittenPlugin.activate(fixtureContext(home, host, root));
@@ -84,6 +84,8 @@ test('member context scopes live data and routes historical reads through Echoes
   f.emit({ ...tool, status: 'completed', output: 'done' });
   const adapterReads = t.mock.method(f.host, 'callCapability');
   const latest = await f.context();
+  assert.deepEqual([latest.cwd, latest.workspaceRoot, latest.sandboxEnabled, latest.memoryMode],
+    [latest.workspaceRoot, await realpath(f.root), true, 'continuous']);
   assert.equal(adapterReads.mock.calls.filter(call => call.arguments[1] === 'harness.listAdapters').length, 1);
   adapterReads.mock.restore();
   assert.deepEqual([latest.messages, latest.state, latest.targetId, latest.recordId, latest.oldestId], [[msg], 'running', 'test-cli', 'record', 'oldest']);

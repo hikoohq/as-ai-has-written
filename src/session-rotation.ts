@@ -175,7 +175,7 @@ export class SessionAutoRotator {
     const { store, members } = this.delivery;
     const project = await store.workspaceGroup(workspaceId);
     const member = project?.group.members.find(row => row.id === memberId);
-    if (!project || !member || member.disabled) return;
+    if (!project || !member || member.disabled || member.memoryMode === 'stateless') return;
     const { enabled, maxBytes, maxFileSizeMb } = sessionRotationSettings(project.group);
     if (!enabled) return;
     const session = await members.find(workspaceId, memberId, undefined, project.root);

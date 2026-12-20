@@ -167,11 +167,13 @@ export function readWindow(events: GroupEvent[], cursor: number, ackSeq?: number
 }
 export function mustDeliverBehindCursor(reason?: string): boolean {
   return reason === 'USER_REQUESTED_RESEND' || reason === 'STEER_FALLBACK_QUEUED' ||
-    reason === AUTO_ROTATE_HANDOFF || reason === RUNTIME_FALLBACK_REQUEUE || reason === SCHEDULED_TASK;
+    reason === AUTO_ROTATE_HANDOFF || reason === RUNTIME_FALLBACK_REQUEUE || reason === SCHEDULED_TASK || reason === USER_INTERRUPT_QUEUED;
 }
 export const AUTO_ROTATE_HANDOFF = 'AUTO_ROTATE_HANDOFF';
 export const RUNTIME_FALLBACK_REQUEUE = 'RUNTIME_FALLBACK_REQUEUE';
 export const SCHEDULED_TASK = 'SCHEDULED_TASK';
+export const USER_QUEUED = 'USER_QUEUED';
+export const USER_INTERRUPT_QUEUED = 'USER_INTERRUPT_QUEUED';
 export function pendingBatch(events: GroupEvent[], memberId: string, cursor: number): { pending: Delivery[]; messages: Message[]; endSeq: number } {
   const pending = [...deliveries(events).values()].filter(d => d.to === memberId && d.status === 'queued');
   const byMessage = new Map(pending.map(d => [d.messageId, d]));
@@ -277,6 +279,10 @@ export const INTERACTIVE_ASK_USER_RULE =
   '【对话交互约束】不要调用 ask_question、AskUserQuestion 等引擎原生弹窗工具。Hikoo 桌面对话需要用户确认、选择或补充信息时，使用已挂载的 ask_user。外部渠道、后台回合、工具未挂载或返回不可用时，如需提问，请以纯文本列出选项并结束本轮，等待用户回复。';
 export const WORKSPACE_SANDBOX_PREVIEW_RULE =
   '浏览器与 Electron 在当前沙箱内直接运行，临时文件请写入 $TMPDIR（Chromium 内部沙箱已按设计关闭，外层由工作区沙箱隔离）。';
+const WORKSPACE_WRITE_BOUNDARY_RULE =
+  '【工作区写入范围】请在工作区根目录或自己名下挂载的 worktree 内写入，临时文件请写入 $TMPDIR。不要写入其他路径。';
+const SHARED_DOCS_RULE =
+  '【共享文档】正式方案、评审和交付记录统一通过 hikoo-group-chat 的 write_doc 写入工作区 docs/。';
 export const WORKSPACE_SERVICES_MCP_RULE =
   '【工作区服务与端口】启动/查看本工作区服务与预览地址请统一调用 hikoo-group-chat 的 list_services / manage_service；自定义脚本占用端口请通过 manage_port 申请或登记，禁止私自猜端口或绕过注册簿占用端口。';
 export const TEAM_TOOL_REQUEST_RULE =
@@ -310,6 +316,7 @@ export function teamPrompt(group: Group, memberId: string, worktrees?: string, i
   lines.push(canContactSecretary(group, memberId) ? SECRETARY_CONTACT_GUIDANCE : secretaryContactRestriction(group.leadMemberId));
   lines.push(WORKSPACE_SERVICES_MCP_RULE);
   lines.push(TEAM_TOOL_REQUEST_RULE);
+  lines.push(WORKSPACE_WRITE_BOUNDARY_RULE, SHARED_DOCS_RULE);
   if (sandboxEnabled) lines.push(WORKSPACE_SANDBOX_PREVIEW_RULE);
   lines.push(NO_BLOCKING_QUESTION_TOOL_RULE, NO_BLOCKING_SCHEDULE_RULE, GROUP_CHAT_CHANNEL_RULE);
   return lines.join('\n');
@@ -325,6 +332,7 @@ export function normalizePromptForResume(prompt: string | undefined, identityPro
     team = team.slice(0, contextStart);
   for (const rule of [
     GROUP_CHAT_CHANNEL_RULE, NO_BLOCKING_SCHEDULE_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, WORKSPACE_SANDBOX_PREVIEW_RULE,
+    SHARED_DOCS_RULE, WORKSPACE_WRITE_BOUNDARY_RULE,
     TEAM_TOOL_REQUEST_RULE, WORKSPACE_SERVICES_MCP_RULE,
   ]) {
     if (team.endsWith('\n' + rule)) team = team.slice(0, -rule.length - 1);

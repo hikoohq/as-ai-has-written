@@ -29,7 +29,8 @@ import type { MessageQuote } from './quotes.js';
 import { hasSecretaryFallback, SecretaryFallback } from './secretary-fallback.js';
 import type { ScheduledTaskRecord } from './scheduled-tasks.js';
 import { SecretarySlot, type ChannelSecretarySend } from './secretary-session.js';
-import type { PrivateCommandMode } from './native-command-policy.js';
+import type { PrivateCommandMode, PrivateCommandResult } from './native-command-policy.js';
+import type { BusySendMode } from './contract.js';
 import { assertSecretaryBindingScope, isSecretaryApprovalVisible, type AfterSecretaryReceipt, type LocalSecretaryActionCaller } from './secretary-actions.js';
 import { prepareTeamPlan } from './secretary-h5.js';
 import { resolveSecretaryPermissions, secretaryMetaLocked } from './secretary-permissions.js';
@@ -289,7 +290,7 @@ export class Secretary {
       slot.nativeCommands(config, { catalog, status: rawStatus, targetId: session.targetId, adapters: adapters ?? [] }).catch(() => undefined),
       adapters && this.fallbackContext([config], catalog, adapters),
     ]);
-    const liveTurn = slot.liveTurnSnapshot(session.sessionId);
+    const liveTurn = slot.liveTurnSnapshot(session.sessionId, chat);
     const tuiHistory = slot.historySupplement(session.recordId ?? config.sessionRecordId);
     const approvalMode = resolveApprovalMode(config), autonomousGroupControl = approvalMode === 'auto-all';
     const permissions = resolveSecretaryPermissions(config);
@@ -927,8 +928,16 @@ export class Secretary {
     return { root: this.store.home, parent: (await this.requireSlot(id)).item.dir };
   }
 
-  async send(id: string, text: string, quotes?: MessageQuote[], images?: ChatImageAttachment[], channel?: ChannelSecretarySend, commandMode?: PrivateCommandMode) {
-    return (await this.requireSlot(id)).send(text, quotes, images, channel, commandMode);
+  async send(id: string, text: string, quotes?: MessageQuote[], images?: ChatImageAttachment[], channel?: ChannelSecretarySend,
+    commandMode?: PrivateCommandMode, busyMode?: BusySendMode): Promise<{
+      messageId: string; seq: number; commandResult?: PrivateCommandResult; message?: SecretaryMessage;
+      deliveryMode?: 'queued' | 'interrupted' | 'steered';
+    }> {
+    const slot = await this.requireSlot(id);
+    const receipt = await slot.send(text, quotes, images, channel, commandMode, busyMode);
+    if (!('message' in receipt)) return receipt;
+    const [message] = await this.chatWithMediaPaths(slot, [receipt.message]);
+    return { ...receipt, message };
   }
 
   async channelDeliveryWarning(id: string, text: string) {

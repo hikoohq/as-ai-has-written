@@ -114,11 +114,15 @@ const selectionSchema = z.strictObject({
   version: nonEmptyStringSchema.optional(),
 });
 export const executionPermissionModeSchema = z.enum(EXECUTION_PERMISSION_MODES);
+export const memberMemoryModeSchema = z.enum(['continuous', 'stateless']);
+export const busySendModeSchema = z.enum(['queue', 'steer', 'interrupt']);
+export type BusySendMode = z.output<typeof busySendModeSchema>;
 export const isElevatedExecutionPermission = (mode: unknown) => mode === 'edits' || mode === 'full-access';
 const memberFields = {
   id: hikooIdSchema, name: nonEmptyStringSchema, role: z.string(),
   instructions: z.string().optional(), tools: z.array(selectionSchema).optional(), cwd: nonEmptyStringSchema.optional(),
   permissionMode: executionPermissionModeSchema.optional(),
+  memoryMode: memberMemoryModeSchema.optional(),
 };
 export const teamPlanMemberSchema = z.strictObject({
   ...memberFields, identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional(), start: z.boolean().optional(),
@@ -180,6 +184,7 @@ const messageFields = {
 };
 export const chatSendSchema = z.object({
   workspaceId: hikooIdSchema, ...messageFields, quotes: messageQuotesSchema.optional(), attachments: chatImagesSchema,
+  busyMode: busySendModeSchema.optional(), interruptMemberId: hikooIdSchema.optional(),
 }).refine(({ text, parts, quotes, attachments }) => Boolean(text?.trim() || parts?.length || hasQuoteNotes(quotes) || attachments?.length),
   'text, parts, a quote note or an image is required.');
 
@@ -343,6 +348,7 @@ const groupTools = {
     memberId: hikooIdSchema, name: nonEmptyStringSchema.optional(), role: z.string().optional(),
     instructions: z.string().nullable().optional(), tools: z.array(selectionSchema).optional(),
     permissionMode: executionPermissionModeSchema.nullable().optional(),
+    memoryMode: memberMemoryModeSchema.optional(),
     fallbackIdentities: fallbackIdentitiesSchema.optional(),
     disabled: z.boolean().optional(), remove: z.boolean().optional(),
   }), 'Lead full control only: update a member in this group. Use null to clear instructions. The Lead cannot disable or remove itself. Set fallbackIdentities to up to 8 distinct saved identity IDs in preference order, or pass [] to clear it.'),

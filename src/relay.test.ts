@@ -12,7 +12,7 @@ import { PLUGIN_ID, type AskUserPendingItem, type RelaySubagentRun, type RelayTh
 import { GatewayQuota } from './quota.js';
 import { RelayStore, type RelayThreadState } from './relay-store.js';
 import { RelayService } from './relay-runner.js';
-import type { RelayEventInput } from './relay-types.js';
+import type { RelayEvent, RelayEventInput } from './relay-types.js';
 import { INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, NO_BLOCKING_SCHEDULE_RULE } from './rules.js';
 import { deferred, fixtureContext, fixtureHost, fixtureMcp, fixturePlugin, harnessEvents, pngUpload, secretaryFixture, stamp, until } from '../testing/groups.js';
 
@@ -168,7 +168,7 @@ async function relayFixture(t: TestContext, libraryInstalled = true) {
   const get = () => rpc<RelayThreadDetailResponse>('relay.get', key);
   const called = (method: string) => calls.filter(call => call.method === method).map(call => call.p);
   const send = (text: string, identityRef = a as CoreIdentityRef, attachments?: ChatImageAttachment[]) =>
-    rpc<{ accepted: boolean; turnId: string; queued?: true }>('relay.send', { ...key, text, identityRef, attachments });
+    rpc<{ accepted: boolean; turnId: string; queued?: true; userEvent?: RelayEvent }>('relay.send', { ...key, text, identityRef, attachments });
   const idle = async () => {
     await until(async () => (await get()).meta.status === 'idle');
     return get();
@@ -283,7 +283,7 @@ test('relay persists the live anchor when the ledger advances before completion'
   f.intercept((method, params) => {
     if (method === 'harness.send') { started.resolve(params); return finish.promise; }
   });
-  await f.send('Trigger');
+  const receipt = await f.send('Trigger');
   const { sessionId, messageId } = await started.promise;
   assert.ok(typeof sessionId === 'string' && typeof messageId === 'string');
   f.emit(sessionId, { type: 'turn-started', messageId });
@@ -291,6 +291,7 @@ test('relay persists the live anchor when the ledger advances before completion'
   const later = await f.append({ type: 'error', message: 'Later relay event' });
   const { events, liveTurn } = await f.get();
   const trigger = events.find(row => row.type === 'user' && row.messageId === messageId)!;
+  assert.deepEqual(receipt.userEvent, trigger);
   assert.ok(later.seq > trigger.seq);
   assert.deepEqual([liveTurn?.anchorSeq, liveTurn?.anchorMessageId, liveTurn?.parts[0]],
     [trigger.seq, messageId, { type: 'text', text: 'Streaming' }]);

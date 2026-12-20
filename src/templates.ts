@@ -32,7 +32,7 @@ export function extractPortableGroupTemplate(group: ProjectGroup) {
     ...(idleWatch && { idleWatch }),
     ...(fallback && { fallback: { ...fallback } }),
     members: group.members.filter(member => member.disabled !== true).map(member => {
-      const { id, name, role, overrideName, overrideAvatar, instructions, tools, identityHint, recommendedHarness, permissionMode,
+      const { id, name, role, overrideName, overrideAvatar, instructions, tools, identityHint, recommendedHarness, permissionMode, memoryMode,
         fallbackIdentities, fallbackOrigin } = member;
       const fallbackIdentityHints = parseFallbackIdentityHints(member.fallbackIdentityHints, fallbackIdentities ?? []);
       return {
@@ -40,6 +40,7 @@ export function extractPortableGroupTemplate(group: ProjectGroup) {
         ...(identityHint && { identityHint }),
         ...(recommendedHarness && { recommendedHarness }),
         ...(permissionMode && permissionMode !== 'inherit' && { permissionMode }),
+        ...(memoryMode && { memoryMode }),
         ...(fallbackIdentities && { fallbackIdentities: [...fallbackIdentities] }),
         ...(fallbackIdentityHints && { fallbackIdentityHints }),
         ...(overrideName === undefined ? {} : { overrideName }),

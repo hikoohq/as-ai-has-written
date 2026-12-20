@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { busy, failedPrecondition, HARNESS_STEER_REASONS, notSupported, type HarnessImageAttachment, type HarnessSteerResult, type HarnessTurnEvent, type HarnessTurnResult, type PluginLogger, type SerializedVortexError } from '@hikoo-core/ai-law-contracts';
-import { readCatalog, writeCursors, type Document, type Group } from '@hikoo-core/ai-scroll-spec';
+import { busy, failedPrecondition, HARNESS_STEER_REASONS, invalidArgument, notSupported, type HarnessImageAttachment, type HarnessSteerResult, type HarnessTurnEvent, type HarnessTurnResult, type PluginLogger, type SerializedVortexError } from '@hikoo-core/ai-law-contracts';
+import { readCatalog, resolveIdentity, writeCursors, type Document, type Group } from '@hikoo-core/ai-scroll-spec';
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
 import { formatAttachmentPromptBlock, groupImageScope, resolveHarnessImages } from './attachments.js';
 import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage } from './delivery-errors.js';
@@ -11,13 +11,14 @@ import { Members, type SessionSummary } from './members.js';
 import { effectiveModelBuckets, isBlockingExhaustion, liveQuotaScope, quotaBucketLabel, quotaWarning, type GatewayQuota } from './quota.js';
 import type { FallbackTrigger } from './member-fallback.js';
 import { composePromptWithQuotes } from './quotes.js';
-import { AUTO_ROTATE_HANDOFF, canDispatch, ccContext, deliveries, deliveryResult, displayLine, IDLE_WATCH_LEAD, isIdleReminderCancelled, memberDisplayName, memberRef, mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, RUNTIME_FALLBACK_REQUEUE, SCHEDULED_TASK, secretaryAuthor, type Delivery, type DeliveryIntent, type Message } from './rules.js';
+import { AUTO_ROTATE_HANDOFF, canDispatch, ccContext, deliveries, deliveryResult, displayLine, IDLE_WATCH_LEAD, isIdleReminderCancelled, memberDisplayName, memberRef, mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, RUNTIME_FALLBACK_REQUEUE, SCHEDULED_TASK, secretaryAuthor, USER_INTERRUPT_QUEUED, USER_QUEUED, type Delivery, type DeliveryIntent, type Message } from './rules.js';
 import type { SessionAutoRotator } from './session-rotation.js';
 import type { LiveTurnTracker } from './live-turns.js';
 
 const FALLBACK = 'STEER_FALLBACK_QUEUED';
 const waitsForIdle = (reason?: string) =>
-  reason === FALLBACK || reason === IDLE_WATCH_LEAD || reason === AUTO_ROTATE_HANDOFF || reason === SCHEDULED_TASK;
+  reason === FALLBACK || reason === IDLE_WATCH_LEAD || reason === AUTO_ROTATE_HANDOFF || reason === SCHEDULED_TASK ||
+  reason === USER_QUEUED || reason === USER_INTERRUPT_QUEUED;
 const UNSUPPORTED = 'STEER_UNSUPPORTED';
 const RECHECK_MS = 1500;
 const steerStateUnknown = () => failedPrecondition('Member run state could not be confirmed.', { code: HARNESS_STEER_REASONS.STATE_UNKNOWN });
@@ -126,6 +127,8 @@ export class DeliveryQueue {
   readonly activePatrolDelivery = new Set<string>();
   private readonly checks = new Map<string, { again: boolean }>();
   private readonly steerQueues = new Map<string, { queue: SerialQueue; pending: number }>();
+  private readonly interruptWrites = new Set<string>();
+  private readonly interrupts = new Map<string, { sessionId: string; receipt: Promise<string | undefined> }>();
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
   private readonly failureNotices = new Map<string, number>();
   private readonly pendingTurns = new Set<string>();
@@ -142,6 +145,7 @@ export class DeliveryQueue {
       liveTurns?: LiveTurnTracker } = {}) {}
 
   get liveTurns() { return this.options.liveTurns; }
+  isInterrupting(key: string) { return this.interruptWrites.has(key) || this.interrupts.has(key); }
 
   private async memberBuckets(workspaceId: string, memberId: string, session: Awaited<ReturnType<Members['find']>> | null): Promise<readonly string[] | undefined> {
     const quota = this.quota;
@@ -184,6 +188,8 @@ export class DeliveryQueue {
     this.pendingTurns.clear();
     this.settledTurns.clear();
     this.runtimeSettling.clear();
+    this.interruptWrites.clear();
+    this.interrupts.clear();
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
   }
@@ -205,6 +211,73 @@ export class DeliveryQueue {
     void this.pump(workspaceId, memberId).catch(error => {
       if (!this.closed) this.logger.error('Group delivery failed.', { workspaceId, message: String(error) });
     });
+  }
+
+  // The workspace queue serializes group sends. Reserve the members while writing so their private queues also wait.
+  async withInterruptTargets<T>(project: Project, recipients: readonly string[], requested: string | undefined,
+    write: (targets: { memberId: string; sessionId: string }[]) => Promise<T>) {
+    if (requested && !recipients.includes(requested)) throw invalidArgument('The member to interrupt must receive the message.');
+    if (!isActiveGroup(project) || !recipients.length) return write([]);
+    const { workspaceId } = project;
+    const targets = requested ? [requested] : recipients;
+    for (const memberId of targets) this.interruptWrites.add(this.members.key(workspaceId, memberId));
+    try {
+      return await write(await this.interruptTargets(project, targets, requested));
+    } finally {
+      for (const memberId of targets) {
+        const key = this.members.key(workspaceId, memberId);
+        this.interruptWrites.delete(key);
+        if (!this.interrupts.has(key)) {
+          this.kick(workspaceId, memberId);
+          this.members.kickDirectQueue(workspaceId, memberId);
+        }
+      }
+    }
+  }
+
+  private async interruptTargets({ workspaceId, root, group }: Project, targets: readonly string[], requested?: string) {
+    const [adapters, sessions] = await Promise.all([
+      this.members.adapters().catch(error => { if (requested) throw error; return []; }),
+      Promise.all(targets.map(memberId => this.members.find(workspaceId, memberId, undefined, root).catch(() => undefined))),
+    ]);
+    const result: { memberId: string; sessionId: string }[] = [];
+    for (const [index, memberId] of targets.entries()) {
+      const session = sessions[index];
+      if (!requested && session?.status.state !== 'running') continue;
+      let adapterId = session?.targetId;
+      if (!adapterId && requested) {
+        const member = group.members.find(row => row.id === memberId)!;
+        const { resources } = await readCatalog(this.store.home, ['identity', 'harness']);
+        adapterId = resolveIdentity(resources, memberRef(member)).harness?.targetId;
+      }
+      if (!adapters.some(adapter => adapter.targetId === adapterId && adapter.capabilities?.interrupt === true)) {
+        if (requested) throw notSupported('This member adapter does not support interrupting a turn.');
+        continue;
+      }
+      if (session?.status.state === 'running' && !this.members.isInTui(workspaceId, memberId))
+        result.push({ memberId, sessionId: session.id });
+    }
+    return result;
+  }
+
+  // Called with the workspace queue held, after the message and its delivery are durable.
+  interruptQueuedTurn(workspaceId: string, memberId: string, sessionId: string) {
+    const key = this.members.key(workspaceId, memberId);
+    if (this.closed || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId) ||
+        !this.members.isCurrentSession(workspaceId, memberId, sessionId) || this.members.isInTui(workspaceId, memberId)) return;
+    const previous = this.interrupts.get(key);
+    if (previous?.sessionId === sessionId) return previous.receipt;
+    const receipt = Promise.resolve().then(() => this.members.call('harness.interrupt', { sessionId })).then(() => memberId).catch(error => {
+      this.logger.warn('Could not interrupt a member turn. The new message remains queued.', { workspaceId, memberId, message: String(error) });
+      return undefined;
+    }).finally(() => {
+      if (this.interrupts.get(key)?.receipt !== receipt) return;
+      this.interrupts.delete(key);
+      this.kick(workspaceId, memberId);
+      this.members.kickDirectQueue(workspaceId, memberId);
+    });
+    this.interrupts.set(key, { sessionId, receipt });
+    return receipt;
   }
 
   async all(recovery?: { sessionId: string; event: FinishedTurn }) {
@@ -353,6 +426,7 @@ export class DeliveryQueue {
       if (member.disabled === true) { this.clearRecheck(key); continue; }
       const steerable = queued.get(member.id);
       if (steerable === undefined) { this.clearRecheck(key); continue; }
+      this.members.cancelIdleReclaim(workspaceId, member.id);
       if (member.fallbackRun?.stopped) {
         void this.reconcileFallback(workspaceId, member.id, 'queued');
         continue;
@@ -457,7 +531,7 @@ export class DeliveryQueue {
 
   private async dispatch(workspaceId: string, memberId: string, steerable: boolean) {
     const key = this.members.key(workspaceId, memberId);
-    if (this.closed || this.store.isArchiving(workspaceId) || this.isRotating(workspaceId, memberId) || this.members.isInTui(workspaceId, memberId) ||
+    if (this.closed || this.isInterrupting(key) || this.store.isArchiving(workspaceId) || this.isRotating(workspaceId, memberId) || this.members.isInTui(workspaceId, memberId) ||
       this.runtimeSettling.has(key) || this.steering.has(key) || (this.sending.has(key) && !steerable)) return;
     if (this.members.isChanging(workspaceId, memberId)) { this.scheduleRecheck(workspaceId, memberId); return; }
     const previous = this.checks.get(key);
@@ -578,7 +652,8 @@ export class DeliveryQueue {
       const priority = (row: Delivery) => row.reason === AUTO_ROTATE_HANDOFF ? 0 : 1;
       const pending = batch.pending.sort((a, b) => priority(a) - priority(b) ||
         (messages.get(a.messageId)?.seq ?? 0) - (messages.get(b.messageId)?.seq ?? 0));
-      for (const previous of pending) {
+      const interrupt = mode === 'send' && pending.find(row => row.reason === USER_INTERRUPT_QUEUED);
+      for (const previous of interrupt ? [interrupt] : pending) {
         if (mode === 'steer' && waitsForIdle(previous.reason)) continue;
         if (previous.reason === IDLE_WATCH_LEAD && !idleWatchActive) continue;
         const message = messages.get(previous.messageId);
@@ -615,13 +690,15 @@ export class DeliveryQueue {
   // The fallback controller holds the workspace queue while staging the new binding.
   private async requeueRuntimeBatch(workspaceId: string, memberId: string, turnId: string, attempts: Attempt[]) {
     const snapshot = await this.store.snapshot(workspaceId);
-    await this.finish(snapshot, memberId, attempts, () => ({ status: 'queued', reason: RUNTIME_FALLBACK_REQUEUE, xTurnId: turnId }));
+    await this.finish(snapshot, memberId, attempts, ({ previousReason }) => ({ status: 'queued', xTurnId: turnId,
+      reason: previousReason === USER_QUEUED || previousReason === USER_INTERRUPT_QUEUED ? previousReason : RUNTIME_FALLBACK_REQUEUE }));
   }
 
   private submitWhileActive<T>(workspaceId: string, memberId: string, send: () => Promise<T> | undefined) {
     return this.store.queue.run(workspaceId, async () => {
       const project = await this.store.workspaceGroup(workspaceId);
-      if (this.closed || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId) || !project || !isActiveGroup(project) ||
+      if (this.closed || this.isInterrupting(this.members.key(workspaceId, memberId)) || this.store.isArchiving(workspaceId) ||
+          this.store.isDeleting(workspaceId) || !project || !isActiveGroup(project) ||
           !project.group.members.some(member => member.id === memberId && member.disabled !== true)) return;
       // Serialize submission with the lifecycle write, then release the queue before waiting for the turn.
       const receipt = send();
@@ -736,11 +813,10 @@ export class DeliveryQueue {
       const send = await this.submitWhileActive(workspaceId, memberId, () => {
         if (!this.members.canDispatchTo(workspaceId, memberId, sessionId)) return;
         this.pendingTurns.add(turnKey);
-        if (batch.attempts.every(({ previousReason }) => previousReason !== IDLE_WATCH_LEAD && previousReason !== AUTO_ROTATE_HANDOFF)) {
-          const member = batch.group.members.find(row => row.id === memberId);
-          endTurn = this.options.liveTurns?.groupTurn(sessionId, { workspaceId, memberId, recordId, messageId,
-            memberName: member && memberDisplayName(member) });
-        }
+        const member = batch.group.members.find(row => row.id === memberId), anchor = batch.attempts[0].message;
+        endTurn = this.options.liveTurns?.groupTurn(sessionId, { workspaceId, memberId, recordId, messageId,
+          memberName: member && memberDisplayName(member), anchor: { messageId: anchor.id, seq: anchor.seq },
+          reported: batch.attempts.some(({ previousReason }) => previousReason === IDLE_WATCH_LEAD || previousReason === AUTO_ROTATE_HANDOFF) });
         const text = deliveryText(batch, memberId, 'send', images);
         attempted = true;
         return this.members.call<HarnessTurnResult>('harness.send', {
@@ -796,7 +872,7 @@ export class DeliveryQueue {
         }
         if (result && !result.accepted) failure = { sessionId, ...deliveryIssue(undefined, false, 'DELIVERY_REJECTED') };
         await this.finish(snapshot, memberId, batch.attempts, ({ previousReason }) => {
-          if (queuedReason) return { status: 'queued', reason: mustDeliverBehindCursor(previousReason) || previousReason === IDLE_WATCH_LEAD
+          if (queuedReason) return { status: 'queued', reason: mustDeliverBehindCursor(previousReason) || waitsForIdle(previousReason)
             ? previousReason : queuedReason };
           if (outcome?.failed && outcome.error && !runtimeTurnInterrupted(outcome.error) && !result?.error) return {
             status: 'failed', reason: sanitizeRuntimeErrorSummary(outcome.error) || deliveryInterruptedMessage,
@@ -812,6 +888,7 @@ export class DeliveryQueue {
       this.pendingTurns.delete(turnKey);
       this.settledTurns.delete(turnKey);
     }
+    if (result?.accepted) void this.members.scheduleIdleReclaim(workspaceId, memberId, sessionId);
     if (queuedReason) return 'recheck';
     return result?.accepted === true && !result.error && batch.attempts.some(attempt => attempt.previousReason !== AUTO_ROTATE_HANDOFF)
       ? 'check-rotation' : 'drain';

@@ -308,12 +308,13 @@ export class RelayService {
     const nativeCommands = targetId && !adapters ? undefined :
       await this.members.privateCommands.snapshot(targetId, root, status,
         resolveSessionRoute(identity).mode === 'native', adapters).catch(() => undefined);
+    const liveTurn = this.live.snapshot(activeSessionId, turn && { messageId: turn.id, seq: turn.anchorSeq }).liveTurn;
     return { meta, workspaceName: workspace.name, workspaceRootPath: root,
       events, subagents, activeSessionId,
       ...(summarizingFrom && { summarizingFrom }),
       ...(tui && { tui }), ...(tuiHistory && { tuiHistory }), ...(status?.metrics && { activeMetrics: status.metrics }),
       ...(nativeCommands && { nativeCommands }),
-      liveTurn: this.live.snapshot(activeSessionId, turn && { messageId: turn.id, seq: turn.anchorSeq }).liveTurn };
+      liveTurn: liveTurn?.anchorSeq === undefined ? undefined : liveTurn };
   }
 
   async nativeCommands({ workspaceId, threadId, identityRef }: RelayInput<'nativeCommands'>):
@@ -510,7 +511,7 @@ export class RelayService {
       });
       const started = await this.startQueuedTurn(scope, state, user).catch(error => this.log(error));
       if (started !== turnId) this.changed(scope);
-      return { accepted: true, turnId, meta: state.meta, ...(started !== turnId && { queued: true as const }) };
+      return { accepted: true, turnId, meta: state.meta, userEvent: user, ...(started !== turnId && { queued: true as const }) };
     });
     if (!submission.command) return submission;
     try {

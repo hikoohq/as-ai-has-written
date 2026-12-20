@@ -40,16 +40,26 @@ export class ChatEventLog<Event extends EventHeader = GroupEvent> {
   private readonly receipts = new Map<string, Event[]>();
   readonly latestDeliveries = new Map<string, Event & { type: 'delivery' }>();
   readonly queuedDeliveries = new Map<string, Event & { type: 'delivery' }>();
-  readonly deliveredCursors = new Map<string, number>();
+  private readonly receiptCursors = new Map<string, number>();
 
   constructor(readonly events: Event[], public size: number) {
     for (const event of events) this.index(event);
   }
 
+  get deliveredCursors() {
+    const cursors = new Map(this.receiptCursors);
+    // A priority delivery can finish ahead of older messages still in the queue.
+    for (const { messageId, to } of this.queuedDeliveries.values()) {
+      const cursor = cursors.get(to), seq = this.messagesById.get(messageId)?.seq;
+      if (cursor !== undefined && seq !== undefined && seq <= cursor) cursors.set(to, seq - 1);
+    }
+    return cursors;
+  }
+
   private indexDelivery(receipt: Event, seq: number) {
     if (receipt.type === 'delivery' && receipt.status === 'delivered'
       && receipt.reason !== 'STEER_INJECTED' && receipt.reason !== 'STEER_QUEUED' && receipt.reason !== 'MEMBER_CONFIRMED') {
-      this.deliveredCursors.set(receipt.to, Math.max(this.deliveredCursors.get(receipt.to) ?? 0, seq));
+      this.receiptCursors.set(receipt.to, Math.max(this.receiptCursors.get(receipt.to) ?? 0, seq));
     }
   }
 
@@ -237,7 +247,7 @@ export class ChatEventReader {
         const message = await read(row);
         return [row.id, preview(message as Message)] as const;
       }));
-      return { events, ...page, deliveredCursors: new Map(log.deliveredCursors),
+      return { events, ...page, deliveredCursors: log.deliveredCursors,
         ...(previews.length ? { replyPreviews: Object.fromEntries(previews) } : {}) };
     });
   }

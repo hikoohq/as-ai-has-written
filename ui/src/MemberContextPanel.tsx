@@ -1749,12 +1749,36 @@ export function MemberContextPanel({
                     key={`${workspaceId}:${member.id}:${selectedRecordId ?? "current"}:${activeViewMode}`}
                     mode="history"
                     messages={mergedMessages}
-                    liveTurn={!isViewingPredecessor && activeViewMode === "live" ? liveTurn : null}
+                    liveTurn={activeLiveTurn}
                     hasOlder={truncated && Boolean(oldestId)}
                     loadingOlder={loadingOlder}
                     onLoadOlder={() => void handleLoadOlder()}
                     emptyText={snapshot?.historyNote || t("written.memberCtx.emptyHistory", "暂无会话上下文记录。下方可直接发起单独交流。")}
                     roleLabels={{ user: "单独发送 / 派发", assistant: displayName, system: "系统" }}
+                    onOpenDesktop={
+                      (canDesktop || effectiveNativeCommands?.openDesktop) && onOpenDesktop
+                        ? async () => {
+                            try {
+                              await onOpenDesktop(member.id);
+                            } catch (err) {
+                              onStatus(formatVortexError(err), true);
+                            }
+                          }
+                        : undefined
+                    }
+                    onInterrupt={
+                      canOperateMember &&
+                      (state === "running" ||
+                        Boolean(activeLiveTurn && activeLiveTurn.status !== "error" && !activeLiveTurn.settled))
+                        ? async () => {
+                            try {
+                              await runMemberAction(canInterrupt ? "interrupt" : "stop");
+                            } catch (err) {
+                              onStatus(formatVortexError(err), true);
+                            }
+                          }
+                        : undefined
+                    }
                   />
                 )}
               </div>

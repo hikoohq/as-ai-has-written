@@ -1,5 +1,10 @@
 import { StringDecoder } from 'node:string_decoder';
-import type { HarnessMessagePart, HarnessTurnEvent, HarnessTurnResult } from '@hikoo-core/ai-law-contracts';
+import {
+  DESKTOP_APPROVAL_STALL_CODE,
+  type HarnessMessagePart,
+  type HarnessTurnEvent,
+  type HarnessTurnResult,
+} from '@hikoo-core/ai-law-contracts';
 import { limitToolFields, redactLogText } from '@hikoo-core/ai-tide-core';
 
 export interface LiveTurnSnapshot {
@@ -43,6 +48,16 @@ function startTurn(messageId: string): LiveTurnSnapshot {
 function liveTurnFor(entry: SessionContext, messageId: string): LiveTurnSnapshot {
   if (entry.liveTurn?.messageId !== messageId) entry.liveTurn = startTurn(messageId);
   return entry.liveTurn;
+}
+
+function isDesktopStallPart(part: HarnessMessagePart): boolean {
+  return part.type === 'notice' && part.code === DESKTOP_APPROVAL_STALL_CODE;
+}
+
+function stripDesktopStallParts(parts: HarnessMessagePart[]): void {
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    if (isDesktopStallPart(parts[i])) parts.splice(i, 1);
+  }
 }
 
 function appendNotice(entry: SessionContext, level: ContextNotice['level'], text: string, code?: string) {
@@ -124,6 +139,7 @@ export class LiveTurnTracker {
       case 'text-delta':
       case 'reasoning-delta': {
         const { parts } = liveTurnFor(entry, event.messageId);
+        stripDesktopStallParts(parts);
         const type = event.type === 'text-delta' ? 'text' : 'reasoning';
         const last = parts.at(-1);
         const merged = last?.type === type;
@@ -136,6 +152,7 @@ export class LiveTurnTracker {
       }
       case 'tool-update': {
         const { parts } = liveTurnFor(entry, event.messageId);
+        stripDesktopStallParts(parts);
         const index = event.callId ? parts.findIndex(p => p.type === 'tool' && p.callId === event.callId) : -1;
         const old = parts[index];
         const previous = old?.type === 'tool' ? old : undefined;
@@ -149,8 +166,17 @@ export class LiveTurnTracker {
       }
       case 'notice': {
         const level = event.level ?? 'warn';
+        const part: HarnessMessagePart = { type: 'notice', level, text: event.text, ...(event.code ? { code: event.code } : {}) };
+        if (event.code === DESKTOP_APPROVAL_STALL_CODE) {
+          if (entry.liveTurn && (!event.messageId || entry.liveTurn.messageId === event.messageId)) {
+            const idx = entry.liveTurn.parts.findIndex(isDesktopStallPart);
+            if (idx >= 0) entry.liveTurn.parts[idx] = part;
+            else entry.liveTurn.parts.push(part);
+          }
+          break;
+        }
         appendNotice(entry, level, event.text, event.code);
-        entry.liveTurn?.parts.push({ type: 'notice', level, text: event.text, ...(event.code ? { code: event.code } : {}) });
+        entry.liveTurn?.parts.push(part);
         break;
       }
       case 'turn-completed':

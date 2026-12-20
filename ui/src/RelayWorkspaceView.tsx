@@ -1558,6 +1558,24 @@ export function RelayWorkspaceView({
                       />
                     }
                     roleLabels={{ assistant: activeIdentityName }}
+                    onOpenDesktop={
+                      (effectiveNativeCommands?.openDesktop ??
+                        (relayTargetId
+                          ? Boolean(
+                              deriveCatalog?.adapterCapabilities?.[relayTargetId]?.openDesktop ||
+                                effectiveAdapterCapabilities?.[relayTargetId]?.openDesktop,
+                            )
+                          : false))
+                        ? async () => {
+                            try {
+                              await handleOpenDesktop();
+                            } catch (err) {
+                              onStatus(formatVortexError(err), true);
+                            }
+                          }
+                        : undefined
+                    }
+                    onInterrupt={isRunning && !previewing ? handleStop : undefined}
                   />
                 </div>
               ) : null;

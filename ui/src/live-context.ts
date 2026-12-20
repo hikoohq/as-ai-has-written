@@ -1,4 +1,9 @@
-import type { HarnessMessage, HarnessSessionMetrics, HarnessTurnEvent } from "@hikoo-core/ai-law-contracts";
+import {
+  DESKTOP_APPROVAL_STALL_CODE,
+  type HarnessMessage,
+  type HarnessSessionMetrics,
+  type HarnessTurnEvent,
+} from "@hikoo-core/ai-law-contracts";
 import { applyTurnEventToLiveTurn, type SessionLiveTurn } from "@hikoo-core/ai-weaver-ui/react";
 import type { ContextNotice, DirectFailure as DirectFailureItem } from "../../src/contract.js";
 import type { PrivateNativeCommandsSnapshot } from "../../src/native-command-policy.js";
@@ -273,6 +278,10 @@ export function applyLiveTurnEvent(
   }
   const now = new Date().toISOString();
   if (event.type === "notice") {
+    const liveTurn = current ? applyTurnEventToLiveTurn(current, event) : null;
+    if (event.code === DESKTOP_APPROVAL_STALL_CODE) {
+      return { liveTurn, terminal: false };
+    }
     const notice: ContextNotice = {
       ts: now,
       level: event.level ?? "warn",
@@ -281,14 +290,14 @@ export function applyLiveTurnEvent(
     };
     // Avoid synthesizing a fake "live-notice" running bubble when no turn is active.
     return {
-      liveTurn: current ? applyTurnEventToLiveTurn(current, event) : null,
+      liveTurn,
       notice,
       terminal: false,
     };
   }
   if (event.type === "session-closed") {
     return {
-      liveTurn: current,
+      liveTurn: current ? applyTurnEventToLiveTurn(current, event) : null,
       ...(event.reason
         ? { notice: { ts: now, level: "error" as const, code: "SESSION_CLOSED", text: event.reason } }
         : {}),
@@ -374,7 +383,7 @@ export function recordInFlightTurnEvent(buf: InFlightTurnBuffer, event: HarnessT
     buf.touchedMessageIds.add(msgId);
     if (buf.startedEmpty) buf.events.push(event);
   }
-  if (event.type === "notice") {
+  if (event.type === "notice" && event.code !== DESKTOP_APPROVAL_STALL_CODE) {
     buf.notices.push({
       ts: new Date().toISOString(),
       level: event.level ?? "warn",
@@ -395,8 +404,10 @@ const TOOL_STATUS_RANK: Record<string, number> = {
 };
 
 function liveTurnProgressScore(turn: SessionLiveTurn): number {
-  let score = turn.parts.length * 4;
+  let score = 0;
   for (const part of turn.parts) {
+    if (part.type === "notice" && part.code === DESKTOP_APPROVAL_STALL_CODE) continue;
+    score += 4;
     if (part.type === "text" || part.type === "reasoning") {
       score += part.text.length;
     } else if (part.type === "tool") {

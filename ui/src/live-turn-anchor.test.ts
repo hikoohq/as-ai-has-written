@@ -1,5 +1,6 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { DESKTOP_APPROVAL_STALL_CODE } from "@hikoo-core/ai-law-contracts";
 import {
   applyLiveTurnEvent,
   createInFlightTurnBuffer,
@@ -220,5 +221,54 @@ describe("#7/#12 live-turn anchoring, persisted reply sorting, and group multi-p
     assert.equal(reconciled?.anchorSeq, 7);
     const toolPart = reconciled?.parts.find((p) => p.type === "tool" && p.callId === "c1");
     assert.equal(toolPart?.type === "tool" ? toolPart.status : undefined, "completed");
+  });
+
+  it("prevents stale desktop stall snapshots from resurrecting over progressed local turns and excludes stall from recent notices", () => {
+    const stallPart = {
+      type: "notice" as const,
+      level: "warn" as const,
+      code: DESKTOP_APPROVAL_STALL_CODE,
+      text: "Desktop approval dialog may be waiting for confirmation in the native app window.",
+    };
+    const snapshotTurn = {
+      messageId: "turn-stall",
+      anchorSeq: 5,
+      parts: [stallPart],
+      status: "running" as const,
+    };
+    const localTurn = {
+      messageId: "turn-stall",
+      parts: [{ type: "text" as const, text: "OK" }],
+      status: "running" as const,
+    };
+    const buf = createInFlightTurnBuffer(false);
+    const reconciled = reconcileLiveTurnSnapshot(snapshotTurn, localTurn, buf);
+    assert.equal(reconciled?.anchorSeq, 5);
+    assert.deepEqual(reconciled?.parts, [{ type: "text", text: "OK" }]);
+
+    // applyLiveTurnEvent & recordInFlightTurnEvent never push DESKTOP_APPROVAL_STALL into recentNotices / buf.notices.
+    const stallEvent = {
+      type: "notice" as const,
+      level: "warn" as const,
+      code: DESKTOP_APPROVAL_STALL_CODE,
+      messageId: "turn-stall",
+      text: stallPart.text,
+    };
+    const appliedStall = applyLiveTurnEvent(localTurn, stallEvent);
+    assert.equal(appliedStall.notice, undefined);
+    assert.equal(
+      appliedStall.liveTurn?.parts.filter((p) => p.type === "notice" && p.code === DESKTOP_APPROVAL_STALL_CODE).length,
+      1,
+    );
+    recordInFlightTurnEvent(buf, stallEvent);
+    assert.equal(buf.notices.length, 0);
+
+    // session-closed strips any remaining stall part from liveTurn.
+    const closed = applyLiveTurnEvent(appliedStall.liveTurn, { type: "session-closed", reason: "eof" });
+    assert.equal(closed.terminal, true);
+    assert.equal(
+      closed.liveTurn?.parts.some((p) => p.type === "notice" && p.code === DESKTOP_APPROVAL_STALL_CODE),
+      false,
+    );
   });
 });

@@ -6,6 +6,8 @@ import {
   TranscriptMessage,
   TranscriptQuoteList,
   TranscriptStream,
+  formatVortexError,
+  useUiBridge,
   useUiLocale,
   type FileLinkTarget,
   type SessionLiveTurn,
@@ -807,6 +809,7 @@ export function SecretaryChatList({
   onSend,
   onStatus,
 }: SecretaryChatListProps) {
+  const bridge = useUiBridge();
   const locale = useUiLocale();
   const { identities: ctxIdentities } = useWrittenIdentityContext();
   const effectiveIdentities = identities ?? ctxIdentities;
@@ -939,6 +942,39 @@ export function SecretaryChatList({
           />
         }
         roleLabels={{ assistant: secretaryName }}
+        onOpenDesktop={
+          nativeCommands?.openDesktop && onOpenDesktop
+            ? async () => {
+                try {
+                  await onOpenDesktop();
+                } catch (err) {
+                  onStatus(formatVortexError(err), true);
+                }
+              }
+            : undefined
+        }
+        onInterrupt={
+          activeRunning || activeBusy
+            ? canInterrupt && bridge
+              ? async () => {
+                  try {
+                    await bridge.invoke("secretary.session.interrupt", { secretaryId });
+                    onStatus("已请求中断当前回合。");
+                  } catch (err) {
+                    onStatus(formatVortexError(err), true);
+                  }
+                }
+              : alternativeActions?.stop
+                ? async () => {
+                    try {
+                      await alternativeActions.stop!();
+                    } catch (err) {
+                      onStatus(formatVortexError(err), true);
+                    }
+                  }
+                : undefined
+            : undefined
+        }
       />
     </div>
   ) : null;

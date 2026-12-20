@@ -262,7 +262,9 @@ body {
   .written-detail-bar .written-ctx-fallback-pill {
     max-width: min(116px, 100%);
   }
-  .written-sec-detail-bar .written-sec-approval-select {
+  .written-sec-detail-bar .written-sec-approval-select,
+  .written-detail-bar .relay-permission-select-wrap,
+  .written-detail-bar .relay-permission-select {
     display: none;
   }
 }
@@ -5535,6 +5537,50 @@ b .written-mention-inline {
   color: var(--sp-ink-3);
   padding-inline: 3px;
   font-variant-numeric: tabular-nums;
+}
+
+.relay-permission-select-wrap {
+  display: inline-flex;
+  min-width: 0;
+  max-width: min(196px, 100%);
+  flex: 0 1 auto;
+}
+
+.relay-permission-select-wrap.is-disabled {
+  cursor: not-allowed;
+}
+
+.relay-permission-select-wrap.is-disabled .paper-select-trigger {
+  pointer-events: none;
+}
+
+.relay-permission-select {
+  width: auto;
+  min-width: 0;
+  max-width: min(196px, 100%);
+  flex: 0 1 auto;
+}
+
+.paper-select-popover:has(.paper-select-option-desc) {
+  max-width: min(38rem, calc(100vw - 16px));
+}
+
+.paper-select-option:has(.paper-select-option-desc) {
+  align-items: flex-start;
+  padding-block: 6px;
+}
+
+.paper-select-option:has(.paper-select-option-desc) .paper-select-check {
+  margin-top: 3px;
+}
+
+.paper-select-option-desc {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  font-family: inherit;
+  line-height: 1.45;
 }
 
 .relay-transcript {

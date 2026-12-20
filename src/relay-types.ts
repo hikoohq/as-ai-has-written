@@ -1,4 +1,4 @@
-import type { ChatImageAttachment, CoreIdentityRef, HarnessSessionMetrics, HarnessSessionStatus, QuotaScopeRef } from '@hikoo-core/ai-law-contracts';
+import { EXECUTION_PERMISSION_MODES, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessSessionMetrics, type HarnessSessionStatus, type QuotaScopeRef } from '@hikoo-core/ai-law-contracts';
 import { nonEmptyStringSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { chatImagesSchema } from './attachments.js';
 import type { LiveTurnSnapshot } from './live-turns.js';
@@ -50,6 +50,7 @@ export interface RelayThreadMeta {
   workspaceId: string;
   title: string;
   status: 'idle' | 'active' | 'archived';
+  permissionMode?: ExecutionPermissionMode;
   activeTurnId?: string;
   queuedUserSeqs?: number[];
   lastSeq: number;
@@ -65,7 +66,7 @@ export interface RelayThreadMeta {
   updatedAt: string;
 }
 export interface RelayThreadSummary extends Pick<RelayThreadMeta,
-  'id' | 'workspaceId' | 'title' | 'status' | 'activeTurnId' | 'lastSeq' | 'lastCompletedSeq' | 'lastCompletedAt' |
+  'id' | 'workspaceId' | 'title' | 'status' | 'permissionMode' | 'activeTurnId' | 'lastSeq' | 'lastCompletedSeq' | 'lastCompletedAt' |
   'currentIdentityRef' | 'createdAt' | 'updatedAt'> {
   workspaceName?: string;
   activeSince?: string;
@@ -153,13 +154,15 @@ const relayOverrideFields = {
   reasoningEffort: relayEffortSchema.nullable().optional(),
   contextWindowTokens: relayContextWindowSchema.nullable().optional(),
 };
+const permissionModeSchema = z.enum(EXECUTION_PERMISSION_MODES);
 export const relayInputs = {
   list: z.strictObject({ workspaceId: workspaceId.optional() }),
-  create: z.strictObject({ workspaceId, title, identityRef: coreIdentityRefSchema.optional() }),
+  create: z.strictObject({ workspaceId, title, identityRef: coreIdentityRefSchema.optional(), permissionMode: permissionModeSchema.optional() }),
   get: threadInput.extend({ limit: z.number().int().min(1).max(500).optional() }),
   nativeCommands: threadInput.extend({ identityRef: coreIdentityRefSchema.optional() }),
   updatePolicy: threadInput.extend({
     title, currentIdentityRef: coreIdentityRefSchema.optional(),
+    permissionMode: permissionModeSchema.optional(),
     identityOverride: z.strictObject({ identityRef: coreIdentityRefSchema.optional(), ...relayOverrideFields }).optional(),
   }),
   delete: threadInput,

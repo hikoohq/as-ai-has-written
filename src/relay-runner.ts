@@ -3,7 +3,7 @@ import { readdir, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { busy, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isValidHikooId, isVortexError, notFound, notSupported,
-  type ChatImageAttachment, type CoreIdentityItem, type CoreIdentityRef, type HarnessCapabilities, type HarnessImageAttachment,
+  type ChatImageAttachment, type CoreIdentityItem, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessCapabilities, type HarnessImageAttachment,
   type HarnessTurnEvent, type HarnessTurnResult, type IdentitiesListResult,
   type HarnessSessionStatus, type PluginLogger, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { memberPaths, readCatalog, readGroup, resolveSessionRoute, subagentWorktreeMemberId, worktreePath, type Document } from '@hikoo-core/ai-scroll-spec';
@@ -59,8 +59,11 @@ interface Turn extends RelayScope {
 }
 type HeldSession = { identityKey: string; identityRef: CoreIdentityRef; displayName?: string; model?: string;
   appliedOverride?: RelayIdentityOverride; session: RelaySession };
+const relayPermissionMode = (meta: Pick<RelayThreadMeta, 'permissionMode'>): ExecutionPermissionMode =>
+  meta.permissionMode ?? 'full-access';
 type RelayCommand = { id: string; status?: HarnessSessionStatus; cancellation?: AbortController; summarizingFrom?: string };
-type RelayTakeover = { scope: RelayScope; participant: RelayParticipantSession; title: string; held?: HeldSession; history: TuiHistory };
+type RelayTakeover = { scope: RelayScope; participant: RelayParticipantSession; title: string; permissionMode: ExecutionPermissionMode;
+  held?: HeldSession; history: TuiHistory };
 
 type OverridePatch = Pick<RelayInput<'send'>, keyof RelayIdentityOverride>;
 
@@ -157,20 +160,24 @@ export class RelayService {
       },
       stopHeadless: key => this.closeHeld(key, 'session_switched'),
       prepare: async (key, attach) => {
-        const { scope, participant, title, history } = target(key);
+        const { scope, participant, title, permissionMode, history } = target(key);
         await history.start(participant.recordId);
         return remote.prepare({ workspaceId: scope.workspaceId, relayThreadId: scope.threadId,
-          recordId: participant.recordId, title, ...(attach && { sessionId: this.sessions.get(key)?.session.id }) }, attach);
+          recordId: participant.recordId, title, permissionMode,
+          ...(attach && { sessionId: this.sessions.get(key)?.session.id }) }, attach);
       },
       openTerminal: remote.openTerminal,
       closeTerminal: remote.closeTerminal,
       resumeHeadless: async (key, mode) => {
-        const { participant, held, history } = target(key);
+        const { participant, held, permissionMode, history } = target(key);
         await this.requireInteractiveBinding(participant.identityRef);
         await history.finish(participant.recordId);
         if (mode === 'attach' && await remote.canAttach(this.sessions.get(key)?.session.id)) return;
         if (mode === 'attach') await this.closeHeld(key, 'session_switched');
-        const session = await this.members.call<RelaySession>('sessions.resume', { recordId: participant.recordId });
+        const session = await this.members.call<RelaySession>('sessions.resume', {
+          recordId: participant.recordId,
+          permissionMode,
+        });
         const { appliedOverride } = participant;
         this.hold(target(key).scope, { identityKey: identityKey(participant.identityRef), identityRef: participant.identityRef,
           displayName: held?.displayName, model: appliedOverride?.model ?? held?.model, session,
@@ -234,11 +241,11 @@ export class RelayService {
             if (error?.code !== 'NOT_FOUND' && !(error instanceof SyntaxError)) throw error;
           });
           if (!state) return;
-          const { id, title, status, activeTurnId, lastSeq, lastCompletedSeq, lastCompletedAt,
+          const { id, title, status, permissionMode, activeTurnId, lastSeq, lastCompletedSeq, lastCompletedAt,
             currentIdentityRef, participantSessions, createdAt, updatedAt } = state.meta;
           const key = threadKey(scope), turn = this.activeTurns.get(key);
           const activeSince = status === 'active' ? turn?.startedAt ?? updatedAt : undefined;
-          return { id, workspaceId: workspace.id, workspaceName: workspace.name, title, status, activeTurnId, lastSeq,
+          return { id, workspaceId: workspace.id, workspaceName: workspace.name, title, status, permissionMode, activeTurnId, lastSeq,
             ...(lastCompletedSeq !== undefined && { lastCompletedSeq, lastCompletedAt }),
             currentIdentityRef, participantKeys: Object.keys(participantSessions), createdAt, updatedAt,
             ...(activeSince && { activeSince }), stoppable: Boolean(turn) };
@@ -261,7 +268,7 @@ export class RelayService {
     if (p.identityRef) await this.requireInteractiveBinding(p.identityRef);
     const scope = { root, threadId: id, workspaceId: p.workspaceId };
     const meta: RelayThreadMeta = { specVersion: '1', id, workspaceId: p.workspaceId, title: p.title || '多身份接力',
-      status: 'idle', lastSeq: 0, currentIdentityRef: p.identityRef,
+      status: 'idle', permissionMode: p.permissionMode ?? 'full-access', lastSeq: 0, currentIdentityRef: p.identityRef,
       participantSessions: {}, sourceEchoKey, createdAt: ts, updatedAt: ts };
     await this.disk.create(scope, meta, seedText);
     this.changed(scope, true);
@@ -342,7 +349,7 @@ export class RelayService {
       this.requireNoCommand(key);
       if (this.takeovers.has(key)) throw busy('请先退出接力 TUI。');
       const active = meta.status === 'active' || this.activeTurns.has(key) || Boolean(meta.queuedUserSeqs?.length);
-      if (p.currentIdentityRef && active)
+      if ((p.currentIdentityRef || p.permissionMode !== undefined) && active)
         throw busy('请先结束当前接力回合。');
       const selected = p.currentIdentityRef && await this.requireInteractiveBinding(p.currentIdentityRef);
       if (p.identityOverride) {
@@ -356,10 +363,16 @@ export class RelayService {
           await this.members.requireInteractiveHarness(binding.identity.targetId, binding.adapters);
         updateIdentityOverride(meta, ref, p.identityOverride, binding.capabilities);
       }
+      const permissionChanged = p.permissionMode !== undefined && p.permissionMode !== relayPermissionMode(meta);
       if (p.title) meta.title = p.title;
       if (p.currentIdentityRef) meta.currentIdentityRef = p.currentIdentityRef;
+      if (p.permissionMode !== undefined) meta.permissionMode = p.permissionMode;
       meta.updatedAt = stamp();
       await this.disk.saveMeta(state);
+      if (permissionChanged) {
+        const held = this.sessions.get(key);
+        if (held) await this.closeForSwitch(key, held);
+      }
       this.changed(scope);
       return meta;
     });
@@ -561,7 +574,10 @@ export class RelayService {
     try {
       if (!live && held) await this.closeForSwitch(key, held);
       this.requireRunning();
-      const session = live ?? (temporary = await this.members.call<RelaySession>('sessions.resume', { recordId: participant.recordId }));
+      const session = live ?? (temporary = await this.members.call<RelaySession>('sessions.resume', {
+        recordId: participant.recordId,
+        permissionMode: relayPermissionMode(meta),
+      }));
       const liveStatus = await commands.idle(session.id, status);
       if (session.recordId !== participant.recordId || liveStatus.nativeSessionId !== participant.nativeSessionId)
         throw failedPrecondition('当前原生会话与接力记录不一致。', { code: 'COMMAND_RELAY_REUSE_REQUIRED' });
@@ -626,7 +642,8 @@ export class RelayService {
       const { paths } = staged;
       const area = { root: scope.root, parent: paths.dir }, events = await this.disk.events(paths);
       if (signal.aborted) return stopped();
-      const modelSummary = source && await this.handoffSummary(scope, source, signal, from, focus);
+      const permissionMode = relayPermissionMode(meta);
+      const modelSummary = source && await this.handoffSummary(scope, source, permissionMode, signal, from, focus);
       if (signal.aborted) return stopped();
       const summary = (modelSummary ?? (await buildRelayContext(area, events, {
         previousSeq: meta.lastSeq, checkpoint: meta.checkpoint, maxChars: 3_500,
@@ -643,7 +660,7 @@ export class RelayService {
       if (signal.aborted) return stopped();
       this.requireRunning();
       const previousRecordId = previous?.recordId ?? source?.recordId;
-      const options = await Promise.race([this.openOptions(scope, identity, meta.title, desired), cancelled]);
+      const options = await Promise.race([this.openOptions(scope, identity, meta.title, permissionMode, desired), cancelled]);
       if (!options || signal.aborted) return stopped();
       opening = this.members.call<RelaySession>('sessions.open', {
         ...ref, ...options, handoff: { prompt: header + '\n\n' + context },
@@ -693,7 +710,8 @@ export class RelayService {
     }
   }
 
-  private async handoffSummary(scope: RelayScope, source: RelayParticipantSession, signal: AbortSignal, identity?: CoreIdentityItem, focus?: string) {
+  private async handoffSummary(scope: RelayScope, source: RelayParticipantSession, permissionMode: ExecutionPermissionMode,
+    signal: AbortSignal, identity?: CoreIdentityItem, focus?: string) {
     const key = threadKey(scope);
     const held = this.sessions.get(key), live = held?.session.recordId === source.recordId ? held.session : undefined;
     const stopped = () => signal.aborted || this.disposed;
@@ -712,7 +730,7 @@ export class RelayService {
       if (stopped()) return;
       if (!live) {
         temporary = await Promise.race([
-          this.members.call<RelaySession>('sessions.resume', { recordId: source.recordId }).then(session => {
+          this.members.call<RelaySession>('sessions.resume', { recordId: source.recordId, permissionMode }).then(session => {
             if (!waiting.signal.aborted && !this.disposed) return session;
             void this.retireSession(session.id);
           }),
@@ -785,7 +803,7 @@ export class RelayService {
       if (held && held.session.recordId !== participant.recordId) throw busy('接力身份会话正在切换。');
       const history = this.histories.get(key) ?? new TuiHistory(this.members.host, this.logger);
       this.histories.set(key, history);
-      this.takeovers.set(key, { scope, participant, title: meta.title, held, history });
+      this.takeovers.set(key, { scope, participant, title: meta.title, permissionMode: relayPermissionMode(meta), held, history });
     });
     const { terminalId, mode } = await this.tui.enterTui(key, { interruptIfRunning: p.interruptIfRunning });
     return { terminalId, mode };
@@ -832,10 +850,11 @@ export class RelayService {
     return binding;
   }
 
-  private async openOptions(scope: RelayScope, identity: CoreIdentityItem, title: string, desired?: RelayIdentityOverride) {
+  private async openOptions(scope: RelayScope, identity: CoreIdentityItem, title: string,
+    permissionMode: ExecutionPermissionMode, desired?: RelayIdentityOverride) {
     const caps = await this.members.adapterCapabilities(identity.targetId);
     const mounted = caps?.mcp !== false || identity.targetId === 'antigravity';
-    return { cwd: scope.root, relayThreadId: scope.threadId,
+    return { cwd: scope.root, relayThreadId: scope.threadId, permissionMode,
       ...(mounted && { hostMcp: [{ name: HOST_MCP_BY_SCOPE.relay }] }),
       extra: { title, systemPrompt: buildRelaySystemPrompt(identity, mounted), ...desired },
     };
@@ -929,7 +948,12 @@ export class RelayService {
         } else {
           if (held) await this.closeForSwitch(key, held);
           if (turn.stopping) return;
-          try { session = await this.members.call<RelaySession>('sessions.resume', { recordId: participant.recordId }); }
+          try {
+            session = await this.members.call<RelaySession>('sessions.resume', {
+              recordId: participant.recordId,
+              permissionMode: relayPermissionMode(turn.meta),
+            });
+          }
           catch (error) {
             if (!isVortexError(error) || ![error.code, error.details?.code].some(code => typeof code === 'string' && fallbackCodes.has(code))) throw error;
             plan = planRelaySync({ ...route, resumeFailed: true });
@@ -943,7 +967,7 @@ export class RelayService {
         }
         if (held) await this.closeForSwitch(key, held);
         if (turn.stopping) return;
-        const options = await this.openOptions(turn, identity, turn.meta.title, desired);
+        const options = await this.openOptions(turn, identity, turn.meta.title, relayPermissionMode(turn.meta), desired);
         if (turn.stopping) return;
         session = await this.members.call<RelaySession>('sessions.open', { ...turn.ref, ...options });
       }

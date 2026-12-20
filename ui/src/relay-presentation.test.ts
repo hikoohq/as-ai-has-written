@@ -6,6 +6,7 @@ import { i18n } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
 import { formatWrittenError } from "./written-errors.js";
 import {
+  buildRelayPermissionOptions,
   classifyHandoffEvent,
   formatCheckpointAnchor,
   formatCheckpointCardTitle,
@@ -16,6 +17,7 @@ import {
   resolveHistoricalSubagentRun,
   resolveHistoricalSubagentStatus,
   resolveRelayActivityState,
+  resolveRelayPermissionMode,
   shouldShowCommandReceipt,
   shouldSuppressAssistantSyncChip,
 } from "./relay-presentation.js";
@@ -358,6 +360,8 @@ describe("relay-presentation: 3-state handoff, syncMode, bilingual copy & orphan
     assert.equal(drawerSrc.includes("subagentPolicy"), false);
     assert.equal(drawerSrc.includes("SUBAGENT_MODE_OPTIONS"), false);
     assert.equal(drawerSrc.includes("子 Agent"), false);
+    assert.match(drawerSrc, /footer=\{/);
+    assert.match(drawerSrc, /form="relay-create-form"/);
   });
 
   it("enforces zero hardcoded hex, zero transition:all, removed dead classes, and 390px responsive rules in relay CSS", () => {
@@ -387,11 +391,78 @@ describe("relay-presentation: 3-state handoff, syncMode, bilingual copy & orphan
       ".relay-seed-card.is-checkpoint",
       ".relay-summarizing-bar",
       ".relay-delete-error",
+      ".relay-permission-select",
+      ".paper-select-popover:has(.paper-select-option-desc)",
+      ".paper-select-option-desc",
+      "white-space: normal",
       "@media (max-width: 44rem)",
       "overflow-wrap: anywhere",
       "overflow-x: auto",
     ]) {
       assert.ok(relayCss.includes(required), `Missing required relay CSS rule: ${required}`);
+    }
+    assert.ok(css.includes(".written-detail-bar .relay-permission-select"), "Missing narrow-bar hide rule for relay permission select");
+  });
+
+  it("normalizes relay permission mode to full-access and builds bilingual options without raw enum labels", () => {
+    assert.equal(resolveRelayPermissionMode(undefined), "full-access");
+    assert.equal(resolveRelayPermissionMode("invalid"), "full-access");
+    for (const mode of ["inherit", "read-only", "edits", "full-access"] as const) {
+      assert.equal(resolveRelayPermissionMode(mode), mode);
+    }
+
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const zhOpts = buildRelayPermissionOptions();
+      assert.deepEqual(
+        zhOpts.map((opt) => [opt.value, opt.label]),
+        [
+          ["inherit", "跟随引擎默认"],
+          ["read-only", "只读分析"],
+          ["edits", "允许改文件"],
+          ["full-access", "完全自主执行"],
+        ],
+      );
+      for (const opt of zhOpts) {
+        assert.ok(opt.description && opt.description.length > 0);
+        assert.notEqual(opt.label, opt.value);
+      }
+
+      i18n.set("en");
+      const enOpts = buildRelayPermissionOptions();
+      assert.deepEqual(
+        enOpts.map((opt) => [opt.value, opt.label]),
+        [
+          ["inherit", "Engine Default"],
+          ["read-only", "Read-Only"],
+          ["edits", "Allow File Edits"],
+          ["full-access", "Full Autonomous"],
+        ],
+      );
+      for (const opt of enOpts) {
+        assert.equal(CJK_RE.test(opt.label), false, `Chinese leaked in English label: ${opt.label}`);
+        assert.equal(CJK_RE.test(opt.description ?? ""), false, `Chinese leaked in English desc: ${opt.description}`);
+        assert.notEqual(opt.label, opt.value);
+      }
+
+      for (const [key, vars] of [
+        ["written.relay.permission.label", undefined],
+        ["written.relay.permission.aria", undefined],
+        ["written.relay.permission.createHint", undefined],
+        ["written.relay.permission.morePrefix", undefined],
+        ["written.relay.permission.titleIdle", { mode: "Full Autonomous" }],
+        ["written.relay.permission.disabledRunning", undefined],
+        ["written.relay.permission.disabledTui", undefined],
+        ["written.relay.permission.switching", undefined],
+        ["written.relay.permission.changed", { mode: "Read-Only" }],
+      ] as const) {
+        const rendered = t(key, "", vars);
+        assert.ok(rendered.length > 0, `Empty English translation for ${key}`);
+        assert.equal(CJK_RE.test(rendered), false, `Chinese leaked in ${key}: ${rendered}`);
+      }
+    } finally {
+      i18n.set(prevLocale);
     }
   });
 });

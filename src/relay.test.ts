@@ -1308,3 +1308,101 @@ test('relay appends idle async-reply idempotently and preserves participant sync
   assert.equal(latest?.type, 'assistant');
   if (latest?.type === 'assistant') assert.equal(latest.syncMode, 'reuse');
 });
+
+test('relay persists and forwards permissionMode across create, legacy fallback, updatePolicy, commands and TUI', async t => {
+  const f = await relayFixture(t);
+
+  // 1) Default thread created by relayFixture gets full-access, exposed in get & list and sent to sessions.open.
+  assert.equal((await f.get()).meta.permissionMode, 'full-access');
+  const listed = await f.rpc<RelayThreadSummary[]>('relay.list', { workspaceId: f.key.workspaceId });
+  assert.equal(listed.find(row => row.id === f.key.threadId)?.permissionMode, 'full-access');
+  await f.turn('initial turn', a);
+  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'full-access');
+
+  // 2) Explicit read-only on relay.create propagates to meta, list, and sessions.open.
+  const roMeta = await f.rpc<RelayThreadMeta>('relay.create', {
+    workspaceId: f.key.workspaceId,
+    title: 'Read Only',
+    identityRef: a,
+    permissionMode: 'read-only',
+  });
+  assert.equal(roMeta.permissionMode, 'read-only');
+  const roKey = { workspaceId: f.key.workspaceId, threadId: roMeta.id };
+  const roList = await f.rpc<RelayThreadSummary[]>('relay.list', { workspaceId: f.key.workspaceId });
+  assert.equal(roList.find(row => row.id === roMeta.id)?.permissionMode, 'read-only');
+  await f.rpc('relay.send', { ...roKey, text: 'inspect', identityRef: a });
+  await until(async () => (await f.rpc<RelayThreadDetailResponse>('relay.get', roKey)).meta.status === 'idle');
+  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'read-only');
+
+  // 3) Legacy disk meta lacking permissionMode normalizes to full-access across get, list and open.
+  const legacyMeta = await f.rpc<RelayThreadMeta>('relay.create', {
+    workspaceId: f.key.workspaceId,
+    title: 'Legacy',
+    identityRef: a,
+  });
+  const legacyPaths = relayThreadPaths(f.root, legacyMeta.id);
+  const rawLegacy = JSON.parse(await readFile(legacyPaths.meta, 'utf8')) as Record<string, unknown>;
+  delete rawLegacy.permissionMode;
+  await writeFile(legacyPaths.meta, JSON.stringify(rawLegacy));
+  const legacyKey = { workspaceId: f.key.workspaceId, threadId: legacyMeta.id };
+  assert.equal((await f.rpc<RelayThreadDetailResponse>('relay.get', legacyKey)).meta.permissionMode, 'full-access');
+  const legacyList = await f.rpc<RelayThreadSummary[]>('relay.list', { workspaceId: f.key.workspaceId });
+  assert.equal(legacyList.find(row => row.id === legacyMeta.id)?.permissionMode, 'full-access');
+  await f.rpc('relay.send', { ...legacyKey, text: 'run legacy', identityRef: a });
+  await until(async () => (await f.rpc<RelayThreadDetailResponse>('relay.get', legacyKey)).meta.status === 'idle');
+  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'full-access');
+
+  // 4) Switching identity and returning carries permissionMode through sessions.resume.
+  await f.turn('second opinion', b);
+  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'full-access');
+  await f.turn('back to first', a);
+  assert.equal(f.called('sessions.resume').at(-1)?.permissionMode, 'full-access');
+
+  // 5) updatePolicy({ permissionMode }) rejects while a turn is running.
+  const gate = deferred<HarnessTurnResult>();
+  let blockedTurnId = '';
+  f.intercept((method, p) => {
+    if (method === 'harness.send' && p.text === 'blocking turn') {
+      blockedTurnId = String(p.messageId);
+      return gate.promise;
+    }
+  });
+  await f.send('blocking turn', a);
+  await until(() => blockedTurnId !== '');
+  await assert.rejects(f.rpc('relay.updatePolicy', { ...f.key, permissionMode: 'edits' }), { code: 'BUSY' });
+  gate.resolve({ messageId: blockedTurnId, nativeSessionId: 'native', text: 'done', accepted: true, complete: true });
+  f.intercept();
+  await f.idle();
+
+  // 6) Idle permission switch closes the held session and resumes with the new permissionMode (including inherit).
+  const heldBeforeSwitch = (await f.get()).meta.participantSessions['identity:first']?.sessionId;
+  assert.ok(heldBeforeSwitch);
+  const closesBefore = f.called('harness.closeSession').length;
+  const updated = await f.rpc<RelayThreadMeta>('relay.updatePolicy', { ...f.key, permissionMode: 'edits' });
+  assert.equal(updated.permissionMode, 'edits');
+  assert.equal(f.called('harness.closeSession').length, closesBefore + 1);
+  assert.equal(f.called('harness.closeSession').at(-1)?.sessionId, heldBeforeSwitch);
+  assert.equal(f.live.has(heldBeforeSwitch), false);
+
+  await f.turn('after edits switch', a);
+  assert.equal(f.called('sessions.resume').at(-1)?.permissionMode, 'edits');
+
+  // Explicit inherit switch closes held session and forwards 'inherit' on resume, private command, handoff, and TUI.
+  await f.rpc<RelayThreadMeta>('relay.updatePolicy', { ...f.key, permissionMode: 'inherit' });
+  await f.rpc('relay.send', { ...f.key, text: '/compact', identityRef: a });
+  assert.equal(f.called('sessions.resume').at(-1)?.permissionMode, 'inherit');
+
+  // Switch back to read-only before /handoff so both handoff summary resume and new open carry read-only.
+  await f.rpc<RelayThreadMeta>('relay.updatePolicy', { ...f.key, permissionMode: 'read-only' });
+  await f.rpc('relay.send', { ...f.key, text: '/handoff', identityRef: a });
+  assert.equal(f.called('sessions.resume').at(-1)?.permissionMode, 'read-only');
+  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'read-only');
+
+  // 7) TUI enter & exit forward permissionMode to sessions.openTui and resumeHeadless sessions.resume.
+  await f.rpc('relay.enterTui', { ...f.key, identityRef: a });
+  assert.equal(f.called('sessions.openTui').at(-1)?.permissionMode, 'read-only');
+  const resumesBeforeExit = f.called('sessions.resume').length;
+  await f.rpc('relay.exitTui', f.key);
+  assert.equal(f.called('sessions.resume').length, resumesBeforeExit + 1);
+  assert.equal(f.called('sessions.resume').at(-1)?.permissionMode, 'read-only');
+});

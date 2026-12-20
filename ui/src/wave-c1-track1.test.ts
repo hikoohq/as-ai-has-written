@@ -223,11 +223,10 @@ describe("Wave C1 Track 1: Role-first config, chained tier cards & stateless mem
   });
 });
 
-describe("Wave C1 Track 1: Busy send mode preference helper & control resolution", () => {
-  it("reads busySendMode narrowly with safe fallback to queue", () => {
+describe("Wave C1 Track 1: Busy send mode preference & control resolution", () => {
+  it("reads UiPreferences.busySendMode with default fallback to queue", () => {
     assert.equal(readBusySendMode(undefined), "queue");
     assert.equal(readBusySendMode({}), "queue");
-    assert.equal(readBusySendMode({ busySendMode: "invalid" }), "queue");
     assert.equal(readBusySendMode({ busySendMode: "queue" }), "queue");
     assert.equal(readBusySendMode({ busySendMode: "steer" }), "steer");
     assert.equal(readBusySendMode({ busySendMode: "interrupt" }), "interrupt");

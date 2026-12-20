@@ -1,12 +1,13 @@
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 
 export const SECRETARY_ACTION_TITLES_EN: Readonly<Record<string, string>> = {
-  // selfAndPreferences (25)
+  // selfAndPreferences (26)
   "self.configure": "Update Secretary Settings",
   "preferences.get": "View App Preferences",
   "autostart.get": "View Autostart Setting",
   "preferences.update": "Update App Preferences",
   "autostart.set": "Update Autostart Setting",
+  "feedback.submit": "Submit Product Feedback / Issue",
   "listPrefs.set": "Update Sidebar List Preferences",
   "listPrefs.setMany": "Batch Update Sidebar Preferences",
   "listPrefs.archiveCompleted": "Archive Completed Project Groups",

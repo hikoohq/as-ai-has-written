@@ -74,10 +74,13 @@ describe("secretary governance UI titles & bilingual i18n (AC-1.5)", () => {
         assert.equal(secretaryActionTitle(action, "中文兜底"), title);
       }
       assert.equal(SECRETARY_ACTION_TITLES_EN["relay.updatePolicy"], "Update Relay Thread Settings");
+      assert.equal(SECRETARY_ACTION_TITLES_EN["feedback.submit"], "Submit Product Feedback / Issue");
+      assert.equal(secretaryActionTitle("feedback.submit", "提交产品反馈 / Issue"), "Submit Product Feedback / Issue");
       assert.equal("relay.subagent.transcript" in SECRETARY_ACTION_TITLES_EN, false);
       assert.equal("relay.subagent.stop" in SECRETARY_ACTION_TITLES_EN, false);
       assert.equal("relay.subagent.cleanupWorktree" in SECRETARY_ACTION_TITLES_EN, false);
       i18n.set("zh-CN");
+      assert.equal(secretaryActionTitle("feedback.submit", "提交产品反馈 / Issue"), "提交产品反馈 / Issue");
       assert.equal(secretaryActionTitle("secretary.delete", "删除秘书"), "删除秘书");
       assert.equal(secretaryActionTitle("secretary.configure", "修改秘书配置"), "修改秘书配置");
     } finally {

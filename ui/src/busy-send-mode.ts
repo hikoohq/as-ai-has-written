@@ -1,4 +1,4 @@
-import type { BusySendMode } from "./types.js";
+import type { BusySendMode, UiPreferences } from "@hikoo-core/ai-law-contracts";
 
 export type { BusySendMode };
 
@@ -7,13 +7,11 @@ export function isBusySendMode(value: unknown): value is BusySendMode {
 }
 
 /**
- * Narrow helper reading `UiPreferences.busySendMode` without depending on Track 2's
- * `vortex-of-ai` contract update during Wave C1 Phase 1. Defaults to `"queue"`.
+ * Reads `UiPreferences.busySendMode` with default fallback to `"queue"`.
  */
-export function readBusySendMode(preferences: unknown): BusySendMode {
-  if (!preferences || typeof preferences !== "object") return "queue";
-  const raw = (preferences as { busySendMode?: unknown }).busySendMode;
-  return isBusySendMode(raw) ? raw : "queue";
+export function readBusySendMode(preferences?: Pick<UiPreferences, "busySendMode"> | null): BusySendMode {
+  const mode = preferences?.busySendMode;
+  return isBusySendMode(mode) ? mode : "queue";
 }
 
 export interface BusySendControlInput {

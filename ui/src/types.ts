@@ -400,7 +400,7 @@ export function resolveEffectivePermissionMode(
 }
 
 export type MemberMemoryMode = "continuous" | "stateless";
-export type BusySendMode = "queue" | "steer" | "interrupt";
+export type { BusySendMode } from "@hikoo-core/ai-law-contracts";
 
 export type SecretarySessionInfo = Omit<RawSecretarySessionInfo, "capabilities" | "running"> & {
   running?: boolean;

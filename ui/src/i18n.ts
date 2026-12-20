@@ -3281,7 +3281,7 @@ const WRITTEN_MESSAGES: MessageBundle = {
     en: "Bound Identity (Local Engine or Custom Identity)",
   },
   "written.sec.field.identityHint": {
-    "zh-CN": "未装「命途」时可直接选用本机原生引擎（默认）；名称、头像与工具将自动沿用。",
+    "zh-CN": "未在「身份」自定义时可直接选用本机原生引擎（默认）；名称、头像与工具将自动沿用。",
     en: "Select a local native engine or custom identity; its name, avatar, and tools are inherited automatically.",
   },
   "written.sec.field.identityEmpty": { "zh-CN": "（暂不绑定身份）", en: "(No identity bound)" },
@@ -3326,8 +3326,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
 
   // Download-first pending setup & template recommendations
   "written.err.harnessUnconfigured": {
-    "zh-CN": "所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」绑定引擎或改选已就绪身份后再试。",
-    en: "The bound identity has no AI engine configured yet. Configure an engine in Path of AI or pick a ready identity first.",
+    "zh-CN": "所选身份尚未在「身份」配置 AI 引擎（待配置），请先前往「身份」绑定引擎或改选已就绪身份后再试。",
+    en: "The bound identity has no AI engine configured yet. Configure an engine in Identities or pick a ready identity first.",
   },
   "written.identity.pendingSetupTag": { "zh-CN": "待配置引擎", en: "Engine Pending" },
   "written.pendingSetup.badge": { "zh-CN": "待配置", en: "Pending Setup" },
@@ -3379,20 +3379,20 @@ const WRITTEN_MESSAGES: MessageBundle = {
   },
   "written.sec.goSelectIdentity": { "zh-CN": "去绑定身份", en: "Bind Identity" },
   "written.sec.draftIdentityPending": {
-    "zh-CN": "当前所选身份尚未在「命途」配置 AI 引擎，配齐前暂不可启用秘书。",
-    en: "The selected identity has no AI engine configured in Path of AI yet and cannot be enabled until configured.",
+    "zh-CN": "当前所选身份尚未在「身份」配置 AI 引擎，配齐前暂不可启用秘书。",
+    en: "The selected identity has no AI engine configured in Identities yet and cannot be enabled until configured.",
   },
   "written.sec.draftIdentityMissingHarness": {
     "zh-CN": "所选身份绑定的 AI 引擎已失效或未登记，重新绑定前暂不可启用秘书。",
     en: "The AI engine bound to this identity is missing or unregistered and cannot be enabled until re-bound.",
   },
   "written.sec.err.identityPendingSetup": {
-    "zh-CN": "当前所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」配齐引擎或改选已就绪身份后再启用秘书。",
-    en: "The selected identity still needs an AI engine in Path of AI. Configure it or pick a ready identity before enabling.",
+    "zh-CN": "当前所选身份尚未在「身份」配置 AI 引擎（待配置），请先前往「身份」配齐引擎或改选已就绪身份后再启用秘书。",
+    en: "The selected identity still needs an AI engine in Identities. Configure it or pick a ready identity before enabling.",
   },
   "written.sec.err.identityHarnessMissing": {
-    "zh-CN": "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「命途」重新绑定引擎或改选已就绪身份后再启用秘书。",
-    en: "The AI engine bound to the selected identity is missing or unregistered. Re-bind it in Path of AI or pick a ready identity before enabling.",
+    "zh-CN": "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「身份」重新绑定引擎或改选已就绪身份后再启用秘书。",
+    en: "The AI engine bound to the selected identity is missing or unregistered. Re-bind it in Identities or pick a ready identity before enabling.",
   },
   "written.sec.enableBlockedHint": {
     "zh-CN": "请先前往「命途」为绑定身份配置 AI 引擎，或改选已就绪身份后再启用。",
@@ -3956,6 +3956,10 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.composer.groupBusyHintInterrupt": { "zh-CN": "「{name}」忙碌中 · {key} 默认打断并立即发送", en: "“{name}” is busy · {key} interrupts and sends now" },
   "written.composer.busyMulti": { "zh-CN": "{n} 位成员", en: "{n} members" },
   "written.composer.toastSteered": { "zh-CN": "已中途插话注入当前回合。", en: "Injected into the active turn." },
+  "written.composer.toastSteerSubmitting": { "zh-CN": "已提交插话请求，正在等待引擎回执…", en: "Steer submitted; awaiting engine confirmation…" },
+  "written.composer.toastSteerNotSentQueued": { "zh-CN": "当前未能立即插话，已转入排队等待。", en: "Could not steer immediately; queued for next turn." },
+  "written.composer.toastSteerUnverified": { "zh-CN": "插话已提交但结果待确认（不会自动重发），请留意当前回合状态。", en: "Steer sent with unverified receipt (will not auto-resend); check current turn status." },
+  "written.composer.toastSteerQueuedByEngine": { "zh-CN": "引擎已接收并排入当前队列等待处理。", en: "Accepted by the engine and queued in its active queue." },
   "written.composer.toastInterruptedSent": { "zh-CN": "已打断上一回合并立即发送。", en: "Interrupted previous turn and sent." },
   "written.sec.loginNotice.title": { "zh-CN": "需要先完成 CLI 登录", en: "CLI Login Required" },
   "written.sec.loginNotice.text": {
@@ -3977,9 +3981,17 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.groups.initialTask.startModeLabel": { "zh-CN": "建组后启动", en: "Start on Create" },
   "written.groups.initialTask.noteLabel": { "zh-CN": "任务补充说明（选填）", en: "Task Note (Optional)" },
   "written.groups.initialTask.notePh": { "zh-CN": "可补充目标分支、验收标准或参考路径…", en: "Optional branch, acceptance criteria, or reference path…" },
-  "written.groups.startMode.none": { "zh-CN": "暂不自动启动", en: "Do not auto-start" },
-  "written.groups.startMode.lead": { "zh-CN": "自动启动负责人", en: "Start lead automatically" },
-  "written.groups.startMode.all": { "zh-CN": "启动全部已启用成员", en: "Start all enabled members" },
+  "written.groups.startMode.none": { "zh-CN": "暂不自动启动成员", en: "Do not auto-start members" },
+  "written.groups.startMode.lead": { "zh-CN": "仅自动启动负责人", en: "Auto-start lead only" },
+  "written.groups.startMode.all": { "zh-CN": "自动启动全部已启用成员", en: "Auto-start all enabled members" },
+  "written.groups.startMode.inactiveHint": {
+    "zh-CN": "当前项目状态为暂停或已完成，建组后将暂不自动启动成员，恢复为进行中后再启动。",
+    en: "Project status is paused or completed; auto-starting members is deferred until resumed.",
+  },
+  "written.sec.approval.startDeferredInactive": {
+    "zh-CN": "非活动状态（暂不启动成员）",
+    en: "Inactive lifecycle (members will not auto-start)",
+  },
 };
 
 i18n.register(WRITTEN_MESSAGES);

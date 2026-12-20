@@ -35,6 +35,7 @@ import {
 } from "./member-fallback.js";
 import { MemberFallbackChainField } from "./MemberFallbackChainField.js";
 import { resolveOnboardingSecretaryHarness } from "./onboarding-nav.js";
+import { inspectMemberSeatSetup } from "./pending-setup.js";
 import {
   SecretaryApprovalModeField,
   SecretaryDispatchOnlyField,
@@ -319,6 +320,7 @@ export function SecretaryCreatePane({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [saveError, setSaveError] = useState("");
+  const [serverIdentityError, setServerIdentityError] = useState("");
   const fail = (msg: string, focusTarget?: string | HTMLElement | null, openAdv = false) => {
     setSaveError(msg);
     if (openAdv) setAdvancedOpen(true);
@@ -425,14 +427,84 @@ export function SecretaryCreatePane({
       )
     : undefined;
 
+  const draftIdentitySetup = useMemo(
+    () =>
+      enabled && (decodedDraftIdentity.identity || decodedDraftIdentity.harness)
+        ? inspectMemberSeatSetup(
+            {
+              identityRef: identityKey,
+              identity: decodedDraftIdentity.identity,
+              harness: decodedDraftIdentity.harness,
+              fallbackIdentities,
+            },
+            identities,
+          )
+        : { pending: false as const },
+    [
+      enabled,
+      decodedDraftIdentity.identity,
+      decodedDraftIdentity.harness,
+      identityKey,
+      fallbackIdentities,
+      identities,
+    ],
+  );
+
+  const identityUnreadyMessage = useMemo(() => {
+    if (!enabled) return undefined;
+    if (!decodedDraftIdentity.identity && !decodedDraftIdentity.harness) {
+      return t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。");
+    }
+    if (draftIdentitySetup.pending && !draftIdentitySetup.hasUsableFallback) {
+      return draftIdentitySetup.reason === "missing-harness"
+        ? t(
+            "written.sec.err.identityHarnessMissing",
+            "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「身份」重新绑定引擎或改选已就绪身份后再启用秘书。",
+          )
+        : t(
+            "written.sec.err.identityPendingSetup",
+            "当前所选身份尚未在「身份」配置 AI 引擎（待配置），请先前往「身份」配齐引擎或改选已就绪身份后再启用秘书。",
+          );
+    }
+    if (
+      matchedIdentity?.targetId &&
+      adapterCapabilities &&
+      Object.keys(adapterCapabilities).length > 0 &&
+      !adapterCapabilities[matchedIdentity.targetId] &&
+      !draftIdentitySetup.hasUsableFallback
+    ) {
+      return t(
+        "written.err.harnessUnconfigured",
+        "所选身份尚未在「身份」配置 AI 引擎（待配置），请先前往「身份」绑定引擎或改选已就绪身份后再试。",
+      );
+    }
+    if (matchedIdentity && isDispatchOnlyIdentity(matchedIdentity, adapterCapabilities)) {
+      return t(
+        "written.err.dispatchOnlyUnsupported",
+        "所选身份属于「仅群聊派发」桌面适配器，不支持直连秘书或接力工作台，请改绑其他身份。",
+      );
+    }
+    return undefined;
+  }, [
+    enabled,
+    decodedDraftIdentity.identity,
+    decodedDraftIdentity.harness,
+    draftIdentitySetup,
+    matchedIdentity,
+    adapterCapabilities,
+    locale,
+  ]);
+
+  const effectiveIdentityError = identityUnreadyMessage || serverIdentityError || undefined;
+
   const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
     if (pendingOnboardingResolve) return [];
     const issues: PageSaveValidationIssue[] = [];
-    if (enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness) {
+    if (effectiveIdentityError) {
       issues.push({
         fieldId: "sec-create-identity",
         label: t("written.sec.field.identityShort", "绑定身份"),
-        message: t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。"),
+        message: effectiveIdentityError,
       });
     }
     if (!(name.trim() || matchedIdentity?.name.trim())) {
@@ -492,9 +564,7 @@ export function SecretaryCreatePane({
     return issues;
   }, [
     pendingOnboardingResolve,
-    enabled,
-    decodedDraftIdentity.identity,
-    decodedDraftIdentity.harness,
+    effectiveIdentityError,
     name,
     matchedIdentity,
     customId,
@@ -529,6 +599,7 @@ export function SecretaryCreatePane({
       parsedFallback.config.maxWaitHours !== DEFAULT_FALLBACK_MAX_WAIT_HOURS;
     setSaving(true);
     setSaveError("");
+    setServerIdentityError("");
     try {
       const sourceRect = basicCardRef.current?.getBoundingClientRect() ?? null;
       await onCreate(
@@ -564,8 +635,19 @@ export function SecretaryCreatePane({
           errCode === "ALREADY_EXISTS" ||
           detailCode === "SECRETARY_ID_EXISTS" ||
           detailCode === "INVALID_RESOURCE_ID";
+        const isIdentityErr =
+          detailCode === "HARNESS_UNCONFIGURED" ||
+          detailCode === "HARNESS_NOT_FOUND" ||
+          detailCode === "HARNESS_UNAVAILABLE" ||
+          detailCode === "IDENTITY_NOT_FOUND" ||
+          detailCode === "DISPATCH_ONLY_UNSUPPORTED";
         const isFallbackErr = detailCode.startsWith("FALLBACK_");
-        fail(msg, isSecretaryIdErr ? "sec-create-id" : undefined, isSecretaryIdErr || isFallbackErr);
+        if (isIdentityErr) setServerIdentityError(msg);
+        fail(
+          msg,
+          isSecretaryIdErr ? "sec-create-id" : isIdentityErr ? "sec-create-identity" : isFallbackErr ? "sec-create-fallback-chain" : undefined,
+          isSecretaryIdErr || isFallbackErr,
+        );
       }
     } finally {
       if (aliveRef.current) setSaving(false);
@@ -575,6 +657,7 @@ export function SecretaryCreatePane({
   const applySelectedIdentity = (nextVal: string) => {
     identityTouchedRef.current = true;
     setIdentityTouched(true);
+    setServerIdentityError("");
     const nextPrimary = resolvePrimaryIdentityId({ identityRef: nextVal });
     setDraft((prev) => ({
       ...prev,
@@ -667,42 +750,52 @@ export function SecretaryCreatePane({
                     required={enabled}
                     reserveMessageSlot
                     error={
-                      (submitAttempted || identityTouched || dirty) && enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness
-                        ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
+                      (submitAttempted || identityTouched || dirty || Boolean(serverIdentityError) || Boolean(identityKey && identityUnreadyMessage)) &&
+                      effectiveIdentityError
+                        ? effectiveIdentityError
                         : undefined
                     }
                     hint={t(
                       "written.sec.field.identityHint",
-                      "未装「命途」时可直接选用本机原生引擎（默认）；名称、头像与工具将自动沿用。",
+                      "未在「身份」自定义时可直接选用本机原生引擎（默认）；名称、头像与工具将自动沿用。",
                     )}
                   >
-                    <IdentitySelect
-                      options={richIdentityOptions}
-                      value={identityKey}
-                      allowEmpty
-                      emptyLabel={t("written.sec.field.identityEmpty", "（暂不绑定身份）")}
-                      placeholder={t("written.sec.field.identityPh", "请选择本机原生引擎或自定义身份")}
-                      preferredTags={["秘书"]}
-                      emptyAction={makeEmptyScanAction(handleScanHarness)}
-                      onChange={(nextVal) => applySelectedIdentity(nextVal)}
-                      footerAction={{
-                        label: t("written.sec.field.quickDerive", "+ 快速派生身份"),
-                        onClick: () =>
-                          openQuickDerive((created) => {
-                            const nextKey = resolveQuickDeriveInteractiveKey(created, adapterCapabilities);
-                            if (!nextKey) {
-                              fail(
-                                t(
-                                  "written.sec.err.quickDeriveDispatchOnly",
-                                  "刚派生的身份属于「仅群聊派发」桌面适配器，不能用于秘书；身份已创建但未自动填入。",
-                                ),
-                              );
-                              return;
-                            }
-                            applySelectedIdentity(nextKey);
-                          }),
-                      }}
-                    />
+                    <div
+                      aria-invalid={
+                        (submitAttempted || identityTouched || dirty || Boolean(serverIdentityError) || Boolean(identityKey && identityUnreadyMessage)) &&
+                        effectiveIdentityError
+                          ? "true"
+                          : undefined
+                      }
+                    >
+                      <IdentitySelect
+                        options={richIdentityOptions}
+                        value={identityKey}
+                        allowEmpty
+                        emptyLabel={t("written.sec.field.identityEmpty", "（暂不绑定身份）")}
+                        placeholder={t("written.sec.field.identityPh", "请选择本机原生引擎或自定义身份")}
+                        preferredTags={["秘书"]}
+                        emptyAction={makeEmptyScanAction(handleScanHarness)}
+                        onChange={(nextVal) => applySelectedIdentity(nextVal)}
+                        footerAction={{
+                          label: t("written.sec.field.quickDerive", "+ 快速派生身份"),
+                          onClick: () =>
+                            openQuickDerive((created) => {
+                              const nextKey = resolveQuickDeriveInteractiveKey(created, adapterCapabilities);
+                              if (!nextKey) {
+                                fail(
+                                  t(
+                                    "written.sec.err.quickDeriveDispatchOnly",
+                                    "刚派生的身份属于「仅群聊派发」桌面适配器，不能用于秘书；身份已创建但未自动填入。",
+                                  ),
+                                );
+                                return;
+                              }
+                              applySelectedIdentity(nextKey);
+                            }),
+                        }}
+                      />
+                    </div>
                     <EmptyEngineScanBar visible={richIdentityOptions.length === 0} onScan={handleScanHarness} />
                   </Field>
                 </div>

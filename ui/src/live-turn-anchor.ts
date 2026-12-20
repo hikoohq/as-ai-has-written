@@ -63,15 +63,30 @@ export function sortSequencedChatByAnchor<T extends AnchoredSequencedMessage>(
   });
 }
 
+export interface PersistedAnchorEntry {
+  seq: number;
+  id?: string;
+}
+
 export interface LiveTurnCausalGuardOptions {
   /**
-   * Complete persisted message IDs & sequence numbers in the current window (including any rows
-   * hidden by UI filters like "hide system notices"). When omitted, `items` itself is inspected.
+   * Complete persisted records in the current window (including any rows hidden by UI filters
+   * like "hide system notices"). Preferred over separate seq/id lists so seq-to-id matching is exact.
    */
+  allPersistedEntries?: readonly PersistedAnchorEntry[];
+  /** Legacy fallback: persisted sequence numbers in the current window. */
   allPersistedSeqs?: readonly number[];
+  /** Legacy fallback: persisted message IDs in the current window. */
   allPersistedIds?: ReadonlySet<string>;
+  /** Whether older history pages exist before the loaded window (`false` rejects `< minWindowSeq` anchors). */
+  hasMore?: boolean;
   /** True when the user is still submitting a message whose persisted row has not landed yet. */
   submitting?: boolean;
+  /**
+   * True when an actual active turn is running (NOT merely queued messages, private commands, or history).
+   * When `false`, unanchored `"pending"` placeholders are blocked.
+   */
+  hasActiveRun?: boolean;
 }
 
 /**
@@ -89,41 +104,83 @@ export function isLiveTurnCausallyReady<T>(
 
   let minWindowSeq = Infinity;
   let maxWindowSeq = -Infinity;
-  const knownIds = options?.allPersistedIds ? new Set(options.allPersistedIds) : new Set<string>();
-  if (options?.allPersistedSeqs && options.allPersistedSeqs.length > 0) {
+  const knownSeqs = new Set<number>();
+  const knownIds = new Set<string>();
+  const idsBySeq = new Map<number, Set<string>>();
+
+  const recordSeq = (seq: number, id?: string) => {
+    if (!Number.isFinite(seq)) return;
+    if (seq < minWindowSeq) minWindowSeq = seq;
+    if (seq > maxWindowSeq) maxWindowSeq = seq;
+    knownSeqs.add(seq);
+    const trimmed = id?.trim();
+    if (trimmed) {
+      knownIds.add(trimmed);
+      let bucket = idsBySeq.get(seq);
+      if (!bucket) {
+        bucket = new Set<string>();
+        idsBySeq.set(seq, bucket);
+      }
+      bucket.add(trimmed);
+    }
+  };
+
+  if (options?.allPersistedEntries && options.allPersistedEntries.length > 0) {
+    for (const entry of options.allPersistedEntries) {
+      recordSeq(entry.seq, entry.id);
+    }
+  } else if (options?.allPersistedSeqs && options.allPersistedSeqs.length > 0) {
     for (const s of options.allPersistedSeqs) {
-      if (s < minWindowSeq) minWindowSeq = s;
-      if (s > maxWindowSeq) maxWindowSeq = s;
+      recordSeq(s);
+    }
+    if (options.allPersistedIds) {
+      for (const id of options.allPersistedIds) knownIds.add(id);
     }
   } else {
     for (const item of items) {
       const info = getInfo(item);
-      if (info.maxSeq < minWindowSeq) minWindowSeq = info.maxSeq;
-      if (info.maxSeq > maxWindowSeq) maxWindowSeq = info.maxSeq;
-      if (info.ids) {
-        for (const id of info.ids) knownIds.add(id);
+      if (info.ids && info.ids.length > 0) {
+        for (const id of info.ids) recordSeq(info.maxSeq, id);
+      } else {
+        recordSeq(info.maxSeq);
       }
+    }
+    if (options?.allPersistedIds) {
+      for (const id of options.allPersistedIds) knownIds.add(id);
     }
   }
 
   const hasWindow = Number.isFinite(maxWindowSeq);
+  const explicitAnchorId = liveTurn.anchorMessageId?.trim() || "";
 
   if (typeof liveTurn.anchorSeq === "number" && Number.isFinite(liveTurn.anchorSeq)) {
     if (!hasWindow) return false;
     if (liveTurn.anchorSeq > maxWindowSeq) return false;
+    if (liveTurn.anchorSeq < minWindowSeq) {
+      return options?.hasMore !== false;
+    }
+    // In-window anchor: the exact persisted seq must exist in the unfiltered window.
+    if (!knownSeqs.has(liveTurn.anchorSeq)) return false;
+    // When an explicit anchorMessageId is supplied, it must match the persisted record at that seq.
+    if (explicitAnchorId) {
+      const seqIds = idsBySeq.get(liveTurn.anchorSeq);
+      if (seqIds && seqIds.size > 0) return seqIds.has(explicitAnchorId);
+      if (knownIds.size > 0) return knownIds.has(explicitAnchorId);
+    }
     return true;
   }
 
   const anchorId =
-    liveTurn.anchorMessageId?.trim() ||
+    explicitAnchorId ||
     (liveTurn.messageId && liveTurn.messageId !== "pending" ? liveTurn.messageId : "");
   if (anchorId) {
     return knownIds.has(anchorId);
   }
 
-  // Generic placeholder (`messageId === "pending"` with no anchor): never render while a submission
-  // is still in flight or when no persisted message exists in the timeline yet.
+  // Generic placeholder (`messageId === "pending"` with no anchor): never render while submitting,
+  // when no active run is confirmed, or when no persisted message exists in the timeline yet.
   if (options?.submitting) return false;
+  if (options?.hasActiveRun === false) return false;
   return hasWindow;
 }
 

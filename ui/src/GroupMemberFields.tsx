@@ -40,7 +40,9 @@ import {
   memberDraftContentSignature,
   normalizeFallbackIdentities,
   reconcileMemberModalEdit,
+  resolvePrimaryIdentityCandidate,
   resolvePrimaryIdentityId,
+  resolvePrimaryIdentityRef,
 } from "./member-fallback.js";
 import {
   AvatarBadge,
@@ -482,7 +484,10 @@ export function GroupMemberFields({
     if (modal.mode === "add" && onCommitAdd) onCommitAdd(appliedItem);
     else {
       const { key: _dropKey, ...patch } = appliedItem;
-      onUpdate(matchedKey, patch);
+      onUpdate(matchedKey, {
+        ...patch,
+        memoryMode: appliedItem.memoryMode === "stateless" ? "stateless" : undefined,
+      });
     }
     if (showLeadDispatchOnly && isEditingLead && modal.leadDispatchOnly !== modal.initialLeadDispatchOnly) onLeadDispatchOnlyChange?.(modal.leadDispatchOnly);
     closeModalImmediate();
@@ -1107,13 +1112,25 @@ export function GroupMemberFields({
             member.recommendedHarness,
             targetLabel,
           );
+          const effectiveFallbackOrigin = portable ? undefined : member.fallbackOrigin;
+          const primaryIdentityRef = resolvePrimaryIdentityRef({
+            identityRef: member.identityRef,
+            fallbackOrigin: effectiveFallbackOrigin,
+          });
+          const primaryIdentityInfo =
+            identityByValue.get(primaryIdentityRef) ??
+            resolvePrimaryIdentityCandidate({
+              identityRef: member.identityRef,
+              fallbackOrigin: effectiveFallbackOrigin,
+              identities,
+            });
           const hasActiveFallback = chain.fallbacks.some((f) => f.active);
           const primaryOnDuty = !member.fallbackOrigin && !hasActiveFallback && !chain.primary.pending;
           const allTierNodes = [chain.primary, ...chain.fallbacks];
           const describeNodeMeta = (nodeId: string, role: "primary" | "fallback") => {
             const ident =
               role === "primary"
-                ? identityByValue.get(member.identityRef) ??
+                ? primaryIdentityInfo ??
                   identities.find((i) => i.ref?.identity === nodeId || i.ref?.harness === nodeId)
                 : identities.find((i) => i.ref?.identity === nodeId);
             if (!ident) return "";
@@ -1124,7 +1141,7 @@ export function GroupMemberFields({
                 : "";
             return [engine, ident.model, ident.reasoningEffort].filter(Boolean).join(" · ");
           };
-          const localJumpTarget = resolveLocalIdentityTarget(member.identityRef, identities);
+          const localJumpTarget = resolveLocalIdentityTarget(primaryIdentityRef, identities);
 
           return (
             <div

@@ -20,7 +20,9 @@ import { secretaryActionTitle } from "./secretary-action-titles.js";
 import { secretaryDomainLabel } from "./SecretaryPermissionsField.js";
 import {
   Icon,
+  hasIdentityNamePlaceholder,
   isExplicitPermissionMode,
+  memberDisplayName,
   type SecretaryApproval,
   type SecretaryApprovalMode,
   type StandardIdentityItem,
@@ -147,10 +149,16 @@ function GovernedActionDetail({ approval }: { approval: SecretaryApproval }) {
 function ProgressPatchDetail({
   approval,
   memberNames,
+  mentionTargets,
 }: {
   approval: SecretaryApproval;
   memberNames?: ReadonlyMap<string, string>;
+  mentionTargets?: readonly import("./chat-mentions.js").InlineMentionTarget[];
 }) {
+  const translate = (value: string) =>
+    mentionTargets && mentionTargets.length > 0 && value.includes("@")
+      ? formatMentionsToDisplayNames(value, mentionTargets)
+      : value;
   if (approval.clearProgress) {
     return (
       <div className="written-sec-approval-summary">
@@ -160,12 +168,12 @@ function ProgressPatchDetail({
   }
   const patch = approval.progressPatch ?? {};
   const headerLines: string[] = [];
-  if (typeof patch.title === "string") headerLines.push(`标题：${patch.title}`);
+  if (typeof patch.title === "string") headerLines.push(`标题：${translate(patch.title)}`);
   if (typeof patch.status === "string") {
     headerLines.push(`状态：${PROGRESS_STATUS_LABELS[patch.status] ?? patch.status}`);
   }
   if (typeof patch.summary === "string") {
-    headerLines.push(patch.summary ? `摘要：${patch.summary}` : "清空摘要");
+    headerLines.push(patch.summary ? `摘要：${translate(patch.summary)}` : "清空摘要");
   }
 
   const steps = Array.isArray(patch.steps)
@@ -178,7 +186,7 @@ function ProgressPatchDetail({
         <div className="written-sec-approval-summary">{headerLines.join(" · ")}</div>
       ) : !steps ? (
         <div className="written-sec-approval-summary">
-          {approval.summaryText?.trim() || "更新项目组实时进展"}
+          {approval.summaryText?.trim() ? translate(approval.summaryText.trim()) : "更新项目组实时进展"}
         </div>
       ) : null}
       {steps &&
@@ -191,7 +199,7 @@ function ProgressPatchDetail({
             </div>
             <ul className="written-sec-approval-steps-list">
               {steps.map((step, idx) => {
-                const title = typeof step.title === "string" ? step.title : "";
+                const title = typeof step.title === "string" ? translate(step.title) : "";
                 const st =
                   typeof step.status === "string"
                     ? (STEP_STATUS_LABELS[step.status] ?? step.status)
@@ -203,7 +211,7 @@ function ProgressPatchDetail({
                 const meta = [
                   ownerName ? `负责人：${ownerName}` : "",
                   typeof step.doc === "string" && step.doc ? `文档：${step.doc}` : "",
-                  typeof step.note === "string" && step.note ? `备注：${step.note}` : "",
+                  typeof step.note === "string" && step.note ? `备注：${translate(step.note)}` : "",
                 ].filter(Boolean);
                 return (
                   <li key={idx}>
@@ -272,6 +280,8 @@ function CreateGroupDetail({
   const members = group.members ?? [];
   const lead = members.find((m) => m.id === group.leadMemberId);
   const workspaceTargetText = formatCreateGroupWorkspaceTarget(plan);
+  const resolvedNameOf = (m: (typeof members)[number]) => memberDisplayName(m, identities);
+  const isInactiveLifecycle = group.lifecycle === "paused" || group.lifecycle === "completed";
 
   return (
     <div className="written-sec-plan-grid">
@@ -288,7 +298,7 @@ function CreateGroupDetail({
       <div className="written-sec-plan-kv">
         <span>负责人与阵容（{members.length} 人）：</span>
         <span title={lead?.id ?? group.leadMemberId}>
-          负责人 {lead ? lead.name : t("written.sec.approval.leadMissing", "未指定负责人")}
+          负责人 {lead ? resolvedNameOf(lead) : t("written.sec.approval.leadMissing", "未指定负责人")}
         </span>
       </div>
       {members.length > 0 && (
@@ -300,7 +310,7 @@ function CreateGroupDetail({
               : undefined;
             return (
               <li key={m.id} className="written-sec-plan-member">
-                <strong>{m.name}</strong>
+                <strong>{resolvedNameOf(m)}</strong>
                 {perm && (
                   <span
                     className={`written-sec-plan-perm is-${perm}`}
@@ -325,7 +335,10 @@ function CreateGroupDetail({
           <span>
             {initialTask.title}
             {initialTask.owner
-              ? `（负责：${members.find((m) => m.id === initialTask.owner)?.name?.trim() || initialTask.owner}）`
+              ? (() => {
+                  const ownerMember = members.find((m) => m.id === initialTask.owner);
+                  return `（负责：${ownerMember ? resolvedNameOf(ownerMember) : initialTask.owner}）`;
+                })()
               : ""}
             {initialTask.note ? ` · ${initialTask.note}` : ""}
           </span>
@@ -333,7 +346,11 @@ function CreateGroupDetail({
       )}
       <div className="written-sec-plan-kv">
         <span>启动策略：</span>
-        <span>{START_MODE_LABELS[startMode] ?? startMode}</span>
+        <span>
+          {isInactiveLifecycle
+            ? t("written.sec.approval.startDeferredInactive", "非活动状态（暂不启动成员）")
+            : (START_MODE_LABELS[startMode] ?? startMode)}
+        </span>
       </div>
     </div>
   );
@@ -534,25 +551,35 @@ export function SecretaryApprovals({
     for (const g of managedOverview ?? []) {
       const m = new Map<string, string>();
       for (const member of g.members ?? []) {
-        if (member.id && member.name?.trim()) m.set(member.id, member.name.trim());
+        if (!member.id) continue;
+        const resolved = memberDisplayName(member, identities).trim();
+        if (resolved) m.set(member.id, resolved);
       }
       byWs.set(g.workspaceId, m);
     }
     return byWs;
-  }, [managedOverview]);
+  }, [managedOverview, identities]);
 
   const resolveApprovalMemberNames = (item: SecretaryApproval): Map<string, string> => {
     const map = new Map<string, string>(memberNamesByWorkspace.get(item.workspaceId) ?? []);
+    if (item.createGroup?.group?.members?.length) {
+      for (const m of item.createGroup.group.members) {
+        if (!m.id) continue;
+        const resolved = memberDisplayName(m, identities).trim();
+        if (resolved && (!map.has(m.id) || hasIdentityNamePlaceholder(map.get(m.id) ?? ""))) {
+          map.set(m.id, resolved);
+        }
+      }
+    }
     if (item.mentions?.length && item.mentionNames?.length) {
       for (let i = 0; i < item.mentions.length; i += 1) {
         const id = item.mentions[i];
         const name = item.mentionNames[i]?.trim();
-        if (id && name && !map.has(id)) map.set(id, name);
-      }
-    }
-    if (item.createGroup?.group?.members?.length) {
-      for (const m of item.createGroup.group.members) {
-        if (m.id && m.name?.trim() && !map.has(m.id)) map.set(m.id, m.name.trim());
+        if (!id || !name) continue;
+        const existing = map.get(id);
+        if (!existing || (hasIdentityNamePlaceholder(existing) && !hasIdentityNamePlaceholder(name))) {
+          map.set(id, name);
+        }
       }
     }
     return map;
@@ -743,10 +770,18 @@ export function SecretaryApprovals({
                   memberNames: itemMemberNames,
                   secretaryFallback: t("written.chat.secretaryFallback", "秘书"),
                 });
-                const recipients = item.mentionNames?.length
-                  ? item.mentionNames.map((n) => `@${n}`).join(" ")
-                  : item.mentions?.length
-                    ? item.mentions.map((id) => `@${itemMemberNames.get(id)?.trim() || id}`).join(" ")
+                const recipients = item.mentions?.length
+                  ? item.mentions
+                      .map((id, idx) => {
+                        const resolved = itemMemberNames.get(id)?.trim();
+                        if (resolved && !hasIdentityNamePlaceholder(resolved)) return `@${resolved}`;
+                        const saved = item.mentionNames?.[idx]?.trim();
+                        if (saved && !hasIdentityNamePlaceholder(saved)) return `@${saved}`;
+                        return `@${resolved || saved || id}`;
+                      })
+                      .join(" ")
+                  : item.mentionNames?.length
+                    ? item.mentionNames.map((n) => `@${n}`).join(" ")
                     : "";
                 const draftVal = Object.hasOwn(drafts, item.id) ? drafts[item.id] : (item.text ?? "");
                 const translatedGroupPreview =
@@ -806,7 +841,11 @@ export function SecretaryApprovals({
                       </p>
                     )}
                     {item.kind === "progress-update" ? (
-                      <ProgressPatchDetail approval={item} memberNames={itemMemberNames} />
+                      <ProgressPatchDetail
+                        approval={item}
+                        memberNames={itemMemberNames}
+                        mentionTargets={itemMentionTargets}
+                      />
                     ) : item.kind === "create-group" ? (
                       <CreateGroupDetail approval={item} identities={identities} />
                     ) : item.kind === "team-plan" ? (

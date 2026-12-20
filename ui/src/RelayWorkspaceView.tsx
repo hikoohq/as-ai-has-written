@@ -1530,7 +1530,11 @@ export function RelayWorkspaceView({
                       : undefined,
                   ids: ev.type === "user" && ev.messageId ? [ev.messageId] : undefined,
                 }),
-                { submitting: sending },
+                {
+                  hasMore: Boolean(events.length > 0 && events[0]!.seq > 1),
+                  submitting: sending,
+                  hasActiveRun: isRunning,
+                },
               );
               const liveHost = effectiveLiveTurn && liveInsertIndex >= 0 ? (
                 <div

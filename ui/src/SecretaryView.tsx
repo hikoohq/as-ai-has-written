@@ -479,7 +479,8 @@ export function SecretaryView({
         setLoadError(null);
         if (next.session.state === "idle" || next.session.state === "running") setLoginRequired(false);
         const sessionChanged = Boolean(prevSessionId && prevSessionId !== next.session.sessionId);
-        const baseLiveTurn = next.liveTurn ?? (!sessionChanged && next.session.busy ? liveTurnBuf.current ?? undefined : undefined);
+        const nextRunning = Boolean(next.session.running ?? next.session.state === "running");
+        const baseLiveTurn = next.liveTurn ?? (!sessionChanged && nextRunning ? liveTurnBuf.current ?? undefined : undefined);
         const reconciled = reconcileLiveTurnSnapshot(baseLiveTurn, sessionChanged ? null : liveTurnBuf.current, tracker);
         liveTurnBuf.flush(reconciled);
         setChatMessages(nextChatResult.messages);
@@ -1008,7 +1009,7 @@ export function SecretaryView({
         messageId?: string;
         seq?: number;
         message?: SecretaryMessage;
-        deliveryMode?: "queued" | "steered" | "interrupted";
+        deliveryMode?: "queued" | "steered" | "interrupted" | "not-sent" | "unverified";
         commandResult?: PrivateCommandResult;
       }>("secretary.chat.send", {
         secretaryId: sentSecId,
@@ -1045,6 +1046,12 @@ export function SecretaryView({
         onStatus(t("written.composer.toastSteered", "已中途插话注入当前回合。"));
       } else if (res?.deliveryMode === "interrupted") {
         onStatus(t("written.composer.toastInterruptedSent", "已打断上一回合并立即发送。"));
+      } else if (res?.deliveryMode === "not-sent") {
+        onStatus(t("written.composer.toastSteerNotSentQueued", "当前未能立即插话，已转入排队等待。"));
+      } else if (res?.deliveryMode === "unverified") {
+        onStatus(t("written.composer.toastSteerUnverified", "插话已提交但结果待确认（不会自动重发），请留意当前回合状态。"));
+      } else if (res?.deliveryMode === "queued" && busyMode === "steer") {
+        onStatus(t("written.composer.toastSteerQueuedByEngine", "引擎已接收并排入当前队列等待处理。"));
       }
       scrollAnchor.scrollToBottom({ behavior: "auto" });
       await syncBoth();
@@ -1859,6 +1866,7 @@ export function SecretaryView({
                 hasMore={hasMore}
                 loadingMore={loadingMore}
                 activeBusy={Boolean(session.busy)}
+                activeRunning={Boolean(session.running ?? session.state === "running")}
                 canSteer={Boolean(session.capabilities?.steer)}
                 canInterrupt={Boolean(session.capabilities?.interrupt)}
                 liveTurn={liveTurn}

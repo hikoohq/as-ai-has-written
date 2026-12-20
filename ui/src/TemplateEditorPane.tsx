@@ -772,7 +772,12 @@ export function TemplateEditorPane({
         clearSaveError();
         pageDraft.setDraft((prev) => ({
           ...prev,
-          members: prev.members.map((m) => (m.key === key ? { ...m, ...patch } : m)),
+          members: prev.members.map((m) => {
+            if (m.key !== key) return m;
+            const merged = { ...m, ...patch };
+            if (merged.memoryMode !== "stateless") delete merged.memoryMode;
+            return merged;
+          }),
         }));
       }}
       onRemove={(key) => {

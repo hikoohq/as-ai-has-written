@@ -77,6 +77,7 @@ export interface SecretaryChatListProps {
   hasMore: boolean;
   loadingMore: boolean;
   activeBusy: boolean;
+  activeRunning?: boolean;
   canSteer?: boolean;
   canInterrupt?: boolean;
   liveTurn: SessionLiveTurn | null;
@@ -770,6 +771,7 @@ export function SecretaryChatList({
   hasMore,
   loadingMore,
   activeBusy,
+  activeRunning = false,
   canSteer = false,
   canInterrupt = false,
   liveTurn,
@@ -882,16 +884,17 @@ export function SecretaryChatList({
     onStatus("未找到对应原消息（可能超出历史加载范围）。");
   }, [messages.length, loadingMore, hasMore, scrollRef, onLoadOlder, onStatus]);
   const effectiveLiveTurn: SessionLiveTurn | null =
-    liveTurn ?? (activeBusy && !sending ? { messageId: "pending", role: "assistant", parts: [], status: "running" } : null);
+    liveTurn ?? (activeRunning && !sending ? { messageId: "pending", role: "assistant", parts: [], status: "running" } : null);
 
   const causalGuardOptions = useMemo(() => {
     const source = allMessages ?? messages;
     return {
-      allPersistedSeqs: source.map((m) => m.seq),
-      allPersistedIds: new Set(source.map((m) => m.id)),
+      allPersistedEntries: source.map((m) => ({ seq: m.seq, id: m.id })),
+      hasMore,
       submitting: sending,
+      hasActiveRun: activeRunning,
     };
-  }, [allMessages, messages, sending]);
+  }, [allMessages, messages, hasMore, sending, activeRunning]);
 
   const liveInsertIndex = useMemo(
     () =>

@@ -1,6 +1,8 @@
 import {
   hasIdentityNamePlaceholder,
   memberDisplayName,
+  type CreateGroupResponse,
+  type GroupEvent,
   type GroupMember,
   type IdentityOption,
 } from "./types.js";
@@ -8,8 +10,130 @@ import {
 export const TOUCH_BOTTOM_PX = 24;
 export const NEAR_BOTTOM_PX = 80;
 
+export interface CreateGroupFeedback {
+  tone: "ok" | "warn";
+  title: string;
+  text: string;
+  hasPartialIssue: boolean;
+}
+
 /**
- * Resolves a member label for the @ picker, guaranteeing `{identity}` placeholders never leak verbatim.
+ * Formats user-facing feedback for `groups.create`, surfacing partial-success failures
+ * (`initialTaskError`, `failedStarts`, `startDeferred`) so users always know the group was
+ * created and which follow-up step needs retry inside the group.
+ */
+export function formatCreateGroupFeedback(
+  result: CreateGroupResponse,
+  memberNames?: ReadonlyMap<string, string>,
+): CreateGroupFeedback {
+  const taskErr = result.initialTaskError?.trim();
+  const failedStarts = result.failedStarts ?? [];
+  const failedText = failedStarts
+    .map((f) => `${memberNames?.get(f.memberId) ?? f.memberId}（${f.error}）`)
+    .join("、");
+  if (taskErr || failedStarts.length > 0) {
+    const issues: string[] = [];
+    if (taskErr) issues.push(`初始任务未交办：${taskErr}`);
+    if (failedStarts.length > 0) issues.push(`${failedStarts.length} 名成员未启动：${failedText}`);
+    return {
+      tone: "warn",
+      title: "项目组已创建（部分步骤未完成）",
+      text: `已创建至工作区 ${result.workspaceId}，但${issues.join("；")}。可进入项目组重试。`,
+      hasPartialIssue: true,
+    };
+  }
+  if (result.startDeferred) {
+    return {
+      tone: "ok",
+      title: "项目组已创建",
+      text: `已创建至工作区 ${result.workspaceId}（当前为非活动状态，已延后自动启动成员）。`,
+      hasPartialIssue: false,
+    };
+  }
+  return {
+    tone: "ok",
+    title: "项目组已创建",
+    text: `已创建至工作区 ${result.workspaceId}，现可进入群聊或继续调整配置`,
+    hasPartialIssue: false,
+  };
+}
+
+/**
+ * Pure seq-based upsert + sort helper for group chat events so optimistic/send-returned rows
+ * never drop intermediate server events or create duplicates when incremental polling catches up.
+ */
+export function mergeChatEventsBySeq<T extends Pick<GroupEvent, "seq">>(
+  existing: readonly T[],
+  incoming: readonly T[],
+): { events: T[]; addedCount: number; changed: boolean } {
+  if (incoming.length === 0) {
+    return { events: existing as T[], addedCount: 0, changed: false };
+  }
+  const bySeq = new Map<number, T>();
+  for (const row of existing) bySeq.set(row.seq, row);
+  let addedCount = 0;
+  let changed = false;
+  for (const row of incoming) {
+    const prev = bySeq.get(row.seq);
+    if (!prev) {
+      bySeq.set(row.seq, row);
+      addedCount += 1;
+      changed = true;
+    } else if (JSON.stringify(prev) !== JSON.stringify(row)) {
+      bySeq.set(row.seq, row);
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return { events: existing as T[], addedCount: 0, changed: false };
+  }
+  const events = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  return { events, addedCount, changed: true };
+}
+
+/**
+ * Group chat direct single-member steer is ONLY safe when the complete target set is strictly
+ * one busy steer-capable member with no replyTo, parts, quotes, or attachments.
+ */
+export function canDirectSteerGroupTarget(input: {
+  effectiveTargetIds: readonly string[];
+  busyTargetIds: readonly string[];
+  hasReplyTarget: boolean;
+  hasParts: boolean;
+  hasQuotes: boolean;
+  hasAttachments: boolean;
+  targetSupportsSteer: boolean;
+}): boolean {
+  return (
+    input.effectiveTargetIds.length === 1 &&
+    input.busyTargetIds.length === 1 &&
+    input.effectiveTargetIds[0] === input.busyTargetIds[0] &&
+    !input.hasReplyTarget &&
+    !input.hasParts &&
+    !input.hasQuotes &&
+    !input.hasAttachments &&
+    input.targetSupportsSteer
+  );
+}
+
+/**
+ * Resolves a truthful status feedback category from a group `chat.steer` delivery receipt.
+ */
+export function classifyGroupSteerReceipt(delivery?: {
+  status?: string;
+  reason?: string;
+}): "steered" | "submitting" | "unverified" | "queued" | "none" {
+  if (!delivery) return "none";
+  if (delivery.status === "delivered") return "steered";
+  if (delivery.reason === "STEER_SENDING") return "submitting";
+  if (delivery.status === "unverified") return "unverified";
+  if (delivery.status === "queued") return "queued";
+  return "none";
+}
+
+/**
+ * Resolves a member label for the @ picker via the unified `memberDisplayName` helper,
+ * resolving `{identity}` templates cleanly to the bound identity's display name (never truncating).
  */
 export function resolveMentionMemberLabel(
   member: Pick<GroupMember, "id" | "name" | "overrideName" | "identity" | "harness">,

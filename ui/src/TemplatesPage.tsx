@@ -36,6 +36,7 @@ import {
   type WorkbenchCardProps,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { defaultGroupFirstTask } from "./composer-drafts.js";
+import { formatCreateGroupFeedback } from "./chat-ux-helpers.js";
 import { GroupFormDrawer } from "./GroupFormDrawer.js";
 import { extractPortableSeed } from "./GroupSourceBar.js";
 import { scrollCardKeyIntoView } from "./identity-jump.js";
@@ -583,11 +584,28 @@ export function TemplatesPage({
     const createPayload = instantiateTarget?.orgChart
       ? { ...payload, orgChart: instantiateTarget.orgChart }
       : payload;
-    const created = await bridge.invoke<{ workspaceId: string }>("groups.create", createPayload);
+    const created = await bridge.invoke<import("./types.js").CreateGroupResponse>("groups.create", createPayload);
     await onRefreshCatalog();
+    const feedback = formatCreateGroupFeedback(created);
     const firstTask = pendingFirstTaskRef.current;
     pendingFirstTaskRef.current = undefined;
-    onStatus(firstTask ? "已按模板创建项目组并填入首条任务，按回车即可发送。" : "已按模板实例化新建项目组（与原模板双向独立）。");
+    if (feedback.hasPartialIssue) {
+      onStatus(feedback.text, true);
+      toast.push({
+        tone: "warn",
+        title: feedback.title,
+        text: feedback.text,
+        durationMs: 9000,
+      });
+    } else {
+      onStatus(
+        created.startDeferred
+          ? feedback.text
+          : firstTask
+            ? "已按模板创建项目组并填入首条任务，按回车即可发送。"
+            : "已按模板实例化新建项目组（与原模板双向独立）。",
+      );
+    }
     onNavigateSection({
       pageId: "written-chat",
       section: "chat",

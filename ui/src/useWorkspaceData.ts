@@ -12,6 +12,7 @@ import {
   type AutoQuotaRefreshTarget,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { classifyGroupSteerReceipt, mergeChatEventsBySeq } from "./chat-ux-helpers.js";
 import { formatLifecycleChangeFeedback, type GroupSetLifecycleResult } from "./group-runtime-status.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
@@ -97,6 +98,7 @@ export function useWorkspaceData({
   const refreshQuotaInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
   const metricsPatchVerRef = useRef<Map<string, number>>(new Map());
   const chatRef = useRef<ChatListResponse | null>(null);
+  const syncedSeqRef = useRef(0);
   const loadingOlderRef = useRef(false);
   const lastChatSignalsRef = useRef({ chatSignal, groupChangedSignal });
   const lastProgressSignal = useRef(progressSignal);
@@ -125,8 +127,8 @@ export function useWorkspaceData({
   const readChat = useCallback(async ({ full }: { full: boolean }) => {
     if (!bridge) return;
     const seq = wsLoadSeqRef.current;
-    const initial = !full && chatRef.current && chatRef.current.events.length > 0 ? chatRef.current : null;
-    const requestedAfterSeq = initial?.events.at(-1)?.seq ?? 0;
+    const initial = !full && chatRef.current && syncedSeqRef.current > 0 ? chatRef.current : null;
+    const requestedAfterSeq = initial ? syncedSeqRef.current : 0;
     let data: ChatListResponse;
     try {
       data = await bridge.invoke<ChatListResponse>(
@@ -140,14 +142,17 @@ export function useWorkspaceData({
     }
     if (seq !== wsLoadSeqRef.current) return;
     setChatError(null);
+    const serverMaxSeq = data.events.reduce((max, e) => (e.seq > max ? e.seq : max), 0);
     const latest = initial ? chatRef.current : null;
+    syncedSeqRef.current = latest
+      ? Math.max(syncedSeqRef.current, requestedAfterSeq, serverMaxSeq)
+      : serverMaxSeq;
     let events = data.events;
     const sameGroup = Boolean(latest && JSON.stringify(latest.group) === JSON.stringify(data.group));
     if (latest) {
-      const seen = new Set(latest.events.map((e) => e.seq));
-      const fresh = events.filter((e) => !seen.has(e.seq));
+      const merged = mergeChatEventsBySeq(latest.events, data.events);
       if (
-        fresh.length === 0 &&
+        !merged.changed &&
         sameGroup &&
         latest.sending.join(",") === data.sending.join(",") &&
         latest.steering.join(",") === data.steering.join(",") &&
@@ -156,7 +161,7 @@ export function useWorkspaceData({
         retryRef.current.chat = false;
         return;
       }
-      events = fresh.length ? [...latest.events, ...fresh].sort((a, b) => a.seq - b.seq) : latest.events;
+      events = merged.events;
     }
     const hasFreshPreviews = Boolean(data.replyPreviews && Object.keys(data.replyPreviews).length > 0);
     const next: ChatListResponse = {
@@ -281,6 +286,7 @@ export function useWorkspaceData({
     setLoadingOlderChat(false);
     setGroupDetail(null);
     chatRef.current = null;
+    syncedSeqRef.current = 0;
     setChat(null);
     setChatError(null);
     setStatuses(new Map());
@@ -480,14 +486,13 @@ export function useWorkspaceData({
     const latest = chatRef.current;
     if (!latest) return;
     const seen = new Set(latest.events.map((e) => e.seq));
-    const fresh = valid.filter((e) => !seen.has(e.seq));
-    if (fresh.length === 0) return;
-    const events = [...latest.events, ...fresh].sort((a, b) => a.seq - b.seq);
-    const addedMsgCount = fresh.filter((e) => e.type === "message").length;
+    const merged = mergeChatEventsBySeq(latest.events, valid);
+    if (!merged.changed) return;
+    const addedMsgCount = valid.filter((e) => e.type === "message" && !seen.has(e.seq)).length;
     const next: ChatListResponse = {
       ...latest,
-      events,
-      oldestSeq: latest.oldestSeq ?? events[0]?.seq,
+      events: merged.events,
+      oldestSeq: latest.oldestSeq ?? merged.events[0]?.seq,
       ...(typeof latest.totalMessages === "number"
         ? { totalMessages: latest.totalMessages + addedMsgCount }
         : {}),
@@ -559,6 +564,16 @@ export function useWorkspaceData({
       }
       if (res?.message) {
         mergePersistedEvents([res.message, ...(res.deliveries ?? [])]);
+      }
+      const receiptKind = classifyGroupSteerReceipt(res?.deliveries?.[0]);
+      if (receiptKind === "steered") {
+        onStatus(t("written.composer.toastSteered", "已中途插话注入当前回合。"));
+      } else if (receiptKind === "submitting") {
+        onStatus(t("written.composer.toastSteerSubmitting", "已提交插话请求，正在等待引擎回执…"));
+      } else if (receiptKind === "unverified") {
+        onStatus(t("written.composer.toastSteerUnverified", "插话已提交但结果待确认（不会自动重发），请留意当前回合状态。"));
+      } else if (receiptKind === "queued") {
+        onStatus(t("written.composer.toastSteerNotSentQueued", "当前未能立即插话，已转入排队等待。"));
       }
       setScrollSignal((n) => n + 1);
       await Promise.all([

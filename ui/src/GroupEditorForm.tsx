@@ -1199,11 +1199,7 @@ export function GroupEditorForm({
         role: m.role.trim(),
         ...decoded,
         ...(m.permissionMode !== undefined ? { permissionMode: m.permissionMode } : {}),
-        ...(m.memoryMode === "stateless"
-          ? { memoryMode: "stateless" as const }
-          : !isCreate
-            ? { memoryMode: "continuous" as const }
-            : {}),
+        ...(m.memoryMode === "stateless" ? { memoryMode: "stateless" as const } : {}),
         ...(m.identityHint ? { identityHint: { ...m.identityHint } } : {}),
         ...(m.recommendedHarness ? { recommendedHarness: m.recommendedHarness } : {}),
         ...(fbCheck.ids.length > 0 ? { fallbackIdentities: fbCheck.ids } : !isCreate ? { fallbackIdentities: [] } : {}),
@@ -1605,8 +1601,12 @@ export function GroupEditorForm({
       }
       const trimmedInitialTaskTitle = initialTaskTitle.trim();
       const trimmedInitialTaskNote = initialTaskNote.trim();
-      const effectiveStartMode =
-        trimmedInitialTaskTitle && !createStartModeTouched ? "lead" : createStartMode;
+      const isCreateActive = pageDraft.draft.basic.lifecycle === "active";
+      const effectiveStartMode = !isCreateActive
+        ? "none"
+        : trimmedInitialTaskTitle && !createStartModeTouched
+          ? "lead"
+          : createStartMode;
       const params: Record<string, unknown> = {
         workspaceId: resolvedWorkspaceId,
         group: built,
@@ -1619,7 +1619,7 @@ export function GroupEditorForm({
               },
             }
           : {}),
-        ...(effectiveStartMode !== "none" ? { startMode: effectiveStartMode } : {}),
+        startMode: effectiveStartMode,
       };
       await onSubmitCreate(params);
       recordRecentWorkspace(resolvedWorkspaceId);
@@ -2066,7 +2066,16 @@ export function GroupEditorForm({
         makeMemberDraft({ id: "", name: "", role: "" }, defaultIdentityRef, identities)
       }
       onCommitAdd={(draft) => setMembersDraft((prev) => [...prev, draft])}
-      onUpdate={(key, patch) => setMembersDraft((prev) => prev.map((m) => (m.key === key ? { ...m, ...patch } : m)))}
+      onUpdate={(key, patch) =>
+        setMembersDraft((prev) =>
+          prev.map((m) => {
+            if (m.key !== key) return m;
+            const merged = { ...m, ...patch };
+            if (merged.memoryMode !== "stateless") delete merged.memoryMode;
+            return merged;
+          }),
+        )
+      }
       onRemove={(key) => setMembersDraft((prev) => (prev.length <= 1 ? prev : prev.filter((m) => m.key !== key)))}
     />
   );
@@ -2400,7 +2409,7 @@ export function GroupEditorForm({
                 onChange={(e) => {
                   const nextVal = e.target.value;
                   setInitialTaskTitle(nextVal);
-                  if (!createStartModeTouched) {
+                  if (!createStartModeTouched && pageDraft.draft.basic.lifecycle === "active") {
                     setCreateStartMode(nextVal.trim() ? "lead" : "none");
                   }
                 }}
@@ -2409,14 +2418,23 @@ export function GroupEditorForm({
             <Field
               label={t("written.groups.initialTask.startModeLabel", "建组后启动")}
               htmlFor="grp-create-start-mode"
+              hint={
+                pageDraft.draft.basic.lifecycle !== "active"
+                  ? t(
+                      "written.groups.startMode.inactiveHint",
+                      "当前项目状态为暂停或已完成，建组后将暂不自动启动成员，恢复为进行中后再启动。",
+                    )
+                  : undefined
+              }
             >
               <Select
                 id="grp-create-start-mode"
-                value={createStartMode}
+                disabled={pageDraft.draft.basic.lifecycle !== "active"}
+                value={pageDraft.draft.basic.lifecycle === "active" ? createStartMode : "none"}
                 options={[
-                  { value: "none", label: t("written.groups.startMode.none", "暂不自动启动") },
-                  { value: "lead", label: t("written.groups.startMode.lead", "自动启动负责人") },
-                  { value: "all", label: t("written.groups.startMode.all", "启动全部已启用成员") },
+                  { value: "none", label: t("written.groups.startMode.none", "暂不自动启动成员") },
+                  { value: "lead", label: t("written.groups.startMode.lead", "仅自动启动负责人") },
+                  { value: "all", label: t("written.groups.startMode.all", "自动启动全部已启用成员") },
                 ]}
                 onChange={(val) => {
                   if (val === "none" || val === "lead" || val === "all") {

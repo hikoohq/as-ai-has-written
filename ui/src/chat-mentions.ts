@@ -516,26 +516,90 @@ export function normalizeBacktickMentionsInMarkdown(
   return changed ? outLines.join("\n") : markdown;
 }
 
+function translatePlainMentionSegment(
+  segment: string,
+  targets: readonly InlineMentionTarget[],
+): string {
+  if (!segment || !segment.includes("@")) return segment;
+  const matches = findInlineMentionMatches(segment, targets, 0, segment.length);
+  if (matches.length === 0) return segment;
+  let out = "";
+  let cursor = 0;
+  for (const span of matches) {
+    if (span.start > cursor) out += segment.slice(cursor, span.start);
+    out += `@${span.label}`;
+    cursor = span.end;
+  }
+  if (cursor < segment.length) out += segment.slice(cursor);
+  return out;
+}
+
 /**
- * Single unified mention display translator for plain-text contexts (reply previews, quote previews,
- * approval summaries, search snippets). Translates plain `@id`, slash-joined `@a/@b`, and
- * mention-only backticks `` `@id` `` into `@DisplayName` while leaving code/paths/emails intact.
+ * Single unified mention display translator for plain-text and preview contexts (reply previews,
+ * quote previews, approval summaries, progress updates). Translates plain `@id`, slash-joined
+ * `@a/@b`, and mention-only backticks `` `@id` `` into `@DisplayName` while keeping real inline
+ * code spans (e.g. `` `git @worker --stat` ``), fenced code blocks, paths, and emails intact.
  */
 export function formatMentionsToDisplayNames(
   text: string,
   targets: readonly InlineMentionTarget[],
 ): string {
   if (!text || targets.length === 0 || !text.includes("@")) return text;
-  const unwrapped = normalizeBacktickMentionsInMarkdown(text, targets);
-  const matches = findInlineMentionMatches(unwrapped, targets, 0, unwrapped.length);
-  if (matches.length === 0) return unwrapped;
-  let out = "";
-  let cursor = 0;
-  for (const span of matches) {
-    if (span.start > cursor) out += unwrapped.slice(cursor, span.start);
-    out += `@${span.label}`;
-    cursor = span.end;
-  }
-  if (cursor < unwrapped.length) out += unwrapped.slice(cursor);
-  return out;
+  const lines = text.split("\n");
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  const outLines = lines.map((line) => {
+    const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const ch = marker[0] as "`" | "~";
+      if (!fenceChar) {
+        fenceChar = ch;
+        fenceLen = marker.length;
+      } else if (fenceChar === ch && marker.length >= fenceLen && /^[ \t]*$/.test(line.slice(fenceMatch[0].length))) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      return line;
+    }
+    if (fenceChar || !line.includes("@")) return line;
+    if (!line.includes("`")) {
+      return translatePlainMentionSegment(line, targets);
+    }
+
+    let out = "";
+    let plainStart = 0;
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] !== "`") {
+        i += 1;
+        continue;
+      }
+      let tickEnd = i;
+      while (tickEnd < line.length && line[tickEnd] === "`") tickEnd += 1;
+      const tickCount = tickEnd - i;
+      const closeIdx = line.indexOf("`".repeat(tickCount), tickEnd);
+      if (closeIdx === -1) {
+        break;
+      }
+      if (i > plainStart) {
+        out += translatePlainMentionSegment(line.slice(plainStart, i), targets);
+      }
+      const inner = line.slice(tickEnd, closeIdx);
+      if (tickCount === 1 && matchPureMentionBacktickInner(inner, targets)) {
+        out += translatePlainMentionSegment(inner.trim(), targets);
+      } else {
+        out += line.slice(i, closeIdx + tickCount);
+      }
+      i = closeIdx + tickCount;
+      plainStart = i;
+    }
+    if (plainStart < line.length) {
+      out += translatePlainMentionSegment(line.slice(plainStart), targets);
+    }
+    return out;
+  });
+
+  return outLines.join("\n");
 }

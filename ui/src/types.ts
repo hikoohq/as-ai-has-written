@@ -313,6 +313,16 @@ export interface ArchiveCompletedResponse {
 
 export type GroupFallbackMode = "prompt" | "auto";
 
+export interface CreateGroupResponse {
+  workspaceId: string;
+  createdGroup?: boolean;
+  initialTaskId?: string;
+  initialTaskError?: string;
+  startedMembers?: string[];
+  failedStarts?: { memberId: string; error: string }[];
+  startDeferred?: boolean;
+}
+
 export interface GroupFallbackConfig {
   maxWaitHours?: number;
   mode?: GroupFallbackMode;
@@ -392,7 +402,8 @@ export function resolveEffectivePermissionMode(
 export type MemberMemoryMode = "continuous" | "stateless";
 export type BusySendMode = "queue" | "steer" | "interrupt";
 
-export type SecretarySessionInfo = Omit<RawSecretarySessionInfo, "capabilities"> & {
+export type SecretarySessionInfo = Omit<RawSecretarySessionInfo, "capabilities" | "running"> & {
+  running?: boolean;
   capabilities: Omit<RawSecretarySessionInfo["capabilities"], "steer"> & {
     steer?: boolean;
   };
@@ -803,7 +814,7 @@ export { resolveTuiCapabilities } from "./tui-capabilities.js";
 
 export function resolveMemberIdentityName(
   member: Partial<Pick<GroupMember, "identity" | "harness">>,
-  identities?: readonly IdentityOption[] | null,
+  identities?: readonly (IdentityOption | StandardIdentityItem)[] | null,
 ): string {
   if (!identities?.length) return "";
   if (member.identity) {
@@ -822,7 +833,7 @@ export function resolveMemberIdentityName(
 export function memberDisplayName(
   member: Pick<GroupMember, "name" | "overrideName"> &
     Partial<Pick<GroupMember, "id" | "identity" | "harness">>,
-  identityOrList?: string | readonly IdentityOption[] | null,
+  identityOrList?: string | readonly (IdentityOption | StandardIdentityItem)[] | null,
 ): string {
   const raw = member.overrideName?.trim() || stripHarnessDisplaySuffix(member.name);
   if (!hasIdentityNamePlaceholder(raw)) return raw;
@@ -1171,7 +1182,7 @@ export interface TaskOverviewGroup {
   groupName: string;
   status: ProgressStatus | null;
   steps: TaskOverviewStep[];
-  members?: { id: string; name: string }[];
+  members?: { id: string; name: string; identity?: string; harness?: string }[];
 }
 
 export interface TaskOverviewResponse {

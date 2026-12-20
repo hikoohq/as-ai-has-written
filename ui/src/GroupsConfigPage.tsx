@@ -31,6 +31,7 @@ import {
   type WorkbenchCardProps,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { prefillChatDraft } from "./composer-drafts.js";
+import { formatCreateGroupFeedback } from "./chat-ux-helpers.js";
 import {
   GroupEditorForm,
   type GroupDraftPreview,
@@ -556,10 +557,11 @@ export function GroupsConfigPage({
     const seq = createSeqRef.current;
     setCreateSubmitting(true);
     try {
-      const created = await bridge.invoke<{ workspaceId: string }>("groups.create", payload);
+      const created = await bridge.invoke<import("./types.js").CreateGroupResponse>("groups.create", payload);
       await onRefreshCatalog();
+      const feedback = formatCreateGroupFeedback(created);
       if (createSeqRef.current !== seq || !createOpenRef.current) {
-        onStatus("项目组已创建。");
+        onStatus(feedback.text, feedback.hasPartialIssue);
         return created.workspaceId;
       }
       if (filter.query.trim() || Object.keys(filter.values).length > 0) {
@@ -580,20 +582,25 @@ export function GroupsConfigPage({
       }, 550);
       setMode("split");
       setMobileView("detail");
-      if (stagedTask) {
+      if (stagedTask && !feedback.hasPartialIssue) {
         prefillChatDraft(created.workspaceId, stagedTask, { clearMentions: true });
         onNavigateSection({ pageId: "written-chat", section: "chat", workspaceId: created.workspaceId });
         onStatus(t("written.sec.handoff.groupPrefilled", "已带入原任务到项目组草稿，按回车即可发送。"));
         return created.workspaceId;
       }
-      onStatus(t("written.groups.createdStatus", "项目组已创建。"));
+      onStatus(
+        feedback.hasPartialIssue ? feedback.text : t("written.groups.createdStatus", "项目组已创建。"),
+        feedback.hasPartialIssue,
+      );
       toast.push({
-        tone: "ok",
-        title: t("written.groups.createdToastTitle", "项目组已创建"),
-        text: t("written.groups.createdToastText", "已创建至工作区 {id}，现可进入群聊或继续调整配置", {
-          id: created.workspaceId,
-        }),
-        durationMs: 5500,
+        tone: feedback.tone,
+        title: feedback.hasPartialIssue ? feedback.title : t("written.groups.createdToastTitle", "项目组已创建"),
+        text: feedback.hasPartialIssue || created.startDeferred
+          ? feedback.text
+          : t("written.groups.createdToastText", "已创建至工作区 {id}，现可进入群聊或继续调整配置", {
+              id: created.workspaceId,
+            }),
+        durationMs: feedback.hasPartialIssue ? 9000 : 5500,
         action: {
           label: t("written.groups.enterChat", "进入群聊"),
           onClick: () =>

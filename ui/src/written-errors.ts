@@ -39,7 +39,7 @@ export const WRITTEN_ERROR_OVERRIDES: VortexErrorOverrides = {
   HARNESS_UNCONFIGURED: () =>
     t(
       "written.err.harnessUnconfigured",
-      "所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」绑定引擎或改选已就绪身份后再试。",
+      "所选身份尚未在「身份」配置 AI 引擎（待配置），请先前往「身份」绑定引擎或改选已就绪身份后再试。",
     ),
   DISPATCH_ONLY_UNSUPPORTED: () =>
     t(

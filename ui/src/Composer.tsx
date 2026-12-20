@@ -48,6 +48,7 @@ import {
   resolveBusySendControls,
   type BusySendMode,
 } from "./busy-send-mode.js";
+import { canDirectSteerGroupTarget } from "./chat-ux-helpers.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   Icon,
@@ -467,7 +468,7 @@ export function Composer({
           if (m && m.disabled !== true) targets.add(m.id);
         }
       }
-      if (targets.size === 0 && replyWillNotify && replyTarget) {
+      if (quotes.length === 0 && replyWillNotify && replyTarget) {
         targets.add(replyTarget.from);
       }
       if (targets.size === 0 && !replyIsSecretary && leadMemberId) {
@@ -490,13 +491,17 @@ export function Composer({
   }, [statuses, effectiveTargetIds, memberMap]);
 
   const singleBusyTarget = busyTargets.length === 1 ? busyTargets[0] : null;
-  const canSteerBusyTarget = Boolean(
-    singleBusyTarget &&
-      !activeParts &&
-      quotes.length === 0 &&
-      attachments.items.length === 0 &&
-      statuses?.get(singleBusyTarget.id)?.capabilities?.steer === true,
-  );
+  const canSteerBusyTarget = canDirectSteerGroupTarget({
+    effectiveTargetIds,
+    busyTargetIds: busyTargets.map((m) => m.id),
+    hasReplyTarget: Boolean(replyTarget),
+    hasParts: Boolean(activeParts),
+    hasQuotes: quotes.length > 0,
+    hasAttachments: attachments.items.length > 0,
+    targetSupportsSteer: Boolean(
+      singleBusyTarget && statuses?.get(singleBusyTarget.id)?.capabilities?.steer === true,
+    ),
+  });
   const canInterruptBusyTarget = busyTargets.some(
     (m) => statuses?.get(m.id)?.capabilities?.interrupt === true,
   );
@@ -628,7 +633,6 @@ export function Composer({
         await onSteer(targetId, content);
       } else if (shouldDirectSteer && singleBusyTarget) {
         await onSteer(singleBusyTarget.id, content);
-        onStatus(t("written.composer.toastSteered", "已中途插话注入当前回合。"));
       } else {
         await onSend(
           sentText,

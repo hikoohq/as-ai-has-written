@@ -206,6 +206,34 @@ export interface QuotaTelemetrySnippet {
   tooltip: string;
 }
 
+function resolvePrimaryQuotaMetric(quota: UnifiedQuotaSnapshot) {
+  const primaryKey = primaryQuotaWindowKey(quota);
+  const primaryWin = quota.windows?.find((w) => w.key === primaryKey) ?? quota.windows?.[0];
+  const primaryRemPct = primaryWin ? windowRemainingPercent(primaryWin) : undefined;
+  const primaryWinAbsText =
+    primaryRemPct === undefined &&
+    primaryWin &&
+    typeof primaryWin.remaining === "number" &&
+    Number.isFinite(primaryWin.remaining)
+      ? formatQuotaUnitValue(primaryWin.remaining, primaryWin.unit ?? quota.unit)
+      : undefined;
+  const hasRemaining = typeof quota.remaining === "number" && Number.isFinite(quota.remaining);
+  const balanceText = hasRemaining ? formatQuotaUnitValue(quota.remaining!, quota.unit) : undefined;
+  return { primaryWin, primaryRemPct, primaryWinAbsText, hasRemaining, balanceText };
+}
+
+function shouldAppendTopLevelRemaining(
+  quota: UnifiedQuotaSnapshot,
+  windowPartsCount: number,
+  hasRemaining: boolean,
+): boolean {
+  if (!hasRemaining) return false;
+  if (windowPartsCount === 0) return true;
+  // Avoid contradicting percentage-based windows (e.g. tightest 7d window 68% vs top-level 82%)
+  // while still allowing distinct monetary/credit balance alongside rate-limit windows.
+  return quota.unit !== undefined && quota.unit !== "percent";
+}
+
 /**
  * Formats effective-layer quota for telemetry chip:
  * - Compact 264px sidebar uses ONLY `tooltip` inside hover popover (zero inline footprint).
@@ -217,12 +245,9 @@ export function formatQuotaTelemetrySnippet(
   nowMs = Date.now(),
 ): QuotaTelemetrySnippet | null {
   if (!quota || quota.state === "unsupported") return null;
-  const primaryKey = primaryQuotaWindowKey(quota);
-  const primaryWin = quota.windows?.find((w) => w.key === primaryKey) ?? quota.windows?.[0];
-  const primaryRemPct = primaryWin ? windowRemainingPercent(primaryWin) : undefined;
-  const hasRemaining = typeof quota.remaining === "number" && Number.isFinite(quota.remaining);
-  const balanceText = hasRemaining ? formatQuotaUnitValue(quota.remaining!, quota.unit) : undefined;
-  if (quota.state === "unknown" && primaryRemPct === undefined && !balanceText) return null;
+  const { primaryWin, primaryRemPct, primaryWinAbsText, hasRemaining, balanceText } =
+    resolvePrimaryQuotaMetric(quota);
+  if (quota.state === "unknown" && primaryRemPct === undefined && !primaryWinAbsText && !balanceText) return null;
 
   const tone: "normal" | "warn" | "error" =
     quota.state === "exhausted" ? "error" : quota.state === "low" ? "warn" : "normal";
@@ -235,6 +260,10 @@ export function formatQuotaTelemetrySnippet(
     const winKey = resolveQuotaWindowLabel(primaryWin, shouldOmitQuotaBucketPrefix(quota.windows));
     if (winKey) inlineLabel = winKey;
     inlineValue = `${primaryRemPct}%`;
+  } else if (primaryWinAbsText) {
+    const winKey = resolveQuotaWindowLabel(primaryWin, shouldOmitQuotaBucketPrefix(quota.windows));
+    if (winKey) inlineLabel = winKey;
+    inlineValue = primaryWinAbsText;
   } else if (balanceText) {
     inlineLabel = t("written.quota.inlineBalanceLabel", "余额");
     inlineValue = balanceText;
@@ -249,7 +278,7 @@ export function formatQuotaTelemetrySnippet(
   } else {
     const { parts: windowParts, hasWindowReset } = formatWindowTooltipParts(quota.windows, nowMs);
     if (windowParts.length > 0) lines.push(windowParts.join(" · "));
-    if (hasRemaining) {
+    if (shouldAppendTopLevelRemaining(quota, windowParts.length, hasRemaining)) {
       lines.push(t("written.quota.remaining", "剩余 {value}", { value: formatQuotaUnitValue(quota.remaining!, quota.unit) }));
     }
     if (!hasWindowReset) {
@@ -277,7 +306,7 @@ export interface MemberQuotaPillData {
 
 /**
  * Formats a persistent remaining-quota pill for the workspace member list:
- * - Normal (`ok`): shows concise remaining percentage (e.g. `剩 82%`) or balance (`剩 $12.50`).
+ * - Normal (`ok`): shows concise remaining percentage (e.g. `剩 82%`), window absolute remaining, or balance (`剩 $12.50`).
  * - `low` / `exhausted`: reuses alert emphasis & color semantics.
  * - Engines without quota data (`unsupported` or `unknown` without numeric readings): returns `null` (zero footprint).
  */
@@ -296,31 +325,21 @@ export function formatMemberQuotaPill(
       tooltip: summary.tooltip,
     };
   }
-  const primaryKey = primaryQuotaWindowKey(quota);
-  const primaryWin = quota.windows?.find((w) => w.key === primaryKey) ?? quota.windows?.[0];
-  const primaryRemPct = primaryWin ? windowRemainingPercent(primaryWin) : undefined;
-  const hasRemaining = typeof quota.remaining === "number" && Number.isFinite(quota.remaining);
-  const balanceText = hasRemaining ? formatQuotaUnitValue(quota.remaining!, quota.unit) : undefined;
-  if (primaryRemPct === undefined && !balanceText) return null;
+  const { primaryRemPct, primaryWinAbsText, balanceText } = resolvePrimaryQuotaMetric(quota);
+  const absValue = primaryWinAbsText ?? balanceText;
+  if (primaryRemPct === undefined && !absValue) return null;
 
   const snippet = formatQuotaTelemetrySnippet(quota, fullSnapshot, nowMs);
   const tooltip = snippet?.tooltip ?? `${quotaScopeLabel(quota.scope)} · ${quota.scopeId}`;
 
-  if (primaryRemPct !== undefined) {
-    const label = t("written.quota.memberRemPct", "剩 {pct}%", { pct: primaryRemPct });
-    return {
-      level: "ok",
-      shortLabel: label,
-      compactLabel: label,
-      tooltip,
-    };
-  }
-
-  const balLabel = t("written.quota.memberRemBalance", "剩 {value}", { value: balanceText! });
+  const label =
+    primaryRemPct !== undefined
+      ? t("written.quota.memberRemPct", "剩 {pct}%", { pct: primaryRemPct })
+      : t("written.quota.memberRemBalance", "剩 {value}", { value: absValue! });
   return {
     level: "ok",
-    shortLabel: balLabel,
-    compactLabel: balLabel,
+    shortLabel: label,
+    compactLabel: label,
     tooltip,
   };
 }
@@ -335,11 +354,9 @@ export function formatQuotaAlertSummary(
   tooltip: string;
 } {
   const exhausted = quota.state === "exhausted";
-  const primaryKey = primaryQuotaWindowKey(quota);
-  const primaryWin = quota.windows?.find((w) => w.key === primaryKey);
+  const { primaryWin, primaryRemPct, primaryWinAbsText, hasRemaining, balanceText } =
+    resolvePrimaryQuotaMetric(quota);
   const primaryUsedPct = primaryWin ? windowUsagePercent(primaryWin) : undefined;
-  const primaryRemPct = primaryWin ? windowRemainingPercent(primaryWin) : undefined;
-  const hasRemaining = typeof quota.remaining === "number" && Number.isFinite(quota.remaining);
   const paidFallback = isPaidCreditsQuotaFallback(quota, primaryUsedPct ?? null);
   const windowLabel = resolveQuotaWindowLabel(primaryWin, shouldOmitQuotaBucketPrefix(quota.windows));
   const windowMetric =
@@ -350,8 +367,11 @@ export function formatQuotaAlertSummary(
             key: t("written.quota.inlineQuotaLabel", "额度"),
             pct: primaryRemPct,
           })
-      : undefined;
-  const balanceText = hasRemaining ? formatQuotaUnitValue(quota.remaining!, quota.unit) : undefined;
+      : primaryWinAbsText
+        ? windowLabel
+          ? `${windowLabel} ${t("written.quota.memberRemBalance", "剩 {value}", { value: primaryWinAbsText })}`
+          : t("written.quota.memberRemBalance", "剩 {value}", { value: primaryWinAbsText })
+        : undefined;
 
   const shortLabel = exhausted
     ? windowMetric
@@ -374,9 +394,11 @@ export function formatQuotaAlertSummary(
         ? shortWinKey
           ? `${shortWinKey} ${primaryRemPct}%`
           : `${primaryRemPct}%`
-        : balanceText
-          ? balanceText
-          : t("written.quota.lowShort", "偏低");
+        : primaryWinAbsText
+          ? primaryWinAbsText
+          : balanceText
+            ? balanceText
+            : t("written.quota.lowShort", "偏低");
 
   const lines: string[] = [`${quotaScopeLabel(quota.scope)} · ${quota.scopeId}`];
   const fullTip = resolveFullBucketTooltipParts(quota, fullSnapshot, nowMs);
@@ -385,7 +407,7 @@ export function formatQuotaAlertSummary(
   } else {
     const { parts: windowParts, hasWindowReset } = formatWindowTooltipParts(quota.windows, nowMs);
     if (windowParts.length > 0) lines.push(windowParts.join(" · "));
-    if (hasRemaining) {
+    if (shouldAppendTopLevelRemaining(quota, windowParts.length, hasRemaining)) {
       lines.push(t("written.quota.remaining", "剩余 {value}", { value: formatQuotaUnitValue(quota.remaining!, quota.unit) }));
     }
     if (!hasWindowReset) {

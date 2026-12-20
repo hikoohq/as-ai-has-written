@@ -1,6 +1,8 @@
 import {
   isGroupArchived,
+  memberDisplayName,
   type GroupSummary,
+  type IdentityOption,
   type ListPrefs,
   type TaskOverviewGroup,
   type TaskOverviewStep,
@@ -92,6 +94,8 @@ export interface MentionMemberRow {
   groupName: string;
   id: string;
   name: string;
+  identity?: string;
+  harness?: string;
   inactive: boolean;
   reason: GroupInactiveReason | null;
 }
@@ -122,6 +126,7 @@ export function resolveMentionPickerData(
   overview: readonly TaskOverviewGroup[],
   rawQuery: string,
   reasons?: ReadonlyMap<string, GroupInactiveReason>,
+  identities?: readonly IdentityOption[],
 ): MentionPickerData {
   const q = rawQuery.trim().toLowerCase();
   const searching = q.length > 0;
@@ -150,16 +155,19 @@ export function resolveMentionPickerData(
     }
 
     for (const member of group.members ?? []) {
+      const displayName = memberDisplayName(member, identities);
       if (
         !searching
         || groupMatches
-        || matchesQuery(q, member.id, member.name)
+        || matchesQuery(q, member.id, member.name, displayName)
       ) {
         members.push({
           workspaceId: group.workspaceId,
           groupName: group.groupName,
           id: member.id,
-          name: member.name,
+          name: displayName,
+          ...(member.identity ? { identity: member.identity } : {}),
+          ...(member.harness ? { harness: member.harness } : {}),
           inactive,
           reason,
         });

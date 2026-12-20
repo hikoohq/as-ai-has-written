@@ -243,6 +243,13 @@ export function inspectMemberSeatSetup<T extends IdentitySetupItem>(
       identities,
     );
   }
+  if (isIdentityItemPendingSetup(matched) || hasErrorSeverityIssue(matched.issues)) {
+    return attachUsableFallback(
+      { pending: true, reason: "pending-identity", harnessId: ref.harness, matchedIdentity: matched },
+      seat.fallbackIdentities,
+      identities,
+    );
+  }
   return { pending: false, harnessId: ref.harness, matchedIdentity: matched };
 }
 

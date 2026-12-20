@@ -289,8 +289,8 @@ export function SecretaryComposer({
   }, [effectiveRefQuery]);
 
   const mentionData = useMemo(
-    () => resolveMentionPickerData(managedOverview, effectiveRefQuery, inactiveGroupReasons),
-    [managedOverview, effectiveRefQuery, inactiveGroupReasons],
+    () => resolveMentionPickerData(managedOverview, effectiveRefQuery, inactiveGroupReasons, identities),
+    [managedOverview, effectiveRefQuery, inactiveGroupReasons, identities],
   );
   const filteredProjects = mentionData.projects;
   const filteredTasks = mentionData.tasks;
@@ -374,7 +374,10 @@ export function SecretaryComposer({
 
     for (const m of filteredMembers) {
       const id = `sec-m:${m.workspaceId}:${m.id}`;
-      const cleanName = resolveMentionMemberLabel({ id: m.id, name: m.name }, identities);
+      const cleanName = resolveMentionMemberLabel(
+        { id: m.id, name: m.name, identity: m.identity, harness: m.harness },
+        identities,
+      );
       items.push({
         id,
         group: membersSectionLabel,

@@ -64,6 +64,51 @@ function cleanChainDisplayName(name: string | null | undefined): string {
  * 主担当 → 备用 1 → 备用 2 … . Every visible string is a display name (or a
  * localized "pending/unbound" label); raw identity/harness IDs never leak.
  */
+/**
+ * Resolves the canonical encoded ref (`identity:<id>` or `harness:<id>`) of a seat's ORIGINAL primary identity.
+ * When a seat is currently running on a fallback backup, `fallbackOrigin` always takes precedence over the
+ * covering `identityRef` (covering both named identities and default harnesses).
+ */
+export function resolvePrimaryIdentityRef(input: {
+  identityRef: string;
+  fallbackOrigin?: { identity?: string; harness?: string } | null;
+}): string {
+  const originIdentity = input.fallbackOrigin?.identity?.trim();
+  if (originIdentity) return `identity:${originIdentity}`;
+  const originHarness = input.fallbackOrigin?.harness?.trim();
+  if (originHarness) return `harness:${originHarness}`;
+  return input.identityRef.trim();
+}
+
+function findDefaultHarnessCandidate<T extends MemberChainIdentityCandidate>(
+  candidates: readonly T[],
+  harness: string,
+): T | undefined {
+  return (
+    candidates.find((item) => !item.ref?.identity && item.ref?.harness?.trim() === harness) ??
+    candidates.find(
+      (item) => item.default === true && (item.ref?.harness?.trim() || item.harnessId?.trim()) === harness,
+    ) ??
+    candidates.find((item) => (item.ref?.harness?.trim() || item.harnessId?.trim()) === harness)
+  );
+}
+
+export function resolvePrimaryIdentityCandidate<T extends MemberChainIdentityCandidate>(input: {
+  identityRef: string;
+  fallbackOrigin?: { identity?: string; harness?: string } | null;
+  identities: readonly T[];
+}): T | undefined {
+  const primaryRef = resolvePrimaryIdentityRef(input);
+  const decoded = parseRefForChain(primaryRef);
+  if (decoded.identity) {
+    return input.identities.find((item) => item.ref?.identity?.trim() === decoded.identity);
+  }
+  if (decoded.harness) {
+    return findDefaultHarnessCandidate(input.identities, decoded.harness);
+  }
+  return undefined;
+}
+
 export function buildMemberFallbackChainSummary(input: {
   identityRef: string;
   fallbackOrigin?: FallbackOriginRef;
@@ -85,6 +130,10 @@ export function buildMemberFallbackChainSummary(input: {
     if (harness) harnessCandidates.push(item);
   }
 
+  const primaryRef = resolvePrimaryIdentityRef({
+    identityRef: input.identityRef,
+    fallbackOrigin: input.fallbackOrigin,
+  });
   const primaryId = resolvePrimaryIdentityId({
     identityRef: input.identityRef,
     fallbackOrigin: input.fallbackOrigin,
@@ -105,15 +154,13 @@ export function buildMemberFallbackChainSummary(input: {
       active: false,
     };
   } else {
-    const decoded = parseRefForChain(input.identityRef);
+    const decoded = parseRefForChain(primaryRef);
     if (decoded.harness) {
-      const info = harnessCandidates.find((item) => {
-        const h = item.ref?.harness?.trim() || item.harnessId?.trim();
-        return h === decoded.harness;
-      });
+      const info = findDefaultHarnessCandidate(harnessCandidates, decoded.harness);
       const displayName =
         (info && cleanChainDisplayName(info.name)) ||
         input.primaryHint?.name?.trim() ||
+        decoded.harness ||
         pendingLabel;
       primary = {
         id: decoded.harness,

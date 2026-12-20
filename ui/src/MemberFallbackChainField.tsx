@@ -8,7 +8,9 @@ import {
   MAX_FALLBACK_IDENTITIES,
   moveFallbackIdentity,
   removeFallbackIdentity,
+  resolvePrimaryIdentityCandidate,
   resolvePrimaryIdentityId,
+  resolvePrimaryIdentityRef,
 } from "./member-fallback.js";
 import {
   IdentitySelect,
@@ -82,22 +84,27 @@ export function MemberFallbackChainField({
     return fallbackOrigin.harness ?? "";
   }, [fallbackOrigin, namedIdentitiesById]);
 
-  const primaryIdentityInfo = useMemo(() => {
-    if (primaryIdentityId) return namedIdentitiesById.get(primaryIdentityId);
-    const trimmed = identityRef.trim();
-    if (trimmed.startsWith("harness:")) {
-      const harness = trimmed.slice("harness:".length).trim();
-      return identities.find((item) => item.ref?.harness === harness || item.harnessId === harness);
-    }
-    return undefined;
-  }, [primaryIdentityId, identityRef, namedIdentitiesById, identities]);
+  const primaryRef = useMemo(
+    () => resolvePrimaryIdentityRef({ identityRef, fallbackOrigin }),
+    [identityRef, fallbackOrigin],
+  );
+
+  const primaryIdentityInfo = useMemo(
+    () =>
+      resolvePrimaryIdentityCandidate({
+        identityRef,
+        fallbackOrigin,
+        identities,
+      }),
+    [identityRef, fallbackOrigin, identities],
+  );
 
   const primaryDisplayName = useMemo(() => {
     if (primaryIdentityInfo) return formatIdentityDisplayName(primaryIdentityInfo.name) || primaryIdentityId || "";
     if (primaryIdentityId) return primaryIdentityId;
-    if (identityRef.startsWith("harness:")) return identityRef.slice("harness:".length) || t("written.memberModal.tagUnbound", "未选身份");
+    if (primaryRef.startsWith("harness:")) return primaryRef.slice("harness:".length) || t("written.memberModal.tagUnbound", "未选身份");
     return t("written.memberModal.tagUnbound", "未选身份");
-  }, [primaryIdentityInfo, primaryIdentityId, identityRef]);
+  }, [primaryIdentityInfo, primaryIdentityId, primaryRef]);
 
   const primaryMetaText = useMemo(() => {
     if (!primaryIdentityInfo) return "";

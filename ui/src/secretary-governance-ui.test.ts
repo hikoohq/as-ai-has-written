@@ -676,4 +676,100 @@ describe("secretary view quota filtering and single-flight refresh (P0-3b)", () 
     gates.shift()!();
     await Promise.all([p2, p3, p4, pSec2]);
   });
+
+  it("coalesces concurrent non-hydrate useSecretaryDetailLoader refreshes into single-flight + at most 1 trailing call", async () => {
+    const prevGlobals = {
+      act: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+      doc: (globalThis as Record<string, unknown>).document,
+      win: (globalThis as Record<string, unknown>).window,
+      iframe: (globalThis as Record<string, unknown>).HTMLIFrameElement,
+    };
+    const { doc, container, StubIFrame } = createMinimalReactContainer();
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    (globalThis as Record<string, unknown>).document = doc;
+    (globalThis as Record<string, unknown>).window = globalThis;
+    (globalThis as Record<string, unknown>).HTMLIFrameElement = StubIFrame;
+
+    const resolvers: Array<(next: SecretaryStateResponse) => void> = [];
+    const loadedNames: string[] = [];
+    const bridge = {
+      invoke: async <T = unknown,>(method: string) => {
+        assert.equal(method, "secretary.get");
+        return new Promise<T>((resolve) => {
+          resolvers.push((next) => resolve(next as T));
+        });
+      },
+    };
+    const makeResp = (name: string): SecretaryStateResponse => ({
+      config: { id: "sec-1", name, enabled: true, identity: "id-1" } as SecretaryStateResponse["config"],
+      session: { state: "idle", sessionId: "s1", warnings: [], busy: false, capabilities: { interrupt: false } },
+      chat: [],
+      hasMore: false,
+      oldestSeq: null,
+      approvals: [],
+      pendingApprovals: 0,
+      managedGroupIds: [],
+      soul: "",
+      memory: "",
+    });
+
+    let loadDetailApi: ((opts?: { hydrate?: boolean }) => Promise<void>) | null = null;
+    function Harness() {
+      const { loadDetail } = useSecretaryDetailLoader({
+        bridge,
+        secretaryId: "sec-1",
+        refreshSignal: 0,
+        onHydrateReset: () => {},
+        onLoaded: (next) => {
+          loadedNames.push(next.config.name ?? "");
+        },
+        onDeleted: () => {},
+      });
+      loadDetailApi = loadDetail;
+      return null;
+    }
+
+    const root = createRoot(container as unknown as Element);
+    try {
+      await React.act(async () => {
+        root.render(React.createElement(Harness));
+      });
+      // Initial hydrate starts 1 in-flight request.
+      assert.equal(resolvers.length, 1);
+
+      // 3 concurrent non-hydrate calls while in-flight must NOT fire additional concurrent RPCs.
+      await React.act(async () => {
+        void loadDetailApi!();
+        void loadDetailApi!();
+        void loadDetailApi!();
+      });
+      assert.equal(resolvers.length, 1);
+
+      // Settling the initial request triggers exactly 1 trailing refresh.
+      await React.act(async () => {
+        resolvers.shift()!(makeResp("v1"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      assert.equal(resolvers.length, 1);
+      assert.deepEqual(loadedNames, ["v1"]);
+
+      // Settling the trailing refresh completes with zero extra follow-up RPCs.
+      await React.act(async () => {
+        resolvers.shift()!(makeResp("v2"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      assert.equal(resolvers.length, 0);
+      assert.deepEqual(loadedNames, ["v1", "v2"]);
+    } finally {
+      await React.act(async () => {
+        root.unmount();
+      });
+      (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevGlobals.act;
+      (globalThis as Record<string, unknown>).document = prevGlobals.doc;
+      (globalThis as Record<string, unknown>).window = prevGlobals.win;
+      (globalThis as Record<string, unknown>).HTMLIFrameElement = prevGlobals.iframe;
+    }
+  });
 });

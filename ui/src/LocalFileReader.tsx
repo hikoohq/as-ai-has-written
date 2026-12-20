@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActionableErrorNotice,
   Button,
   EmptyState,
   MarkdownContent,
@@ -11,7 +12,7 @@ import { parseLineRangeHash } from "./preview-helpers.js";
 import { copyPlainText } from "./quote-helpers.js";
 import { resolveLocalFileDisplayName } from "./secretary-media.js";
 import { formatFileSize, Icon, type LocalFileReadResult } from "./types.js";
-import { formatWrittenError as formatVortexError } from "./written-errors.js";
+import { WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 
 export interface LocalFileReaderProps {
   file: FileLinkTarget;
@@ -99,7 +100,7 @@ export function LocalFileReader({
   const bridge = useUiBridge();
   const [loaded, setLoaded] = useState<{ requestPath: string; data: LocalFileReadResult } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [copied, setCopied] = useState(false);
   const [imageActualSize, setImageActualSize] = useState(false);
@@ -146,7 +147,7 @@ export function LocalFileReader({
       .catch((err) => {
         if (seq !== readSeqRef.current) return;
         setLoaded(null);
-        setError(formatVortexError(err));
+        setError(err);
       })
       .finally(() => {
         if (seq === readSeqRef.current) setLoading(false);
@@ -281,7 +282,7 @@ export function LocalFileReader({
         </div>
       </div>
 
-      {isImage && !error && !imageDecodeError ? (
+      {isImage && error == null && !imageDecodeError ? (
         <div
           className={`written-local-image-stage${imageActualSize ? " paper-scroll-body is-actual" : ""}`}
           data-image-mode={imageActualSize ? "actual" : "fit"}
@@ -308,8 +309,13 @@ export function LocalFileReader({
         >
           {loading && !result ? (
             <EmptyState inline loading loadingText={`正在读取本地文件… ${file.path}`} />
-          ) : error ? (
-            <Notice tone="error" title="无法读取本地文件" text={error} />
+          ) : error != null ? (
+            <ActionableErrorNotice
+              error={error}
+              title="无法读取本地文件"
+              overrides={WRITTEN_ERROR_OVERRIDES}
+              onRetry={handleRefresh}
+            />
           ) : imageDecodeError ? (
             <Notice
               tone="error"

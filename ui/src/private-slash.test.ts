@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 import { classifyNativeCommand, type PrivateNativeCommandsSnapshot } from "../../src/native-command-policy.js";
 import { t } from "./i18n.js";
+import { buildSlashCommandMenuItems } from "./SlashCommandMenu.js";
 import type { AdapterCapabilitiesMap } from "./types.js";
 import {
   buildPrivateSlashSections,
@@ -620,19 +621,42 @@ describe("R4 bilingual builtin localization & zero CJK leakage in English locale
   });
 });
 
-describe("SlashCommandMenu CSS redlines (R6 & ui-polish-kit)", () => {
-  it("keeps slash-menu.css free of hardcoded colors, transition:all, and duplicate scroll-margin", () => {
-    const cssPath = path.resolve(process.cwd(), "ui/src/styles/slash-menu.css");
-    const css = fs.readFileSync(cssPath, "utf8");
-    const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
+describe("SlashCommandMenu CommandMenuPopover item mapping", () => {
+  it("maps grouped sections with badges and flat command specs into CommandMenuItem entries", () => {
+    const snapshot: PrivateNativeCommandsSnapshot = {
+      targetId: "claude-code-cli",
+      displayName: "Claude Code",
+      sessionActive: false,
+      staticCommands: [
+        { name: "compact", dispatch: "prompt", source: "builtin" },
+        { name: "yolo", dispatch: "prompt", source: "builtin" },
+      ],
+      projectCommands: [
+        { name: "deploy", description: "Deploy staging", dispatch: "prompt", source: "project" },
+      ],
+      dynamicCommands: [],
+      dynamicCached: false,
+    };
+    const sections = buildPrivateSlashSections("/", "secretary", snapshot);
+    const { commandItems, itemById } = buildSlashCommandMenuItems(undefined, sections);
 
-    assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(withoutComments), false, "hardcoded hex color found in slash-menu.css");
-    assert.equal(/\brgba?\s*\(/i.test(withoutComments), false, "hardcoded rgb/rgba color found in slash-menu.css");
-    assert.equal(/transition\s*:[^;]*\ball\b/i.test(withoutComments), false, "transition: all found in slash-menu.css");
-    assert.equal(/scroll-margin-(top|bottom)\s*:/.test(withoutComments), false, "duplicate scroll-margin found in slash-menu.css");
-    assert.match(withoutComments, /scroll-padding-top\s*:/);
-    assert.match(withoutComments, /@media\s*\(max-width:\s*639px\)/);
-    assert.match(withoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-    assert.match(withoutComments, /:root\[data-sp-reduced-motion="true"\]/);
+    assert.ok(commandItems.length >= 4);
+    const groups = new Set(commandItems.map((item) => item.group));
+    assert.equal(groups.size, sections.length);
+
+    const deployEntry = commandItems.find((item) => item.id === "project:/deploy");
+    assert.ok(deployEntry);
+    assert.equal(deployEntry.subtitle, "Deploy staging");
+    assert.ok(deployEntry.badge);
+    assert.equal(itemById.get(deployEntry.id)?.name, "/deploy");
+
+    const flat = buildSlashCommandMenuItems([
+      { name: "/task", usage: "/task <标题>", description: "创建任务", insert: "/task " },
+    ]);
+    assert.equal(flat.commandItems.length, 1);
+    assert.equal(flat.commandItems[0].id, "/task");
+    assert.equal(flat.commandItems[0].group, undefined);
+    assert.equal(flat.commandItems[0].subtitle, "创建任务");
+    assert.equal(flat.itemById.get("/task")?.insert, "/task ");
   });
 });

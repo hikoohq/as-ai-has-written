@@ -18,6 +18,7 @@ import {
   useUiLocale,
   useViewportTier,
   type ListDetailMode,
+  type PageSaveValidationIssue,
   type PaperSegmentedOption,
   type StatusTone,
 } from "@hikoo-core/ai-weaver-ui/react";
@@ -377,7 +378,7 @@ export function HistorianConfigTab({
         <span>{enableLabel}</span>
       </label>
 
-      <Field label={t("written.historian.identityLabel", "忆庭底层身份")}>
+      <Field fieldId={`${fieldPrefix}-identity`} label={t("written.historian.identityLabel", "忆庭底层身份")}>
         <div className="written-historian-identity-row">
           <div className="written-historian-identity-picker">
             <IdentitySelect
@@ -555,6 +556,33 @@ export function HistorianConfigTab({
     </div>
   );
 
+  const buildPolicyValidationIssues = (draft: GlobalDraft | WorkspaceDraft): PageSaveValidationIssue[] => {
+    const issues: PageSaveValidationIssue[] = [];
+    if (draft.enabled && !draft.identityKey) {
+      issues.push({
+        fieldId: `${fieldPrefix}-identity`,
+        label: t("written.historian.identityLabel", "忆庭底层身份"),
+        message: t("written.historian.errIdentityRequired", "启用忆庭前请先选择底层身份或本机原生引擎。"),
+      });
+    }
+    const rawMin = draft.autoIntervalMinutes.trim();
+    if (rawMin !== "") {
+      const parsed = Number(rawMin);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 10080) {
+        issues.push({
+          fieldId: `${fieldPrefix}-interval`,
+          label: t("written.historian.autoInterval", "自动周期沉淀间隔（分钟）"),
+          message: t("written.historian.errIntervalRange", "定时沉淀间隔须为 0–10080 的整数。"),
+        });
+      }
+    }
+    return issues;
+  };
+
+  const globalValidationIssues = isDirty && globalDraft ? buildPolicyValidationIssues(globalDraft) : [];
+  const workspaceValidationIssues =
+    isDirty && wsDraft && wsDraft.mode === "override" ? buildPolicyValidationIssues(wsDraft) : [];
+
   const detailPane = !config ? (
     <div className="written-empty-center">
       {loading ? (
@@ -607,6 +635,7 @@ export function HistorianConfigTab({
       <PageSaveBar
         dirty={isDirty}
         saving={saving}
+        validationIssues={globalValidationIssues.length > 0 ? globalValidationIssues : undefined}
         errorText={saveError || undefined}
         dirtySections={
           isDirty
@@ -719,6 +748,7 @@ export function HistorianConfigTab({
       <PageSaveBar
         dirty={isDirty}
         saving={saving}
+        validationIssues={workspaceValidationIssues.length > 0 ? workspaceValidationIssues : undefined}
         errorText={saveError || undefined}
         dirtySections={
           isDirty

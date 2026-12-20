@@ -129,6 +129,7 @@ test('project prompt dispatch marks native intent and propagates a preflight ref
     async call<T>(method: string, params: Record<string, unknown> = {}) {
       calls.push({ method, text: params.text, nativeCommand: params.nativeCommand });
       if (calls.length === 1) throw refusal;
+      if (calls.length === 2) return { accepted: true, complete: true, error: 'Adapter diagnostic: /tmp/native-command' } as T;
       return { accepted: true, complete: true } as T;
     },
   });
@@ -136,8 +137,13 @@ test('project prompt dispatch marks native intent and propagates a preflight ref
   const command = privateSendCommand('/brief notes')!;
   const run = () => commands.run({ id: 'fixture', recordId: 'record' }, command, commands.select(command, 'member', {}, snapshot));
   await assert.rejects(run(), error => error === refusal);
+  await assert.rejects(run(), {
+    code: 'FAILED_PRECONDITION', message: '原生命令未完成，请查看对应会话确认执行结果。',
+    details: { code: 'COMMAND_EXECUTION_FAILED', userFacing: true },
+  });
   assert.equal((await run()).kind, 'native');
   assert.deepEqual(calls, [
+    { method: 'harness.send', text: '/brief notes', nativeCommand: true },
     { method: 'harness.send', text: '/brief notes', nativeCommand: true },
     { method: 'harness.send', text: '/brief notes', nativeCommand: true },
   ]);

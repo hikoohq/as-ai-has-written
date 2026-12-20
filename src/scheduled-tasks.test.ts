@@ -97,11 +97,11 @@ test('restart delivers within the grace window once and advances expired interva
   assert.deepEqual(f.secretaryTurns.mock.calls.map(call => call.arguments[1].id), [fresh.taskId]);
   assert.equal(f.groupTurns.mock.callCount(), 0);
 
-  const entered = deferred(), finish = deferred<'busy'>();
-  f.groupTurns.mock.mockImplementationOnce(async () => { entered.resolve(); return finish.promise; });
+  const finish = deferred<'busy'>();
+  f.groupTurns.mock.mockImplementationOnce(() => finish.promise);
   f.advance(minute);
   await after.reloadHost(group);
-  await entered.promise;
+  await until(() => f.groupTurns.mock.callCount() === 1);
   await after.reloadHost(group);
   assert.equal(f.groupTurns.mock.callCount(), 1);
   finish.resolve('busy');

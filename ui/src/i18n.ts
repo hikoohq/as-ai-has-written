@@ -731,7 +731,7 @@ const WRITTEN_MESSAGES: MessageBundle = {
 
   // #20 Historian independent bookmark (Knowledge / Config / Jobs / Prompt)
   "written.historian.cs.title": { "zh-CN": "知识库", en: "Knowledge" },
-  "written.historian.cs.badge": { "zh-CN": "即将上线 · Coming Soon", en: "Coming Soon" },
+  "written.historian.cs.badge": { "zh-CN": "即将上线", en: "Coming Soon" },
   "written.historian.cs.subtitle": { "zh-CN": "知识沉淀与自动归档体验正在精心打磨，即将随后续版本正式开放。", en: "Knowledge distillation and automated archiving are being refined and will arrive in an upcoming release." },
   "written.historian.cs.pillarsAria": { "zh-CN": "即将开放的能力", en: "Upcoming capabilities" },
   "written.historian.cs.pillar1Title": { "zh-CN": "三层开放知识库", en: "Three-Tier Open Knowledge" },

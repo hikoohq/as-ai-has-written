@@ -435,13 +435,20 @@ export class RelayService {
           try {
             await removeWorkspaceWorktree(this.members.host, scope, memberId, run.repoId);
           } catch (error) { removalError = error; }
-          if (await this.disk.hasWorktree(path)) throw removalError ?? failedPrecondition('工作树目录仍存在。');
+          if (await this.disk.hasWorktree(path)) {
+            if (removalError !== undefined) {
+              this.logger.warn('Could not remove a relay worktree.', { path, message: String(removalError) });
+            }
+            const dirty = isVortexError(removalError) && Array.isArray(removalError.details?.dirtyWorktrees);
+            throw failedPrecondition(dirty ? '工作树有未提交的改动或未跟踪的文件，请先处理。' : '工作树目录仍存在。');
+          }
         }
         run.cleanupStatus = 'cleaned';
         run.updatedAt = stamp();
         dirty = true;
       } catch (error) {
-        blocked.push({ path, reason: error instanceof Error ? error.message : String(error) });
+        const reason = isVortexError(error) ? error.message : '无法检查工作树目录。';
+        blocked.push({ path, reason });
       }
     }
     // An event can identify a leftover but cannot authorize removal without its ledger row.
@@ -455,8 +462,8 @@ export class RelayService {
       try {
         path = memberPaths(scope.root, subagentWorktreeMemberId(event.subagentId)).worktrees;
         if (await hasRepos(path)) blocked.push({ path, reason: '缺少工作树归属账本' });
-      } catch (error) {
-        blocked.push({ path, reason: error instanceof Error ? error.message : String(error) });
+      } catch {
+        blocked.push({ path, reason: '无法检查工作树目录。' });
       }
     }
     if (blocked.length) {

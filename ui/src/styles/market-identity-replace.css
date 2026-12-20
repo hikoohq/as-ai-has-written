@@ -505,7 +505,7 @@
 .wmir-quick-dialog-foot {
   position: sticky;
   bottom: 0;
-  z-index: 2;
+  z-index: var(--sp-z-local);
   display: flex;
   flex-wrap: wrap;
   align-items: center;

@@ -13,9 +13,11 @@ import {
   ResourceIdField,
   targetLabel,
   focusFormField,
+  usePageDraftState,
   useUiBridge,
   useUiLocale,
   validateHikooIdInput,
+  type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AdvancedConfigDisclosure } from "./AdvancedConfigDisclosure.js";
 import { AvatarPickerField } from "./AvatarPickerField.js";
@@ -105,6 +107,44 @@ export interface SecretaryCreatePaneProps {
 const INNER_LAYER_SELECTOR =
   '.paper-popover, .sp-confirm-backdrop, .sp-menu-list, .sp-drawer-backdrop, [role="dialog"]';
 
+interface SecretaryCreateDraft {
+  customId: string;
+  enabled: boolean;
+  identityKey: string;
+  name: string;
+  avatar: string;
+  bio: string;
+  dispatchOnly: boolean;
+  autoEscalateIdle: boolean;
+  autoStart: boolean;
+  approvalMode: SecretaryApprovalMode;
+  permissionMode: ExecutionPermissionMode;
+  patrolIntervalMinutes: number;
+  fallbackIdentities: string[];
+  fallbackMaxWaitHours: string;
+  fallbackMode: GroupFallbackMode;
+}
+
+function makeSecretaryCreateDraft(identityKey: string, enabled: boolean): SecretaryCreateDraft {
+  return {
+    customId: "",
+    enabled,
+    identityKey,
+    name: "",
+    avatar: "",
+    bio: "",
+    dispatchOnly: true,
+    autoEscalateIdle: true,
+    autoStart: false,
+    approvalMode: "manual",
+    permissionMode: "inherit",
+    patrolIntervalMinutes: 0,
+    fallbackIdentities: [],
+    fallbackMaxWaitHours: String(DEFAULT_FALLBACK_MAX_WAIT_HOURS),
+    fallbackMode: DEFAULT_FALLBACK_MODE,
+  };
+}
+
 export function SecretaryCreatePane({
   identities,
   existingSecretaryIds = [],
@@ -128,9 +168,9 @@ export function SecretaryCreatePane({
   const requiredCatalogSeq = preferredHarnessRequest?.requiredCatalogSeq ?? 1;
   const catalogReadyForOnboarding = !bridge || effectiveCatalogSeq >= requiredCatalogSeq;
 
-  const [baseline, setBaseline] = useState(() => {
+  const [initialSnapshot] = useState<SecretaryCreateDraft>(() => {
     if (preferredHarnessRequest && !catalogReadyForOnboarding) {
-      return { identity: "", enabled: false };
+      return makeSecretaryCreateDraft("", false);
     }
     const id =
       catalogLoaded && preferredHarnessRequest
@@ -139,14 +179,31 @@ export function SecretaryCreatePane({
             preferredTag: "秘书",
             allowWithIssues: true,
           });
-    return { identity: id, enabled: Boolean(id) };
+    return makeSecretaryCreateDraft(id, Boolean(id));
   });
-  const initialIdentity = baseline.identity;
-  const initialEnabled = baseline.enabled;
 
-  const [customId, setCustomId] = useState("");
-  const [enabled, setEnabled] = useState(initialEnabled);
-  const [identityKey, setIdentityKey] = useState(initialIdentity);
+  const pageDraft = usePageDraftState(initialSnapshot);
+  const { draft, dirty, changeToken, patchDraft, setDraft, replace, commit } = pageDraft;
+  const {
+    customId,
+    enabled,
+    identityKey,
+    name,
+    avatar,
+    bio,
+    dispatchOnly,
+    autoEscalateIdle,
+    autoStart,
+    approvalMode,
+    permissionMode,
+    patrolIntervalMinutes,
+    fallbackIdentities,
+    fallbackMaxWaitHours,
+    fallbackMode,
+  } = draft;
+  const pageDraftRef = useRef(pageDraft);
+  pageDraftRef.current = pageDraft;
+
   const [identityTouched, setIdentityTouched] = useState(false);
   const identityTouchedRef = useRef(false);
   const enabledTouchedRef = useRef(false);
@@ -154,6 +211,24 @@ export function SecretaryCreatePane({
   const pendingOnboardingResolve = Boolean(
     preferredHarnessRequest && !catalogReadyForOnboarding && !identityTouched,
   );
+
+  const syncUntouchedIdentity = (nextKey: string) => {
+    const cur = pageDraftRef.current;
+    const nextEnabled = enabledTouchedRef.current ? cur.draft.enabled : Boolean(nextKey);
+    if (!cur.dirty) {
+      cur.replace({ ...cur.draft, identityKey: nextKey, enabled: nextEnabled });
+    } else {
+      cur.patchDraft({
+        identityKey: nextKey,
+        ...(enabledTouchedRef.current ? {} : { enabled: nextEnabled }),
+      });
+      cur.commit({
+        ...cur.baseline,
+        identityKey: nextKey,
+        ...(enabledTouchedRef.current ? {} : { enabled: nextEnabled }),
+      });
+    }
+  };
 
   const lockedPreviewItems = useMemo(
     () => [
@@ -204,14 +279,7 @@ export function SecretaryCreatePane({
       adapterCapabilities,
       preferredHarnessRequest.harnessId,
     );
-    setIdentityKey(resolved.identityKey);
-    if (!enabledTouchedRef.current) {
-      const nextEnabled = Boolean(resolved.identityKey);
-      setEnabled(nextEnabled);
-      setBaseline({ identity: resolved.identityKey, enabled: nextEnabled });
-    } else {
-      setBaseline((prev) => ({ ...prev, identity: resolved.identityKey }));
-    }
+    syncUntouchedIdentity(resolved.identityKey);
     if (resolved.fallbackReason === "dispatch-only") {
       onOnboardingNotice?.(
         resolved.identityKey
@@ -226,7 +294,7 @@ export function SecretaryCreatePane({
         t("written.onboarding.secFallbackMissing", "未找到引导指定的引擎，已自动切换为默认可用对话引擎。"),
       );
     }
-  }, [catalogReadyForOnboarding, preferredHarnessRequest, identities, adapterCapabilities, onOnboardingNotice]);
+  }, [catalogReadyForOnboarding, preferredHarnessRequest, identities, adapterCapabilities, onOnboardingNotice, replace, commit]);
 
   useEffect(() => {
     if (!catalogLoaded || identityTouchedRef.current || pendingOnboardingResolve) return;
@@ -236,13 +304,7 @@ export function SecretaryCreatePane({
         allowWithIssues: true,
       });
       if (!nextKey) return;
-      setIdentityKey(nextKey);
-      if (!enabledTouchedRef.current) {
-        setEnabled(true);
-        setBaseline({ identity: nextKey, enabled: true });
-      } else {
-        setBaseline((prev) => ({ ...prev, identity: nextKey }));
-      }
+      syncUntouchedIdentity(nextKey);
       return;
     }
     const { changed, nextKey } = reconcileUntouchedInteractiveIdentity(identityKey, identities, adapterCapabilities, {
@@ -250,27 +312,9 @@ export function SecretaryCreatePane({
       allowWithIssues: true,
     });
     if (!changed) return;
-    setIdentityKey(nextKey);
-    if (!enabledTouchedRef.current) {
-      const nextEnabled = Boolean(nextKey);
-      setEnabled(nextEnabled);
-      setBaseline({ identity: nextKey, enabled: nextEnabled });
-    } else {
-      setBaseline((prev) => ({ ...prev, identity: nextKey }));
-    }
-  }, [catalogLoaded, identities, adapterCapabilities, identityKey, preferredHarnessRequest, pendingOnboardingResolve]);
-  const [name, setName] = useState("");
-  const [avatar, setAvatar] = useState("");
-  const [bio, setBio] = useState("");
-  const [dispatchOnly, setDispatchOnly] = useState(true);
-  const [autoEscalateIdle, setAutoEscalateIdle] = useState(true);
-  const [autoStart, setAutoStart] = useState(false);
-  const [approvalMode, setApprovalMode] = useState<SecretaryApprovalMode>("manual");
-  const [permissionMode, setPermissionMode] = useState<ExecutionPermissionMode>("inherit");
-  const [patrolIntervalMinutes, setPatrolIntervalMinutes] = useState(0);
-  const [fallbackIdentities, setFallbackIdentities] = useState<string[]>([]);
-  const [fallbackMaxWaitHours, setFallbackMaxWaitHours] = useState(String(DEFAULT_FALLBACK_MAX_WAIT_HOURS));
-  const [fallbackMode, setFallbackMode] = useState<GroupFallbackMode>(DEFAULT_FALLBACK_MODE);
+    syncUntouchedIdentity(nextKey);
+  }, [catalogLoaded, identities, adapterCapabilities, identityKey, preferredHarnessRequest, pendingOnboardingResolve, replace, commit]);
+
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [saveError, setSaveError] = useState("");
@@ -328,23 +372,6 @@ export function SecretaryCreatePane({
     return { knownNamedIdentityIds: known, dispatchOnlyNamedIds: dispatchOnly };
   }, [identities, adapterCapabilities]);
 
-  const dirty =
-    customId.trim() !== "" ||
-    name.trim() !== "" ||
-    avatar.trim() !== "" ||
-    bio.trim() !== "" ||
-    identityKey !== initialIdentity ||
-    enabled !== initialEnabled ||
-    dispatchOnly !== true ||
-    autoEscalateIdle !== true ||
-    autoStart !== false ||
-    approvalMode !== "manual" ||
-    permissionMode !== "inherit" ||
-    patrolIntervalMinutes !== 0 ||
-    fallbackIdentities.length > 0 ||
-    fallbackMaxWaitHours.trim() !== String(DEFAULT_FALLBACK_MAX_WAIT_HOURS) ||
-    fallbackMode !== DEFAULT_FALLBACK_MODE;
-
   useEffect(() => {
     onDirtyChange(dirty);
   }, [dirty, onDirtyChange]);
@@ -396,6 +423,88 @@ export function SecretaryCreatePane({
         "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
       )
     : undefined;
+
+  const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    if (pendingOnboardingResolve) return [];
+    const issues: PageSaveValidationIssue[] = [];
+    if (enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness) {
+      issues.push({
+        fieldId: "sec-create-identity",
+        label: t("written.sec.field.identityShort", "绑定身份"),
+        message: t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。"),
+      });
+    }
+    if (!(name.trim() || matchedIdentity?.name.trim())) {
+      issues.push({
+        fieldId: "sec-create-name",
+        label: t("written.sec.field.name", "秘书名称"),
+        message: t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。"),
+      });
+    }
+    const idCheck = validateHikooIdInput(customId, {
+      required: false,
+      existingIds: existingSecretaryIds,
+    });
+    if (!idCheck.valid) {
+      issues.push({
+        fieldId: "sec-create-id",
+        label: t("written.sec.field.idShort", "秘书 ID"),
+        message: idCheck.message,
+        tabId: "advanced",
+      });
+    }
+    if (maxWaitError) {
+      issues.push({
+        fieldId: "sec-create-fallback-hours",
+        label: t("written.fallback.field.maxWaitLabel", "最大等待恢复时长"),
+        message: maxWaitError,
+        tabId: "advanced",
+      });
+    }
+    const primaryId = resolvePrimaryIdentityId({ identityRef: identityKey });
+    const fbCheck = validateMemberFallbackIdentities(
+      fallbackIdentities,
+      primaryId,
+      knownNamedIdentityIds,
+      dispatchOnlyNamedIds,
+    );
+    if (!fbCheck.ok) {
+      const fbMsg =
+        fbCheck.code === "FALLBACK_SELF_IDENTITY"
+          ? t("written.fallback.err.secSelfIdentity", "秘书的备选身份链不能包含自身主身份。")
+          : fbCheck.code === "FALLBACK_DISPATCH_ONLY"
+            ? t("written.fallback.err.secDispatchOnly", "备选身份「{id}」仅支持群聊派发，不可用于秘书，请移除后重试。", {
+                id: fbCheck.identityId ?? "",
+              })
+            : fbCheck.code === "FALLBACK_INVALID_ID"
+              ? t("written.fallback.err.secInvalidId", "备选身份 ID「{id}」格式无效，请移除后重试。", {
+                  id: fbCheck.identityId ?? "",
+                })
+              : t("written.fallback.err.secLimitExceeded", "秘书的备选身份最多可配置 8 项。");
+      issues.push({
+        fieldId: "sec-create-fallback-chain",
+        label: t("written.fallback.chain.label", "备选身份链"),
+        message: fbMsg,
+        tabId: "advanced",
+      });
+    }
+    return issues;
+  }, [
+    pendingOnboardingResolve,
+    enabled,
+    decodedDraftIdentity.identity,
+    decodedDraftIdentity.harness,
+    name,
+    matchedIdentity,
+    customId,
+    existingSecretaryIds,
+    maxWaitError,
+    identityKey,
+    fallbackIdentities,
+    knownNamedIdentityIds,
+    dispatchOnlyNamedIds,
+    locale,
+  ]);
 
   const handleSubmit = async (event?: React.FormEvent) => {
     event?.preventDefault();
@@ -516,12 +625,13 @@ export function SecretaryCreatePane({
   const applySelectedIdentity = (nextVal: string) => {
     identityTouchedRef.current = true;
     setIdentityTouched(true);
-    setIdentityKey(nextVal);
     const nextPrimary = resolvePrimaryIdentityId({ identityRef: nextVal });
-    setFallbackIdentities((prev) => normalizeFallbackIdentities(prev, nextPrimary));
-    if (!enabledTouchedRef.current) {
-      setEnabled(Boolean(nextVal));
-    }
+    setDraft((prev) => ({
+      ...prev,
+      identityKey: nextVal,
+      fallbackIdentities: normalizeFallbackIdentities(prev.fallbackIdentities, nextPrimary),
+      enabled: enabledTouchedRef.current ? prev.enabled : Boolean(nextVal),
+    }));
   };
 
   const handleScanHarness = makeInteractiveScanHandler(
@@ -602,11 +712,12 @@ export function SecretaryCreatePane({
 
                 <div ref={identityFieldRef}>
                   <Field
+                    fieldId="sec-create-identity"
                     label={t("written.sec.field.identity", "绑定身份（支持本机原生引擎或自定义身份）")}
                     required={enabled}
                     reserveMessageSlot
                     error={
-                      submitAttempted && enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness
+                      (submitAttempted || identityTouched) && enabled && !decodedDraftIdentity.identity && !decodedDraftIdentity.harness
                         ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
                         : undefined
                     }
@@ -649,6 +760,7 @@ export function SecretaryCreatePane({
                 <IdentityEffectiveSummary identity={matchedIdentity} showTools />
 
                 <Field
+                  fieldId="sec-create-name"
                   label={t("written.sec.field.name", "秘书名称")}
                   htmlFor="sec-create-name"
                   reserveMessageSlot
@@ -665,7 +777,7 @@ export function SecretaryCreatePane({
                     aria-invalid={submitAttempted && !(name.trim() || matchedIdentity?.name.trim()) ? "true" : undefined}
                     value={name}
                     placeholder={matchedIdentity?.name || t("written.sec.field.namePh", "例如：主研发秘书")}
-                    onChange={(e) => setName(e.target.value)}
+                    onChange={(e) => patchDraft({ name: e.target.value })}
                   />
                   <div className="written-inherit-status">
                     {matchedIdentity?.name ? (
@@ -683,7 +795,7 @@ export function SecretaryCreatePane({
                           <button
                             type="button"
                             className="written-inherit-reset"
-                            onClick={() => setName("")}
+                            onClick={() => patchDraft({ name: "" })}
                           >
                             {t("written.sec.field.nameReset", "恢复默认（{name}）", { name: matchedIdentity.name })}
                           </button>
@@ -707,7 +819,7 @@ export function SecretaryCreatePane({
                       "written.sec.bioPlaceholder",
                       "例如：冷静务实的研发总管，创建后可在下方继续完善性格与记忆",
                     )}
-                    onChange={(e) => setBio(e.target.value)}
+                    onChange={(e) => patchDraft({ bio: e.target.value })}
                   />
                 </Field>
 
@@ -715,7 +827,7 @@ export function SecretaryCreatePane({
                   id="sec-create-dispatch-only"
                   checked={dispatchOnly}
                   disabled={saving}
-                  onChange={setDispatchOnly}
+                  onChange={(next) => patchDraft({ dispatchOnly: next })}
                 />
 
                 <AdvancedConfigDisclosure
@@ -727,7 +839,7 @@ export function SecretaryCreatePane({
                     id="sec-create-id"
                     label={t("written.sec.field.id", "秘书 ID（选填）")}
                     value={customId}
-                    onChange={setCustomId}
+                    onChange={(next) => patchDraft({ customId: next })}
                     sourceName={name}
                     fallbackPrefix="secretary"
                     existingIds={existingSecretaryIds}
@@ -747,14 +859,14 @@ export function SecretaryCreatePane({
                     resetLabel={t("written.action.resetDefault", "恢复默认")}
                     fallbackName={previewName === fallbackPreviewName ? t("written.sec.cardBasic.title", "秘书") : previewName}
                     tone="gold"
-                    onChange={setAvatar}
+                    onChange={(next) => patchDraft({ avatar: next })}
                     onBusyChange={setAvatarBusy}
                   />
 
                   <SecretaryApprovalModeField
                     value={approvalMode}
                     isChief={willBeChief}
-                    onChange={setApprovalMode}
+                    onChange={(next) => patchDraft({ approvalMode: next })}
                     idPrefix="sec-create-approval"
                   />
 
@@ -766,23 +878,25 @@ export function SecretaryCreatePane({
                     capability={permCapability}
                     engineName={engineDisplayName}
                     disabled={saving}
-                    onChange={setPermissionMode}
+                    onChange={(next) => patchDraft({ permissionMode: next })}
                   />
 
                   <SecretaryPatrolIntervalField
                     value={patrolIntervalMinutes}
                     approvalMode={approvalMode}
-                    onChange={setPatrolIntervalMinutes}
+                    onChange={(next) => patchDraft({ patrolIntervalMinutes: next })}
                   />
 
-                  <MemberFallbackChainField
-                    identityRef={identityKey}
-                    fallbackIdentities={fallbackIdentities}
-                    identities={identities}
-                    interactiveOnly
-                    disabled={saving}
-                    onChange={setFallbackIdentities}
-                  />
+                  <div data-field-id="sec-create-fallback-chain">
+                    <MemberFallbackChainField
+                      identityRef={identityKey}
+                      fallbackIdentities={fallbackIdentities}
+                      identities={identities}
+                      interactiveOnly
+                      disabled={saving}
+                      onChange={(next) => patchDraft({ fallbackIdentities: next })}
+                    />
+                  </div>
 
                   <GroupFallbackPolicySection
                     idPrefix="sec-create"
@@ -790,8 +904,8 @@ export function SecretaryCreatePane({
                     maxWaitHours={fallbackMaxWaitHours}
                     mode={fallbackMode}
                     maxWaitError={maxWaitError}
-                    onMaxWaitHoursChange={setFallbackMaxWaitHours}
-                    onModeChange={setFallbackMode}
+                    onMaxWaitHoursChange={(next) => patchDraft({ fallbackMaxWaitHours: next })}
+                    onModeChange={(next) => patchDraft({ fallbackMode: next })}
                   />
 
                   <label className="written-sec-checkbox">
@@ -800,7 +914,7 @@ export function SecretaryCreatePane({
                       checked={enabled}
                       onChange={(e) => {
                         enabledTouchedRef.current = true;
-                        setEnabled(e.target.checked);
+                        patchDraft({ enabled: e.target.checked });
                       }}
                     />
                     <span>{t("written.sec.field.enabledToggle", "启用该秘书（停用会立即关闭会话并保留历史与项目组绑定）")}</span>
@@ -810,13 +924,13 @@ export function SecretaryCreatePane({
                     <input
                       type="checkbox"
                       checked={autoEscalateIdle}
-                      onChange={(e) => setAutoEscalateIdle(e.target.checked)}
+                      onChange={(e) => patchDraft({ autoEscalateIdle: e.target.checked })}
                     />
                     <span>{t("written.sec.field.autoEscalateToggle", "自动处理所负责项目组的超时空闲提醒")}</span>
                   </label>
 
                   <label className="written-sec-checkbox">
-                    <input type="checkbox" checked={autoStart} onChange={(e) => setAutoStart(e.target.checked)} />
+                    <input type="checkbox" checked={autoStart} onChange={(e) => patchDraft({ autoStart: e.target.checked })} />
                     <span>{t("written.sec.field.autoStartToggle", "随应用启动自动拉起并续接原会话（仅就绪至空闲态，不耗模型额度）")}</span>
                   </label>
                 </AdvancedConfigDisclosure>
@@ -838,6 +952,11 @@ export function SecretaryCreatePane({
         dirty={dirty}
         saving={saving}
         canSave={!((busyAny && !saving) || exiting || pendingOnboardingResolve)}
+        changeToken={changeToken}
+        validationIssues={validationIssues}
+        onSwitchTab={(tabId) => {
+          if (tabId === "advanced") setAdvancedOpen(true);
+        }}
         statusText={t("written.sec.createFootHint", "创建后将自动定位到新秘书并解锁扩展配置。")}
         errorText={saveError || undefined}
         saveLabel={t("written.sec.createSubmit", "保存并创建")}

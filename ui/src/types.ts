@@ -1487,6 +1487,34 @@ export function parseSectionFromHash(hash: string): MainAppSection {
   return "chat";
 }
 
+const STALE_SECTION_HASH_PARAMS = [
+  "workspaceId",
+  "secretaryId",
+  "tab",
+  "itemId",
+  "memberId",
+  "intentId",
+  "action",
+  "selectedHarnessId",
+] as const;
+
+/** Synchronize `section` into the URL hash while preserving `#embedded` and avoiding stale cross-section params. */
+export function buildSectionHash(rawHash: string, section: MainAppSection): string {
+  const qIdx = rawHash.indexOf("?");
+  const hasPrefix = qIdx >= 0 || (rawHash.startsWith("#") && rawHash.length > 1 && !rawHash.slice(1).includes("="));
+  const prefix = qIdx >= 0 ? rawHash.slice(0, qIdx) : hasPrefix ? rawHash : "";
+  const query = qIdx >= 0 ? rawHash.slice(qIdx + 1) : !hasPrefix ? rawHash.replace(/^#/, "") : "";
+  const params = new URLSearchParams(query);
+  const current = params.get("section");
+  if (current === section) return rawHash;
+  if (current !== null) {
+    for (const key of STALE_SECTION_HASH_PARAMS) params.delete(key);
+  }
+  params.set("section", section);
+  const nextQuery = params.toString();
+  return prefix ? `${prefix}?${nextQuery}` : `#${nextQuery}`;
+}
+
 export function parseNavFromHash(hash: string): MainSectionNavPayload {
   const query = hashQueryString(hash);
   if (!query) return {};

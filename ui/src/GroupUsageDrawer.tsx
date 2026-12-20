@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActionableErrorNotice,
   AnimatedCollapse,
   Button,
   CountUpMetric,
@@ -13,7 +14,7 @@ import {
   useUiLocale,
   type StatusTone,
 } from "@hikoo-core/ai-weaver-ui/react";
-import { formatWrittenError } from "./written-errors.js";
+import { formatWrittenError, WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import { t } from "./i18n.js";
 import { AvatarBadge } from "./v21-widgets.js";
 import {
@@ -189,7 +190,7 @@ export function GroupUsageDrawer({
   const [range, setRange] = useState<GroupUsageRange>("all");
   const [data, setData] = useState<GroupUsageResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const reqSeqRef = useRef(0);
   const dataRef = useRef<GroupUsageResponse | null>(null);
@@ -235,7 +236,7 @@ export function GroupUsageDrawer({
         if (hasVisibleData) {
           toast.push({ tone: "error", text: msg });
         } else {
-          setError(msg);
+          setError(err);
         }
         onStatus?.(msg, true);
       } finally {
@@ -359,7 +360,14 @@ export function GroupUsageDrawer({
           </div>
         </div>
 
-        {error && !scopedData && <Notice tone="error" title={t("written.usage.loadFailed", "加载本组 Token 统计失败")} text={error} />}
+        {error != null && !scopedData && (
+          <ActionableErrorNotice
+            error={error}
+            title={t("written.usage.loadFailed", "加载本组 Token 统计失败")}
+            overrides={WRITTEN_ERROR_OVERRIDES}
+            onRetry={() => void loadUsage(range)}
+          />
+        )}
 
         {scopedData && (scopedData.dataMode === "local-only" || !scopedData.gatewayAvailable) && (
           <Notice

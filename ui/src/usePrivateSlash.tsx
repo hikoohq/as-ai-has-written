@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import type { HarnessNativeCommand } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
-import { ConfirmDialog, formatVortexError, usePaperToast, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  ConfirmDialog,
+  formatVortexError,
+  handleCommandMenuKeyDown,
+  usePaperToast,
+  useUiLocale,
+  useUiPreferences,
+  type CommandMenuItem,
+} from "@hikoo-core/ai-weaver-ui/react";
 import {
   classifyNativeCommand,
   mergeSnapshotCommands,
@@ -479,36 +487,45 @@ export function usePrivateSlash({
     [insertText, dismissSlashToasts],
   );
 
+  const dismissMenu = useCallback(() => {
+    setDismissed(true);
+    setNavigated(false);
+  }, []);
+
+  const flatCommandItems = useMemo<CommandMenuItem[]>(
+    () => flatItems.map((item, idx) => ({ id: `${idx}:${item.name}`, label: item.usage })),
+    [flatItems],
+  );
+
   const handleKeyDown = useCallback(
     (e: KeyboardEvent): boolean => {
-      const action = resolveSlashMenuKeyAction({
-        key: e.key,
-        shiftKey: e.shiftKey,
-        ctrlKey: e.ctrlKey,
-        metaKey: e.metaKey,
-        altKey: e.altKey,
-        flatItems,
-        activeIndex: safeIndex,
-        draft,
-        scope,
-        snapshot,
-        navigated,
-        sendShortcut,
-      });
-      if (action.kind === "none") return false;
-      e.preventDefault();
-      if (action.kind === "move") {
-        setNavigated(true);
-        setActiveIndex(action.nextIndex);
-      } else if (action.kind === "apply") {
-        applyMenuItem(action.item);
-      } else if (action.kind === "dismiss") {
-        setDismissed(true);
-        setNavigated(false);
+      if (flatItems.length === 0) return false;
+      if (
+        (e.key === "Enter" || e.key === "Tab") &&
+        (e.ctrlKey || e.metaKey || e.altKey || (e.key === "Enter" && e.shiftKey))
+      ) {
+        return false;
       }
-      return true;
+      if (
+        e.key === "Enter" &&
+        shouldSubmitExactSlashOnEnter(draft, scope, snapshot, navigated, sendShortcut)
+      ) {
+        return false;
+      }
+      return handleCommandMenuKeyDown(e, {
+        open: true,
+        items: flatCommandItems,
+        activeIndex: safeIndex,
+        onActiveIndexChange: selectMenuIndex,
+        onSelect: (picked) => {
+          const idx = flatCommandItems.indexOf(picked);
+          const item = idx >= 0 ? flatItems[idx] : undefined;
+          if (item) applyMenuItem(item);
+        },
+        onClose: dismissMenu,
+      });
     },
-    [flatItems, safeIndex, applyMenuItem, draft, scope, snapshot, navigated, sendShortcut],
+    [flatItems, flatCommandItems, safeIndex, selectMenuIndex, applyMenuItem, dismissMenu, draft, scope, snapshot, navigated, sendShortcut],
   );
 
   const canActOnAction = useCallback(
@@ -766,6 +783,7 @@ export function usePrivateSlash({
     pendingConfirm,
     confirmBusy,
     notifyDraftChanged,
+    dismissMenu,
     applyMenuItem,
     handleKeyDown,
     interceptSubmit,

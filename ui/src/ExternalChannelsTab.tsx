@@ -333,6 +333,7 @@ export function ExternalChannelsTab({
         persistKey="written.channels"
         listTitle={t("written.channels.listTitle", "外部渠道账号")}
         listCount={accounts.length}
+        listLoading={loading && accounts.length === 0}
         splitShare={tier === "tablet" ? 42 : 30}
         mode={mode}
         onModeChange={setMode}

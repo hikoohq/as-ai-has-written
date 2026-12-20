@@ -84,7 +84,9 @@ export class PrivateCommands {
     const turn = native.dispatch === 'rpc'
       ? await this.members.call<HarnessTurnResult>('harness.command', { sessionId: session.id, name: native.name, args: command.args, messageId })
       : await this.members.call<HarnessTurnResult>('harness.send', { sessionId: session.id, text, messageId, nativeCommand: true });
-    if (!turn.accepted || !turn.complete || turn.error) throw failedPrecondition(turn.error || '原生命令未完成。');
+    if (!turn.accepted || !turn.complete || turn.error) {
+      throw failedPrecondition('原生命令未完成，请查看对应会话确认执行结果。', { code: 'COMMAND_EXECUTION_FAILED', userFacing: true });
+    }
     return { kind: 'native', command: '/' + command.name, text: turn.text, recordId: session.recordId,
       notice: '原生命令已完成。', metrics: turn.metrics };
   }

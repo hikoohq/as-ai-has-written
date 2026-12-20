@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isEvaluationFeatureEnabled } from "@hikoo-core/ai-law-contracts";
 import {
   AvatarBadge,
@@ -17,10 +17,11 @@ import {
   openMarketPublishOverlay,
   originBadgeLabel,
   PaperDraftCard,
-  PaperTabs,
   Select,
+  SubPageShell,
   useCardDensity,
   usePaperToast,
+  usePersistedSubView,
   useUiBridge,
   useUiEvent,
   useUiLocale,
@@ -31,7 +32,6 @@ import {
   type FilterSortOption,
   type FilterState,
   type ListDetailMode,
-  type PaperTabItem,
   type WorkbenchCardProps,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { defaultGroupFirstTask } from "./composer-drafts.js";
@@ -66,6 +66,7 @@ export interface TemplatesPageProps {
   catalog: CatalogResponse;
   /** False while the catalog snapshot is still loading its first response. */
   loaded?: boolean;
+  guideTrigger?: ReactNode;
   initialTab?: string | null;
   initialTabSeq?: number;
   handoffRequest?: TemplateHandoffRequest | null;
@@ -82,6 +83,7 @@ export interface TemplatesPageProps {
 export function TemplatesPage({
   catalog,
   loaded = true,
+  guideTrigger,
   initialTab,
   initialTabSeq = 0,
   handoffRequest,
@@ -99,13 +101,13 @@ export function TemplatesPage({
   const tier = useViewportTier();
   const toast = usePaperToast();
 
-  const [activeTab, setActiveTab] = useState<string>(() =>
-    onboardingBrowseRequest
-      ? resolveBrowseTemplatesTarget(onboardingBrowseRequest.tab).tab
-      : (resolveTemplatesTabNav(initialTab)?.tab ?? "mine"),
+  const [activeView, setActiveView] = usePersistedSubView<"mine" | "market">(
+    "hikoo.subview.written-templates.view",
+    ["mine", "market"],
+    "mine",
   );
   const handledOnboardingBrowseSeqRef = useRef(0);
-  const lastTabSeqRef = useRef(initialTabSeq);
+  const lastTabSeqRef = useRef(0);
   const { openScanHarness } = useWrittenIdentityContext();
   const [templates, setTemplates] = useState<GroupTemplateItem[]>([]);
   const [issues, setIssues] = useState<{ id?: string; file: string; message: string }[]>([]);
@@ -630,6 +632,8 @@ export function TemplatesPage({
         persistKey="hikoo.split.templates"
         listTitle={t("written.templates.shortListTitle", "模板")}
         listCount={templates.length}
+        listLoading={!loaded || (loading && templates.length === 0)}
+        detailLoading={(!loaded || loading) && !creatingNew && !selectedTemplate}
         splitShare={tier === "tablet" ? 42 : 30}
         mode={mode}
         onModeChange={setMode}
@@ -637,6 +641,7 @@ export function TemplatesPage({
         detailSwapKey={creatingNew ? "new" : (selectedTemplate?.id ?? "empty")}
         listActions={
           <>
+            {guideTrigger}
             <Button
               size="small"
               data-action="open-templates-market"
@@ -780,7 +785,7 @@ export function TemplatesPage({
               key={creatingNew ? "__new__" : `${selectedTemplate!.id}:${selectedTemplate!.market?.lastMergedAt ?? ""}`}
               template={selectedTemplate}
               isNew={creatingNew}
-              active={active && activeTab === "mine"}
+              active={active && activeView === "mine"}
               exiting={createExiting}
               justCreated={!creatingNew && selectedTemplate?.id === justCreatedId}
               identities={catalog.identities}
@@ -991,88 +996,25 @@ export function TemplatesPage({
   const openLocalTemplate = (templateId: string) => {
     setCreatingNew(false);
     setCreateExiting(false);
-    setActiveTab("mine");
+    setActiveView("mine");
     setSelectedId(templateId);
     if (mode === "list") setMode("split");
     setMobileView("detail");
   };
 
-  const unifiedMarketContent = (
-    <MarketPanel
-      bookmark="templates"
-      active={active && activeTab === "market"}
-      onBack={() => switchTemplatesTab("mine")}
-      backLabel={t("written.templates.backToMine", "← 返回我的模板")}
-      onInstalled={async ({ target }) => {
-        const ids = target.targets.filter((row) => row.kind === "group-template").map((row) => row.id);
-        if (!ids.length) throw new Error("安装结果缺少本机项目组模板 ID。");
-        await loadTemplates(ids);
-        try {
-          await onRefreshCatalog({ throwOnError: true });
-        } catch {
-          const warnText = t(
-            "written.templates.installedRefreshWarn",
-            "项目组模板已安装，但全局目录刷新失败，请稍后手动刷新。",
-          );
-          onStatus(warnText, true);
-          toast.push({ tone: "warn", text: warnText });
-        }
-      }}
-      renderPostInstallActions={(pkg) =>
-        pkg.targets
-          .filter((row) => row.kind === "group-template")
-          .map((row) => (
-            <Button
-              key={`handoff-tpl-${row.id}`}
-              size="small"
-              variant="primary"
-              onClick={() => openLocalTemplate(row.id)}
-            >
-              {t("written.templates.postInstallConfigure", "前往模板页查看与配置")}
-            </Button>
-          ))
-      }
-      onViewLocal={(target) => {
-        if (target.kind === "group-template") openLocalTemplate(target.id);
-      }}
-      onUninstallLocal={async (target) => {
-        if (!bridge || target.kind !== "group-template") return;
-        await bridge.invoke("market.uninstall", { type: "group_template", localId: target.id });
-        setSelectedId((prev) => (prev === target.id ? null : prev));
-        const settled = await Promise.allSettled([
-          loadTemplates({ throwOnError: true }),
-          onRefreshCatalog({ throwOnError: true }),
-        ]);
-        if (settled.some((entry) => entry.status === "rejected")) {
-          const warnText = t(
-            "written.templates.uninstalledRefreshWarn",
-            "已卸载模板「{id}」，但列表刷新失败，请手动刷新。",
-            { id: target.id },
-          );
-          onStatus(warnText, true);
-          toast.push({ tone: "warn", text: warnText });
-        }
-      }}
-    />
-  );
-
-  const tabs: PaperTabItem[] = [
-    { id: "mine", label: t("written.templates.tabMine", "我的模板"), content: myTemplatesContent },
-    { id: "market", label: t("written.templates.tabMarket", "市场"), content: unifiedMarketContent },
-  ];
-
   const switchTemplatesTab = useCallback(
-    (nextTab: string, onCommitted?: () => void) => {
+    (nextRaw: string, onCommitted?: () => void) => {
+      const nextView: "mine" | "market" = nextRaw === "market" ? "market" : "mine";
       const apply = () => {
-        setActiveTab(nextTab);
+        setActiveView(nextView);
         onCommitted?.();
       };
-      if (nextTab === activeTab) {
+      if (nextView === activeView) {
         onCommitted?.();
         return;
       }
-      if (activeTab === "mine" && creatingNew && createSubmittingRef.current) return;
-      if (activeTab === "mine" && (creatingNew || editorDirtyRef.current)) {
+      if (activeView === "mine" && creatingNew && createSubmittingRef.current) return;
+      if (activeView === "mine" && (creatingNew || editorDirtyRef.current)) {
         guardUnsavedThen(() => {
           createSeqRef.current += 1;
           setCreatingNew(false);
@@ -1085,7 +1027,70 @@ export function TemplatesPage({
       }
       apply();
     },
-    [activeTab, creatingNew, guardUnsavedThen],
+    [activeView, creatingNew, guardUnsavedThen, setActiveView],
+  );
+
+  const unifiedMarketContent = (
+    <SubPageShell
+      backLabel={t("written.templates.backToMinePlain", "返回我的模板")}
+      onBack={() => switchTemplatesTab("mine")}
+      title={t("written.templates.marketTitle", "项目组模板市场")}
+    >
+      <MarketPanel
+        bookmark="templates"
+        active={active && activeView === "market"}
+        onInstalled={async ({ target }) => {
+          const ids = target.targets.filter((row) => row.kind === "group-template").map((row) => row.id);
+          if (!ids.length) throw new Error("安装结果缺少本机项目组模板 ID。");
+          await loadTemplates(ids);
+          try {
+            await onRefreshCatalog({ throwOnError: true });
+          } catch {
+            const warnText = t(
+              "written.templates.installedRefreshWarn",
+              "项目组模板已安装，但全局目录刷新失败，请稍后手动刷新。",
+            );
+            onStatus(warnText, true);
+            toast.push({ tone: "warn", text: warnText });
+          }
+        }}
+        renderPostInstallActions={(pkg) =>
+          pkg.targets
+            .filter((row) => row.kind === "group-template")
+            .map((row) => (
+              <Button
+                key={`handoff-tpl-${row.id}`}
+                size="small"
+                variant="primary"
+                onClick={() => openLocalTemplate(row.id)}
+              >
+                {t("written.templates.postInstallConfigure", "前往模板页查看与配置")}
+              </Button>
+            ))
+        }
+        onViewLocal={(target) => {
+          if (target.kind === "group-template") openLocalTemplate(target.id);
+        }}
+        onUninstallLocal={async (target) => {
+          if (!bridge || target.kind !== "group-template") return;
+          await bridge.invoke("market.uninstall", { type: "group_template", localId: target.id });
+          setSelectedId((prev) => (prev === target.id ? null : prev));
+          const settled = await Promise.allSettled([
+            loadTemplates({ throwOnError: true }),
+            onRefreshCatalog({ throwOnError: true }),
+          ]);
+          if (settled.some((entry) => entry.status === "rejected")) {
+            const warnText = t(
+              "written.templates.uninstalledRefreshWarn",
+              "已卸载模板「{id}」，但列表刷新失败，请手动刷新。",
+              { id: target.id },
+            );
+            onStatus(warnText, true);
+            toast.push({ tone: "warn", text: warnText });
+          }
+        }}
+      />
+    </SubPageShell>
   );
 
   useEffect(() => {
@@ -1105,7 +1110,7 @@ export function TemplatesPage({
 
   useEffect(() => {
     if (!handoffRequest || handoffRequest.seq <= handledHandoffSeqRef.current) return;
-    setActiveTab("mine");
+    setActiveView("mine");
     setCreatingNew(false);
     setCreateExiting(false);
     setSelectedId(handoffRequest.templateId);
@@ -1132,21 +1137,12 @@ export function TemplatesPage({
       pendingFirstTaskRef.current = handoffRequest.firstTask ?? defaultGroupFirstTask(matched.name);
       setInstantiateTarget(matched);
     }
-  }, [handoffRequest, templates, filteredTemplates, loading, loadTemplates, mode, onHandoffHandled]);
+  }, [handoffRequest, templates, filteredTemplates, loading, loadTemplates, mode, onHandoffHandled, setActiveView]);
 
   useEffect(() => {
-    if (!scrollToTemplateRequest || activeTab !== "mine") return;
+    if (!scrollToTemplateRequest || activeView !== "mine") return;
     scrollCardKeyIntoView(templatesRootRef.current, scrollToTemplateRequest.id);
-  }, [scrollToTemplateRequest, activeTab, filteredTemplates]);
+  }, [scrollToTemplateRequest, activeView, filteredTemplates]);
 
-  return (
-    <PaperTabs
-      className="written-page-tabs"
-      surface="embedded"
-      tabs={tabs}
-      activeId={activeTab}
-      onChange={(next) => switchTemplatesTab(next)}
-      ariaLabel={t("written.templates.navAria", "项目组模板分区")}
-    />
-  );
+  return activeView === "market" ? unifiedMarketContent : myTemplatesContent;
 }

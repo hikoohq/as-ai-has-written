@@ -1,5 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, dialogStack } from "@hikoo-core/ai-weaver-ui/react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  Button,
+  CommandMenuPopover,
+  handleCommandMenuKeyDown,
+  type CommandMenuItem,
+} from "@hikoo-core/ai-weaver-ui/react";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { memberDisplayName, type GroupMember, type GroupSummary, type ProgressStep } from "./types.js";
 
@@ -11,12 +16,12 @@ const STEP_STATUS_SHORT: Record<ProgressStep["status"], string> = {
 };
 
 export interface MentionPickerActions {
-  move: (delta: number) => void;
-  selectActive: () => boolean;
+  handleKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => boolean;
 }
 
 export interface MentionPickerProps {
   open: boolean;
+  anchorEl?: HTMLElement | null;
   commandMode: boolean;
   inlineMode?: boolean;
   inlineQuery?: string;
@@ -38,6 +43,7 @@ export interface MentionPickerProps {
 
 export function MentionPicker({
   open,
+  anchorEl = null,
   commandMode,
   inlineMode = false,
   inlineQuery,
@@ -59,30 +65,15 @@ export function MentionPicker({
   const { identities } = useWrittenIdentityContext();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
-  const pickerRef = useRef<HTMLDivElement | null>(null);
+  const [pickerEl, setPickerEl] = useState<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) {
       setQuery("");
       setActiveIndex(0);
-      return;
     }
-    const unregOverlay = dialogStack.registerOverlay();
-    const onPointer = (event: MouseEvent) => {
-      if (pickerRef.current && !pickerRef.current.contains(event.target as Node)) onToggleOpen(false);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onToggleOpen(false);
-    };
-    document.addEventListener("mousedown", onPointer);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      unregOverlay();
-      document.removeEventListener("mousedown", onPointer);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open, onToggleOpen]);
+  }, [open]);
 
   const effectiveQuery = inlineMode && inlineQuery !== undefined ? inlineQuery : query;
   const q = effectiveQuery.trim().toLowerCase();
@@ -107,9 +98,9 @@ export function MentionPicker({
     if (!q) return tasks;
     return tasks.filter(
       (s) =>
-        s.id.toLowerCase().includes(q)
-        || s.title.toLowerCase().includes(q)
-        || (s.owner && s.owner.toLowerCase().includes(q)),
+        s.id.toLowerCase().includes(q) ||
+        s.title.toLowerCase().includes(q) ||
+        (s.owner && s.owner.toLowerCase().includes(q)),
     );
   }, [tasks, q]);
 
@@ -120,37 +111,129 @@ export function MentionPicker({
     );
   }, [projects, q]);
 
-  const hasAnyResult = filteredMembers.length > 0 || filteredTasks.length > 0 || filteredProjects.length > 0;
-  const flatOptions = useMemo<Array<() => void>>(() => [
-    ...filteredMembers.map((m) => () => {
-      if (commandMode) { onInsertReference("@" + m.id); onToggleOpen(false); }
-      else if (inlineMode && onPickInlineMember) onPickInlineMember(m.id);
-      else onToggleMention(m.id);
-    }),
-    ...filteredTasks.map((s) => () => { onInsertReference(commandMode ? "#" + s.id : `#${s.id}（${s.title}）`); onToggleOpen(false); }),
-    ...filteredProjects.map((p) => () => { onInsertReference(`「${p.name}」`); onToggleOpen(false); }),
-  ], [filteredMembers, filteredTasks, filteredProjects, commandMode, inlineMode, onInsertReference, onPickInlineMember, onToggleMention, onToggleOpen]);
-  const safeActiveIndex = flatOptions.length > 0 ? Math.min(activeIndex, flatOptions.length - 1) : 0;
+  const { commandItems, actionById } = useMemo(() => {
+    const items: CommandMenuItem[] = [];
+    const actions = new Map<string, () => void>();
+
+    for (const member of filteredMembers) {
+      const id = `member:${member.id}`;
+      const picked = !commandMode && mentions.includes(member.id);
+      items.push({
+        id,
+        group: "成员",
+        icon: !commandMode && !inlineMode ? (
+          <input type="checkbox" readOnly checked={picked} tabIndex={-1} aria-hidden="true" />
+        ) : undefined,
+        label: memberDisplayName(member, identities),
+        badge: (
+          <span className="written-mention-option-meta">
+            {member.id === leadMemberId ? "负责人" : member.id}
+          </span>
+        ),
+      });
+      actions.set(id, () => {
+        if (commandMode) {
+          onInsertReference("@" + member.id);
+          onToggleOpen(false);
+        } else if (inlineMode && onPickInlineMember) {
+          onPickInlineMember(member.id);
+        } else {
+          onToggleMention(member.id);
+        }
+      });
+    }
+
+    for (const step of filteredTasks) {
+      const id = `task:${step.id}`;
+      const ownerLabel = step.owner
+        ? memberMap.get(step.owner)
+          ? memberDisplayName(memberMap.get(step.owner)!, identities)
+          : step.owner
+        : "";
+      items.push({
+        id,
+        group: "任务（插入引用）",
+        icon: <span className="written-mention-ref-badge">#{step.id}</span>,
+        label: step.title,
+        subtitle: `${STEP_STATUS_SHORT[step.status]}${ownerLabel ? ` · ${ownerLabel}` : ""}`,
+      });
+      actions.set(id, () => {
+        onInsertReference(commandMode ? "#" + step.id : `#${step.id}（${step.title}）`);
+        onToggleOpen(false);
+      });
+    }
+
+    for (const project of filteredProjects) {
+      const id = `proj:${project.workspaceId}`;
+      items.push({
+        id,
+        group: "项目（插入引用）",
+        label: project.name,
+        badge: <span className="written-mention-option-meta">{project.workspaceId}</span>,
+      });
+      actions.set(id, () => {
+        onInsertReference(`「${project.name}」`);
+        onToggleOpen(false);
+      });
+    }
+
+    return { commandItems: items, actionById: actions };
+  }, [
+    filteredMembers,
+    filteredTasks,
+    filteredProjects,
+    commandMode,
+    inlineMode,
+    mentions,
+    identities,
+    leadMemberId,
+    memberMap,
+    onInsertReference,
+    onPickInlineMember,
+    onToggleMention,
+    onToggleOpen,
+  ]);
+
+  const safeActiveIndex = commandItems.length > 0 ? Math.min(activeIndex, commandItems.length - 1) : 0;
+
+  const handleSelectItem = useCallback(
+    (item: CommandMenuItem) => {
+      actionById.get(item.id)?.();
+    },
+    [actionById],
+  );
+
+  const handleKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLElement>): boolean => {
+      if (!open) return false;
+      if (
+        (event.key === "Enter" || event.key === "Tab") &&
+        (event.ctrlKey || event.metaKey || event.altKey || (event.key === "Enter" && event.shiftKey))
+      ) {
+        return false;
+      }
+      return handleCommandMenuKeyDown(event, {
+        open,
+        items: commandItems,
+        activeIndex: safeActiveIndex,
+        onActiveIndexChange: setActiveIndex,
+        onSelect: handleSelectItem,
+        onClose: () => onToggleOpen(false),
+      });
+    },
+    [open, commandItems, safeActiveIndex, handleSelectItem, onToggleOpen],
+  );
+
   if (actionsRef) {
-    actionsRef.current = {
-      move: (d) => { if (flatOptions.length > 0) setActiveIndex((i) => (i + d + flatOptions.length) % flatOptions.length); },
-      selectActive: () => { const pick = flatOptions[safeActiveIndex]; if (!pick) return false; pick(); return true; },
-    };
+    actionsRef.current = { handleKeyDown };
   }
-  const optionProps = (flatIdx: number, selected = false) => ({
-    type: "button" as const,
-    className: `written-mention-option${selected ? " is-selected" : ""}${inlineMode && flatIdx === safeActiveIndex ? " is-active" : ""}`,
-    onMouseDown: inlineMode ? (e: React.MouseEvent) => e.preventDefault() : undefined,
-    onMouseEnter: inlineMode ? () => setActiveIndex(flatIdx) : undefined,
-    onClick: () => flatOptions[flatIdx]?.(),
-  });
-  const taskOffset = filteredMembers.length;
-  const projectOffset = taskOffset + filteredTasks.length;
+
+  const resolvedAnchor = anchorEl ?? pickerEl;
 
   return (
     <div className="written-composer-top">
       <span className="written-composer-at" aria-hidden="true">@</span>
-      <div className="written-mention-host written-mention-picker" ref={pickerRef}>
+      <div className="written-mention-host written-mention-picker" ref={setPickerEl}>
         <button
           type="button"
           className="written-mention-trigger"
@@ -191,73 +274,41 @@ export function MentionPicker({
             </span>
           )}
         </button>
-        {open && (
-          <div className="written-mention-popover" role="dialog" aria-label={showMembers ? "选择成员、任务或项目" : "引用任务或项目"}>
-            <div style={{ display: "flex", gap: "6px" }}>
-              <input
-                ref={searchInputRef}
-                className="sp-input"
-                value={effectiveQuery}
-                placeholder={showMembers ? "筛选成员、任务或项目…" : "筛选任务或项目…"}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-              {!commandMode && showMembers && mentions.length > 0 && (
-                <Button size="small" variant="quiet" onClick={() => onUpdateMentions([])}>清空</Button>
-              )}
-            </div>
-            <div className="written-mention-list">
-              {showMembers && filteredMembers.length > 0 && (
-                <>
-                  <div className="written-mention-section">成员</div>
-                  {filteredMembers.map((member, idx) => {
-                    const picked = !commandMode && mentions.includes(member.id);
-                    return (
-                      <button key={member.id} {...optionProps(idx, picked)}>
-                        {!commandMode && !inlineMode && <input type="checkbox" readOnly checked={picked} tabIndex={-1} />}
-                        <span>{memberDisplayName(member, identities)}</span>
-                        <span className="written-mention-option-meta">
-                          {member.id === leadMemberId ? "负责人" : member.id}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </>
-              )}
 
-              {filteredTasks.length > 0 && (
-                <>
-                  <div className="written-mention-section">任务（插入引用）</div>
-                  {filteredTasks.map((step, idx) => (
-                    <button key={`task:${step.id}`} {...optionProps(taskOffset + idx)}>
-                      <span className="written-mention-ref-badge">#{step.id}</span>
-                      <span className="written-mention-ref-title">{step.title}</span>
-                      <span className="written-mention-option-meta">
-                        {STEP_STATUS_SHORT[step.status]}
-                        {step.owner ? ` · ${memberMap.get(step.owner) ? memberDisplayName(memberMap.get(step.owner)!, identities) : step.owner}` : ""}
-                      </span>
-                    </button>
-                  ))}
-                </>
-              )}
-
-              {filteredProjects.length > 0 && (
-                <>
-                  <div className="written-mention-section">项目（插入引用）</div>
-                  {filteredProjects.map((project, idx) => (
-                    <button key={`proj:${project.workspaceId}`} {...optionProps(projectOffset + idx)}>
-                      <span className="written-mention-ref-title">{project.name}</span>
-                      <span className="written-mention-option-meta">{project.workspaceId}</span>
-                    </button>
-                  ))}
-                </>
-              )}
-
-              {!hasAnyResult && (
-                <div className="written-mention-empty">无匹配项</div>
-              )}
-            </div>
-          </div>
-        )}
+        <CommandMenuPopover
+          open={open && Boolean(resolvedAnchor)}
+          anchorEl={resolvedAnchor}
+          items={commandItems}
+          activeIndex={safeActiveIndex}
+          onActiveIndexChange={setActiveIndex}
+          onSelect={handleSelectItem}
+          onClose={() => onToggleOpen(false)}
+          ariaLabel={showMembers ? "选择成员、任务或项目" : "引用任务或项目"}
+          emptyText="无匹配项"
+          maxWidth={560}
+          header={
+            inlineMode ? undefined : (
+              <div
+                style={{ display: "flex", gap: "6px" }}
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <input
+                  ref={searchInputRef}
+                  className="sp-input"
+                  value={effectiveQuery}
+                  placeholder={showMembers ? "筛选成员、任务或项目…" : "筛选任务或项目…"}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    handleKeyDown(e);
+                  }}
+                />
+                {!commandMode && showMembers && mentions.length > 0 && (
+                  <Button size="small" variant="quiet" onClick={() => onUpdateMentions([])}>清空</Button>
+                )}
+              </div>
+            )
+          }
+        />
       </div>
     </div>
   );

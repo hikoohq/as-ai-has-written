@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { HarnessMessage, HarnessTurnEvent } from "@hikoo-core/ai-law-contracts";
 import {
+  ActionableErrorNotice,
   Button,
   ConfirmDialog,
   EmptyState,
@@ -26,6 +27,7 @@ import {
 import { EmbeddedTerminalView } from "@hikoo-core/ai-weaver-ui/terminal";
 import { readDirectDraft, saveDirectDraft } from "./composer-drafts.js";
 import { formatFallbackDecisionCopy, isPrimaryUnavailableDecision } from "./GroupFallbackBanner.js";
+import { WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import { t } from "./i18n.js";
 import { fallbackOriginDisplayLabel, getFallbackActionGuard } from "./member-fallback.js";
 import { ScrollToBottomButton } from "./ScrollToBottomButton.js";
@@ -210,7 +212,7 @@ export function MemberContextPanel({
   const [recentNotices, setRecentNotices] = useState<ContextNotice[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const toast = usePaperToast();
   const [busyAction, setBusyAction] = useState<
     "start" | "stop" | "interrupt" | "reload-mcp" | "reopen-desktop" | "quota" | "fallback-apply" | "fallback-restore" | "enter-tui" | "exit-tui" | null
@@ -494,7 +496,7 @@ export function MemberContextPanel({
         pendingUnknownRef.current = null;
         const msg = formatVortexError(err);
         if (!snapshotRef.current) {
-          setError(msg);
+          setError(err);
         } else if (!opts.silent) {
           toast.push({ tone: "error", text: msg });
         }
@@ -972,6 +974,7 @@ export function MemberContextPanel({
     canOperateMember && onEnterTui && !tuiStatus && supportsTuiResume(memberTuiCaps),
   );
 
+  const [directComposerEl, setDirectComposerEl] = useState<HTMLDivElement | null>(null);
   const slash = usePrivateSlash({
     scope: "member",
     scopeKey: `${memberKey}:${member.identity ?? member.harness ?? ""}:${memberTargetId ?? ""}`,
@@ -1593,9 +1596,16 @@ export function MemberContextPanel({
           </div>
         ) : (
           <>
-            {(error || showFallbackNotice || showOriginRecovered || reason || latestNotice || latestDirectFailureText || (snapshot?.historyNote && messages.length > 0)) && (
+            {(error != null || showFallbackNotice || showOriginRecovered || reason || latestNotice || latestDirectFailureText || (snapshot?.historyNote && messages.length > 0)) && (
               <div className="written-ctx-notices">
-                {error && !snapshot && <Notice tone="error" title="无法读取上下文" text={error} />}
+                {error != null && !snapshot && (
+                  <ActionableErrorNotice
+                    error={error}
+                    title="无法读取上下文"
+                    overrides={WRITTEN_ERROR_OVERRIDES}
+                    onRetry={() => void loadContext({ silent: false, reset: true, recordId: selectedRecordId, mode: viewMode })}
+                  />
+                )}
                 {showFallbackNotice && (
                   <Notice
                     tone="warn"
@@ -1733,7 +1743,7 @@ export function MemberContextPanel({
                 onScroll={scrollAnchor.handleScroll}
               >
                 {loading && !snapshot ? (
-                  <EmptyState center title={t("written.memberCtx.loading", "正在加载成员上下文…")} text={displayName} />
+                  <EmptyState center loading loadingText={`${t("written.memberCtx.loading", "正在加载成员上下文…")} ${displayName}`} />
                 ) : (
                   <SessionTranscriptView
                     key={`${workspaceId}:${member.id}:${selectedRecordId ?? "current"}:${activeViewMode}`}
@@ -1756,13 +1766,15 @@ export function MemberContextPanel({
             </div>
 
             {!isViewingPredecessor && member.disabled !== true && (
-              <div className="written-ctx-composer">
+              <div ref={setDirectComposerEl} className="written-ctx-composer">
                 {slash.hasMenu && (
                   <SlashCommandMenu
+                    anchorEl={directComposerEl}
                     sections={slash.sections}
                     activeIndex={slash.activeIndex}
                     onHover={slash.setActiveIndex}
                     onSelect={slash.applyMenuItem}
+                    onClose={slash.dismissMenu}
                   />
                 )}
                 <textarea

@@ -22,6 +22,7 @@ import {
   type ActionMenuItem,
   type ConfigSubTabItem,
   type PageSaveBarDirtySection,
+  type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { ChannelAccessSections } from "./ChannelAccessSections.js";
 import {
@@ -805,6 +806,41 @@ export function ChannelDetailPane({
 
   useEffect(() => () => onDirtyChange?.(false, []), [onDirtyChange]);
 
+  const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    if (!pageDraft.dirty) return [];
+    const issue = validateChannelSaveDraft({
+      enabled: pageDraft.draft.enabled,
+      secretFields,
+      regularFields,
+      fields: pageDraft.draft.fields,
+      normalizedSecrets,
+    });
+    if (!issue) return [];
+    const message =
+      issue.kind === "secret"
+        ? t(
+            "written.channels.requiredSecret",
+            "启用此渠道前必须配置必填凭据「{label}」（如需清除请先取消启用）。",
+            { label: issue.label },
+          )
+        : issue.kind === "required"
+          ? t("written.channels.requiredField", "启用此渠道前必须填写必填参数「{label}」。", {
+              label: issue.label,
+            })
+          : t("written.channels.invalidNumber", "参数「{label}」请输入有效数字。", { label: issue.label });
+    return [
+      {
+        fieldId: issue.kind === "secret" ? `wch-secret-${issue.fieldKey}` : `wch-field-${issue.fieldKey}`,
+        label: issue.label,
+        message,
+        tabId: issue.tab,
+      },
+    ];
+  }, [pageDraft.dirty, pageDraft.draft.enabled, pageDraft.draft.fields, secretFields, regularFields, normalizedSecrets, locale]);
+
+  const countChTabIssues = (tab: "connection" | "secrets" | "params") =>
+    validationIssues.filter((i) => i.tabId === tab).length;
+
   const subTabItems: ConfigSubTabItem<"connection" | "secrets" | "params">[] = [
     { id: "connection", label: t("written.channels.tab.connection", "归属与连接"), dirty: connectionDirty },
     {
@@ -812,12 +848,14 @@ export function ChannelDetailPane({
       label: t("written.channels.tab.secrets", "加密凭据"),
       dirty: secretsDirty,
       hidden: secretFields.length === 0,
+      ...(countChTabIssues("secrets") > 0 ? { badge: countChTabIssues("secrets"), badgeTone: "error" as const } : {}),
     },
     {
       id: "params",
       label: t("written.channels.tab.params", "参数配置"),
       dirty: fieldsDirty,
       hidden: regularFields.length === 0,
+      ...(countChTabIssues("params") > 0 ? { badge: countChTabIssues("params"), badgeTone: "error" as const } : {}),
     },
   ];
 
@@ -1134,6 +1172,7 @@ export function ChannelDetailPane({
 
                         <div className="written-inline-form">
                           <input
+                            id={`wch-secret-${field.key}`}
                             type="password"
                             className="sp-input sp-input--mono"
                             value={inputVal}
@@ -1198,7 +1237,7 @@ export function ChannelDetailPane({
                   }
                   if (field.kind === "select" && field.options) {
                     return (
-                      <Field key={field.key} label={field.label} required={field.required} hint={field.description}>
+                      <Field key={field.key} fieldId={`wch-field-${field.key}`} label={field.label} required={field.required} hint={field.description}>
                         <Select
                           options={field.options}
                           value={String(val ?? "")}
@@ -1214,8 +1253,9 @@ export function ChannelDetailPane({
                     );
                   }
                   return (
-                    <Field key={field.key} label={field.label} required={field.required} hint={field.description}>
+                    <Field key={field.key} fieldId={`wch-field-${field.key}`} label={field.label} required={field.required} hint={field.description}>
                       <input
+                        id={`wch-field-${field.key}`}
                         type={field.kind === "number" ? "number" : "text"}
                         className="sp-input sp-input--mono"
                         value={String(val ?? "")}
@@ -1241,6 +1281,8 @@ export function ChannelDetailPane({
         dirty={pageDraft.dirty}
         saving={savingPage}
         dirtySections={dirtySections}
+        validationIssues={validationIssues.length > 0 ? validationIssues : undefined}
+        onSwitchTab={(tabId) => setSubTab(tabId as "connection" | "secrets" | "params")}
         errorText={saveError || undefined}
         changeToken={pageDraft.changeToken}
         onSave={handleSavePage}

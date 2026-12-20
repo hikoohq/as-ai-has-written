@@ -1,4 +1,4 @@
-import { StatusBadge, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { CollapsibleDocBlock, StatusBadge, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
 import { isIdentityItemPendingSetup } from "./pending-setup.js";
@@ -129,12 +129,13 @@ export function IdentityEffectiveSummary({
       )}
 
       {promptText && (
-        <details className="written-id-prompt-details">
-          <summary className="written-id-prompt-toggle">
-            {t("written.idSummary.promptToggle", "查看身份系统提示词（只读 · {n} 字）", { n: promptText.length })}
-          </summary>
+        <CollapsibleDocBlock
+          className="written-id-prompt-details"
+          summary={t("written.idSummary.promptToggle", "查看身份系统提示词（只读 · {n} 字）", { n: promptText.length })}
+          maxHeight={280}
+        >
           <pre className="written-id-prompt-body">{promptText}</pre>
-        </details>
+        </CollapsibleDocBlock>
       )}
     </div>
   );

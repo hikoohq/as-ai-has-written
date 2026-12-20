@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useUiBridge, formatVortexError } from "@hikoo-core/ai-weaver-ui/react";
+import { useUiBridge } from "@hikoo-core/ai-weaver-ui/react";
 import type { DocReadResponse, DocsListResponse } from "./types.js";
 
 export function useWorkspaceDocs(workspaceId: string, docsSignal: number) {
   const bridge = useUiBridge();
   const [docsList, setDocsList] = useState<DocsListResponse | null>(null);
-  const [docsError, setDocsError] = useState<string | null>(null);
+  const [docsError, setDocsError] = useState<unknown>(null);
   const [readingName, setReadingName] = useState<string | null>(null);
   const [readingDoc, setReadingDoc] = useState<DocReadResponse | null>(null);
   const [readingLoading, setReadingLoading] = useState(false);
-  const [readingError, setReadingError] = useState<string | null>(null);
+  const [readingError, setReadingError] = useState<unknown>(null);
 
   const wsSeqRef = useRef(0);
   const lastDocsSignal = useRef(docsSignal);
@@ -41,7 +41,7 @@ export function useWorkspaceDocs(workspaceId: string, docsSignal: number) {
       setDocsError(null);
     } catch (err) {
       if (seq !== wsSeqRef.current) return;
-      setDocsError(formatVortexError(err));
+      setDocsError(err);
     }
   }, [bridge, workspaceId]);
 
@@ -62,7 +62,7 @@ export function useWorkspaceDocs(workspaceId: string, docsSignal: number) {
         .catch((err) => {
           if (readSeq !== docReadSeqRef.current) return;
           setReadingDoc(null);
-          setReadingError(formatVortexError(err));
+          setReadingError(err);
         })
         .finally(() => {
           if (readSeq === docReadSeqRef.current) setReadingLoading(false);

@@ -737,9 +737,8 @@ export const createAsAiHasWrittenPlugin = (
       try {
         await delivery.stop({ workspaceId: result.workspaceId, memberId }, { disabledOrRemovedOnly: true });
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        context.logger.error('Could not stop a removed or disabled member.', { memberId, message });
-        stopFailures.push({ memberId, message });
+        context.logger.error('Could not stop a removed or disabled member.', { memberId, message: String(error) });
+        stopFailures.push({ memberId, message: safeFailureReason(error, '停用未能完成') });
       }
     }
     for (const memberId of bindingChanges) {
@@ -747,9 +746,8 @@ export const createAsAiHasWrittenPlugin = (
         await members.rebind(result.workspaceId, memberId);
         delivery.kick(result.workspaceId, memberId);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        context.logger.error('Could not switch the member session binding.', { memberId, message });
-        stopFailures.push({ memberId, message });
+        context.logger.error('Could not switch the member session binding.', { memberId, message: String(error) });
+        stopFailures.push({ memberId, message: safeFailureReason(error, '切换会话未能完成') });
       }
     }
     void patrol.onGroupChanged(result.workspaceId);

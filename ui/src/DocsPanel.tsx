@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Button, EmptyState, MarkdownContent, Notice, PaperSelect, type FileLinkTarget } from "@hikoo-core/ai-weaver-ui/react";
+import { ActionableErrorNotice, Button, EmptyState, MarkdownContent, PaperSelect, type FileLinkTarget } from "@hikoo-core/ai-weaver-ui/react";
 import { normalizeDocName } from "./doc-refs.js";
+import { WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import {
   formatDocTime,
   formatFileSize,
@@ -57,11 +58,11 @@ function docMatchesFilters(
 
 export interface DocsPanelProps {
   docsList: DocsListResponse | null;
-  listError: string | null;
+  listError: unknown;
   readingDoc: DocReadResponse | null;
   readingName: string | null;
   readingLoading: boolean;
-  readingError: string | null;
+  readingError: unknown;
   memberNames: ReadonlyMap<string, string>;
   onRefreshList: () => Promise<void>;
   onOpenDoc: (docName: string) => void;
@@ -223,8 +224,13 @@ export function DocsPanel({
         <div className="written-doc-reader-body paper-scroll-body">
           {readingLoading && !readingDoc ? (
             <EmptyState inline loading loadingText={`正在读取文档… docs/${readingName}`} />
-          ) : readingError ? (
-            <Notice tone="error" title="无法读取文档" text={readingError} />
+          ) : readingError != null ? (
+            <ActionableErrorNotice
+              error={readingError}
+              title="无法读取文档"
+              overrides={WRITTEN_ERROR_OVERRIDES}
+              onRetry={() => onOpenDoc(readingName)}
+            />
           ) : readingDoc ? (
             <MarkdownContent
               variant="doc"
@@ -322,9 +328,13 @@ export function DocsPanel({
           }
         }}
       >
-        {listError ? (
+        {listError != null ? (
           <div className="written-doc-pad">
-            <Notice tone="error" text={listError} />
+            <ActionableErrorNotice
+              error={listError}
+              overrides={WRITTEN_ERROR_OVERRIDES}
+              onRetry={() => void onRefreshList()}
+            />
           </div>
         ) : !docsList ? (
           <div className="written-doc-pad">

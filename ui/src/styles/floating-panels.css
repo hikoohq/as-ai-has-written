@@ -6,7 +6,7 @@
 
 .written-floating-panel {
   position: fixed;
-  z-index: 2050;
+  z-index: var(--sp-z-popover);
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
@@ -74,7 +74,7 @@
 .written-sidebar-resizer {
   flex: none;
   position: relative;
-  z-index: 3;
+  z-index: var(--sp-z-controls);
   width: 8px;
   margin-inline: -4px;
   cursor: col-resize;
@@ -434,7 +434,7 @@
 
 .written-prog-node {
   position: relative;
-  z-index: 1;
+  z-index: var(--sp-z-raised);
   display: grid;
   place-items: center;
   width: 18px;

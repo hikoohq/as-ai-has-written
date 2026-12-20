@@ -1,5 +1,5 @@
-import { useEffect, useId, useState } from "react";
-import { useUiBridge, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { useEffect, useState } from "react";
+import { CollapsibleDocBlock, useUiBridge, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import type { BuiltinMcpListResult, BuiltinMcpServerInfo } from "./types.js";
 
@@ -29,9 +29,7 @@ function localizedCopy(scope: "member" | "secretary"): { title: string; desc: st
 export function BuiltinMcpCard({ scope }: BuiltinMcpCardProps) {
   const bridge = useUiBridge();
   useUiLocale();
-  const panelId = useId();
   const [server, setServer] = useState<BuiltinMcpServerInfo | null>(null);
-  const [open, setOpen] = useState(false);
 
   useEffect(() => {
     if (!bridge) return;
@@ -58,83 +56,54 @@ export function BuiltinMcpCard({ scope }: BuiltinMcpCardProps) {
   const copy = localizedCopy(scope);
 
   return (
-    <div className="written-builtin-mcp" data-open={open ? "true" : "false"}>
-      <button
-        type="button"
-        className="written-builtin-mcp-trigger"
-        aria-expanded={open}
-        aria-controls={panelId}
-        aria-label={
-          open
-            ? t("written.builtinMcp.collapseLabel", "收起 {name} 工具清单", { name: server.name })
-            : t("written.builtinMcp.expandLabel", "展开查看 {name} 工具清单", { name: server.name })
-        }
-        onClick={() => setOpen((prev) => !prev)}
-      >
-        <span className="written-builtin-mcp-main">
-          <span className="written-builtin-mcp-top">
-            <code className="written-builtin-mcp-name">{server.name}</code>
-            <span className="written-builtin-mcp-badge">
-              {t("written.builtinMcp.badge", "系统内置 MCP · 自动注入 · 只读")}
-            </span>
-          </span>
-          <span className="written-builtin-mcp-sub">
-            <span>{copy.title}</span>
-            <span className="written-builtin-mcp-source">
-              {t("written.builtinMcp.source", "来源：{plugin} v{version}", {
-                plugin: server.providerPluginId,
-                version: server.providerVersion,
-              })}
-            </span>
-          </span>
+    <CollapsibleDocBlock
+      className="written-builtin-mcp-block"
+      summary={
+        <span className="written-builtin-mcp-summary">
+          <code className="written-builtin-mcp-name">{server.name}</code>
+          <span className="written-builtin-mcp-title">{copy.title}</span>
         </span>
-        <span className="written-builtin-mcp-end">
-          <span className="written-builtin-mcp-count">
-            {t("written.builtinMcp.toolCount", "{count} 个工具", { count: server.tools.length })}
+      }
+      badge={t("written.builtinMcp.toolCount", "{count} 个工具", { count: server.tools.length })}
+      maxHeight={360}
+    >
+      <div className="written-builtin-mcp-content">
+        <div className="written-builtin-mcp-meta">
+          <span className="written-builtin-mcp-badge">
+            {t("written.builtinMcp.badge", "系统内置 MCP · 自动注入 · 只读")}
           </span>
-          <span className="written-builtin-mcp-chev" aria-hidden="true">
-            <svg viewBox="0 0 16 16">
-              <path d="M4 6L8 10L12 6" vectorEffect="non-scaling-stroke" />
-            </svg>
+          <span className="written-builtin-mcp-source">
+            {t("written.builtinMcp.source", "来源：{plugin} v{version}", {
+              plugin: server.providerPluginId,
+              version: server.providerVersion,
+            })}
           </span>
-        </span>
-      </button>
-
-      <div
-        id={panelId}
-        className="written-builtin-mcp-panel"
-        data-open={open ? "true" : "false"}
-        inert={!open}
-      >
-        <div className="written-builtin-mcp-inner">
-          <div className="written-builtin-mcp-content">
-            <p className="written-builtin-mcp-desc">{copy.desc}</p>
-            {server.tools.length === 0 ? (
-              <p className="written-builtin-mcp-empty">
-                {t("written.builtinMcp.emptyTools", "当前未声明工具。")}
-              </p>
-            ) : (
-              <ul className="written-builtin-mcp-tools">
-                {server.tools.map((tool) => (
-                  <li key={tool.name} className="written-builtin-mcp-tool">
-                    <div className="written-builtin-mcp-tool-head">
-                      <code className="written-builtin-mcp-tool-name">{tool.name}</code>
-                      {tool.readOnly && (
-                        <span className="written-builtin-mcp-ro">
-                          {t("written.builtinMcp.toolReadOnly", "只读")}
-                        </span>
-                      )}
-                    </div>
-                    {tool.description && (
-                      <p className="written-builtin-mcp-tool-desc">{tool.description}</p>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
         </div>
+        <p className="written-builtin-mcp-desc">{copy.desc}</p>
+        {server.tools.length === 0 ? (
+          <p className="written-builtin-mcp-empty">
+            {t("written.builtinMcp.emptyTools", "当前未声明工具。")}
+          </p>
+        ) : (
+          <ul className="written-builtin-mcp-tools">
+            {server.tools.map((tool) => (
+              <li key={tool.name} className="written-builtin-mcp-tool">
+                <div className="written-builtin-mcp-tool-head">
+                  <code className="written-builtin-mcp-tool-name">{tool.name}</code>
+                  {tool.readOnly && (
+                    <span className="written-builtin-mcp-ro">
+                      {t("written.builtinMcp.toolReadOnly", "只读")}
+                    </span>
+                  )}
+                </div>
+                {tool.description && (
+                  <p className="written-builtin-mcp-tool-desc">{tool.description}</p>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
-    </div>
+    </CollapsibleDocBlock>
   );
 }

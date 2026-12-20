@@ -1,6 +1,6 @@
 import { lstat, mkdir, readFile, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { failedPrecondition, invalidArgument } from '@hikoo-core/ai-law-contracts';
+import { failedPrecondition, invalidArgument, isVortexError } from '@hikoo-core/ai-law-contracts';
 import { isPathWithin, parseWithSchema, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
 import { isDocName } from './primitives.js';
@@ -196,26 +196,22 @@ interface InternalReadResult extends ProgressReadResult {
 }
 
 async function readProgressInternal(root: string): Promise<InternalReadResult> {
-  let target: Awaited<ReturnType<typeof resolveProgressFile>>;
-  try {
-    target = await resolveProgressFile(root, false);
-  } catch (error) {
-    return { progress: null, error: error instanceof Error ? error.message : String(error), errorKind: 'io' };
-  }
-  if (!target || !target.exists) return { progress: null };
-  if (target.size > READ_LIMIT) {
-    return { progress: null, error: 'progress.json exceeds the 256 KiB read limit.', errorKind: 'io' };
-  }
   let text: string;
   try {
+    const target = await resolveProgressFile(root, false);
+    if (!target?.exists) return { progress: null };
+    if (target.size > READ_LIMIT) {
+      return { progress: null, error: 'progress.json exceeds the 256 KiB read limit.', errorKind: 'io' };
+    }
     text = await readFile(target.file, 'utf8');
   } catch (error) {
-    return { progress: null, error: error instanceof Error ? error.message : String(error), errorKind: 'io' };
+    const message = isVortexError(error) ? error.message : '无法读取工作区进展文件，请检查目录与文件权限。';
+    return { progress: null, error: message, errorKind: 'io' };
   }
   try {
     return { progress: validateStoredDocument(JSON.parse(text)) };
-  } catch (error) {
-    return { progress: null, error: error instanceof Error ? error.message : String(error), errorKind: 'format' };
+  } catch {
+    return { progress: null, error: '工作区进展文件格式有误，请修正或清除后重试。', errorKind: 'format' };
   }
 }
 

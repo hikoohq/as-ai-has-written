@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { detailErrorRef, fromJsonRpcError, notFound, toJsonRpcError } from '@hikoo-core/ai-law-contracts';
+import { detailErrorRef, failedPrecondition, fromJsonRpcError, notFound, toJsonRpcError } from '@hikoo-core/ai-law-contracts';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
 import './plugin.js';
 
@@ -12,10 +12,15 @@ test('the project plugin registers its public references for RPC errors', () => 
     assert.ok(!serials.has(serial), ref);
     serials.add(serial);
   }
-  const code = 'TOOL_NOT_FOUND';
-  const entry = PLUGIN_ERROR_REGISTRY.find(item => item.code === code);
-  assert.ok(entry);
-  const wire = toJsonRpcError(notFound('Tool not found.', { code }));
-  assert.equal(typeof wire.data === 'object' && wire.data.ref, entry.ref);
-  assert.equal(detailErrorRef(fromJsonRpcError(wire)), entry.ref);
+  for (const error of [
+    notFound('Tool not found.', { code: 'TOOL_NOT_FOUND' }),
+    failedPrecondition('原生命令未完成。', { code: 'COMMAND_EXECUTION_FAILED' }),
+  ]) {
+    const entry = PLUGIN_ERROR_REGISTRY.find(item => item.code === error.details?.code);
+    assert.ok(entry);
+    assert.ok(entry.categories.includes(error.code));
+    const wire = toJsonRpcError(error);
+    assert.equal(typeof wire.data === 'object' && wire.data.ref, entry.ref);
+    assert.equal(detailErrorRef(fromJsonRpcError(wire)), entry.ref);
+  }
 });

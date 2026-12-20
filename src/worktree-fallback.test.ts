@@ -20,7 +20,7 @@ test('member worktrees select official Library across provider orders and use Gi
 
   const host = f.store.host, original = host.callCapability.bind(host), caller = f.caller('lead');
   const library = 'hikoo.library-of-ai', alternative = 'fixture.workspaces';
-  let providers = [alternative], businessError = false;
+  let providers = [alternative], creationError: Error | undefined;
   const routed: string[] = [];
   host.callCapability = capabilityStub((method, params, capability, pluginId) => {
     if (capability !== 'workspaces') return original(capability, method, params, pluginId ? { pluginId } : undefined);
@@ -29,7 +29,7 @@ test('member worktrees select official Library across provider orders and use Gi
     assert.equal(selected, library);
     routed.push(method);
     if (method === 'worktrees.list') return [];
-    if (businessError) throw notFound('Workspace repo missing.', { capability, code: 'WORKSPACE_NOT_FOUND' });
+    if (creationError) throw creationError;
     if (method === 'branches.create') return { name: params.name };
     if (method === 'worktrees.create') return { path: join(root, 'worktrees', String(params.memberId), repo.id) };
     assert.fail(method);
@@ -54,7 +54,11 @@ test('member worktrees select official Library across provider orders and use Gi
     assert.equal(result.worktrees[0].path, join(root, 'worktrees', id, repo.id));
     assert.deepEqual(routed, ['worktrees.list', 'branches.create', 'worktrees.create']);
   }
-  businessError = true;
+  creationError = notFound('Workspace repo missing.', { capability: 'workspaces', code: 'WORKSPACE_NOT_FOUND' });
   await assert.rejects(add('refused', 'refused-branch'), { code: 'NOT_FOUND', details: { code: 'WORKSPACE_NOT_FOUND', capability: 'workspaces' } });
+  creationError = Object.assign(new Error('Could not write adapter state.'), { code: 'EACCES' });
+  await assert.rejects(add('denied', 'denied-branch'), {
+    code: 'INTERNAL', message: '仓库「app」的分支「denied-branch」未能准备工作树。', details: { sysCode: 'EACCES' },
+  });
   assert.equal(await runSafeGit(repo.path, ['branch', '--list', 'official-first', 'official-last', 'refused-branch']), '');
 });

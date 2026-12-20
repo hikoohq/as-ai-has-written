@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -129,12 +130,17 @@ test('combined message prefixes include every target without repeating complete 
   }
 });
 
-test('documents reject traversal and symlinks that escape the workspace', async t => {
+test('documents resolve a workspace alias and reject traversal and escaping symlinks', async t => {
   const f = await groupFixture(t), { name } = await writeDoc(f.root, group, 'lead', { title: 'Decision', content: 'Approved.' });
-  assert.match((await readDoc(f.root, group, name)).content, /Approved/);
-  const outside = join(f.base, 'outside.md'), alias = '002-lead-worker-outside.md';
-  await writeFile(outside, 'Outside'); await symlink(outside, join(f.root, 'docs', alias));
-  for (const path of ['../outside.md', alias]) await assert.rejects(readDoc(f.root, group, path));
+  const root = realpathSync(f.root), parent = dirname(root), workspaceAlias = join(parent, 'workspace-alias');
+  await symlink(root, workspaceAlias, 'junction');
+  assert.equal((await readDoc(workspaceAlias, group, name)).content, 'Approved.');
+
+  const outside = join(parent, 'outside.md'), alias = '002-lead-worker-outside.md';
+  await writeFile(outside, 'Outside');
+  await symlink(outside, join(root, 'docs', alias));
+  await assert.rejects(readDoc(workspaceAlias, group, '../outside.md'), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(readDoc(workspaceAlias, group, alias), { code: 'FAILED_PRECONDITION' });
 });
 
 test('document numbering continues from older two-digit filenames', async t => {
@@ -323,6 +329,10 @@ test('group RPCs round-trip avatars and clear them without reviving saved values
     ...target, group: avatar === undefined ? group : { ...group, avatar },
   });
   const local = 'avatar://team.png', remote = 'https://example.invalid/team.webp';
+  await assert.rejects(rpc('groups.create', { workspace: f.workspace, group: { ...group, rules: false } }), {
+    code: 'INVALID_ARGUMENT', message: 'rules must be a string',
+  });
+  await assert.rejects(rpc('groups.create', { group }), { code: 'INVALID_ARGUMENT', message: 'workspace must be an object' });
   const { group: created } = await rpc<{ group: ProjectGroup }>('groups.create', { workspace: f.workspace, group: { ...group, avatar: local } });
   assert.deepEqual([created.avatar, (await get()).avatar, (await list()).avatar], [local, local, local]);
 
@@ -433,7 +443,11 @@ test('saving a new engine rotates started and failed members, preserves queued w
   assert.equal((await receipt())?.status, 'queued');
   const changed = { ...original, members: original.members.map(member => member.id === 'lead' ? member : { ...member, harness: nextHarness }) };
   const save = () => rpc('groups.update', { workspaceId, group: changed });
-  await assert.rejects(save(), /Old session still open/);
+  await assert.rejects(save(), {
+    code: 'FAILED_PRECONDITION',
+    message: /项目组配置已保存.*切换会话未能完成/,
+    details: { code: 'MEMBER_STOP_FAILED', members: [{ memberId: 'worker', message: '切换会话未能完成' }] },
+  });
   assert.equal(live.has(old.id), true);
   assert.deepEqual(sent, []);
   const context = (recordId?: string) => rpc<{ targetId?: string; sessionId?: string }>('members.context', { workspaceId, memberId: 'worker', ...(recordId && { recordId }) });

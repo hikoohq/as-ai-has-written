@@ -62,6 +62,7 @@ type SessionView = { info: SecretarySessionInfo; rawStatus?: HarnessSessionStatu
 const idleTimeoutMs = 30_000;
 const STATUS_REFRESH_TTL_MS = 3_000;
 const idleStatus: HarnessSessionStatus = { state: 'idle', nativeSessionId: null };
+const sessionStatusUnavailable = '暂时无法查询秘书会话状态。';
 const sessionChangedMessage = '秘书会话已变更，待处理事项已取消。';
 const errorCode = (error: unknown) => isVortexError(error) ? error.details?.code ?? error.code : undefined;
 
@@ -306,7 +307,7 @@ export class SecretarySlot {
       const fault = error as { code?: unknown; details?: { code?: unknown } } | undefined;
       const timedOut = [fault?.code, fault?.details?.code].some(code => code === 'TIMEOUT' || code === 'DEADLINE_EXCEEDED');
       return {
-        status: { state: 'unknown', reason: safeFailureReason(error, '暂时无法查询秘书会话状态。'), nativeSessionId: null },
+        status: { state: 'unknown', reason: safeFailureReason(error, sessionStatusUnavailable), nativeSessionId: null },
         failure: timedOut ? 'timeout' : 'error',
       };
     }
@@ -758,7 +759,7 @@ export class SecretarySlot {
 
   private async tuiSessionInfo() {
     const status = await this.sessionInfo();
-    if (status.state === 'unknown') throw failedPrecondition(status.reason ?? '暂时无法确认秘书会话状态。');
+    if (status.state === 'unknown') throw failedPrecondition(sessionStatusUnavailable);
     return status;
   }
 

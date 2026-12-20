@@ -49,7 +49,7 @@
 
 .written-sel-bar {
   position: fixed;
-  z-index: 2050;
+  z-index: var(--sp-z-popover);
   display: inline-flex;
   align-items: center;
   gap: 2px;

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, VortexError, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
+import { alreadyExists, busy, failedPrecondition, forbidden, fromJsonRpcError, invalidArgument, isVortexError, notFound,
+  toJsonRpcError, VortexError, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
 import { bindChatImages, groupImageScope } from './attachments.js';
@@ -721,8 +722,8 @@ export class Chat {
         validateWorktreeRepos(workspace.repos, worktrees);
         const mounted = await listWorkspaceWorktrees(this.store.host, { workspaceId, root });
         for (const { repoId, branch, from } of worktrees) {
+          const existing = mounted.find(tree => tree.memberId === newId && tree.repoId === repoId);
           try {
-            const existing = mounted.find(tree => tree.memberId === newId && tree.repoId === repoId);
             if (existing) {
               if (existing.branch !== branch) throw failedPrecondition(`工作树已挂载其他分支「${existing.branch}」。`);
               createdWorktrees.push({ repoId, branch, path: existing.path });
@@ -735,10 +736,12 @@ export class Chat {
             createdWorktrees.push({ repoId, branch, path });
             this.delivery.members.invalidateWorktrees(workspaceId);
           } catch (error) {
+            this.delivery.logger.error('Could not prepare a member worktree.', { workspaceId, memberId: newId, repoId, message: String(error) });
             const kept = createdWorktrees.map(tree => tree.repoId).join('、');
-            const reason = error instanceof Error ? error.message : String(error);
-            const message = `仓库「${repoId}」分支「${branch}」：${reason}${kept ? `（已保留工作树：${kept}）` : ''}`;
-            throw isVortexError(error) ? new VortexError(error.code, message, error.details) : new Error(message, { cause: error });
+            const reason = existing ? `工作树已挂载其他分支「${existing.branch}」` : '未能准备工作树';
+            const message = `仓库「${repoId}」的分支「${branch}」${reason}${kept ? `（已保留工作树：${kept}）` : ''}。`;
+            const fault = isVortexError(error) ? error : fromJsonRpcError(toJsonRpcError(error));
+            throw new VortexError(fault.code, message, fault.details);
           }
         }
       },

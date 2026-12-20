@@ -127,7 +127,7 @@
   top: -2px;
   right: -2px;
   bottom: auto;
-  z-index: 3;
+  z-index: var(--sp-z-controls);
 }
 .woc-tree-row-actions {
   flex: none;
@@ -415,31 +415,30 @@
   padding-left: 2px;
 }
 
-/* ---- Fullscreen Architectural Tree Modal (Scheme A + Scheme B Role Bar + Bottom Strip) ---- */
-.woc-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 2100;
-  display: flex;
-  align-items: stretch;
-  justify-content: center;
-  padding: 18px;
-  background: color-mix(in srgb, var(--sp-ink) 42%, transparent);
+/* ---- Fullscreen Architectural Tree Modal (LightDialog + OrgChartCanvas) ---- */
+.paper-drawer.woc-modal-dialog,
+.paper-drawer-layer[data-scoped-portal="true"] > .paper-drawer.woc-modal-dialog {
+  width: min(1420px, calc(100vw - 36px));
+  height: min(92vh, calc(100vh - 36px));
+  max-height: calc(100vh - 36px);
 }
-.woc-modal-backdrop[hidden] {
-  display: none !important;
+.paper-drawer.woc-modal-dialog > .paper-drawer-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
 }
 .woc-modal {
   display: flex;
   flex-direction: column;
-  width: min(1420px, 100%);
+  flex: 1 1 auto;
+  width: 100%;
   height: 100%;
   min-width: 0;
   min-height: 0;
-  border: 1px solid var(--sp-line-strong);
-  border-radius: var(--sp-radius-l);
   background: var(--sp-paper);
-  box-shadow: var(--sp-shadow-pop, 0 18px 42px var(--sp-line-strong));
   overflow: hidden;
 }
 .woc-modal-head {
@@ -674,7 +673,7 @@
 /* Squad Container Box */
 .woc-squad-box {
   position: absolute;
-  z-index: 1;
+  z-index: var(--sp-z-base);
   border: 1px solid var(--sp-line-strong);
   border-radius: var(--sp-radius-l);
   background: color-mix(in srgb, var(--sp-paper-raised) 76%, var(--sp-paper));
@@ -742,7 +741,7 @@
   pointer-events: none;
   overflow: visible;
 }
-.woc-svg-base { z-index: 2; transition: opacity 150ms ease; }
+.woc-svg-base { z-index: var(--sp-z-raised); transition: opacity 150ms ease; }
 .woc-svg-base.is-dimmed { opacity: 0.22; }
 .woc-tree-path {
   fill: none;
@@ -756,7 +755,7 @@
   stroke-dasharray: 5 4;
 }
 
-.woc-svg-spot { z-index: 5; }
+.woc-svg-spot { z-index: var(--sp-z-sticky); }
 .woc-spot-path {
   fill: none;
   stroke-width: 2.1;
@@ -791,7 +790,7 @@
 /* Member Cards on Canvas (strictly opaque backgrounds -> zero line bleed-through) */
 .woc-card {
   position: absolute;
-  z-index: 3;
+  z-index: var(--sp-z-local);
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -824,11 +823,11 @@
   background: color-mix(in srgb, var(--sp-tone-error) 10%, var(--sp-paper-raised));
 }
 .woc-card.is-selected {
-  z-index: 4;
+  z-index: var(--sp-z-controls);
   border-color: var(--sp-gold);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--sp-gold) 34%, transparent);
 }
-.woc-card.is-related { z-index: 4; border-color: var(--sp-tone-working); }
+.woc-card.is-related { z-index: var(--sp-z-controls); border-color: var(--sp-tone-working); }
 .woc-card.is-dimmed { opacity: 0.32; }
 
 .woc-card-head {
@@ -1306,7 +1305,12 @@
 }
 
 @media (max-width: 720px) {
-  .woc-modal-backdrop { padding: 8px; }
+  .paper-drawer.woc-modal-dialog,
+  .paper-drawer-layer[data-scoped-portal="true"] > .paper-drawer.woc-modal-dialog {
+    width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
+    max-height: calc(100vh - 16px);
+  }
   .woc-collab-strip { flex-wrap: wrap; }
   .woc-collab-focus { max-width: 100%; }
   .woc-collab-idle { flex-wrap: wrap; }

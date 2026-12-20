@@ -218,12 +218,7 @@ export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored'
         ? { ...member, permissionMode: 'inherit' } : member);
     value = document;
   }
-  let group: ProjectGroup;
-  try {
-    group = validateGroup(value) as ProjectGroup;
-  } catch (error) {
-    throw invalidArgument(String(error));
-  }
+  let group = validateGroup(value) as ProjectGroup;
   if (group.members.some(m => m.id === 'user' || m.id === 'system')) {
     throw invalidArgument('Member IDs user and system are reserved.');
   }
@@ -269,7 +264,7 @@ export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored'
     if (identityHint) normalized.identityHint = identityHint;
     else delete normalized.identityHint;
     const recommendedHarness = member.recommendedHarness ?? old?.recommendedHarness;
-    if (recommendedHarness !== undefined) normalized.recommendedHarness = checkId(recommendedHarness);
+    if (recommendedHarness !== undefined) normalized.recommendedHarness = id(recommendedHarness);
     if (fallbackOrigin) normalized.fallbackOrigin = fallbackOrigin;
     if (fallbackRun) normalized.fallbackRun = fallbackRun;
     if (!normalized.instructions?.trim()) delete normalized.instructions;
@@ -537,7 +532,8 @@ export class GroupStore {
           },
         };
       } catch (error) {
-        return { workspaceMeta: { workspaceId, rootMissing: true }, issue: { workspaceId, message: String(error) } };
+        const message = isVortexError(error) ? error.message : '无法读取工作区配置，请检查工作区目录与文件权限。';
+        return { workspaceMeta: { workspaceId, rootMissing: true }, issue: { workspaceId, message } };
       }
     }));
     const workspaceMetaById = new Map(results.map(result => [result.workspaceMeta.workspaceId, result.workspaceMeta]));
@@ -610,7 +606,7 @@ export class GroupStore {
     return { groups, projects, workspaces, identities, tools, defaultRules: DEFAULT_GROUP_RULES, issues };
   }
   private async provisionWorkspace(rawWorkspace: unknown): Promise<{ id: string; name: string; rootPath: string; userTags: string[] }> {
-    let value: Document; try { value = object(rawWorkspace, 'workspace'); } catch (error) { throw invalidArgument(String(error)); }
+    const value = object(rawWorkspace, 'workspace');
     const name = text(value.name, 'name');
     if (value.rootPath !== undefined && typeof value.rootPath !== 'string') throw invalidArgument('rootPath must be a string.');
     const rootPath = value.rootPath?.trim() || undefined;

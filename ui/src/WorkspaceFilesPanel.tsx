@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  ActionableErrorNotice,
   Button,
   ConfirmDialog,
   EmptyState,
@@ -21,6 +22,7 @@ import {
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import {
   Icon,
   formatByteSize,
@@ -210,7 +212,7 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
 
   const [rootData, setRootData] = useState<WorkspaceFilesListResponse | null>(null);
   const [rootLoading, setRootLoading] = useState(false);
-  const [rootError, setRootError] = useState<string | null>(null);
+  const [rootError, setRootError] = useState<unknown>(null);
   const [dirEntries, setDirEntries] = useState<Record<string, WorkspaceFileEntry[]>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
@@ -219,7 +221,7 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
   const [activeDeleted, setActiveDeleted] = useState(false);
   const [fileData, setFileData] = useState<WorkspaceFileReadResponse | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
-  const [fileError, setFileError] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<unknown>(null);
 
   const [editMode, setEditMode] = useState(false);
   const [editDraft, setEditDraft] = useState("");
@@ -310,7 +312,7 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
             onStatus?.(msg, true);
             toast.push({ tone: "error", text: msg });
           } else {
-            setRootError(msg);
+            setRootError(err);
           }
         } else {
           onStatus?.(msg, true);
@@ -433,7 +435,7 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
         if (seq !== readSeqRef.current) return;
         setFileData(null);
         setEditDraft("");
-        setFileError(formatFileError(err));
+        setFileError(err);
       } finally {
         if (seq === readSeqRef.current) setFileLoading(false);
       }
@@ -1053,9 +1055,14 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
               )}
             />
           ) : fileLoading && !fileData ? (
-            <EmptyState inline title={t("written.files.reading", "正在读取文件…")} text={activePath} />
-          ) : fileError ? (
-            <Notice tone="error" title={t("written.files.readFailed", "读取文件失败")} text={fileError} />
+            <EmptyState inline loading loadingText={`${t("written.files.reading", "正在读取文件…")} ${activePath}`} />
+          ) : fileError != null ? (
+            <ActionableErrorNotice
+              error={fileError}
+              title={t("written.files.readFailed", "读取文件失败")}
+              overrides={WRITTEN_ERROR_OVERRIDES}
+              onRetry={() => void openFile(activePath)}
+            />
           ) : !fileData ? null : fileData.readonlyReason === "SYMLINK" ? (
             <EmptyState
               inline
@@ -1223,13 +1230,18 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
       </div>
 
       <div ref={listRef} className="written-files-tree paper-scroll-body" role="tree">
-        {rootError && !rootData ? (
+        {rootError != null && !rootData ? (
           <div className="written-files-pad">
-            <Notice tone="error" title={t("written.files.loadFailed", "读取目录失败")} text={rootError} />
+            <ActionableErrorNotice
+              error={rootError}
+              title={t("written.files.loadFailed", "读取目录失败")}
+              overrides={WRITTEN_ERROR_OVERRIDES}
+              onRetry={() => void reloadAll()}
+            />
           </div>
         ) : rootLoading && rootEntries.length === 0 ? (
           <div className="written-files-pad">
-            <EmptyState inline title={t("written.files.loading", "正在读取工作区文件…")} />
+            <EmptyState inline loading loadingText={t("written.files.loading", "正在读取工作区文件…")} />
           </div>
         ) : rootEntries.length === 0 ? (
           <div className="written-files-pad">

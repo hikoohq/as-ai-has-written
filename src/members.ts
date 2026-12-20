@@ -780,6 +780,7 @@ export class Members {
       this.cancelAutoRecovery(key);
       return;
     }
+    const previousProblem = this.problems.get(key);
     let opened: Opened;
     try {
       opened = await this.ensureStarted(workspaceId, memberId, key, { recovery: state });
@@ -788,7 +789,10 @@ export class Members {
       if (isVortexError(error) && permanentRecoveryErrors.has(error.code)) {
         this.cancelAutoRecovery(key);
       } else {
-        this.problems.set(key, { state: 'exited', reason: problemReason(error) });
+        // An early close can record a status reason before startup rejects.
+        const recordedProblem = this.problems.get(key);
+        const reason = recordedProblem !== previousProblem ? recordedProblem?.reason?.trim() : undefined;
+        this.problems.set(key, { state: 'exited', reason: reason || problemReason(error) });
         this.scheduleAutoRecovery(workspaceId, memberId);
         this.store.changed(workspaceId);
       }
@@ -1190,7 +1194,7 @@ export class Members {
     if (this.closedSessions.has(opened.id)) {
       const closed = this.closedSessions.get(opened.id);
       this.closedSessions.set(opened.id, undefined);
-      const message = closed?.reason || 'Member session closed before it could be registered.';
+      const message = 'Member session closed before it could be registered.';
       if (closed && !closed.intentional && !closed.normal) {
         this.problems.set(key, { state: 'exited', reason: closed.reason });
         if (!recovery) this.scheduleAutoRecovery(workspaceId, memberId);

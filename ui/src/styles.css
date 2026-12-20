@@ -118,18 +118,6 @@ body {
   min-height: 0;
 }
 
-.written-statusbar-wrap {
-  flex: none;
-  margin-inline: 2px;
-}
-
-.written-statusbar-end {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
 /* Workbench column setup for project groups */
 #written {
   --sld-columns: 10px minmax(0, 1fr) auto;
@@ -895,7 +883,7 @@ b .written-mention-inline {
 .written-attach-dropzone {
   position: absolute;
   inset: 4px;
-  z-index: 6;
+  z-index: var(--sp-z-sticky);
   display: grid;
   place-items: center;
   border: 1.5px dashed var(--sp-line-gold);
@@ -3157,22 +3145,6 @@ b .written-mention-inline {
   min-width: 0;
 }
 
-.written-mention-popover {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: calc(100% + 6px);
-  z-index: 1200;
-  display: grid;
-  gap: 6px;
-  max-height: 220px;
-  padding: 8px;
-  border: 1px solid var(--sp-line-strong);
-  border-radius: var(--sp-radius-m);
-  background: var(--sp-paper-raised);
-  box-shadow: var(--sp-shadow-pop);
-}
-
 .written-mention-list {
   display: grid;
   gap: 2px;
@@ -3217,7 +3189,7 @@ b .written-mention-inline {
 .written-sidebar-backdrop {
   position: absolute;
   inset: 0;
-  z-index: 15;
+  z-index: var(--sp-z-sticky);
   background: rgba(20, 16, 12, 0.28);
 }
 
@@ -3243,7 +3215,7 @@ b .written-mention-inline {
   .written-chat-grid.is-preview-open .written-sidebar.sp-responsive-aside {
     position: absolute;
     inset: 0 0 0 auto;
-    z-index: 20;
+    z-index: var(--sp-z-header);
     flex: none;
     width: min(440px, 92%, 92vw);
     max-width: 100%;
@@ -4074,24 +4046,7 @@ b .written-mention-inline {
   color: var(--sp-ink);
 }
 
-.written-statusbar-msg {
-  color: var(--sp-ink-2);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 @media (max-width: 639px) {
-  .written-statusbar-wrap .sp-statusbar {
-    gap: 8px;
-  }
-  .written-statusbar-wrap .sp-statusbar-group:first-child {
-    flex: none;
-  }
-  .written-statusbar-wrap .sp-statusbar-clock {
-    display: none;
-  }
   .written-config-scroll {
     padding: var(--sp-space-3);
   }
@@ -4486,7 +4441,7 @@ b .written-mention-inline {
   position: absolute;
   right: -3px;
   bottom: -3px;
-  z-index: 2;
+  z-index: var(--sp-z-local);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4552,7 +4507,7 @@ b .written-mention-inline {
 .written-ctx-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1180;
+  z-index: var(--sp-z-drawer);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4988,7 +4943,7 @@ b .written-mention-inline {
 .written-sticky-actions {
   position: sticky;
   bottom: 0;
-  z-index: 6;
+  z-index: var(--sp-z-sticky);
   flex-wrap: wrap;
   margin-top: var(--sp-space-3);
   margin-inline: calc(-1 * var(--sp-space-5));

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isEvaluationFeatureEnabled } from "@hikoo-core/ai-law-contracts";
 import {
   ActionMenu,
+  ActionableErrorNotice,
   AvatarBadge,
   Button,
   ConfirmDialog,
@@ -43,7 +44,7 @@ import {
   deriveGroupRuntimeStatus,
   reconcileLatchedWorkspaceId,
 } from "./group-runtime-status.js";
-import { formatWrittenError as formatVortexError } from "./written-errors.js";
+import { formatWrittenError as formatVortexError, WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import { useHistorianClosePrompt } from "./HistorianPrompt.js";
 import { t } from "./i18n.js";
 import { scrollCardKeyIntoView } from "./identity-jump.js";
@@ -80,6 +81,7 @@ function isReducedMotionActive(): boolean {
 export interface GroupsConfigPageProps {
   catalog: CatalogResponse;
   loaded: boolean;
+  guideTrigger?: ReactNode;
   initialWorkspaceId?: string | null;
   initialWorkspaceSeq?: number;
   initialTab?: string | null;
@@ -98,6 +100,7 @@ export interface GroupsConfigPageProps {
 export function GroupsConfigPage({
   catalog,
   loaded,
+  guideTrigger,
   initialWorkspaceId,
   initialWorkspaceSeq = 0,
   initialTab = null,
@@ -130,7 +133,7 @@ export function GroupsConfigPage({
   const [statuses, setStatuses] = useState<Map<string, MemberStatusItem>>(new Map());
   const [detailLoading, setDetailLoading] = useState(false);
   const [catalogRefreshing, setCatalogRefreshing] = useState(false);
-  const [detailError, setDetailError] = useState("");
+  const [detailError, setDetailError] = useState<unknown>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [createExiting, setCreateExiting] = useState(false);
   const [stagedCreatePrefill, setStagedCreatePrefill] = useState<GroupCreatePrefillRequest | null>(null);
@@ -406,7 +409,7 @@ export function GroupsConfigPage({
       const seq = ++loadSeqRef.current;
       inFlightWsRef.current = workspaceId;
       setDetailLoading(true);
-      setDetailError("");
+      setDetailError(null);
       try {
         const [groupRes, statusRows] = await Promise.all([
           bridge.invoke<GroupDetailResponse>("groups.get", { workspaceId, includeWorktrees: false }),
@@ -419,9 +422,8 @@ export function GroupsConfigPage({
       } catch (err) {
         if (seq !== loadSeqRef.current) return;
         detailDirtyRef.current = true;
-        const msg = formatVortexError(err);
-        setDetailError(msg);
-        toast.push({ tone: "error", text: msg });
+        setDetailError(err);
+        toast.push({ tone: "error", text: formatVortexError(err) });
       } finally {
         if (seq === loadSeqRef.current) {
           inFlightWsRef.current = null;
@@ -807,6 +809,8 @@ export function GroupsConfigPage({
         persistKey="hikoo.split.groups"
         listTitle={t("written.groups.listTitle", "项目组")}
         listCount={catalog.groups.length}
+        listLoading={!loaded}
+        detailLoading={!loaded && !createOpen && !selectedSummary}
         splitShare={tier === "tablet" ? 42 : 30}
         mode={mode}
         onModeChange={setMode}
@@ -814,6 +818,7 @@ export function GroupsConfigPage({
         detailSwapKey={createOpen ? "create" : (activeWsId ?? "empty")}
         listActions={
           <>
+            {guideTrigger}
             {archiveCompletedPlan.count > 0 && (
               <Button
                 size="small"
@@ -1127,7 +1132,13 @@ export function GroupsConfigPage({
                 />
               ) : (
                 <div className="paper-scroll-body written-config-scroll">
-                  {detailError && <Notice tone="error" text={detailError} />}
+                  {detailError != null && (
+                    <ActionableErrorNotice
+                      error={detailError}
+                      overrides={WRITTEN_ERROR_OVERRIDES}
+                      onRetry={() => void loadGroupDetail(selectedSummary.workspaceId)}
+                    />
+                  )}
                   <div className="written-empty-center">
                     {detailLoading ? (
                       <EmptyState center loading loadingText="正在读取项目组配置…" />
@@ -1142,12 +1153,12 @@ export function GroupsConfigPage({
             <div className="written-empty-center">
               <EmptyState
                 center
+                loading={!loaded}
+                loadingText={t("written.groups.empty.loadingTitle", "正在加载项目组…")}
                 title={
-                  !loaded
-                    ? t("written.groups.empty.loadingTitle", "正在加载项目组…")
-                    : hasAnyIdentity
-                      ? t("written.groups.empty.title", "选择一个项目组维护长期配置")
-                      : t("written.groups.empty.noEngineTitle", "先连上 AI 工具，再组建项目组")
+                  hasAnyIdentity
+                    ? t("written.groups.empty.title", "选择一个项目组维护长期配置")
+                    : t("written.groups.empty.noEngineTitle", "先连上 AI 工具，再组建项目组")
                 }
                 text={
                   hasAnyIdentity

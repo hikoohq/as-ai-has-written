@@ -4,7 +4,6 @@ import {
   GuideTriggerButton,
   HostMcpReloadBanner,
   ProgressiveGuidePanel,
-  StatusBar,
   SurfaceScopeProvider,
   usePaperToast,
   useProgressiveGuideState,
@@ -59,7 +58,6 @@ import {
   resolveRemovedSecretaryIds,
 } from "./secretary-convergence.js";
 import { clearStatusIfMatching, type StatusBarSnapshot } from "./seat-resume-notice.js";
-import { msUntilNextMinute } from "./system-notice-pref.js";
 import { TemplatesPage } from "./TemplatesPage.js";
 import {
   parseUsageRangeFromAction,
@@ -69,7 +67,7 @@ import {
   type UsageJumpDedupe,
 } from "./UsageOverviewPage.js";
 import {
-  formatTime,
+  buildSectionHash,
   isGroupArchived,
   parseNavFromHash,
   parseRelaySelection,
@@ -149,25 +147,13 @@ function stripOnboardingHashParams(): void {
   }
 }
 
-function useLiveMinuteClock(active: boolean): Date {
-  const [now, setNow] = useState(() => new Date());
-  useEffect(() => {
-    if (!active) return;
-    let timer: number | null = null;
-    const schedule = () => {
-      const current = Date.now();
-      setNow(new Date(current));
-      timer = window.setTimeout(schedule, msUntilNextMinute(current));
-    };
-    const onVis = () => {
-      if (timer !== null) { window.clearTimeout(timer); timer = null; }
-      if (document.visibilityState === "visible") schedule();
-    };
-    if (document.visibilityState === "visible") schedule();
-    document.addEventListener("visibilitychange", onVis);
-    return () => { if (timer !== null) window.clearTimeout(timer); document.removeEventListener("visibilitychange", onVis); };
-  }, [active]);
-  return now;
+function syncSectionToHash(section: MainAppSection): void {
+  if (typeof window === "undefined") return;
+  const raw = window.location.hash;
+  const nextHash = buildSectionHash(raw, section);
+  if (nextHash !== raw) {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+  }
 }
 
 export function App() {
@@ -204,7 +190,6 @@ export function App() {
   const [documentHidden, setDocumentHidden] = useState<boolean>(() =>
     typeof document !== "undefined" ? Boolean(document.hidden) : false,
   );
-  const liveNow = useLiveMinuteClock(viewVisible);
   const [sectionEpoch, setSectionEpoch] = useState(0);
   const [focusWorkspace, setFocusWorkspace] = useState<{ id: string; tab?: string; memberId?: string; seq: number } | null>(() => {
     const initialNav = parseNavFromHash(window.location.hash);
@@ -358,9 +343,6 @@ export function App() {
       return null;
     })(),
   );
-  const [statusMessage, setStatusMessage] = useState("");
-  const [statusError, setStatusError] = useState(false);
-  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [quotaMap, setQuotaMap] = useState<QuotaSnapshotMap>(() => new Map());
   const [quotaAccounts, setQuotaAccounts] = useState<readonly import("./v21-widgets.js").QuotaPoolAccountSummary[]>([]);
   const [deriveModal, setDeriveModal] = useState<{ open: boolean; onPicked: ((c: DerivedIdentityResult) => void) | null }>({ open: false, onPicked: null });
@@ -485,16 +467,12 @@ export function App() {
       "请先处理身份配置异常后再继续。",
     );
     statusRef.current = { text: normalized, error };
-    setStatusMessage(normalized);
-    setStatusError(error);
   }, []);
 
   const clearStatusIf = useCallback((expectedText: string) => {
     const next = clearStatusIfMatching(statusRef.current, expectedText);
     if (next === statusRef.current) return;
     statusRef.current = next;
-    setStatusMessage(next.text);
-    setStatusError(next.error);
   }, []);
 
   const applySectionNav = useCallback((payload: MainSectionNavPayload) => {
@@ -727,6 +705,10 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    syncSectionToHash(activeSection);
+  }, [activeSection]);
+
+  useEffect(() => {
     const onHash = () => {
       const parsed = parseNavFromHash(window.location.hash);
       const nextSec = parsed.section ?? parseSectionFromHash(window.location.hash);
@@ -851,7 +833,6 @@ export function App() {
             setCatalog(nextCatalog);
             setLoaded(true);
             setCatalogSuccessSeq((n) => n + 1);
-            setLastUpdated(new Date());
             unreadTrackerRef.current?.syncCatalog(
               { groups, secretaries: resolvedSecs, relayThreads: relays, issues: next.issues },
               { loaded: true },
@@ -1580,6 +1561,10 @@ export function App() {
     [quotaMap, quotaAccounts, catalog.adapterCapabilities, catalog.identities, openQuickDerive, openScanHarness, applyQuotaSnapshots],
   );
 
+  const guideTrigger = (
+    <GuideTriggerButton open={guide.open} onToggle={guide.toggle} attention={guide.needsAttention} />
+  );
+
   return (
     <WrittenIdentityContext.Provider value={identityCtxValue}>
     <main
@@ -1628,6 +1613,7 @@ export function App() {
                   <ChatWorkbenchPage
                     catalog={catalog}
                     loaded={loaded}
+                    guideTrigger={guideTrigger}
                     selectedId={chatSelectedId}
                     onSelectId={handleUserSelectChatId}
                     standardIdentities={standardIdentities}
@@ -1674,6 +1660,7 @@ export function App() {
                     <SecretaryPage
                       catalog={catalog}
                       loaded={loaded}
+                      guideTrigger={guideTrigger}
                       catalogSuccessSeq={catalogSuccessSeq}
                       standardIdentities={standardIdentities}
                       initialSecretaryId={focusSecretary?.id ?? null}
@@ -1706,6 +1693,7 @@ export function App() {
                     <GroupsConfigPage
                       catalog={catalog}
                       loaded={loaded}
+                      guideTrigger={guideTrigger}
                       initialWorkspaceId={focusWorkspace?.id ?? null}
                       initialWorkspaceSeq={focusWorkspace?.seq ?? 0}
                       initialTab={focusWorkspace?.tab ?? null}
@@ -1736,6 +1724,7 @@ export function App() {
                     <TemplatesPage
                       catalog={catalog}
                       loaded={loaded}
+                      guideTrigger={guideTrigger}
                       initialTab={focusTemplatesTab?.tab}
                       initialTabSeq={focusTemplatesTab?.seq ?? 0}
                       handoffRequest={templateHandoffRequest}
@@ -1791,39 +1780,6 @@ export function App() {
                   </SurfaceScopeProvider>
                 </div>
               )}
-            </div>
-
-            <div className="written-statusbar-wrap" id="statusbar">
-              <StatusBar
-                start={
-                  <span>
-                    {t("written.statusbar.summary", "{groups} 个项目组 · {secretaries} 位秘书", {
-                      groups: catalog.groups.length,
-                      secretaries: secretaries.length,
-                    })}
-                    {relayThreads.length > 0
-                      ? t("written.statusbar.relays", " · {relays} 个接力线程", { relays: relayThreads.length })
-                      : ""}
-                  </span>
-                }
-                end={
-                  <span className="written-statusbar-end">
-                    {statusMessage ? (
-                      <span
-                        className="written-statusbar-msg"
-                        style={statusError ? { color: "var(--sp-tone-error)" } : undefined}
-                        role={statusError ? "alert" : "status"}
-                        title={statusMessage}
-                      >
-                        {statusMessage}
-                      </span>
-                    ) : null}
-                    <GuideTriggerButton open={guide.open} onToggle={guide.toggle} attention={guide.needsAttention} />
-                  </span>
-                }
-                clock={liveNow}
-                clockLabel={lastUpdated ? `当前时间 · 目录最近同步 ${formatTime(lastUpdated.toISOString())}` : "当前时间"}
-              />
             </div>
       </section>
       <QuickDeriveIdentityDialog

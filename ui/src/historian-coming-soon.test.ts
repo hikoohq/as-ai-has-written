@@ -44,7 +44,7 @@ describe("Historian feature flag & Coming Soon frontend gating (R5)", () => {
       i18n.set("zh-CN");
       const zh = getHistorianComingSoonContent();
       assert.equal(zh.title, "知识库");
-      assert.ok(zh.badge.includes("Coming Soon"));
+      assert.equal(zh.badge, "即将上线");
       assert.equal(zh.pillars.length, 3);
       assert.ok(zh.pillars.some((p) => p.title.includes("三层开放知识库")));
       assert.ok(zh.pillars.some((p) => p.title.includes("既有笔记完好保留")));

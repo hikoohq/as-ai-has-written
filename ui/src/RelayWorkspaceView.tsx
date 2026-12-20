@@ -1033,6 +1033,7 @@ export function RelayWorkspaceView({
       supportsTuiResume(relayTuiCaps),
   );
 
+  const [composerBoxEl, setComposerBoxEl] = useState<HTMLDivElement | null>(null);
   const slash = usePrivateSlash({
     scope: "relay",
     scopeKey: `${workspaceId}:${threadId}:${selectedIdentityKey}`,
@@ -1972,15 +1973,18 @@ export function RelayWorkspaceView({
         </div>
 
         <div
+          ref={setComposerBoxEl}
           className={`written-composer-box${attachments.isDragging ? " is-dragging" : ""}`}
           {...attachments.dragProps}
         >
           {slash.hasMenu && (
             <SlashCommandMenu
+              anchorEl={composerBoxEl}
               sections={slash.sections}
               activeIndex={slash.activeIndex}
               onHover={slash.setActiveIndex}
               onSelect={slash.applyMenuItem}
+              onClose={slash.dismissMenu}
             />
           )}
           {quoteQueue.length > 0 && (

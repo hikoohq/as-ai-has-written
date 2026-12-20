@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Button,
   ConfirmDialog,
@@ -60,6 +60,7 @@ import {
 export interface ChatWorkbenchPageProps {
   catalog: CatalogResponse;
   loaded: boolean;
+  guideTrigger?: ReactNode;
   selectedId: string | null;
   onSelectId: (id: string | null, opts?: { openDetail?: boolean }) => void;
   standardIdentities: StandardIdentityItem[];
@@ -101,6 +102,7 @@ interface AssignTaskTarget {
 export function ChatWorkbenchPage({
   catalog,
   loaded,
+  guideTrigger,
   selectedId,
   onSelectId,
   standardIdentities,
@@ -651,6 +653,7 @@ export function ChatWorkbenchPage({
         persistKey="hikoo.split.chat"
         listTitle={t("written.sidebar.title", "对话会话")}
         listCount={activeListCount}
+        listLoading={!loaded}
         searchValue={search}
         onSearchChange={setSearch}
         searchPlaceholder={t("written.sidebar.searchPh", "搜索项目组、秘书、接力线程…")}
@@ -659,15 +662,18 @@ export function ChatWorkbenchPage({
         snapDistance={0}
         mobileView={mobileView}
         listActions={
-          <Button
-            size="small"
-            variant="quiet"
-            onClick={() => onNavigateSection({ pageId: "written-groups", section: "groups" })}
-            title={t("written.sidebar.manageGroupsTip", "前往「项目组」管理与新建项目组")}
-          >
-            <Icon name="settings" />
-            <span>{t("written.sidebar.groupSettings", "项目组配置")}</span>
-          </Button>
+          <>
+            {guideTrigger}
+            <Button
+              size="small"
+              variant="quiet"
+              onClick={() => onNavigateSection({ pageId: "written-groups", section: "groups" })}
+              title={t("written.sidebar.manageGroupsTip", "前往「项目组」管理与新建项目组")}
+            >
+              <Icon name="settings" />
+              <span>{t("written.sidebar.groupSettings", "项目组配置")}</span>
+            </Button>
+          </>
         }
         list={
           <SessionListPane
@@ -787,25 +793,23 @@ export function ChatWorkbenchPage({
             <div className="written-empty-center">
               <EmptyState
                 center
+                loading={!loaded}
+                loadingText={t("written.chat.empty.loadingTitle", "正在加载对话会话…")}
                 title={
-                  !loaded
-                    ? t("written.chat.empty.loadingTitle", "正在加载对话会话…")
-                    : hasAnyIdentity
-                      ? t("written.chat.empty.title", "选择一个秘书、接力线程或项目组开始对话")
-                      : t("written.chat.empty.noEngineTitle", "先连上一个 AI 工具就能开聊")
+                  hasAnyIdentity
+                    ? t("written.chat.empty.title", "选择一个秘书、接力线程或项目组开始对话")
+                    : t("written.chat.empty.noEngineTitle", "先连上一个 AI 工具就能开聊")
                 }
                 text={
-                  !loaded
-                    ? t("written.chat.empty.loadingText", "正在连接 Hikoo 宿主并读取会话列表。")
-                    : hasAnyIdentity
-                      ? t(
-                          "written.chat.empty.text",
-                          "在左侧选择秘书私聊、多身份接力或项目组群聊，也可新建接力、套用团队模板或新建秘书。",
-                        )
-                      : t(
-                          "written.chat.empty.noEngineText",
-                          "还没有连上 AI 工具。点下方按钮扫描电脑上已装的 AI 工具并确认信任，就能创建项目组、秘书或接力对话。",
-                        )
+                  hasAnyIdentity
+                    ? t(
+                        "written.chat.empty.text",
+                        "在左侧选择秘书私聊、多身份接力或项目组群聊，也可新建接力、套用团队模板或新建秘书。",
+                      )
+                    : t(
+                        "written.chat.empty.noEngineText",
+                        "还没有连上 AI 工具。点下方按钮扫描电脑上已装的 AI 工具并确认信任，就能创建项目组、秘书或接力对话。",
+                      )
                 }
                 actions={
                   loaded ? (

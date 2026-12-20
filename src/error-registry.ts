@@ -11,6 +11,7 @@ export const PLUGIN_ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   { code: 'COMMAND_BLOCKED', ref: 'AW-1073', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'COMMAND_CONFIRM_REQUIRED', ref: 'AW-1081', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'COMMAND_DESKTOP_ONLY', ref: 'AW-1098', categories: ['FAILED_PRECONDITION'], retryable: false },
+  { code: 'COMMAND_EXECUTION_FAILED', ref: 'AW-1740', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'COMMAND_HAS_ATTACHMENTS', ref: 'AW-1107', categories: ['INVALID_ARGUMENT'], retryable: false },
   { code: 'COMMAND_RELAY_REUSE_REQUIRED', ref: 'AW-1110', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'COMMAND_UNKNOWN', ref: 'AW-1127', categories: ['FAILED_PRECONDITION'], retryable: false },

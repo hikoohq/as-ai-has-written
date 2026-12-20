@@ -1,5 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, StatusBadge, dialogStack, useUiLocale, useUiPreferences, type StatusTone } from "@hikoo-core/ai-weaver-ui/react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  Button,
+  CommandMenuPopover,
+  handleCommandMenuKeyDown,
+  StatusBadge,
+  useUiLocale,
+  useUiPreferences,
+  type CommandMenuItem,
+  type StatusTone,
+} from "@hikoo-core/ai-weaver-ui/react";
 import { hasAnyQuoteNote, type DraftQuoteItem } from "./quote-helpers.js";
 import { QuoteQueueTray } from "./QuoteQueueTray.js";
 import { ComposerExpandButton } from "./ComposerExpandButton.js";
@@ -136,8 +145,10 @@ export function SecretaryComposer({
   const sendHintPair = sendShortcutHintPair(sendShortcut);
   const [refOpen, setRefOpen] = useState(false);
   const [refQuery, setRefQuery] = useState("");
+  const [refActiveIndex, setRefActiveIndex] = useState(0);
   const [statusQuery, setStatusQuery] = useState<string | null>(null);
   const [composerExpanded, setComposerExpanded] = useState(false);
+  const [composerBoxEl, setComposerBoxEl] = useState<HTMLDivElement | null>(null);
   const attachScope = useMemo(() => ({ scope: "secretary" as const, secretaryId }), [secretaryId]);
   const attachments = useChatAttachments({
     scope: attachScope,
@@ -145,7 +156,6 @@ export function SecretaryComposer({
     onStatus,
   });
 
-  const pickerRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const draftRef = useRef(draft);
@@ -225,23 +235,13 @@ export function SecretaryComposer({
   useEffect(() => {
     if (!refOpen) {
       setRefQuery("");
-      return;
+      setRefActiveIndex(0);
     }
-    const unregOverlay = dialogStack.registerOverlay();
-    const onPointer = (event: MouseEvent) => {
-      if (pickerRef.current && !pickerRef.current.contains(event.target as Node)) setRefOpen(false);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setRefOpen(false);
-    };
-    document.addEventListener("mousedown", onPointer);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      unregOverlay();
-      document.removeEventListener("mousedown", onPointer);
-      document.removeEventListener("keydown", onKey);
-    };
   }, [refOpen]);
+
+  useEffect(() => {
+    setRefActiveIndex(0);
+  }, [refQuery]);
 
   const mentionData = useMemo(
     () => resolveMentionPickerData(managedOverview, refQuery, inactiveGroupReasons),
@@ -251,7 +251,7 @@ export function SecretaryComposer({
   const filteredTasks = mentionData.tasks;
   const filteredMembers = mentionData.members;
 
-  const insertReference = (refText: string) => {
+  const insertReference = useCallback((refText: string) => {
     const el = textareaRef.current;
     const current = draftRef.current;
     const start = el?.selectionStart ?? current.length;
@@ -272,7 +272,91 @@ export function SecretaryComposer({
         textareaRef.current.setSelectionRange(caret, caret);
       }
     });
-  };
+  }, [onDraftChange]);
+
+  const { refMenuItems, refActionById } = useMemo(() => {
+    const items: CommandMenuItem[] = [];
+    const actions = new Map<string, () => void>();
+    const activeSectionLabel = t("written.sec.mention.activeSection", "所管项目");
+    const tasksSectionLabel = t("written.sec.mention.tasksSection", "所管任务");
+    const membersSectionLabel = t("written.sec.mention.membersSection", "所管成员");
+
+    for (const { group: g, inactive, reason } of filteredProjects) {
+      const id = `sec-p:${g.workspaceId}`;
+      items.push({
+        id,
+        group: activeSectionLabel,
+        label: <span className={inactive ? "is-archived" : undefined}>{g.groupName}</span>,
+        badge: inactive ? (
+          <span className="written-archived-badge">{archivedReasonLabel(reason)}</span>
+        ) : (
+          <span className="written-mention-option-tag">{t("written.sec.mention.activeTag", "活跃")}</span>
+        ),
+      });
+      actions.set(id, () => insertReference(`「${g.groupName}」`));
+    }
+
+    for (const { group, step, inactive, reason } of filteredTasks) {
+      const id = `sec-t:${group.workspaceId}:${step.id}`;
+      items.push({
+        id,
+        group: tasksSectionLabel,
+        icon: <span className="written-mention-ref-badge">#{step.id}</span>,
+        label: step.title,
+        subtitle: `${group.groupName} · ${stepStatusLabel(step.status)}`,
+        badge: inactive ? (
+          <span className="written-archived-badge">{archivedReasonLabel(reason)}</span>
+        ) : undefined,
+      });
+      actions.set(id, () => insertReference(`「${group.groupName}」#${step.id}（${step.title}）`));
+    }
+
+    for (const m of filteredMembers) {
+      const id = `sec-m:${m.workspaceId}:${m.id}`;
+      items.push({
+        id,
+        group: membersSectionLabel,
+        label: m.name,
+        subtitle: m.groupName,
+        badge: m.inactive ? (
+          <span className="written-archived-badge">{archivedReasonLabel(m.reason)}</span>
+        ) : undefined,
+      });
+      actions.set(id, () => insertReference(`@${m.name}（${m.groupName}）`));
+    }
+
+    return { refMenuItems: items, refActionById: actions };
+  }, [filteredProjects, filteredTasks, filteredMembers, insertReference]);
+
+  const safeRefActiveIndex = refMenuItems.length > 0 ? Math.min(refActiveIndex, refMenuItems.length - 1) : 0;
+
+  const handleSelectRef = useCallback(
+    (item: CommandMenuItem) => {
+      refActionById.get(item.id)?.();
+    },
+    [refActionById],
+  );
+
+  const handleRefKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLElement>): boolean => {
+      if (!refOpen) return false;
+      if (
+        (event.key === "Enter" || event.key === "Tab") &&
+        (event.ctrlKey || event.metaKey || event.altKey || (event.key === "Enter" && event.shiftKey))
+      ) {
+        return false;
+      }
+      return handleCommandMenuKeyDown(event, {
+        open: refOpen,
+        items: refMenuItems,
+        activeIndex: safeRefActiveIndex,
+        onActiveIndexChange: setRefActiveIndex,
+        onSelect: handleSelectRef,
+        onClose: () => setRefOpen(false),
+      });
+    },
+    [refOpen, refMenuItems, safeRefActiveIndex, handleSelectRef],
+  );
 
   const handleSubmit = async () => {
     if (await slash.interceptSubmit()) return;
@@ -360,13 +444,14 @@ export function SecretaryComposer({
 
       <div className="written-composer-wrap">
         <div
+          ref={setComposerBoxEl}
           className={`written-composer-box${attachments.isDragging ? " is-dragging" : ""}`}
           {...attachments.dragProps}
         >
           {managedOverview.length > 0 && (
             <div className="written-composer-top">
               <span className="written-composer-at" aria-hidden="true">@</span>
-              <div className="written-mention-host written-mention-picker" ref={pickerRef}>
+              <div className="written-mention-host written-mention-picker">
                 <button
                   type="button"
                   className="written-mention-trigger"
@@ -383,105 +468,50 @@ export function SecretaryComposer({
                 >
                   <span className="written-mention-placeholder">输入 @ 或点此引用所管项目 / 任务 / 成员；输入 /status 速览进展</span>
                 </button>
-                {refOpen && (
-                  <div className="written-mention-popover" role="dialog" aria-label="引用所管项目、任务或成员">
-                    <input
-                      ref={searchRef}
-                      className="sp-input written-mention-search"
-                      type="search"
-                      value={refQuery}
-                      placeholder={t("written.sec.mention.searchPh", "搜索所管项目、任务或成员（含已归档）…")}
-                      aria-label={t("written.sec.mention.searchPh", "搜索所管项目、任务或成员（含已归档）…")}
-                      onChange={(e) => setRefQuery(e.target.value)}
-                    />
-                    <div className="written-mention-list">
-                      {filteredProjects.length > 0 && (
-                        <>
-                          <div className="written-mention-section">{t("written.sec.mention.activeSection", "所管项目")}</div>
-                          {filteredProjects.map(({ group: g, inactive, reason }) => (
-                            <button
-                              key={`sec-p:${g.workspaceId}`}
-                              type="button"
-                              className={`written-mention-option${inactive ? " is-archived" : ""}`}
-                              data-mention-archived={inactive ? "true" : "false"}
-                              onClick={() => insertReference(`「${g.groupName}」`)}
-                            >
-                              <span className="written-mention-ref-title">{g.groupName}</span>
-                              {inactive ? (
-                                <span className="written-archived-badge">{archivedReasonLabel(reason)}</span>
-                              ) : (
-                                <span className="written-mention-option-tag">{t("written.sec.mention.activeTag", "活跃")}</span>
-                              )}
-                            </button>
-                          ))}
-                        </>
-                      )}
-
-                      {filteredTasks.length > 0 && (
-                        <>
-                          <div className="written-mention-section">{t("written.sec.mention.tasksSection", "所管任务")}</div>
-                          {filteredTasks.map(({ group, step, inactive, reason }) => (
-                            <button
-                              key={`sec-t:${group.workspaceId}:${step.id}`}
-                              type="button"
-                              className={`written-mention-option${inactive ? " is-archived" : ""}`}
-                              data-mention-archived={inactive ? "true" : "false"}
-                              onClick={() => insertReference(`「${group.groupName}」#${step.id}（${step.title}）`)}
-                            >
-                              <span className="written-mention-ref-badge">#{step.id}</span>
-                              <span className="written-mention-ref-title">{step.title}</span>
-                              <span className="written-mention-option-meta">
-                                {group.groupName} · {stepStatusLabel(step.status)}
-                              </span>
-                              {inactive && (
-                                <span className="written-archived-badge">{archivedReasonLabel(reason)}</span>
-                              )}
-                            </button>
-                          ))}
-                        </>
-                      )}
-
-                      {filteredMembers.length > 0 && (
-                        <>
-                          <div className="written-mention-section">{t("written.sec.mention.membersSection", "所管成员")}</div>
-                          {filteredMembers.map((m) => (
-                            <button
-                              key={`sec-m:${m.workspaceId}:${m.id}`}
-                              type="button"
-                              className={`written-mention-option${m.inactive ? " is-archived" : ""}`}
-                              data-mention-archived={m.inactive ? "true" : "false"}
-                              onClick={() => insertReference(`@${m.name}（${m.groupName}）`)}
-                            >
-                              <span className="written-mention-ref-title">{m.name}</span>
-                              <span className="written-mention-option-meta">{m.groupName}</span>
-                              {m.inactive && (
-                                <span className="written-archived-badge">{archivedReasonLabel(m.reason)}</span>
-                              )}
-                            </button>
-                          ))}
-                        </>
-                      )}
-
-                      {!mentionData.hasResults && (
-                        <div className="written-mention-empty" role="status">
-                          {mentionData.showAllArchivedHint
-                            ? t("written.sec.mention.emptyAllArchived", "当前无活跃项目，输入关键词可搜索已归档项目")
-                            : t("written.sec.mention.emptyNoMatch", "无匹配项")}
-                        </div>
-                      )}
+                <CommandMenuPopover
+                  open={refOpen && Boolean(composerBoxEl)}
+                  anchorEl={composerBoxEl}
+                  items={refMenuItems}
+                  activeIndex={safeRefActiveIndex}
+                  onActiveIndexChange={setRefActiveIndex}
+                  onSelect={handleSelectRef}
+                  onClose={() => setRefOpen(false)}
+                  ariaLabel="引用所管项目、任务或成员"
+                  maxWidth={560}
+                  emptyText={
+                    mentionData.showAllArchivedHint
+                      ? t("written.sec.mention.emptyAllArchived", "当前无活跃项目，输入关键词可搜索已归档项目")
+                      : t("written.sec.mention.emptyNoMatch", "无匹配项")
+                  }
+                  header={
+                    <div onMouseDown={(e) => e.stopPropagation()}>
+                      <input
+                        ref={searchRef}
+                        className="sp-input written-mention-search"
+                        type="search"
+                        value={refQuery}
+                        placeholder={t("written.sec.mention.searchPh", "搜索所管项目、任务或成员（含已归档）…")}
+                        aria-label={t("written.sec.mention.searchPh", "搜索所管项目、任务或成员（含已归档）…")}
+                        onChange={(e) => setRefQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          handleRefKeyDown(e);
+                        }}
+                      />
                     </div>
-                  </div>
-                )}
+                  }
+                />
               </div>
             </div>
           )}
 
           {slash.hasMenu && (
             <SlashCommandMenu
+              anchorEl={composerBoxEl}
               sections={slash.sections}
               activeIndex={slash.activeIndex}
               onHover={slash.setActiveIndex}
               onSelect={slash.applyMenuItem}
+              onClose={slash.dismissMenu}
             />
           )}
 
@@ -547,7 +577,8 @@ export function SecretaryComposer({
             }}
             onPaste={attachments.handlePaste}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (handleRefKeyDown(e)) return;
               if (slash.handleKeyDown(e)) return;
               if (isSendShortcutTriggered(e, sendShortcut)) {
                 e.preventDefault();

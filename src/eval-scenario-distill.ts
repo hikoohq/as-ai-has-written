@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EVALUATION_CAPABILITY, failedPrecondition, isVortexError, type HarnessTurnResult, type PluginHostBridge } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, readGlobalHistorianConfigWithDiagnostic } from '@hikoo-core/ai-scroll-spec';
-import { z } from '@hikoo-core/ai-tide-core';
+import { parseWithSchema, z } from '@hikoo-core/ai-tide-core';
 
 export const distillQuoteItemSchema = z.strictObject({
   author: z.string().trim().max(120).optional(),
@@ -224,7 +224,7 @@ export class EvalScenarioDistiller {
   }
 
   async distill(rawInput: z.input<typeof evalScenarioDistillInputSchema>) {
-    const input = evalScenarioDistillInputSchema.parse(rawInput);
+    const input = parseWithSchema(evalScenarioDistillInputSchema, rawInput, 'evalScenario.distill');
     const fallbackDraft = buildRuleBasedDraft(input);
     if (!input.useAi) {
       return {
@@ -282,7 +282,7 @@ export class EvalScenarioDistiller {
       });
 
       if (!reply.accepted || !reply.complete || !reply.text?.trim()) {
-        throw new Error(reply.error || '模型未返回完整草稿');
+        throw failedPrecondition('模型未返回完整草稿。');
       }
       const parsed = aiDraftSchema.parse(parseJsonBlock(reply.text));
       const materialText = parsed.materialText?.trim() ?? '';
@@ -296,8 +296,8 @@ export class EvalScenarioDistiller {
         materialText,
         rubric: parsed.rubric,
       };
-    } catch (err) {
-      aiNote = `AI 自动提炼未完成（${err instanceof Error ? err.message : String(err)}），已自动回退为规则预填草稿，可直接在下方编辑保存。`;
+    } catch {
+      aiNote = 'AI 自动提炼未完成，已按规则预填草稿，可直接编辑保存。';
     } finally {
       if (sessionId) {
         await this.host.callCapability('harness.runtime', 'harness.closeSession', { sessionId }).catch(() => undefined);
@@ -308,7 +308,7 @@ export class EvalScenarioDistiller {
   }
 
   async redact(rawInput: z.input<typeof evalScenarioRedactInputSchema>) {
-    const input = evalScenarioRedactInputSchema.parse(rawInput);
+    const input = parseWithSchema(evalScenarioRedactInputSchema, rawInput, 'evalScenario.redact');
     return this.host.callCapability<{ text?: string; texts?: string[]; findings: PrivacyFindingView[] }>(
       EVALUATION_CAPABILITY,
       'evaluation.scenarios.redactPrivacy',
@@ -317,7 +317,7 @@ export class EvalScenarioDistiller {
   }
 
   async save(rawInput: z.input<typeof evalScenarioSaveInputSchema>) {
-    const input = evalScenarioSaveInputSchema.parse(rawInput);
+    const input = parseWithSchema(evalScenarioSaveInputSchema, rawInput, 'evalScenario.save');
     await this.scanPrivacyTexts([input.name, input.prompt, ...input.followUpTurns, ...input.materials.map(m => m.text), input.rubric]);
     return this.host.callCapability<{ slug: string; id: string; name: string; version: string }>(
       EVALUATION_CAPABILITY,

@@ -271,7 +271,7 @@
 .written-right-preview-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1090;
+  z-index: var(--sp-z-dock);
   background: color-mix(in srgb, var(--sp-ink) 26%, transparent);
   animation: written-right-preview-fade-in var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out) both;
 }
@@ -304,7 +304,7 @@
 .written-right-preview-pane.is-compact {
   position: fixed;
   inset: 0 0 0 auto;
-  z-index: 1100;
+  z-index: var(--sp-z-drawer);
   flex: none;
   width: min(480px, 92vw);
   max-width: 100vw;

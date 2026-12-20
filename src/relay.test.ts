@@ -639,7 +639,9 @@ test('native commands persist overrides only after the command succeeds', async 
   f.intercept(method => {
     if (method === 'harness.command') return { accepted: false, complete: false, error: 'Fixture command refused.' };
   });
-  await assert.rejects(sendCommand('/compact'), /Fixture command refused/);
+  await assert.rejects(sendCommand('/compact'), {
+    code: 'FAILED_PRECONDITION', details: { code: 'COMMAND_EXECUTION_FAILED', userFacing: true },
+  });
   assert.equal((await f.get()).meta.identityOverrides, undefined);
   assert.equal((await f.turn('Continue using the preset model')).model, presetModel);
 
@@ -1141,6 +1143,7 @@ test('legacy ledgers retain worktrees until ownership and removal can be verifie
     assert.equal(error.code, 'FAILED_PRECONDITION');
     assert.deepEqual(error.details, { code: 'RELAY_WORKTREE_CLEANUP_FAILED', paths: residualPaths });
     assert.ok(residualPaths.every(path => error.message.includes('\n' + path)) && error.message.includes('友AI之馆'));
+    assert.doesNotMatch(error.message, /Fixture worktree still on disk/);
     return true;
   });
   assert.deepEqual(f.called('worktrees.remove').map(row => row.memberId), ['subagent-good', 'subagent-retry']);

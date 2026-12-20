@@ -22,7 +22,7 @@ export interface DirectFailurePresentation {
   readonly guidance?: string;
 }
 
-const WRITTEN_ERROR_OVERRIDES: VortexErrorOverrides = {
+export const WRITTEN_ERROR_OVERRIDES: VortexErrorOverrides = {
   MEMBER_DISABLED: "该成员已停用，请先重新启用后再操作。",
   MEMBER_NOT_FOUND: "未找到对应成员，可能已被移除，请刷新后重试。",
   LEAD_FULL_CONTROL_DISABLED: "本项目组未开启「允许负责人管理整组配置」，请在「项目组」设置中调整。",

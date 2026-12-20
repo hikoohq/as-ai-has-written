@@ -1,10 +1,7 @@
-import { useCallback, useEffect, useRef } from "react";
-import { createPortal } from "react-dom";
+import { useCallback } from "react";
 import {
   Button,
-  DialogNestingContext,
-  useDialogStackEntry,
-  useSurfaceScopeActive,
+  LightDialog,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { Icon, type Group } from "./types.js";
@@ -35,28 +32,6 @@ export function OrgChartModal(props: OrgChartModalProps) {
     open, workspaceId, group, chart, stale = false, warning, statuses, memberAvatars,
     onClose, onStartMember, onStopMember, onOpenMemberContext, onOpenGroupConfig,
   } = props;
-  const scopeActive = useSurfaceScopeActive();
-  const layerRef = useRef<HTMLDivElement | null>(null);
-  const modalRef = useRef<HTMLDivElement | null>(null);
-  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-
-  const pickInitialFocus = useCallback(() => closeBtnRef.current ?? modalRef.current, []);
-  const stack = useDialogStackEntry({
-    open,
-    mounted: open,
-    active: scopeActive,
-    layerRef,
-    dialogRef: modalRef,
-    onRequestClose: onClose,
-    focusTarget: pickInitialFocus,
-  });
-
-  useEffect(() => {
-    const el = layerRef.current as (HTMLDivElement & { inert?: boolean }) | null;
-    if (el && "inert" in el) {
-      el.inert = !scopeActive || !stack.isTop;
-    }
-  }, [open, scopeActive, stack.isTop]);
 
   const handleOpenContext = useCallback((id: string) => {
     if (!onOpenMemberContext) return;
@@ -64,44 +39,27 @@ export function OrgChartModal(props: OrgChartModalProps) {
     onOpenMemberContext(id);
   }, [onClose, onOpenMemberContext]);
 
-  if (!open) return null;
-
-  return createPortal(
-    <DialogNestingContext.Provider value={stack.token}>
-      <div
-        ref={layerRef}
-        className="woc-modal-backdrop"
-        data-org-chart-modal=""
-        data-dialog-stack-layer="true"
-        data-scope-active={scopeActive ? "true" : "false"}
-        data-stack-depth={stack.depth}
-        data-stack-top={scopeActive && stack.isTop ? "true" : "false"}
-        hidden={!scopeActive || undefined}
-        aria-hidden={!scopeActive || !stack.isTop || undefined}
-        style={{ zIndex: stack.zIndex }}
-        onMouseDown={(e) => {
-          if (e.target === e.currentTarget && scopeActive && stack.isTop) onClose();
-        }}
-      >
-        <div
-          ref={modalRef}
-          tabIndex={-1}
-          className="woc-modal"
-          role="dialog"
-          aria-modal={scopeActive && stack.isTop ? "true" : undefined}
-          aria-label={t("written.org.modalAria", "{name} 组织架构图", { name: group.name })}
-        >
-          <header className="woc-modal-head">
+  return (
+    <LightDialog
+      open={open}
+      onClose={onClose}
+      size="lg"
+      closeOnBackdrop
+      title={group.name}
+      eyebrow={orgSourceLabel(chart.source)}
+      className="woc-modal-dialog"
+    >
+      <div className="woc-modal" data-org-chart-modal="">
+        {(chart.summary || stale || onOpenGroupConfig) && (
+          <div className="woc-modal-head">
             <div className="woc-modal-title-group">
-              <h2 className="woc-modal-title" title={group.name}>{group.name}</h2>
-              <span className="woc-source-pill">{orgSourceLabel(chart.source)}</span>
               {chart.summary && (
                 <span className="woc-modal-summary" title={chart.summary}>{chart.summary}</span>
               )}
               {stale && <span className="woc-stale-pill">{t("written.org.stale", "成员已变动")}</span>}
             </div>
-            <div className="woc-modal-controls">
-              {onOpenGroupConfig && (
+            {onOpenGroupConfig && (
+              <div className="woc-modal-controls">
                 <Button
                   size="small"
                   variant="quiet"
@@ -109,33 +67,23 @@ export function OrgChartModal(props: OrgChartModalProps) {
                 >
                   <Icon name="settings" /><span>{t("written.org.editChart", "编辑架构")}</span>
                 </Button>
-              )}
-              <button
-                ref={closeBtnRef}
-                type="button"
-                className="woc-icon-btn woc-modal-close"
-                aria-label={t("written.org.closeModal", "关闭组织架构图")}
-                onClick={onClose}
-              >
-                <Icon name="close" />
-              </button>
-            </div>
-          </header>
+              </div>
+            )}
+          </div>
+        )}
 
-          <OrgChartCanvas
-            mode="modal"
-            group={group}
-            chart={chart}
-            statuses={statuses}
-            memberAvatars={memberAvatars}
-            warning={warning}
-            onStartMember={onStartMember}
-            onStopMember={onStopMember}
-            onOpenMemberContext={onOpenMemberContext ? handleOpenContext : undefined}
-          />
-        </div>
+        <OrgChartCanvas
+          mode="modal"
+          group={group}
+          chart={chart}
+          statuses={statuses}
+          memberAvatars={memberAvatars}
+          warning={warning}
+          onStartMember={onStartMember}
+          onStopMember={onStopMember}
+          onOpenMemberContext={onOpenMemberContext ? handleOpenContext : undefined}
+        />
       </div>
-    </DialogNestingContext.Provider>,
-    document.body,
+    </LightDialog>
   );
 }

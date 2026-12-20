@@ -20,6 +20,7 @@ import {
   useViewportTier,
   type ListDetailMode,
   type PageSaveBarDirtySection,
+  type PageSaveValidationIssue,
   type PaperSegmentedOption,
   type SelectOptionItem,
   type StatusTone,
@@ -245,10 +246,27 @@ export function HistorianJobsTab({
     snapshotMatchesSelection &&
       !loadingSnapshot &&
       snapshot?.state === "ready" &&
-      snapshot.draft &&
-      selectedTarget &&
-      relativePath.trim(),
+      snapshot.draft,
   );
+  const draftValidationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    if (!canSaveDraft) return [];
+    const issues: PageSaveValidationIssue[] = [];
+    if (!selectedTarget) {
+      issues.push({
+        fieldId: `${fieldId}-target`,
+        label: t("written.historian.drawerTier", "预期落盘层级"),
+        message: t("written.historian.targetSelectPh", "请选择落盘层级…"),
+      });
+    }
+    if (!relativePath.trim()) {
+      issues.push({
+        fieldId: `${fieldId}-path`,
+        label: "Markdown (.md)",
+        message: t("written.historian.errPathRequired", "请填写落盘相对路径与 .md 文件名。"),
+      });
+    }
+    return issues;
+  }, [canSaveDraft, selectedTarget, relativePath, fieldId, locale]);
   const targetMetaDirty =
     draftState.draft.targetKey !== draftState.baseline.targetKey ||
     draftState.draft.relativePath !== draftState.baseline.relativePath ||
@@ -520,7 +538,7 @@ export function HistorianJobsTab({
                 />
               )}
               <div className="written-historian-field-grid">
-                <Field label={t("written.historian.drawerTier", "预期落盘层级")}>
+                <Field fieldId={`${fieldId}-target`} label={t("written.historian.drawerTier", "预期落盘层级")}>
                   <Select
                     ariaLabel={t("written.historian.drawerTier", "预期落盘层级")}
                     options={targetSelectOptions}
@@ -587,6 +605,7 @@ export function HistorianJobsTab({
           saving={savingDraft}
           canSave={canSaveDraft}
           dirtySections={dirtySections}
+          validationIssues={draftValidationIssues}
           statusText={t("written.historian.draftPendingStatus", "草稿尚未入库，确认后点击「保存入库」写入知识库")}
           errorText={saveError || undefined}
           saveLabel={t("written.historian.saveDraft", "保存入库")}

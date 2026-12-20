@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
-import { mkdtemp, realpath, rm, truncate, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -8,19 +9,22 @@ import { LOCAL_FILE_BINARY_SAMPLE_BYTES, LOCAL_FILE_IMAGE_LIMIT, LOCAL_FILE_READ
 const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
 async function tempDirectory(t: TestContext) {
-  const dir = await mkdtemp(join(tmpdir(), 'written-preview-'));
+  const dir = await mkdtemp(join(realpathSync(tmpdir()), 'written-preview-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
 
-test('reads UTF-8 Markdown and text and reports the canonical path', async t => {
+test('reads UTF-8 Markdown and text through a directory symlink and reports the canonical path', async t => {
   const dir = await tempDirectory(t);
+  const target = join(dir, 'files'), alias = join(dir, 'alias');
+  await mkdir(target);
+  await symlink(target, alias, 'junction');
   const content = '# 示例\n路径含 # 字符';
   for (const [name, isMarkdown] of [['示例#.MDX', true], ['notes.txt', false]] as const) {
-    const path = join(dir, name);
+    const path = join(target, name);
     await writeFile(path, content);
-    assert.deepEqual(await readLocalFile(`${dir}${sep}.${sep}${name}`), {
-      path: await realpath(path), name, content, isMarkdown,
+    assert.deepEqual(await readLocalFile(`${alias}${sep}.${sep}${name}`), {
+      path: realpathSync(path), name, content, isMarkdown,
       size: Buffer.byteLength(content), truncated: false, binary: false,
     });
   }

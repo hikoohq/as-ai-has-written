@@ -14,11 +14,13 @@ import {
   Select,
   usePageDraftState,
   usePaperToast,
+  usePersistedSubView,
   useUiBridge,
   useUiLocale,
   validateHikooIdInput,
   type ConfigSubTabItem,
   type PageSaveBarDirtySection,
+  type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
   readRecentWorkspaceIds,
@@ -111,6 +113,7 @@ function pickDefaultAvailableWorkspace(list: readonly WorkspaceItem[]): string {
 }
 
 type GroupSubTab = "basic" | "members" | "collab" | "org";
+const GROUP_SUB_TABS: readonly GroupSubTab[] = ["basic", "members", "collab", "org"];
 
 interface GroupBasicSlice {
   groupName: string;
@@ -518,7 +521,11 @@ export function GroupEditorForm({
   const createWsBaselineRef = useRef<{ workspaceChoice: string }>({ workspaceChoice: initWsChoice });
   const consumedPrefillSeqRef = useRef(0);
 
-  const [subTab, setSubTab] = useState<GroupSubTab>("basic");
+  const [subTab, setSubTab] = usePersistedSubView<GroupSubTab>(
+    "hikoo.subview.written-groups.tab",
+    GROUP_SUB_TABS,
+    "basic",
+  );
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [saving, setSavingState] = useState(false);
@@ -617,7 +624,6 @@ export function GroupEditorForm({
 
   useEffect(() => {
     genRef.current += 1;
-    setSubTab("basic");
     setAdvancedOpen(false);
     setAvatarBusy(false);
     setSaving(false);
@@ -625,7 +631,43 @@ export function GroupEditorForm({
     setBasicSubmitAttempted(false);
     setCollabSubmitAttempted(false);
     setMemberModalRequest(null);
-    if (isCreate) {
+    const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    const issues: PageSaveValidationIssue[] = [];
+    if (!pageDraft.draft.basic.groupName.trim()) {
+      issues.push({
+        fieldId: "grp-name",
+        label: t("written.groups.field.name", "项目组名称"),
+        message: t("written.groups.err.nameRequired", "请填写项目组名称。"),
+        tabId: isCreate ? undefined : "basic",
+      });
+    }
+    const parsedMembers = parseMembersSlice(pageDraft.draft.members);
+    if (!Array.isArray(parsedMembers)) {
+      issues.push({
+        fieldId: parsedMembers.focusId ?? "grp-members-card",
+        label: t("written.groups.tab.members", "成员配置"),
+        message: parsedMembers.error,
+        tabId: isCreate ? undefined : "members",
+      });
+    }
+    const validIds = new Set(
+      Array.isArray(parsedMembers)
+        ? parsedMembers.map((m) => m.id)
+        : pageDraft.draft.members.map((m) => m.id.trim()).filter(Boolean),
+    );
+    const parsedCollab = parseCollabSlice(pageDraft.draft.collab, validIds);
+    if ("error" in parsedCollab) {
+      issues.push({
+        fieldId: parsedCollab.fieldId ?? "grp-collab-card",
+        label: t("written.groups.tab.collab", "工具与规矩"),
+        message: parsedCollab.error,
+        tabId: isCreate ? "advanced" : "collab",
+      });
+    }
+    return issues;
+  }, [pageDraft.draft.basic.groupName, pageDraft.draft.members, pageDraft.draft.collab, isCreate, parseMembersSlice, parseCollabSlice, locale]);
+
+  if (isCreate) {
       const nextWs = initialSeed ? "" : pickDefaultAvailableWorkspace(availableWorkspaces);
       setWorkspaceChoice(nextWs);
       setLocalCreatedWorkspaces([]);
@@ -2275,6 +2317,42 @@ export function GroupEditorForm({
   );
 
   // Create mode: single contiguous form with unified bottom PageSaveBar
+  const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    const issues: PageSaveValidationIssue[] = [];
+    if (!pageDraft.draft.basic.groupName.trim()) {
+      issues.push({
+        fieldId: "grp-name",
+        label: t("written.groups.field.name", "项目组名称"),
+        message: t("written.groups.err.nameRequired", "请填写项目组名称。"),
+        tabId: isCreate ? undefined : "basic",
+      });
+    }
+    const parsedMembers = parseMembersSlice(pageDraft.draft.members);
+    if (!Array.isArray(parsedMembers)) {
+      issues.push({
+        fieldId: parsedMembers.focusId ?? "grp-members-card",
+        label: t("written.groups.tab.members", "成员配置"),
+        message: parsedMembers.error,
+        tabId: isCreate ? undefined : "members",
+      });
+    }
+    const validIds = new Set(
+      Array.isArray(parsedMembers)
+        ? parsedMembers.map((m) => m.id)
+        : pageDraft.draft.members.map((m) => m.id.trim()).filter(Boolean),
+    );
+    const parsedCollab = parseCollabSlice(pageDraft.draft.collab, validIds);
+    if ("error" in parsedCollab) {
+      issues.push({
+        fieldId: parsedCollab.fieldId ?? "grp-collab-card",
+        label: t("written.groups.tab.collab", "工具与规矩"),
+        message: parsedCollab.error,
+        tabId: isCreate ? "advanced" : "collab",
+      });
+    }
+    return issues;
+  }, [pageDraft.draft.basic.groupName, pageDraft.draft.members, pageDraft.draft.collab, isCreate, parseMembersSlice, parseCollabSlice, locale]);
+
   if (isCreate) {
     const createBody = (
       <div className="sp-form written-editor-form">
@@ -2305,7 +2383,7 @@ export function GroupEditorForm({
         )}
 
         {basicSection}
-        {membersSection}
+        <div data-field-id="grp-members-card">{membersSection}</div>
         <AdvancedConfigDisclosure
           open={advancedOpen}
           onToggle={setAdvancedOpen}
@@ -2321,7 +2399,7 @@ export function GroupEditorForm({
           >
             {basicAdvancedFields}
           </ConfigSectionCard>
-          {collabSection}
+          <div data-field-id="grp-collab-card">{collabSection}</div>
         </AdvancedConfigDisclosure>
       </div>
     );
@@ -2332,6 +2410,10 @@ export function GroupEditorForm({
         dirty={anyDirty}
         saving={saving}
         canSave={!avatarBusy}
+        validationIssues={validationIssues}
+        onSwitchTab={(tabId) => {
+          if (tabId === "advanced") setAdvancedOpen(true);
+        }}
         statusText={t("written.groups.footCreate", "创建后立即落盘 .hikoo/group.json 并解锁右侧组织架构图配置。")}
         errorText={saveError || undefined}
         saveLabel={t("written.groups.createSubmit", "创建项目组")}
@@ -2361,10 +2443,27 @@ export function GroupEditorForm({
 
   // Edit mode: 4 ConfigSubTabs with keepMounted panels & unified bottom PageSaveBar
   const effectiveSubTab: GroupSubTab = subTab === "org" && !showOrgChartTab ? "basic" : subTab;
+  const activeEditIssues = anyDirty ? validationIssues : [];
+  const countTabIssues = (tab: GroupSubTab) => activeEditIssues.filter((issue) => issue.tabId === tab).length;
   const subTabItems: ConfigSubTabItem<GroupSubTab>[] = [
-    { id: "basic", label: t("written.groups.tab.basic", "基础与归属"), dirty: basicDirty },
-    { id: "members", label: t("written.groups.tab.members", "成员配置"), dirty: membersDirty },
-    { id: "collab", label: t("written.groups.tab.collab", "工具与规矩"), dirty: collabDirty },
+    {
+      id: "basic",
+      label: t("written.groups.tab.basic", "基础与归属"),
+      dirty: basicDirty,
+      ...(countTabIssues("basic") > 0 ? { badge: countTabIssues("basic"), badgeTone: "error" as const } : {}),
+    },
+    {
+      id: "members",
+      label: t("written.groups.tab.members", "成员配置"),
+      dirty: membersDirty,
+      ...(countTabIssues("members") > 0 ? { badge: countTabIssues("members"), badgeTone: "error" as const } : {}),
+    },
+    {
+      id: "collab",
+      label: t("written.groups.tab.collab", "工具与规矩"),
+      dirty: collabDirty,
+      ...(countTabIssues("collab") > 0 ? { badge: countTabIssues("collab"), badgeTone: "error" as const } : {}),
+    },
     {
       id: "org",
       label: t("written.groups.tab.org", "组织架构图"),
@@ -2410,10 +2509,10 @@ export function GroupEditorForm({
         {basicSection}
       </ConfigSubTabPanel>
       <ConfigSubTabPanel id="members" activeValue={effectiveSubTab} idPrefix="grp" keepMounted>
-        {membersSection}
+        <div data-field-id="grp-members-card">{membersSection}</div>
       </ConfigSubTabPanel>
       <ConfigSubTabPanel id="collab" activeValue={effectiveSubTab} idPrefix="grp" keepMounted>
-        {collabSection}
+        <div data-field-id="grp-collab-card">{collabSection}</div>
       </ConfigSubTabPanel>
       {showOrgChartTab && editing && liveGroupForOrgChart && (
         <ConfigSubTabPanel id="org" activeValue={effectiveSubTab} idPrefix="grp" keepMounted>
@@ -2437,6 +2536,8 @@ export function GroupEditorForm({
       saving={saving}
       canSave={!avatarBusy && !orgChartCtrl.generating}
       dirtySections={dirtySections}
+      validationIssues={activeEditIssues.length > 0 ? activeEditIssues : undefined}
+      onSwitchTab={(tabId) => setSubTab(tabId as GroupSubTab)}
       errorText={saveError || undefined}
       changeToken={`${pageDraft.changeToken}:${orgChartCtrl.changeToken}`}
       onSave={() => handleSaveEdit()}

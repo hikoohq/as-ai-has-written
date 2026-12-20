@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Button, formatVortexError, usePaperToast, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, formatVortexError, handleCommandMenuKeyDown, usePaperToast, useUiLocale, useUiPreferences, type CommandMenuItem } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
   getSendingVersion,
@@ -161,6 +161,7 @@ export function Composer({
   const mountedRef = useRef(true);
   const mentionOpenedByKeyRef = useRef(false);
   const mentionActionsRef = useRef<MentionPickerActions | null>(null);
+  const [composerBoxEl, setComposerBoxEl] = useState<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const latestTextRef = useRef(text);
   latestTextRef.current = text;
@@ -281,6 +282,10 @@ export function Composer({
   const slashMenuItems = useMemo(
     () => (!steerTarget && !slashDismissed ? matchSlashMenu(text, GROUP_SLASH_COMMANDS) : []),
     [steerTarget, slashDismissed, text],
+  );
+  const slashCommandItems = useMemo<CommandMenuItem[]>(
+    () => slashMenuItems.map((spec) => ({ id: spec.name, label: spec.usage })),
+    [slashMenuItems],
   );
   const safeSlashIndex = slashMenuItems.length > 0 ? Math.min(slashIndex, slashMenuItems.length - 1) : 0;
 
@@ -570,6 +575,7 @@ export function Composer({
   return (
     <div className="written-composer-wrap">
       <div
+        ref={setComposerBoxEl}
         className={`written-composer-box${!steerTarget && attachments.isDragging ? " is-dragging" : ""}`}
         {...(!steerTarget ? attachments.dragProps : {})}
       >
@@ -584,6 +590,7 @@ export function Composer({
         ) : showMentionBar ? (
           <MentionPicker
             open={mentionOpen}
+            anchorEl={composerBoxEl}
             commandMode={isSlashDraft}
             inlineMode={Boolean(mentionOpen && inlineTrigger)}
             inlineQuery={mentionOpen && inlineTrigger ? inlineTrigger.query : undefined}
@@ -641,10 +648,12 @@ export function Composer({
 
         {slashMenuItems.length > 0 && (
           <SlashCommandMenu
+            anchorEl={composerBoxEl}
             items={slashMenuItems}
             activeIndex={safeSlashIndex}
             onHover={setSlashIndex}
             onSelect={applySlashCommand}
+            onClose={() => setSlashDismissed(true)}
           />
         )}
 
@@ -705,32 +714,25 @@ export function Composer({
           onPaste={!steerTarget ? attachments.handlePaste : undefined}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (mentionOpen && inlineTrigger) {
-              if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); mentionActionsRef.current?.move(e.key === "ArrowDown" ? 1 : -1); return; }
-              if (((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") && !e.ctrlKey && !e.metaKey && !e.altKey && mentionActionsRef.current?.selectActive()) { e.preventDefault(); return; }
-              if (e.key === "Escape") { e.preventDefault(); handleToggleMentionOpen(false); return; }
+            if (mentionOpen && inlineTrigger && mentionActionsRef.current?.handleKeyDown(e)) {
+              return;
             }
-            if (slashMenuItems.length > 0) {
-              if (e.key === "ArrowDown") {
-                e.preventDefault();
-                setSlashIndex((i) => (i + 1) % slashMenuItems.length);
-                return;
-              }
-              if (e.key === "ArrowUp") {
-                e.preventDefault();
-                setSlashIndex((i) => (i - 1 + slashMenuItems.length) % slashMenuItems.length);
-                return;
-              }
-              if (((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") && !e.ctrlKey && !e.metaKey && !e.altKey) {
-                e.preventDefault();
-                applySlashCommand(slashMenuItems[safeSlashIndex]);
-                return;
-              }
-              if (e.key === "Escape") {
-                e.preventDefault();
-                setSlashDismissed(true);
-                return;
-              }
+            if (
+              slashMenuItems.length > 0 &&
+              !((e.key === "Enter" || e.key === "Tab") && (e.ctrlKey || e.metaKey || e.altKey || (e.key === "Enter" && e.shiftKey))) &&
+              handleCommandMenuKeyDown(e, {
+                open: true,
+                items: slashCommandItems,
+                activeIndex: safeSlashIndex,
+                onActiveIndexChange: setSlashIndex,
+                onSelect: (picked) => {
+                  const spec = slashMenuItems.find((item) => item.name === picked.id);
+                  if (spec) applySlashCommand(spec);
+                },
+                onClose: () => setSlashDismissed(true),
+              })
+            ) {
+              return;
             }
             if (isSendShortcutTriggered(e, sendShortcut)) {
               e.preventDefault();

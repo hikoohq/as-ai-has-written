@@ -26,6 +26,7 @@ import {
   useUiLocale,
   type ActionMenuItem,
   type PageSaveBarDirtySection,
+  type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
@@ -607,15 +608,6 @@ export function SecretaryDetailEditor({
 
   useEffect(() => () => onDirtyChange?.(false, []), [onDirtyChange]);
 
-  const subTabItems = useMemo(
-    () => [
-      { id: "basic" as const, label: t("written.sec.subtabBasic", "基础与权限"), dirty: basicDirty || permissionsDirty || tagsDirty },
-      { id: "persona" as const, label: t("written.sec.subtabPersona", "人格与记忆"), dirty: soulDirty || memoryDirty },
-      { id: "bindings" as const, label: t("written.sec.subtabBindings", "关联与高级"), dirty: groupsDirty },
-    ],
-    [locale, basicDirty, permissionsDirty, tagsDirty, soulDirty, memoryDirty, groupsDirty],
-  );
-
   const matchedIdentity = useMemo(
     () => (d.identity ? identities.find((item) => item.id === d.identity) ?? null : null),
     [identities, d.identity],
@@ -651,6 +643,155 @@ export function SecretaryDetailEditor({
 
   const effectiveFallbackOrigin =
     state?.config && d.identity === persistedIdentityKey ? state.config.fallbackOrigin : undefined;
+
+  const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    if (!anyDirty) return [];
+    const submitted = pageDraft.draft;
+    const base = pageDraft.baseline;
+    const issues: PageSaveValidationIssue[] = [];
+    const trimmedName = submitted.name.trim() || matchedIdentity?.name.trim() || "";
+    if (submitted.name !== base.name && !trimmedName) {
+      issues.push({
+        fieldId: "sec-edit-name",
+        label: t("written.sec.field.name", "秘书名称"),
+        message: t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。"),
+        tabId: "basic",
+      });
+    }
+    const identityChanged = submitted.identity !== base.identity;
+    const enabledChanged = submitted.enabled !== base.enabled;
+    const decoded = decodeSecretaryIdentityKey(submitted.identity);
+    const saveSetup = inspectSecretarySetup(
+      {
+        identity: decoded.identity,
+        harness: decoded.harness,
+        fallbackIdentities: submitted.fallbackIdentities,
+        pendingSetup:
+          submitted.identity === persistedIdentityKey &&
+          fallbackChainKey(submitted.fallbackIdentities) === fallbackChainKey(base.fallbackIdentities)
+            ? state?.pendingSetup
+            : undefined,
+      },
+      identities,
+      adapterCapabilities,
+    );
+    if ((enabledChanged || identityChanged) && submitted.enabled && saveSetup.pending && !saveSetup.hasUsableFallback) {
+      const msg =
+        saveSetup.reason === "unbound"
+          ? t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。")
+          : saveSetup.reason === "missing-harness"
+            ? t(
+                "written.sec.err.identityHarnessMissing",
+                "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「命途」重新绑定引擎或改选已就绪身份后再启用秘书。",
+              )
+            : t(
+                "written.sec.err.identityPendingSetup",
+                "当前所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」配齐引擎或改选已就绪身份后再启用秘书。",
+              );
+      issues.push({
+        fieldId: `sec-detail-${secretaryId}-identity`,
+        label: t("written.sec.field.identityShort", "绑定身份"),
+        message: msg,
+        tabId: "basic",
+      });
+    }
+    if (
+      submitted.rotationEnabled &&
+      rotationKey(submitted.rotationEnabled, submitted.rotationMbInput) !==
+        rotationKey(base.rotationEnabled, base.rotationMbInput)
+    ) {
+      const rawMb = submitted.rotationMbInput.trim();
+      const parsedMb = Number.parseInt(rawMb, 10);
+      if (!/^\d+$/.test(rawMb) || !Number.isSafeInteger(parsedMb) || parsedMb < 1 || parsedMb > 1024) {
+        issues.push({
+          fieldId: "sec-edit-rotate-mb",
+          label: t("written.sec.field.sessionRotate", "单次会话记录上限"),
+          message: t("written.sec.err.sessionRotateMb", "单次会话记录上限需为 1～1024 的整数（如需关闭请取消勾选开关）。"),
+          tabId: "basic",
+        });
+      }
+    }
+    if (
+      fallbackPolicyKey(submitted.fallbackMaxWaitHours, submitted.fallbackMode) !==
+      fallbackPolicyKey(base.fallbackMaxWaitHours, base.fallbackMode)
+    ) {
+      const parsedFallback = parseGroupFallbackInput(submitted.fallbackMaxWaitHours, submitted.fallbackMode);
+      if (!parsedFallback.ok) {
+        issues.push({
+          fieldId: `sec-detail-${secretaryId}-fallback-hours`,
+          label: t("written.fallback.field.maxWaitLabel", "最大等待恢复时长"),
+          message: t(
+            "written.fallback.err.maxWaitHours",
+            "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
+          ),
+          tabId: "basic",
+        });
+      }
+    }
+    const fallbackIdsChanged =
+      fallbackChainKey(submitted.fallbackIdentities) !== fallbackChainKey(base.fallbackIdentities);
+    if (fallbackIdsChanged || identityChanged) {
+      const primaryId = resolvePrimaryIdentityId({
+        identityRef: submitted.identity,
+        fallbackOrigin: effectiveFallbackOrigin,
+      });
+      const fbCheck = validateMemberFallbackIdentities(
+        submitted.fallbackIdentities,
+        primaryId,
+        knownNamedIdentityIds,
+        dispatchOnlyNamedIds,
+      );
+      if (!fbCheck.ok) {
+        const msg =
+          fbCheck.code === "FALLBACK_SELF_IDENTITY"
+            ? t("written.fallback.err.secSelfIdentity", "秘书的备选身份链不能包含自身主身份。")
+            : fbCheck.code === "FALLBACK_DISPATCH_ONLY"
+              ? t("written.fallback.err.secDispatchOnly", "备选身份「{id}」仅支持群聊派发，不可用于秘书，请移除后重试。", {
+                  id: fbCheck.identityId ?? "",
+                })
+              : fbCheck.code === "FALLBACK_INVALID_ID"
+                ? t("written.fallback.err.secInvalidId", "备选身份 ID「{id}」格式无效，请移除后重试。", {
+                    id: fbCheck.identityId ?? "",
+                  })
+                : t("written.fallback.err.secLimitExceeded", "秘书的备选身份最多可配置 8 项。");
+        issues.push({
+          fieldId: `sec-detail-${secretaryId}-fallback-chain`,
+          label: t("written.fallback.chain.label", "备选身份链"),
+          message: msg,
+          tabId: "basic",
+        });
+      }
+    }
+    return issues;
+  }, [
+    anyDirty,
+    pageDraft.draft,
+    pageDraft.baseline,
+    matchedIdentity,
+    persistedIdentityKey,
+    state?.pendingSetup,
+    identities,
+    adapterCapabilities,
+    secretaryId,
+    effectiveFallbackOrigin,
+    knownNamedIdentityIds,
+    dispatchOnlyNamedIds,
+    locale,
+  ]);
+
+  const subTabItems = useMemo(() => {
+    const basicIssueCount = validationIssues.filter((i) => i.tabId === "basic").length;
+    return [
+      {
+        id: "basic" as const,
+        label: t("written.sec.subtabBasic", "基础与权限"),
+        dirty: basicDirty || permissionsDirty || tagsDirty,
+        ...(basicIssueCount > 0 ? { badge: basicIssueCount, badgeTone: "error" as const } : {}),
+      },
+      { id: "persona" as const, label: t("written.sec.subtabPersona", "人格与记忆"), dirty: soulDirty || memoryDirty },
+      { id: "bindings" as const, label: t("written.sec.subtabBindings", "关联与高级"), dirty: groupsDirty },
+    ];
+  }, [locale, basicDirty, permissionsDirty, tagsDirty, soulDirty, memoryDirty, groupsDirty, validationIssues]);
 
   const matchedTargetId = matchedIdentity?.targetId;
   const matchedAdapterCap = matchedTargetId ? adapterCapabilities?.[matchedTargetId] : undefined;
@@ -1380,6 +1521,7 @@ export function SecretaryDetailEditor({
                 >
                   <div ref={identityFieldRef}>
                     <Field
+                      fieldId={`sec-detail-${secretaryId}-identity`}
                       label={t("written.sec.detail.fieldIdentity", "绑定标准 Hikoo 身份")}
                       required={d.enabled}
                       reserveMessageSlot
@@ -1488,17 +1630,19 @@ export function SecretaryDetailEditor({
                     }
                   />
 
-                  <MemberFallbackChainField
-                    identityRef={d.identity}
-                    fallbackOrigin={effectiveFallbackOrigin}
-                    fallbackIdentities={d.fallbackIdentities}
-                    fallbackIdentityHints={config.fallbackIdentityHints}
-                    identities={identities}
-                    interactiveOnly
-                    disabled={savingAll}
-                    onViewIdentity={bridge ? openIdentityInPath : undefined}
-                    onChange={(next) => patchDraft({ fallbackIdentities: next })}
-                  />
+                  <div data-field-id={`sec-detail-${secretaryId}-fallback-chain`}>
+                    <MemberFallbackChainField
+                      identityRef={d.identity}
+                      fallbackOrigin={effectiveFallbackOrigin}
+                      fallbackIdentities={d.fallbackIdentities}
+                      fallbackIdentityHints={config.fallbackIdentityHints}
+                      identities={identities}
+                      interactiveOnly
+                      disabled={savingAll}
+                      onViewIdentity={bridge ? openIdentityInPath : undefined}
+                      onChange={(next) => patchDraft({ fallbackIdentities: next })}
+                    />
+                  </div>
 
                   <GroupFallbackPolicySection
                     idPrefix={`sec-detail-${secretaryId}`}
@@ -1914,6 +2058,8 @@ export function SecretaryDetailEditor({
         saving={savingAll}
         canSave={!avatarBusy}
         dirtySections={dirtySections}
+        validationIssues={validationIssues.length > 0 ? validationIssues : undefined}
+        onSwitchTab={(tabId) => setSubTab(tabId as DetailSubTab)}
         errorText={saveError || undefined}
         changeToken={pageDraft.changeToken}
         onSave={handleSaveAll}

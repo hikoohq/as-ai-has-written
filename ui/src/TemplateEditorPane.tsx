@@ -24,6 +24,7 @@ import {
   type ActionMenuItem,
   type ConfigSubTabItem,
   type PageSaveBarDirtySection,
+  type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AvatarPickerField } from "./AvatarPickerField.js";
 import { t } from "./i18n.js";
@@ -270,7 +271,7 @@ export function TemplateEditorPane({
   onReloadTemplates,
   onCancelNew,
 }: TemplateEditorPaneProps) {
-  useUiLocale();
+  const locale = useUiLocale();
   const bridge = useUiBridge();
   const { quotaMap, quotaAccounts } = useWrittenIdentityContext();
   const localIdentityOptions = useMemo(
@@ -887,10 +888,83 @@ export function TemplateEditorPane({
     setQuickReplaceOpen(true);
   };
 
+  const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    const submitted = pageDraft.draft;
+    const issues: PageSaveValidationIssue[] = [];
+    if (!submitted.basic.name.trim()) {
+      issues.push({
+        fieldId: "tpl-edit-name",
+        label: t("written.templates.field.name", "模板名称"),
+        message: "请填写模板名称。",
+        tabId: isNew ? undefined : "basic",
+      });
+    }
+    if (tagsDirty) {
+      if (submitted.userTags.length > 32) {
+        issues.push({
+          fieldId: "tpl-edit-name",
+          label: t("written.tags.userLabel", "我的标签"),
+          message: t("written.tags.overLimit", "「我的标签」最多保存 32 项，请先删减至上限内。"),
+          tabId: isNew ? undefined : "basic",
+        });
+      } else if (submitted.userTags.some((tag) => tag.length > 40)) {
+        issues.push({
+          fieldId: "tpl-edit-name",
+          label: t("written.tags.userLabel", "我的标签"),
+          message: t("written.tags.tooLong", "「我的标签」存在超过 40 字的条目，请先移除。"),
+          tabId: isNew ? undefined : "basic",
+        });
+      }
+    }
+    const parsedMembers = parseMembersSlice(submitted.members);
+    if (typeof parsedMembers === "string") {
+      issues.push({
+        fieldId: "tpl-members-panel",
+        label: t("written.templates.tab.members", "成员蓝图"),
+        message: parsedMembers,
+        tabId: isNew ? undefined : "members",
+      });
+    }
+    const parsedFallback = parseGroupFallbackInput(
+      submitted.collab.fallbackMaxWaitHours,
+      submitted.collab.fallbackMode,
+    );
+    if (!parsedFallback.ok) {
+      issues.push({
+        fieldId: "tpl-fallback-hours",
+        label: t("written.fallback.field.maxWaitLabel", "最大等待恢复时长"),
+        message: t(
+          "written.fallback.err.maxWaitHours",
+          "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
+        ),
+        tabId: isNew ? undefined : "collab",
+      });
+    }
+    return issues;
+  }, [pageDraft.draft, tagsDirty, isNew, parseMembersSlice, locale]);
+
+  const activeEditIssues = pageDraft.dirty ? validationIssues : [];
+  const countTplTabIssues = (tab: TemplateSubTab) => activeEditIssues.filter((i) => i.tabId === tab).length;
+
   const subTabItems: ConfigSubTabItem<TemplateSubTab>[] = [
-    { id: "basic", label: t("written.templates.tab.basic", "蓝图与标签"), dirty: basicDirty || tagsDirty },
-    { id: "members", label: t("written.templates.tab.members", "成员蓝图"), dirty: membersDirty },
-    { id: "collab", label: t("written.templates.tab.collab", "工具与规矩"), dirty: collabDirty },
+    {
+      id: "basic",
+      label: t("written.templates.tab.basic", "蓝图与标签"),
+      dirty: basicDirty || tagsDirty,
+      ...(countTplTabIssues("basic") > 0 ? { badge: countTplTabIssues("basic"), badgeTone: "error" as const } : {}),
+    },
+    {
+      id: "members",
+      label: t("written.templates.tab.members", "成员蓝图"),
+      dirty: membersDirty,
+      ...(countTplTabIssues("members") > 0 ? { badge: countTplTabIssues("members"), badgeTone: "error" as const } : {}),
+    },
+    {
+      id: "collab",
+      label: t("written.templates.tab.collab", "工具与规矩"),
+      dirty: collabDirty,
+      ...(countTplTabIssues("collab") > 0 ? { badge: countTplTabIssues("collab"), badgeTone: "error" as const } : {}),
+    },
   ];
 
   const dirtySections = useMemo<PageSaveBarDirtySection[]>(() => {
@@ -1110,7 +1184,7 @@ export function TemplateEditorPane({
                 {tagsSection}
               </ConfigSubTabPanel>
               <ConfigSubTabPanel id="members" activeValue={subTab} idPrefix="tpl" keepMounted>
-                {membersSection}
+                <div data-field-id="tpl-members-panel">{membersSection}</div>
               </ConfigSubTabPanel>
               <ConfigSubTabPanel id="collab" activeValue={subTab} idPrefix="tpl" keepMounted>
                 {collabSection}
@@ -1126,6 +1200,7 @@ export function TemplateEditorPane({
           dirty={pageDraft.dirty}
           saving={saving}
           canSave={!exiting && !avatarBusy}
+          validationIssues={validationIssues}
           errorText={saveError || undefined}
           saveLabel={t("written.templates.createSubmit", "创建模板")}
           cancelLabel={t("written.action.cancel", "取消")}
@@ -1139,6 +1214,8 @@ export function TemplateEditorPane({
           saving={saving}
           canSave={!avatarBusy}
           dirtySections={dirtySections}
+          validationIssues={activeEditIssues.length > 0 ? activeEditIssues : undefined}
+          onSwitchTab={(tabId) => setSubTab(tabId as TemplateSubTab)}
           errorText={saveError || undefined}
           changeToken={pageDraft.changeToken}
           onSave={handleSaveAll}

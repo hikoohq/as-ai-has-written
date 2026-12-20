@@ -19,7 +19,7 @@
   position: absolute;
   right: 16px;
   bottom: 14px;
-  z-index: 5;
+  z-index: var(--sp-z-controls);
   max-width: calc(100% - 32px);
   pointer-events: none;
   opacity: 0;

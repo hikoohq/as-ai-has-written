@@ -556,6 +556,53 @@ test('idle binding edits check actual primary and co-secretary changes through t
   assert.equal((await groupAt('other')).secretaryId, 'aster');
 });
 
+test('a non-chief secretary needs approval for feedback even with auto-all enabled', async t => {
+  const f = await secretaryFixture(t, { aster: {}, beryl: {
+    approvalMode: 'auto-all', autonomousGroupControl: true, permissions: { selfAndPreferences: true },
+  } });
+  const { session: { recordId } } = await f.start('beryl');
+  const { isChief, approvalMode, autonomousGroupControl } = await f.state('beryl');
+  assert.deepEqual([isChief, approvalMode, autonomousGroupControl], [false, 'auto-all', true]);
+  const { actions } = await f.tool<{ actions: Document[] }>(recordId!, 'list_hikoo_actions', { query: 'feedback.submit' });
+  assert.deepEqual(actions, [{ action: 'feedback.submit', title: '提交产品反馈 / Issue', domain: 'selfAndPreferences', level: 'high' }]);
+
+  for (const idempotencyKey of [undefined, 'feedback-explicit-key']) {
+    const params = {
+      category: 'bug', description: ' 保存后设置没有生效。 ', originPageId: 'written-secretary',
+      includeDiagnostics: true, publishPublicIssue: false, ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+    };
+    const before = f.called('secretary.delegate');
+    const { approval } = await f.tool<{ approval: SecretaryApproval }>(recordId!, 'invoke_hikoo_action', {
+      action: 'feedback.submit', params: { ...params, contact: undefined, attachments: undefined },
+    });
+    assert.equal(approval.status, 'pending');
+    assert.equal(approval.kind, 'governed-action');
+    assert.deepEqual(approval.governedAction?.params, params);
+    assert.deepEqual(f.called('secretary.delegate'), before);
+    const decided = await f.secretary<{ approval: SecretaryApproval }>('beryl', 'approvals.approve', { id: approval.id });
+    assert.equal(decided.approval.status, 'approved');
+    assert.deepEqual(f.called('secretary.delegate'), [...before, {
+      target: 'host', method: 'feedback.submit', params: { ...params, idempotencyKey: idempotencyKey ?? approval.id },
+    }]);
+  }
+});
+
+test('feedback rejects contact, attachments and other invalid parameters before creating a proposal', async t => {
+  const f = await secretaryFixture(t, { aster: {} });
+  const { session: { recordId } } = await f.start('aster');
+  for (const invalid of [
+    { contact: 'sample@example.invalid' }, { attachments: [] }, { contact: null }, { attachments: null },
+    { category: 'unknown' }, { description: ' \t ' }, { originPageId: 'unrecognized' },
+    { includeDiagnostics: 'true' }, { publishPublicIssue: 1 }, { idempotencyKey: 1 }, { unexpected: true },
+  ]) {
+    await assert.rejects(f.tool(recordId!, 'invoke_hikoo_action', {
+      action: 'feedback.submit', params: { category: 'bug', description: '保存后设置没有生效。', ...invalid },
+    }), { code: 'INVALID_ARGUMENT' }, Object.keys(invalid).join(', '));
+  }
+  assert.equal((await f.state('aster')).pendingApprovals, 0);
+  assert.deepEqual(f.called('secretary.delegate'), []);
+});
+
 test('market actions preview and install through secretary governance', async t => {
   const pin = { id: 'skills/notes', version: '1.2.3', commit: 'a'.repeat(40) };
   const previewId = 'b'.repeat(64);

@@ -1,7 +1,7 @@
-import { forbidden, invalidArgument, isHistorianFeatureEnabled, MARKET_CAPABILITY, MARKET_PLUGIN_ID, notFound,
+import { FEEDBACK_CATEGORIES, forbidden, invalidArgument, isHistorianFeatureEnabled, MARKET_CAPABILITY, MARKET_PLUGIN_ID, notFound, SHELL_BOOKMARK_PAGE_IDS,
   type HistorianFeatureMode, type PluginHostBridge } from '@hikoo-core/ai-law-contracts';
 import { object } from '@hikoo-core/ai-scroll-spec';
-import { parseWithSchema } from '@hikoo-core/ai-tide-core';
+import { nonEmptyStringSchema, parseWithSchema, z } from '@hikoo-core/ai-tide-core';
 import { PLUGIN_ID, type SecretaryToolInput } from './contract.js';
 import type { SecretaryAuthor } from './rules.js';
 import {
@@ -38,6 +38,7 @@ export const ACTION_REGISTRY: ReadonlyMap<string, SecretaryAction> = new Map([
   ...entries('selfAndPreferences', 'host', {
     read: [['preferences.get', '查看应用偏好'], ['autostart.get', '查看应用自启']],
     routine: [['preferences.update', '修改应用偏好'], ['autostart.set', '修改应用自启']],
+    high: [['feedback.submit', '提交产品反馈 / Issue']],
   }),
   ...entries('selfAndPreferences', 'local', {
     read: [['secretary.list', '列出秘书'], ['secretary.get', '查看秘书'], ['secretary.nativeSessions.list', '列出秘书原生会话']],
@@ -240,6 +241,7 @@ export function requireSecretaryAction(config: SecretaryConfig, name: string, is
 }
 
 export function needsActionApproval(config: SecretaryConfig, { action, level }: SecretaryAction, params: Params = {}) {
+  if (action === 'feedback.submit') return true;
   if (action === 'secretary.configure' && params.permissionMode !== undefined) return true;
   const mode = resolveApprovalMode(config);
   return level === 'routine' ? mode === 'manual' : level === 'high' && mode !== 'auto-all';
@@ -254,7 +256,21 @@ export function requireCreateGroupWorkspaceAccess(
   requireSecretaryPermission(config, 'workspaceAndRepos');
 }
 
+const feedbackSubmitParamsSchema = z.strictObject({
+  category: z.enum(FEEDBACK_CATEGORIES),
+  description: nonEmptyStringSchema,
+  originPageId: z.enum([...SHELL_BOOKMARK_PAGE_IDS, 'catalog', 'unknown']).optional(),
+  includeDiagnostics: z.boolean().optional(),
+  publishPublicIssue: z.boolean().optional(),
+  idempotencyKey: nonEmptyStringSchema.optional(),
+});
+
 export function actionParams({ action, fixedParams }: SecretaryAction, params: Params, secretaryId: string, isChief: boolean): Params {
+  if (action === 'feedback.submit') {
+    const { contact, attachments, ...feedback } = params;
+    if (contact !== undefined || attachments !== undefined) throw invalidArgument('feedback.submit does not accept contact or attachments.');
+    return parseWithSchema(feedbackSubmitParamsSchema, feedback, action);
+  }
   if (action === 'self.configure') {
     const { secretaryId: targetId, ...settings } = params;
     if (targetId !== undefined && targetId !== secretaryId) throw chiefSecretaryRequired(action);
@@ -425,6 +441,10 @@ export async function executeSecretaryAction(services: SecretaryActionServices, 
   if (target === 'market') return services.host.callCapability(MARKET_CAPABILITY, method, params, { pluginId: MARKET_PLUGIN_ID });
   // Preserve the caller so the daemon waits for the approval or audit write before relaunching.
   if (method === 'app.restart') return services.host.callCapability('hikoo.core', method, params);
+  const { approvalId } = context;
+  if (action.action === 'feedback.submit' && params.idempotencyKey === undefined && typeof approvalId === 'string' && approvalId.trim()) {
+    params = { ...params, idempotencyKey: approvalId };
+  }
   const rpcMethod = action.action === 'ui.skills.save' && params.id === undefined ? 'ui.skills.import' : method;
   return services.host.callCapability('hikoo.core', 'secretary.delegate',
     target === 'host' || target === 'core' ? { target, method, params } : { target: 'plugin', pluginId: target, method: rpcMethod, params });

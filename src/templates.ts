@@ -40,7 +40,7 @@ export function extractPortableGroupTemplate(group: ProjectGroup) {
         ...(identityHint && { identityHint }),
         ...(recommendedHarness && { recommendedHarness }),
         ...(permissionMode && permissionMode !== 'inherit' && { permissionMode }),
-        ...(memoryMode && { memoryMode }),
+        ...(memoryMode === 'stateless' && { memoryMode }),
         ...(fallbackIdentities && { fallbackIdentities: [...fallbackIdentities] }),
         ...(fallbackIdentityHints && { fallbackIdentityHints }),
         ...(overrideName === undefined ? {} : { overrideName }),

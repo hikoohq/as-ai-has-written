@@ -1002,16 +1002,9 @@ export const createAsAiHasWrittenPlugin = (
             : undefined
         );
         await onGroupCreated(created.workspaceId, templateOrgChart);
-        const { initialTask, startMode } = p;
-        if (!initialTask && startMode === undefined) return created;
-        let initialTaskId: string | undefined;
-        const owner = initialTask && (initialTask.owner ?? created.group.leadMemberId);
-        if (initialTask && owner) {
-          const { step } = await tasks.assign({ workspaceId: created.workspaceId, title: initialTask.title, note: initialTask.note,
-            owner, status: 'queued', notify: true });
-          initialTaskId = step.id;
-        }
-        return { ...created, ...(initialTaskId && { initialTaskId }), ...await tasks.startNewGroupMembers(created, startMode, owner) };
+        const task = await tasks.assignInitialTask(created, p.initialTask);
+        const started = await tasks.startNewGroupMembers(created.workspaceId, p.startMode);
+        return { ...created, createdGroup: true, ...task, ...started };
       },
     }),
     'groups.update': ownUi({ input: groupsUpdateInput, handler: p => updateGroupSettings(p) }),

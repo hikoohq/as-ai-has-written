@@ -10,7 +10,7 @@ import { listDocs, readDoc } from './docs.js';
 import { safeFailureReason } from './delivery-errors.js';
 import type { IdleWatcher } from './idle-watch.js';
 import { clearProgress, previewProgressUpdate, readProgress, updateProgress, type ProgressDocument } from './progress.js';
-import { memberDisplayName, memberRef, messageMemberIds, pendingBatch, SECRETARY_ID, type Message } from './rules.js';
+import { memberDisplayName, memberRef, messageMemberIds, pendingBatch, resolveMemberIdentityName, SECRETARY_ID, type Message } from './rules.js';
 import { quotaWarning, scopedQuota } from './quota.js';
 import {
   actionParams, assertActionWorkspace, assertIdleScope, assertManagedGroup, executeSecretaryAction, governedActionDraft,
@@ -508,9 +508,13 @@ async function propose(deps: SecretaryToolsDeps, tool: Proposal, recordId: strin
     if (name === 'propose_group_message') {
       const mentions = messageMemberIds(input.mentions, group.members, 'mentions');
       if (!mentions.length) mentions.push(group.leadMemberId);
+      const { resources } = await readCatalog(store.home, ['identity', 'harness']);
       draft = {
         ...base, kind: 'group-message', text: input.text, mentions,
-        mentionNames: mentions.map(memberId => memberDisplayName(group.members.find(member => member.id === memberId)!)),
+        mentionNames: mentions.map(memberId => {
+          const member = group.members.find(row => row.id === memberId)!;
+          return memberDisplayName(member, resolveMemberIdentityName(member, resources));
+        }),
       };
     } else if (input.clear === true) {
       draft = { ...base, kind: 'progress-update', clearProgress: true, summaryText: '清空项目组实时进展' };

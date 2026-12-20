@@ -13,7 +13,7 @@ import { bindChatImages, formatAttachmentPromptBlock, resolveHarnessImages, stor
 import { askUserUnavailable, askUserUnsupportedChannel, type AskUserCancelReason, type AskUserCoordinator } from './ask-user.js';
 import type { Chat } from './chat.js';
 import type { BusySendMode, SecretaryToolInput } from './contract.js';
-import { safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
+import { deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
 import { fallbackApprovalPending, fallbackSetupRequired, legacyBindingPermissionMode, type FallbackRun, type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { isOnline, mergeSessionMetrics, stripSessionSpeed, type Members, type SessionSummary } from './members.js';
@@ -29,7 +29,7 @@ import {
   archiveSessionRecord, clearSessionBinding, continuityStartSeq, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly,
   resolveSecretaryDisplayName, secretaryDisplayName, secretaryIdentityFingerprint, SecretaryItemStore,
   type PersistedTurn, type SecretaryApproval, type SecretaryApprovalMode, type SecretaryChatEntry, type SecretaryConfig,
-  type SecretaryMessage, type SecretarySessionInfo, type SecretaryStore,
+  type SecretaryDeliveryMode, type SecretaryMessage, type SecretarySessionInfo, type SecretaryStore,
   type SecretaryChannelSource,
 } from './secretary-store.js';
 import { idleTimeoutMessage, SecretaryTurns } from './secretary-turns.js';
@@ -340,7 +340,8 @@ export class SecretarySlot {
       return { info: {
         state: this.openingEpoch === this.sessionEpoch ? 'starting' : this.problem?.state ?? 'stopped',
         reason: this.problem?.reason, warnings: this.problem?.warnings ?? [],
-        busy: (!this.fallbackPaused && this.turns.busy) || Boolean(this.privateCommand), capabilities: { interrupt: false, steer: false },
+        busy: (!this.fallbackPaused && this.turns.busy) || Boolean(this.privateCommand), running: false,
+        capabilities: { interrupt: false, steer: false },
         tui: this.tui.status(this.id),
         ...(metrics && { metrics }),
       } };
@@ -352,6 +353,7 @@ export class SecretarySlot {
     return { rawStatus, info: {
       state, reason: rawStatus.reason, sessionId: active.id, recordId: active.recordId, targetId: active.targetId,
       warnings: active.warnings, busy: this.turns.busy || Boolean(this.privateCommand) || state === 'running',
+      running: state === 'running' && !this.privateCommand && !this.tui.isInTui(this.id),
       capabilities: { interrupt: active.interrupt, steer: active.steer },
       tui: this.tui.status(this.id),
       ...(metrics && { metrics }),
@@ -846,8 +848,10 @@ export class SecretarySlot {
         if (active[busyMode]) {
           const release = this.turns.holdDispatch();
           try {
-            const message = await this.turns.enqueue(entry, task, this.sessionEpoch, { priority: busyMode === 'interrupt' });
-            const delivery = this.deliverBusyMessage(active, running, busyMode, message, task, scope).finally(release);
+            const epoch = this.sessionEpoch;
+            // An interjection is eligible for the normal queue only after the engine confirms it was not sent.
+            const message = busyMode === 'steer' ? await this.append(entry) : await this.turns.enqueue(entry, task, epoch, { priority: true });
+            const delivery = this.deliverBusyMessage(active, running, busyMode, message, task, epoch, scope).finally(release);
             return { message, delivery };
           } catch (error) {
             release();
@@ -867,31 +871,43 @@ export class SecretarySlot {
     });
   }
 
-  private async deliverBusyMessage(active: Active, running: () => boolean, mode: 'interrupt' | 'steer', message: SecretaryMessage, prompt: string,
-    scope: { root: string; parent: string }): Promise<'queued' | 'interrupted' | 'steered'> {
-    const current = () => this.active === active && running() && !this.tui.isInTui(this.id);
+  private async deliverBusyMessage(active: Active, running: () => boolean, mode: 'interrupt' | 'steer', message: SecretaryMessage,
+    prompt: string, epoch: number, scope: { root: string; parent: string }): Promise<SecretaryDeliveryMode> {
+    const current = () => this.current(epoch) && this.active === active && running() && !this.tui.isInTui(this.id);
     try {
-      if (!current()) return 'queued';
       if (mode === 'interrupt') {
-        this.turns.stopQuestions('turn_interrupted');
-        await this.members.call('harness.interrupt', { sessionId: active.id });
+        if (!current()) return 'queued';
+        await this.interrupt();
         return 'interrupted';
       }
-      const attachments = await resolveHarnessImages(scope, message.attachments);
-      if (!current()) return 'queued';
-      const receipt = await this.members.call<HarnessSteerResult>('harness.steer', {
-        sessionId: active.id, text: prompt + formatAttachmentPromptBlock(attachments), messageId: message.id,
-        ...(attachments.length && { attachments }),
+      if (current()) {
+        const attachments = await resolveHarnessImages(scope, message.attachments);
+        if (current()) {
+          const receipt = await this.members.call<HarnessSteerResult>('harness.steer', {
+            sessionId: active.id, text: prompt + formatAttachmentPromptBlock(attachments), messageId: message.id,
+            ...(attachments.length && { attachments }),
+          });
+          if (receipt.accepted) return receipt.mode === 'native' ? 'steered' : 'queued';
+          if (receipt.outcome !== 'not-sent') return this.recordUnverifiedSteer(message, epoch);
+        }
+      }
+      await this.store.queue.run(async () => {
+        if (this.current(epoch)) await this.turns.enqueue(message, prompt, epoch);
       });
-      if (!receipt.accepted) return 'queued';
-      await this.turns.confirmSteered(message.id);
-      return 'steered';
+      return 'not-sent';
     } catch (error) {
       this.log(error);
-      return 'queued';
+      return mode === 'steer' ? this.recordUnverifiedSteer(message, epoch) : 'queued';
     }
   }
 
+  private async recordUnverifiedSteer(message: SecretaryMessage, epoch: number) {
+    await this.store.queue.run(async () => {
+      if (this.current(epoch)) await this.append({ role: 'system', text: deliveryUnverifiedMessage,
+        replyToMessageId: message.id, anchorSeq: message.seq });
+    }).catch(error => this.log(error));
+    return 'unverified' as const;
+  }
 
   async sendAttachment(recordId: string, { path, caption, ...options }: SecretaryToolInput<'send_attachment'>) {
     const prepared = await this.store.queue.run(async () => {

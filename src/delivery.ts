@@ -273,6 +273,7 @@ export class DeliveryQueue {
     }).finally(() => {
       if (this.interrupts.get(key)?.receipt !== receipt) return;
       this.interrupts.delete(key);
+      void this.members.scheduleIdleReclaim(workspaceId, memberId, sessionId);
       this.kick(workspaceId, memberId);
       this.members.kickDirectQueue(workspaceId, memberId);
     });
@@ -426,7 +427,6 @@ export class DeliveryQueue {
       if (member.disabled === true) { this.clearRecheck(key); continue; }
       const steerable = queued.get(member.id);
       if (steerable === undefined) { this.clearRecheck(key); continue; }
-      this.members.cancelIdleReclaim(workspaceId, member.id);
       if (member.fallbackRun?.stopped) {
         void this.reconcileFallback(workspaceId, member.id, 'queued');
         continue;
@@ -461,6 +461,7 @@ export class DeliveryQueue {
     this.sending.add(key);
     this.activePatrolDelivery.add(key);
     let sendStarted = false;
+    let sessionId: string | undefined;
     const releaseCheck = () => {
       if (this.checks.get(key) === check) {
         this.checks.delete(key);
@@ -471,6 +472,7 @@ export class DeliveryQueue {
       this.activePatrolDelivery.delete(key);
       this.sending.delete(key);
       releaseCheck();
+      if (sessionId) void this.members.scheduleIdleReclaim(workspaceId, memberId, sessionId);
       if (sendStarted && !this.closed) this.kick(workspaceId, memberId);
     };
     try {
@@ -483,6 +485,7 @@ export class DeliveryQueue {
         return { outcome: 'skipped' };
       }
       const session = await this.members.find(workspaceId, memberId).catch(() => null);
+      sessionId = session?.id;
       const scope = liveQuotaScope(session ?? undefined, this.quota?.bucketedTargets());
       const buckets = await this.memberBuckets(workspaceId, memberId, session);
       if (!session || this.quota?.isScopeExhaustedForBuckets(scope, buckets)) return { outcome: 'skipped' };
@@ -623,6 +626,8 @@ export class DeliveryQueue {
         if (--lane.pending) return;
         this.steerQueues.delete(key);
         this.steering.delete(key);
+        void this.members.scheduleIdleReclaim(workspaceId, memberId, session.id);
+        this.members.kickDirectQueue(workspaceId, memberId);
         void this.reconcileFallback(workspaceId, memberId);
         this.store.changed(workspaceId, { chatChanged: true });
         if (next === 'drain' || (next === 'fallback' && !this.sending.has(key))) this.kick(workspaceId, memberId);
@@ -770,6 +775,7 @@ export class DeliveryQueue {
       this.sending.delete(key);
       this.members.kickDirectQueue(workspaceId, memberId);
       const rotating = next === 'check-rotation' && this.sessionRotator?.checkAndRotate(workspaceId, memberId, session.id);
+      void this.members.scheduleIdleReclaim(workspaceId, memberId, session.id);
       void this.reconcileFallback(workspaceId, memberId);
       this.store.changed(workspaceId, { chatChanged: true });
       if (next === 'recheck') this.scheduleRecheck(workspaceId, memberId);
@@ -888,7 +894,6 @@ export class DeliveryQueue {
       this.pendingTurns.delete(turnKey);
       this.settledTurns.delete(turnKey);
     }
-    if (result?.accepted) void this.members.scheduleIdleReclaim(workspaceId, memberId, sessionId);
     if (queuedReason) return 'recheck';
     return result?.accepted === true && !result.error && batch.attempts.some(attempt => attempt.previousReason !== AUTO_ROTATE_HANDOFF)
       ? 'check-rotation' : 'drain';

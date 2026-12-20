@@ -271,10 +271,6 @@ export class Members {
   hasDirectTurn(workspaceId: string, memberId: string) {
     return this.directTurns.has(this.key(workspaceId, memberId));
   }
-  cancelIdleReclaim(workspaceId: string, memberId: string) {
-    const key = this.key(workspaceId, memberId);
-    this.clearIdleReclaim(key);
-  }
   private clearIdleReclaim(key: string) {
     clearTimeout(this.idleReclaims.get(key)?.timer);
     this.idleReclaims.delete(key);
@@ -300,15 +296,15 @@ export class Members {
           !this.starting.has(key) && !this.bindingChanges.has(key) && !this.tui.isInTui(key) && !this.directTurns.has(key) &&
           !this.takeoverDelivery?.busy(key) && !this.takeoverDelivery?.rotating?.(workspaceId, memberId);
         void this.change(key, () => this.store.queue.run(workspaceId, async () => {
-          if (!ready()) return;
           const latest = await this.store.workspaceGroup(workspaceId);
           if (!latest || !eligible(latest)) return;
-          const session = await this.find(workspaceId, memberId, undefined, latest.root);
-          if (session?.id !== sessionId || session.status.state !== 'idle') return;
           const queued = await this.store.inspectEvents(latest, log => [...log.queuedDeliveries.values()].some(row => row.to === memberId));
-          if (queued || !ready()) return;
+          if (queued) return;
           const direct = await this.readDirectQueue(workspaceId, memberId);
-          if (direct?.pending.length || direct?.claimed || !ready() || this.sessions.get(key)?.status.state !== 'idle') return;
+          if (direct?.pending.length || direct?.claimed) return;
+          await this.find(workspaceId, memberId, undefined, latest.root);
+          const session = this.sessions.get(key);
+          if (!session || !ready() || this.deliveryStatus(key, session.id, session.status).state !== 'idle') return;
           await this.closeSession(sessionId);
           this.forgetSession(key);
           this.cancelAutoRecovery(key);
@@ -535,7 +531,6 @@ export class Members {
     const current = this.sessions.get(key);
     if (current && current.id !== sessionId) return;
     const [workspaceId, memberId] = key.split('/');
-    if (closed || event.type === 'turn-started') this.clearIdleReclaim(key);
     if (closed) {
       void this.change(key, () => this.cancelDirectQueue(workspaceId, memberId, sessionId)).catch(error => this.logDirectQueueError(error));
     } else if (event.type === 'turn-completed') {
@@ -569,7 +564,7 @@ export class Members {
       if (event.type === 'metrics' || event.type === 'async-reply') return;
     }
     if (closed) {
-      this.sessions.delete(key);
+      this.forgetSession(key);
       if (!intentional) this.problems.set(key, { state: 'exited', reason: event.reason });
       if (intentional || isNormalExitReason(event.reason)) this.cancelAutoRecovery(key);
       else this.scheduleAutoRecovery(workspaceId, memberId);
@@ -581,9 +576,10 @@ export class Members {
     } else if (current && (event.type === 'turn-completed' || event.type === 'turn-cancelled')) {
       current.status = { ...current.status, state: 'idle', reason: undefined };
     } else return;
-    this.bumpVersion(key);
+    if (!closed) this.bumpVersion(key);
     this.reconcileGroupActivity(workspaceId);
-    if (event.type === 'turn-completed' || event.type === 'turn-cancelled')
+    if ((event.type === 'turn-completed' || event.type === 'turn-cancelled') &&
+        !this.directTurns.has(key) && !this.takeoverDelivery?.busy(key))
       void this.scheduleIdleReclaim(workspaceId, memberId, sessionId);
     if (event.type === 'turn-cancelled') this.takeoverDelivery?.kick(workspaceId, memberId);
     if (recovered || (closed && !intentional)) this.store.changed(workspaceId);
@@ -1047,7 +1043,8 @@ export class Members {
       if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
       if (steer) {
         this.liveTurns?.excludeGroupTurn(session.id);
-        const receipt = await this.call<HarnessSteerResult>('harness.steer', { sessionId: session.id, text, messageId });
+        const receipt = await this.call<HarnessSteerResult>('harness.steer', { sessionId: session.id, text, messageId })
+          .finally(() => { void this.scheduleIdleReclaim(workspaceId, memberId, session.id); });
         if (receipt.accepted) return { mode: 'steer' as const, sessionId: session.id };
         if (receipt.outcome === 'unverified') {
           throw failedPrecondition('Direct steer could not be confirmed.', {
@@ -1084,10 +1081,7 @@ export class Members {
     if (this.disposed) throw failedPrecondition('成员会话服务已关闭。');
     const key = this.key(workspaceId, memberId), file = this.directQueueFile(workspaceId, memberId);
     const write = queue && (queue.pending.length || queue.claimed)
-      ? writeJsonAtomic(file, queue, { mode: 0o600 }).then(() => {
-        this.membersWithQueuedMessages.add(key);
-        this.cancelIdleReclaim(workspaceId, memberId);
-      })
+      ? writeJsonAtomic(file, queue, { mode: 0o600 }).then(() => { this.membersWithQueuedMessages.add(key); })
       : rm(file, { force: true }).then(() => { this.membersWithQueuedMessages.delete(key); });
     this.directQueueWrites.add(write);
     try { await write; }
@@ -1182,7 +1176,6 @@ export class Members {
 
   private dispatchDirect(workspaceId: string, memberId: string, sessionId: string, { text, messageId }: DirectMessage, queued = false) {
     const key = this.key(workspaceId, memberId), dispatch: DirectDispatch = { sessionId, messageId };
-    this.cancelIdleReclaim(workspaceId, memberId);
     this.directTurns.set(key, dispatch);
     let acknowledged = queued;
     let caught: RuntimeTurnObservation | undefined;
@@ -1755,7 +1748,7 @@ export class Members {
     return this.change(key, async () => {
       const { group } = await this.store.project(workspaceId);
       if (!canStop(group)) return { stopped: false };
-      this.cancelIdleReclaim(workspaceId, memberId);
+      this.clearIdleReclaim(key);
       if (guarded) options.onStopping?.();
       await this.tui.onMemberStop(key);
       const opened = options.knownSessionsOnly ? this.sessions.get(key) : await this.find(workspaceId, memberId);

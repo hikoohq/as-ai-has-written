@@ -241,7 +241,7 @@ export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored'
   group = { ...group, members: group.members.map(member => {
     const { fallbackRun: run, fallbackOrigin: origin, ...normalized } = member;
     const memoryMode = parseWithSchema(memberMemoryModeSchema.optional(), member.memoryMode, 'member.memoryMode');
-    if (memoryMode !== undefined) normalized.memoryMode = memoryMode;
+    if (memoryMode !== 'stateless') delete normalized.memoryMode;
     const old = previous === 'stored' ? undefined : previous?.members.find(row => row.id === member.id);
     const sameBinding = old && old.identity === member.identity && old.harness === member.harness;
     const readRuntime = previous === 'stored' || transitionMemberId === member.id;
@@ -861,6 +861,7 @@ export class GroupStore {
           ...old, ...m, permissionMode: m.permissionMode ?? (old ? old.permissionMode : 'inherit'),
         };
         if (merged.permissionMode === undefined) delete merged.permissionMode;
+        if (m.memoryMode === undefined) delete merged.memoryMode;
         if (m.identity !== undefined) delete merged.harness; else delete merged.identity;
         if (m.cwd === undefined) delete merged.cwd;
         if (m.disabled !== true) delete merged.disabled;

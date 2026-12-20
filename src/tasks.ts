@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { failedPrecondition, invalidArgument, notFound } from '@hikoo-core/ai-law-contracts';
+import { failedPrecondition, invalidArgument, isVortexError, notFound } from '@hikoo-core/ai-law-contracts';
+import { readCatalog } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import type { Chat } from './chat.js';
-import type { startModeSchema } from './contract.js';
+import type { initialTaskSchema, startModeSchema } from './contract.js';
+import { safeFailureReason } from './delivery-errors.js';
 import { MAX_STEPS, STEP_STATUSES, optionalDocName, optionalSingleLine, readProgress, singleLine, writeProgressPatch,
   type ProgressDocument, type ProgressStep } from './progress.js';
-import { deliveries, SECRETARY_ID, type Message, type SecretaryAuthor } from './rules.js';
-import { enabledMembers, type GroupHistory, type Project, type ProjectGroup } from './store.js';
+import { deliveries, memberDisplayName, memberRef, resolveMemberIdentityName, SECRETARY_ID, type Message, type SecretaryAuthor } from './rules.js';
+import { enabledMembers, isActiveGroup, type GroupHistory, type Project, type ProjectGroup } from './store.js';
 
 const taskFields = { workspaceId: hikooIdSchema, note: optionalSingleLine('step.note', 240) };
 const ownerFields = { owner: hikooIdSchema, notify: z.boolean().default(true) };
@@ -53,16 +55,33 @@ const ownerChanged = (expectedOwner: string, currentOwner?: string) =>
 export class Tasks {
   constructor(private readonly chat: Chat) {}
 
-  async startNewGroupMembers({ workspaceId, group }: Pick<Project, 'workspaceId' | 'group'>,
-    startMode: z.output<typeof startModeSchema> = 'none', taskOwner?: string) {
-    const targets = new Set(startMode === 'all' ? enabledMembers(group).map(member => member.id)
-      : startMode === 'lead' ? [group.leadMemberId] : []);
-    if (taskOwner) targets.add(taskOwner);
+  async assignInitialTask({ workspaceId, group }: Pick<Project, 'workspaceId' | 'group'>,
+    task?: z.output<typeof initialTaskSchema>, actor?: TaskActor) {
+    if (!task) return {};
+    try {
+      const { step } = await this.assign({ workspaceId, ...task, owner: task.owner ?? group.leadMemberId,
+        status: 'queued', notify: true }, actor);
+      return { initialTaskId: step.id };
+    } catch (error) {
+      const initialTaskError = isVortexError(error) && error.details?.code === 'TASK_LIMIT_REACHED' ? error.message
+        : safeFailureReason(error, '初始任务交办失败，请在项目组内重试。');
+      return { initialTaskError };
+    }
+  }
+
+  async startNewGroupMembers(workspaceId: string, startMode: z.output<typeof startModeSchema> = 'none') {
     const startedMembers: string[] = [], failedStarts: { memberId: string; error: string }[] = [];
-    const { delivery } = this.chat;
+    const { delivery, store } = this.chat;
+    const project = await store.project(workspaceId);
+    if (!isActiveGroup(project)) return { startedMembers, failedStarts, startDeferred: startMode !== 'none' };
+    const { group } = project;
+    const targets = startMode === 'all' ? enabledMembers(group).map(member => member.id)
+      : startMode === 'lead' ? [group.leadMemberId] : [];
     for (const memberId of targets) {
       try {
-        await delivery.members.start({ workspaceId, memberId });
+        await delivery.members.start({ workspaceId, memberId }, { validateWake: current => {
+          if (!isActiveGroup(current)) throw failedPrecondition('请先恢复项目组再启动成员。');
+        } });
         delivery.kick(workspaceId, memberId);
         startedMembers.push(memberId);
       } catch (error) {
@@ -146,9 +165,12 @@ export class Tasks {
     const projects = workspaceIds === undefined ? (await store.listGroupRows()).projects
       : (await Promise.all([...new Set(workspaceIds)].map(id => store.workspaceGroup(id).catch(() => undefined))))
         .filter(project => project !== undefined);
+    const { resources } = await readCatalog(store.home, ['identity', 'harness']);
     return { groups: await Promise.all(projects.map(async ({ workspaceId, root, group }) => {
       const { progress } = await readProgress(root);
-      const members = group.members.filter(member => member.disabled !== true).map(({ id, name }) => ({ id, name }));
+      const members = enabledMembers(group).map(member => ({
+        id: member.id, name: memberDisplayName(member, resolveMemberIdentityName(member, resources)), ...memberRef(member),
+      }));
       return { workspaceId, groupName: group.name, status: progress?.status ?? null, members,
         steps: (progress?.steps ?? []).map(({ id, title, status, owner }) => ({ id, title, status, ...(owner ? { owner } : {}) })) };
     })) };

@@ -372,10 +372,7 @@ export class Chat {
       ...(message.xAuthorSnapshot && { xAuthorSnapshot: message.xAuthorSnapshot }),
     }, message.id) as Message;
     const deliveries: Delivery[] = [];
-    for (const intent of intents) {
-      deliveries.push(await this.store.append(snapshot, intent) as Delivery);
-      if (intent.status === 'queued') this.delivery.members.cancelIdleReclaim(snapshot.workspaceId, intent.to);
-    }
+    for (const intent of intents) deliveries.push(await this.store.append(snapshot, intent) as Delivery);
     return { message: saved, deliveries };
   }
   private memberCaller(c: RpcCallContext | undefined) {

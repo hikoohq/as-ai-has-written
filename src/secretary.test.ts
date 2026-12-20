@@ -15,7 +15,7 @@ import { Members } from './members.js';
 import { createAsAiHasWrittenPlugin } from './plugin.js';
 import { OrgChartService, orgChartPath } from './org-chart.js';
 import { IdleWatcher } from './idle-watch.js';
-import { readProgress, writeProgressPatch } from './progress.js';
+import { MAX_STEPS, readProgress, writeProgressPatch } from './progress.js';
 import { GatewayQuota, quotaBucketLabel } from './quota.js';
 import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_SCHEDULE_RULE, pair, SECRETARY_DISPATCH_ONLY_RULE,
   SECRETARY_TOOL_DISCOVERY_RULE, type Message } from './rules.js';
@@ -63,7 +63,7 @@ test('secretary approvals claim the planned workspace and apply template governa
   const saved = await readGroup(root) as ProjectGroup;
   assert.deepEqual([saved.leadDispatchOnly, saved.patrol, saved.idleWatch], [true, patrol, idleWatch]);
   assert.equal(saved.members[1].memoryMode, 'stateless');
-  assert.deepEqual(approval.result?.startedMembers, [reviewer.id]);
+  assert.deepEqual(approval.result?.startedMembers, []);
   assert.equal(JSON.parse(await readFile(orgChartPath(root), 'utf8')).summary, orgChart.summary);
   const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId: workspace.id });
   const initialTask = events.find((event): event is Message => event.type === 'message' && Boolean(event.xTask));
@@ -93,8 +93,89 @@ test('secretary approvals claim the planned workspace and apply template governa
   const registered = await readResource(home, 'workspace', direct.workspaceId);
   assert.equal(registered.kind === 'workspace' && registered.rootPath, join(base, 'direct-project'));
   assert.equal(Object.hasOwn(f.called('workspaces.create').at(-1)!, 'rootPath'), false);
-  assert.deepEqual([direct.initialTaskId, direct.startedMembers, direct.failedStarts], ['step-1', ['lead', reviewer.id], []]);
+  assert.deepEqual([direct.initialTaskId, direct.startedMembers, direct.failedStarts], ['step-1', ['lead'], []]);
   assert.equal((await readProgress(join(base, 'direct-project'))).progress?.steps[0].owner, reviewer.id);
+});
+
+test('groups.create starts only the selected members and defers launch for inactive groups', async t => {
+  const f = await fixture(t);
+  const reviewer = { ...group.members[0], id: 'reviewer' };
+  const members = [...group.members, reviewer, { ...reviewer, id: 'disabled', disabled: true }];
+  for (const lifecycle of ['active', 'paused', 'completed'] as const) {
+    for (const startMode of ['none', 'lead', 'all'] as const) {
+      const workspaceId = `${lifecycle}-${startMode}`;
+      const root = await f.workspace(workspaceId, { grouped: false });
+      const result = await f.rpc<NonNullable<SecretaryApproval['result']>>('groups.create', {
+        workspaceId, group: { ...group, lifecycle, members }, startMode, initialTask: { title: 'First task', owner: reviewer.id },
+      });
+      const expected = lifecycle !== 'active' || startMode === 'none' ? [] : startMode === 'lead' ? ['lead'] : ['lead', reviewer.id];
+      assert.deepEqual([result.createdGroup, result.initialTaskId, result.startedMembers, result.failedStarts, result.startDeferred],
+        [true, 'step-1', expected, [], lifecycle === 'active' ? undefined : startMode !== 'none']);
+      assert.deepEqual(f.called('sessions.openMember').filter(row => row.workspaceId === workspaceId).map(row => row.memberId), expected);
+      assert.equal((await readProgress(root)).progress?.steps[0].owner, reviewer.id);
+    }
+  }
+});
+
+test('initial task and startup failures leave a usable created group and persist approval details', async t => {
+  const f = await fixture(t, { chief: { permissions: { workspaceAndRepos: true } } });
+  const capped = await f.workspace('task-limit', { grouped: false });
+  const steps = Array.from({ length: MAX_STEPS }, (_, index) => ({ title: 'Task ' + index, status: 'queued' as const }));
+  await writeProgressPatch(capped, { title: 'Existing tasks', status: 'in_progress', steps }, 'user');
+  const limit = await f.rpc<NonNullable<SecretaryApproval['result']>>('groups.create', {
+    workspaceId: 'task-limit', group, initialTask: { title: 'One more task' }, startMode: 'none',
+  });
+  assert.deepEqual([limit.workspaceId, limit.createdGroup, limit.startedMembers, limit.failedStarts], ['task-limit', true, [], []]);
+  assert.match(limit.initialTaskError ?? '', /30 项任务上限/u);
+  assert.equal(limit.initialTaskId, undefined);
+  assert.equal((await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId: 'task-limit' })).group.name, group.name);
+  assert.equal((await readProgress(capped)).progress?.steps.length, MAX_STEPS);
+
+  await f.workspace('start-failure', { grouped: false });
+  const recordId = (await f.start('chief')).session.recordId!;
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'sessions.openMember' && params.memberId === 'reviewer') throw unavailable('Reviewer could not start');
+    return call.call(this, method, params);
+  });
+  const members = [...group.members, { ...group.members[0], id: 'reviewer' }];
+  const created = await f.rpc<NonNullable<SecretaryApproval['result']>>('groups.create', {
+    workspaceId: 'start-failure', group: { ...group, members }, startMode: 'all', initialTask: { title: 'Review', owner: 'reviewer' },
+  });
+  assert.deepEqual([created.initialTaskId, created.startedMembers, created.failedStarts],
+    ['step-1', ['lead'], [{ memberId: 'reviewer', error: 'Reviewer could not start' }]]);
+
+  const approvalRoot = await f.workspace('approval-limit', { grouped: false });
+  await writeProgressPatch(approvalRoot, { title: 'Existing tasks', status: 'in_progress', steps }, 'user');
+  const { approval: draft } = await f.tool<{ approval: SecretaryApproval }>(recordId, 'propose_create_group',
+    { workspaceId: 'approval-limit', group: { members: group.members }, initialTask: { title: 'One more task' }, startMode: 'none' });
+  const { approval } = await f.secretary<{ approval: SecretaryApproval }>('chief', 'approvals.approve', { id: draft.id });
+  assert.deepEqual([approval.status, approval.result?.createdGroup, approval.result?.initialTaskError], ['approved', true, limit.initialTaskError]);
+  await f.reload();
+  const item = new SecretaryItemStore(new SecretaryStore(dirname(f.dir)), 'chief', logger);
+  const persisted = (await item.readApprovals()).find(row => row.id === approval.id);
+  assert.equal(persisted?.result?.initialTaskError, limit.initialTaskError);
+  assert.ok((await f.state('chief')).chat.some(row => row.kind === 'action-result' && row.text.includes('初始任务未交办')));
+});
+
+test('task overview and secretary approval mentions resolve both identity and harness names', async t => {
+  const f = await fixture(t, { chief: { approvalMode: 'manual' } });
+  const home = dirname(f.dir), workspaceId = 'main';
+  await writeResource(home, 'identity', 'dragon', { name: '大龙女', harness: 'test-cli' });
+  await writeResource(home, 'harness', 'test-cli', { label: '小猫猫', targetId: 'test-cli', entryPath: process.execPath });
+  const members = [
+    { ...group.members[0], name: '方向1后端{identity}', identity: 'dragon' },
+    { id: 'reviewer', name: '多头审查{identity}', role: '', harness: 'test-cli' },
+  ];
+  await f.rpc('groups.update', { workspaceId, group: { ...group, secretaryId: 'chief', members } });
+  const overview = await f.rpc<{ groups: { members: unknown[] }[] }>('tasks.overview', { workspaceIds: [workspaceId] });
+  assert.deepEqual(overview.groups[0].members, [
+    { id: 'lead', name: '方向1后端大龙女', identity: 'dragon' }, { id: 'reviewer', name: '多头审查小猫猫', harness: 'test-cli' },
+  ]);
+  const recordId = (await f.start('chief')).session.recordId!;
+  const { approval } = await f.tool<{ approval: SecretaryApproval }>(recordId, 'propose_group_message',
+    { workspaceId, text: '请核对方案', mentions: ['lead', 'reviewer'] });
+  assert.deepEqual(approval.mentionNames, ['方向1后端大龙女', '多头审查小猫猫']);
 });
 
 test('secretary task and steer actions add an authenticated author while manual RPCs use the user', async t => {
@@ -321,6 +402,7 @@ test('secretary persists the live anchor through interjection, completion and re
   const interjection = chat.find(row => row.text === 'Interjection')!;
   assert.deepEqual([session.capabilities, first.message, injected.message, injected.deliveryMode],
     [{ interrupt: false, steer: true }, trigger, interjection, 'steered']);
+  assert.equal(session.running, true);
   assert.deepEqual(chat.filter(row => row.role === 'user').map(row => row.id), [trigger.id, interjection.id]);
   assert.ok(interjection.seq > trigger.seq);
   assert.deepEqual([liveTurn?.anchorSeq, liveTurn?.anchorMessageId, liveTurn?.parts[0]],
@@ -333,6 +415,63 @@ test('secretary persists the live anchor through interjection, completion and re
   assert.ok(persisted.seq > interjection.seq);
   await f.reload();
   assert.deepEqual(await answer(), persisted);
+});
+
+test('secretary reports actual steer outcomes and only auto-sends an explicitly undelivered interjection', { timeout: 5000 }, async t => {
+  const f = await fixture(t, { writer: {} }), call = Members.prototype.call;
+  const opening = deferred(), opened = deferred(), begun = deferred<Document>(), finish = deferred<Document>(), drained = deferred();
+  const sent: string[] = [];
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'sessions.open') {
+      opening.resolve();
+      await opened.promise;
+    }
+    if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: true } }];
+    if (method === 'harness.steer') {
+      if (params.text === 'Engine queued') return { accepted: true, mode: 'queued' };
+      if (params.text === 'Missed') return { accepted: false, outcome: 'not-sent', reason: 'STEER_TURN_ENDED' };
+      if (params.text === 'Unconfirmed') return { accepted: false, outcome: 'unverified', reason: 'STEER_UNVERIFIED' };
+      throw timeoutError('Steer timed out');
+    }
+    if (method !== 'harness.send') return call.call(this, method, params);
+    sent.push(String(params.messageId));
+    if (sent.length === 1) {
+      begun.resolve(params);
+      return finish.promise;
+    }
+    if (params.text === 'Normal follow-up') drained.resolve();
+    return { accepted: true, complete: true };
+  });
+  t.after(() => { opened.resolve(); finish.resolve({ accepted: true, complete: true }); });
+  type Receipt = { messageId: string; message: SecretaryMessage; deliveryMode: string };
+  const send = (text: string, busyMode?: 'steer') => f.secretary<Receipt>('writer', 'chat.send', { text, busyMode });
+  const first = await send('First request');
+  await opening.promise;
+  const waiting = (await f.state('writer')).session;
+  assert.deepEqual([waiting.busy, waiting.running], [true, false]);
+  opened.resolve();
+  const { sessionId, messageId } = await begun.promise;
+  f.live.get(String(sessionId))!.status = { state: 'running', nativeSessionId: 'thread' };
+  f.emit(String(sessionId), { type: 'turn-started', messageId });
+  assert.equal((await f.state('writer')).session.running, true);
+
+  const engineQueued = await send('Engine queued', 'steer');
+  const missed = await send('Missed', 'steer');
+  const unverified = await send('Unconfirmed', 'steer');
+  const timedOut = await send('Timed out', 'steer');
+  const normal = await send('Normal follow-up');
+  assert.deepEqual([engineQueued, missed, unverified, timedOut].map(row => row.deliveryMode),
+    ['queued', 'not-sent', 'unverified', 'unverified']);
+  const item = new SecretaryItemStore(new SecretaryStore(dirname(f.dir)), 'writer', logger);
+  assert.deepEqual((await item.readPendingTurns()).map(turn => turn.messageId), [first.messageId, missed.messageId, normal.messageId]);
+  f.live.get(String(sessionId))!.status = idle;
+  finish.resolve({ accepted: true, complete: true });
+  await drained.promise;
+  assert.deepEqual(sent, [first.messageId, missed.messageId, normal.messageId]);
+  const { chat } = await f.state('writer');
+  assert.deepEqual(chat.filter(row => row.role === 'user'), [first, engineQueued, missed, unverified, timedOut, normal].map(row => row.message));
+  assert.deepEqual(chat.filter(row => row.role === 'system').map(row => [row.replyToMessageId, row.anchorSeq]),
+    [unverified, timedOut].map(({ message }) => [message.id, message.seq]));
 });
 
 for (const interruptFails of [false, true]) {
@@ -367,7 +506,7 @@ for (const interruptFails of [false, true]) {
       await firstStarted.promise;
       const fallback = await send('Queue after the missed steer', 'steer');
       const priority = await send('Priority instruction', 'interrupt');
-      assert.deepEqual([fallback.deliveryMode, priority.deliveryMode], ['queued', interruptFails ? 'queued' : 'interrupted']);
+      assert.deepEqual([fallback.deliveryMode, priority.deliveryMode], ['not-sent', interruptFails ? 'queued' : 'interrupted']);
       assert.deepEqual(savedAtInterrupt, priority.message);
       assert.ok(questions.mock.calls.some(row => row.arguments[0] === 'turn_interrupted'));
       firstFinished.resolve({ accepted: true, complete: false });
@@ -1856,7 +1995,7 @@ test('H-5 discovers setup resources and executes create and team approvals', { t
   for (const userTags of [['长'.repeat(41)], Array.from({ length: 33 }, (_, i) => String(i))])
     await assert.rejects(f.rpc('templates.save', { group, userTags }), { code: 'INVALID_ARGUMENT' });
   const { approval: created } = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id: draft.id });
-  assert.deepEqual([created.status, created.result?.workspaceId, created.result?.initialTaskId, created.result?.startedMembers], ['approved', 'free', 'step-1', ['lead']]);
+  assert.deepEqual([created.status, created.result?.workspaceId, created.result?.initialTaskId, created.result?.startedMembers], ['approved', 'free', 'step-1', []]);
   const createdGroup = (await f.rpc<{ group: ProjectGroup }>(
     'groups.get', { workspaceId: 'free' })).group;
   const { overrideName, overrideAvatar, fallbackIdentityHints } = createdGroup.members[0];

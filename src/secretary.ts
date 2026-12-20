@@ -39,7 +39,7 @@ import {
   secretaryDisplayName, secretaryMarketGovernanceSchema, secretaryNameOf, secretaryPrimaryIdentity,
   secretarySelfSettingsSchema, secretarySettingsSchema, SecretaryStore,
   type PersistedTurn, type RegisterDeleteRollback, type SecretaryApproval, type SecretaryConfig, type SecretaryGroupBindings,
-  type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySettings, type SecretarySummary,
+  type SecretaryDeliveryMode, type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySettings, type SecretarySummary,
 } from './secretary-store.js';
 import { decideSecretaryApproval, notifyPendingApproval, runSecretaryTool, savePendingApproval, type SecretaryToolsDeps } from './secretary-tools.js';
 import { enabledMembers, hasGroupSecretary, type Project } from './store.js';
@@ -931,7 +931,7 @@ export class Secretary {
   async send(id: string, text: string, quotes?: MessageQuote[], images?: ChatImageAttachment[], channel?: ChannelSecretarySend,
     commandMode?: PrivateCommandMode, busyMode?: BusySendMode): Promise<{
       messageId: string; seq: number; commandResult?: PrivateCommandResult; message?: SecretaryMessage;
-      deliveryMode?: 'queued' | 'interrupted' | 'steered';
+      deliveryMode?: SecretaryDeliveryMode;
     }> {
     const slot = await this.requireSlot(id);
     const receipt = await slot.send(text, quotes, images, channel, commandMode, busyMode);

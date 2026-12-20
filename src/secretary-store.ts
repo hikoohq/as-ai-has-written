@@ -150,10 +150,13 @@ export interface SecretarySessionInfo {
   reason?: string;
   warnings: { code: string }[];
   busy: boolean;
+  readonly running: boolean;
   capabilities: { interrupt: boolean; steer: boolean };
   metrics?: HarnessSessionMetrics;
   tui?: Omit<TuiTakeoverInfo, 'key'>;
 }
+
+export type SecretaryDeliveryMode = 'steered' | 'queued' | 'interrupted' | 'not-sent' | 'unverified';
 
 export interface SecretarySummary {
   id: string;
@@ -324,8 +327,8 @@ export interface SecretaryApproval {
   result?: {
     messageId?: string; seq?: number; cleared?: boolean; error?: string; note?: string;
     summary?: string; data?: unknown;
-    workspaceId?: string; createdGroup?: boolean; initialTaskId?: string;
-    startedMembers?: string[]; failedStarts?: { memberId: string; error: string }[];
+    workspaceId?: string; createdGroup?: boolean; initialTaskId?: string; initialTaskError?: string;
+    startedMembers?: string[]; failedStarts?: { memberId: string; error: string }[]; startDeferred?: boolean;
     addedMembers?: string[]; failedMembers?: { memberId: string; error: string }[];
   };
 }
@@ -342,6 +345,7 @@ function compactDecidedApproval({ id, kind, createdAt, status, workspaceId, grou
     ...(result && { result: {
       messageId: result.messageId, seq: result.seq, cleared: result.cleared, error: result.error, note: result.note, summary: result.summary,
       workspaceId: result.workspaceId, createdGroup: result.createdGroup, initialTaskId: result.initialTaskId, startedMembers: result.startedMembers,
+      initialTaskError: result.initialTaskError, startDeferred: result.startDeferred,
       failedStarts: result.failedStarts, addedMembers: result.addedMembers, failedMembers: result.failedMembers,
     } }),
   };
@@ -469,6 +473,7 @@ const storedApprovalSchema = z.object({
     error: z.string().optional(),
     summary: z.string().optional(), data: z.unknown().optional(),
     note: z.string().optional(), workspaceId: z.string().optional(), createdGroup: z.boolean().optional(), initialTaskId: z.string().optional(),
+    initialTaskError: z.string().optional(), startDeferred: z.boolean().optional(),
     startedMembers: z.array(z.string()).optional(), failedStarts: z.array(memberFailureSchema).optional(),
     addedMembers: z.array(z.string()).optional(), failedMembers: z.array(memberFailureSchema).optional(),
   }).optional(),

@@ -146,15 +146,15 @@ export class SecretaryTurns {
     return !!this.unknownSessionId || (this.running?.turn.escalation && !this.pending.has(this.running.turn.messageId));
   }
 
-  enqueue(entry: SecretaryChatEntry, prompt: string, epoch: number, options?: EnqueueOptions): Promise<SecretaryMessage>;
+  enqueue(entry: SecretaryChatEntry | SecretaryMessage, prompt: string, epoch: number, options?: EnqueueOptions): Promise<SecretaryMessage>;
   enqueue(entry: SecretaryChatEntry, prompt: string, epoch: number,
     options: EnqueueOptions & { shouldWrite: () => boolean }): Promise<SecretaryMessage | undefined>;
-  async enqueue(entry: SecretaryChatEntry, prompt: string, epoch: number,
+  async enqueue(entry: SecretaryChatEntry | SecretaryMessage, prompt: string, epoch: number,
     { deadline, onQueued, patrolWorkspaceIds, priority, shouldWrite }: EnqueueOptions & { shouldWrite?: () => boolean } = {}) {
     if (this.isDisposed()) throw failedPrecondition('Secretary session has been retired.');
     const row = await this.item.withWriteLock(async () => {
       const pending = await this.item.readPendingTurns();
-      const row = await this.item.appendChat(entry, shouldWrite);
+      const row = 'id' in entry ? entry : await this.item.appendChat(entry, shouldWrite);
       if (!row) return;
       const turn: PersistedTurn = { messageId: row.id, chatSeq: row.seq, prompt, escalation: row.escalation, ...(entry.kind === 'patrol' && { patrol: true }),
         ...(priority && { priority: true }),
@@ -163,12 +163,13 @@ export class SecretaryTurns {
         ...(row.channelSource && { channelSource: row.channelSource }),
         ...(row.attachments && { attachments: row.attachments }), ...(row.mediaAttachments && { mediaAttachments: row.mediaAttachments }),
         ...(row.xAttachmentOnly && { xAttachmentOnly: true }) };
-      const behind = priority ? pending.findIndex(other => !other.sent && !other.priority) : -1;
+      const behind = pending.findIndex(other => !other.sent && !other.priority &&
+        (priority || (other.chatSeq !== undefined && other.chatSeq > row.seq)));
       pending.splice(behind < 0 ? pending.length : behind, 0, turn);
       await this.item.savePendingTurns(pending);
       const local: Turn = { ...turn, epoch, foreground: row.role === 'user' };
       this.pending.set(row.id, local);
-      if (priority) this.load(pending, epoch);
+      if (priority || behind >= 0) this.load(pending, epoch);
       if (deadline !== undefined) local.timer = setTimeout(() => {
         void this.finish(local, failedReply(idleTimeoutMessage)).catch(this.log);
       }, Math.max(0, deadline - Date.now())).unref();
@@ -179,15 +180,6 @@ export class SecretaryTurns {
     this.changed();
     this.kick();
     return row;
-  }
-
-  confirmSteered(messageId: string) {
-    return this.item.withWriteLock(async () => {
-      const pending = await this.item.readPendingTurns();
-      await this.item.savePendingTurns(pending.filter(turn => turn.messageId !== messageId));
-      this.pending.delete(messageId);
-      this.changed();
-    });
   }
 
   bufferAdoptionEvent(event: HarnessTurnEvent) {

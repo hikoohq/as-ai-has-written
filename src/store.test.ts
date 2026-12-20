@@ -509,6 +509,28 @@ test('templates keep portable settings and isolate bad files and links', async t
   assert.deepEqual([listed, issues.map(issue => issue.id)], [[{ id, ...template, userTags: ['Local review'] }], ['alias', 'broken']]);
 });
 
+test('group updates clear the previous memory mode and templates only export stateless', async t => {
+  const { home, root, workspaceId, store } = await groupFixture(t);
+  const templates = new GroupTemplates(home);
+  const updated = (lead: ProjectGroup['members'][number]) => ({ ...group, members: [lead, ...group.members.slice(1)] });
+  const set = (lead: ProjectGroup['members'][number]) => store.update({ workspaceId, group: updated(lead) });
+  const [lead, worker] = group.members;
+  const stateless = { ...lead, memoryMode: 'stateless' as const };
+  await set(stateless);
+  assert.equal((await store.project(workspaceId)).group.members[0].memoryMode, 'stateless');
+
+  await set(lead);
+  assert.ok(!Object.hasOwn((await readGroup(root))!.members[0], 'memoryMode'));
+  await set(stateless);
+  await set({ ...lead, memoryMode: 'continuous' });
+  assert.ok(!Object.hasOwn((await readGroup(root))!.members[0], 'memoryMode'));
+
+  const { id } = await templates.save({ group: { ...group, members: [stateless, { ...worker, memoryMode: 'continuous' }] } });
+  const { members } = await templates.get(id);
+  assert.equal(members[0].memoryMode, 'stateless');
+  assert.ok(!Object.hasOwn(members[1], 'memoryMode'));
+});
+
 test('templates.save returns normalized tags and restores the template if tags cannot be written', async t => {
   const { dir, rpc } = await secretaryFixture(t), home = dirname(dir);
   const id = 'delivery', path = join(home, 'templates', 'groups', id + '.json'), tagsPath = join(home, 'user-tags.json');

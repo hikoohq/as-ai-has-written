@@ -167,7 +167,8 @@ export function readWindow(events: GroupEvent[], cursor: number, ackSeq?: number
 }
 export function mustDeliverBehindCursor(reason?: string): boolean {
   return reason === 'USER_REQUESTED_RESEND' || reason === 'STEER_FALLBACK_QUEUED' ||
-    reason === AUTO_ROTATE_HANDOFF || reason === RUNTIME_FALLBACK_REQUEUE || reason === SCHEDULED_TASK || reason === USER_INTERRUPT_QUEUED;
+    reason === AUTO_ROTATE_HANDOFF || reason === RUNTIME_FALLBACK_REQUEUE || reason === SCHEDULED_TASK ||
+    reason === USER_QUEUED || reason === USER_INTERRUPT_QUEUED;
 }
 export const AUTO_ROTATE_HANDOFF = 'AUTO_ROTATE_HANDOFF';
 export const RUNTIME_FALLBACK_REQUEUE = 'RUNTIME_FALLBACK_REQUEUE';

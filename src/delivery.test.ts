@@ -114,7 +114,94 @@ test('stateless members debounce reclaim after group and direct turns and reopen
   assert.equal((await status()).memoryMode, 'continuous');
 });
 
-test('group queue keeps busy messages out of steer and interrupts only after writing the next delivery', { timeout: 5000 }, async t => {
+for (const replace of [false, true]) {
+  test(`stateless reclaim rechecks the original session after delayed steer${replace ? ' during replacement' : ''}`,
+    { timeout: 5000 }, async t => {
+      const f = await secretaryFixture(t), workspaceId = 'main', memberId = 'lead', seat = { workspaceId, memberId };
+      await f.rpc('groups.update', { workspaceId, group: {
+        ...secretaryGroup, members: [{ ...secretaryGroup.members[0], memoryMode: 'stateless' }],
+      } });
+      const firstStarted = deferred<Document>(), nextStarted = deferred<Document>(), sendFinished = deferred<HarnessTurnResult>();
+      const steerStarted = deferred(), steerFinished = deferred<{ accepted: true; mode: 'native' }>();
+      const armed = deferred<Members>(), rechecked = deferred(), checkedWhileSteering = deferred(), closed = deferred();
+      const call = Members.prototype.call, schedule = Members.prototype.scheduleIdleReclaim, find = Members.prototype.find;
+      let sends = 0, checks = 0, checkExpiry = false;
+      t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+        if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: true } }];
+        if (method === 'harness.steer') {
+          steerStarted.resolve();
+          return steerFinished.promise;
+        }
+        if (method === 'harness.send') {
+          if (++sends === 1) {
+            firstStarted.resolve(params);
+            return sendFinished.promise;
+          }
+          nextStarted.resolve(params);
+          return { accepted: true, complete: true };
+        }
+        const result = await call.call(this, method, params);
+        if (method === 'harness.closeSession') closed.resolve();
+        return result;
+      });
+      t.mock.method(Members.prototype, 'scheduleIdleReclaim', async function (this: Members, ...args: Parameters<typeof schedule>) {
+        await schedule.apply(this, args);
+        if (++checks === 1) armed.resolve(this);
+        if (checks === 2) rechecked.resolve();
+      });
+      t.mock.method(Members.prototype, 'find', async function (this: Members, ...args: Parameters<typeof find>) {
+        const session = await find.apply(this, args);
+        if (checkExpiry && this.isChanging(workspaceId, memberId)) checkedWhileSteering.resolve();
+        return session;
+      });
+      t.after(() => {
+        sendFinished.resolve({ accepted: true, complete: true, messageId: 'finished', nativeSessionId: 'thread' });
+        steerFinished.resolve({ accepted: true, mode: 'native' });
+      });
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const send = (text: string) => f.rpc('chat.send', { workspaceId, text });
+      await send('First review');
+      const active = await firstStarted.promise, sessionId = String(active.sessionId);
+      f.live.get(sessionId)!.status = { state: 'running', nativeSessionId: 'thread' };
+      f.emit(sessionId, { type: 'turn-started', messageId: active.messageId });
+      await f.rpc('chat.steer', { ...seat, text: 'Follow-up detail' });
+      await steerStarted.promise;
+      const result = { accepted: true, complete: true, messageId: String(active.messageId), nativeSessionId: 'thread' };
+      f.live.get(sessionId)!.status = { state: 'idle', nativeSessionId: 'thread' };
+      f.emit(sessionId, { type: 'turn-completed', result });
+      sendFinished.resolve(result);
+      const members = await armed.promise;
+      checkExpiry = true;
+      t.mock.timers.tick(2000);
+      await checkedWhileSteering.promise;
+      await members.store.queue.run(workspaceId, async () => {});
+      checkExpiry = false;
+      assert.equal(f.called('harness.closeSession').length, 0);
+
+      let replacementId: string | undefined;
+      if (replace) {
+        await f.rpc('members.stop', seat);
+        const replacement = await f.rpc<{ id: string }>('members.start', seat);
+        replacementId = replacement.id;
+        assert.notEqual(replacementId, sessionId);
+      }
+      steerFinished.resolve({ accepted: true, mode: 'native' });
+      await rechecked.promise;
+      t.mock.timers.tick(2000);
+      if (replacementId) {
+        await members.store.queue.run(workspaceId, async () => {});
+        assert.deepEqual(f.called('harness.closeSession').map(params => params.sessionId), [sessionId]);
+        assert.ok(f.live.has(replacementId));
+      } else {
+        await closed.promise;
+        await members.store.queue.run(workspaceId, async () => {});
+        await send('Independent review');
+        assert.notEqual((await nextStarted.promise).sessionId, sessionId);
+      }
+    });
+}
+
+test('explicit group queue survives read acknowledgement and waits behind the interrupted turn', { timeout: 5000 }, async t => {
   const f = await secretaryFixture(t), workspaceId = 'main', memberId = 'lead', seat = { workspaceId, memberId };
   const { id: sessionId } = await f.rpc<{ id: string }>('members.start', seat);
   const started = deferred<Document>(), finished = deferred<Document>(), next = deferred<Document>(), steered = deferred<Document>();
@@ -155,7 +242,12 @@ test('group queue keeps busy messages out of steer and interrupts only after wri
     [messageId, first.message.id, first.message.seq]);
 
   const queued = await send('Wait until idle', { busyMode: 'queue' });
-  const legacy = await send('Steer now', { busyMode: 'steer' });
+  const reader = groupCaller(workspaceId, memberId);
+  const { endSeq, messages } = await f.tool<{ endSeq: number; messages: Message[] }>(memberId, 'read_unread', {}, reader);
+  assert.ok(messages.some(message => message.id === queued.messageId));
+  await f.tool(memberId, 'read_unread', { ackSeq: endSeq }, reader);
+  assert.equal(deliveries((await page()).events).get(pair(queued.messageId, memberId))?.status, 'queued');
+  const legacy = await send('Steer now');
   assert.match(String((await steered.promise).text), /Steer now/);
   assert.doesNotMatch(String((await steered.promise).text), /Wait until idle/);
   const disk = (await page()).events;

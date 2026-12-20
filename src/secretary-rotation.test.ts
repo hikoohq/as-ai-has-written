@@ -265,6 +265,9 @@ test('rotation resumes an existing stopped record, skips attached native threads
 test('slash handoff shares the rotation path and keeps the new session on archive failure', async t => {
   const f = await secretaryFixture(t, { assistant: {} }), { session } = await f.start('assistant');
   const call = Members.prototype.call;
+  const summarizing = deferred(), summary = deferred<Document>();
+  const summaryResult = { accepted: true, complete: true, text: 'Retain the exact scope' };
+  t.after(() => summary.resolve(summaryResult));
   let installed = false, archives = 0;
   t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
     if (!installed) {
@@ -278,12 +281,20 @@ test('slash handoff shares the rotation path and keeps the new session on archiv
         return actual(capability, method, params, options);
       });
     }
-    if (method === 'harness.send' && String(params.text).startsWith(summaryPrompt))
-      return { accepted: true, complete: true, text: 'Retain the exact scope' };
+    if (method === 'harness.send' && String(params.text).startsWith(summaryPrompt)) {
+      f.emit(session.sessionId, { type: 'turn-started', messageId: params.messageId });
+      summarizing.resolve();
+      return summary.promise;
+    }
     return call.call(this, method, params);
   });
-  const { commandResult } = await f.secretary<{ commandResult: { previousRecordId: string; recordId: string; text: string } }>(
+  const handoff = f.secretary<{ commandResult: { previousRecordId: string; recordId: string; text: string } }>(
     'assistant', 'chat.send', { text: '/handoff release scope' });
+  await summarizing.promise;
+  const during = (await f.state('assistant')).session;
+  assert.deepEqual([during.state, during.busy, during.running], ['running', true, false]);
+  summary.resolve(summaryResult);
+  const { commandResult } = await handoff;
   assert.equal(commandResult.previousRecordId, session.recordId);
   assert.equal(commandResult.text, 'Retain the exact scope');
   assert.equal(archives, 1);

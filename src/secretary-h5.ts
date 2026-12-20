@@ -173,27 +173,18 @@ export async function applySetupApproval(deps: SecretaryToolsDeps, approval: Sec
   if (approval.kind === 'create-group' && approval.createGroup) {
     const { workspaceId: existingId, workspace, plannedRootPath, orgChart, group, initialTask, startMode } = approval.createGroup;
     await validateSetupGroup(chat.store.home, group);
+    const author = initialTask && await resolveSecretaryAuthor(chat.store.home, await item.requireConfig());
     const create = (target: typeof workspace) => chat.store.create({ workspaceId: existingId, workspace: target,
       group: { ...group, secretaryId: item.id }, initialTask });
     const created = workspace && !workspace.rootPath && plannedRootPath
       ? await create({ ...workspace, ...await approvedWorkspaceLocation(chat.store.home, plannedRootPath, workspace.storageParentDir) })
       : await create(workspace);
     const { workspaceId } = created;
-    const result: SetupResult = { workspaceId, createdGroup: true, startedMembers: [], failedStarts: [] };
     const chartSaved = await deps.onGroupCreated?.(workspaceId, orgChart);
-    if (orgChart != null && !chartSaved) result.error = '组织架构落盘失败。';
-    const owner = initialTask && (initialTask.owner ?? group.leadMemberId);
-    if (initialTask && owner) {
-      try {
-        const author = await resolveSecretaryAuthor(chat.store.home, await item.requireConfig());
-        const { step } = await tasks.assign({ workspaceId, title: initialTask.title, note: initialTask.note,
-          owner, status: 'queued', notify: true }, { kind: 'secretary', author });
-        result.initialTaskId = step.id;
-      } catch (error) {
-        return { ...result, error: (result.error ?? '') + '初始任务交办失败：' + messageOf(error) };
-      }
-    }
-    return { ...result, ...await tasks.startNewGroupMembers(created, startMode, owner) };
+    const task = await tasks.assignInitialTask(created, initialTask, author && { kind: 'secretary', author });
+    const started = await tasks.startNewGroupMembers(workspaceId, startMode);
+    return { workspaceId, createdGroup: true, ...task, ...started,
+      ...(orgChart != null && !chartSaved && { error: '组织架构落盘失败。' }) };
   }
   if (approval.kind !== 'team-plan' || !approval.teamPlan) throw invalidArgument('Approval setup details are missing.');
   const { workspaceId } = approval;
@@ -229,6 +220,8 @@ export function setupResultText(approval: SecretaryApproval) {
   const startSummary = startFailures ? ' 启动失败：' + startFailures + '。' : '';
   if (approval.kind === 'create-group') {
     return '已建成。' + (result?.initialTaskId ? ` 初始任务 #${result.initialTaskId} 已入队。` : '')
+      + (result?.initialTaskError ? ` 初始任务未交办：${result.initialTaskError}` : '')
+      + (result?.startDeferred ? ' 项目组当前未启用，成员暂未启动。' : '')
       + (result?.startedMembers?.length ? ` 已启动 ${result.startedMembers.length} 位成员。` : '')
       + startSummary;
   }

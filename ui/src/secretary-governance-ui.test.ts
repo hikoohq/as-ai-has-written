@@ -772,4 +772,89 @@ describe("secretary view quota filtering and single-flight refresh (P0-3b)", () 
       (globalThis as Record<string, unknown>).HTMLIFrameElement = prevGlobals.iframe;
     }
   });
+
+  it("invalidates stale pre-save secretary.get reads so late responses cannot revert committed edits even if trailing read fails", async () => {
+    const prevGlobals = {
+      act: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+      doc: (globalThis as Record<string, unknown>).document,
+      win: (globalThis as Record<string, unknown>).window,
+      iframe: (globalThis as Record<string, unknown>).HTMLIFrameElement,
+    };
+    const { doc, container, StubIFrame } = createMinimalReactContainer();
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    (globalThis as Record<string, unknown>).document = doc;
+    (globalThis as Record<string, unknown>).window = globalThis;
+    (globalThis as Record<string, unknown>).HTMLIFrameElement = StubIFrame;
+
+    const pending: Array<{ resolve: (v: SecretaryStateResponse) => void; reject: (e: Error) => void }> = [];
+    const loadedNames: string[] = [];
+    const bridge = {
+      invoke: async <T = unknown>() =>
+        new Promise<T>((resolve, reject) => {
+          pending.push({ resolve: (v) => resolve(v as T), reject });
+        }),
+    };
+    const makeResp = (name: string): SecretaryStateResponse => ({
+      config: { id: "sec-1", name, enabled: true, identity: "id-1" } as SecretaryStateResponse["config"],
+      session: { state: "idle", sessionId: "s1", warnings: [], busy: false, capabilities: { interrupt: false } },
+      chat: [],
+      hasMore: false,
+      oldestSeq: null,
+      approvals: [],
+      pendingApprovals: 0,
+      managedGroupIds: [],
+      soul: "",
+      memory: "",
+    });
+
+    let api!: { loadDetail: () => Promise<void>; invalidateReads: () => void };
+    function Harness() {
+      const loader = useSecretaryDetailLoader({
+        bridge,
+        secretaryId: "sec-1",
+        refreshSignal: 0,
+        onHydrateReset: () => {},
+        onLoaded: (next) => { loadedNames.push(next.config.name ?? ""); },
+        onDeleted: () => {},
+      });
+      api = { loadDetail: () => loader.loadDetail(), invalidateReads: loader.invalidateReads };
+      return null;
+    }
+
+    const root = createRoot(container as unknown as Element);
+    try {
+      await React.act(async () => { root.render(React.createElement(Harness)); });
+      assert.equal(pending.length, 1); // Read A started before save
+
+      // Post-save secretaryChanged queues while Read A is still in-flight, then save commits B & invalidates Read A.
+      await React.act(async () => {
+        void api.loadDetail();
+        api.invalidateReads();
+      });
+      // Invalidation immediately launches a fresh post-save Read B instead of staying blocked on stale Read A.
+      assert.equal(pending.length, 2);
+
+      // Late pre-save Read A arrives -> must be ignored completely!
+      await React.act(async () => {
+        pending[0]!.resolve(makeResp("stale-A"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      assert.deepEqual(loadedNames, []);
+
+      // Post-save trailing Read B fails -> committed state is still untouched (never reverted to stale-A).
+      await React.act(async () => {
+        pending[1]!.reject(new Error("transient read failure"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      assert.deepEqual(loadedNames, []);
+    } finally {
+      await React.act(async () => { root.unmount(); });
+      (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevGlobals.act;
+      (globalThis as Record<string, unknown>).document = prevGlobals.doc;
+      (globalThis as Record<string, unknown>).window = prevGlobals.win;
+      (globalThis as Record<string, unknown>).HTMLIFrameElement = prevGlobals.iframe;
+    }
+  });
 });

@@ -351,7 +351,6 @@ export function useSecretaryDetailLoader(params: {
   const loadSeqRef = useRef(0);
   const inFlightRef = useRef<{ seq: number; promise: Promise<void> } | null>(null);
   const pendingTrailingRef = useRef(false);
-  const mountedRef = useRef(true);
   const deletedReportedRef = useRef<string | null>(null);
   const onHydrateResetRef = useRef(onHydrateReset);
   onHydrateResetRef.current = onHydrateReset;
@@ -359,13 +358,6 @@ export function useSecretaryDetailLoader(params: {
   onLoadedRef.current = onLoaded;
   const onDeletedRef = useRef(onDeleted);
   onDeletedRef.current = onDeleted;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   const loadDetail = useCallback(
     (opts: { hydrate?: boolean } = {}): Promise<void> => {
@@ -377,15 +369,14 @@ export function useSecretaryDetailLoader(params: {
       const seq = ++loadSeqRef.current;
       pendingTrailingRef.current = false;
       if (opts.hydrate) setLoading(true);
-      let settled = false;
       const promise = (async () => {
         try {
           const next = await bridge.invoke<SecretaryStateResponse>("secretary.get", { secretaryId, limit: 1 });
-          if (seq !== loadSeqRef.current || !mountedRef.current) return;
+          if (seq !== loadSeqRef.current) return;
           setLoadError("");
           onLoadedRef.current(next, opts);
         } catch (err) {
-          if (seq !== loadSeqRef.current || !mountedRef.current) return;
+          if (seq !== loadSeqRef.current) return;
           if (isSecretaryNotFoundError(err)) {
             pendingTrailingRef.current = false;
             setLoadError("");
@@ -397,16 +388,15 @@ export function useSecretaryDetailLoader(params: {
           }
           setLoadError(formatVortexError(err));
         } finally {
-          settled = true;
-          if (seq === loadSeqRef.current && mountedRef.current) setLoading(false);
+          if (seq === loadSeqRef.current) setLoading(false);
           if (inFlightRef.current?.seq === seq) inFlightRef.current = null;
-          if (pendingTrailingRef.current && seq === loadSeqRef.current && mountedRef.current) {
+          if (pendingTrailingRef.current && seq === loadSeqRef.current) {
             pendingTrailingRef.current = false;
             void loadDetailRef.current();
           }
         }
       })();
-      if (!settled) inFlightRef.current = { seq, promise };
+      inFlightRef.current = { seq, promise };
       return promise;
     },
     [bridge, secretaryId],
@@ -415,6 +405,14 @@ export function useSecretaryDetailLoader(params: {
   const loadDetailRef = useRef(loadDetail);
   loadDetailRef.current = loadDetail;
   const lastRefreshSignal = useRef(refreshSignal);
+
+  const invalidateReads = useCallback(() => {
+    const hadPending = pendingTrailingRef.current;
+    loadSeqRef.current += 1;
+    inFlightRef.current = null;
+    pendingTrailingRef.current = false;
+    if (hadPending) void loadDetailRef.current();
+  }, []);
 
   useEffect(() => {
     deletedReportedRef.current = null;
@@ -430,7 +428,7 @@ export function useSecretaryDetailLoader(params: {
     void loadDetailRef.current();
   }, [refreshSignal]);
 
-  return { loading, loadError, loadDetail };
+  return { loading, loadError, loadDetail, invalidateReads };
 }
 
 export function SecretaryDetailEditor({
@@ -471,7 +469,7 @@ export function SecretaryDetailEditor({
   const [chiefBusy, setChiefBusy] = useState(false);
   const [quickReplaceOpen, setQuickReplaceOpen] = useState(false);
 
-  const { loading, loadError, loadDetail } = useSecretaryDetailLoader({
+  const { loading, loadError, loadDetail, invalidateReads } = useSecretaryDetailLoader({
     bridge,
     secretaryId,
     refreshSignal,
@@ -937,6 +935,7 @@ export function SecretaryDetailEditor({
         await bridge.invoke("secretary.configure", validated.payload);
       }
       setConfirmReassignSave(false);
+      invalidateReads();
       syncedBaselineRef.current = { key: submittedKey, snapshot: validated.savedDraft };
       pageDraft.setDraft((cur) => (equalSecretaryDraft(cur, submittedSnapshot) ? validated.savedDraft : cur));
       pageDraft.commit(validated.savedDraft, submittedKey);
@@ -949,8 +948,6 @@ export function SecretaryDetailEditor({
         : t("written.sec.savedAll", "秘书配置已保存。");
       toast.push({ tone: "ok", text: savedMsg, sound: "knock" });
       onStatus(savedMsg);
-      void loadDetail();
-      void Promise.resolve(onRefreshAll()).catch(() => undefined);
     } catch (err) {
       const msg = formatVortexError(err);
       setSaveError(msg);

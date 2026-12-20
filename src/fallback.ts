@@ -188,27 +188,20 @@ export interface MemberFallbackStatus {
 const identityKey = (ref: CoreIdentityRef) => ref.identity ? 'identity:' + ref.identity : 'harness:' + ref.harness;
 
 export type FallbackIdentity = Pick<CoreIdentityItem, 'ref' | 'pendingSetup' | 'issues'>;
-const fallbackBindingsInFlight = new WeakMap<PluginHostBridge, Promise<Set<string>>>();
 
-export function unavailableFallbackBindings(host: PluginHostBridge, identities?: readonly FallbackIdentity[]) {
-  const pending = fallbackBindingsInFlight.get(host);
-  if (pending) return pending;
-
-  const result = Promise.all([
+export async function unavailableFallbackBindings(host: PluginHostBridge, identities?: readonly FallbackIdentity[]) {
+  const [items, engines] = await Promise.all([
     identities ?? host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list', { includeDefault: true })
       .then(result => result.identities),
     host.callCapability<{ harnesses: { id: string; available: boolean; granted?: boolean }[] }>(
       'hikoo.core', 'harnesses.list', {}).catch(() => undefined),
-  ]).then(([items, engines]) => {
-    const unavailable = new Set(items.filter(item => item.pendingSetup || item.issues.some(issue => issue.severity === 'error'))
-      .map(item => identityKey(item.ref)));
-    for (const engine of engines?.harnesses ?? []) {
-      if (!engine.available || engine.granted === false) unavailable.add(identityKey({ harness: engine.id }));
-    }
-    return unavailable;
-  }).finally(() => fallbackBindingsInFlight.delete(host));
-  fallbackBindingsInFlight.set(host, result);
-  return result;
+  ]);
+  const unavailable = new Set(items.filter(item => item.pendingSetup || item.issues.some(issue => issue.severity === 'error'))
+    .map(item => identityKey(item.ref)));
+  for (const engine of engines?.harnesses ?? []) {
+    if (!engine.available || engine.granted === false) unavailable.add(identityKey({ harness: engine.id }));
+  }
+  return unavailable;
 }
 
 function bindingUnavailableReason(ref: CoreIdentityRef, catalog: Catalog, adapterTargets: ReadonlySet<string>,

@@ -8,30 +8,10 @@ import { writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { deferred, fixtureContext, fixtureHost, fixtureMcp, fixturePlugin, groupCaller, until } from '../testing/groups.js';
 import { PLUGIN_ID } from './contract.js';
-import { unavailableFallbackBindings } from './fallback.js';
 import type { Secretary } from './secretary.js';
 import type { SecretaryApproval, SecretarySummary } from './secretary-store.js';
 
 type View = Awaited<ReturnType<Secretary['get']>>;
-
-test('fallback availability shares concurrent RPCs and reads fresh bindings after settlement', async t => {
-  let granted = false;
-  const call = t.mock.fn((method: string) => {
-    if (method === 'identities.list') return { identities: [] };
-    if (method === 'harnesses.list') return { harnesses: [{ id: 'primary', available: true, granted }] };
-    assert.fail('Unexpected method ' + method);
-  });
-  const host = fixtureHost(call);
-  const read = () => unavailableFallbackBindings(host);
-  const [first, concurrent] = await Promise.all([read(), read()]);
-  assert.deepEqual(first, new Set(['harness:primary']));
-  assert.deepEqual(concurrent, first);
-  assert.deepEqual(call.mock.calls.map(({ arguments: [method] }) => method), ['identities.list', 'harnesses.list']);
-
-  granted = true;
-  assert.deepEqual(await read(), new Set());
-  assert.equal(call.mock.callCount(), 4);
-});
 
 async function fixture(t: TestContext, modelFamilies = false) {
   const dir = await mkdtemp(join(tmpdir(), 'secretary-fallback-')), home = join(dir, 'home');

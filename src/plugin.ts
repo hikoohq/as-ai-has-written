@@ -8,12 +8,13 @@ import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
 import { groupImageScope, imageReadInput, imageUploadInput, readImage, uploadImage, type AttachmentScope } from './attachments.js';
 import { AskUserCoordinator, askUserInputs } from './ask-user.js';
-import { GROUP_TOOLS, initialTaskSchema, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS, startModeSchema,
+import { GROUP_TOOLS, groupUsageRangeSchema, initialTaskSchema, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS, startModeSchema,
   setupWorkspaceSchema, workspaceInspectTargetsSchema, type WorkspaceCleanupSummary, type WorkspaceInspectTargetsResult } from './contract.js';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
 import { createStoreQueue, GroupStore, hasGroupSecretary, id, isActiveGroup, text, type InactiveGroupSaved, type ProjectGroup } from './store.js';
 import { ScheduledTasksService, type ScheduledTaskHost } from './scheduled-tasks.js';
 import { getGroupUsage } from './group-usage.js';
+import { getSecretaryUsage } from './secretary-usage.js';
 import { HistorianService, historianInputs } from './historian.js';
 import {
   EvalScenarioDistiller,
@@ -49,6 +50,7 @@ import { Tasks, taskAssignSchema, taskReassignSchema, taskSetStatusSchema, type 
 import { memberDisplayName, memberRef, resolveMemberIdentityName } from './rules.js';
 import { ListPrefsStore, listPrefsSetInput, listPrefsSetManyInput } from './list-prefs.js';
 import {
+  SecretaryStore,
   secretaryAttachInputSchema, secretaryConfigureInputSchema, secretaryCreateInputSchema, secretaryDecideInputSchema, secretaryDeleteInputSchema,
   secretaryBinding, secretaryDisplayName, secretaryGetInputSchema, secretaryRotateInputSchema, secretarySendInputSchema, secretarySetGroupsInputSchema, secretaryTargetInputSchema,
 } from './secretary-store.js';
@@ -561,6 +563,7 @@ export const createAsAiHasWrittenPlugin = (
     (secretaryId, messageId, outcome) => channelBridge.onSecretaryFailure(secretaryId, messageId, outcome),
     configs => channelBridge.countBindingsBySecretary(configs), id => channelBridge.hasExplicitBindingsForSecretary(id),
     (id, configs, nextChiefId, registerRollback) => channelBridge.unbindSecretary(id, configs, nextChiefId, registerRollback), quota, historianMode);
+  const secretaryUsageStore = new SecretaryStore(store.home);
   const secretaryFallback = secretary.attachFallback(quota, kit.queue);
   quota.setChangeHandler(() => { fallback.quotaChanged(); secretaryFallback.quotaChanged(); });
   quota.setAlertHandler((snapshot, meta) => secretary.notifyQuotaAlert(snapshot, meta));
@@ -942,7 +945,7 @@ export const createAsAiHasWrittenPlugin = (
       },
     }),
     'groups.usage.get': ownUi({
-      input: workspaceInput.extend({ range: z.enum(['today', '7d', '30d', 'all']).default('all') }),
+      input: workspaceInput.extend({ range: groupUsageRangeSchema.default('all') }),
       handler: ({ workspaceId, range }) => getGroupUsage(store, context.host, workspaceId, range),
     }),
     'usage.quotaAccounts': ownUi({
@@ -1229,6 +1232,10 @@ export const createAsAiHasWrittenPlugin = (
     'secretary.get': ownUi({
       input: secretaryGetInputSchema,
       handler: p => p.beforeSeq === undefined ? secretary.get(p.secretaryId, p.limit) : secretary.getPage(p.secretaryId, p.limit, p.beforeSeq),
+    }),
+    'secretary.usage.get': ownUi({
+      input: secretaryTargetInputSchema.extend({ range: groupUsageRangeSchema.default('all') }),
+      handler: ({ secretaryId, range }) => getSecretaryUsage(secretaryUsageStore, context.host, secretaryId, range),
     }),
     'secretary.create': ownUi({ input: secretaryCreateInputSchema, handler: p => secretary.create(p) }, 'secretary-config'),
     'secretary.configure': ownUi({ input: secretaryConfigureInputSchema, handler: ({ secretaryId, ...settings }) => secretary.configure(secretaryId, settings) }, 'secretary-config'),

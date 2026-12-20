@@ -45,6 +45,8 @@ import {
 } from "./SecretaryApprovalModeField.js";
 import { SecretaryApprovals } from "./SecretaryApprovals.js";
 import { SecretaryChatList } from "./SecretaryChatList.js";
+import { formatUsageCompactTokens } from "./GroupUsageDrawer.js";
+import { SecretaryUsageDrawer } from "./SecretaryUsageDrawer.js";
 import { SecretaryManagedGroupsBar } from "./SecretaryManagedGroupsBar.js";
 import { partitionManagedGroups } from "./secretary-managed-groups.js";
 import { buildGroupInactiveReasons } from "./secretary-archived-filter.js";
@@ -88,7 +90,7 @@ import {
   Icon, isErrorSessionState, labelForSecretaryState, resolveSecretaryAvatar, resolveSecretaryIdentity, resolveTuiCapabilities, secretaryDisplayName, secretaryListKey, shortNativeId, toneForSecretaryState,
   type BusySendMode, type ChatAttachmentItem, type GroupSummary, type HarnessNativeCommand, type HarnessSessionMetrics, type ListPrefs, type PrivateCommandMode, type PrivateCommandResult,
   type SecretaryApproval, type SecretaryApprovalMode, type SecretaryChatPageResponse, type SecretaryHandoffRequest,
-  type SecretaryMessage, type SecretaryRotateResponse, type SecretaryStateResponse, type StandardIdentityItem,
+  type SecretaryMessage, type SecretaryRotateResponse, type SecretaryStateResponse, type SecretaryUsageResponse, type StandardIdentityItem,
   type TaskOverviewGroup, type TaskOverviewResponse,
 } from "./types.js";
 
@@ -163,6 +165,9 @@ export function SecretaryView({
   const [confirmInterruptTui, setConfirmInterruptTui] = useState(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [usageDrawerOpen, setUsageDrawerOpen] = useState(false);
+  const [usageBadge, setUsageBadge] = useState<{ totalTokens: number | null; requests: number } | null>(null);
+  const usageBadgeSeqRef = useRef(0);
   const { preferences, setPreferences } = useUiPreferences();
   const [draft, setDraft] = useState(() => readSecretaryDraft(secretaryId));
   const draftRef = useRef(draft);
@@ -254,7 +259,7 @@ export function SecretaryView({
     hasMoreOlder: hasMore,
     liveSignal,
     visible,
-    active: visible && !confirmAutoAll && !confirmInterruptTui && !confirmRotate && !confirmReset,
+    active: visible && !confirmAutoAll && !confirmInterruptTui && !confirmRotate && !confirmReset && !usageDrawerOpen,
     modalScope: "background",
     onAtBottomChange: handleAtBottomChange,
   });
@@ -321,6 +326,9 @@ export function SecretaryView({
   useEffect(() => {
     taskOverviewSeqRef.current++;
     setRightPreview(null);
+    setUsageDrawerOpen(false);
+    setUsageBadge(null);
+    usageBadgeSeqRef.current += 1;
     notFoundReportedRef.current = null;
     deletedRef.current = false;
     return () => {
@@ -328,6 +336,47 @@ export function SecretaryView({
       liveTurnBuf.cancel();
     };
   }, [secretaryId, liveTurnBuf]);
+
+  const fetchSecretaryUsageBadge = useCallback(
+    async (targetSecretaryId: string) => {
+      if (!bridge || !targetSecretaryId) return;
+      const seq = ++usageBadgeSeqRef.current;
+      try {
+        const res = await bridge.invoke<SecretaryUsageResponse>("secretary.usage.get", {
+          secretaryId: targetSecretaryId,
+          range: "all",
+        });
+        if (!mountedRef.current || seq !== usageBadgeSeqRef.current) return;
+        setUsageBadge({
+          totalTokens: res.cumulative.totals.totalTokens,
+          requests: res.cumulative.totals.requests,
+        });
+      } catch {
+        // Silent degradation on lightweight header badge; full error is surfaced inside SecretaryUsageDrawer.
+      }
+    },
+    [bridge],
+  );
+
+  useEffect(() => {
+    if (!visible || !bridge || !secretaryId) return;
+    void fetchSecretaryUsageBadge(secretaryId);
+    return () => {
+      usageBadgeSeqRef.current += 1;
+    };
+  }, [visible, bridge, secretaryId, fetchSecretaryUsageBadge]);
+
+  const handleSecretaryUsageSummaryLoaded = useCallback(
+    (summary: SecretaryUsageResponse) => {
+      if (summary.secretaryId !== secretaryId) return;
+      usageBadgeSeqRef.current += 1;
+      setUsageBadge({
+        totalTokens: summary.cumulative.totals.totalTokens,
+        requests: summary.cumulative.totals.requests,
+      });
+    },
+    [secretaryId],
+  );
 
   const handleSecretaryDeleted = useCallback(
     (notifyList = true) => {
@@ -1545,6 +1594,12 @@ export function SecretaryView({
       onSelect: () => onOpenSecretaryConfig(secretaryId),
     },
     {
+      id: "usage",
+      label: t("written.sec.usage.moreMenu", "Token 与额度用量"),
+      icon: <Icon name="context" />,
+      onSelect: () => setUsageDrawerOpen(true),
+    },
+    {
       id: "enter-tui",
       label: t("written.sec.more.tui", "原生 TUI"),
       icon: <Icon name="terminal" />,
@@ -1661,6 +1716,25 @@ export function SecretaryView({
                       : t("written.action.retryStart", "重试启动")}
                 </Button>
               )}
+              <Button
+                size="small"
+                variant="quiet"
+                className="written-usage-entry-btn"
+                data-action="open-secretary-usage"
+                title={t(
+                  "written.sec.usage.entryBtnTitle",
+                  "查看秘书本次会话与累计 Token、5h/7d 额度消耗与等效 API 费用",
+                )}
+                onClick={() => setUsageDrawerOpen(true)}
+              >
+                <Icon name="context" />
+                <span>{t("written.usage.entryBtn", "用量")}</span>
+                {usageBadge && ((usageBadge.totalTokens ?? 0) > 0 || usageBadge.requests > 0) && (
+                  <span className="written-usage-entry-badge sp-mono">
+                    {formatUsageCompactTokens(usageBadge.totalTokens)}
+                  </span>
+                )}
+              </Button>
               <Button
                 size="small"
                 variant="quiet"
@@ -1997,6 +2071,15 @@ export function SecretaryView({
           void commitApprovalMode("auto-all");
         }}
         onCancel={() => setConfirmAutoAll(false)}
+      />
+
+      <SecretaryUsageDrawer
+        open={usageDrawerOpen}
+        secretaryId={secretaryId}
+        secretaryName={secretaryName}
+        onClose={() => setUsageDrawerOpen(false)}
+        onSummaryLoaded={handleSecretaryUsageSummaryLoaded}
+        onStatus={onStatus}
       />
     </>
   );

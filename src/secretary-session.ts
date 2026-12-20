@@ -421,7 +421,9 @@ export class SecretarySlot {
   private async resume(config: SecretaryConfig, fingerprint: string, permissionMode: ExecutionPermissionMode | undefined, legacyFingerprint?: string) {
     if (!config.sessionRecordId || !config.identityFingerprint ||
         (config.identityFingerprint !== fingerprint && config.identityFingerprint !== legacyFingerprint)) return;
-    try { return await this.members.call<Opened>('sessions.resume', { recordId: config.sessionRecordId, permissionMode: permissionMode ?? 'inherit' }); }
+    try { return await this.members.call<Opened>('sessions.resume', {
+      recordId: config.sessionRecordId, secretaryId: this.id, permissionMode: permissionMode ?? 'inherit',
+    }); }
     catch (error) {
       const code = errorCode(error);
       if (code === 'RECORD_NOT_FOUND') return;
@@ -564,7 +566,7 @@ export class SecretarySlot {
           if (!this.current(epoch)) return;
           opened = await this.members.call<Opened>('sessions.open', {
             ...(identity.kind === 'identity' ? { identity: identity.id } : { harness: identity.id }),
-            cwd, extra, hostMcp: [{ name: HOST_MCP_BY_SCOPE.secretary }], permissionMode: permissionMode ?? 'inherit',
+            cwd, extra, secretaryId: this.id, hostMcp: [{ name: HOST_MCP_BY_SCOPE.secretary }], permissionMode: permissionMode ?? 'inherit',
             ...(nativeSessionId ? { nativeSessionId } : {}),
             ...(predecessorRecordId && { predecessorRecordId }),
             ...(handoff && { handoff: { prompt: handoff.prompt, ...(predecessorRecordId && { previousRecordId: predecessorRecordId }) } }),

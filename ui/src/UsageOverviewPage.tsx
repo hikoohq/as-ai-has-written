@@ -260,7 +260,7 @@ export function UsageOverviewPage({
             <p className="written-usage-subtitle">
               {t(
                 "written.usage.page.subtitle",
-                "汇总万径通网关、官方账号池与本机原生 CLI 的全站 Token 消耗，支持按项目组 × 成员 / 身份 / 账号 / 引擎 / 模型交叉筛选与明细下钻；卸载万径通仍完整可用。",
+                "汇总万径通网关、官方账号池与本机原生 CLI 的全站 Token、等效 API 费用与 5h/7d 周期额度消耗，支持多维交叉筛选与明细下钻；卸载万径通仍按内置参考价完整可用。",
               )}
             </p>
           </div>

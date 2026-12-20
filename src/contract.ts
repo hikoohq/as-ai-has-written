@@ -1,6 +1,7 @@
 import { CHANNEL_ATTACHMENT_KINDS, CHANNEL_BRIDGE_CAPABILITY, EXECUTION_PERMISSION_MODES, invalidArgument, isValidHikooId, MARKET_RESOURCE_KINDS,
   MAX_WORKSPACE_CLONED_PATHS, OFFICIAL_MARKET_CATEGORIES, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR,
-  type MarketProvenance, type PluginManifest, type RuntimeUsageTotals, type UnifiedUsageRowSource } from '@hikoo-core/ai-law-contracts';
+  type MarketProvenance, type PluginManifest, type RowQuotaConsumptionSummary, type RuntimeUsageTotals,
+  type UnifiedQuotaConsumptionSummary, type UnifiedUsageRow, type UnifiedUsageRowSource } from '@hikoo-core/ai-law-contracts';
 import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { optionalSingleLine, progressPatchSchema, progressToolSchema, singleLine } from './progress.js';
 import { hasQuoteNotes, messageQuotesSchema } from './quotes.js';
@@ -56,9 +57,10 @@ export const idleWatchConfigSchema = z.object({
   lanes: idleWatchLanes.optional(),
 });
 export type GroupIdleWatchConfig = z.output<typeof idleWatchConfigSchema>;
-export type GroupUsageRange = 'today' | '7d' | '30d' | 'all';
-export type GroupUsageCoverageNote = 'window_90d' | 'gateway_offline_degraded' | 'history_boundary' | 'subscription_or_unpriced';
-export type GroupUsageMetrics = RuntimeUsageTotals;
+export const groupUsageRangeSchema = z.enum(['today', '7d', '30d', 'all']);
+export type GroupUsageRange = z.output<typeof groupUsageRangeSchema>;
+export type GroupUsageCoverageNote = 'window_90d' | 'gateway_offline_degraded' | 'history_boundary' | 'subscription_or_unpriced' | 'quota_apportioned';
+export type GroupUsageMetrics = RuntimeUsageTotals & { cacheSavedUsd?: number | null };
 
 export interface GroupMemberIdentityUsage extends GroupUsageMetrics {
   identityId?: string;
@@ -66,6 +68,8 @@ export interface GroupMemberIdentityUsage extends GroupUsageMetrics {
   role: 'primary' | 'fallback' | 'historical' | 'unattributed';
   source: UnifiedUsageRowSource;
   priceSource?: string;
+  billing?: UnifiedUsageRow['billing'];
+  quotaConsumption?: RowQuotaConsumptionSummary;
 }
 
 export interface GroupMemberUsage {
@@ -79,6 +83,7 @@ export interface GroupMemberUsage {
   totals: GroupUsageMetrics;
   shareRatio: number | null;
   identities: GroupMemberIdentityUsage[];
+  quotaConsumption?: RowQuotaConsumptionSummary;
 }
 
 export interface GroupUsageResponse {
@@ -90,6 +95,29 @@ export interface GroupUsageResponse {
   gatewayAvailable: boolean;
   totals: GroupUsageMetrics;
   members: GroupMemberUsage[];
+  coverageNotes: GroupUsageCoverageNote[];
+  updatedAt?: string;
+  quotaConsumption?: UnifiedQuotaConsumptionSummary;
+}
+
+export type SecretaryUsageRange = GroupUsageRange;
+export type SecretaryUsageIdentityRow = GroupMemberIdentityUsage;
+export interface SecretaryUsageSection {
+  totals: GroupUsageMetrics;
+  quotaConsumption?: UnifiedQuotaConsumptionSummary;
+  identities: SecretaryUsageIdentityRow[];
+}
+export interface SecretaryUsageResponse {
+  secretaryId: string;
+  secretaryName: string;
+  range: SecretaryUsageRange;
+  fromDate: string;
+  toDate: string;
+  currentSessionRecordId?: string;
+  dataMode: 'full' | 'local-only';
+  gatewayAvailable: boolean;
+  currentSession: SecretaryUsageSection;
+  cumulative: SecretaryUsageSection;
   coverageNotes: GroupUsageCoverageNote[];
   updatedAt?: string;
 }

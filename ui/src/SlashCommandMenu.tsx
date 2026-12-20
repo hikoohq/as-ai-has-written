@@ -30,7 +30,7 @@ export interface SlashCommandMenuProps {
   activeIndex: number;
   onHover: (index: number) => void;
   onSelect: (command: SlashMenuItem) => void;
-  onClose?: (restoreFocus?: boolean) => void;
+  onClose: (restoreFocus?: boolean) => void;
 }
 
 function renderUsage(item: SlashMenuItem) {
@@ -120,7 +120,7 @@ export function SlashCommandMenu({
 
   return (
     <CommandMenuPopover
-      open={commandItems.length > 0 && Boolean(anchorEl)}
+      open={commandItems.length > 0}
       anchorEl={anchorEl}
       items={commandItems}
       activeIndex={activeIndex}
@@ -129,9 +129,7 @@ export function SlashCommandMenu({
         const match = itemById.get(picked.id);
         if (match) onSelect(match);
       }}
-      onClose={(restoreFocus) => {
-        onClose?.(restoreFocus);
-      }}
+      onClose={onClose}
       ariaLabel={t("written.slash.menuAria", "斜杠命令")}
       maxWidth={560}
       className="written-slash-popover"

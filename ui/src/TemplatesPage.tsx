@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isEvaluationFeatureEnabled } from "@hikoo-core/ai-law-contracts";
 import {
+  ActionableErrorNotice,
   AvatarBadge,
   MarketPanel,
   buildOriginFilterField,
@@ -44,7 +45,9 @@ import { resolveBrowseTemplatesTarget } from "./onboarding-nav.js";
 import { inspectTemplatePendingSetup } from "./pending-setup.js";
 import { TemplateEditorPane, type TemplateDraftPreview, type TemplateSavePayload } from "./TemplateEditorPane.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
+import { WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import {
+  clearStaleSubViewHash,
   formatDocTime,
   Icon,
   memberDisplayName,
@@ -112,6 +115,7 @@ export function TemplatesPage({
   const [templates, setTemplates] = useState<GroupTemplateItem[]>([]);
   const [issues, setIssues] = useState<{ id?: string; file: string; message: string }[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [mode, setMode] = useState<ListDetailMode>("split");
   const [mobileView, setMobileView] = useState<"list" | "detail">("list");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -161,6 +165,7 @@ export function TemplatesPage({
   const justCreatedTimerRef = useRef<number | null>(null);
 
   const loadSeqRef = useRef(0);
+  const templatesLoadedRef = useRef(false);
   const templatesDirtyRef = useRef(false);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -184,17 +189,23 @@ export function TemplatesPage({
       if (seq !== loadSeqRef.current) return;
       setTemplates(list);
       setIssues(res.issues ?? []);
+      setLoadError(null);
+      templatesLoadedRef.current = true;
       setSelectedId((prev) => (prev && list.some((t) => t.id === prev) ? prev : (list[0]?.id ?? null)));
       templatesDirtyRef.current = false;
     } catch (err) {
       if (throwOnError) throw err;
       if (seq !== loadSeqRef.current) return;
       templatesDirtyRef.current = true;
-      onStatus(formatVortexError(err), true);
+      if (!templatesLoadedRef.current) {
+        setLoadError(err);
+      } else {
+        toast.push({ tone: "error", text: formatVortexError(err) });
+      }
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [bridge, onStatus]);
+  }, [bridge, toast]);
 
   useEffect(() => {
     if (active) void loadTemplates();
@@ -743,6 +754,12 @@ export function TemplatesPage({
               empty={
                 creatingNew ? (
                   <span hidden />
+                ) : loadError != null && templates.length === 0 ? (
+                  <ActionableErrorNotice
+                    error={loadError}
+                    overrides={WRITTEN_ERROR_OVERRIDES}
+                    onRetry={() => void loadTemplates()}
+                  />
                 ) : (
                   <EmptyState
                     inline
@@ -836,6 +853,14 @@ export function TemplatesPage({
               }}
               onCancelNew={requestCancelCreate}
             />
+          ) : loadError != null && templates.length === 0 ? (
+            <div className="written-empty-center">
+              <ActionableErrorNotice
+                error={loadError}
+                overrides={WRITTEN_ERROR_OVERRIDES}
+                onRetry={() => void loadTemplates()}
+              />
+            </div>
           ) : (
             <div className="written-empty-center">
               <EmptyState
@@ -997,19 +1022,23 @@ export function TemplatesPage({
     setCreatingNew(false);
     setCreateExiting(false);
     setActiveView("mine");
+    clearStaleSubViewHash("templates");
     setSelectedId(templateId);
     if (mode === "list") setMode("split");
     setMobileView("detail");
   };
 
   const switchTemplatesTab = useCallback(
-    (nextRaw: string, onCommitted?: () => void) => {
+    (nextRaw: string, onCommitted?: () => void, opts?: { fromUser?: boolean }) => {
       const nextView: "mine" | "market" = nextRaw === "market" ? "market" : "mine";
+      const fromUser = opts?.fromUser !== false;
       const apply = () => {
         setActiveView(nextView);
+        if (fromUser) clearStaleSubViewHash("templates");
         onCommitted?.();
       };
       if (nextView === activeView) {
+        if (fromUser) clearStaleSubViewHash("templates");
         onCommitted?.();
         return;
       }
@@ -1097,7 +1126,7 @@ export function TemplatesPage({
     if (initialTabSeq <= 0 || initialTabSeq === lastTabSeqRef.current) return;
     lastTabSeqRef.current = initialTabSeq;
     const target = resolveTemplatesTabNav(initialTab);
-    if (target) switchTemplatesTab(target.tab);
+    if (target) switchTemplatesTab(target.tab, undefined, { fromUser: false });
   }, [initialTab, initialTabSeq, switchTemplatesTab]);
 
   useEffect(() => {
@@ -1105,7 +1134,7 @@ export function TemplatesPage({
     handledOnboardingBrowseSeqRef.current = onboardingBrowseRequest.seq;
     onOnboardingBrowseHandled?.(onboardingBrowseRequest.seq);
     const target = resolveBrowseTemplatesTarget(onboardingBrowseRequest.tab);
-    switchTemplatesTab(target.tab);
+    switchTemplatesTab(target.tab, undefined, { fromUser: false });
   }, [onboardingBrowseRequest, onOnboardingBrowseHandled, switchTemplatesTab]);
 
   useEffect(() => {

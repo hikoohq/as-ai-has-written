@@ -457,6 +457,8 @@ export function SecretaryDetailEditor({
   const locale = useUiLocale();
   const [state, setState] = useState<SecretaryStateResponse | null>(null);
   const [subTab, setSubTab] = useState<DetailSubTab>("basic");
+  const pendingIssueFocusRef = useRef<string | null>(null);
+  const [issueFocusSeq, setIssueFocusSeq] = useState(0);
   const lastNonZeroRotationMbRef = useRef(DEFAULT_SECRETARY_ROTATION_MB);
   const identityFieldRef = useRef<HTMLDivElement | null>(null);
   const [savingAll, setSavingAll] = useState(false);
@@ -492,6 +494,35 @@ export function SecretaryDetailEditor({
   useUiEvent("hikoo.as-ai-has-written.quota.changed", () => {
     void loadDetail();
   });
+
+  useEffect(() => {
+    const targetId = pendingIssueFocusRef.current;
+    if (!targetId) return;
+    pendingIssueFocusRef.current = null;
+    let cancelled = false;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        if (cancelled) return;
+        const el =
+          document.getElementById(targetId) ??
+          document.querySelector<HTMLElement>(`[data-field-id="${targetId}"]`);
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          const active = document.activeElement;
+          const alreadyFocused = Boolean(active && (active === el || el.contains(active)));
+          const inView = rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight;
+          if (alreadyFocused && inView) return;
+        }
+        focusFormField(targetId);
+      });
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [subTab, issueFocusSeq]);
 
   const serverDraft = useMemo(() => buildServerSecretaryDraft(state, groups), [state, groups]);
   const draftEntityKey = state ? state.config.id : null;
@@ -2058,8 +2089,14 @@ export function SecretaryDetailEditor({
         saving={savingAll}
         canSave={!avatarBusy}
         dirtySections={dirtySections}
-        validationIssues={validationIssues.length > 0 ? validationIssues : undefined}
-        onSwitchTab={(tabId) => setSubTab(tabId as DetailSubTab)}
+        validationIssues={validationIssues}
+        onSwitchTab={(tabId) => {
+          const nextTab = tabId as DetailSubTab;
+          const target = validationIssues.find((issue) => issue.tabId === nextTab) ?? validationIssues[0];
+          pendingIssueFocusRef.current = target?.fieldId ?? null;
+          setSubTab(nextTab);
+          setIssueFocusSeq((n) => n + 1);
+        }}
         errorText={saveError || undefined}
         changeToken={pageDraft.changeToken}
         onSave={handleSaveAll}

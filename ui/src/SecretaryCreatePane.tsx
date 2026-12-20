@@ -294,7 +294,7 @@ export function SecretaryCreatePane({
         t("written.onboarding.secFallbackMissing", "未找到引导指定的引擎，已自动切换为默认可用对话引擎。"),
       );
     }
-  }, [catalogReadyForOnboarding, preferredHarnessRequest, identities, adapterCapabilities, onOnboardingNotice, replace, commit]);
+  }, [catalogReadyForOnboarding, preferredHarnessRequest, identities, adapterCapabilities, onOnboardingNotice]);
 
   useEffect(() => {
     if (!catalogLoaded || identityTouchedRef.current || pendingOnboardingResolve) return;
@@ -313,7 +313,7 @@ export function SecretaryCreatePane({
     });
     if (!changed) return;
     syncUntouchedIdentity(nextKey);
-  }, [catalogLoaded, identities, adapterCapabilities, identityKey, preferredHarnessRequest, pendingOnboardingResolve, replace, commit]);
+  }, [catalogLoaded, identities, adapterCapabilities, identityKey, preferredHarnessRequest, pendingOnboardingResolve]);
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [submitAttempted, setSubmitAttempted] = useState(false);
@@ -513,68 +513,17 @@ export function SecretaryCreatePane({
     if (pendingOnboardingResolve) {
       return fail(t("written.onboarding.secLoadingEngines", "正在读取本机引擎目录，请稍候再保存。"));
     }
+    if (validationIssues[0]) {
+      const issue = validationIssues[0];
+      return fail(issue.message, issue.fieldId, issue.tabId === "advanced");
+    }
     const trimmedName = name.trim() || matchedIdentity?.name.trim() || "";
-    if (!trimmedName) {
-      return fail(t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。"), "sec-create-name");
-    }
     const decoded = decodeSecretaryIdentityKey(identityKey);
-    if (enabled && !decoded.identity && !decoded.harness) {
-      return fail(
-        t("written.sec.err.identityRequired", "启用秘书前请先选择一个默认或自定义身份。"),
-        identityFieldRef.current,
-      );
-    }
-    const idCheck = validateHikooIdInput(customId, {
-      required: false,
-      existingIds: existingSecretaryIds,
-    });
-    if (!idCheck.valid) {
-      return fail(idCheck.message, "sec-create-id", true);
-    }
     const parsedFallback = parseGroupFallbackInput(fallbackMaxWaitHours, fallbackMode);
-    if (!parsedFallback.ok) {
-      return fail(
-        t(
-          "written.fallback.err.maxWaitHours",
-          "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
-        ),
-        "sec-create-fallback-hours",
-        true,
-      );
-    }
-    const primaryId = resolvePrimaryIdentityId({ identityRef: identityKey });
-    const fbCheck = validateMemberFallbackIdentities(
-      fallbackIdentities,
-      primaryId,
-      knownNamedIdentityIds,
-      dispatchOnlyNamedIds,
-    );
-    if (!fbCheck.ok) {
-      if (fbCheck.code === "FALLBACK_SELF_IDENTITY") {
-        return fail(t("written.fallback.err.secSelfIdentity", "秘书的备选身份链不能包含自身主身份。"), undefined, true);
-      }
-      if (fbCheck.code === "FALLBACK_DISPATCH_ONLY") {
-        return fail(
-          t("written.fallback.err.secDispatchOnly", "备选身份「{id}」仅支持群聊派发，不可用于秘书，请移除后重试。", {
-            id: fbCheck.identityId ?? "",
-          }),
-          undefined,
-          true,
-        );
-      }
-      if (fbCheck.code === "FALLBACK_INVALID_ID") {
-        return fail(
-          t("written.fallback.err.secInvalidId", "备选身份 ID「{id}」格式无效，请移除后重试。", {
-            id: fbCheck.identityId ?? "",
-          }),
-          undefined,
-          true,
-        );
-      }
-      return fail(t("written.fallback.err.secLimitExceeded", "秘书的备选身份最多可配置 8 项。"), undefined, true);
-    }
+    if (!parsedFallback.ok) return;
+    const fbIds = normalizeFallbackIdentities(fallbackIdentities);
     const includeFallbackPolicy =
-      fbCheck.ids.length > 0 ||
+      fbIds.length > 0 ||
       parsedFallback.config.mode !== DEFAULT_FALLBACK_MODE ||
       parsedFallback.config.maxWaitHours !== DEFAULT_FALLBACK_MAX_WAIT_HOURS;
     setSaving(true);
@@ -598,7 +547,7 @@ export function SecretaryCreatePane({
           autonomousGroupControl: approvalMode === "auto-all",
           patrolIntervalMinutes,
           ...(includeFallbackPolicy ? { fallback: parsedFallback.config } : {}),
-          ...(fbCheck.ids.length > 0 ? { fallbackIdentities: fbCheck.ids } : {}),
+          ...(fbIds.length > 0 ? { fallbackIdentities: fbIds } : {}),
         },
         sourceRect,
       );
@@ -760,7 +709,6 @@ export function SecretaryCreatePane({
                 <IdentityEffectiveSummary identity={matchedIdentity} showTools />
 
                 <Field
-                  fieldId="sec-create-name"
                   label={t("written.sec.field.name", "秘书名称")}
                   htmlFor="sec-create-name"
                   reserveMessageSlot

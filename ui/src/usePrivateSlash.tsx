@@ -20,6 +20,7 @@ import {
   type PrivateNativeCommandsSnapshot,
 } from "../../src/native-command-policy.js";
 import { t } from "./i18n.js";
+import { isModifiedCommandKey } from "./slash-commands.js";
 import type { SlashMenuBadge, SlashMenuItem, SlashMenuSection } from "./SlashCommandMenu.js";
 import type { AdapterCapabilitiesMap } from "./types.js";
 
@@ -174,42 +175,6 @@ export function shouldSubmitExactSlashOnEnter(
   const parsed = parsePrivateSlashCommand(draft);
   if (!parsed || parsed.args) return false;
   return classifyNativeCommand(parsed.name, scope, snapshot).kind !== "unknown";
-}
-
-export type SlashMenuKeyAction =
-  | { kind: "none" }
-  | { kind: "move"; nextIndex: number }
-  | { kind: "apply"; item: SlashMenuItem }
-  | { kind: "dismiss" };
-
-export function resolveSlashMenuKeyAction(input: {
-  key: string;
-  shiftKey?: boolean;
-  ctrlKey?: boolean;
-  metaKey?: boolean;
-  altKey?: boolean;
-  flatItems: readonly SlashMenuItem[];
-  activeIndex: number;
-  draft: string;
-  scope: PrivateCommandScope;
-  snapshot: PrivateNativeCommandsSnapshot | undefined;
-  navigated: boolean;
-  sendShortcut?: "enter" | "mod-enter";
-}): SlashMenuKeyAction {
-  const { key, shiftKey, ctrlKey, metaKey, altKey, flatItems, activeIndex, draft, scope, snapshot, navigated, sendShortcut = "enter" } = input;
-  if (flatItems.length === 0) return { kind: "none" };
-  if (key === "ArrowDown") return { kind: "move", nextIndex: (activeIndex + 1) % flatItems.length };
-  if (key === "ArrowUp") return { kind: "move", nextIndex: (activeIndex - 1 + flatItems.length) % flatItems.length };
-  if (((key === "Enter" && !shiftKey) || key === "Tab") && !ctrlKey && !metaKey && !altKey) {
-    if (key === "Enter" && shouldSubmitExactSlashOnEnter(draft, scope, snapshot, navigated, sendShortcut)) {
-      return { kind: "none" };
-    }
-    const safeIndex = Math.min(activeIndex, flatItems.length - 1);
-    const picked = flatItems[safeIndex];
-    return picked ? { kind: "apply", item: picked } : { kind: "none" };
-  }
-  if (key === "Escape") return { kind: "dismiss" };
-  return { kind: "none" };
 }
 
 function rankAndSort<T>(entries: ReadonlyArray<{ item: T; rank: 1 | 2 | 3 }>, hasQuery: boolean): T[] {
@@ -499,13 +464,7 @@ export function usePrivateSlash({
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent): boolean => {
-      if (flatItems.length === 0) return false;
-      if (
-        (e.key === "Enter" || e.key === "Tab") &&
-        (e.ctrlKey || e.metaKey || e.altKey || (e.key === "Enter" && e.shiftKey))
-      ) {
-        return false;
-      }
+      if (flatItems.length === 0 || isModifiedCommandKey(e)) return false;
       if (
         e.key === "Enter" &&
         shouldSubmitExactSlashOnEnter(draft, scope, snapshot, navigated, sendShortcut)

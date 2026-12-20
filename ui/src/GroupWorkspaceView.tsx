@@ -140,7 +140,6 @@ export interface GroupWorkspaceViewProps {
   onRefreshCatalog: () => Promise<void>;
   onGroupMembersLoaded?: (workspaceId: string, names: ReadonlyMap<string, string>) => void;
   onStatus: (text: string, error?: boolean) => void;
-  onClearStatusIf?: (expectedText: string) => void;
 }
 
 export function GroupWorkspaceView({
@@ -171,7 +170,6 @@ export function GroupWorkspaceView({
   onRefreshCatalog,
   onGroupMembersLoaded,
   onStatus,
-  onClearStatusIf,
 }: GroupWorkspaceViewProps) {
   const tier = useViewportTier();
   const bridge = useUiBridge();
@@ -254,8 +252,7 @@ export function GroupWorkspaceView({
     if (!prevMsg) return;
     seatResumeBusyNoticeRef.current = null;
     setDetailNotice((cur) => clearNoticeIfMatching(cur, prevMsg));
-    onClearStatusIf?.(prevMsg);
-  }, [onClearStatusIf]);
+  }, []);
 
   useEffect(() => {
     seatResumeBusyNoticeRef.current = null;

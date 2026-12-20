@@ -635,7 +635,7 @@ export function HistorianConfigTab({
       <PageSaveBar
         dirty={isDirty}
         saving={saving}
-        validationIssues={globalValidationIssues.length > 0 ? globalValidationIssues : undefined}
+        validationIssues={globalValidationIssues}
         errorText={saveError || undefined}
         dirtySections={
           isDirty
@@ -748,7 +748,7 @@ export function HistorianConfigTab({
       <PageSaveBar
         dirty={isDirty}
         saving={saving}
-        validationIssues={workspaceValidationIssues.length > 0 ? workspaceValidationIssues : undefined}
+        validationIssues={workspaceValidationIssues}
         errorText={saveError || undefined}
         dirtySections={
           isDirty

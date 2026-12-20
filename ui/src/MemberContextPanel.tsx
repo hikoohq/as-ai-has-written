@@ -1788,7 +1788,7 @@ export function MemberContextPanel({
                     slash.notifyDraftChanged();
                   }}
                   onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing) return;
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (slash.handleKeyDown(e)) return;
                     if (isSendShortcutTriggered(e, sendShortcut)) {
                       e.preventDefault();

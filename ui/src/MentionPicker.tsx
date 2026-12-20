@@ -6,6 +6,7 @@ import {
   type CommandMenuItem,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
+import { isModifiedCommandKey } from "./slash-commands.js";
 import { memberDisplayName, type GroupMember, type GroupSummary, type ProgressStep } from "./types.js";
 
 const STEP_STATUS_SHORT: Record<ProgressStep["status"], string> = {
@@ -205,13 +206,7 @@ export function MentionPicker({
 
   const handleKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>): boolean => {
-      if (!open) return false;
-      if (
-        (event.key === "Enter" || event.key === "Tab") &&
-        (event.ctrlKey || event.metaKey || event.altKey || (event.key === "Enter" && event.shiftKey))
-      ) {
-        return false;
-      }
+      if (!open || isModifiedCommandKey(event)) return false;
       return handleCommandMenuKeyDown(event, {
         open,
         items: commandItems,
@@ -276,7 +271,7 @@ export function MentionPicker({
         </button>
 
         <CommandMenuPopover
-          open={open && Boolean(resolvedAnchor)}
+          open={open}
           anchorEl={resolvedAnchor}
           items={commandItems}
           activeIndex={safeActiveIndex}
@@ -298,9 +293,7 @@ export function MentionPicker({
                   value={effectiveQuery}
                   placeholder={showMembers ? "筛选成员、任务或项目…" : "筛选任务或项目…"}
                   onChange={(e) => setQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    handleKeyDown(e);
-                  }}
+                  onKeyDown={handleKeyDown}
                 />
                 {!commandMode && showMembers && mentions.length > 0 && (
                   <Button size="small" variant="quiet" onClick={() => onUpdateMentions([])}>清空</Button>

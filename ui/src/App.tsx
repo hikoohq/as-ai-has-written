@@ -57,7 +57,6 @@ import {
   reconcileChatSecretarySelection,
   resolveRemovedSecretaryIds,
 } from "./secretary-convergence.js";
-import { clearStatusIfMatching, type StatusBarSnapshot } from "./seat-resume-notice.js";
 import { TemplatesPage } from "./TemplatesPage.js";
 import {
   parseUsageRangeFromAction,
@@ -148,7 +147,6 @@ function stripOnboardingHashParams(): void {
 }
 
 function syncSectionToHash(section: MainAppSection): void {
-  if (typeof window === "undefined") return;
   const raw = window.location.hash;
   const nextHash = buildSectionHash(raw, section);
   if (nextHash !== raw) {
@@ -316,6 +314,7 @@ export function App() {
     relayThreads: [],
   });
   const [loaded, setLoaded] = useState(false);
+  const [catalogError, setCatalogError] = useState<unknown>(null);
   const [catalogSuccessSeq, setCatalogSuccessSeq] = useState(0);
   const [chatSelectedId, setChatSelectedId] = useState<string | null>(() => {
     const initialNav = parseNavFromHash(window.location.hash);
@@ -416,7 +415,6 @@ export function App() {
     knowledge: false,
   });
 
-  const statusRef = useRef<StatusBarSnapshot>({ text: "", error: false });
   const setUnreadSnapshotRef = useRef<((next: CompletionUnreadSnapshot) => void) | null>(null);
   const unreadTrackerRef = useRef<CompletionUnreadTracker | null>(null);
   if (!unreadTrackerRef.current) {
@@ -461,19 +459,7 @@ export function App() {
   const handleSessionDeleted = useCallback((sessionKey: string) => {
     unreadTrackerRef.current?.forgetSession(sessionKey);
   }, []);
-  const setStatus = useCallback((text: string, error = false) => {
-    const normalized = text.replace(
-      /Resolve identity issues before continuing\.?/g,
-      "请先处理身份配置异常后再继续。",
-    );
-    statusRef.current = { text: normalized, error };
-  }, []);
-
-  const clearStatusIf = useCallback((expectedText: string) => {
-    const next = clearStatusIfMatching(statusRef.current, expectedText);
-    if (next === statusRef.current) return;
-    statusRef.current = next;
-  }, []);
+  const setStatus = useCallback((_text: string, _error = false) => {}, []);
 
   const applySectionNav = useCallback((payload: MainSectionNavPayload) => {
     const pageSection =
@@ -831,6 +817,7 @@ export function App() {
             catalogRef.current = nextCatalog;
             latestResult = nextCatalog;
             setCatalog(nextCatalog);
+            setCatalogError(null);
             setLoaded(true);
             setCatalogSuccessSeq((n) => n + 1);
             unreadTrackerRef.current?.syncCatalog(
@@ -901,8 +888,11 @@ export function App() {
             latestResult = null;
             catalogFailedRef.current = true;
             hiddenDirtyRef.current.catalog = true;
+            setCatalogError(err);
             setLoaded(true);
-            setStatus(formatVortexError(err), true);
+            if (loadedRef.current) {
+              toast.push({ tone: "error", text: formatVortexError(err) });
+            }
             catalogTrailingRef.current.pending = false;
             catalogTrailingRef.current.selectFirst = false;
             break;
@@ -925,7 +915,7 @@ export function App() {
         if (catalogInFlightRef.current === task) catalogInFlightRef.current = null;
       }
     },
-    [bridge, setStatus],
+    [bridge, toast],
   );
   refreshCatalogRef.current = () => refreshCatalog();
   const refreshCatalogVoid = useCallback(async (options?: { throwOnError?: boolean }) => {
@@ -1366,7 +1356,7 @@ export function App() {
   }, []);
 
   useUiEvent<DirectFailedEventPayload>("hikoo.as-ai-has-written.direct.failed", (payload) => {
-    const toast = formatDirectFailureToast(payload, (wsId, memberId) => {
+    const msg = formatDirectFailureToast(payload, (wsId, memberId) => {
       if (wsId) return memberNamesByWorkspaceRef.current.get(wsId)?.get(memberId);
       for (const names of memberNamesByWorkspaceRef.current.values()) {
         const hit = names.get(memberId);
@@ -1374,7 +1364,7 @@ export function App() {
       }
       return undefined;
     });
-    if (toast) setStatus(toast, true);
+    if (msg) toast.push({ tone: "error", text: msg });
   });
 
   const secretaries = catalog.secretaries ?? [];
@@ -1421,10 +1411,10 @@ export function App() {
         await bridge.invoke("idle.dismiss", { workspaceId, escalatedId });
         await refreshCatalog();
       } catch (err) {
-        setStatus(formatVortexError(err), true);
+        toast.push({ tone: "error", text: formatVortexError(err) });
       }
     },
-    [bridge, refreshCatalog, setStatus],
+    [bridge, refreshCatalog, toast],
   );
 
   const writtenEmpty = loaded && catalog.groups.length === 0 && secretaries.length === 0 && relayThreads.length === 0;
@@ -1613,6 +1603,7 @@ export function App() {
                   <ChatWorkbenchPage
                     catalog={catalog}
                     loaded={loaded}
+                    catalogError={catalogError}
                     guideTrigger={guideTrigger}
                     selectedId={chatSelectedId}
                     onSelectId={handleUserSelectChatId}
@@ -1645,7 +1636,6 @@ export function App() {
                     onRefreshCatalog={refreshCatalogVoid}
                     onGroupMembersLoaded={handleGroupMembersLoaded}
                     onStatus={setStatus}
-                    onClearStatusIf={clearStatusIf}
                   />
                 </SurfaceScopeProvider>
               )}

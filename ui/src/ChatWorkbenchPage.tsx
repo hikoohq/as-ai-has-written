@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import {
+  ActionableErrorNotice,
   Button,
   ConfirmDialog,
   EmptyState,
@@ -29,7 +30,7 @@ import { clearSecretarySnapshots, pruneSecretarySnapshots, syncSecretarySnapshot
 import { RelayRenameDialog } from "./SidebarMenu.js";
 import { TaskAssignDrawer } from "./TaskAssignDrawer.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
-import { formatWrittenError } from "./written-errors.js";
+import { formatWrittenError, WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import {
   groupListKey,
   Icon,
@@ -60,6 +61,7 @@ import {
 export interface ChatWorkbenchPageProps {
   catalog: CatalogResponse;
   loaded: boolean;
+  catalogError?: unknown;
   guideTrigger?: ReactNode;
   selectedId: string | null;
   onSelectId: (id: string | null, opts?: { openDetail?: boolean }) => void;
@@ -88,7 +90,6 @@ export interface ChatWorkbenchPageProps {
   onRefreshCatalog: () => Promise<void>;
   onGroupMembersLoaded?: (workspaceId: string, names: ReadonlyMap<string, string>) => void;
   onStatus: (text: string, error?: boolean) => void;
-  onClearStatusIf?: (expectedText: string) => void;
 }
 
 interface AssignTaskTarget {
@@ -102,6 +103,7 @@ interface AssignTaskTarget {
 export function ChatWorkbenchPage({
   catalog,
   loaded,
+  catalogError,
   guideTrigger,
   selectedId,
   onSelectId,
@@ -130,7 +132,6 @@ export function ChatWorkbenchPage({
   onRefreshCatalog,
   onGroupMembersLoaded,
   onStatus,
-  onClearStatusIf,
 }: ChatWorkbenchPageProps) {
   useUiLocale();
   const bridge = useUiBridge();
@@ -389,12 +390,14 @@ export function ChatWorkbenchPage({
       setArchiveStopTarget(null);
       onStatus(t("written.archive.doneStoppedAndCollapsed", "已停止活跃会话并归档，可在底部「已归档」展开查看或恢复。"));
     } catch (err) {
-      onStatus(formatVortexError(err), true);
+      const msg = formatVortexError(err);
+      onStatus(msg, true);
+      toast.push({ tone: "error", text: msg });
       setArchiveStopTarget(null);
     } finally {
       setArchivingStopActive(false);
     }
-  }, [archiveStopTarget, archivingStopActive, bridge, onRefreshCatalog, onStatus]);
+  }, [archiveStopTarget, archivingStopActive, bridge, onRefreshCatalog, onStatus, toast]);
 
   const handleArchiveCompleted = useCallback(() => {
     if (!bridge || archivingCompleted) return;
@@ -787,8 +790,18 @@ export function ChatWorkbenchPage({
               onRefreshCatalog={onRefreshCatalog}
               onGroupMembersLoaded={onGroupMembersLoaded}
               onStatus={onStatus}
-              onClearStatusIf={onClearStatusIf}
             />
+          ) : catalogError != null &&
+            catalog.groups.length === 0 &&
+            (catalog.secretaries?.length ?? 0) === 0 &&
+            (catalog.relayThreads?.length ?? 0) === 0 ? (
+            <div className="written-empty-center">
+              <ActionableErrorNotice
+                error={catalogError}
+                overrides={WRITTEN_ERROR_OVERRIDES}
+                onRetry={() => void onRefreshCatalog()}
+              />
+            </div>
           ) : (
             <div className="written-empty-center">
               <EmptyState

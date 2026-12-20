@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Button, formatVortexError, handleCommandMenuKeyDown, usePaperToast, useUiLocale, useUiPreferences, type CommandMenuItem } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, formatVortexError, handleCommandMenuKeyDown, usePaperToast, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
   getSendingVersion,
@@ -31,13 +31,14 @@ import { AttachImageButton, ChatAttachmentTray } from "./ChatAttachmentTray.js";
 import { useChatAttachments } from "./useChatAttachments.js";
 import {
   GROUP_SLASH_COMMANDS,
+  isModifiedCommandKey,
   isSlashCommandDraft,
   matchSlashMenu,
   parseGroupSlashCommand,
   type ParsedSlashCommand,
   type SlashCommandSpec,
 } from "./slash-commands.js";
-import { SlashCommandMenu } from "./SlashCommandMenu.js";
+import { buildSlashCommandMenuItems, SlashCommandMenu } from "./SlashCommandMenu.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   Icon,
@@ -283,8 +284,8 @@ export function Composer({
     () => (!steerTarget && !slashDismissed ? matchSlashMenu(text, GROUP_SLASH_COMMANDS) : []),
     [steerTarget, slashDismissed, text],
   );
-  const slashCommandItems = useMemo<CommandMenuItem[]>(
-    () => slashMenuItems.map((spec) => ({ id: spec.name, label: spec.usage })),
+  const { commandItems: slashCommandItems, itemById: slashItemById } = useMemo(
+    () => buildSlashCommandMenuItems(slashMenuItems),
     [slashMenuItems],
   );
   const safeSlashIndex = slashMenuItems.length > 0 ? Math.min(slashIndex, slashMenuItems.length - 1) : 0;
@@ -342,6 +343,11 @@ export function Composer({
       setText(value);
       setSlashDismissed(false);
       setSlashIndex(0);
+      if (!steerTarget && matchSlashMenu(value, GROUP_SLASH_COMMANDS).length > 0) {
+        mentionOpenedByKeyRef.current = false;
+        setInlineTrigger(null);
+        setMentionOpen(false);
+      }
       if (steerTarget) {
         saveSteerDraft(workspaceId, steerTarget.id, value);
       } else {
@@ -374,7 +380,8 @@ export function Composer({
 
   const handleToggleMentionOpen = useCallback((next: boolean) => {
     mentionOpenedByKeyRef.current = false;
-    if (!next) setInlineTrigger(null);
+    if (next) setSlashDismissed(true);
+    else setInlineTrigger(null);
     setMentionOpen(next);
   }, []);
 
@@ -382,7 +389,11 @@ export function Composer({
     if (!showMentionBar) { setInlineTrigger(null); return; }
     const match = findActiveMentionTrigger(value, caret, !steerTarget && isSlashCommandDraft(value));
     setInlineTrigger(match);
-    if (match && allowOpen) { mentionOpenedByKeyRef.current = true; setMentionOpen(true); }
+    if (match && allowOpen) {
+      setSlashDismissed(true);
+      mentionOpenedByKeyRef.current = true;
+      setMentionOpen(true);
+    }
     else if (!match && mentionOpenedByKeyRef.current) { mentionOpenedByKeyRef.current = false; setMentionOpen(false); }
   }, [showMentionBar, steerTarget]);
 
@@ -719,14 +730,14 @@ export function Composer({
             }
             if (
               slashMenuItems.length > 0 &&
-              !((e.key === "Enter" || e.key === "Tab") && (e.ctrlKey || e.metaKey || e.altKey || (e.key === "Enter" && e.shiftKey))) &&
+              !isModifiedCommandKey(e) &&
               handleCommandMenuKeyDown(e, {
                 open: true,
                 items: slashCommandItems,
                 activeIndex: safeSlashIndex,
                 onActiveIndexChange: setSlashIndex,
                 onSelect: (picked) => {
-                  const spec = slashMenuItems.find((item) => item.name === picked.id);
+                  const spec = slashItemById.get(picked.id);
                   if (spec) applySlashCommand(spec);
                 },
                 onClose: () => setSlashDismissed(true),

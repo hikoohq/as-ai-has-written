@@ -1499,20 +1499,35 @@ const STALE_SECTION_HASH_PARAMS = [
 ] as const;
 
 /** Synchronize `section` into the URL hash while preserving `#embedded` and avoiding stale cross-section params. */
-export function buildSectionHash(rawHash: string, section: MainAppSection): string {
+export function buildSectionHash(
+  rawHash: string,
+  section: MainAppSection,
+  opts?: { clearSubViewParams?: boolean },
+): string {
   const qIdx = rawHash.indexOf("?");
   const hasPrefix = qIdx >= 0 || (rawHash.startsWith("#") && rawHash.length > 1 && !rawHash.slice(1).includes("="));
   const prefix = qIdx >= 0 ? rawHash.slice(0, qIdx) : hasPrefix ? rawHash : "";
   const query = qIdx >= 0 ? rawHash.slice(qIdx + 1) : !hasPrefix ? rawHash.replace(/^#/, "") : "";
   const params = new URLSearchParams(query);
   const current = params.get("section");
-  if (current === section) return rawHash;
-  if (current !== null) {
+  if (current === section && !opts?.clearSubViewParams) return rawHash;
+  if (current !== null || opts?.clearSubViewParams) {
     for (const key of STALE_SECTION_HASH_PARAMS) params.delete(key);
   }
   params.set("section", section);
   const nextQuery = params.toString();
   return prefix ? `${prefix}?${nextQuery}` : `#${nextQuery}`;
+}
+
+/** Clear stale deep-link sub-view params (`tab`, `workspaceId`, etc.) after an explicit in-section switch. */
+export function clearStaleSubViewHash(section: MainAppSection): void {
+  if (typeof window === "undefined") return;
+  const raw = window.location.hash;
+  if (!raw) return;
+  const nextHash = buildSectionHash(raw, section, { clearSubViewParams: true });
+  if (nextHash !== raw) {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+  }
 }
 
 export function parseNavFromHash(hash: string): MainSectionNavPayload {

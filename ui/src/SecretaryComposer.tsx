@@ -15,6 +15,12 @@ import { ComposerExpandButton } from "./ComposerExpandButton.js";
 import { AttachImageButton, ChatAttachmentTray } from "./ChatAttachmentTray.js";
 import { useChatAttachments } from "./useChatAttachments.js";
 import { t } from "./i18n.js";
+import {
+  findActiveMentionTrigger,
+  replaceMentionTrigger,
+  type MentionTriggerMatch,
+} from "./mention-trigger.js";
+import { isModifiedCommandKey } from "./slash-commands.js";
 import { SlashCommandMenu } from "./SlashCommandMenu.js";
 import {
   PrivateSlashFeedback,
@@ -217,12 +223,21 @@ export function SecretaryComposer({
     onStatus,
   });
 
-  useEffect(() => {
+  const [inlineTrigger, setInlineTrigger] = useState<MentionTriggerMatch | null>(null);
+  const refOpenedByInlineRef = useRef(false);
+
+  const closeRefPopover = useCallback(() => {
+    refOpenedByInlineRef.current = false;
+    setInlineTrigger(null);
     setRefOpen(false);
+  }, []);
+
+  useEffect(() => {
+    closeRefPopover();
     setRefQuery("");
     setStatusQuery(null);
     setComposerExpanded(false);
-  }, [secretaryId]);
+  }, [secretaryId, closeRefPopover]);
 
   const prevQuoteCountRef = useRef(quotes.length);
   useEffect(() => {
@@ -235,44 +250,65 @@ export function SecretaryComposer({
   useEffect(() => {
     if (!refOpen) {
       setRefQuery("");
+      setInlineTrigger(null);
+      refOpenedByInlineRef.current = false;
       setRefActiveIndex(0);
     }
   }, [refOpen]);
 
+  const isInlineRefMode = Boolean(refOpen && inlineTrigger);
+  const effectiveRefQuery = isInlineRefMode ? inlineTrigger!.query : refQuery;
+
   useEffect(() => {
     setRefActiveIndex(0);
-  }, [refQuery]);
+  }, [effectiveRefQuery]);
 
   const mentionData = useMemo(
-    () => resolveMentionPickerData(managedOverview, refQuery, inactiveGroupReasons),
-    [managedOverview, refQuery, inactiveGroupReasons],
+    () => resolveMentionPickerData(managedOverview, effectiveRefQuery, inactiveGroupReasons),
+    [managedOverview, effectiveRefQuery, inactiveGroupReasons],
   );
   const filteredProjects = mentionData.projects;
   const filteredTasks = mentionData.tasks;
   const filteredMembers = mentionData.members;
+
+  const syncInlineRefTrigger = useCallback(
+    (value: string, caret: number, allowOpen: boolean) => {
+      if (managedOverview.length === 0) {
+        setInlineTrigger(null);
+        return;
+      }
+      const match = findActiveMentionTrigger(value, caret, false);
+      setInlineTrigger(match);
+      if (match && allowOpen) {
+        if (!refOpen) onRefreshOverview();
+        slash.dismissMenu();
+        refOpenedByInlineRef.current = true;
+        setRefOpen(true);
+      } else if (!match && refOpenedByInlineRef.current) {
+        refOpenedByInlineRef.current = false;
+        setRefOpen(false);
+      }
+    },
+    [managedOverview.length, onRefreshOverview, refOpen, slash],
+  );
 
   const insertReference = useCallback((refText: string) => {
     const el = textareaRef.current;
     const current = draftRef.current;
     const start = el?.selectionStart ?? current.length;
     const end = el?.selectionEnd ?? current.length;
-    const replaceTriggerAt = start > 0 && current[start - 1] === "@" && (start === 1 || /\s/.test(current[start - 2] ?? ""));
-    const head = replaceTriggerAt ? current.slice(0, start - 1) : current.slice(0, start);
-    const tail = current.slice(end);
-    const spacerBefore = head.length > 0 && !/\s$/.test(head) ? " " : "";
-    const spacerAfter = tail.length > 0 && !/^\s/.test(tail) ? " " : " ";
-    const inserted = `${spacerBefore}${refText}${spacerAfter}`;
-    const next = `${head}${inserted}${tail}`;
-    const caret = head.length + inserted.length;
-    onDraftChange(next);
-    setRefOpen(false);
+    const range = inlineTrigger ?? findActiveMentionTrigger(current, start, false) ?? { start, end };
+    const res = replaceMentionTrigger(current, range, refText);
+    draftRef.current = res.text;
+    onDraftChange(res.text);
+    closeRefPopover();
     requestAnimationFrame(() => {
       if (textareaRef.current) {
         textareaRef.current.focus();
-        textareaRef.current.setSelectionRange(caret, caret);
+        textareaRef.current.setSelectionRange(res.caret, res.caret);
       }
     });
-  }, [onDraftChange]);
+  }, [closeRefPopover, inlineTrigger, onDraftChange]);
 
   const { refMenuItems, refActionById } = useMemo(() => {
     const items: CommandMenuItem[] = [];
@@ -339,23 +375,17 @@ export function SecretaryComposer({
 
   const handleRefKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>): boolean => {
-      if (!refOpen) return false;
-      if (
-        (event.key === "Enter" || event.key === "Tab") &&
-        (event.ctrlKey || event.metaKey || event.altKey || (event.key === "Enter" && event.shiftKey))
-      ) {
-        return false;
-      }
+      if (!refOpen || isModifiedCommandKey(event)) return false;
       return handleCommandMenuKeyDown(event, {
         open: refOpen,
         items: refMenuItems,
         activeIndex: safeRefActiveIndex,
         onActiveIndexChange: setRefActiveIndex,
         onSelect: handleSelectRef,
-        onClose: () => setRefOpen(false),
+        onClose: closeRefPopover,
       });
     },
-    [refOpen, refMenuItems, safeRefActiveIndex, handleSelectRef],
+    [refOpen, refMenuItems, safeRefActiveIndex, handleSelectRef, closeRefPopover],
   );
 
   const handleSubmit = async () => {
@@ -459,23 +489,28 @@ export function SecretaryComposer({
                   aria-label="引用所管项目、任务或成员"
                   onClick={() => {
                     const opening = !refOpen;
-                    setRefOpen(opening);
                     if (opening) {
+                      slash.dismissMenu();
+                      refOpenedByInlineRef.current = false;
+                      setInlineTrigger(null);
+                      setRefOpen(true);
                       onRefreshOverview();
                       requestAnimationFrame(() => searchRef.current?.focus());
+                    } else {
+                      closeRefPopover();
                     }
                   }}
                 >
                   <span className="written-mention-placeholder">输入 @ 或点此引用所管项目 / 任务 / 成员；输入 /status 速览进展</span>
                 </button>
                 <CommandMenuPopover
-                  open={refOpen && Boolean(composerBoxEl)}
+                  open={refOpen}
                   anchorEl={composerBoxEl}
                   items={refMenuItems}
                   activeIndex={safeRefActiveIndex}
                   onActiveIndexChange={setRefActiveIndex}
                   onSelect={handleSelectRef}
-                  onClose={() => setRefOpen(false)}
+                  onClose={closeRefPopover}
                   ariaLabel="引用所管项目、任务或成员"
                   maxWidth={560}
                   emptyText={
@@ -484,20 +519,20 @@ export function SecretaryComposer({
                       : t("written.sec.mention.emptyNoMatch", "无匹配项")
                   }
                   header={
-                    <div onMouseDown={(e) => e.stopPropagation()}>
-                      <input
-                        ref={searchRef}
-                        className="sp-input written-mention-search"
-                        type="search"
-                        value={refQuery}
-                        placeholder={t("written.sec.mention.searchPh", "搜索所管项目、任务或成员（含已归档）…")}
-                        aria-label={t("written.sec.mention.searchPh", "搜索所管项目、任务或成员（含已归档）…")}
-                        onChange={(e) => setRefQuery(e.target.value)}
-                        onKeyDown={(e) => {
-                          handleRefKeyDown(e);
-                        }}
-                      />
-                    </div>
+                    isInlineRefMode ? undefined : (
+                      <div onMouseDown={(e) => e.stopPropagation()}>
+                        <input
+                          ref={searchRef}
+                          className="sp-input written-mention-search"
+                          type="search"
+                          value={refQuery}
+                          placeholder={t("written.sec.mention.searchPh", "搜索所管项目、任务或成员（含已归档）…")}
+                          aria-label={t("written.sec.mention.searchPh", "搜索所管项目、任务或成员（含已归档）…")}
+                          onChange={(e) => setRefQuery(e.target.value)}
+                          onKeyDown={handleRefKeyDown}
+                        />
+                      </div>
+                    )
                   }
                 />
               </div>
@@ -572,25 +607,45 @@ export function SecretaryComposer({
                   )
             }
             onChange={(e) => {
-              onDraftChange(e.target.value);
+              const nextVal = e.target.value;
+              draftRef.current = nextVal;
+              onDraftChange(nextVal);
               slash.notifyDraftChanged();
+              if (nextVal.startsWith("/") && refOpen) closeRefPopover();
+              if (!(e.nativeEvent as InputEvent).isComposing) {
+                syncInlineRefTrigger(nextVal, e.target.selectionStart ?? nextVal.length, true);
+              }
+            }}
+            onCompositionEnd={(e) => {
+              syncInlineRefTrigger(
+                e.currentTarget.value,
+                e.currentTarget.selectionStart ?? e.currentTarget.value.length,
+                true,
+              );
+            }}
+            onSelect={(e) => {
+              if (refOpenedByInlineRef.current) {
+                syncInlineRefTrigger(
+                  e.currentTarget.value,
+                  e.currentTarget.selectionStart ?? e.currentTarget.value.length,
+                  false,
+                );
+              }
             }}
             onPaste={attachments.handlePaste}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (handleRefKeyDown(e)) return;
+              if (isInlineRefMode && handleRefKeyDown(e)) return;
+              if (refOpen && !isInlineRefMode && e.key === "Escape") {
+                e.preventDefault();
+                closeRefPopover();
+                return;
+              }
               if (slash.handleKeyDown(e)) return;
               if (isSendShortcutTriggered(e, sendShortcut)) {
                 e.preventDefault();
                 void handleSubmit();
                 return;
-              }
-              if (managedOverview.length > 0 && e.key === "@" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-                const pos = e.currentTarget.selectionStart ?? 0;
-                if (pos === 0 || /\s/.test(e.currentTarget.value[pos - 1] ?? "")) {
-                  onRefreshOverview();
-                  setRefOpen(true);
-                }
               }
             }}
           />

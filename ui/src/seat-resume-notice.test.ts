@@ -2,53 +2,39 @@ import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import {
   clearNoticeIfMatching,
-  clearStatusIfMatching,
   decideLiveContextReload,
   memberBindingKey,
   type NoticeSnapshot,
-  type StatusBarSnapshot,
 } from "./seat-resume-notice.js";
 
 const BUSY_MSG = "席位「Flash」正在 TUI 接管其他会话，请先退出当前接管后再续接目标历史会话。";
 
-test("busy -> direct message delivery failure -> refocus same record preserves delivery error", () => {
-  let status: StatusBarSnapshot = { text: BUSY_MSG, error: true };
+test("busy -> refocus same record clears matching detail notice while preserving newer unrelated notice", () => {
   let detailNotice: NoticeSnapshot | null = { tone: "warn", text: BUSY_MSG };
   let ownedBusy: string | null = BUSY_MSG;
 
-  // Delivery error arrives after the seat busy warning.
-  const deliveryErr = "私信送达失败：消息未送达";
-  status = { text: deliveryErr, error: true };
-
-  // Focusing the active record clears only the matching seat busy notice, not the newer delivery error.
   const prevBusy = ownedBusy;
   ownedBusy = null;
   detailNotice = clearNoticeIfMatching(detailNotice, prevBusy);
-  status = clearStatusIfMatching(status, prevBusy);
 
   assert.equal(detailNotice, null);
-  assert.deepEqual(status, { text: deliveryErr, error: true });
 
   // If a newer unrelated detailNotice had already replaced the busy notice, it is also preserved.
   const unrelatedNotice: NoticeSnapshot = { tone: "error", text: "目录配置异常" };
   assert.deepEqual(clearNoticeIfMatching(unrelatedNotice, BUSY_MSG), unrelatedNotice);
 });
 
-test("without prior busy warning, focusing active record leaves existing status and notice intact", () => {
-  const status: StatusBarSnapshot = { text: "消息未送达", error: true };
+test("without prior busy warning, focusing active record leaves existing notice intact", () => {
   const notice: NoticeSnapshot = { tone: "warn", text: "成员状态刷新失败，请手动刷新。" };
   const ownedBusy: string | null = null;
 
-  assert.equal(clearStatusIfMatching(status, ownedBusy), status);
   assert.equal(clearNoticeIfMatching(notice, ownedBusy), notice);
 });
 
-test("pure busy -> refocus same record clears both detail notice and status bar", () => {
-  const status: StatusBarSnapshot = { text: BUSY_MSG, error: true };
+test("pure busy -> refocus same record clears detail notice", () => {
   const notice: NoticeSnapshot = { tone: "warn", text: BUSY_MSG };
 
   assert.equal(clearNoticeIfMatching(notice, BUSY_MSG), null);
-  assert.deepEqual(clearStatusIfMatching(status, BUSY_MSG), { text: "", error: false });
 });
 
 test("decideLiveContextReload reloads and clears stale liveTurn on identity/harness switch or session disappearance (#A3)", () => {

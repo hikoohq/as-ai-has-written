@@ -702,15 +702,17 @@ export function TemplateEditorPane({
         onBusyChange={setAvatarBusy}
       />
       {isNew && (
-        <UserTagEditor
-          itemKey="__new__"
-          userTags={pageDraft.draft.userTags}
-          suggestions={userTagSuggestions}
-          onChange={(next) => {
-            clearSaveError();
-            pageDraft.patchDraft({ userTags: next });
-          }}
-        />
+        <div data-field-id="tpl-edit-tags">
+          <UserTagEditor
+            itemKey="__new__"
+            userTags={pageDraft.draft.userTags}
+            suggestions={userTagSuggestions}
+            onChange={(next) => {
+              clearSaveError();
+              pageDraft.patchDraft({ userTags: next });
+            }}
+          />
+        </div>
       )}
     </ConfigSectionCard>
   );
@@ -730,15 +732,17 @@ export function TemplateEditorPane({
           hideWhenEmpty
         />
       )}
-      <UserTagEditor
-        itemKey={template.id}
-        userTags={pageDraft.draft.userTags}
-        suggestions={userTagSuggestions}
-        onChange={(next) => {
-          clearSaveError();
-          pageDraft.patchDraft({ userTags: next });
-        }}
-      />
+      <div data-field-id="tpl-edit-tags">
+        <UserTagEditor
+          itemKey={template.id}
+          userTags={pageDraft.draft.userTags}
+          suggestions={userTagSuggestions}
+          onChange={(next) => {
+            clearSaveError();
+            pageDraft.patchDraft({ userTags: next });
+          }}
+        />
+      </div>
     </ConfigSectionCard>
   ) : null;
 
@@ -902,14 +906,14 @@ export function TemplateEditorPane({
     if (tagsDirty) {
       if (submitted.userTags.length > 32) {
         issues.push({
-          fieldId: "tpl-edit-name",
+          fieldId: "tpl-edit-tags",
           label: t("written.tags.userLabel", "我的标签"),
           message: t("written.tags.overLimit", "「我的标签」最多保存 32 项，请先删减至上限内。"),
           tabId: isNew ? undefined : "basic",
         });
       } else if (submitted.userTags.some((tag) => tag.length > 40)) {
         issues.push({
-          fieldId: "tpl-edit-name",
+          fieldId: "tpl-edit-tags",
           label: t("written.tags.userLabel", "我的标签"),
           message: t("written.tags.tooLong", "「我的标签」存在超过 40 字的条目，请先移除。"),
           tabId: isNew ? undefined : "basic",
@@ -1174,7 +1178,7 @@ export function TemplateEditorPane({
           {isNew ? (
             <>
               {basicSection}
-              {membersSection}
+              <div data-field-id="tpl-members-panel">{membersSection}</div>
               {collabSection}
             </>
           ) : (
@@ -1214,7 +1218,7 @@ export function TemplateEditorPane({
           saving={saving}
           canSave={!avatarBusy}
           dirtySections={dirtySections}
-          validationIssues={activeEditIssues.length > 0 ? activeEditIssues : undefined}
+          validationIssues={activeEditIssues}
           onSwitchTab={(tabId) => setSubTab(tabId as TemplateSubTab)}
           errorText={saveError || undefined}
           changeToken={pageDraft.changeToken}

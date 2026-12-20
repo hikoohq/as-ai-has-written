@@ -51,6 +51,7 @@ import { scrollCardKeyIntoView } from "./identity-jump.js";
 import type { GroupOrgChartUpdateInput } from "./OrgChartEditorSection.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
+  clearStaleSubViewHash,
   groupCoSecretaryIds,
   groupHasSecretary,
   groupLifecycle,
@@ -919,6 +920,7 @@ export function GroupsConfigPage({
                   closeCreatePane(() => {
                     setJustCreatedWsId(null);
                     setSelectedWsId(item.workspaceId);
+                    clearStaleSubViewHash("groups");
                     if (mode === "list") setMode("split");
                     setMobileView("detail");
                   });
@@ -933,6 +935,7 @@ export function GroupsConfigPage({
               guardUnsavedThen(() => {
                 setJustCreatedWsId(null);
                 setSelectedWsId(item.workspaceId);
+                clearStaleSubViewHash("groups");
                 if (mode === "list") setMode("split");
                 setMobileView("detail");
               });
@@ -1132,16 +1135,15 @@ export function GroupsConfigPage({
                 />
               ) : (
                 <div className="paper-scroll-body written-config-scroll">
-                  {detailError != null && (
-                    <ActionableErrorNotice
-                      error={detailError}
-                      overrides={WRITTEN_ERROR_OVERRIDES}
-                      onRetry={() => void loadGroupDetail(selectedSummary.workspaceId)}
-                    />
-                  )}
                   <div className="written-empty-center">
                     {detailLoading ? (
                       <EmptyState center loading loadingText="正在读取项目组配置…" />
+                    ) : detailError != null ? (
+                      <ActionableErrorNotice
+                        error={detailError}
+                        overrides={WRITTEN_ERROR_OVERRIDES}
+                        onRetry={() => void loadGroupDetail(selectedSummary.workspaceId)}
+                      />
                     ) : (
                       <EmptyState center title="未读取到项目组配置" text={selectedSummary.name} />
                     )}

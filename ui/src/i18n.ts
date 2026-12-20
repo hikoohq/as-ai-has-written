@@ -236,8 +236,6 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.effTools.clearAdd": { "zh-CN": "清空追加", en: "Clear Seat Tools" },
   "written.effTools.addBtn": { "zh-CN": "追加工具", en: "Add Tools" },
   "written.effTools.searchPh": { "zh-CN": "搜索并勾选要为本岗位追加的 Skill、MCP 或组合…", en: "Search Skills, MCPs, or Combinations to add…" },
-  "written.statusbar.summary": { "zh-CN": "{groups} 个项目组 · {secretaries} 位秘书", en: "{groups} groups · {secretaries} secretaries" },
-  "written.statusbar.relays": { "zh-CN": " · {relays} 个接力线程", en: " · {relays} relays" },
   "written.groups.field.namePh": { "zh-CN": "例如：核心研发组", en: "e.g. Core Engineering" },
   "written.groups.field.sharedTools": { "zh-CN": "全组共享工具（选填）", en: "Shared Group Tools (Optional)" },
   "written.groups.field.sharedToolsHint": { "zh-CN": "注入本组所有成员会话；若组内混用不支持普通 MCP/Skill 的底座，可改配到支持底座的成员岗位层。", en: "Injected into all member sessions; assign to individual seats if mixed harnesses lack MCP/Skill support." },
@@ -266,8 +264,6 @@ const WRITTEN_MESSAGES: MessageBundle = {
 
   // TemplatesPage & TemplateEditorPane
   "written.templates.tabMine": { "zh-CN": "我的模板", en: "My Templates" },
-  "written.templates.tabMarket": { "zh-CN": "市场", en: "Market" },
-  "written.templates.navAria": { "zh-CN": "项目组模板分区", en: "Group Templates sections" },
   "written.templates.listTitle": { "zh-CN": "我的项目组模板", en: "Group Templates" },
   "written.templates.new": { "zh-CN": "新建模板", en: "New" },
   "written.templates.extract": { "zh-CN": "从组提取", en: "Extract" },
@@ -1001,7 +997,6 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.org.fullscreen": { "zh-CN": "全屏放大", en: "Fullscreen" },
   "written.org.resetAuto": { "zh-CN": "恢复自动", en: "Reset Auto" },
   "written.org.editChart": { "zh-CN": "编辑架构", en: "Edit Chart" },
-  "written.org.closeModal": { "zh-CN": "关闭组织架构图", en: "Close org chart" },
   "written.org.modalAria": { "zh-CN": "{name} 组织架构图", en: "{name} Org Chart" },
   "written.org.fullscreenActive": { "zh-CN": "正在全屏放大视图中预览组织架构图…", en: "Viewing org chart in fullscreen…" },
   "written.org.emptyCanvas": { "zh-CN": "暂无可展示的架构成员，请在「成员配置」添加成员。", en: "No members to display yet. Add members in Members settings." },
@@ -1935,8 +1930,6 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.builtinMcp.toolReadOnly": { "zh-CN": "只读", en: "Read-only" },
   "written.builtinMcp.emptyTools": { "zh-CN": "当前未声明工具。", en: "No tools declared." },
   "written.builtinMcp.source": { "zh-CN": "来源：{plugin} v{version}", en: "Source: {plugin} v{version}" },
-  "written.builtinMcp.expandLabel": { "zh-CN": "展开查看 {name} 工具清单", en: "Expand {name} tool list" },
-  "written.builtinMcp.collapseLabel": { "zh-CN": "收起 {name} 工具清单", en: "Collapse {name} tool list" },
   "written.builtinMcp.member.title": { "zh-CN": "项目组群聊内置 MCP", en: "Group Chat Built-in MCP" },
   "written.builtinMcp.member.desc": {
     "zh-CN": "由 Hikoo 在启动成员会话时自动按席位注入，提供群聊协作、文档、实时进展与负责人管理能力，不可删改。",
@@ -2015,7 +2008,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
     en: "Create isolated accounts per platform with dedicated Vault credentials and bind each account strictly N:1 to a secretary.",
   },
   "written.channels.newLong": { "zh-CN": "新建渠道账号", en: "New Channel Account" },
-  "written.channels.backToList": { "zh-CN": "← 返回外部渠道", en: "← Back to Channels" },
+  "written.channels.backToListPlain": { "zh-CN": "返回外部渠道", en: "Back to Channels" },
+  "written.channels.marketTitle": { "zh-CN": "外部渠道市场", en: "Channels Market" },
   "written.channels.missingPluginReceipt": {
     "zh-CN": "渠道回执缺少插件信息。",
     en: "The channel installation receipt is missing plugin details.",
@@ -2029,7 +2023,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
     en: "Uninstalled channel plugin \"{id}\", but refreshing the list failed. Please refresh manually.",
   },
   "written.market.installFromMarket": { "zh-CN": "从市场安装", en: "Install from Market" },
-  "written.sec.backToMine": { "zh-CN": "← 返回我的秘书", en: "← Back to Secretaries" },
+  "written.sec.backToMinePlain": { "zh-CN": "返回我的秘书", en: "Back to Secretaries" },
+  "written.sec.marketTitle": { "zh-CN": "秘书市场", en: "Secretaries Market" },
   "written.sec.soulSummaryAria": { "zh-CN": "秘书人格与工作准则摘要", en: "Secretary persona & guidelines summary" },
   "written.sec.defaultSummary": {
     "zh-CN": "个人 AI 秘书 · 支持独立 Soul 人格、个人记忆与多外部渠道账号分身",
@@ -2066,7 +2061,7 @@ const WRITTEN_MESSAGES: MessageBundle = {
     "zh-CN": "秘书已安装，但全局目录刷新失败，请稍后手动刷新。",
     en: "Secretary installed, but refreshing the catalog failed. Please refresh manually.",
   },
-  "written.templates.backToMine": { "zh-CN": "← 返回我的模板", en: "← Back to Templates" },
+  "written.templates.backToMinePlain": { "zh-CN": "返回我的模板", en: "Back to Templates" },
   "written.templates.list.loadingTitle": { "zh-CN": "正在加载模板…", en: "Loading templates…" },
   "written.templates.list.noMatchTitle": { "zh-CN": "没有匹配的模板", en: "No Matching Templates" },
   "written.templates.list.noMatchText": { "zh-CN": "调整关键词试试。", en: "Try adjusting your search query." },

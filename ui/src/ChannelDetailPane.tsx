@@ -491,6 +491,19 @@ export function ChannelDetailPane({
     [pageDraft.draft.fields, pageDraft.baseline.fields],
   );
 
+  const channelIssueMessage = (issue: NonNullable<ReturnType<typeof validateChannelSaveDraft>>) =>
+    issue.kind === "secret"
+      ? t(
+          "written.channels.requiredSecret",
+          "启用此渠道前必须配置必填凭据「{label}」（如需清除请先取消启用）。",
+          { label: issue.label },
+        )
+      : issue.kind === "required"
+        ? t("written.channels.requiredField", "启用此渠道前必须填写必填参数「{label}」。", {
+            label: issue.label,
+          })
+        : t("written.channels.invalidNumber", "参数「{label}」请输入有效数字。", { label: issue.label });
+
   const validateBeforeSave = (
     submitted: ChannelPageDraft,
     submittedSecrets: Record<string, string | null>,
@@ -503,18 +516,7 @@ export function ChannelDetailPane({
       normalizedSecrets: submittedSecrets,
     });
     if (!issue) return true;
-    const msg =
-      issue.kind === "secret"
-        ? t(
-            "written.channels.requiredSecret",
-            "启用此渠道前必须配置必填凭据「{label}」（如需清除请先取消启用）。",
-            { label: issue.label },
-          )
-        : issue.kind === "required"
-          ? t("written.channels.requiredField", "启用此渠道前必须填写必填参数「{label}」。", {
-              label: issue.label,
-            })
-          : t("written.channels.invalidNumber", "参数「{label}」请输入有效数字。", { label: issue.label });
+    const msg = channelIssueMessage(issue);
     setSubTab(issue.tab);
     setSaveError(msg);
     onStatus(msg, true);
@@ -816,18 +818,7 @@ export function ChannelDetailPane({
       normalizedSecrets,
     });
     if (!issue) return [];
-    const message =
-      issue.kind === "secret"
-        ? t(
-            "written.channels.requiredSecret",
-            "启用此渠道前必须配置必填凭据「{label}」（如需清除请先取消启用）。",
-            { label: issue.label },
-          )
-        : issue.kind === "required"
-          ? t("written.channels.requiredField", "启用此渠道前必须填写必填参数「{label}」。", {
-              label: issue.label,
-            })
-          : t("written.channels.invalidNumber", "参数「{label}」请输入有效数字。", { label: issue.label });
+    const message = channelIssueMessage(issue);
     return [
       {
         fieldId: issue.kind === "secret" ? `wch-secret-${issue.fieldKey}` : `wch-field-${issue.fieldKey}`,
@@ -1253,7 +1244,7 @@ export function ChannelDetailPane({
                     );
                   }
                   return (
-                    <Field key={field.key} fieldId={`wch-field-${field.key}`} label={field.label} required={field.required} hint={field.description}>
+                    <Field key={field.key} htmlFor={`wch-field-${field.key}`} label={field.label} required={field.required} hint={field.description}>
                       <input
                         id={`wch-field-${field.key}`}
                         type={field.kind === "number" ? "number" : "text"}
@@ -1281,7 +1272,7 @@ export function ChannelDetailPane({
         dirty={pageDraft.dirty}
         saving={savingPage}
         dirtySections={dirtySections}
-        validationIssues={validationIssues.length > 0 ? validationIssues : undefined}
+        validationIssues={validationIssues}
         onSwitchTab={(tabId) => setSubTab(tabId as "connection" | "secrets" | "params")}
         errorText={saveError || undefined}
         changeToken={pageDraft.changeToken}

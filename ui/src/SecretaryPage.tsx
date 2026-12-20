@@ -65,6 +65,7 @@ import {
   useWrittenIdentityContext,
 } from "./v21-widgets.js";
 import {
+  clearStaleSubViewHash,
   decodeSecretaryIdentityKey,
   encodeSecretaryIdentityKey,
   flattenChannelAccounts,
@@ -193,18 +194,25 @@ export function SecretaryPage({
     "none",
   );
   const handledInitialTabSeqRef = useRef(0);
+  const guardInitialTabRef = useRef<(action: () => void) => void>((action) => action());
   useEffect(() => {
-    if (initialTabSeq <= handledInitialTabSeqRef.current) return;
+    if (initialTabSeq <= 0 || initialTabSeq <= handledInitialTabSeqRef.current) return;
     handledInitialTabSeqRef.current = initialTabSeq;
     if (initialTab === "cloudstone" || initialTab === "market") {
-      setActiveTab("mine");
-      setMarketOpen("mine");
+      guardInitialTabRef.current(() => {
+        setActiveTab("mine");
+        setMarketOpen("mine");
+      });
     } else if (initialTab === "channels") {
-      setActiveTab("channels");
-      setMarketOpen("none");
+      guardInitialTabRef.current(() => {
+        setActiveTab("channels");
+        setMarketOpen("none");
+      });
     } else if (initialTab === "mine") {
-      setActiveTab("mine");
-      setMarketOpen("none");
+      guardInitialTabRef.current(() => {
+        setActiveTab("mine");
+        setMarketOpen("none");
+      });
     }
   }, [initialTab, initialTabSeq, setActiveTab, setMarketOpen]);
   const [mode, setMode] = useState<ListDetailMode>("split");
@@ -257,6 +265,7 @@ export function SecretaryPage({
 
   const [channelGroups, setChannelGroups] = useState<ChannelPluginGroup[]>([]);
   const [channelsLoaded, setChannelsLoaded] = useState(false);
+  const [channelsError, setChannelsError] = useState<unknown>(null);
   const [networkRouting, setNetworkRouting] = useState<NetworkRoutingConfig | undefined>(undefined);
   const [channelsLoading, setChannelsLoading] = useState(false);
   const [focusChannel, setFocusChannel] = useState<{ key: string; seq: number } | null>(null);
@@ -320,6 +329,7 @@ export function SecretaryPage({
       if (seq !== channelsSeqRef.current) return;
       setChannelGroups(normalized);
       setNetworkRouting(res && "networkRouting" in res ? res.networkRouting : undefined);
+      setChannelsError(null);
       channelsLoadedRef.current = true;
       setChannelsLoaded(true);
       if (channelsEventVersionRef.current === startVersion) {
@@ -332,12 +342,16 @@ export function SecretaryPage({
       if (throwOnError) throw error;
       if (seq === channelsSeqRef.current) {
         channelsDirtyRef.current = true;
-        if (!channelsLoadedRef.current) setChannelGroups([]);
+        if (!channelsLoadedRef.current) {
+          setChannelsError(error);
+        } else {
+          toast.push({ tone: "error", text: formatVortexError(error) });
+        }
       }
     } finally {
       if (seq === channelsSeqRef.current) setChannelsLoading(false);
     }
-  }, [bridge]);
+  }, [bridge, toast]);
 
   useEffect(() => {
     if (!active) return;
@@ -533,6 +547,40 @@ export function SecretaryPage({
     },
     [createOpen, locale],
   );
+
+  const guardChannelOrMineLeave = useCallback(
+    (action: () => void) => {
+      if (marketOpen === "none" && activeTab === "mine") {
+        guardUnsavedThen(() => {
+          if (createOpen) {
+            createSeqRef.current += 1;
+            pendingFlipRef.current = null;
+            setCreateOpen(false);
+            setCreateExiting(false);
+            createDirtyRef.current = false;
+          }
+          action();
+        });
+        return;
+      }
+      if (marketOpen === "none" && activeTab === "channels" && channelDirtyRef.current.dirty) {
+        const listSep = locale.startsWith("en") ? ", " : "、";
+        const areas = channelDirtyRef.current.labels.join(listSep);
+        setDiscardConfirm({
+          title: t("written.sec.discardEdit.title", "放弃未保存修改？"),
+          text: areas
+            ? t("written.sec.discardChannel.textWithAreas", "当前外部渠道账号存在未保存改动（{areas}），切换页签将放弃草稿，确定继续吗？", { areas })
+            : t("written.sec.discardChannel.text", "当前外部渠道账号存在未保存改动，切换页签将放弃草稿，确定继续吗？"),
+          confirmLabel: t("written.sec.discardEdit.confirm", "放弃并切换"),
+          action,
+        });
+        return;
+      }
+      action();
+    },
+    [activeTab, createOpen, guardUnsavedThen, locale, marketOpen],
+  );
+  guardInitialTabRef.current = guardChannelOrMineLeave;
 
   const openCreatePane = useCallback(() => {
     if (createOpen && !createExiting) {
@@ -997,8 +1045,9 @@ export function SecretaryPage({
         createDirtyRef.current = false;
       }
       setMarketOpen("mine");
+      clearStaleSubViewHash("secretary");
     });
-  }, [createOpen, guardUnsavedThen]);
+  }, [createOpen, guardUnsavedThen, setMarketOpen]);
 
   const mySecretariesContent = (
     <div className="sp-instrument written-instrument" id="written-secretaries">
@@ -1156,9 +1205,12 @@ export function SecretaryPage({
               onBack={mobileBack}
               onRefreshAll={refreshAll}
               onOpenChannelTab={(focusKey) => {
-                if (focusKey) setFocusChannel({ key: focusKey, seq: ++focusChannelSeqRef.current });
-                setMarketOpen("none");
-                setActiveTab("channels");
+                guardUnsavedThen(() => {
+                  if (focusKey) setFocusChannel({ key: focusKey, seq: ++focusChannelSeqRef.current });
+                  setMarketOpen("none");
+                  setActiveTab("channels");
+                  clearStaleSubViewHash("secretary");
+                });
               }}
               onOpenEvaluate={
                 isEvaluationFeatureEnabled()
@@ -1387,6 +1439,7 @@ export function SecretaryPage({
     setMarketOpen("none");
     setSelectedSecId(secId);
     setActiveTab("mine");
+    clearStaleSubViewHash("secretary");
     if (mode === "list") setMode("split");
     setMobileView("detail");
   };
@@ -1395,13 +1448,17 @@ export function SecretaryPage({
     setMarketOpen("none");
     if (pluginId) setFocusChannel({ key: pluginId, seq: ++focusChannelSeqRef.current });
     setActiveTab("channels");
+    clearStaleSubViewHash("secretary");
     void loadChannels();
   };
 
   const secretaryMarketContent = (
     <SubPageShell
       backLabel={t("written.sec.backToMinePlain", "返回我的秘书")}
-      onBack={() => setMarketOpen("none")}
+      onBack={() => {
+        setMarketOpen("none");
+        clearStaleSubViewHash("secretary");
+      }}
       title={t("written.sec.marketTitle", "秘书市场")}
     >
       <MarketPanel
@@ -1475,7 +1532,10 @@ export function SecretaryPage({
   const channelMarketContent = (
     <SubPageShell
       backLabel={t("written.channels.backToListPlain", "返回外部渠道")}
-      onBack={() => setMarketOpen("none")}
+      onBack={() => {
+        setMarketOpen("none");
+        clearStaleSubViewHash("secretary");
+      }}
       title={t("written.channels.marketTitle", "外部渠道市场")}
     >
       <MarketPanel
@@ -1541,13 +1601,17 @@ export function SecretaryPage({
         <ExternalChannelsTab
           channelGroups={channelGroups}
           networkRouting={networkRouting}
-          loading={channelsLoading}
+          loading={channelsLoading || (!channelsLoaded && channelsError == null)}
+          loadError={channelsError}
           secretaries={secretaries}
-          active={active && activeTab === "channels" && marketOpen === "none"}
+          active={active && activeTab === "channels"}
           focusChannelKey={focusChannel?.key ?? null}
           focusChannelSeq={focusChannel?.seq ?? 0}
           onDirtyChange={handleChannelDirtyChange}
-          onOpenMarket={() => setMarketOpen("channels")}
+          onOpenMarket={() => {
+            setMarketOpen("channels");
+            clearStaleSubViewHash("secretary");
+          }}
           onRefresh={loadChannels}
           onStatus={onStatus}
         />
@@ -1571,37 +1635,10 @@ export function SecretaryPage({
           onChange={(nextRaw) => {
             const next = nextRaw as "mine" | "channels";
             if (next === activeTab) return;
-            const commitSwitch = () => {
-              setMarketOpen("none");
+            guardChannelOrMineLeave(() => {
               setActiveTab(next);
-            };
-            if (activeTab === "mine") {
-              guardUnsavedThen(() => {
-                if (createOpen) {
-                  createSeqRef.current += 1;
-                  pendingFlipRef.current = null;
-                  setCreateOpen(false);
-                  setCreateExiting(false);
-                  createDirtyRef.current = false;
-                }
-                commitSwitch();
-              });
-              return;
-            }
-            if (activeTab === "channels" && channelDirtyRef.current.dirty) {
-              const listSep = locale.startsWith("en") ? ", " : "、";
-              const areas = channelDirtyRef.current.labels.join(listSep);
-              setDiscardConfirm({
-                title: t("written.sec.discardEdit.title", "放弃未保存修改？"),
-                text: areas
-                  ? t("written.sec.discardChannel.textWithAreas", "当前外部渠道账号存在未保存改动（{areas}），切换页签将放弃草稿，确定继续吗？", { areas })
-                  : t("written.sec.discardChannel.text", "当前外部渠道账号存在未保存改动，切换页签将放弃草稿，确定继续吗？"),
-                confirmLabel: t("written.sec.discardEdit.confirm", "放弃并切换"),
-                action: commitSwitch,
-              });
-              return;
-            }
-            commitSwitch();
+              clearStaleSubViewHash("secretary");
+            });
           }}
           ariaLabel={t("written.sec.navAria", "秘书与外部渠道分区")}
         />

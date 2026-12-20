@@ -38,6 +38,18 @@ export interface ProgressReadResult {
 const READ_LIMIT = 256 * 1024;
 export const MAX_STEPS = 30;
 const SPEC_VERSION_RE = /^1(?:\.\d+){0,2}$/;
+const PROGRESS_READ_FAILED = '无法读取工作区进展文件，请检查目录与文件权限。';
+const PROGRESS_PATH_MESSAGES = {
+  workspaceUnavailable: '工作区目录不可用，请检查目录是否仍可访问。',
+  invalidDirectory: '进展目录必须是工作区内的实际文件夹。',
+  invalidFile: '进展文件必须是工作区内的普通文件。',
+  outsideWorkspace: '进展文件必须位于工作区内，请检查文件位置。',
+} as const;
+type ProgressPathReason = keyof typeof PROGRESS_PATH_MESSAGES;
+
+function progressPathError(reason: ProgressPathReason) {
+  return failedPrecondition(PROGRESS_PATH_MESSAGES[reason], { reason });
+}
 
 const errCode = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
 const charCount = (value: string) => Array.from(value).length;
@@ -156,7 +168,7 @@ function validateStoredDocument(raw: unknown): ProgressDocument {
 
 async function resolveProgressFile(root: string, createDir: boolean): Promise<{ realRoot: string; dir: string; file: string; exists: boolean; size: number } | null> {
   const realRoot = await realpath(root).catch(() => {
-    throw failedPrecondition('Workspace directory is unavailable.');
+    throw progressPathError('workspaceUnavailable');
   });
   const dir = workspacePaths(root).hikoo;
   let dirInfo = await lstat(dir).catch(error => {
@@ -169,11 +181,11 @@ async function resolveProgressFile(root: string, createDir: boolean): Promise<{ 
     dirInfo = await lstat(dir);
   }
   if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink()) {
-    throw failedPrecondition('Expected a real .hikoo directory inside the workspace.');
+    throw progressPathError('invalidDirectory');
   }
   const realDir = await realpath(dir);
   if (!isPathWithin(realRoot, realDir)) {
-    throw failedPrecondition('The .hikoo directory must stay inside the workspace.');
+    throw progressPathError('outsideWorkspace');
   }
   const file = join(realDir, 'progress.json');
   const fileInfo = await lstat(file).catch(error => {
@@ -182,11 +194,11 @@ async function resolveProgressFile(root: string, createDir: boolean): Promise<{ 
   });
   if (!fileInfo) return { realRoot, dir: realDir, file, exists: false, size: 0 };
   if (!fileInfo.isFile() || fileInfo.isSymbolicLink()) {
-    throw failedPrecondition('Expected .hikoo/progress.json to be a regular file inside the workspace.');
+    throw progressPathError('invalidFile');
   }
   const realFile = await realpath(file);
   if (!isPathWithin(realRoot, realFile)) {
-    throw failedPrecondition('progress.json must stay inside the workspace.');
+    throw progressPathError('outsideWorkspace');
   }
   return { realRoot, dir: realDir, file: realFile, exists: true, size: fileInfo.size };
 }
@@ -201,11 +213,13 @@ async function readProgressInternal(root: string): Promise<InternalReadResult> {
     const target = await resolveProgressFile(root, false);
     if (!target?.exists) return { progress: null };
     if (target.size > READ_LIMIT) {
-      return { progress: null, error: 'progress.json exceeds the 256 KiB read limit.', errorKind: 'io' };
+      return { progress: null, error: '进展文件超过 256 KiB 上限，请缩减文件内容。', errorKind: 'io' };
     }
     text = await readFile(target.file, 'utf8');
   } catch (error) {
-    const message = isVortexError(error) ? error.message : '无法读取工作区进展文件，请检查目录与文件权限。';
+    const reason = isVortexError(error) ? error.details?.reason : undefined;
+    const message = typeof reason === 'string' && Object.hasOwn(PROGRESS_PATH_MESSAGES, reason)
+      ? PROGRESS_PATH_MESSAGES[reason as ProgressPathReason] : PROGRESS_READ_FAILED;
     return { progress: null, error: message, errorKind: 'io' };
   }
   try {
@@ -223,7 +237,7 @@ export async function readProgress(root: string): Promise<ProgressReadResult> {
 async function prepareUpdate(root: string, patch: ProgressPatch, updatedBy: string, current?: ProgressDocument | null) {
   const existing: InternalReadResult = current === undefined ? await readProgressInternal(root) : { progress: current };
   if (existing.errorKind === 'io') {
-    throw failedPrecondition(existing.error ?? 'Existing progress.json could not be read.');
+    throw failedPrecondition(existing.error ?? PROGRESS_READ_FAILED);
   }
   if (existing.errorKind === 'format' && (patch.title === undefined || patch.status === undefined)) {
     throw invalidArgument('Existing progress.json is invalid; provide both title and status to overwrite it, or clear it first.');

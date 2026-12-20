@@ -101,7 +101,6 @@ export function formatFriendlyDeliveryReason(reason: string, uncertain = false):
   }
   return trimmed;
 }
-export const msUntilNextMinute = (nowMs = Date.now()): number => 60_000 - (nowMs % 60_000) + 50;
 export const reconcileSavedDraft = <T>(current: T, submittedBase: T, saved: T, isEqual: (a: T, b: T) => boolean): T => (isEqual(current, submittedBase) ? saved : current);
 
 export function authorSnapshotEngineTag(author: string, snapshot?: { targetId?: string }): string | null {

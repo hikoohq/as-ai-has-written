@@ -1,19 +1,6 @@
-export interface StatusBarSnapshot {
-  readonly text: string;
-  readonly error: boolean;
-}
-
 export interface NoticeSnapshot {
   readonly tone: "info" | "warn" | "error";
   readonly text: string;
-}
-
-export function clearStatusIfMatching(
-  current: StatusBarSnapshot,
-  expectedText: string | null | undefined,
-): StatusBarSnapshot {
-  if (!expectedText || current.text !== expectedText) return current;
-  return { text: "", error: false };
 }
 
 export function clearNoticeIfMatching(

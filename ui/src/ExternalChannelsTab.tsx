@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActionableErrorNotice,
   Button,
   ConfirmDialog,
   EmptyState,
@@ -28,6 +29,7 @@ import {
 import { ChannelDetailPane } from "./ChannelDetailPane.js";
 import { formatChannelCardSummary, type ChannelAuthFlowLike } from "./wechat-auth-flow.js";
 import { t } from "./i18n.js";
+import { WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import {
   channelAccountKey,
   channelAccountTitle,
@@ -45,6 +47,7 @@ export interface ExternalChannelsTabProps {
   channelGroups: ChannelPluginGroup[];
   networkRouting?: NetworkRoutingConfig;
   loading: boolean;
+  loadError?: unknown;
   secretaries: SecretarySummary[];
   active: boolean;
   focusChannelKey?: string | null;
@@ -59,6 +62,7 @@ export function ExternalChannelsTab({
   channelGroups,
   networkRouting,
   loading,
+  loadError,
   secretaries,
   active,
   focusChannelKey,
@@ -334,6 +338,7 @@ export function ExternalChannelsTab({
         listTitle={t("written.channels.listTitle", "外部渠道账号")}
         listCount={accounts.length}
         listLoading={loading && accounts.length === 0}
+        detailLoading={loading && !selectedAccount && loadError == null}
         splitShare={tier === "tablet" ? 42 : 30}
         mode={mode}
         onModeChange={setMode}
@@ -393,52 +398,60 @@ export function ExternalChannelsTab({
               });
             }}
             empty={
-              <EmptyState
-                inline
-                title={
-                  loading
-                    ? "正在加载外部渠道账号…"
-                    : accounts.length
+              loadError != null && accounts.length === 0 ? (
+                <ActionableErrorNotice
+                  error={loadError}
+                  overrides={WRITTEN_ERROR_OVERRIDES}
+                  onRetry={() => void onRefresh()}
+                />
+              ) : (
+                <EmptyState
+                  inline
+                  loading={loading}
+                  loadingText="正在加载外部渠道账号…"
+                  title={
+                    accounts.length
                       ? "没有匹配的渠道账号"
                       : channelGroups.length
                         ? t("written.channels.emptyNoAccountsTitle", "还没有外部渠道账号")
                         : t("written.channels.emptyNoPluginsTitle", "尚未安装外部渠道插件")
-                }
-                text={
-                  accounts.length
-                    ? "调整状态、平台或关键词筛选试试。"
-                    : channelGroups.length
-                      ? t(
-                          "written.channels.emptyNoAccountsText",
-                          "点「新建账号」在同一渠道下添加多个独立机器人/账号并按 N:1 挂载给秘书，或从市场安装更多渠道插件。",
-                        )
-                      : t(
-                          "written.channels.emptyNoPluginsText",
-                          "从外部渠道市场安装官方或社区聊天渠道插件，在手机上随时联系秘书。",
-                        )
-                }
-                actions={
-                  !loading && !accounts.length ? (
-                    <>
-                      {channelGroups.length > 0 && (
-                        <Button size="small" variant="primary" onClick={openCreateDrawer}>
-                          <Icon name="plus" />
-                          <span>{t("written.channels.new", "新建账号")}</span>
+                  }
+                  text={
+                    accounts.length
+                      ? "调整状态、平台或关键词筛选试试。"
+                      : channelGroups.length
+                        ? t(
+                            "written.channels.emptyNoAccountsText",
+                            "点「新建账号」在同一渠道下添加多个独立机器人/账号并按 N:1 挂载给秘书，或从市场安装更多渠道插件。",
+                          )
+                        : t(
+                            "written.channels.emptyNoPluginsText",
+                            "从外部渠道市场安装官方或社区聊天渠道插件，在手机上随时联系秘书。",
+                          )
+                  }
+                  actions={
+                    !loading && !accounts.length ? (
+                      <>
+                        {channelGroups.length > 0 && (
+                          <Button size="small" variant="primary" onClick={openCreateDrawer}>
+                            <Icon name="plus" />
+                            <span>{t("written.channels.new", "新建账号")}</span>
+                          </Button>
+                        )}
+                        <Button
+                          size="small"
+                          variant={channelGroups.length > 0 ? "default" : "primary"}
+                          data-action="open-channel-market"
+                          onClick={() => guardUnsavedThen(onOpenMarket)}
+                        >
+                          <Icon name="globe" />
+                          <span>{t("written.market.installFromMarket", "从市场安装")}</span>
                         </Button>
-                      )}
-                      <Button
-                        size="small"
-                        variant={channelGroups.length > 0 ? "default" : "primary"}
-                        data-action="open-channel-market"
-                        onClick={() => guardUnsavedThen(onOpenMarket)}
-                      >
-                        <Icon name="globe" />
-                        <span>{t("written.market.installFromMarket", "从市场安装")}</span>
-                      </Button>
-                    </>
-                  ) : undefined
-                }
-              />
+                      </>
+                    ) : undefined
+                  }
+                />
+              )
             }
           />
         }
@@ -456,6 +469,14 @@ export function ExternalChannelsTab({
               onDeleted={() => setSelectedKey(null)}
               onStatus={onStatus}
             />
+          ) : loadError != null && accounts.length === 0 ? (
+            <div className="written-empty-center">
+              <ActionableErrorNotice
+                error={loadError}
+                overrides={WRITTEN_ERROR_OVERRIDES}
+                onRetry={() => void onRefresh()}
+              />
+            </div>
           ) : (
             <div className="written-empty-center">
               <EmptyState

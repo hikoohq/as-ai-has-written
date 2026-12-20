@@ -11,7 +11,6 @@ import {
   HIDDEN_DELIVERY_REASONS,
   isUncertainDelivery,
   messageSenderKey,
-  msUntilNextMinute,
   NON_RETRYABLE_DELIVERY_REASONS,
   reconcileSavedDraft,
   resolveDeliveryStatusInfo,
@@ -98,12 +97,6 @@ describe("Batch B snapshot, delivery filters, uncertain retry guard & clock (#B1
     assert.equal(HIDDEN_DELIVERY_REASONS.has("空闲周期已结束，提醒取消。"), true);
     assert.equal(NON_RETRYABLE_DELIVERY_REASONS.has("MEMBER_DISABLED"), true);
     assert.equal(NON_RETRYABLE_DELIVERY_REASONS.has("STEER_UNSUPPORTED"), true);
-  });
-
-  it("computes msUntilNextMinute aligned to minute boundary + 50ms", () => {
-    assert.equal(msUntilNextMinute(0), 60_050);
-    assert.equal(msUntilNextMinute(30_000), 30_050);
-    assert.equal(msUntilNextMinute(59_999), 51);
   });
 });
 

@@ -33,6 +33,20 @@ export function matchSlashMenu(text: string, commands: readonly SlashCommandSpec
   return commands.filter((cmd) => cmd.name.startsWith(prefix));
 }
 
+/** True when Enter/Tab carries a modifier (Ctrl/Meta/Alt or Shift+Enter) that must pass through to the host textarea. */
+export function isModifiedCommandKey(event: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}): boolean {
+  return (
+    (event.key === "Enter" || event.key === "Tab") &&
+    (event.ctrlKey || event.metaKey || event.altKey || (event.key === "Enter" && event.shiftKey))
+  );
+}
+
 function normalizeNote(raw: string): string | undefined {
   const flat = raw.replace(/\r?\n+/g, "；").trim();
   return flat || undefined;

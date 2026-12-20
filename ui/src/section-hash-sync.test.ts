@@ -32,4 +32,16 @@ describe("URL hash section synchronization (P03-P05 refresh stability)", () => {
     assert.equal(standalone, "#section=templates");
     assert.equal(parseSectionFromHash(standalone), "templates");
   });
+
+  it("clears stale sub-view params within the same section while keeping #embedded and unrelated params", () => {
+    const deepMarket = "#embedded?section=templates&tab=market&custom=1";
+    const clearedTemplates = buildSectionHash(deepMarket, "templates", { clearSubViewParams: true });
+    assert.equal(clearedTemplates, "#embedded?section=templates&custom=1");
+    assert.deepEqual(parseNavFromHash(clearedTemplates), { section: "templates" });
+
+    const deepGroups = "#embedded?section=groups&workspaceId=ws-a&tab=members&memberId=lead";
+    const clearedGroups = buildSectionHash(deepGroups, "groups", { clearSubViewParams: true });
+    assert.equal(clearedGroups, "#embedded?section=groups");
+    assert.deepEqual(parseNavFromHash(clearedGroups), { section: "groups" });
+  });
 });

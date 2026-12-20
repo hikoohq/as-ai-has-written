@@ -2720,21 +2720,9 @@ b .written-mention-inline {
   width: 100%;
 }
 
-.written-mention-option.is-archived {
-  color: var(--sp-ink-2);
-}
-
-.written-mention-option.is-archived .written-mention-ref-title {
-  opacity: 0.86;
-}
-
 .written-mention-option .written-mention-option-meta {
   min-width: 0;
   margin-left: auto;
-}
-
-.written-mention-option .written-archived-badge {
-  margin-left: 0;
 }
 
 .written-mention-option-tag {
@@ -3145,13 +3133,6 @@ b .written-mention-inline {
   min-width: 0;
 }
 
-.written-mention-list {
-  display: grid;
-  gap: 2px;
-  max-height: 148px;
-  overflow-y: auto;
-}
-
 .written-mention-option {
   display: flex;
   align-items: center;
@@ -3168,14 +3149,8 @@ b .written-mention-inline {
 }
 
 .written-mention-option:hover,
-.written-mention-option.is-selected,
-.written-mention-option.is-active {
+.written-mention-option.is-selected {
   background: var(--sp-hover);
-}
-
-.written-mention-option.is-active {
-  outline: 1px solid color-mix(in srgb, var(--sp-seal, var(--sp-action)) 45%, transparent);
-  outline-offset: -1px;
 }
 
 .written-mention-option-meta {
@@ -3534,35 +3509,11 @@ b .written-mention-inline {
 /* Batch C (G-14): 3-group @ picker, inline task controls & secretary /status
    (SlashCommandMenu styles live in ./styles/slash-menu.css) */
 
-.written-mention-section {
-  padding: 6px 8px 2px;
-  font-size: var(--sp-text-data-tiny);
-  font-weight: 600;
-  color: var(--sp-ink-3);
-}
-
 .written-mention-ref-badge {
   flex: none;
   font-family: var(--sp-font-mono);
   font-size: var(--sp-text-data-tiny);
   color: var(--sp-gold-deep, var(--sp-ink-2));
-}
-
-.written-mention-ref-title {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.written-mention-list .written-mention-option-meta {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.written-mention-empty {
-  padding: 8px;
-  text-align: center;
-  font-size: var(--sp-text-data-small);
-  color: var(--sp-ink-3);
 }
 
 .written-progress-focus-bar {
@@ -5196,21 +5147,9 @@ b .written-mention-inline {
   padding-top: 5px;
 }
 
-.written-id-prompt-toggle {
-  cursor: pointer;
-  color: var(--sp-ink-2);
-  font-size: var(--sp-text-data-tiny);
-}
-
-.written-id-prompt-toggle:hover {
-  color: var(--sp-ink);
-}
-
 .written-id-prompt-body {
   margin: 6px 0 0;
   padding: 8px;
-  max-height: 160px;
-  overflow: auto;
   border: 1px solid var(--sp-line);
   border-radius: var(--sp-radius-s);
   background: var(--sp-paper-raised);

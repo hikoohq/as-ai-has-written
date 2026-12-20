@@ -57,7 +57,6 @@ export function BuiltinMcpCard({ scope }: BuiltinMcpCardProps) {
 
   return (
     <CollapsibleDocBlock
-      className="written-builtin-mcp-block"
       summary={
         <span className="written-builtin-mcp-summary">
           <code className="written-builtin-mcp-name">{server.name}</code>

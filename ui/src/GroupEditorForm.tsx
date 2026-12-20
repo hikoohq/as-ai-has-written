@@ -77,6 +77,7 @@ import { BuiltinMcpCard } from "./BuiltinMcpCard.js";
 import { ToolSelectionField } from "./ToolSelectionField.js";
 import {
   applyAllowNonLeadSecretaryContact,
+  clearStaleSubViewHash,
   groupAllowsNonLeadSecretaryContact,
   groupLifecycle,
   Icon,
@@ -631,43 +632,7 @@ export function GroupEditorForm({
     setBasicSubmitAttempted(false);
     setCollabSubmitAttempted(false);
     setMemberModalRequest(null);
-    const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
-    const issues: PageSaveValidationIssue[] = [];
-    if (!pageDraft.draft.basic.groupName.trim()) {
-      issues.push({
-        fieldId: "grp-name",
-        label: t("written.groups.field.name", "项目组名称"),
-        message: t("written.groups.err.nameRequired", "请填写项目组名称。"),
-        tabId: isCreate ? undefined : "basic",
-      });
-    }
-    const parsedMembers = parseMembersSlice(pageDraft.draft.members);
-    if (!Array.isArray(parsedMembers)) {
-      issues.push({
-        fieldId: parsedMembers.focusId ?? "grp-members-card",
-        label: t("written.groups.tab.members", "成员配置"),
-        message: parsedMembers.error,
-        tabId: isCreate ? undefined : "members",
-      });
-    }
-    const validIds = new Set(
-      Array.isArray(parsedMembers)
-        ? parsedMembers.map((m) => m.id)
-        : pageDraft.draft.members.map((m) => m.id.trim()).filter(Boolean),
-    );
-    const parsedCollab = parseCollabSlice(pageDraft.draft.collab, validIds);
-    if ("error" in parsedCollab) {
-      issues.push({
-        fieldId: parsedCollab.fieldId ?? "grp-collab-card",
-        label: t("written.groups.tab.collab", "工具与规矩"),
-        message: parsedCollab.error,
-        tabId: isCreate ? "advanced" : "collab",
-      });
-    }
-    return issues;
-  }, [pageDraft.draft.basic.groupName, pageDraft.draft.members, pageDraft.draft.collab, isCreate, parseMembersSlice, parseCollabSlice, locale]);
-
-  if (isCreate) {
+    if (isCreate) {
       const nextWs = initialSeed ? "" : pickDefaultAvailableWorkspace(availableWorkspaces);
       setWorkspaceChoice(nextWs);
       setLocalCreatedWorkspaces([]);
@@ -2536,7 +2501,7 @@ export function GroupEditorForm({
       saving={saving}
       canSave={!avatarBusy && !orgChartCtrl.generating}
       dirtySections={dirtySections}
-      validationIssues={activeEditIssues.length > 0 ? activeEditIssues : undefined}
+      validationIssues={activeEditIssues}
       onSwitchTab={(tabId) => setSubTab(tabId as GroupSubTab)}
       errorText={saveError || undefined}
       changeToken={`${pageDraft.changeToken}:${orgChartCtrl.changeToken}`}
@@ -2550,7 +2515,10 @@ export function GroupEditorForm({
       <ConfigSubTabs
         items={subTabItems}
         value={effectiveSubTab}
-        onChange={setSubTab}
+        onChange={(next) => {
+          setSubTab(next);
+          clearStaleSubViewHash("groups");
+        }}
         idPrefix="grp"
         ariaLabel={t("written.groups.tab.aria", "项目组配置分区")}
         dirtyLabel={t("written.pill.unsavedChanges", "有未保存改动")}

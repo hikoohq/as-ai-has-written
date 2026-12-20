@@ -459,17 +459,6 @@
   gap: 8px;
   min-width: 0;
 }
-.woc-modal-title {
-  margin: 0;
-  font-size: var(--sp-text-body);
-  font-weight: 700;
-  color: var(--sp-ink);
-  max-width: 28rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.woc-source-pill,
 .woc-stale-pill {
   padding: 2px 7px;
   border-radius: 999px;
@@ -477,13 +466,6 @@
   font-weight: 600;
   white-space: nowrap;
   flex: none;
-}
-.woc-source-pill {
-  border: 1px solid var(--sp-line-strong);
-  background: var(--sp-paper-deep);
-  color: var(--sp-ink-2);
-}
-.woc-stale-pill {
   border: 1px solid color-mix(in srgb, var(--sp-tone-waiting) 44%, var(--sp-line));
   background: color-mix(in srgb, var(--sp-tone-waiting) 14%, var(--sp-paper-raised));
   color: color-mix(in srgb, var(--sp-tone-waiting) 62%, var(--sp-ink));

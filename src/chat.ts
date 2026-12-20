@@ -20,7 +20,7 @@ import { isColdSession, memberWakeCancelled, type MemberRestartOptions } from '.
 import { scopedExhausted } from './quota.js';
 import { createWorkspaceWorktree, listWorkspaceWorktrees } from './worktree-fallback.js';
 import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
-  mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
+  mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor, snapshotAvatar,
   type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
 
 type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities' | 'permissionMode'>>;
@@ -886,6 +886,7 @@ export class Chat {
     const secretaryCc = ccTargets.secretaryIds.filter(id => !secretaryIds.includes(id));
     const member = snapshot.group.members.find(row => row.id === from)!;
     const binding = await this.delivery.members.authorBinding(snapshot, from, recordId);
+    const avatar = member.fallbackOrigin ? undefined : snapshotAvatar(member.overrideAvatar);
     const identityName = (member.overrideName?.trim() || member.name).includes('{identity}')
       ? resolveMemberIdentityName(binding ? { identity: binding.identity, harness: binding.harnessId } : member,
         (await readCatalog(this.store.home, ['identity', 'harness'])).resources) : undefined;
@@ -894,7 +895,7 @@ export class Chat {
     else if (sessionId) await this.delivery.advanceUnverifiedSteerCursor(snapshot, from, sessionId);
     const draft: Message = {
       type: 'message', id: randomUUID(), seq: 0, ts: '', from, text: content, mentions,
-      xAuthorSnapshot: { name: memberDisplayName(member, identityName), ...binding },
+      xAuthorSnapshot: { name: memberDisplayName(member, identityName), ...binding, ...(avatar && { avatar }) },
       ...(secretaryIds.length ? { xSecretaryMentions: secretaryIds } : {}),
       ...(secretaryCc.length ? { xSecretaryCc: secretaryCc } : {}),
       ...(cc.length ? { cc } : {}),

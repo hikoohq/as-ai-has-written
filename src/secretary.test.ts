@@ -21,7 +21,7 @@ import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_SCH
   SECRETARY_TOOL_DISCOVERY_RULE, type Message } from './rules.js';
 import { SecretarySlot } from './secretary-session.js';
 import { readSecretaryIdentity, secretaryDisplayName, secretaryIdentityFingerprint, SecretaryItemStore, SecretaryStore,
-  type PersistedTurn, type SecretaryChatEntry, type SecretarySummary } from './secretary-store.js';
+  type PersistedTurn, type SecretaryChatEntry, type SecretaryMessage, type SecretarySummary } from './secretary-store.js';
 import { SecretaryTurns } from './secretary-turns.js';
 import { Secretary, type SecretaryApproval } from './secretary.js';
 import { GroupStore, type ProjectGroup } from './store.js';
@@ -64,7 +64,7 @@ test('secretary approvals claim the planned workspace and apply template governa
   const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId: workspace.id });
   const initialTask = events.find((event): event is Message => event.type === 'message' && Boolean(event.xTask));
   assert.deepEqual([initialTask?.from, initialTask?.xSecretary, initialTask?.xTask?.stepId],
-    ['secretary', { id: secretaryId, name: 'Planner' }, approval.result?.initialTaskId]);
+    ['secretary', { id: secretaryId, name: 'Planner', identity: 'worker', harnessId: 'test-cli', targetId: 'test-cli' }, approval.result?.initialTaskId]);
   assert.equal((await readProgress(root)).progress?.updatedBy, 'secretary');
 
   const cleared = await propose('Reset governance', { leadDispatchOnly: false, patrol: null, idleWatch: null, orgChart: null });
@@ -122,7 +122,7 @@ test('secretary task and steer actions add an authenticated author while manual 
   const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId });
   const messages = events.filter((event): event is Message => event.type === 'message');
   const who = (message: Message) => [message.from, message.xSecretary];
-  const planner = ['secretary', { id: 'chief', name: 'Planner' }];
+  const planner = ['secretary', { id: 'chief', name: 'Planner', identity: 'worker', harnessId: 'test-cli', targetId: 'test-cli' }];
   assert.deepEqual(who(messages.find(row => row.xTask?.stepId === manual.step.id)!), ['user', undefined]);
   const taskNotices = messages.filter(row => row.xTask?.stepId === assigned.step.id);
   assert.deepEqual(taskNotices.map(who), [planner, planner]);
@@ -131,6 +131,47 @@ test('secretary task and steer actions add an authenticated author while manual 
     const row = messages.find(message => message.id === messageId)!;
     return [row.kind, who(row)];
   }), [['steer', ['user', undefined]], ['steer', planner]]);
+});
+
+test('secretary chat and group announcements retain their authors across fallback and restoration', async t => {
+  const id = 'writer', workspaceId = 'main', avatar = 'https://example.test/writer.png';
+  const f = await fixture(t, { [id]: { name: '秘书{identity}', avatar, fallbackIdentities: ['replacement'], approvalMode: 'auto-all' } });
+  const home = dirname(f.dir), inlineAvatar = 'data:image/png;base64,YQ==';
+  await writeResource(home, 'identity', 'worker', { avatar: inlineAvatar });
+  await writeResource(home, 'identity', 'replacement', { avatar: inlineAvatar });
+  await f.bind(id, workspaceId);
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    return method === 'harness.send' ? Promise.resolve({ accepted: true, complete: true, text: `Reply to ${params?.text}` })
+      : call.call(this, method, params);
+  });
+  const reply = async (text: string) => {
+    const { messageId } = await f.secretary<{ messageId: string }>(id, 'chat.send', { text });
+    await until(async () => (await f.state(id)).chat.some(row => row.replyToMessageId === messageId));
+  };
+  const announce = (recordId: string, text: string) => f.tool<{ messageId: string }>(recordId, 'propose_group_message', { workspaceId, text });
+  const primary = { name: '秘书Worker', identity: 'worker', harnessId: 'test-cli', targetId: 'test-cli', avatar };
+  const backup = { name: '秘书Replacement', identity: 'replacement', harnessId: 'test-cli', targetId: 'test-cli' };
+  const original = await f.start(id);
+  await reply('Original question');
+  f.emit(original.session.sessionId!, { type: 'async-reply', replyId: 'background', text: 'Background result' });
+  await until(async () => (await f.state(id)).chat.some(row => row.asyncReplyId === 'background'));
+  await f.tool(original.session.recordId!, 'escalate_to_user', { workspaceId, summary: 'Needs attention' });
+  const before = await announce(original.session.recordId!, 'Original announcement');
+  await f.secretary(id, 'fallback.apply', { identityId: 'replacement' });
+  await reply('Backup question');
+  const acting = await f.state(id);
+  const during = await announce(acting.session.recordId!, 'Backup announcement');
+  await f.secretary(id, 'fallback.restore');
+  await reply('Restored question');
+
+  const raw = await readFile(join(f.dir, 'items', id, 'chat.jsonl'), 'utf8');
+  const rows = raw.trimEnd().split('\n').map(row => JSON.parse(row) as SecretaryMessage);
+  assert.deepEqual(rows.filter(row => row.role === 'secretary').map(row => row.xAuthorSnapshot), [primary, primary, primary, backup, primary]);
+  assert.doesNotMatch(raw, /data:image/);
+  const { events } = await f.rpc<{ events: Message[] }>('chat.list', { workspaceId });
+  assert.deepEqual([before, during].map(({ messageId }) => events.find(row => row.id === messageId)?.xSecretary),
+    [{ id, ...primary }, { id, ...backup }]);
 });
 
 test('governed workspace creation approves the displayed directory and rejects an occupied or changed target', async t => {

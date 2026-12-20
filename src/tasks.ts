@@ -16,7 +16,7 @@ export const taskReassignSchema = z.strictObject({ ...taskFields, ...ownerFields
 export const taskSetStatusSchema = z.strictObject({ ...taskFields, stepId, status: z.enum(STEP_STATUSES).optional(),
   startOwner: z.boolean().optional(), expectedOwner: hikooIdSchema.optional() });
 
-export type TaskActor = { kind: 'user' } | ({ kind: 'secretary' } & SecretaryAuthor);
+export type TaskActor = { kind: 'user' } | { kind: 'secretary'; author: SecretaryAuthor };
 
 function taskOwner(group: ProjectGroup, owner: string | undefined, starting = false) {
   const member = group.members.find(m => m.id === owner);
@@ -146,7 +146,7 @@ export class Tasks {
 
   private queueNotice(snapshot: GroupHistory, stepId: string, owner: string, lines: (string | undefined)[], actor?: TaskActor, cc?: string) {
     const id = randomUUID();
-    const author = actor?.kind === 'secretary' ? { id: actor.id, name: actor.name } : undefined;
+    const author = actor?.kind === 'secretary' ? actor.author : undefined;
     return this.chat.appendMessage(snapshot, { id, type: 'message', seq: 0, ts: '', from: author ? SECRETARY_ID : 'user',
       text: lines.filter(Boolean).join('\n'), mentions: [owner], ...(cc ? { cc: [cc] } : {}),
       ...(author ? { xSecretary: author } : {}), rootUserMessageId: id, xTask: { stepId } });

@@ -3,7 +3,7 @@ import { appendFile, lstat, mkdir, readFile, readlink, rename, rm, symlink, unli
 import { isAbsolute, join } from 'node:path';
 import { failedPrecondition, hasIdentityNamePlaceholder, isValidQuotaBucket, MARKET_MARKER, notFound, resolveIdentityNameTemplate, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
   type QuotaAlertLevel, type QuotaScopeKind, type QuotaScopeRef, type QuotaUnit, type SecretarySoulSummary, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
-import { readResource, validateAvatarUri, type GroupEvent, type Harness, type Identity, type Resource } from '@hikoo-core/ai-scroll-spec';
+import { readCatalog, readResource, resolveIdentity, validateAvatarUri, type GroupEvent, type Harness, type Identity, type Resource } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, readJsonFile, readJsonValidated, hikooIdSchema, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { chatImagesSchema } from './attachments.js';
 import { executionPermissionModeSchema, fallbackConfigSchema, fallbackIdentitiesSchema, initialTaskSchema, marketProvenanceSchema, secretaryMemorySchema, sessionRotationConfigSchema,
@@ -13,7 +13,7 @@ import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun, type MemberF
 import { jsonlFields, jsonlRows, withJsonlFile } from './jsonl.js';
 import { parseFallbackIdentityHints, parseMarketIdentityHint, type MarketIdentityHint } from './market-identity-match.js';
 import { hasQuoteNotes, messageQuotesSchema, type MessageQuote } from './quotes.js';
-import { resolveMemberIdentityName, secretaryCcContext, type GroupReplyVia } from './rules.js';
+import { resolveMemberIdentityName, secretaryCcContext, snapshotAvatar, type GroupReplyVia, type SecretaryAuthor } from './rules.js';
 import { SECRETARY_PERMISSION_DOMAINS, secretaryPermissionsPatchSchema, type SecretaryPermissionDomain, type SecretaryPermissions } from './secretary-permissions.js';
 import { withFileLock, type ProjectGroup } from './store.js';
 import type { TuiTakeoverInfo } from './tui-takeover.js';
@@ -45,6 +45,24 @@ export async function resolveSecretaryDisplayName(
 }
 export const secretaryBinding = ({ identity, harness }: Pick<SecretaryConfig, 'identity' | 'harness'>): CoreIdentityRef | undefined =>
   identity ? { identity } : harness ? { harness } : undefined;
+export async function resolveSecretaryAuthorSnapshot(home: string, config: SecretaryConfig, liveTargetId?: string): Promise<AuthorSnapshot> {
+  const ref = secretaryBinding(config);
+  const resources = ref ? (await readCatalog(home, ['identity', 'harness'])).resources : [];
+  const binding = ref && resolveIdentity(resources, ref, {}, true);
+  const harnessId = binding?.harness?.id ?? binding?.identity?.harness ?? ref?.harness;
+  const targetId = liveTargetId ?? binding?.harness?.targetId;
+  const avatar = config.fallbackOrigin ? undefined : snapshotAvatar(config.avatar);
+  return {
+    name: secretaryDisplayName(config, resolveMemberIdentityName(config, resources)),
+    ...(ref?.identity && { identity: ref.identity }), ...(harnessId && { harnessId }), ...(targetId && { targetId }),
+    ...(avatar && { avatar }),
+  };
+}
+
+export async function resolveSecretaryAuthor(home: string, config: SecretaryConfig): Promise<SecretaryAuthor> {
+  return { id: config.id, ...await resolveSecretaryAuthorSnapshot(home, config) };
+}
+
 export const secretaryPrimaryIdentity = (config: Pick<SecretaryConfig, 'identity' | 'fallbackOrigin'>) =>
   config.fallbackOrigin ? config.fallbackOrigin.identity : config.identity;
 export const escalationChannelNotice = (groupName: string, summary: string) =>
@@ -228,6 +246,14 @@ export interface SecretaryMediaAttachment {
   path?: string;
 }
 
+export interface AuthorSnapshot {
+  name: string;
+  identity?: string;
+  harnessId?: string;
+  targetId?: string;
+  avatar?: string;
+}
+
 export interface SecretaryMessage {
   seq: number;
   id: string;
@@ -235,6 +261,7 @@ export interface SecretaryMessage {
   anchorSeq?: number;
   role: 'user' | 'secretary' | 'system';
   text: string;
+  xAuthorSnapshot?: AuthorSnapshot;
   replyToMessageId?: string;
   asyncReplyId?: string;
   quotes?: MessageQuote[];
@@ -592,7 +619,7 @@ export class SecretaryStore {
   private readonly registryFile: string;
   private migration?: Promise<void>;
 
-  constructor(home: string) {
+  constructor(readonly home: string) {
     this.dir = join(home, 'secretary');
     this.registryFile = join(this.dir, 'secretaries.json');
   }
@@ -922,16 +949,26 @@ export class SecretaryItemStore {
     }) ?? false;
   }
 
+  private async resolveAuthorSnapshot(): Promise<AuthorSnapshot> {
+    const config = (await this.registry.readConfigs()).find(row => row.id === this.id);
+    return config ? resolveSecretaryAuthorSnapshot(this.registry.home, config) : { name: '秘书' };
+  }
+
   // Writes to chat and pending turns share the item lock during plugin replacement.
   appendChat(entry: SecretaryChatEntry): Promise<SecretaryMessage>;
   appendChat(entry: SecretaryChatEntry, shouldWrite?: () => boolean): Promise<SecretaryMessage | undefined>;
   async appendChat(entry: SecretaryChatEntry, shouldWrite?: () => boolean) {
     const path = join(this.dir, 'chat.jsonl');
     const tail = await withJsonlFile(path, (file, { size }) => this.readChatTail(file, size)) ?? { size: 0, seq: 0 };
-    const { mediaAttachments, ...fields } = entry;
+    const { mediaAttachments, xAuthorSnapshot, ...fields } = entry;
     const row: SecretaryMessage = { ...fields,
       ...(mediaAttachments && { mediaAttachments: mediaAttachments.map(({ path: _path, ...item }) => item) }),
       id: randomUUID(), ts: new Date().toISOString(), seq: tail.seq + 1 };
+    if (entry.role === 'secretary') {
+      const { avatar, ...author } = xAuthorSnapshot ?? await this.resolveAuthorSnapshot();
+      const uri = snapshotAvatar(avatar);
+      row.xAuthorSnapshot = { ...author, ...(uri && { avatar: uri }) };
+    }
     const line = JSON.stringify(row) + '\n';
     if (shouldWrite && !shouldWrite()) return;
     await appendFile(path, line, { mode: 0o600 });

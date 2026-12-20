@@ -51,10 +51,35 @@ describe("mention-trigger (#B4)", () => {
 });
 
 describe("Batch B snapshot, delivery filters, uncertain retry guard & clock (#B1 #B2 #B6 #B9)", () => {
-  it("separates continued-message grouping across member rename or engine switch", () => {
+  it("separates continued-message grouping across member rename, identity fallback, or engine switch", () => {
     const a = messageSenderKey({ from: "dev", xAuthorSnapshot: { name: "Engine A", targetId: "claude-code" } });
     const b = messageSenderKey({ from: "dev", xAuthorSnapshot: { name: "Engine B", targetId: "codex" } });
     assert.notEqual(a, b);
+    // Same display name & same target engine, different covering identity -> must not collapse avatar bar
+    const sameNameOrig = messageSenderKey({
+      from: "dev",
+      xAuthorSnapshot: { name: "工程师", identity: "neko", targetId: "antigravity-cli" },
+    });
+    const sameNameFallback = messageSenderKey({
+      from: "dev",
+      xAuthorSnapshot: { name: "工程师", identity: "whale", targetId: "antigravity-cli" },
+    });
+    assert.notEqual(sameNameOrig, sameNameFallback);
+    // Group secretary messages with same secretary id but different snapshot identity/name must not collapse
+    const secOrig = messageSenderKey({
+      from: "secretary",
+      xSecretary: { id: "sec-1", name: "秘书猫猫", identity: "neko" },
+    });
+    const secFallback = messageSenderKey({
+      from: "secretary",
+      xSecretary: { id: "sec-1", name: "秘书大肥鱼", identity: "whale" },
+    });
+    const secSame = messageSenderKey({
+      from: "secretary",
+      xSecretary: { id: "sec-1", name: "秘书猫猫", identity: "neko" },
+    });
+    assert.notEqual(secOrig, secFallback);
+    assert.equal(secOrig, secSame);
     assert.equal(authorSnapshotEngineTag("前端研发", { targetId: "claude-code" }), "claude-code");
     assert.equal(authorSnapshotEngineTag("Claude Code", { targetId: "claude-code" }), null);
   });

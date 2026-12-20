@@ -6,6 +6,8 @@ import {
   formatRunDuration,
   labelForSecretaryState,
   memberDisplayName,
+  resolveMemberAvatar,
+  resolveSecretaryAvatar,
   secretaryDisplayName,
   statusLabel,
   statusTone,
@@ -36,7 +38,12 @@ import {
   removeFallbackIdentity,
   resolveFallbackAvatarMeta,
   resolveFallbackDraftValues,
+  resolveGroupMessageAvatar,
   resolvePrimaryIdentityId,
+  resolveSeatPrimaryOrigin,
+  resolveSecretaryMessageAuthor,
+  resolveSecretaryRowPresentation,
+  resolveSnapshotAvatar,
   validateMemberFallbackIdentities,
   type FallbackStatusSnapshot,
   type ReconcileMemberDraftLike,
@@ -1027,5 +1034,292 @@ describe("member card flattened fallback chain display (TODO #AB)", () => {
     const css = readFileSync(resolve(root, "ui/src/styles.css"), "utf8");
     assert.equal(css.includes(".written-tile-tag--perm"), false);
     assert.equal(css.includes(".written-member-chain-rail"), true);
+  });
+});
+
+describe("author snapshot avatar resolution & fallback seat avatar precedence", () => {
+  const identities: StandardIdentityItem[] = [
+    {
+      id: "identity:neko",
+      name: "猫猫",
+      avatar: "avatar://neko.png",
+      default: false,
+      ref: { identity: "neko", harness: "h-neko" },
+      harnessId: "h-neko",
+    } as StandardIdentityItem,
+    {
+      id: "identity:whale",
+      name: "大肥鱼",
+      avatar: "avatar://whale.png",
+      default: false,
+      ref: { identity: "whale", harness: "h-whale" },
+      harnessId: "h-whale",
+    } as StandardIdentityItem,
+    {
+      id: "identity:plain",
+      name: "无图猫",
+      default: false,
+      ref: { identity: "plain", harness: "h-plain" },
+      harnessId: "h-plain",
+    } as StandardIdentityItem,
+    {
+      id: "harness:codex",
+      name: "Codex",
+      avatar: "avatar://codex.png",
+      default: true,
+      ref: { harness: "codex" },
+      harnessId: "codex",
+    } as StandardIdentityItem,
+  ];
+
+  it("resolves per-message historical avatars, deleted identities, primary inline fallback, and legacy messages", () => {
+    // 1. Missing snapshot (legacy chat.jsonl / xSecretary without cues) falls back to legacy avatar
+    assert.equal(
+      resolveSnapshotAvatar(undefined, identities, "avatar://whale.png"),
+      "avatar://whale.png",
+    );
+
+    // 2. Explicit non-base64 URI on snapshot wins directly
+    assert.equal(
+      resolveSnapshotAvatar(
+        { identity: "neko", avatar: "avatar://custom-seat.png" },
+        identities,
+        "avatar://whale.png",
+      ),
+      "avatar://custom-seat.png",
+    );
+
+    // 3. Same timeline: original neko message keeps neko avatar, covering whale message uses whale avatar
+    assert.equal(
+      resolveSnapshotAvatar(
+        { identity: "neko", harnessId: "h-neko" },
+        identities,
+        "avatar://whale.png",
+      ),
+      "avatar://neko.png",
+    );
+    assert.equal(
+      resolveSnapshotAvatar(
+        { identity: "whale", harnessId: "h-whale" },
+        identities,
+        "avatar://whale.png",
+      ),
+      "avatar://whale.png",
+    );
+
+    // 4. Deleted historical identity returns undefined (initial badge), never leaks current covering avatar
+    assert.equal(
+      resolveSnapshotAvatar(
+        { identity: "deleted-fox", harnessId: "h-neko" },
+        identities,
+        "avatar://whale.png",
+      ),
+      undefined,
+    );
+
+    // 5. Name-only snapshot without identity cues returns undefined (initial badge)
+    assert.equal(
+      resolveSnapshotAvatar({}, identities, "avatar://whale.png"),
+      undefined,
+    );
+
+    // 6. Primary seat inline customAvatar is reused only when snapshot matches primary origin and identity lacks own avatar
+    const primarySeat = {
+      origin: resolveSeatPrimaryOrigin({ identity: "whale", fallbackOrigin: { identity: "plain" } }),
+      customAvatar: "data:image/png;base64,INLINE_PRIMARY",
+    };
+    assert.deepEqual(primarySeat.origin, { identity: "plain" });
+    assert.equal(
+      resolveSnapshotAvatar({ identity: "plain", harnessId: "h-plain" }, identities, "avatar://whale.png", primarySeat),
+      "data:image/png;base64,INLINE_PRIMARY",
+    );
+    assert.equal(
+      resolveSnapshotAvatar({ identity: "whale", harnessId: "h-whale" }, identities, "avatar://whale.png", primarySeat),
+      "avatar://whale.png",
+    );
+    assert.equal(
+      resolveSnapshotAvatar({ identity: "other-no-avatar" }, identities, "avatar://whale.png", primarySeat),
+      undefined,
+    );
+
+    // 7. Native harness snapshot resolves the default harness entry without matching custom identities on same harness
+    assert.equal(
+      resolveSnapshotAvatar({ harnessId: "codex" }, identities, "avatar://whale.png"),
+      "avatar://codex.png",
+    );
+  });
+
+  it("prefers covering identity avatar over seat custom avatar during fallback duty", () => {
+    const memberOptions: IdentityOption[] = identities.map((item) => ({
+      id: item.id,
+      name: item.name,
+      avatar: item.avatar,
+      default: item.default,
+      ref: item.ref?.identity ? { identity: item.ref.identity } : { harness: item.ref?.harness ?? item.harnessId ?? "" },
+      issues: [],
+    })) as IdentityOption[];
+
+    assert.equal(
+      resolveSecretaryAvatar(
+        { avatar: "avatar://custom-primary.png", identity: "neko" },
+        identities,
+      ),
+      "avatar://custom-primary.png",
+    );
+    assert.equal(
+      resolveSecretaryAvatar(
+        { avatar: "avatar://custom-primary.png", identity: "whale", fallbackOrigin: { identity: "neko" } },
+        identities,
+      ),
+      "avatar://whale.png",
+    );
+    assert.equal(
+      resolveSecretaryAvatar(
+        { avatar: "avatar://custom-primary.png", identity: "plain", fallbackOrigin: { identity: "neko" } },
+        identities,
+      ),
+      undefined,
+    );
+
+    assert.equal(
+      resolveMemberAvatar(
+        { overrideAvatar: "avatar://seat-custom.png", identity: "neko" },
+        memberOptions,
+      ),
+      "avatar://seat-custom.png",
+    );
+    assert.equal(
+      resolveMemberAvatar(
+        { overrideAvatar: "avatar://seat-custom.png", identity: "whale", fallbackOrigin: { identity: "neko" } },
+        memberOptions,
+      ),
+      "avatar://whale.png",
+    );
+    assert.equal(
+      resolveMemberAvatar(
+        { overrideAvatar: "avatar://seat-custom.png", identity: "plain", fallbackOrigin: { identity: "neko" } },
+        memberOptions,
+      ),
+      undefined,
+    );
+  });
+
+  it("renders per-row secretary private chat presentation and group timeline avatars without cross-contamination", () => {
+    const base = { id: "m1", seq: 1, ts: "2026-12-20T10:00:00.000Z", text: "你好" };
+
+    // 1. Secretary private chat: original neko message stays neko while currently covered by whale
+    const origRow = resolveSecretaryRowPresentation({
+      msg: {
+        ...base,
+        role: "secretary",
+        kind: "chat",
+        xAuthorSnapshot: { name: "秘书猫猫", identity: "neko", harnessId: "h-neko", targetId: "antigravity-cli" },
+      },
+      secretaryName: "秘书大肥鱼",
+      secretaryAvatar: "avatar://whale.png",
+      identities,
+    });
+    assert.deepEqual(origRow, {
+      author: "秘书猫猫",
+      rowSecretaryName: "秘书猫猫",
+      rowAvatar: "avatar://neko.png",
+    });
+
+    // 2. Secretary escalation uses snapshot name
+    assert.equal(
+      resolveSecretaryMessageAuthor(
+        {
+          role: "secretary",
+          kind: "escalation",
+          escalation: { workspaceId: "ws-1", groupName: "研发组", escalatedId: "e1", escalateMinutes: 30 },
+          xAuthorSnapshot: { name: "秘书猫猫", identity: "neko" },
+        },
+        "秘书大肥鱼",
+      ),
+      "秘书猫猫 · 研发组",
+    );
+
+    // 3. Deleted identity falls back to initial badge (rowAvatar = undefined), preserving historical name
+    const deletedRow = resolveSecretaryRowPresentation({
+      msg: {
+        ...base,
+        role: "secretary",
+        kind: "chat",
+        xAuthorSnapshot: { name: "秘书小狐狸", identity: "deleted-fox", harnessId: "h-deleted" },
+      },
+      secretaryName: "秘书大肥鱼",
+      secretaryAvatar: "avatar://whale.png",
+      identities,
+    });
+    assert.deepEqual(deletedRow, {
+      author: "秘书小狐狸",
+      rowSecretaryName: "秘书小狐狸",
+      rowAvatar: undefined,
+    });
+
+    // 4. Legacy secretary message without xAuthorSnapshot falls back to live name & avatar
+    const legacyRow = resolveSecretaryRowPresentation({
+      msg: { ...base, role: "secretary", kind: "chat" },
+      secretaryName: "秘书大肥鱼",
+      secretaryAvatar: "avatar://whale.png",
+      identities,
+    });
+    assert.deepEqual(legacyRow, {
+      author: "秘书大肥鱼",
+      rowSecretaryName: "秘书大肥鱼",
+      rowAvatar: "avatar://whale.png",
+    });
+
+    // 5. Group timeline: member snapshot, group secretary snapshot, and legacy xSecretary without cues
+    const memberAvatars = new Map([["dev", "avatar://whale.png"]]);
+    const secretaryAvatars = new Map([["sec-main", "avatar://whale.png"]]);
+    assert.equal(
+      resolveGroupMessageAvatar({
+        msg: {
+          from: "dev",
+          xAuthorSnapshot: { identity: "neko", harnessId: "h-neko" },
+        },
+        identities,
+        memberAvatars,
+        secretaryAvatars,
+      }),
+      "avatar://neko.png",
+    );
+    assert.equal(
+      resolveGroupMessageAvatar({
+        msg: {
+          from: "dev",
+          xAuthorSnapshot: { identity: "whale", harnessId: "h-whale" },
+        },
+        identities,
+        memberAvatars,
+        secretaryAvatars,
+      }),
+      "avatar://whale.png",
+    );
+    assert.equal(
+      resolveGroupMessageAvatar({
+        msg: {
+          from: "secretary",
+          xSecretary: { id: "sec-main", identity: "neko", harnessId: "h-neko" },
+        },
+        identities,
+        memberAvatars,
+        secretaryAvatars,
+      }),
+      "avatar://neko.png",
+    );
+    assert.equal(
+      resolveGroupMessageAvatar({
+        msg: {
+          from: "secretary",
+          xSecretary: { id: "sec-main" },
+        },
+        identities,
+        memberAvatars,
+        secretaryAvatars,
+      }),
+      "avatar://whale.png",
+    );
   });
 });

@@ -413,8 +413,26 @@ export type GroupTemplateItem = Omit<ListedTemplate, "members" | "userTags"> & {
 };
 export type IdleAlertItem = Omit<IdleAlert, "idleSinceMs"> & { idleSinceMs?: number };
 export type TeamPlanApprovalData = NonNullable<SecretaryApproval["teamPlan"]>;
+export interface AuthorSnapshot {
+  name: string;
+  identity?: string;
+  harnessId?: string;
+  targetId?: string;
+  avatar?: string;
+}
+
+export interface SecretaryAuthorSnapshot {
+  id?: string;
+  name?: string;
+  identity?: string;
+  harnessId?: string;
+  targetId?: string;
+  avatar?: string;
+}
+
 export type ChatMessage = Message & {
-  xSecretary?: { id?: string; name?: string };
+  xAuthorSnapshot?: AuthorSnapshot;
+  xSecretary?: SecretaryAuthorSnapshot;
   xSecretaryCc?: string[];
   attachments?: ChatAttachmentItem[];
   xAttachmentOnly?: boolean;
@@ -444,6 +462,7 @@ export type SecretaryMessage = RawSecretaryMessage & {
   attachments?: ChatAttachmentItem[];
   mediaAttachments?: SecretaryMediaAttachment[];
   xAttachmentOnly?: boolean;
+  xAuthorSnapshot?: AuthorSnapshot;
 };
 
 export type WorkspaceFileGitStatus = "M" | "A" | "D" | "R" | "U" | "dirty";
@@ -833,19 +852,25 @@ export function memberAvatarTone(memberId: string, isLead = false): "seal" | "go
 }
 
 export function resolveMemberAvatar(
-  member: Pick<GroupMember, "overrideAvatar" | "identity" | "harness"> | null | undefined,
+  member: Pick<GroupMember, "overrideAvatar" | "identity" | "harness" | "fallbackOrigin"> | null | undefined,
   identities?: readonly IdentityOption[],
 ): string | undefined {
   if (!member) return undefined;
+  const matched = identities?.length
+    ? identities.find(
+        (item) =>
+          (member.identity && item.ref.identity === member.identity) ||
+          (!member.identity && member.harness && !item.ref.identity && item.ref.harness === member.harness),
+      ) ??
+      identities.find(
+        (item) => !member.identity && member.harness && item.ref.harness === member.harness,
+      )
+    : undefined;
+  const identityAvatar = matched?.avatar?.trim() || undefined;
+  if (member.fallbackOrigin) return identityAvatar;
   const override = member.overrideAvatar?.trim();
   if (override) return override;
-  if (!identities?.length) return undefined;
-  const matched = identities.find(
-    (item) =>
-      (member.identity && item.ref.identity === member.identity) ||
-      (!member.identity && member.harness && item.ref.harness === member.harness),
-  );
-  return matched?.avatar?.trim() || undefined;
+  return identityAvatar;
 }
 
 export function encodeSecretaryIdentityKey(ref: { identity?: string | null; harness?: string | null } | null | undefined): string {
@@ -910,13 +935,15 @@ export function secretaryDisplayName(
 }
 
 export function resolveSecretaryAvatar(
-  secretary: { avatar?: string; identity?: string; harness?: string } | null | undefined,
+  secretary: { avatar?: string; identity?: string; harness?: string; fallbackOrigin?: MemberFallbackOrigin } | null | undefined,
   identities?: readonly StandardIdentityItem[],
 ): string | undefined {
   if (!secretary) return undefined;
+  const identityAvatar = resolveSecretaryIdentity(secretary, identities)?.avatar?.trim() || undefined;
+  if (secretary.fallbackOrigin) return identityAvatar;
   const own = secretary.avatar?.trim();
   if (own) return own;
-  return resolveSecretaryIdentity(secretary, identities)?.avatar?.trim() || undefined;
+  return identityAvatar;
 }
 
 export interface TemplateListResponse {
@@ -1069,7 +1096,7 @@ export interface ReplyPreview {
   seq: number;
   from: string;
   text: string;
-  xSecretary?: { id?: string; name?: string };
+  xSecretary?: SecretaryAuthorSnapshot;
   xAuthorSnapshot?: ChatMessage["xAuthorSnapshot"];
 }
 

@@ -22,7 +22,7 @@ import { appendTeamSummary, applySetupApproval, approvedWorkspaceLocation, listS
   plannedWorkspaceUnavailable, planNewWorkspace, prepareCreateGroup, setupResultText } from './secretary-h5.js';
 import { chiefSecretaryRequired, requireSecretaryPermission, resolveSecretaryPermissions } from './secretary-permissions.js';
 import {
-  escalationChannelNotice, resolveApprovalMode, resolveSecretaryDisplayName, type ApprovalDraft, type SecretaryApproval, type SecretaryChatEntry, type SecretaryConfig,
+  escalationChannelNotice, resolveApprovalMode, resolveSecretaryAuthor, type ApprovalDraft, type SecretaryApproval, type SecretaryChatEntry, type SecretaryConfig,
   type SecretaryItemStore, type SecretaryMessage, type SecretaryProfile,
 } from './secretary-store.js';
 import { hasGroupSecretary, id, text as requiredText, type Project } from './store.js';
@@ -169,7 +169,7 @@ async function manageGroupMember(deps: SecretaryToolsDeps, input: SecretaryToolI
     await deps.idleWatch.notifyActivity(workspaceId, undefined, [memberId]);
   } else {
     result = await deps.chat.restart({ ...target, newSession, handoffNote }, undefined, {
-      secretaryAuthor: { id: config.id, name: await resolveSecretaryDisplayName(store.home, config) },
+      secretaryAuthor: await resolveSecretaryAuthor(store.home, config),
       beforeExecute: latest => {
         assertManagedGroup(config.id, latest, isChief, 'manage_group_member', patrol);
         requireGroupActionMember(latest, memberId);
@@ -215,11 +215,11 @@ async function applyAction(
   chat: Chat, project: Project, config: SecretaryConfig, draft: ApprovalDraft, eventId: string, edit?: string,
 ): Promise<Applied> {
   if (draft.kind === 'group-message') {
-    const [history, secretaryName] = await Promise.all([
+    const [history, author] = await Promise.all([
       chat.store.history(project),
-      resolveSecretaryDisplayName(chat.store.home, config),
+      resolveSecretaryAuthor(chat.store.home, config),
     ]);
-    const message = await chat.sendAsSecretary(history, { id: config.id, name: secretaryName }, edit ?? draft.text!, draft.mentions!, eventId);
+    const message = await chat.sendAsSecretary(history, author, edit ?? draft.text!, draft.mentions!, eventId);
     return { message, result: { messageId: message.id, seq: message.seq } };
   }
   if (draft.clearProgress) {
@@ -422,10 +422,10 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     const idleScopeWorkspaceId = deps.runningEscalation()?.workspaceId, patrol = deps.runningPatrol();
     const params = actionParams(action, inputParams, config.id, isChief);
     await assertGovernedInputAccess(deps.templates, config, isChief, action.action, params);
-    const secretaryName = await resolveSecretaryDisplayName(deps.chat.store.home, config);
-    const context = { secretaryId: config.id, secretaryName, isChief, idleScopeWorkspaceId, patrol };
+    const author = await resolveSecretaryAuthor(deps.chat.store.home, config);
+    const context = { secretaryId: config.id, author, isChief, idleScopeWorkspaceId, patrol };
     const draft = {
-      kind: 'governed-action' as const, workspaceId: '', groupName: context.secretaryName,
+      kind: 'governed-action' as const, workspaceId: '', groupName: author.name,
       summaryText: action.action === 'market.install' ? `${action.title}：${params.id}@${params.version}` : action.title,
     };
     await assertActionWorkspace(deps.chat.store, action, params, context);
@@ -642,8 +642,8 @@ export async function decideSecretaryApproval(
       const params = draft.hasEphemeralSecret ? deps.ephemeralActionParams.get(approval.id) : draft.params ?? {};
       if (!params) throw failedPrecondition('Credentials expired. Ask the secretary to submit the action again.', { code: 'SECRETARY_ACTION_SECRET_EXPIRED' });
       const action = requireSecretaryAction(config, draft.action, isChief, params, deps.historianMode);
-      const secretaryName = await resolveSecretaryDisplayName(store.home, config);
-      const context = { secretaryId: config.id, secretaryName, isChief, approvalId: approval.id };
+      const author = await resolveSecretaryAuthor(store.home, config);
+      const context = { secretaryId: config.id, author, isChief, approvalId: approval.id };
       const governed = { action, params: actionParams(action, params, config.id, isChief), context };
       await assertGovernedInputAccess(deps.templates, config, isChief, action.action, governed.params);
       if (action.domain === 'knowledgeAndArchive') await assertActionWorkspace(store, action, governed.params, context);

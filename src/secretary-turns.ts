@@ -3,8 +3,8 @@ import { extractMarkdownLocalImages, formatAttachmentPromptBlock, resolveHarness
   storeSecretaryOutboundMedia, validateOutboundLocalFile } from './attachments.js';
 import type { AskUserCancelReason, AskUserCoordinator } from './ask-user.js';
 import type { Chat } from './chat.js';
-import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
-import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, sanitizeRuntimeErrorSummary,
+import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, idleTimeoutMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
+import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, sanitizeRuntimeErrorSummary, withCaughtRuntimeError,
   type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import type { IdleWatcher } from './idle-watch.js';
 import type { SessionSummary } from './members.js';
@@ -25,7 +25,6 @@ type AdoptionCompletion = { turn: PersistedTurn; reply: Reply };
 type Session = { id: string; warnings: { code: string }[] };
 type EnqueueOptions = { deadline?: number; onQueued?: (id: string) => void; patrolWorkspaceIds?: string[] };
 
-export const idleTimeoutMessage = '秘书在 30 秒内未能完成空闲巡检。';
 const failedReply = (message: string, outcome: DeliveryOutcome = 'unverified'): Reply =>
   ({ entry: { role: 'system', kind: 'turn-failed', text: message }, failure: { message, outcome } });
 
@@ -396,10 +395,10 @@ export class SecretaryTurns {
       return { ...reply, runtime };
     } catch (error) {
       const { outcome, reason } = deliveryIssue(error, attempted);
-      const detail = error instanceof Error ? classifyRuntimeTurnError(error.message) : undefined;
-      const runtime = sessionId ? this.runtimeFromEvent(turn, sessionId) ?? (detail
-        ? { sessionId, messageId: turn.messageId, failed: true, error: error instanceof Error ? error.message : undefined } : undefined) : undefined;
-      const summary = detail?.summary || (runtime && sanitizeRuntimeErrorSummary(runtime.error ?? ''));
+      const reported = sessionId ? this.runtimeFromEvent(turn, sessionId) : undefined;
+      const runtime = attempted && sessionId ? withCaughtRuntimeError(sessionId, turn.messageId, error, reported) : reported;
+      const detail = classifyRuntimeTurnError(runtime?.error ?? (error instanceof Error ? error.message : undefined), runtime?.httpStatus);
+      const summary = detail?.summary || (reported?.error && sanitizeRuntimeErrorSummary(reported.error));
       return { ...failedReply(summary || (outcome === 'not-sent' ? '消息没发出，' + reason + '。' : reason), outcome), runtime };
     }
   }

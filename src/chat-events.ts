@@ -4,7 +4,7 @@ import { failedPrecondition, invalidArgument } from '@hikoo-core/ai-law-contract
 import { checkId, validateEvent, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
 import { jsonlFields, jsonlRows, readJsonlRange, withJsonlFile, type JsonlRange } from './jsonl.js';
-import { secretaryAuthor, type Message } from './rules.js';
+import { secretaryAuthor, type Message, type SecretaryAuthor } from './rules.js';
 
 export interface ChatWindowInput { afterSeq?: number; beforeSeq?: number; limit?: number }
 type EventHeader = { id: string; seq: number } & (
@@ -16,7 +16,7 @@ export type IndexedEvent = EventHeader & JsonlRange;
 export type ReadChatEvent = (row: IndexedEvent) => Promise<GroupEvent>;
 export type InspectChatEvents<T> = (log: ChatEventLog<IndexedEvent>, read: ReadChatEvent) => T | Promise<T>;
 export const deliveryKey = (messageId: string, to: string) => messageId + '\0' + to;
-type ReplyPreview = Pick<Message, 'id' | 'seq' | 'from' | 'text' | 'xAuthorSnapshot'> & { xSecretary?: { id: string; name: string } };
+type ReplyPreview = Pick<Message, 'id' | 'seq' | 'from' | 'text' | 'xAuthorSnapshot'> & { xSecretary?: SecretaryAuthor };
 type ChatPage<Event> = { events: Event[]; totalMessages: number; hasMore?: boolean; oldestSeq?: number };
 
 function preview(message: Message): ReplyPreview {
@@ -30,7 +30,7 @@ function preview(message: Message): ReplyPreview {
   return {
     id, seq, from, text: text.slice(0, end),
     ...(xAuthorSnapshot && { xAuthorSnapshot }),
-    ...(author?.id ? { xSecretary: { id: author.id, name: author.name } } : {}),
+    ...(author?.id ? { xSecretary: author } : {}),
   };
 }
 

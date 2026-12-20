@@ -15,6 +15,11 @@ import type { ForwardTargets } from "./ForwardPopover.js";
 import { ScopedAttachmentGallery, ScopedImageLightbox } from "./ChatAttachmentTray.js";
 import type { AttachmentScope } from "./attachment-cache.js";
 import { t } from "./i18n.js";
+import {
+  resolveSecretaryMessageAuthor,
+  resolveSecretaryRowPresentation,
+  type PrimarySeatAvatarHint,
+} from "./member-fallback.js";
 import { MessageActionsBar } from "./MessageActionsBar.js";
 import { resolveSequencedLiveTurnIndex, sortSequencedChatByAnchor } from "./live-turn-anchor.js";
 import { formatLocalizedQuotaAlertBody } from "./QuotaAlertPill.js";
@@ -46,24 +51,13 @@ import {
   type PrivateNativeCommandsSnapshot,
   type SecretaryMediaAttachment,
   type SecretaryMessage,
+  type StandardIdentityItem,
   type TaskOverviewGroup,
   type TuiHistorySupplement,
 } from "./types.js";
-import { AvatarBadge } from "./v21-widgets.js";
+import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
 
 const MAX_JUMP_LOAD_STEPS = 5;
-
-function secretaryMessageAuthor(msg: SecretaryMessage, secretaryName: string): string {
-  if (msg.role === "user") return "我";
-  if (msg.kind === "escalation" && msg.escalation) return `超时空闲提醒 · ${msg.escalation.groupName}`;
-  if (msg.kind === "group-reply" && msg.groupReply) return `${msg.groupReply.fromName} · ${msg.groupReply.groupName}`;
-  if (msg.kind === "action-result") return "执行回执";
-  if (msg.kind === "recovery") return "重启恢复交接";
-  if (msg.kind === "patrol") return "定时主动巡检";
-  if (msg.kind === "quota-alert") return t("written.quota.alertAuthor", "额度预警");
-  if (msg.kind === "channel-delivery-failed") return t("written.channel.deliveryFailedAuthor", "外部渠道回推失败");
-  return msg.role === "system" ? "系统" : secretaryName;
-}
 
 export interface SecretaryChatListProps {
   scrollRef: RefObject<HTMLDivElement | null>;
@@ -71,6 +65,8 @@ export interface SecretaryChatListProps {
   identityScopeKey?: string;
   secretaryName: string;
   secretaryAvatar?: string;
+  identities?: readonly StandardIdentityItem[];
+  primarySeatAvatar?: PrimarySeatAvatarHint;
   messages: SecretaryMessage[];
   hideSystemNotices?: boolean;
   hiddenSystemCount?: number;
@@ -482,7 +478,7 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
   const isUser = msg.role === "user";
   const isSystem = msg.role === "system";
   const role = isUser ? "user" : isSystem ? "system" : "assistant";
-  let author = secretaryMessageAuthor(msg, secretaryName);
+  let author = resolveSecretaryMessageAuthor(msg, secretaryName);
   let gotoWs: { id: string; name: string } | null = null;
   let audienceBadge: {
     label: string;
@@ -510,9 +506,6 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
   })();
 
   if (!isUser && !isSystem && msg.kind === "escalation") {
-    author = msg.escalation?.groupName
-      ? `${secretaryName} · ${msg.escalation.groupName}`
-      : secretaryName;
     if (msg.escalation?.workspaceId) {
       gotoWs = { id: msg.escalation.workspaceId, name: msg.escalation.groupName };
     }
@@ -761,6 +754,8 @@ export function SecretaryChatList({
   identityScopeKey,
   secretaryName,
   secretaryAvatar,
+  identities,
+  primarySeatAvatar,
   messages,
   hideSystemNotices = true,
   hiddenSystemCount = 0,
@@ -802,6 +797,8 @@ export function SecretaryChatList({
   onStatus,
 }: SecretaryChatListProps) {
   const locale = useUiLocale();
+  const { identities: ctxIdentities } = useWrittenIdentityContext();
+  const effectiveIdentities = identities ?? ctxIdentities;
   const orderedMessages = useMemo(
     () => sortSequencedChatByAnchor(messages, (m) => m.role === "secretary"),
     [messages],
@@ -831,7 +828,7 @@ export function SecretaryChatList({
     (messageId: string) => {
       const m = msgById.get(messageId);
       if (!m || m.role === "system") return null;
-      return { seq: m.seq, author: secretaryMessageAuthor(m, secretaryName) };
+      return { seq: m.seq, author: resolveSecretaryMessageAuthor(m, secretaryName) };
     },
     [msgById, secretaryName],
   );
@@ -965,27 +962,38 @@ export function SecretaryChatList({
                     latest={item.latest}
                   />
                 ) : (
-                  <SecretaryMessageRow
-                    key={item.key}
-                    msg={item.msg}
-                    attachmentScope={attachmentScope}
-                    day={item.day}
-                    secretaryName={secretaryName}
-                    secretaryAvatar={secretaryAvatar}
-                    quoteFlashed={quoteFlashedId === item.msg.id}
-                    actionsOpen={openActionsMsgId === item.msg.id}
-                    canReply={canSend}
-                    forwardTargets={forwardTargets}
-                    onOpenWorkspace={onOpenWorkspace}
-                    onFileLink={onFileLink}
-                    onExternalLink={onExternalLink}
-                    onQuote={onQuote}
-                    onJumpToQuote={jumpToQuote}
-                    onForwardOpenChange={handleForwardOpenChange}
-                    onForwarded={onForwarded}
-                    onStatus={onStatus}
-                    onOpenLightbox={handleOpenLightbox}
-                  />
+                  (() => {
+                    const { rowSecretaryName, rowAvatar } = resolveSecretaryRowPresentation({
+                      msg: item.msg,
+                      secretaryName,
+                      secretaryAvatar,
+                      identities: effectiveIdentities,
+                      primarySeatAvatar,
+                    });
+                    return (
+                      <SecretaryMessageRow
+                        key={item.key}
+                        msg={item.msg}
+                        attachmentScope={attachmentScope}
+                        day={item.day}
+                        secretaryName={rowSecretaryName}
+                        secretaryAvatar={rowAvatar}
+                        quoteFlashed={quoteFlashedId === item.msg.id}
+                        actionsOpen={openActionsMsgId === item.msg.id}
+                        canReply={canSend}
+                        forwardTargets={forwardTargets}
+                        onOpenWorkspace={onOpenWorkspace}
+                        onFileLink={onFileLink}
+                        onExternalLink={onExternalLink}
+                        onQuote={onQuote}
+                        onJumpToQuote={jumpToQuote}
+                        onForwardOpenChange={handleForwardOpenChange}
+                        onForwarded={onForwarded}
+                        onStatus={onStatus}
+                        onOpenLightbox={handleOpenLightbox}
+                      />
+                    );
+                  })()
                 ),
               );
               if (liveTurnHost) {

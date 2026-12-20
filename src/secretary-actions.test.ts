@@ -20,7 +20,7 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   const marketParams = { refresh: true };
   const marketHost = fixtureHost((method, params, capability, pluginId) => [capability, method, params, pluginId]);
   assert.deepEqual(await executeSecretaryAction({ host: marketHost, configureSelf: async () => assert.fail(), callLocal: () => assert.fail() },
-    ACTION_REGISTRY.get('market.list')!, marketParams, { secretaryId: 'aster', secretaryName: 'Aster', isChief: true }),
+    ACTION_REGISTRY.get('market.list')!, marketParams, { secretaryId: 'aster', author: { id: 'aster', name: 'Aster' }, isChief: true }),
   ['market', 'market.list', marketParams, 'hikoo.market']);
   const f = await secretaryFixture(t, { aster: { patrolIntervalMinutes: 1 }, beryl: {} }, undefined, enabledPlugin);
   const id = (await f.start('aster')).session.recordId!;
@@ -73,7 +73,8 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   const { approval: send } = await invoke('chat.send', { ...ws, text: 'Secretary update' }), starts = f.called('sessions.open').length;
   assert.equal((await approve(send.id)).approval.status, 'approved');
   const { events } = await f.rpc<{ events: Document[] }>('chat.list', ws), messages = events.filter(event => event.type === 'message');
-  assert.deepEqual(messages.map(m => [m.from, m.xSecretary, m.mentions]), [['secretary', { id: 'aster', name: 'aster' }, ['lead']]]);
+  assert.deepEqual(messages.map(m => [m.from, m.xSecretary, m.mentions]),
+    [['secretary', { id: 'aster', name: 'aster', identity: 'worker', harnessId: 'test-cli', targetId: 'test-cli' }, ['lead']]]);
   assert.equal(f.called('sessions.open').length, starts);
   const token = 'sample-private-value', params = { id: 'fixture', document: { proxy: { url: 'http://proxy-user:' + token + '@proxy.invalid/?token=' + token } } };
   const { approval } = await invoke('gateways.save', params, token);
@@ -144,7 +145,7 @@ async function assertSecretaryHandoff(f: Fixture, handoffMessageId: string | und
   const handoff = events.find(event => event.type === 'message' && event.id === handoffMessageId);
   assert.ok(handoff);
   assert.deepEqual([handoff.from, handoff.xSecretary, handoff.rootUserMessageId, handoff.mentions],
-    ['secretary', { id: 'aster', name: 'aster' }, handoffMessageId, [memberId]]);
+    ['secretary', { id: 'aster', name: 'aster', identity: 'worker', harnessId: 'test-cli', targetId: 'test-cli' }, handoffMessageId, [memberId]]);
   return handoff;
 }
 

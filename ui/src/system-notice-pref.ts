@@ -111,10 +111,20 @@ export function authorSnapshotEngineTag(author: string, snapshot?: { targetId?: 
   return norm(target) && norm(author).includes(norm(target)) ? null : target;
 }
 
-export function messageSenderKey(msg: { from: string; xSecretary?: { id?: string; name?: string }; xAuthorSnapshot?: { name?: string; targetId?: string } }): string {
-  if (msg.from === "secretary") return `secretary:${msg.xSecretary?.id ?? msg.xSecretary?.name ?? "sec"}`;
+export function messageSenderKey(msg: {
+  from: string;
+  xSecretary?: { id?: string; name?: string; identity?: string; harnessId?: string; targetId?: string; avatar?: string };
+  xAuthorSnapshot?: { name?: string; identity?: string; harnessId?: string; targetId?: string; avatar?: string };
+}): string {
+  if (msg.from === "secretary") {
+    const sec = msg.xSecretary;
+    const identityKey = sec?.identity?.trim() || sec?.harnessId?.trim() || "";
+    return `secretary:${sec?.id ?? ""}:${sec?.name ?? "sec"}:${identityKey}`;
+  }
   if (msg.from === "user" || msg.from === "system") return msg.from;
-  return `${msg.from}:${msg.xAuthorSnapshot?.name ?? ""}:${msg.xAuthorSnapshot?.targetId ?? ""}`;
+  const snap = msg.xAuthorSnapshot;
+  const identityKey = snap?.identity?.trim() || snap?.harnessId?.trim() || "";
+  return `${msg.from}:${snap?.name ?? ""}:${identityKey}:${snap?.targetId ?? ""}`;
 }
 
 export const HIDE_SYSTEM_NOTICES_STORAGE_KEY = "written.hide-system-notices";

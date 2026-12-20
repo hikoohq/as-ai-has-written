@@ -3,7 +3,7 @@ import { mkdtemp, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { CORE_QUOTA_CHANGED_EVENT, notFound, quotaScopeKey, type QuotaState, type RpcCallContext, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { CORE_QUOTA_CHANGED_EVENT, notFound, quotaScopeKey, timeoutError, unavailable, type HarnessTurnEvent, type QuotaState, type RpcCallContext, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { deferred, fixtureContext, fixtureHost, fixtureMcp, fixturePlugin, groupCaller, until } from '../testing/groups.js';
@@ -16,6 +16,7 @@ type View = Awaited<ReturnType<Secretary['get']>>;
 async function fixture(t: TestContext, modelFamilies = false) {
   const dir = await mkdtemp(join(tmpdir(), 'secretary-fallback-')), home = join(dir, 'home');
   const listeners = new Set<(payload: unknown) => void>(), live = new Map<string, string>();
+  const sessionListeners = new Set<(payload: unknown) => void>();
   const snapshots = new Map<string, UnifiedQuotaSnapshot>(), ungranted = new Set<string>();
   const models: Record<string, string> = { primary: 'gemini-4-neon-xhigh', backup: 'claude-opus-5-5-high' };
   const harnessOf = (id: string) => modelFamilies && models[id] ? 'family-native' : id + '-cli';
@@ -58,8 +59,9 @@ async function fixture(t: TestContext, modelFamilies = false) {
       default: return {};
     }
   }, { onEvent: (topic, listener) => {
-    if (topic === CORE_QUOTA_CHANGED_EVENT) listeners.add(listener);
-    return () => { listeners.delete(listener); };
+    const handlers = topic === CORE_QUOTA_CHANGED_EVENT ? listeners : topic === 'harness.session.event' ? sessionListeners : undefined;
+    handlers?.add(listener);
+    return () => { handlers?.delete(listener); };
   } });
   for (const id of ['primary', 'backup', 'dispatch']) {
     const harness = harnessOf(id);
@@ -76,6 +78,7 @@ async function fixture(t: TestContext, modelFamilies = false) {
     for (const listener of listeners) listener({ scope, scopeId, bucket, snapshot });
   }
   return { home, rpc, reload, quota, target, opened, closed, archived, sent, ungranted, host,
+    emit: (sessionId: string, event: HarnessTurnEvent) => sessionListeners.forEach(handler => handler({ sessionId, event })),
     recoveryPath: join(home, 'secretary', 'items', 'writer', 'recovery.json'),
     installIdentity: (id: string) => writeResource(home, 'identity', id, { harness: 'backup-cli' }),
     create: (settings: Document = {}) => rpc('secretary.create', { id: 'writer', identity: 'primary', enabled: true, fallbackIdentities: ['backup'], ...settings }),
@@ -113,6 +116,30 @@ test('secretary runtime fallback retains the queued message identity and support
   await f.rpc('secretary.fallback.restore', f.target);
   assert.equal((await f.state()).config.identity, 'primary');
   assert.equal((await f.state()).config.fallbackRun, undefined);
+});
+
+test('secretary keeps dispatching on the original identity after local IPC failures', async t => {
+  const f = await fixture(t);
+  await f.create({ fallback: { mode: 'auto' } });
+  const { session } = await f.rpc<View>('secretary.session.start', f.target);
+  const call = f.host.callCapability;
+  const faults = [timeoutError('Local RPC timed out'), unavailable('Background service closed', { code: 'DAEMON_STOPPED' })];
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'harness.send' && session.sessionId && params?.sessionId === session.sessionId && faults.length) {
+      f.emit(session.sessionId, { type: 'turn-failed', messageId: String(params.messageId), error: 'Request failed' });
+      throw faults.shift();
+    }
+    return call(...args);
+  });
+  for (let index = 1; index <= 2; index++) {
+    await f.rpc('secretary.chat.send', { ...f.target, text: 'Attempt ' + index });
+    await until(async () => (await f.state()).chat.filter(row => row.kind === 'turn-failed').length === index);
+  }
+  const { messageId } = await f.rpc<{ messageId: string }>('secretary.chat.send', { ...f.target, text: 'After recovery' });
+  await until(async () => (await f.state()).chat.some(row => row.replyToMessageId === messageId && row.text === 'Completed reply'));
+  const { config } = await f.state();
+  assert.deepEqual([config.identity, config.fallbackRun, f.opened.length], ['primary', undefined, 1]);
 });
 
 test('manual secretary fallback validates the requested backup and holds it with healthy quota', async t => {

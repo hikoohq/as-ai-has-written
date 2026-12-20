@@ -3,6 +3,7 @@ import { forbidden, invalidArgument, isHistorianFeatureEnabled, MARKET_CAPABILIT
 import { object } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
 import { PLUGIN_ID, type SecretaryToolInput } from './contract.js';
+import type { SecretaryAuthor } from './rules.js';
 import {
   CHIEF_ONLY_DOMAINS, chiefSecretaryRequired, isChiefOnlyDomain, requireSecretaryPermission, resolveSecretaryPermissions,
   SECRETARY_PERMISSION_DOMAINS, secretaryMetaLocked, type SecretaryPermissionDomain,
@@ -286,7 +287,7 @@ export function actionParams({ action, fixedParams }: SecretaryAction, params: P
 }
 
 export type AfterSecretaryReceipt = (cleanup: () => Promise<void>) => void;
-export type SecretaryActionContext = { secretaryId: string; secretaryName: string; isChief: boolean; approvalId?: string;
+export type SecretaryActionContext = { secretaryId: string; author: SecretaryAuthor; isChief: boolean; approvalId?: string;
   afterReceipt?: AfterSecretaryReceipt;
   idleScopeWorkspaceId?: string; patrol?: boolean };
 

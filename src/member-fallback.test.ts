@@ -3,7 +3,7 @@ import { mkdir, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, quotaScopeKey, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, quotaScopeKey, timeoutError, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { createWorkspace, readEvents, readGroup, workspacePaths, writeGroup, writeResource } from '@hikoo-core/ai-scroll-spec';
 import type { MemberFallbackStatus } from './fallback.js';
 import { MemberFallback } from './member-fallback.js';
@@ -211,6 +211,36 @@ test('a create-429 queues the original message and delivers it after automatic C
   const backup = f.opened.find(row => row.identity === 'backup');
   assert.ok(backup);
   assert.deepEqual(f.sent, [backup.id]);
+});
+
+test('member continues past local transport failures and switches for a real create-429 with healthy quota', async t => {
+  const f = await fixture(t, 'auto');
+  f.quota('original', 'ok');
+  const { id: original } = await f.rpc<{ id: string }>('members.start', f.input());
+  const call = f.host.callCapability;
+  const faults = [timeoutError('Local RPC timed out'), unavailable('Background service closed', { code: 'DAEMON_STOPPED' }),
+    unavailable('CreateConversation rejected', { status: 429, code: 'NOT_SENT' })];
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'harness.send' && params?.sessionId === original && faults.length) {
+      f.emit(original, { type: 'turn-failed', messageId: params.messageId, error: 'Request failed' });
+      throw faults.shift();
+    }
+    return call(...args);
+  });
+  const receipt = async (id: string) => deliveries(await f.events()).get(pair(id, 'worker'));
+  for (let index = 0; index < 2; index++) {
+    const id = await f.send();
+    await until(async () => (await receipt(id))?.status === 'failed');
+  }
+  const active = async () => (await readGroup(f.root) as ProjectGroup).members[1];
+  assert.equal((await active()).identity, 'original');
+  assert.equal((await active()).fallbackRun, undefined);
+  const id = await f.send();
+  await until(async () => (await receipt(id))?.status === 'delivered');
+  assert.deepEqual(f.opened.map(row => row.identity), ['original', 'backup']);
+  assert.equal((await active()).fallbackRun?.originRuntimeFault?.kind, 'rate_limited');
+  assert.deepEqual(f.sent, [f.opened[1].id]);
 });
 
 test('a lead with an unconfigured primary starts on the ready backup for a queued message in prompt mode', async t => {

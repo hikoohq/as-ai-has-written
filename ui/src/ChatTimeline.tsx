@@ -33,7 +33,12 @@ import {
 import { ScrollToBottomButton } from "./ScrollToBottomButton.js";
 import { SelectionQuoteBar } from "./SelectionQuoteBar.js";
 import { t } from "./i18n.js";
-import { getFallbackActionGuard } from "./member-fallback.js";
+import {
+  getFallbackActionGuard,
+  resolveGroupMessageAvatar,
+  resolveSeatPrimaryOrigin,
+  type PrimarySeatAvatarHint,
+} from "./member-fallback.js";
 import {
   authorSnapshotEngineTag,
   bucketUnreportedTurns,
@@ -164,7 +169,16 @@ function areChatRowPropsEqual(prev: ChatMessageRowProps, next: ChatMessageRowPro
         a.msg.xQuoteOnly !== b.msg.xQuoteOnly ||
         a.msg.xAttachmentOnly !== b.msg.xAttachmentOnly ||
         a.msg.xAuthorSnapshot?.name !== b.msg.xAuthorSnapshot?.name ||
+        a.msg.xAuthorSnapshot?.identity !== b.msg.xAuthorSnapshot?.identity ||
+        a.msg.xAuthorSnapshot?.harnessId !== b.msg.xAuthorSnapshot?.harnessId ||
         a.msg.xAuthorSnapshot?.targetId !== b.msg.xAuthorSnapshot?.targetId ||
+        a.msg.xAuthorSnapshot?.avatar !== b.msg.xAuthorSnapshot?.avatar ||
+        a.msg.xSecretary?.id !== b.msg.xSecretary?.id ||
+        a.msg.xSecretary?.name !== b.msg.xSecretary?.name ||
+        a.msg.xSecretary?.identity !== b.msg.xSecretary?.identity ||
+        a.msg.xSecretary?.harnessId !== b.msg.xSecretary?.harnessId ||
+        a.msg.xSecretary?.targetId !== b.msg.xSecretary?.targetId ||
+        a.msg.xSecretary?.avatar !== b.msg.xSecretary?.avatar ||
         !sameQuotes(a.msg.quotes, b.msg.quotes) ||
         !sameStrings(a.msg.mentions, b.msg.mentions) ||
         !sameStrings(a.msg.xSecretaryMentions, b.msg.xSecretaryMentions) ||
@@ -835,6 +849,7 @@ export interface ChatTimelineProps {
   onShowSystemNotices?: () => void;
   memberAvatars?: ReadonlyMap<string, string>;
   secretaryAvatars?: ReadonlyMap<string, string>;
+  secretaryPrimarySeats?: ReadonlyMap<string, PrimarySeatAvatarHint>;
   secretaryNames?: ReadonlyMap<string, string>;
   knownDocNames: ReadonlySet<string>;
   forwardTargets?: ForwardTargets;
@@ -867,6 +882,7 @@ export function ChatTimeline({
   onShowSystemNotices,
   memberAvatars,
   secretaryAvatars,
+  secretaryPrimarySeats,
   secretaryNames,
   knownDocNames,
   forwardTargets,
@@ -942,6 +958,16 @@ export function ChatTimeline({
     () => new Map(group.members.map((m) => [m.id, memberDisplayName(m, identities)])),
     [group.members, identities],
   );
+  const memberPrimarySeats = useMemo(() => {
+    const map = new Map<string, PrimarySeatAvatarHint>();
+    for (const m of group.members) {
+      const customAvatar = m.overrideAvatar?.trim();
+      if (!customAvatar) continue;
+      const origin = resolveSeatPrimaryOrigin(m);
+      if (origin) map.set(m.id, { origin, customAvatar });
+    }
+    return map;
+  }, [group.members]);
   const activeMemberIds = useMemo(
     () => new Set(group.members.filter((m) => m.disabled !== true).map((m) => m.id)),
     [group.members],
@@ -1284,6 +1310,14 @@ export function ChatTimeline({
                       : undefined
                   : undefined;
               const trailingTurns = turnBuckets.afterRow.get(idx);
+              const rowAvatarSrc = resolveGroupMessageAvatar({
+                msg: item.msg,
+                identities,
+                memberAvatars,
+                memberPrimarySeats,
+                secretaryAvatars,
+                secretaryPrimarySeats,
+              });
               return (
                 <div key={item.msg.id} style={{ display: "contents" }}>
                   <ChatMessageRow
@@ -1300,11 +1334,7 @@ export function ChatTimeline({
                     primarySecretaryId={group.secretaryId}
                     coSecretaryIds={coSecretaryIds}
                     secretaryRoleLabel={secretaryRoleLabel}
-                    avatarSrc={
-                      item.msg.from === "secretary"
-                        ? (item.msg.xSecretary?.id ? secretaryAvatars?.get(item.msg.xSecretary.id) : undefined)
-                        : memberAvatars?.get(item.msg.from)
-                    }
+                    avatarSrc={rowAvatarSrc}
                     knownDocNames={knownDocNames}
                     forwardTargets={forwardTargets}
                     sendingSet={sendingSet}

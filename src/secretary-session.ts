@@ -13,7 +13,7 @@ import { bindChatImages, storeSecretaryInboundMedia, storeSecretaryOutboundMedia
 import { askUserUnavailable, askUserUnsupportedChannel, type AskUserCancelReason, type AskUserCoordinator } from './ask-user.js';
 import type { Chat } from './chat.js';
 import type { SecretaryToolInput } from './contract.js';
-import { safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
+import { idleTimeoutMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
 import { fallbackApprovalPending, fallbackSetupRequired, legacyBindingPermissionMode, type FallbackRun, type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { isOnline, mergeSessionMetrics, stripSessionSpeed, type Members, type SessionSummary } from './members.js';
@@ -32,7 +32,7 @@ import {
   type SecretarySessionInfo, type SecretaryStore,
   type SecretaryChannelSource,
 } from './secretary-store.js';
-import { idleTimeoutMessage, SecretaryTurns } from './secretary-turns.js';
+import { SecretaryTurns } from './secretary-turns.js';
 import { sessionRotationSettings, type Project } from './store.js';
 import type { LiveTurnTracker } from './live-turns.js';
 import { remoteTui, TuiHistory, TuiTakeover, waitForHeadlessIdle } from './tui-takeover.js';

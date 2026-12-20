@@ -1,9 +1,9 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, timeoutError, unavailable, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, readGroup, writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { GROUP_TOOLS, type TeamPlanMemberSpec } from './contract.js';
-import { classifyRuntimeTurnError, decideFallback, memberFallbackStatus, resolveChainUsability, RuntimeFailures } from './fallback.js';
+import { classifyRuntimeTurnError, decideFallback, memberFallbackStatus, resolveChainUsability, RuntimeFailures, withCaughtRuntimeError } from './fallback.js';
 import { bucketedTargetsFromAdapters, quotaScopeOf, scopedQuota } from './quota.js';
 import { GroupTemplates, extractPortableGroupTemplate } from './templates.js';
 import { capabilityStub, group, groupFixture, stamp, until } from '../testing/groups.js';
@@ -42,6 +42,23 @@ test('runtime failures bypass quota waiting, redact diagnostics, and count each 
   assert.equal(record('three', undefined, false), undefined);
   assert.equal(record('four', 'engine error'), undefined);
   assert.equal(record('five', 'engine error', true, 'other-model'), undefined);
+});
+
+test('local transport faults leave the streak alone while structured upstream statuses still classify', () => {
+  const failures = new RuntimeFailures(), sessionId = 'session', fingerprint = 'primary';
+  const local = [timeoutError('Request timed out'), unavailable('Background service closed', { code: 'DAEMON_STOPPED' }),
+    unavailable('Command was not sent', { code: 'NOT_SENT' }), unavailable('Transport stalled', { sysCode: 'ETIMEDOUT' })];
+  for (const [index, error] of local.entries()) {
+    const messageId = 'local-' + index;
+    const observed = { sessionId, messageId, failed: true, error: 'Request failed' };
+    assert.equal(failures.observe('seat', withCaughtRuntimeError(sessionId, messageId, error, observed)!, fingerprint), undefined);
+  }
+  assert.equal(failures.observe('seat', { sessionId, messageId: 'exit', failed: true, error: 'Adapter process exited.' }, fingerprint), undefined);
+  const failed = (messageId: string, error: string) => failures.observe('seat', { sessionId, messageId, failed: true, error }, fingerprint);
+  assert.equal(failed('upstream-one', 'Unexpected upstream timeout'), undefined);
+  assert.equal(failed('upstream-two', 'Unexpected upstream timeout')?.kind, 'consecutive_failures');
+  const denied = withCaughtRuntimeError(sessionId, 'denied', unavailable('Request rejected', { status: 401, code: 'NOT_SENT' }))!;
+  assert.equal(failures.observe('other-seat', denied, fingerprint)?.kind, 'auth_failed');
 });
 
 test('decides from blocking windows only and treats a missing blocking reset as indefinite', () => {

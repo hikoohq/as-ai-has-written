@@ -4,7 +4,7 @@ import { readCatalog, writeCursors, type Document, type Group } from '@hikoo-cor
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
 import { formatAttachmentPromptBlock, groupImageScope, resolveHarnessImages } from './attachments.js';
 import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage } from './delivery-errors.js';
-import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, runtimeTurnInterrupted, sanitizeRuntimeErrorSummary,
+import { classifyRuntimeTurnError, isLocalTransientTurnFailure, runtimeResult, runtimeTerminal, runtimeTurnInterrupted, sanitizeRuntimeErrorSummary, withCaughtRuntimeError,
   type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { GroupStore, id, idleSettings, isActiveGroup, type GroupHistory, type Project, type Snapshot } from './store.js';
 import { Members, type SessionSummary } from './members.js';
@@ -28,7 +28,7 @@ type Batch = { attempts: Attempt[]; group: Group; cc: CcContext; quoteTargets?: 
 const NO_CC: CcContext = { messages: [], total: 0 };
 type ExplicitAttempt = Attempt & { group: Group };
 type Receipt = Pick<DeliveryIntent, 'status' | 'reason' | 'xTurnId' | 'xSteerSessionId'>;
-type DeliveryFailure = ReturnType<typeof deliveryIssue> & { sessionId: string; hard?: boolean };
+type DeliveryFailure = ReturnType<typeof deliveryIssue> & { sessionId: string; hard?: boolean; transient?: boolean };
 type FinishOptions = { advanceCursor?: boolean; failure?: DeliveryFailure; targetId?: string };
 type AfterSend = 'drain' | 'recheck' | 'check-rotation';
 type FinishedTurn = Extract<HarnessTurnEvent, { type: 'turn-completed' | 'turn-failed' }>;
@@ -650,7 +650,9 @@ export class DeliveryQueue {
       if (current?.id !== delivery.id && !confirmedDuringSend) continue;
       if (failure && result.status === 'failed' && !failedMessage) {
         failedMessage = message;
-        if (!failure.hard || recoverableOnMcp) this.members.markDeliveryError(snapshot.workspaceId, memberId, failure.sessionId,
+        // An unresolved receipt still needs the soft error until the running turn is confirmed.
+        const reportSessionError = !failure.transient || result.xTurnId !== undefined;
+        if (reportSessionError && (!failure.hard || recoverableOnMcp)) this.members.markDeliveryError(snapshot.workspaceId, memberId, failure.sessionId,
           failure.reason, failure.hard, recoverableOnMcp, attempts[0]?.delivery.id);
       }
       const snapshotTarget = (result.status === 'failed' || result.status === 'unverified') && !isIdleReminderCancelled(result.reason);
@@ -717,7 +719,7 @@ export class DeliveryQueue {
     const messageId = batch.attempts[0].delivery.id, turnKey = sendTurnKey(sessionId, messageId);
     let result: HarnessTurnResult | undefined, queuedReason: string | undefined, attempted = false;
     let failure: DeliveryFailure | undefined;
-    let runtimeError: string | undefined;
+    let caught: RuntimeTurnObservation | undefined;
     let endTurn: (() => void) | undefined;
     try {
       const images = new Map<string, HarnessImageAttachment[]>(), recent = new Map<string, HarnessImageAttachment>();
@@ -753,26 +755,28 @@ export class DeliveryQueue {
     } catch (error) {
       const err = error as Partial<SerializedVortexError> | undefined | null;
       const issue = deliveryIssue(error, attempted);
-      const retryable = issue.outcome === 'not-sent' && (err?.code === 'BUSY' || err?.code === 'CONFLICT'
-        || (err?.code === 'UNAVAILABLE' && err.details?.code === 'NOT_SENT'));
+      const terminal = this.settledTurns.get(turnKey);
+      if (attempted) caught = withCaughtRuntimeError(sessionId, messageId, error, terminal && runtimeTerminal(sessionId, terminal));
+      const transient = caught?.failed && isLocalTransientTurnFailure(caught);
+      const retryable = issue.outcome === 'not-sent' && (!caught?.failed || transient)
+        && (err?.code === 'BUSY' || err?.code === 'CONFLICT' || (err?.code === 'UNAVAILABLE' && err.details?.code === 'NOT_SENT'));
       if (retryable) queuedReason = issue.reason;
       else {
-        const detail = err?.message && classifyRuntimeTurnError(err.message);
-        if (attempted && detail) runtimeError = err.message;
-        failure = { sessionId, ...issue, ...(detail && { reason: detail.summary }), hard: attempted && hardDeliveryFailure(issue) };
+        const detail = classifyRuntimeTurnError(caught?.error ?? err?.message, caught?.httpStatus);
+        failure = { sessionId, ...issue, ...(detail && { reason: detail.summary }), transient,
+          hard: attempted && !transient && hardDeliveryFailure(issue) };
       }
     }
     try {
       const terminal = this.settledTurns.get(turnKey);
       const reported = terminal && runtimeTerminal(sessionId, terminal);
       const response = runtimeResult(sessionId, messageId, result);
-      const outcome = response?.failed ? response : reported?.failed ? reported : response ?? reported ??
-        (runtimeError ? { sessionId, messageId, error: runtimeError, failed: true } : undefined);
+      const outcome = response?.failed ? response : reported?.failed ? reported : response ?? reported;
       let requeued = false;
-      const runtime = await this.reconcileRuntimeTurn(workspaceId, memberId, outcome, async () => {
+      const runtime = queuedReason === undefined ? await this.reconcileRuntimeTurn(workspaceId, memberId, caught ?? outcome, async () => {
         await this.requeueRuntimeBatch(workspaceId, memberId, messageId, batch.attempts);
         requeued = true;
-      });
+      }) : undefined;
       if (runtime === 'switched') {
         endTurn?.();
         endTurn = undefined;

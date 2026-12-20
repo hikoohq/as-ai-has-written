@@ -436,6 +436,7 @@ export const createAsAiHasWrittenPlugin = (
     busy: key => delivery.sending.has(key) || delivery.steering.has(key),
     rotating: (workspaceId, memberId) => delivery.isRotating(workspaceId, memberId),
     fallbackBeforeStart: (workspaceId, memberId, guards) => fallback.reconcile(workspaceId, memberId, 'start', guards),
+    runtimeTurn: (workspaceId, memberId, turn) => delivery.reconcileRuntimeTurn(workspaceId, memberId, turn),
     onIdle: (workspaceId, memberId) => { void fallback.reconcile(workspaceId, memberId); },
     kick: (workspaceId, memberId) => delivery.kick(workspaceId, memberId),
   }, context.logger, context.dataDir || undefined);
@@ -1371,7 +1372,7 @@ export const createAsAiHasWrittenPlugin = (
       (patrol ? group.secretaryId === secretaryId : isChief || hasGroupSecretary(group, secretaryId)));
   };
   secretary.attachLocalActionCaller(async (action, params, actor) => {
-    const { domain, method } = action, { secretaryId, secretaryName } = actor;
+    const { domain, method } = action, { secretaryId, author } = actor;
     if (alwaysBlockedSecretaryMethods.has(method) || method.startsWith('secretary.approvals.') || method.startsWith('hostMcp.') || method.startsWith('askUser.') ||
         !Object.hasOwn(methods, method)) throw secretaryActionDenied(method);
     if (!actor.isChief && (action.scope === 'chief' || method.startsWith('secretary.'))) throw chiefSecretaryRequired(action.action);
@@ -1432,7 +1433,7 @@ export const createAsAiHasWrittenPlugin = (
         const project = (await assertActionWorkspace(store, action, params, actor))!;
         const mentions = chat.mentions(params.mentions, project);
         if (!mentions.length) mentions.push(project.group.leadMemberId);
-        return chat.sendAsSecretary(await store.history(project), { id: secretaryId, name: secretaryName }, content, mentions, randomUUID());
+        return chat.sendAsSecretary(await store.history(project), author, content, mentions, randomUUID());
       });
       await idleWatch.notifyActivity(workspaceId, message);
       return { messageId: message.id, seq: message.seq };
@@ -1454,7 +1455,7 @@ export const createAsAiHasWrittenPlugin = (
     if (method === 'members.restart') {
       const input = parseWithSchema(memberRestartInput, params, method);
       return chat.restart(input, undefined, {
-        secretaryAuthor: { id: secretaryId, name: secretaryName },
+        secretaryAuthor: author,
         beforeExecute: latest => {
           assertManagedGroup(secretaryId, latest, actor.isChief, action.action, actor.patrol);
           requireGroupActionMember(latest, input.memberId);
@@ -1462,9 +1463,9 @@ export const createAsAiHasWrittenPlugin = (
       });
     }
     if (method === 'chat.steer') {
-      return chat.steer(parseWithSchema(chatSteerInput, params, method), { id: secretaryId, name: secretaryName });
+      return chat.steer(parseWithSchema(chatSteerInput, params, method), author);
     }
-    const taskActor: TaskActor = { kind: 'secretary', id: secretaryId, name: secretaryName };
+    const taskActor: TaskActor = { kind: 'secretary', author };
     if (method === 'tasks.assign') return tasks.assign(parseWithSchema(taskAssignSchema, params, method), taskActor);
     if (method === 'tasks.reassign') return tasks.reassign(parseWithSchema(taskReassignSchema, params, method), taskActor);
     if (method === 'tasks.setStatus') return tasks.setStatus(parseWithSchema(taskSetStatusSchema, params, method), taskActor);

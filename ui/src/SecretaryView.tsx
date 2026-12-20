@@ -17,7 +17,7 @@ import {
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
 import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
-import { fallbackOriginDisplayLabel } from "./member-fallback.js";
+import { fallbackOriginDisplayLabel, primarySeatAvatarHint } from "./member-fallback.js";
 import { secretaryActionTitle } from "./secretary-action-titles.js";
 import type { ForwardTargets } from "./ForwardPopover.js";
 import {
@@ -1426,6 +1426,7 @@ export function SecretaryView({
   const { config, session } = state;
   const approvalMode = resolveSecretaryApprovalMode(config);
   const secretaryAvatar = resolveSecretaryAvatar(config, identities);
+  const primarySeatAvatar = primarySeatAvatarHint(config, config.avatar);
   const running = ["idle", "running", "starting"].includes(session.state) || Boolean(session.busy);
   const sessionError = isErrorSessionState(session.state);
   const tone = config.enabled ? toneForSecretaryState(session.state, session.busy) : "idle";
@@ -1815,6 +1816,8 @@ export function SecretaryView({
                 identityScopeKey={`${config.identity ?? config.harness ?? ""}:${secretaryTargetId ?? ""}`}
                 secretaryName={secretaryName}
                 secretaryAvatar={secretaryAvatar}
+                identities={identities}
+                primarySeatAvatar={primarySeatAvatar}
                 messages={visibleChatMessages}
                 hideSystemNotices={hideSystemNotices}
                 hiddenSystemCount={hiddenSystemCount}

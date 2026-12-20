@@ -1,6 +1,7 @@
 import { invalidArgument, resolveIdentityNameTemplate, type ChatImageAttachment } from '@hikoo-core/ai-law-contracts';
 import type { Group, GroupEvent, GroupMember, Resource } from '@hikoo-core/ai-scroll-spec';
 import { chatBody, type MessageQuote } from './quotes.js';
+import type { AuthorSnapshot } from './secretary-store.js';
 import type { ProjectGroup } from './store.js';
 export interface MessagePart { to: string[]; text: string }
 type TargetSnapshot = { name: string; targetId?: string };
@@ -8,11 +9,11 @@ export type Message = Extract<GroupEvent, { type: 'message' }> & {
   cc?: string[]; replyTo?: string; preamble?: string; parts?: MessagePart[];
   quotes?: MessageQuote[]; xQuoteOnly?: true; xTask?: { stepId: string }; xSecretaryMentions?: string[]; xSecretaryCc?: string[];
   attachments?: ChatImageAttachment[]; xAttachmentOnly?: true;
-  xAuthorSnapshot?: TargetSnapshot & { identity?: string; harnessId?: string };
+  xAuthorSnapshot?: AuthorSnapshot;
 };
 export type Delivery = Extract<GroupEvent, { type: 'delivery' }> & { xTargetSnapshot?: TargetSnapshot; xSteerSessionId?: string };
 export interface DeliveryIntent { type: 'delivery'; messageId: string; to: string; status: Delivery['status']; auto: boolean; reason?: string; xTurnId?: string; xTargetSnapshot?: TargetSnapshot; xSteerSessionId?: string }
-export interface SecretaryAuthor { id?: string; name: string }
+export interface SecretaryAuthor extends AuthorSnapshot { id?: string }
 export type GroupReplyVia = 'mention' | 'reply';
 export const SECRETARY_ID = 'secretary';
 export const SECRETARY_MENTION_PREFIX = SECRETARY_ID + ':';
@@ -25,12 +26,15 @@ export const DEFAULT_GROUP_RULES = [
   '需要接手时回复收到，只 @ 此刻需要行动的人。',
   '阶段变化后及时更新顶栏进展。',
 ].join('\n');
+export function snapshotAvatar(value?: string) {
+  const uri = value?.trim();
+  return uri?.startsWith('avatar://') || uri?.startsWith('https://') ? uri : undefined;
+}
+
 export function secretaryAuthor(message: GroupEvent): SecretaryAuthor | undefined {
   if (message.type !== 'message' || message.from !== SECRETARY_ID) return;
-  const author = message.xSecretary as Partial<SecretaryAuthor> | undefined;
-  if (typeof author?.name === 'string' && author.name.trim()) {
-    return { name: author.name, ...(typeof author.id === 'string' && author.id.trim() ? { id: author.id } : {}) };
-  }
+  const author = message.xSecretary as SecretaryAuthor | undefined;
+  if (typeof author?.name === 'string' && author.name.trim()) return author;
 }
 export type IdleWatchNotice = { cycleId: string; level: 1; laneId?: string } | { cycleId: string; level: 2; recipient: 'user' | 'secretary'; secretaryId?: string };
 export const IDLE_WATCH_LEAD = 'IDLE_WATCH_LEAD';

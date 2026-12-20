@@ -4,7 +4,7 @@ import { extractMarkdownLocalImages, formatAttachmentPromptBlock, resolveHarness
 import type { AskUserCancelReason, AskUserCoordinator } from './ask-user.js';
 import type { Chat } from './chat.js';
 import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
-import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, sanitizeRuntimeErrorSummary,
+import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, sanitizeRuntimeErrorSummary, withCaughtRuntimeError,
   type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import type { IdleWatcher } from './idle-watch.js';
 import type { SessionSummary } from './members.js';
@@ -396,10 +396,10 @@ export class SecretaryTurns {
       return { ...reply, runtime };
     } catch (error) {
       const { outcome, reason } = deliveryIssue(error, attempted);
-      const detail = error instanceof Error ? classifyRuntimeTurnError(error.message) : undefined;
-      const runtime = sessionId ? this.runtimeFromEvent(turn, sessionId) ?? (detail
-        ? { sessionId, messageId: turn.messageId, failed: true, error: error instanceof Error ? error.message : undefined } : undefined) : undefined;
-      const summary = detail?.summary || (runtime && sanitizeRuntimeErrorSummary(runtime.error ?? ''));
+      const reported = sessionId ? this.runtimeFromEvent(turn, sessionId) : undefined;
+      const runtime = attempted && sessionId ? withCaughtRuntimeError(sessionId, turn.messageId, error, reported) : reported;
+      const detail = classifyRuntimeTurnError(runtime?.error ?? (error instanceof Error ? error.message : undefined), runtime?.httpStatus);
+      const summary = detail?.summary || (reported?.error && sanitizeRuntimeErrorSummary(reported.error));
       return { ...failedReply(summary || (outcome === 'not-sent' ? '消息没发出，' + reason + '。' : reason), outcome), runtime };
     }
   }

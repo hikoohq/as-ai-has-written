@@ -4,7 +4,7 @@ import { readCatalog, writeCursors, type Document, type Group } from '@hikoo-cor
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
 import { formatAttachmentPromptBlock, groupImageScope, resolveHarnessImages } from './attachments.js';
 import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage } from './delivery-errors.js';
-import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, runtimeTurnInterrupted, sanitizeRuntimeErrorSummary,
+import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, runtimeTurnInterrupted, sanitizeRuntimeErrorSummary, withCaughtRuntimeError,
   type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { GroupStore, id, idleSettings, isActiveGroup, type GroupHistory, type Project, type Snapshot } from './store.js';
 import { Members, type SessionSummary } from './members.js';
@@ -160,7 +160,7 @@ export class DeliveryQueue {
     return this.options.onFallbackCheck?.(workspaceId, memberId, trigger);
   }
 
-  private async reconcileRuntimeTurn(workspaceId: string, memberId: string, turn?: RuntimeTurnObservation, requeue?: () => Promise<void>) {
+  async reconcileRuntimeTurn(workspaceId: string, memberId: string, turn?: RuntimeTurnObservation, requeue?: () => Promise<void>) {
     if (!turn || !this.options.onRuntimeTurn) return;
     const key = this.members.key(workspaceId, memberId);
     if (!turn.failed) return this.options.onRuntimeTurn(workspaceId, memberId, turn);
@@ -217,6 +217,9 @@ export class DeliveryQueue {
         this.settledTurns.set(key, recovery.event);
         if (this.settledTurns.size > 256) this.settledTurns.delete(this.settledTurns.keys().next().value!);
         turn = undefined;
+      } else {
+        const observation = runtimeTerminal(recovery.sessionId, recovery.event);
+        if (observation && this.members.captureDirectRuntimeTurn(owner.workspaceId, owner.memberId, observation)) turn = undefined;
       }
     }
     if (owner && recovery?.event.type === 'turn-completed' && recovery.event.result.accepted && !recovery.event.result.error) {
@@ -717,7 +720,7 @@ export class DeliveryQueue {
     const messageId = batch.attempts[0].delivery.id, turnKey = sendTurnKey(sessionId, messageId);
     let result: HarnessTurnResult | undefined, queuedReason: string | undefined, attempted = false;
     let failure: DeliveryFailure | undefined;
-    let runtimeError: string | undefined;
+    let caught: RuntimeTurnObservation | undefined;
     let endTurn: (() => void) | undefined;
     try {
       const images = new Map<string, HarnessImageAttachment[]>(), recent = new Map<string, HarnessImageAttachment>();
@@ -753,12 +756,13 @@ export class DeliveryQueue {
     } catch (error) {
       const err = error as Partial<SerializedVortexError> | undefined | null;
       const issue = deliveryIssue(error, attempted);
-      const retryable = issue.outcome === 'not-sent' && (err?.code === 'BUSY' || err?.code === 'CONFLICT'
-        || (err?.code === 'UNAVAILABLE' && err.details?.code === 'NOT_SENT'));
+      const terminal = this.settledTurns.get(turnKey);
+      if (attempted) caught = withCaughtRuntimeError(sessionId, messageId, error, terminal && runtimeTerminal(sessionId, terminal));
+      const retryable = issue.outcome === 'not-sent' && caught?.httpStatus !== 429
+        && (err?.code === 'BUSY' || err?.code === 'CONFLICT' || (err?.code === 'UNAVAILABLE' && err.details?.code === 'NOT_SENT'));
       if (retryable) queuedReason = issue.reason;
       else {
-        const detail = err?.message && classifyRuntimeTurnError(err.message);
-        if (attempted && detail) runtimeError = err.message;
+        const detail = classifyRuntimeTurnError(caught?.error ?? err?.message, caught?.httpStatus);
         failure = { sessionId, ...issue, ...(detail && { reason: detail.summary }), hard: attempted && hardDeliveryFailure(issue) };
       }
     }
@@ -766,13 +770,12 @@ export class DeliveryQueue {
       const terminal = this.settledTurns.get(turnKey);
       const reported = terminal && runtimeTerminal(sessionId, terminal);
       const response = runtimeResult(sessionId, messageId, result);
-      const outcome = response?.failed ? response : reported?.failed ? reported : response ?? reported ??
-        (runtimeError ? { sessionId, messageId, error: runtimeError, failed: true } : undefined);
+      const outcome = response?.failed ? response : reported?.failed ? reported : response ?? reported;
       let requeued = false;
-      const runtime = await this.reconcileRuntimeTurn(workspaceId, memberId, outcome, async () => {
+      const runtime = queuedReason === undefined ? await this.reconcileRuntimeTurn(workspaceId, memberId, caught ?? outcome, async () => {
         await this.requeueRuntimeBatch(workspaceId, memberId, messageId, batch.attempts);
         requeued = true;
-      });
+      }) : undefined;
       if (runtime === 'switched') {
         endTurn?.();
         endTurn = undefined;

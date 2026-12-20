@@ -1,4 +1,4 @@
-import { classifyQuotaState, failedPrecondition, projectQuotaForBuckets, type CoreIdentityItem, type CoreIdentityRef, type HarnessTurnEvent, type HarnessTurnResult,
+import { classifyQuotaState, failedPrecondition, isVortexError, projectQuotaForBuckets, type CoreIdentityItem, type CoreIdentityRef, type HarnessTurnEvent, type HarnessTurnResult,
   type IdentitiesListResult, type PluginHostBridge, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { configDigest, gatewayDestinationDigest, legacyPermissionIdentity, resolveIdentity, type Catalog, type Gateway, type Resource,
   type Selection } from '@hikoo-core/ai-scroll-spec';
@@ -60,7 +60,10 @@ const runtimeFaultSchema = z.object({
 });
 export type RuntimeFallbackFault = z.output<typeof runtimeFaultSchema>;
 export type RuntimeFallbackErrorKind = RuntimeFallbackFault['kind'];
-export type RuntimeTurnObservation = { sessionId: string; messageId: string; failed: boolean; error?: string };
+export type RuntimeTurnObservation = {
+  sessionId: string; messageId: string; failed: boolean; error?: string;
+  code?: string; detailCode?: string; sysCode?: string; httpStatus?: number;
+};
 export type RuntimeFallbackOutcome = 'switched' | 'stopped' | 'deferred' | undefined;
 export const RUNTIME_FAILURE_THRESHOLD = 2;
 export const fallbackApprovalPending = Symbol('fallback approval pending');
@@ -72,20 +75,47 @@ export function sanitizeRuntimeErrorSummary(raw: string): string {
 }
 
 export function runtimeTurnInterrupted(error?: string) {
-  return !!error && /\b(?:turn interrupted|aborted|cancelled|canceled)\b/i.test(error);
+  return !!error && /\b(?:turn (?:was )?interrupted|aborted|cancelled|canceled)\b/i.test(error);
 }
 
-export function classifyRuntimeTurnError(errorText?: string): {
+export function classifyRuntimeTurnError(errorText = '', httpStatus?: number): {
   kind: Exclude<RuntimeFallbackErrorKind, 'consecutive_failures'>; summary: string;
 } | undefined {
-  if (!errorText || runtimeTurnInterrupted(errorText)) return;
-  const summary = sanitizeRuntimeErrorSummary(errorText);
+  if (runtimeTurnInterrupted(errorText)) return;
+  const summary = sanitizeRuntimeErrorSummary(errorText) || (httpStatus === undefined ? '' : `HTTP ${httpStatus}`);
   if (/\bmodel[_ -]not[_ -]found\b|\bmodel\b[^\r\n]{0,200}(?:isn['’]t included|not (?:included|found|supported|available)|does not exist|unsupported)|\bunsupported model\b/i.test(errorText))
     return { kind: 'model_unsupported', summary };
-  if (/\b(?:401|403)\b|\b(?:unauthorized|forbidden|authentication[_ -](?:failed|error)|invalid[_ -]api[_ -]key|incorrect api key)\b/i.test(errorText))
+  if (httpStatus === 401 || httpStatus === 403 ||
+      /\b(?:401|403)\b|\b(?:unauthorized|forbidden|authentication[_ -](?:failed|error)|invalid[_ -]api[_ -]key|incorrect api key)\b/i.test(errorText))
     return { kind: 'auth_failed', summary };
-  if (/\b429\b|\brate[_ -]limit(?:ed| exceeded|_error)?\b|\btoo many requests\b/i.test(errorText))
+  if (httpStatus === 429 || /\b429\b|\brate[_ -]limit(?:ed| exceeded|_error)?\b|\btoo many requests\b/i.test(errorText))
     return { kind: 'rate_limited', summary };
+}
+
+const localTurnCodes = new Set(['TIMEOUT', 'BUSY', 'CONFLICT']);
+const localTurnDetails = new Set(['TIMEOUT', 'DEADLINE_EXCEEDED', 'TEXT_COMPLETE_TIMEOUT', 'TURN_NOT_ACTIVE',
+  'DAEMON_STOPPED', 'DAEMON_STOPPING', 'DAEMON_START_FAILED', 'NOT_SENT', 'MACOS_PERMISSION_DENIED']);
+const localSystemCodes = new Set(['ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE']);
+const localTurnMessages = new Set(['JSON-RPC transport closed.', 'JSON-RPC peer is closed.', 'Adapter process exited.',
+  'write EPIPE', 'read ECONNRESET', 'read ETIMEDOUT']);
+
+function isLocalTransientTurnFailure({ error = '', code = '', detailCode = '', sysCode = '', httpStatus }: RuntimeTurnObservation) {
+  if (httpStatus !== undefined || classifyRuntimeTurnError(error)) return false;
+  const message = error.trim();
+  return localTurnCodes.has(code) || localTurnDetails.has(detailCode) || localSystemCodes.has(sysCode)
+    || message.startsWith('JSON-RPC method timed out:') || localTurnMessages.has(message);
+}
+
+export function withCaughtRuntimeError(sessionId: string, messageId: string, error: unknown,
+  observed?: RuntimeTurnObservation): RuntimeTurnObservation | undefined {
+  if (observed?.failed === false) return observed;
+  if (!isVortexError(error)) {
+    return observed ?? (error instanceof Error ? { sessionId, messageId, failed: true, error: error.message } : undefined);
+  }
+  const { code, message, details } = error;
+  return { sessionId, messageId, failed: true, error: message || observed?.error, code, detailCode: details?.code,
+    sysCode: typeof details?.sysCode === 'string' ? details.sysCode : undefined,
+    httpStatus: typeof details?.status === 'number' ? details.status : undefined };
 }
 
 export function runtimeResult(sessionId: string, messageId: string, result?: HarnessTurnResult): RuntimeTurnObservation | undefined {
@@ -108,14 +138,14 @@ export class RuntimeFailures {
       this.seats.set(key, state);
     }
     if (!state) return;
+    if (turn.failed && (runtimeTurnInterrupted(turn.error) || isLocalTransientTurnFailure(turn))) return;
     const id = turn.sessionId + '\0' + turn.messageId;
     if (state.seen.has(id)) return;
     state.seen.add(id);
     if (state.seen.size > 128) state.seen.delete(state.seen.values().next().value!);
     if (!turn.failed) { state.streak = 0; return; }
-    if (runtimeTurnInterrupted(turn.error)) return;
     state.streak += 1;
-    const fault = classifyRuntimeTurnError(turn.error) ?? (state.streak >= RUNTIME_FAILURE_THRESHOLD
+    const fault = classifyRuntimeTurnError(turn.error, turn.httpStatus) ?? (state.streak >= RUNTIME_FAILURE_THRESHOLD
       ? { kind: 'consecutive_failures' as const, summary: sanitizeRuntimeErrorSummary(turn.error ?? '') || '连续两次回合失败' } : undefined);
     return fault && { ...fault, identityFingerprint: state.fingerprint, at: new Date().toISOString() };
   }

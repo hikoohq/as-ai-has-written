@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { mkdir, stat } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_STEER_REASONS, timeoutError, unavailable, type GatewayQuotaSnapshot, type HarnessTurnResult, type QuotaScopeKind, type QuotaSource, type QuotaState } from '@hikoo-core/ai-law-contracts';
@@ -173,6 +173,9 @@ test('explicit steering fails if the selected session is replaced during the cap
 
 test('historical member messages and reply previews keep the posting session snapshot', async t => {
   const f = await groupFixture(t), memberId = 'worker';
+  const avatar = 'https://example.test/worker.png';
+  await f.store.updateGroup(f.workspaceId, group => ({ ...group, members: group.members.map(member =>
+    member.id === memberId ? { ...member, overrideAvatar: avatar } : member) }));
   const index = (await readSessionIndex(f.root, memberId))!;
   await writeSessionIndex(f.root, memberId, { ...index, records: [{ ...index.records[0], targetId: 'old-engine',
     'x-vortex': { ownerPluginId: PLUGIN_ID } }] });
@@ -180,34 +183,66 @@ test('historical member messages and reply previews keep the posting session sna
   const { messageId } = await f.send({ text: 'Original request', mentions: [memberId] });
   const first = await f.chat.tool('send_message', { text: 'Before rename', handledMessageId: messageId }, caller) as { messageId: string; seq: number };
   await f.store.updateGroup(f.workspaceId, group => ({ ...group, members: group.members.map(member =>
-    member.id === memberId ? { ...member, overrideName: 'Renamed' } : member) }));
+    member.id === memberId ? { ...member, overrideName: 'Renamed', overrideAvatar: 'data:image/png;base64,YQ==' } : member) }));
   await f.chat.tool('send_message', { text: 'After rename', handledMessageId: messageId, replyTo: first.messageId },
     { ...caller, member: { ...caller.member!, recordId: 'unconfirmed-record' } });
   const page = await f.chat.list({ workspaceId: f.workspaceId, afterSeq: first.seq });
   assert.deepEqual(page.replyPreviews?.[first.messageId]?.xAuthorSnapshot,
-    { name: 'worker', harnessId: 'test-cli', targetId: 'old-engine' });
+    { name: 'worker', harnessId: 'test-cli', targetId: 'old-engine', avatar });
   const message = page.events.find(row => row.type === 'message' && row.from === memberId);
   assert.deepEqual(message?.xAuthorSnapshot, { name: 'Renamed' });
+  assert.doesNotMatch(await readFile(workspacePaths(f.root).events, 'utf8'), /data:image/);
 });
 
 test('member lists and new author snapshots follow the current seat identity after replacement', async t => {
   const f = await groupFixture(t), memberId = 'worker', caller = f.caller(memberId);
   const { messageId } = await f.send({ text: 'Request', mentions: [memberId] });
+  const avatar = 'https://example.test/author.png';
   for (const [identity, name] of [['primary', '大圣女'], ['backup', '猫猫']]) {
     await writeResource(f.home, 'identity', identity, { name, harness: 'test-cli' });
+    const fallbackOrigin = identity === 'backup' ? { identity: 'primary' } : undefined;
     await f.store.updateGroup(f.workspaceId, current => ({ ...current, members: current.members.map(member =>
-      member.id === memberId ? { ...member, harness: undefined, identity, overrideName: '架构{identity}' } : member) }));
+      member.id === memberId ? { ...member, harness: undefined, identity, overrideName: '架构{identity}', overrideAvatar: avatar, fallbackOrigin } : member) }),
+    undefined, { fallbackTransitionMemberId: memberId });
     const listing = await f.chat.tool('list_members', {}, caller) as { members: { id: string; name: string }[] };
     assert.equal(listing.members.find(member => member.id === memberId)?.name, '架构' + name);
     const posted = await f.chat.tool('send_message', { text: name, handledMessageId: messageId }, caller) as { messageId: string };
     const event = (await f.snapshot()).events.find((row): row is Message => row.type === 'message' && row.id === posted.messageId);
     assert.equal(event?.xAuthorSnapshot?.name, '架构' + name);
+    assert.equal(event?.xAuthorSnapshot?.avatar, fallbackOrigin ? undefined : avatar);
   }
   const snapshot = await f.snapshot();
   assert.deepEqual(snapshot.events.filter((row): row is Message => row.type === 'message' && row.from === memberId)
     .map(row => row.xAuthorSnapshot?.name),
     ['架构大圣女', '架构猫猫']);
   assert.equal(snapshot.group.members.find(member => member.id === memberId)?.overrideName, '架构{identity}');
+});
+
+test('lead restart handoffs retain the posting identity after the lead changes bindings', async t => {
+  const f = await groupFixture(t), avatar = 'https://example.test/lead.png';
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'identity', 'primary-lead', { name: 'Primary', harness: 'test-cli' });
+  await writeResource(f.home, 'identity', 'replacement-lead', { name: 'Replacement', harness: 'test-cli' });
+  const setLead = (identity: string) => f.store.updateGroup(f.workspaceId, current => ({ ...current, members: current.members.map(row =>
+    row.id === 'lead' ? { ...row, harness: undefined, identity, overrideName: '组长{identity}', overrideAvatar: avatar } : row) }));
+  await setLead('primary-lead');
+  const leadIndex = (await readSessionIndex(f.root, 'lead'))!;
+  await writeSessionIndex(f.root, 'lead', { ...leadIndex, records: [{ ...leadIndex.records[0], harness: undefined,
+    identity: 'primary-lead', targetId: 'original-engine', 'x-vortex': { ownerPluginId: PLUGIN_ID } }] });
+  const workerIndex = (await readSessionIndex(f.root, 'worker'))!;
+  await writeSessionIndex(f.root, 'worker', { ...workerIndex, records: [{ ...workerIndex.records[0], 'x-vortex': { ownerPluginId: PLUGIN_ID } }] });
+  stubCapabilities(t, f, { 'sessions.openMember': () => f.open('worker-next') });
+  const root = await f.send({ text: 'Existing request' });
+  const { handoffMessageId } = await f.chat.tool('restart_member', { memberId: 'worker', handoffNote: 'Continue this request' }, f.caller('lead')) as {
+    handoffMessageId: string;
+  };
+  const readHandoff = async () => (await f.chat.list({ workspaceId: f.workspaceId })).events.find((row): row is Message =>
+    row.type === 'message' && row.id === handoffMessageId);
+  const before = await readHandoff();
+  assert.deepEqual([before?.from, before?.rootUserMessageId, before?.xAuthorSnapshot], ['lead', root.messageId,
+    { name: '组长Primary', identity: 'primary-lead', harnessId: 'test-cli', targetId: 'original-engine', avatar }]);
+  await setLead('replacement-lead');
+  assert.deepEqual((await readHandoff())?.xAuthorSnapshot, before?.xAuthorSnapshot);
 });
 
 test('unreported turn history is bounded per workspace and captures only the last assistant text', () => {

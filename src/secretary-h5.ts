@@ -9,7 +9,7 @@ import type { DeliveryQueue } from './delivery.js';
 import type { IdleWatcher } from './idle-watch.js';
 import { sanitizePortableOrgChart } from './org-chart.js';
 import { DEFAULT_GROUP_RULES, type Message } from './rules.js';
-import { resolveSecretaryDisplayName, type ApprovalDraft, type SecretaryApproval } from './secretary-store.js';
+import { resolveSecretaryAuthor, type ApprovalDraft, type SecretaryApproval } from './secretary-store.js';
 import type { SecretaryToolsDeps } from './secretary-tools.js';
 import { enabledMembers, groupDocument, requireNewMemberId, validateGroupToolConflicts, validateMemberResources,
   validateWorktreeRepos, type GroupStore, type Project, type ProjectGroup } from './store.js';
@@ -183,9 +183,9 @@ export async function applySetupApproval(deps: SecretaryToolsDeps, approval: Sec
     if (orgChart != null && !chartSaved) result.error = '组织架构落盘失败。';
     if (initialTask) {
       try {
-        const name = await resolveSecretaryDisplayName(chat.store.home, await item.requireConfig());
+        const author = await resolveSecretaryAuthor(chat.store.home, await item.requireConfig());
         const { step } = await tasks.assign({ workspaceId, title: initialTask.title, note: initialTask.note,
-          owner: initialTask.owner ?? group.leadMemberId, status: 'queued', notify: true }, { kind: 'secretary', id: item.id, name });
+          owner: initialTask.owner ?? group.leadMemberId, status: 'queued', notify: true }, { kind: 'secretary', author });
         result.initialTaskId = step.id;
       } catch (error) {
         return { ...result, error: (result.error ?? '') + '初始任务交办失败：' + messageOf(error) };

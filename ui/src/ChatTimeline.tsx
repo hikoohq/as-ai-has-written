@@ -33,7 +33,12 @@ import {
 import { ScrollToBottomButton } from "./ScrollToBottomButton.js";
 import { SelectionQuoteBar } from "./SelectionQuoteBar.js";
 import { t } from "./i18n.js";
-import { getFallbackActionGuard } from "./member-fallback.js";
+import {
+  getFallbackActionGuard,
+  primarySeatAvatarHint,
+  resolveGroupMessageAvatar,
+  type PrimarySeatAvatarHint,
+} from "./member-fallback.js";
 import {
   authorSnapshotEngineTag,
   bucketUnreportedTurns,
@@ -165,6 +170,7 @@ function areChatRowPropsEqual(prev: ChatMessageRowProps, next: ChatMessageRowPro
         a.msg.xAttachmentOnly !== b.msg.xAttachmentOnly ||
         a.msg.xAuthorSnapshot?.name !== b.msg.xAuthorSnapshot?.name ||
         a.msg.xAuthorSnapshot?.targetId !== b.msg.xAuthorSnapshot?.targetId ||
+        a.msg.xSecretary?.name !== b.msg.xSecretary?.name ||
         !sameQuotes(a.msg.quotes, b.msg.quotes) ||
         !sameStrings(a.msg.mentions, b.msg.mentions) ||
         !sameStrings(a.msg.xSecretaryMentions, b.msg.xSecretaryMentions) ||
@@ -181,8 +187,10 @@ function areChatRowPropsEqual(prev: ChatMessageRowProps, next: ChatMessageRowPro
       a.continued !== b.continued ||
       a.replyInWindow !== b.replyInWindow ||
       a.replyTarget?.id !== b.replyTarget?.id ||
+      a.replyTarget?.from !== b.replyTarget?.from ||
       a.replyTarget?.text !== b.replyTarget?.text ||
       a.replyTarget?.xAuthorSnapshot?.name !== b.replyTarget?.xAuthorSnapshot?.name ||
+      a.replyTarget?.xSecretary?.name !== b.replyTarget?.xSecretary?.name ||
       !sameDeliveries(a.deliveries, b.deliveries) ||
       !sameStrings(a.acks, b.acks)
     ) {
@@ -835,6 +843,7 @@ export interface ChatTimelineProps {
   onShowSystemNotices?: () => void;
   memberAvatars?: ReadonlyMap<string, string>;
   secretaryAvatars?: ReadonlyMap<string, string>;
+  secretaryPrimarySeats?: ReadonlyMap<string, PrimarySeatAvatarHint>;
   secretaryNames?: ReadonlyMap<string, string>;
   knownDocNames: ReadonlySet<string>;
   forwardTargets?: ForwardTargets;
@@ -867,6 +876,7 @@ export function ChatTimeline({
   onShowSystemNotices,
   memberAvatars,
   secretaryAvatars,
+  secretaryPrimarySeats,
   secretaryNames,
   knownDocNames,
   forwardTargets,
@@ -942,6 +952,14 @@ export function ChatTimeline({
     () => new Map(group.members.map((m) => [m.id, memberDisplayName(m, identities)])),
     [group.members, identities],
   );
+  const memberPrimarySeats = useMemo(() => {
+    const map = new Map<string, PrimarySeatAvatarHint>();
+    for (const m of group.members) {
+      const hint = primarySeatAvatarHint(m, m.overrideAvatar);
+      if (hint) map.set(m.id, hint);
+    }
+    return map;
+  }, [group.members]);
   const activeMemberIds = useMemo(
     () => new Set(group.members.filter((m) => m.disabled !== true).map((m) => m.id)),
     [group.members],
@@ -1284,6 +1302,14 @@ export function ChatTimeline({
                       : undefined
                   : undefined;
               const trailingTurns = turnBuckets.afterRow.get(idx);
+              const rowAvatarSrc = resolveGroupMessageAvatar({
+                msg: item.msg,
+                identities,
+                memberAvatars,
+                memberPrimarySeats,
+                secretaryAvatars,
+                secretaryPrimarySeats,
+              });
               return (
                 <div key={item.msg.id} style={{ display: "contents" }}>
                   <ChatMessageRow
@@ -1300,11 +1326,7 @@ export function ChatTimeline({
                     primarySecretaryId={group.secretaryId}
                     coSecretaryIds={coSecretaryIds}
                     secretaryRoleLabel={secretaryRoleLabel}
-                    avatarSrc={
-                      item.msg.from === "secretary"
-                        ? (item.msg.xSecretary?.id ? secretaryAvatars?.get(item.msg.xSecretary.id) : undefined)
-                        : memberAvatars?.get(item.msg.from)
-                    }
+                    avatarSrc={rowAvatarSrc}
                     knownDocNames={knownDocNames}
                     forwardTargets={forwardTargets}
                     sendingSet={sendingSet}

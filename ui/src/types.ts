@@ -114,6 +114,7 @@ import type {
   RelayThreadSummary as RawRelayThreadSummary,
   SecretaryApproval,
   SecretaryApprovalMode,
+  SecretaryAuthor,
   SecretaryChannelSource,
   SecretaryConfig as RawSecretaryConfig,
   SecretaryMediaAttachment,
@@ -414,7 +415,7 @@ export type GroupTemplateItem = Omit<ListedTemplate, "members" | "userTags"> & {
 export type IdleAlertItem = Omit<IdleAlert, "idleSinceMs"> & { idleSinceMs?: number };
 export type TeamPlanApprovalData = NonNullable<SecretaryApproval["teamPlan"]>;
 export type ChatMessage = Message & {
-  xSecretary?: { id?: string; name?: string };
+  xSecretary?: Partial<SecretaryAuthor>;
   xSecretaryCc?: string[];
   attachments?: ChatAttachmentItem[];
   xAttachmentOnly?: boolean;
@@ -833,19 +834,22 @@ export function memberAvatarTone(memberId: string, isLead = false): "seal" | "go
 }
 
 export function resolveMemberAvatar(
-  member: Pick<GroupMember, "overrideAvatar" | "identity" | "harness"> | null | undefined,
+  member: Pick<GroupMember, "overrideAvatar" | "identity" | "harness" | "fallbackOrigin"> | null | undefined,
   identities?: readonly IdentityOption[],
 ): string | undefined {
   if (!member) return undefined;
+  const matched = identities?.length
+    ? identities.find(
+        (item) =>
+          (member.identity && item.ref.identity === member.identity) ||
+          (!member.identity && member.harness && item.ref.harness === member.harness),
+      )
+    : undefined;
+  const identityAvatar = matched?.avatar?.trim() || undefined;
+  if (member.fallbackOrigin) return identityAvatar;
   const override = member.overrideAvatar?.trim();
   if (override) return override;
-  if (!identities?.length) return undefined;
-  const matched = identities.find(
-    (item) =>
-      (member.identity && item.ref.identity === member.identity) ||
-      (!member.identity && member.harness && item.ref.harness === member.harness),
-  );
-  return matched?.avatar?.trim() || undefined;
+  return identityAvatar;
 }
 
 export function encodeSecretaryIdentityKey(ref: { identity?: string | null; harness?: string | null } | null | undefined): string {
@@ -910,13 +914,15 @@ export function secretaryDisplayName(
 }
 
 export function resolveSecretaryAvatar(
-  secretary: { avatar?: string; identity?: string; harness?: string } | null | undefined,
+  secretary: { avatar?: string; identity?: string; harness?: string; fallbackOrigin?: MemberFallbackOrigin } | null | undefined,
   identities?: readonly StandardIdentityItem[],
 ): string | undefined {
   if (!secretary) return undefined;
+  const identityAvatar = resolveSecretaryIdentity(secretary, identities)?.avatar?.trim() || undefined;
+  if (secretary.fallbackOrigin) return identityAvatar;
   const own = secretary.avatar?.trim();
   if (own) return own;
-  return resolveSecretaryIdentity(secretary, identities)?.avatar?.trim() || undefined;
+  return identityAvatar;
 }
 
 export interface TemplateListResponse {
@@ -1069,7 +1075,7 @@ export interface ReplyPreview {
   seq: number;
   from: string;
   text: string;
-  xSecretary?: { id?: string; name?: string };
+  xSecretary?: Partial<SecretaryAuthor>;
   xAuthorSnapshot?: ChatMessage["xAuthorSnapshot"];
 }
 

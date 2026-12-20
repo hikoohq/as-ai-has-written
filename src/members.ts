@@ -9,11 +9,11 @@ import { legacyPermissionIdentity, parseSessionRoute, readCatalog, readResource,
   type Identity, type SessionRecord } from '@hikoo-core/ai-scroll-spec';
 import { readJsonValidated, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { GroupStore, id, isActiveGroup, requireLeadFullControl, sessionRotationSettings, type Project, type ProjectGroup, type ProjectGroupMember } from './store.js';
-import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRoot, loginTerminal, memberDisplayName, memberRef, memberTools, normalizePromptForResume, resolveMemberIdentityName, ROTATION_CONTEXT_HEADER, route, SECRETARY_ID, teamPrompt, type Message, type SecretaryAuthor } from './rules.js';
+import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRoot, loginTerminal, memberDisplayName, memberRef, memberTools, normalizePromptForResume, resolveMemberIdentityName, ROTATION_CONTEXT_HEADER, route, SECRETARY_ID, snapshotAvatar, teamPrompt, type Message, type SecretaryAuthor } from './rules.js';
 import { readProgress } from './progress.js';
-import { fallbackSetupRequired, memberFallbackStatus, unavailableFallbackBindings } from './fallback.js';
+import { fallbackSetupRequired, memberFallbackStatus, unavailableFallbackBindings, withCaughtRuntimeError, type RuntimeTurnObservation } from './fallback.js';
 import type { FallbackStartGuards, ValidateColdStart } from './member-fallback.js';
-import type { MemberRestartInput } from './contract.js';
+import type { AuthorSnapshot, MemberRestartInput } from './contract.js';
 import { deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
 import type { LiveTurnTracker } from './live-turns.js';
 import { bucketedTargetsFromAdapters, quotaScopeForRoute, quotaScopeOf, scopedQuota, type GatewayQuota } from './quota.js';
@@ -34,10 +34,12 @@ export interface MemberRestartOptions {
   expectedSessionId?: string;
   beforeExecute?: (project: Project) => void | Promise<void>;
   secretaryAuthor?: SecretaryAuthor;
+  requesterRecordId?: string;
 }
 type TakeoverTarget = { workspaceId: string; memberId: string; title: string; record: SessionRecord; live?: Opened; capabilities?: HarnessCapabilities };
 type TakeoverDelivery = { busy(key: string): boolean; rotating?(workspaceId: string, memberId: string): boolean;
   fallbackBeforeStart?(workspaceId: string, memberId: string, guards?: FallbackStartGuards): Promise<boolean | void> | undefined;
+  runtimeTurn?(workspaceId: string, memberId: string, turn: RuntimeTurnObservation): Promise<unknown>;
   onIdle?(workspaceId: string, memberId: string): void;
   kick(workspaceId: string, memberId: string): void };
 type BeforeColdStart = (member: ProjectGroupMember) => void;
@@ -53,6 +55,7 @@ type DirectMessage = z.infer<typeof directMessageSchema>;
 type DirectQueue = z.infer<typeof directQueueSchema>;
 type DirectIssue = { reason: string; outcome: DeliveryOutcome };
 type DirectTerminal = { sessionId: string; messageId?: string; issue?: DirectIssue };
+type DirectDispatch = { sessionId: string; messageId: string; runtime?: RuntimeTurnObservation };
 interface MemberLiveStatus {
   session?: Opened;
   warnings: Opened['warnings'];
@@ -174,7 +177,7 @@ export class Members {
   private readonly deliveryErrors = new Map<string, { sessionId: string; reason: string; hard: boolean; recoverableOnMcp?: boolean; attemptId?: string }>();
   private readonly activeSince = new Map<string, string>();
   private readonly directFailures = new Map<string, DirectFailure[]>();
-  private readonly directTurns = new Map<string, { sessionId: string; messageId: string }>();
+  private readonly directTurns = new Map<string, DirectDispatch>();
   private readonly membersWithQueuedMessages = new Set<string>();
   private readonly directQueueWrites = new Set<Promise<void>>();
   private readonly intentionalCloses = new Set<string>();
@@ -264,6 +267,12 @@ export class Members {
   }
   hasDirectTurn(workspaceId: string, memberId: string) {
     return this.directTurns.has(this.key(workspaceId, memberId));
+  }
+  captureDirectRuntimeTurn(workspaceId: string, memberId: string, turn: RuntimeTurnObservation) {
+    const dispatch = this.directTurns.get(this.key(workspaceId, memberId));
+    if (dispatch?.sessionId !== turn.sessionId || dispatch.messageId !== turn.messageId) return false;
+    dispatch.runtime = turn;
+    return true;
   }
   private beginStarting(workspaceId: string, memberId: string) {
     const key = this.key(workspaceId, memberId);
@@ -805,13 +814,23 @@ export class Members {
     return { current: index?.current, records: index?.records.filter(record => binding(record)?.ownerPluginId === this.pluginId) ?? [] };
   }
 
-  async authorBinding({ workspaceId, root }: Project, memberId: string, recordId: string) {
+  private async authorBinding({ workspaceId, root }: Project, memberId: string, recordId: string) {
     const known = this.sessions.get(this.key(workspaceId, memberId));
     const live = known?.recordId === recordId ? this.liveBindings.get(known) : undefined;
     const record = live ?? (await this.ownedRecords(root, memberId).catch(() => undefined))?.records.find(row => row.id === recordId);
     if (!record) return;
     const { identity, harnessId, targetId } = record;
     return { identity, harnessId, targetId };
+  }
+
+  async authorSnapshot(project: Project, memberId: string, recordId: string): Promise<AuthorSnapshot> {
+    const member = requireMember(project.group, memberId);
+    const binding = await this.authorBinding(project, memberId, recordId);
+    const avatar = member.fallbackOrigin ? undefined : snapshotAvatar(member.overrideAvatar);
+    const identityName = (member.overrideName?.trim() || member.name).includes('{identity}')
+      ? resolveMemberIdentityName(binding ? { identity: binding.identity, harness: binding.harnessId } : member,
+        (await readCatalog(this.store.home, ['identity', 'harness'])).resources) : undefined;
+    return { name: memberDisplayName(member, identityName), ...binding, ...(avatar && { avatar }) };
   }
 
   async find(workspaceId: string, memberId: string, liveSessions?: SessionSummary[], root?: string,
@@ -1092,11 +1111,19 @@ export class Members {
   }
 
   private dispatchDirect(workspaceId: string, memberId: string, sessionId: string, { text, messageId }: DirectMessage, queued = false) {
-    const key = this.key(workspaceId, memberId), dispatch = { sessionId, messageId };
+    const key = this.key(workspaceId, memberId), dispatch: DirectDispatch = { sessionId, messageId };
     this.directTurns.set(key, dispatch);
     let acknowledged = queued;
+    let caught: RuntimeTurnObservation | undefined;
     const reportFailure = (reason: string, outcome: DeliveryOutcome) => {
       if (this.directTurns.get(key) === dispatch) this.recordDirectFailure(workspaceId, memberId, messageId, reason, outcome);
+    };
+    const release = () => {
+      if (this.directTurns.get(key) !== dispatch) return;
+      this.directTurns.delete(key);
+      this.takeoverDelivery?.onIdle?.(workspaceId, memberId);
+      this.kickDirectQueue(workspaceId, memberId);
+      this.takeoverDelivery?.kick(workspaceId, memberId);
     };
     const send = () => this.call<HarnessTurnResult>('harness.send', { sessionId, text, messageId });
     const delivery = Promise.resolve().then(send).catch(async error => {
@@ -1119,6 +1146,7 @@ export class Members {
         if (issue.outcome === 'not-sent' && !acknowledged) throw failedPrecondition(issue.reason);
         reportFailure(issue.reason, issue.outcome);
       }, error => {
+        caught = withCaughtRuntimeError(sessionId, messageId, error, dispatch.runtime);
         const issue = deliveryIssue(error, true);
         const outcome = issue.outcome === 'not-sent' ? 'not-sent' : 'unverified';
         const reason = outcome === 'not-sent' ? issue.reason : deliveryUnverifiedMessage;
@@ -1139,12 +1167,11 @@ export class Members {
             }
           });
         } finally {
-          if (this.directTurns.get(key) === dispatch) {
-            this.directTurns.delete(key);
-            this.takeoverDelivery?.onIdle?.(workspaceId, memberId);
-            this.kickDirectQueue(workspaceId, memberId);
-            this.takeoverDelivery?.kick(workspaceId, memberId);
-          }
+          const turn = caught ?? dispatch.runtime;
+          if (this.directTurns.get(key) === dispatch && turn && this.takeoverDelivery?.runtimeTurn) {
+            // Keep receipt completion independent of the fallback decision.
+            void this.takeoverDelivery.runtimeTurn(workspaceId, memberId, turn).finally(release).catch(error => this.logDirectQueueError(error));
+          } else release();
         }
       });
     if (queued) void confirmation.catch(error => this.logDirectQueueError(error));
@@ -1369,15 +1396,18 @@ export class Members {
     });
   }
 
-  private queueHandoff(workspaceId: string, memberId: string, from: string, text: string, handled?: Message, secretaryAuthor?: SecretaryAuthor) {
+  private queueHandoff(workspaceId: string, memberId: string, from: string, text: string,
+    { handled, secretaryAuthor, requesterRecordId }: Pick<MemberRestartOptions, 'secretaryAuthor' | 'requesterRecordId'> & { handled?: Message } = {}) {
     return this.store.queue.run(workspaceId, async () => {
       const project = await this.store.project(workspaceId);
       if (from === 'system') return this.store.appendSystemNotice(project, text, memberId, AUTO_ROTATE_HANDOFF);
       const snapshot = await this.store.history(project), messageId = randomUUID();
+      const authorSnapshot = requesterRecordId && await this.authorSnapshot(project, from, requesterRecordId);
       const message: Message = {
         type: 'message', id: messageId, seq: 0, ts: '', from: secretaryAuthor ? SECRETARY_ID : from, text, mentions: [memberId],
         rootUserMessageId: handled?.rootUserMessageId ?? messageId, ...(handled ? { handledMessageId: handled.id } : {}),
         ...(secretaryAuthor && { xSecretary: secretaryAuthor }),
+        ...(authorSnapshot && { xAuthorSnapshot: authorSnapshot }),
       };
       const { deliveries } = route(snapshot.events, snapshot.group, message);
       const saved = await this.store.append(snapshot, message, messageId) as Message;
@@ -1540,7 +1570,7 @@ export class Members {
   }
 
   async restart(p: MemberRestartInput, requesterId?: string,
-    { source = 'user', expectedSessionId, beforeExecute, secretaryAuthor }: MemberRestartOptions = {}) {
+    { source = 'user', expectedSessionId, beforeExecute, secretaryAuthor, requesterRecordId }: MemberRestartOptions = {}) {
     const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.key(workspaceId, memberId);
     const handoffNote = p.handoffNote?.trim();
     if (handoffNote && Array.from(handoffNote).length > 4000) throw invalidArgument('Handoff note must be at most 4000 characters.');
@@ -1615,7 +1645,7 @@ export class Members {
       if (resumed) await this.cancelDirectQueue(workspaceId, memberId);
       opened ??= await this.open(project, member, true, catalog, { includeRecentContext: !automatic, predecessorRecordId });
       if (!automatic && handoffText) {
-        handoff = await this.queueHandoff(workspaceId, memberId, requesterId ?? 'user', handoffText, handled, secretaryAuthor);
+        handoff = await this.queueHandoff(workspaceId, memberId, requesterId ?? 'user', handoffText, { handled, secretaryAuthor, requesterRecordId });
       }
       return { memberId, restarted: true, resumed, sessionId: opened.id, recordId: opened.recordId, status: opened.status,
         ...(predecessorRecordId ? { predecessorRecordId } : {}), ...(handoff ? { handoffMessageId: handoff.id, handoff } : {}) };

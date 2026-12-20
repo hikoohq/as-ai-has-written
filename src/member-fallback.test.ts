@@ -3,7 +3,7 @@ import { mkdir, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, quotaScopeKey, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, quotaScopeKey, timeoutError, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { createWorkspace, readEvents, readGroup, workspacePaths, writeGroup, writeResource } from '@hikoo-core/ai-scroll-spec';
 import type { MemberFallbackStatus } from './fallback.js';
 import { MemberFallback } from './member-fallback.js';
@@ -211,6 +211,76 @@ test('a create-429 queues the original message and delivers it after automatic C
   const backup = f.opened.find(row => row.identity === 'backup');
   assert.ok(backup);
   assert.deepEqual(f.sent, [backup.id]);
+});
+
+test('group delivery preserves local failure receipts and switches for a real create-429 with healthy quota', async t => {
+  const f = await fixture(t, 'auto');
+  f.quota('original', 'ok');
+  const start = () => f.rpc<{ id: string }>('members.start', f.input());
+  let { id: original } = await start();
+  const call = f.host.callCapability;
+  const faults = [timeoutError('Local RPC timed out'), unavailable('Background service closed', { code: 'DAEMON_STOPPED' }),
+    unavailable('CreateConversation rejected', { status: 429, code: 'NOT_SENT' })];
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'harness.send' && params?.sessionId === original && faults.length) {
+      f.emit(original, { type: 'turn-failed', messageId: params.messageId, error: 'Request failed' });
+      throw faults.shift();
+    }
+    return call(...args);
+  });
+  const receipt = async (id: string) => deliveries(await f.events()).get(pair(id, 'worker'));
+  for (let index = 0; index < 2; index++) {
+    const id = await f.send();
+    await until(async () => (await receipt(id))?.status === 'failed');
+    assert.equal((await f.status()).status.state, 'error');
+    ({ id: original } = await start());
+  }
+  const active = async () => (await readGroup(f.root) as ProjectGroup).members[1];
+  assert.equal((await active()).identity, 'original');
+  assert.equal((await active()).fallbackRun, undefined);
+  const id = await f.send();
+  await until(async () => (await receipt(id))?.status === 'delivered');
+  assert.deepEqual(f.opened.map(row => row.identity), ['original', 'original', 'original', 'backup']);
+  assert.equal((await active()).fallbackRun?.originRuntimeFault?.kind, 'rate_limited');
+  assert.deepEqual(f.sent, [f.opened.at(-1)?.id]);
+});
+
+test('member direct sends merge early terminal events with local daemon and upstream 429 RPC errors', async t => {
+  const f = await fixture(t, 'auto');
+  f.quota('original', 'ok');
+  const { id: sessionId } = await f.rpc<{ id: string }>('members.start', f.input());
+  const runtime = t.mock.method(MemberFallback.prototype, 'runtimeTurn');
+  const call = f.host.callCapability;
+  const faults = [unavailable('Background service closed', { code: 'DAEMON_STOPPED' }),
+    unavailable('Background service closed', { code: 'DAEMON_STOPPED' }),
+    unavailable('CreateConversation rejected', { status: 429, code: 'NOT_SENT' })];
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'harness.send' && params?.sessionId === sessionId) {
+      f.emit(sessionId, { type: 'turn-failed', messageId: params.messageId, error: 'Request failed' });
+      throw faults.shift();
+    }
+    return call(...args);
+  });
+  const input = { ...f.input(), text: 'Direct message' };
+  const awaitRuntime = async (count: number) => {
+    await until(() => runtime.mock.callCount() >= count);
+    await runtime.mock.calls[count - 1].result;
+  };
+  const active = async () => (await readGroup(f.root) as ProjectGroup).members[1];
+  for (let count = 1; count <= 2; count++) {
+    await assert.rejects(f.rpc('members.directSend', input), { code: 'UNAVAILABLE', details: { code: 'DAEMON_STOPPED' } });
+    await awaitRuntime(count);
+  }
+  assert.equal((await active()).identity, 'original');
+  assert.equal((await active()).fallbackRun, undefined);
+  await assert.rejects(f.rpc('members.directSend', input), { code: 'UNAVAILABLE', details: { code: 'NOT_SENT', status: 429 } });
+  await awaitRuntime(3);
+  assert.equal(runtime.mock.callCount(), 3);
+  assert.deepEqual(f.opened.map(row => row.identity), ['original', 'backup']);
+  assert.equal((await active()).fallbackRun?.originRuntimeFault?.kind, 'rate_limited');
+  assert.deepEqual(f.sent, []);
 });
 
 test('a lead with an unconfigured primary starts on the ready backup for a queued message in prompt mode', async t => {

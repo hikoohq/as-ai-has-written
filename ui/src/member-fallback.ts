@@ -2,7 +2,7 @@ import { isValidHikooId, type ExecutionPermissionMode } from "@hikoo-core/ai-law
 import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
-import { memberDisplayName, type IdentityOption, type StandardIdentityItem } from "./types.js";
+import { memberDisplayName, type IdentityOption, type SecretaryMessage, type StandardIdentityItem } from "./types.js";
 
 /** Max fallback seats rendered inline on a member card before collapsing into "+N". */
 export const MEMBER_CARD_INLINE_FALLBACK_LIMIT = 2;
@@ -520,10 +520,21 @@ export interface FallbackAvatarMeta {
   tooltip?: string;
 }
 
-type AvatarIdentityCandidate = Pick<IdentityOption | StandardIdentityItem, "name" | "avatar" | "default"> & {
+export type AvatarIdentityCandidate = Pick<IdentityOption | StandardIdentityItem, "name" | "avatar" | "default"> & {
   id?: string;
   ref?: { identity?: string; harness?: string };
 };
+
+export interface SnapshotAvatarRef {
+  identity?: string;
+  harnessId?: string;
+  avatar?: string;
+}
+
+export interface PrimarySeatAvatarHint {
+  origin?: FallbackOriginRef;
+  customAvatar?: string;
+}
 
 function findIdentityByRef(
   ref: { identity?: string; harness?: string } | null | undefined,
@@ -546,6 +557,116 @@ function findIdentityByRef(
     );
   }
   return undefined;
+}
+
+export function primarySeatAvatarHint(
+  seat: { identity?: string; harness?: string; fallbackOrigin?: FallbackOriginRef } | null | undefined,
+  customAvatar?: string,
+): PrimarySeatAvatarHint | undefined {
+  const trimmed = customAvatar?.trim();
+  if (!seat || !trimmed) return undefined;
+  const origin: FallbackOriginRef | undefined =
+    seat.fallbackOrigin ??
+    (seat.identity ? { identity: seat.identity } : seat.harness ? { harness: seat.harness } : undefined);
+  return origin ? { origin, customAvatar: trimmed } : undefined;
+}
+
+function snapshotMatchesPrimaryOrigin(
+  snapshot: { identity?: string; harnessId?: string },
+  origin: FallbackOriginRef | undefined,
+): boolean {
+  if (!origin) return false;
+  if (origin.identity) return snapshot.identity === origin.identity;
+  if (origin.harness) return !snapshot.identity && snapshot.harnessId === origin.harness;
+  return false;
+}
+
+/**
+ * Resolves the historical avatar for a message author snapshot (secretary private chat,
+ * group member messages, and group secretary messages):
+ * - Missing snapshot (legacy messages): falls back to `legacyFallbackAvatar`.
+ * - Snapshot with explicit non-empty `avatar` URI: returns it directly.
+ * - Snapshot with `identity` or `harnessId`: looks up the identity catalog; if found,
+ *   uses that identity's avatar (or the seat's inline custom avatar when the snapshot
+ *   matches the primary seat origin); if deleted/missing, returns `undefined` so
+ *   `AvatarBadge` renders the historical snapshot's initial badge rather than leaking
+ *   the current covering fallback identity's avatar.
+ * - Snapshot without avatar or identity cues: returns `undefined` (snapshot initial).
+ */
+export function resolveSnapshotAvatar(
+  snapshot: SnapshotAvatarRef | null | undefined,
+  identities: readonly AvatarIdentityCandidate[] | null | undefined,
+  legacyFallbackAvatar?: string,
+  primarySeat?: PrimarySeatAvatarHint,
+): string | undefined {
+  if (!snapshot) return legacyFallbackAvatar || undefined;
+  const explicitAvatar = snapshot.avatar?.trim();
+  if (explicitAvatar) return explicitAvatar;
+  if (snapshot.identity || snapshot.harnessId) {
+    const matched = findIdentityByRef({ identity: snapshot.identity, harness: snapshot.harnessId }, identities);
+    if (matched) {
+      const matchedAvatar = matched.avatar?.trim();
+      if (matchedAvatar) return matchedAvatar;
+      if (primarySeat?.customAvatar && snapshotMatchesPrimaryOrigin(snapshot, primarySeat.origin)) {
+        return primarySeat.customAvatar;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function resolveSecretaryMessageAuthor(
+  msg: Pick<SecretaryMessage, "role" | "kind" | "escalation" | "groupReply" | "xAuthorSnapshot">,
+  secretaryName: string,
+): string {
+  if (msg.role === "user") return "我";
+  if (msg.role === "secretary") {
+    const snapName = msg.xAuthorSnapshot?.name?.trim() || secretaryName;
+    if (msg.kind === "escalation" && msg.escalation?.groupName) {
+      return `${snapName} · ${msg.escalation.groupName}`;
+    }
+    return snapName;
+  }
+  if (msg.kind === "escalation" && msg.escalation) return `超时空闲提醒 · ${msg.escalation.groupName}`;
+  if (msg.kind === "group-reply" && msg.groupReply) return `${msg.groupReply.fromName} · ${msg.groupReply.groupName}`;
+  if (msg.kind === "action-result") return "执行回执";
+  if (msg.kind === "recovery") return "重启恢复交接";
+  if (msg.kind === "patrol") return "定时主动巡检";
+  if (msg.kind === "quota-alert") return t("written.quota.alertAuthor", "额度预警");
+  if (msg.kind === "channel-delivery-failed") return t("written.channel.deliveryFailedAuthor", "外部渠道回推失败");
+  return "系统";
+}
+
+export function resolveGroupMessageAvatar(opts: {
+  msg: {
+    from: string;
+    xSecretary?: { id?: string; identity?: string; harnessId?: string; avatar?: string };
+    xAuthorSnapshot?: SnapshotAvatarRef;
+  };
+  identities?: readonly AvatarIdentityCandidate[] | null;
+  memberAvatars?: ReadonlyMap<string, string>;
+  memberPrimarySeats?: ReadonlyMap<string, PrimarySeatAvatarHint>;
+  secretaryAvatars?: ReadonlyMap<string, string>;
+  secretaryPrimarySeats?: ReadonlyMap<string, PrimarySeatAvatarHint>;
+}): string | undefined {
+  const { msg, identities, memberAvatars, memberPrimarySeats, secretaryAvatars, secretaryPrimarySeats } = opts;
+  if (msg.from === "secretary") {
+    const sec = msg.xSecretary;
+    const legacySecAvatar = sec?.id ? secretaryAvatars?.get(sec.id) : undefined;
+    const hasSnapshotCue = Boolean(sec?.identity || sec?.harnessId || sec?.avatar);
+    return resolveSnapshotAvatar(
+      hasSnapshotCue ? sec : undefined,
+      identities,
+      legacySecAvatar,
+      sec?.id ? secretaryPrimarySeats?.get(sec.id) : undefined,
+    );
+  }
+  return resolveSnapshotAvatar(
+    msg.xAuthorSnapshot,
+    identities,
+    memberAvatars?.get(msg.from),
+    memberPrimarySeats?.get(msg.from),
+  );
 }
 
 /**

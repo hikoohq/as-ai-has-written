@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { notFound, type PluginLogger } from '@hikoo-core/ai-law-contracts';
+import { isVortexError, notFound, type PluginLogger } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, readGroup, workspacePaths, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { deliveryKey, type ChatEventLog, type IndexedEvent, type ReadChatEvent } from './chat-events.js';
@@ -245,6 +245,7 @@ export class IdleWatcher {
   private readonly inFlight = new Set<string>();
   private readonly laneScans = new Map<string, LaneScan>();
   private readonly userAlerts = new Map<string, string>();
+  private readonly lastErrors = new Map<string | undefined, { message: string }>();
   private readonly timer: NodeJS.Timeout;
   private closed = false;
 
@@ -258,9 +259,15 @@ export class IdleWatcher {
     this.closed = true;
     clearInterval(this.timer);
     this.laneScans.clear();
+    this.lastErrors.clear();
   }
 
   forget(workspaceId: string) {
+    this.lastErrors.delete(workspaceId);
+    this.clearScan(workspaceId);
+  }
+
+  private clearScan(workspaceId: string) {
     this.laneScans.delete(workspaceId);
     if (this.userAlerts.delete(workspaceId)) this.options.onUserAlert?.(workspaceId);
   }
@@ -275,7 +282,12 @@ export class IdleWatcher {
   }
 
   private log(error: unknown, workspaceId?: string) {
-    this.logger.error('Idle watch could not check the project group.', { workspaceId, message: String(error) });
+    if (this.closed) return;
+    const message = String(error);
+    const previous = this.lastErrors.get(workspaceId);
+    this.lastErrors.set(workspaceId, { message });
+    if (workspaceId && isVortexError(error) && error.details?.code === 'WORKSPACE_NOT_FOUND') this.clearScan(workspaceId);
+    if (previous?.message !== message) this.logger.error('Idle watch could not check the project group.', { workspaceId, message });
   }
 
   completedAndStopped({ workspaceId, group }: Project, progress: ProgressDocument | null, states: MemberStates) {
@@ -309,6 +321,7 @@ export class IdleWatcher {
 
   private sweep() {
     void readCatalog(this.store.home, ['workspace']).then(({ resources }) => {
+      this.lastErrors.delete(undefined);
       let sample: Promise<SessionSample | undefined> | undefined;
       const sessions = () => {
         if (sample) return sample;
@@ -318,9 +331,22 @@ export class IdleWatcher {
       for (const { id: workspaceId } of resources) {
         if (this.closed || this.inFlight.has(workspaceId)) continue;
         this.inFlight.add(workspaceId);
-        void this.check(workspaceId, sessions).catch(error => this.log(error, workspaceId)).finally(() => this.inFlight.delete(workspaceId));
+        void this.checkWorkspace(workspaceId, sessions);
       }
     }).catch(error => this.log(error));
+  }
+
+  private async checkWorkspace(workspaceId: string, sessions: () => Promise<SessionSample | undefined>) {
+    const previous = this.lastErrors.get(workspaceId);
+    try {
+      await this.check(workspaceId, sessions);
+      // Some steps log errors and continue. Only clear the fingerprint after an error-free check.
+      if (this.lastErrors.get(workspaceId) === previous) this.lastErrors.delete(workspaceId);
+    } catch (error) {
+      this.log(error, workspaceId);
+    } finally {
+      this.inFlight.delete(workspaceId);
+    }
   }
 
   private async append(snapshot: IdleSnapshot, input: EventInput, eventId?: string) {

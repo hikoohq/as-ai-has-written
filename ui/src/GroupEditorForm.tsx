@@ -48,6 +48,7 @@ import {
   normalizePathForMatch,
   pickDefaultAvailableWorkspace,
   pickDefaultEnabledSecretaryId,
+  resolveLocalizedDefaultRules,
   seedToBasicSlice,
   seedToCollabSlice,
   type GroupBasicSlice,
@@ -224,13 +225,17 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
   if (mode === "edit" && editingGroup) latestServerGroupRef.current = editingGroup;
 
   const defaultSecretaryId = useMemo(() => pickDefaultEnabledSecretaryId(secretaries), [secretaries]);
+  const effectiveDefaultRules = useMemo(
+    () => resolveLocalizedDefaultRules(locale, defaultRules),
+    [locale, defaultRules],
+  );
 
   const serverDraft = useMemo<GroupPageDraft>(() => {
     if (mode === "edit" && editingGroup) {
       return {
         basic: groupToBasicSlice(editingGroup),
         members: editingGroup.members.map((m) => makeMemberDraft(m, defaultIdentityRef, identities, { persistedId: m.id })),
-        collab: groupToCollabSlice(editingGroup, defaultRules),
+        collab: groupToCollabSlice(editingGroup, effectiveDefaultRules),
       };
     }
     if (initialSeed) {
@@ -243,9 +248,9 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
     return {
       basic: groupToBasicSlice(null, "lead", defaultSecretaryId),
       members: makeBlankLeadMembers(),
-      collab: groupToCollabSlice(null, defaultRules),
+      collab: groupToCollabSlice(null, effectiveDefaultRules),
     };
-  }, [mode, editingGroup, initialSeed, defaultSecretaryId, defaultIdentityRef, identities, defaultRules, makeBlankLeadMembers]);
+  }, [mode, editingGroup, initialSeed, defaultSecretaryId, defaultIdentityRef, identities, effectiveDefaultRules, makeBlankLeadMembers]);
 
   const pageDraft = usePageDraftState<GroupPageDraft>(serverDraft, { entityKey, isEqual: equalGroupDraft });
 
@@ -365,11 +370,11 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
     pageDraft.setDraft({
       basic: groupToBasicSlice(null, "lead", defaultSecretaryId),
       members: makeBlankLeadMembers(),
-      collab: groupToCollabSlice(null, defaultRules),
+      collab: groupToCollabSlice(null, effectiveDefaultRules),
     });
     setBasicSubmitAttempted(false);
     setCollabSubmitAttempted(false);
-  }, [availableWorkspaces, defaultRules, defaultSecretaryId, makeBlankLeadMembers, pageDraft]);
+  }, [availableWorkspaces, effectiveDefaultRules, defaultSecretaryId, makeBlankLeadMembers, pageDraft]);
 
   const applySeed = useCallback((seed: PortableGroupSeed) => {
     setWorkspaceChoice("");
@@ -444,7 +449,14 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
   }, [active, isCreate, locale, pageDraft.draft.basic.groupName, pageDraft.draft.basic.avatar, pageDraft.draft.members.length, onPreviewChange]);
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
-  const availableWorkspaceOptions = useMemo<WorkspaceOption[]>(() => availableWorkspaces.map(toWorkspaceSelectOption), [availableWorkspaces]);
+  const availableWorkspaceOptions = useMemo<WorkspaceOption[]>(
+    () =>
+      availableWorkspaces.map((ws) => ({
+        ...toWorkspaceSelectOption(ws),
+        ...(ws.rootMissing ? { disabled: true } : {}),
+      })),
+    [availableWorkspaces],
+  );
   const allWorkspaceOptions = useMemo<WorkspaceOption[]>(() => effectiveWorkspaces.map(toWorkspaceSelectOption), [effectiveWorkspaces]);
 
   const handleQuickCreateWorkspace = useCallback(async (input: WorkspaceQuickCreateInput): Promise<WorkspaceOption> => {
@@ -564,7 +576,7 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
     const savedDraft: GroupPageDraft = {
       basic: { ...submitted.basic, groupName: built.group.name, avatar: built.resolvedAvatar ?? "", leadMemberId: built.resolvedLead, secretaryId: built.resolvedSecretaryId ?? "", coSecretaryIds: built.resolvedCoSecretaryIds },
       members: savedMembers,
-      collab: groupToCollabSlice(built.group, defaultRules),
+      collab: groupToCollabSlice(built.group, effectiveDefaultRules),
     };
 
     setSaving(true);
@@ -739,7 +751,7 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
 
   if (isCreate) {
     const createGovSummary = buildBasicGovernanceSummary(pageDraft.draft.basic, { includeLifecycle: true, isSingleEnabled });
-    const createCollabSummary = buildCollabAdvancedSummary(pageDraft.draft.collab, { includePrimary: true, defaultRules, isSingleEnabled });
+    const createCollabSummary = buildCollabAdvancedSummary(pageDraft.draft.collab, { includePrimary: true, defaultRules: effectiveDefaultRules, isSingleEnabled });
     const createBody = (
       <div className="sp-form written-editor-form">
         {prefillBanner && <Notice tone="info" text={prefillBanner} />}
@@ -761,7 +773,7 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
         </AdvancedSection>
         <div data-field-id="grp-collab-card">
           <AdvancedSection id="grp-create-collab-adv" title={t("written.adv.groupCreateCollab", "协作工具、巡检与本组规矩")} summaryItems={createCollabSummary} open={createCollabOpen} onOpenChange={setCreateCollabOpen} hasError={hasCollabError}>
-            <GroupCollabPrimaryFields collab={pageDraft.draft.collab} toolsCatalog={toolsCatalog} catalogLoading={catalogLoading} defaultRules={defaultRules} onPatchCollab={patchCollab} />
+            <GroupCollabPrimaryFields collab={pageDraft.draft.collab} toolsCatalog={toolsCatalog} catalogLoading={catalogLoading} defaultRules={effectiveDefaultRules} onPatchCollab={patchCollab} />
             <GroupCollabAdvancedFields collab={pageDraft.draft.collab} isSingleEnabled={isSingleEnabled} idleWatchMembers={idleWatchMembers} patrolTargetOptions={patrolTargetOptions} patrolTargetNotice={patrolTargetNotice} fieldErrors={collabFieldErrors} onPatchCollab={patchCollab} />
           </AdvancedSection>
         </div>
@@ -804,7 +816,7 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
           <GroupCollabPolicySection
             collab={pageDraft.draft.collab} collabDirty={collabDirty} collabAdvDirty={collabAdvDirty}
             isSingleEnabled={isSingleEnabled} toolsCatalog={toolsCatalog} catalogLoading={catalogLoading}
-            defaultRules={defaultRules} idleWatchMembers={idleWatchMembers} patrolTargetOptions={patrolTargetOptions}
+            defaultRules={effectiveDefaultRules} idleWatchMembers={idleWatchMembers} patrolTargetOptions={patrolTargetOptions}
             patrolTargetNotice={patrolTargetNotice} fieldErrors={collabFieldErrors}
             skillGuardBanner={<SkillGuardBanner guard={skillGuard} scope="collab" onQuickRemove={handleQuickRemoveSharedSkills} />} onPatchCollab={patchCollab}
           />

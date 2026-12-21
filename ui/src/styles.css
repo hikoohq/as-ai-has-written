@@ -7077,16 +7077,17 @@ b .written-mention-inline {
 
 .written-role-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   padding: 12px 14px 10px;
   min-width: 0;
 }
 
 .written-role-head-hit {
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: 1 1 220px;
+  min-width: min(220px, 100%);
   display: flex;
   align-items: flex-start;
   gap: 10px;
@@ -7114,8 +7115,10 @@ b .written-mention-inline {
 }
 
 .written-role-head-ops {
-  flex: none;
+  flex: 0 0 auto;
+  margin-left: auto;
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }

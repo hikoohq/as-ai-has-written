@@ -55,6 +55,7 @@ test('runtime failures bypass quota waiting, redact diagnostics, and count each 
   assert.equal(classifyRuntimeTurnError('HTTP 401 invalid API key')?.kind, 'auth_failed');
   assert.equal(classifyRuntimeTurnError('HTTP status 403')?.kind, 'auth_failed');
   assert.equal(classifyRuntimeTurnError('API Error: 429 Too Many Requests')?.kind, 'rate_limited');
+  assert.equal(classifyRuntimeTurnError('quota_exhausted')?.kind, 'rate_limited');
   assert.equal(classifyRuntimeTurnError('Turn interrupted.'), undefined);
   const runtimeFault = { ...model, at: after(0), identityFingerprint: 'original-model' };
   const decision = decideFallback({ ...policyInput, currentQuota: { ...exhausted, resetsAt: after(1) }, runtimeFault });

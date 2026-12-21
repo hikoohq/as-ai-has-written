@@ -1,6 +1,6 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
-import { groupToBasicSlice, groupToCollabSlice, type GroupCollabSlice } from "./group-editor-draft.js";
+import { groupToBasicSlice, groupToCollabSlice, pickDefaultAvailableWorkspace, resolveLocalizedDefaultRules, type GroupCollabSlice } from "./group-editor-draft.js";
 import {
   buildBasicGovernanceSummary,
   buildCollabAdvancedSummary,
@@ -9,6 +9,25 @@ import {
 } from "./group-editor-model.js";
 import { computeCollabFieldErrors, parseGroupCollabSlice, parseGroupMembersSlice } from "./group-editor-validators.js";
 import { makeMemberDraft } from "./group-member-validation.js";
+import { DEFAULT_GROUP_RULES_BY_LOCALE } from "./i18n.js";
+import type { Group } from "./types.js";
+
+test("new groups skip missing and archived workspaces", () => {
+  const missing = { id: "missing", name: "Missing", rootPath: "/Users/alex/Projects/moved", rootMissing: true };
+  const archived = { id: "archived", name: "Archived", rootPath: "/Users/alex/Projects/old", archived: true };
+  const healthy = { id: "healthy", name: "Healthy", rootPath: "/Users/alex/Projects/current" };
+  assert.deepEqual([pickDefaultAvailableWorkspace([missing, archived, healthy]), pickDefaultAvailableWorkspace([missing, archived])],
+    ["healthy", ""]);
+});
+
+test("group rule defaults follow the locale and preserve saved rules", () => {
+  const defaults = resolveLocalizedDefaultRules("en-US", "服务器默认规则");
+  assert.deepEqual([defaults, defaults.split("\n").length], [DEFAULT_GROUP_RULES_BY_LOCALE.en, 4]);
+  assert.deepEqual([resolveLocalizedDefaultRules("zh-CN", "  服务器默认规则  "), resolveLocalizedDefaultRules("zh-CN", " ")],
+    ["服务器默认规则", DEFAULT_GROUP_RULES_BY_LOCALE["zh-CN"]]);
+  const saved: Group = { specVersion: "1", name: "Existing Group", leadMemberId: "lead", members: [], rules: "Review changes" };
+  assert.equal(groupToCollabSlice(saved, defaults).rules, saved.rules);
+});
 
 test("group save preserves member data and removes cleared governance fields from an existing group", () => {
   const member = makeMemberDraft({

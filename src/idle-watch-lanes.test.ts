@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { readFile } from 'node:fs/promises';
+import { readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT } from '@hikoo-core/ai-law-contracts';
@@ -8,11 +8,36 @@ import { Chat } from './chat.js';
 import type { IdleWatcher } from './idle-watch.js';
 import { IDLE_REMINDER_CANCELLED, idleWatchNotice, isValidRoot, pair } from './rules.js';
 import { appendTeamSummary } from './secretary-h5.js';
-import { group, groupFixture, stamp, until } from '../testing/groups.js';
+import { group, groupFixture, logger, stamp, until } from '../testing/groups.js';
 
 const lane = (id: string) => ({ id, name: id + ' lane', memberIds: [id] });
 const scanLanes = (watch: IdleWatcher, { workspaceId, members }: Awaited<ReturnType<typeof groupFixture>>) =>
   watch['check'](workspaceId, async () => ({ sessions: await members.listSessions(), versions: members.captureVersions() }));
+
+test('a missing workspace clears scan state and logs again only after recovery', async t => {
+  const f = await groupFixture(t, { ...group, idleWatch: { mode: 'lanes', lanes: [lane('lead')] } });
+  const { workspaceId, root } = f;
+  f.states.set('lead', 'idle');
+  const cleared: string[] = [];
+  const watch = f.watch({ onUserAlert: id => cleared.push(id) });
+  await scanLanes(watch, f);
+  await scanLanes(watch, f);
+  await until(() => watch['laneScans'].has(workspaceId) && !watch['inFlight'].has(workspaceId));
+  watch['userAlerts'].set(workspaceId, 'pending-alert');
+  const error = t.mock.method(logger, 'error');
+  const scan = () => watch['checkWorkspace'](workspaceId, async () => undefined);
+  const missing = root + '-missing';
+  await rename(root, missing);
+  for (let attempt = 0; attempt < 3; attempt++) await scan();
+  assert.deepEqual([error.mock.callCount(), watch['laneScans'].has(workspaceId), cleared], [1, false, [workspaceId]]);
+
+  await rename(missing, root);
+  await scan();
+  await rename(root, missing);
+  await scan();
+  assert.equal(error.mock.callCount(), 2);
+});
+
 test('lanes isolate activity, skip stopped members, batch L1 and cover the whole-team L2', async t => {
   const f = await groupFixture(t, { ...group, members: [...group.members, { ...group.members[0], id: 'off' }],
     idleWatch: { mode: 'lanes', leadMinutes: 1, escalateMinutes: 2, lanes: ['lead', 'worker', 'reader', 'off'].map(lane) } });

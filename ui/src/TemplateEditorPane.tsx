@@ -28,6 +28,7 @@ import {
   type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AvatarPickerField } from "./AvatarPickerField.js";
+import { resolveLocalizedDefaultRules } from "./group-editor-draft.js";
 import { t } from "./i18n.js";
 import { inspectTemplatePendingSetup, isIdentityItemPendingSetup } from "./pending-setup.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
@@ -172,9 +173,13 @@ export function TemplateEditorPane({
         : (template?.members ?? []).map((m) => makeMemberDraft(m, defaultIdentityRef, identities)),
     [isNew, template, defaultIdentityRef, identities],
   );
+  const effectiveDefaultRules = useMemo(
+    () => resolveLocalizedDefaultRules(locale, defaultRules),
+    [locale, defaultRules],
+  );
   const serverCollab = useMemo(
-    () => (isNew ? templateToCollab(null, defaultRules) : templateToCollab(template, defaultRules)),
-    [isNew, template, defaultRules],
+    () => (isNew ? templateToCollab(null, effectiveDefaultRules) : templateToCollab(template, effectiveDefaultRules)),
+    [isNew, template, effectiveDefaultRules],
   );
   const serverDraft = useMemo<TemplatePageDraft>(
     () => ({
@@ -685,13 +690,13 @@ export function TemplateEditorPane({
               />
             </label>
             <div className="written-rules-actions">
-              {defaultRules && (
+              {effectiveDefaultRules && (
                 <Button
                   size="small"
                   variant="quiet"
                   onClick={() => {
                     clearSaveError();
-                    pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: defaultRules } }));
+                    pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: effectiveDefaultRules } }));
                   }}
                 >
                   {t("written.action.resetDefault", "恢复默认")}

@@ -88,7 +88,7 @@ export function classifyRuntimeTurnError(errorText = '', httpStatus?: number): {
   if (httpStatus === 401 || httpStatus === 403 ||
       /\b(?:401|403)\b|\b(?:unauthorized|forbidden|authentication[_ -](?:failed|error)|invalid[_ -]api[_ -]key|incorrect api key)\b/i.test(errorText))
     return { kind: 'auth_failed', summary };
-  if (httpStatus === 429 || /\b429\b|\brate[_ -]limit(?:ed| exceeded|_error)?\b|\btoo many requests\b/i.test(errorText))
+  if (httpStatus === 429 || /\b429\b|\brate[_ -]limit(?:ed| exceeded|_error)?\b|\btoo many requests\b|\bquota[_ -](?:exhausted|reached|exceeded)\b/i.test(errorText))
     return { kind: 'rate_limited', summary };
 }
 

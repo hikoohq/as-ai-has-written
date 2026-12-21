@@ -24,6 +24,7 @@ import { AvatarPickerField } from "./AvatarPickerField.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { t } from "./i18n.js";
+import { formatIdentityDisplayName } from "./identity-jump.js";
 import { IdentityEffectiveSummary } from "./IdentityEffectiveSummary.js";
 import {
   DEFAULT_FALLBACK_MAX_WAIT_HOURS,
@@ -320,6 +321,10 @@ export function SecretaryCreatePane({
     () => (identityKey ? identities.find((item) => item.id === identityKey) ?? null : null),
     [identities, identityKey],
   );
+  const matchedIdentityDisplayName = useMemo(() => {
+    void locale;
+    return formatIdentityDisplayName(matchedIdentity?.name);
+  }, [matchedIdentity?.name, locale]);
   const matchedTargetId = matchedIdentity?.targetId;
   const matchedAdapterCap = matchedTargetId ? adapterCapabilities?.[matchedTargetId] : undefined;
   const permCapability = matchedAdapterCap ? { permissionModes: matchedAdapterCap.permissionModes } : undefined;
@@ -351,18 +356,18 @@ export function SecretaryCreatePane({
   const previewName = name.includes("{identity}")
     ? secretaryDisplayName(
         { name, identity: decodedDraftIdentity.identity ?? undefined, harness: decodedDraftIdentity.harness ?? undefined },
-        matchedIdentity?.name ?? identities,
+        matchedIdentityDisplayName || identities,
         fallbackPreviewName,
       )
-    : name.trim() || matchedIdentity?.name?.trim() || fallbackPreviewName;
+    : name.trim() || matchedIdentityDisplayName || fallbackPreviewName;
 
   useEffect(() => {
     onPreviewChange({
       name: previewName,
       avatar: avatar.trim() || matchedIdentity?.avatar || "",
-      identityName: matchedIdentity?.name || t("written.sec.previewNoIdentity", "未选身份"),
+      identityName: matchedIdentityDisplayName || t("written.sec.previewNoIdentity", "未选身份"),
     });
-  }, [previewName, avatar, matchedIdentity, onPreviewChange, locale]);
+  }, [previewName, avatar, matchedIdentity, matchedIdentityDisplayName, onPreviewChange, locale]);
 
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
@@ -474,7 +479,7 @@ export function SecretaryCreatePane({
         message: effectiveIdentityError,
       });
     }
-    if (!(name.trim() || matchedIdentity?.name.trim())) {
+    if (!(name.trim() || matchedIdentityDisplayName)) {
       issues.push({
         fieldId: "sec-create-name",
         label: t("written.sec.field.name", "秘书名称"),
@@ -555,7 +560,7 @@ export function SecretaryCreatePane({
       const issue = validationIssues[0];
       return fail(issue.message, issue.fieldId, issue.tabId === "advanced");
     }
-    const trimmedName = name.trim() || matchedIdentity?.name.trim() || "";
+    const trimmedName = name.trim() || matchedIdentityDisplayName || "";
     const decoded = decodeSecretaryIdentityKey(identityKey);
     const parsedFallback = parseGroupFallbackInput(fallbackMaxWaitHours, fallbackMode);
     if (!parsedFallback.ok) return;
@@ -693,7 +698,9 @@ export function SecretaryCreatePane({
         title={t("written.sec.createTitle", "新建秘书")}
         subtitle={
           matchedIdentity
-            ? t("written.sec.createSubtitleBound", "绑定身份：{name}", { name: matchedIdentity.name })
+            ? t("written.sec.createSubtitleBound", "绑定身份：{name}", {
+                name: matchedIdentityDisplayName || matchedIdentity.name,
+              })
             : t("written.sec.createSubtitleEmpty", "填写基础信息并创建")
         }
         actions={
@@ -780,7 +787,7 @@ export function SecretaryCreatePane({
                 htmlFor="sec-create-name"
                 reserveMessageSlot={1}
                 error={
-                  (submitAttempted || nameTouched || dirty) && !(name.trim() || matchedIdentity?.name.trim())
+                  (submitAttempted || nameTouched || dirty) && !(name.trim() || matchedIdentityDisplayName)
                     ? t("written.sec.err.nameRequired", "请先选择身份或填写秘书名称。")
                     : undefined
                 }
@@ -790,9 +797,9 @@ export function SecretaryCreatePane({
                     ref={nameInputRef}
                     id="sec-create-name"
                     className="sp-input"
-                    aria-invalid={(submitAttempted || nameTouched || dirty) && !(name.trim() || matchedIdentity?.name.trim()) ? "true" : undefined}
+                    aria-invalid={(submitAttempted || nameTouched || dirty) && !(name.trim() || matchedIdentityDisplayName) ? "true" : undefined}
                     value={name}
-                    placeholder={matchedIdentity?.name || t("written.sec.field.namePh", "例如：主研发秘书")}
+                    placeholder={matchedIdentityDisplayName || t("written.sec.field.namePh", "例如：主研发秘书")}
                     onBlur={() => setNameTouched(true)}
                     onChange={(e) => patchDraft({ name: e.target.value })}
                   />
@@ -812,14 +819,14 @@ export function SecretaryCreatePane({
                     <span>{t("written.groups.field.avatarToggle", "头像")}</span>
                   </button>
                 </div>
-                {matchedIdentity?.name && name.trim() && name.trim() !== matchedIdentity.name && (
+                {matchedIdentityDisplayName && name.trim() && name.trim() !== matchedIdentityDisplayName && (
                   <div className="written-inherit-status">
                     <button
                       type="button"
                       className="written-inherit-reset"
                       onClick={() => patchDraft({ name: "" })}
                     >
-                      {t("written.sec.field.nameReset", "恢复默认（{name}）", { name: matchedIdentity.name })}
+                      {t("written.sec.field.nameReset", "恢复默认（{name}）", { name: matchedIdentityDisplayName })}
                     </button>
                   </div>
                 )}

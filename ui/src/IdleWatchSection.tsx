@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Field, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, Field, HelpTip, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { Icon, type IdleWatchLane, type IdleWatchMode } from "./types.js";
 
@@ -166,18 +166,65 @@ export function IdleWatchSection({
   };
 
   const lanesOpen = enabled && mode === "lanes";
+  const rawLaneRepeat = laneRepeatMinutes.trim();
+  const parsedLaneRepeat = Number.parseInt(rawLaneRepeat, 10);
+  const laneRepeatInvalid =
+    rawLaneRepeat !== "" &&
+    (!/^\d+$/.test(rawLaneRepeat) || !Number.isSafeInteger(parsedLaneRepeat) || parsedLaneRepeat < 0 || parsedLaneRepeat > 1440);
+  const showLaneRepeatRecovery = !lanesOpen && (laneRepeatInvalid || Boolean(laneRepeatError));
   const showSearch = members.length > 8;
 
   return (
     <div className="iw-root">
-      <label className="iw-toggle">
-        <input
-          type="checkbox"
-          checked={enabled}
-          onChange={(e) => onEnabledChange(e.target.checked)}
+      <div className="written-toggle-row">
+        <label className="iw-toggle">
+          <input
+            type="checkbox"
+            checked={enabled}
+            onChange={(e) => onEnabledChange(e.target.checked)}
+          />
+          <span>{t("written.groups.field.idleToggleShort", "空闲超时自动提醒")}</span>
+        </label>
+        <HelpTip
+          fieldLabel={t("written.groups.field.idleToggleShort", "空闲超时自动提醒")}
+          content={t(
+            "written.tip.group.idleWatch",
+            "全队模式待全员无进展触发；角色组模式按线独立计时，超时先提醒负责人再转交秘书或您。",
+          )}
         />
-        <span>开启空闲超时逐级提醒（先提醒负责人，全队超时后转交负责秘书或您）</span>
-      </label>
+      </div>
+
+      {showLaneRepeatRecovery && (
+        <Field
+          label={t("written.groups.field.laneRepeatRecovery", "已保留的复提醒 (分)")}
+          helpTip={
+            <HelpTip
+              fieldLabel={t("written.groups.field.laneRepeatRecovery", "已保留的复提醒 (分)")}
+              content={t(
+                "written.tip.group.laneRepeat",
+                "角色组首报后仍无进展时的复提醒间隔；留空复用首报间隔，填 0 关闭。",
+              )}
+            />
+          }
+          htmlFor="grp-lane-repeat-min"
+          reserveMessageSlot
+          error={laneRepeatError}
+        >
+          <input
+            id="grp-lane-repeat-min"
+            type="number"
+            min={0}
+            max={1440}
+            aria-invalid={laneRepeatError ? "true" : undefined}
+            className="sp-input iw-num-input"
+            placeholder={t("written.groups.field.laneRepeatPh", "留空默认同首报（{min}），0 关闭", {
+              min: leadMinutes.trim() || "2",
+            })}
+            value={laneRepeatMinutes}
+            onChange={(e) => onLaneRepeatMinutesChange(e.target.value)}
+          />
+        </Field>
+      )}
 
       <div className="iw-reveal" data-open={enabled ? "true" : "false"} aria-hidden={!enabled}>
         <div className="iw-reveal-inner">
@@ -214,12 +261,6 @@ export function IdleWatchSection({
                 </button>
               </div>
             </div>
-
-            <p className="iw-mode-hint">
-              {mode === "lanes"
-                ? "各角色组独立计时提醒负责人，组内全员停机自动免报清零；全队共同超时仍兜底转交秘书或您。"
-                : "全队所有已启用成员均无进展满阈值后提醒负责人，持续超时转交秘书或您。"}
-            </p>
 
             <div className="iw-thresholds">
               <Field
@@ -265,32 +306,39 @@ export function IdleWatchSection({
             <div className="iw-reveal" data-open={lanesOpen ? "true" : "false"} aria-hidden={!lanesOpen}>
               <div className="iw-reveal-inner">
                 <div className="iw-lanes-block">
-                  <Field
-                    label={t("written.groups.field.laneRepeat", "角色组复提醒间隔（分钟）")}
-                    htmlFor="grp-lane-repeat-min"
-                    reserveMessageSlot
-                    error={laneRepeatError}
-                    hint={t(
-                      "written.groups.field.laneRepeatHint",
-                      "某角色组首报后仍无进展时的周期复告间隔；留空默认复用首报间隔，填 0 关闭复提醒。",
-                    )}
-                  >
-                    <input
-                      id="grp-lane-repeat-min"
-                      type="number"
-                      min={0}
-                      max={1440}
-                      disabled={!lanesOpen}
-                      tabIndex={lanesOpen ? 0 : -1}
-                      aria-invalid={laneRepeatError ? "true" : undefined}
-                      className="sp-input iw-num-input"
-                      placeholder={t("written.groups.field.laneRepeatPh", "留空默认同首报（{min}），0 关闭", {
-                        min: leadMinutes.trim() || "2",
-                      })}
-                      value={laneRepeatMinutes}
-                      onChange={(e) => onLaneRepeatMinutesChange(e.target.value)}
-                    />
-                  </Field>
+                  {!showLaneRepeatRecovery && (
+                    <Field
+                      label={t("written.groups.field.laneRepeatShort", "复提醒间隔 (分)")}
+                      helpTip={
+                        <HelpTip
+                          fieldLabel={t("written.groups.field.laneRepeatShort", "复提醒间隔 (分)")}
+                          content={t(
+                            "written.tip.group.laneRepeat",
+                            "角色组首报后仍无进展时的复提醒间隔；留空复用首报间隔，填 0 关闭。",
+                          )}
+                        />
+                      }
+                      htmlFor="grp-lane-repeat-min"
+                      reserveMessageSlot
+                      error={laneRepeatError}
+                    >
+                      <input
+                        id="grp-lane-repeat-min"
+                        type="number"
+                        min={0}
+                        max={1440}
+                        disabled={!lanesOpen}
+                        tabIndex={lanesOpen ? 0 : -1}
+                        aria-invalid={laneRepeatError ? "true" : undefined}
+                        className="sp-input iw-num-input"
+                        placeholder={t("written.groups.field.laneRepeatPh", "留空默认同首报（{min}），0 关闭", {
+                          min: leadMinutes.trim() || "2",
+                        })}
+                        value={laneRepeatMinutes}
+                        onChange={(e) => onLaneRepeatMinutesChange(e.target.value)}
+                      />
+                    </Field>
+                  )}
                   <div className="iw-lanes-head">
                     <div className="iw-lanes-title-wrap">
                       <span className="iw-lanes-title">角色组清单</span>
@@ -309,7 +357,7 @@ export function IdleWatchSection({
 
                   {lanes.length === 0 ? (
                     <div className="iw-empty">
-                      尚未配置角色组，当前自动回退「全队共同空闲」监控。可点右上角「新增角色组」手动微调，或由负责人在群内自动维护。
+                      暂无角色组，当前回退全队监控；可点右上角新增。
                     </div>
                   ) : (
                     <div className="iw-lane-list">

@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   ConfirmDialog,
   Field,
+  HelpTip,
   Notice,
   PaperSegmented,
   PaperSelect,
@@ -173,13 +174,16 @@ export function SecretaryApprovalModeField({
     onChange(next);
   };
 
-  const fieldHint = hasPendingChange
-    ? t("written.sec.approvalMode.pendingHint", "当前实际生效：{effective}（保存后切换为「{next}」）。{hint}", {
+  const approvalTip = t(
+    "written.tip.sec.approvalMode",
+    "每步需审批：所有写操作均需确认；常规自动：群消息与进展自动放行；全自动（高权限）：已授权域内免确认执行（凭据与审批自批永久禁止）。",
+  );
+  const pendingHint = hasPendingChange
+    ? t("written.sec.approvalMode.pendingShort", "当前生效：{effective}，保存后切为「{next}」。", {
         effective: effectiveLabel,
         next: currentLabel,
-        hint: currentHint,
       })
-    : currentHint;
+    : undefined;
 
   const warnTitle =
     effective === "auto-all" && value !== "auto-all"
@@ -211,7 +215,11 @@ export function SecretaryApprovalModeField({
       data-approval-mode={value}
       data-effective-approval-mode={effective}
     >
-      <Field label={t("written.sec.approvalMode.label", "审批模式")} hint={fieldHint}>
+      <Field
+        label={t("written.sec.approvalMode.label", "审批模式")}
+        helpTip={<HelpTip fieldLabel={t("written.sec.approvalMode.label", "审批模式")} content={approvalTip} />}
+        hint={pendingHint}
+      >
         <PaperSegmented<SecretaryApprovalMode>
           role="radiogroup"
           fullWidth
@@ -266,7 +274,7 @@ export function SecretaryDispatchOnlyField({
 }) {
   useUiLocale();
   const title = t("written.sec.dispatchOnly.title", "统筹派发模式");
-  const sub = showSessionResetHint
+  const tip = showSessionResetHint
     ? t(
         "written.sec.dispatchOnly.subEdit",
         "开启后专注需求澄清、派发项目组与验收，不亲自改业务代码；关闭后允许按需直接动手。修改保存后将重建当前会话。",
@@ -275,38 +283,38 @@ export function SecretaryDispatchOnlyField({
         "written.sec.dispatchOnly.sub",
         "开启后专注需求澄清、派发项目组与验收，不亲自改业务代码；关闭后允许按需直接动手。",
       );
-  const subId = `${id}-sub`;
 
   return (
-    <label
+    <div
       className={`written-lead-control-tile${checked ? " is-on" : ""}${disabled ? " is-disabled" : ""}`}
       data-secretary-dispatch-only={checked ? "true" : "false"}
     >
-      <span className="wsc-perm-switch">
-        <input
-          id={id}
-          type="checkbox"
-          role="switch"
-          className="wsc-perm-switch-input"
-          checked={checked}
-          disabled={disabled}
-          aria-label={title}
-          aria-describedby={subId}
-          onChange={(e) => {
-            if (disabled) return;
-            sound.play("knock");
-            onChange(e.target.checked);
-          }}
-        />
-        <span className="wsc-perm-switch-track" aria-hidden="true">
-          <span className="wsc-perm-switch-thumb" />
+      <label className="written-lead-control-label" htmlFor={id}>
+        <span className="wsc-perm-switch">
+          <input
+            id={id}
+            type="checkbox"
+            role="switch"
+            className="wsc-perm-switch-input"
+            checked={checked}
+            disabled={disabled}
+            aria-label={title}
+            onChange={(e) => {
+              if (disabled) return;
+              sound.play("knock");
+              onChange(e.target.checked);
+            }}
+          />
+          <span className="wsc-perm-switch-track" aria-hidden="true">
+            <span className="wsc-perm-switch-thumb" />
+          </span>
         </span>
-      </span>
-      <span className="written-lead-control-copy">
-        <span className="written-lead-control-title">{title}</span>
-        <span id={subId} className="written-lead-control-sub">{sub}</span>
-      </span>
-    </label>
+        <span className="written-lead-control-copy">
+          <span className="written-lead-control-title">{title}</span>
+        </span>
+      </label>
+      <HelpTip fieldLabel={title} content={tip} />
+    </div>
   );
 }
 
@@ -359,15 +367,16 @@ export function SecretaryPatrolIntervalField({
             "当前为「每步需审批」，巡检发现卡点或新进展后仅起草建议与审批卡片，等待您确认。",
           );
   const label = t("written.sec.patrol.label", "自主巡检间隔");
+  const patrolTip = t(
+    "written.sec.patrol.hint",
+    "到点先做零 Token 本地扫描名下活跃项目组（无变化、无滞留、无异常不触发会话）；{modeHint}",
+    { modeHint },
+  );
 
   return (
     <Field
       label={label}
-      hint={t(
-        "written.sec.patrol.hint",
-        "到点先做零 Token 本地扫描名下活跃项目组（无变化、无滞留、无异常不触发会话）；{modeHint}",
-        { modeHint },
-      )}
+      helpTip={<HelpTip fieldLabel={label} content={patrolTip} />}
     >
       <PaperSelect
         size="small"

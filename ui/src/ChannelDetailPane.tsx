@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ActionMenu,
+  AdvancedSection,
   AvatarBadge,
   Button,
   ConfigSectionCard,
@@ -10,6 +11,7 @@ import {
   deepEqualSlice,
   DetailBar,
   Field,
+  HelpTip,
   Notice,
   PageSaveBar,
   Select,
@@ -20,6 +22,7 @@ import {
   useUiBridge,
   useUiLocale,
   type ActionMenuItem,
+  type AdvancedSummaryItem,
   type ConfigSubTabItem,
   type PageSaveBarDirtySection,
   type PageSaveValidationIssue,
@@ -942,9 +945,8 @@ export function ChannelDetailPane({
 
           <ConfigSubTabPanel id="connection" activeValue={effectiveSubTab} idPrefix="wch" keepMounted>
             <ConfigSectionCard
-              title={t("written.channels.secOwner.title", "账号归属、出口与专属秘书")}
-              dirty={connectionDirty}
-              subtitle={t("written.channels.secOwner.sub", "每个账号仅绑定 1 位秘书（1 位秘书可挂载多个账号）；修改启停状态、归属秘书、名称或出口节点后随底部保存统一生效。")}
+              title={t("written.channels.secOwner.titleShort", "账号归属与专属秘书")}
+              dirty={labelDirty || secretaryDirty || enabledDirty}
             >
               <label className="written-checkbox-field">
                 <input
@@ -959,8 +961,13 @@ export function ChannelDetailPane({
               </label>
               <div className="sp-form-row">
                 <Field
-                  label={t("written.channels.field.secretary", "归属秘书（独占防串线）")}
-                  hint={t("written.channels.field.secretaryHint", "同一位秘书可同时挂载多个渠道账号（含同平台多个账号）。")}
+                  label={t("written.channels.field.secretaryShort", "归属秘书")}
+                  helpTip={
+                    <HelpTip
+                      fieldLabel={t("written.channels.field.secretaryShort", "归属秘书")}
+                      content={t("written.channels.field.secretaryHint", "同一位秘书可同时挂载多个渠道账号（含同平台多个账号）。")}
+                    />
+                  }
                 >
                   <Select
                     options={secretaryOptions}
@@ -972,11 +979,16 @@ export function ChannelDetailPane({
                   />
                 </Field>
                 <Field
-                  label={t("written.channels.field.label", "账号显示名称（选填）")}
-                  hint={t("written.channels.field.labelHint", "实例 ID：{id}（所属渠道 {platform}）", {
-                    id: accountId,
-                    platform: platformName,
-                  })}
+                  label={t("written.channels.field.labelShort", "账号名称")}
+                  helpTip={
+                    <HelpTip
+                      fieldLabel={t("written.channels.field.labelShort", "账号名称")}
+                      content={t("written.channels.field.labelHint", "实例 ID：{id}（所属渠道 {platform}）", {
+                        id: accountId,
+                        platform: platformName,
+                      })}
+                    />
+                  }
                 >
                   <input
                     className="sp-input"
@@ -989,7 +1001,39 @@ export function ChannelDetailPane({
                   />
                 </Field>
               </div>
-              <Field label={t("written.channels.field.egress", "出口节点（网络代理）")} hint={egressHint} className="written-half-field">
+            </ConfigSectionCard>
+
+            <AdvancedSection
+              id={`wch-egress-${accountKey}`}
+              title={t("written.channels.field.egress", "出口节点（网络代理）")}
+              dirty={egressDirty}
+              summaryItems={
+                pageDraft.draft.egressNodeId
+                  ? [
+                      {
+                        key: "egress",
+                        label:
+                          pageDraft.draft.egressNodeId === PROXY_NODE_DIRECT
+                            ? t("written.adv.sum.egressDirect", "直连")
+                            : pageDraft.draft.egressNodeId === PROXY_NODE_SYSTEM
+                              ? t("written.adv.sum.egressSystem", "系统代理")
+                              : networkRouting?.nodes.find((n) => n.id === pageDraft.draft.egressNodeId)?.name ??
+                                t("written.adv.sum.egressCustom", "指定节点"),
+                      },
+                    ]
+                  : []
+              }
+            >
+              <Field
+                label={t("written.channels.field.egress", "出口节点（网络代理）")}
+                helpTip={
+                  <HelpTip
+                    fieldLabel={t("written.channels.field.egress", "出口节点（网络代理）")}
+                    content={egressHint}
+                  />
+                }
+                className="written-half-field"
+              >
                 <Select
                   options={egressNodeOptions}
                   value={pageDraft.draft.egressNodeId}
@@ -999,12 +1043,11 @@ export function ChannelDetailPane({
                   }}
                 />
               </Field>
-            </ConfigSectionCard>
+            </AdvancedSection>
 
             {hasAuthFlowSection && (
               <ConfigSectionCard
                 title={t("written.channels.secAuth.title", "扫码与设备关联")}
-                subtitle={t("written.channels.secAuth.sub", "按需刷新二维码或配对码完成设备关联，所有登录操作即时同步。")}
               >
                 <div className="written-channel-auth-box">
                   {account.authFlow?.qr && <QrMatrixSvg qr={account.authFlow.qr} />}
@@ -1103,7 +1146,12 @@ export function ChannelDetailPane({
                 title={`${t("written.channels.secVault.title", "加密凭据")} · ${accountId}`}
                 count={secretFields.length}
                 dirty={secretsDirty}
-                subtitle={t("written.channels.secVault.sub", "明文凭据仅加密写入本机安全存储（各账号独立隔离），新增、覆盖或标记清除均随页面底部「保存」一次落盘。")}
+                actions={
+                  <HelpTip
+                    fieldLabel={t("written.channels.secVault.title", "加密凭据")}
+                    content={t("written.channels.secVault.sub", "明文凭据仅加密写入本机安全存储（各账号独立隔离），新增、覆盖或标记清除均随页面底部「保存」一次落盘。")}
+                  />
+                }
               >
                 <div className="written-secret-list">
                   {secretFields.map((field) => {
@@ -1198,17 +1246,14 @@ export function ChannelDetailPane({
 
           {regularFields.length > 0 && (
             <ConfigSubTabPanel id="params" activeValue={effectiveSubTab} idPrefix="wch" keepMounted>
-              <ConfigSectionCard
-                title={t("written.channels.secParams.title", "账号参数配置")}
-                dirty={fieldsDirty}
-                subtitle={t("written.channels.secParams.sub", "调整平台连接参数后随页面底部「保存」统一生效。")}
-              >
-                {regularFields.map((field) => {
+              {(() => {
+                const renderRegularField = (field: ChannelConfigField) => {
                   const val = pageDraft.draft.fields[field.key];
+                  const tip = field.description ? <HelpTip fieldLabel={field.label} content={field.description} /> : undefined;
                   if (field.readOnly) {
                     const textVal = String(val ?? "");
                     return (
-                      <Field key={field.key} label={field.label} hint={field.description}>
+                      <Field key={field.key} label={field.label} helpTip={tip}>
                         <div className="written-inline-form">
                           <input className="sp-input sp-input--mono" value={textVal} readOnly />
                           <Button size="small" variant="quiet" onClick={() => void copyText(textVal, field.label)}>
@@ -1220,25 +1265,28 @@ export function ChannelDetailPane({
                   }
                   if (field.kind === "boolean") {
                     return (
-                      <label key={field.key} className="written-checkbox-field">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(val)}
-                          onChange={(e) => {
-                            setSaveError("");
-                            pageDraft.setDraft((prev) => ({
-                              ...prev,
-                              fields: { ...prev.fields, [field.key]: e.target.checked },
-                            }));
-                          }}
-                        />
-                        <span>{field.label}</span>
-                      </label>
+                      <div key={field.key} className="written-toggle-row">
+                        <label className="written-checkbox-field">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(val)}
+                            onChange={(e) => {
+                              setSaveError("");
+                              pageDraft.setDraft((prev) => ({
+                                ...prev,
+                                fields: { ...prev.fields, [field.key]: e.target.checked },
+                              }));
+                            }}
+                          />
+                          <span>{field.label}</span>
+                        </label>
+                        {tip}
+                      </div>
                     );
                   }
                   if (field.kind === "select" && field.options) {
                     return (
-                      <Field key={field.key} fieldId={`wch-field-${field.key}`} label={field.label} required={field.required} hint={field.description}>
+                      <Field key={field.key} fieldId={`wch-field-${field.key}`} label={field.label} required={field.required} helpTip={tip}>
                         <Select
                           options={field.options}
                           value={String(val ?? "")}
@@ -1260,7 +1308,7 @@ export function ChannelDetailPane({
                       htmlFor={`wch-field-${field.key}`}
                       label={field.label}
                       required={field.required}
-                      hint={field.description}
+                      helpTip={tip}
                     >
                       <input
                         id={`wch-field-${field.key}`}
@@ -1278,8 +1326,47 @@ export function ChannelDetailPane({
                       />
                     </Field>
                   );
-                })}
-              </ConfigSectionCard>
+                };
+
+                const requiredParams = regularFields.filter((f) => f.required && !f.readOnly);
+                const optionalParams = regularFields.filter((f) => !f.required || f.readOnly);
+                const shouldFoldOptional = regularFields.length > 3 && requiredParams.length > 0 && optionalParams.length > 0;
+                const optionalDirty = optionalParams.some(
+                  (f) => pageDraft.draft.fields[f.key] !== pageDraft.baseline.fields[f.key],
+                );
+                const optionalHasError = validationIssues.some(
+                  (issue) => issue.tabId === "params" && optionalParams.some((f) => issue.fieldId === `wch-field-${f.key}`),
+                );
+                const optionalConfiguredCount = optionalParams.filter((f) => {
+                  const v = pageDraft.draft.fields[f.key];
+                  return typeof v === "boolean" ? v : String(v ?? "").trim().length > 0;
+                }).length;
+                const optionalSummary: AdvancedSummaryItem[] = optionalConfiguredCount > 0
+                  ? [{ key: "opt", label: t("written.adv.sum.paramsSet", "已设 {count}项", { count: optionalConfiguredCount }) }]
+                  : [];
+
+                return (
+                  <>
+                    <ConfigSectionCard
+                      title={t("written.channels.secParams.title", "账号参数配置")}
+                      dirty={fieldsDirty}
+                    >
+                      {(shouldFoldOptional ? requiredParams : regularFields).map(renderRegularField)}
+                    </ConfigSectionCard>
+                    {shouldFoldOptional && (
+                      <AdvancedSection
+                        id={`wch-params-opt-${accountKey}`}
+                        title={t("written.adv.channelOptionalParams", "更多可选参数")}
+                        summaryItems={optionalSummary}
+                        dirty={optionalDirty}
+                        hasError={optionalHasError}
+                      >
+                        {optionalParams.map(renderRegularField)}
+                      </AdvancedSection>
+                    )}
+                  </>
+                );
+              })()}
             </ConfigSubTabPanel>
           )}
         </div>

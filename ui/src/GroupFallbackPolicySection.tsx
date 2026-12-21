@@ -1,4 +1,4 @@
-import { Field, PaperSegmented, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Field, HelpTip, PaperSegmented, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import type { GroupFallbackMode } from "./types.js";
 
@@ -16,14 +16,12 @@ export function GroupFallbackPolicySection({
   idPrefix,
   maxWaitHours,
   mode,
-  scope = "group",
   maxWaitError,
   onMaxWaitHoursChange,
   onModeChange,
 }: GroupFallbackPolicySectionProps) {
   useUiLocale();
   const hoursId = `${idPrefix}-fallback-hours`;
-  const isSecretary = scope === "secretary";
 
   return (
     <div className="written-fallback-policy">
@@ -31,29 +29,23 @@ export function GroupFallbackPolicySection({
         <div className="written-fallback-policy-title">
           {t("written.fallback.policy.title", "身份降级策略")}
         </div>
-        <div className="written-fallback-policy-sub">
-          {isSecretary
-            ? t(
-                "written.fallback.policy.subSecretary",
-                "仅作用于当前秘书岗位：遇到阻断性额度耗尽且预计等待超过阈值时，按备选身份链无损交接续跑。",
-              )
-            : t(
-                "written.fallback.policy.sub",
-                "仅作用于本项目组席位：遇到阻断性额度耗尽且预计等待超过阈值时，按各席位配置的备选身份链续跑。",
-              )}
-        </div>
       </div>
 
       <div className="sp-form-row written-fallback-policy-row">
         <Field
-          label={t("written.fallback.policy.maxWaitLabel", "最大等待恢复时长（小时）")}
+          label={t("written.fallback.policy.maxWaitLabelShort", "降级等待上限 (时)")}
+          helpTip={
+            <HelpTip
+              fieldLabel={t("written.fallback.policy.maxWaitLabelShort", "降级等待上限 (时)")}
+              content={t(
+                "written.tip.group.fallbackWait",
+                "预计恢复等待超阈值时触发降级；默认 10 小时（0–720），填 0 表示遇阻断立即切换。",
+              )}
+            />
+          }
           htmlFor={hoursId}
           reserveMessageSlot
           error={maxWaitError}
-          hint={t(
-            "written.fallback.policy.maxWaitHint",
-            "默认 10 小时（范围 0～720 小时 / 30 天）；设为 0 表示遇到阻断耗尽立即降级。",
-          )}
         >
           <input
             id={hoursId}
@@ -71,26 +63,14 @@ export function GroupFallbackPolicySection({
 
         <Field
           label={t("written.fallback.policy.modeLabel", "降级执行模式")}
-          hint={
-            mode === "auto"
-              ? isSecretary
-                ? t(
-                    "written.fallback.policy.modeAutoHintSecretary",
-                    "超阈值时自动按备选链无损换代并延续上下文；备选全耗尽时暂停并告警。",
-                  )
-                : t(
-                    "written.fallback.policy.modeAutoHint",
-                    "超阈值时自动按备选链安全切换并延续上下文；备选全耗尽时停机告警。",
-                  )
-              : isSecretary
-                ? t(
-                    "written.fallback.policy.modePromptHintSecretary",
-                    "超阈值时在秘书私聊与配置页顶部提示推荐备选并提供一键切换按钮，不擅自切人。",
-                  )
-                : t(
-                    "written.fallback.policy.modePromptHint",
-                    "超阈值时在群聊与成员状态卡提示推荐备选并提供一键切换按钮，不擅自切人。",
-                  )
+          helpTip={
+            <HelpTip
+              fieldLabel={t("written.fallback.policy.modeLabel", "降级执行模式")}
+              content={t(
+                "written.tip.group.fallbackMode",
+                "提示确认：仅通知并提供一键切换；自动降级：超阈值后按备选链自动换代续跑。",
+              )}
+            />
           }
         >
           <PaperSegmented<GroupFallbackMode>

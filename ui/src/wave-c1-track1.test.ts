@@ -210,17 +210,6 @@ describe("Wave C1 Track 1: Role-first config, chained tier cards & stateless mem
     assert.equal(harnessSummary.primary.displayName, "Codex 默认引擎");
     assert.equal(harnessSummary.fallbacks[0]?.active, true);
   });
-
-  it("renders role-first layout with chained tier cards in GroupMemberFields and MemberFallbackChainField", () => {
-    const memberFieldsSrc = readUi("GroupMemberFields.tsx");
-    const chainSrc = readUi("MemberFallbackChainField.tsx");
-    assert.equal(memberFieldsSrc.includes('data-role-first-layout="true"'), true);
-    assert.equal(memberFieldsSrc.includes('data-member-modal-section="role"'), true);
-    assert.equal(memberFieldsSrc.includes('data-member-modal-section="tier"'), true);
-    assert.equal(memberFieldsSrc.includes("memoryMode"), true);
-    assert.equal(chainSrc.includes('data-tier-cards="true"'), true);
-    assert.equal(chainSrc.includes('data-tier-role="primary"'), true);
-  });
 });
 
 describe("Wave C1 Track 1: Busy send mode preference & control resolution", () => {

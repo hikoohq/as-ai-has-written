@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionMenu,
+  AdvancedSection,
   AiContextIndicator,
   AvatarBadge,
   Button,
@@ -11,8 +12,8 @@ import {
   DetailBar,
   Field,
   focusFormField,
+  HelpTip,
   MarketCategoryList,
-  Notice,
   PageSaveBar,
   Select,
   StatusBadge,
@@ -21,6 +22,7 @@ import {
   useUiBridge,
   UserTagEditor,
   useUiLocale,
+  type AdvancedSummaryItem,
   type ConfigSubTabItem,
   type PageSaveBarDirtySection,
   type PageSaveValidationIssue,
@@ -190,6 +192,8 @@ export function TemplateEditorPane({
   });
 
   const [subTab, setSubTab] = useState<TemplateSubTab>("basic");
+  const [avatarOpen, setAvatarOpen] = useState(false);
+  const [avatarMounted, setAvatarMounted] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
@@ -221,6 +225,8 @@ export function TemplateEditorPane({
   useEffect(() => {
     genRef.current += 1;
     setSubTab("basic");
+    setAvatarOpen(false);
+    setAvatarMounted(false);
     setAvatarBusy(false);
     setSaving(false);
     setSaveError("");
@@ -441,16 +447,44 @@ export function TemplateEditorPane({
 
   const isMarketFork = !isNew && Boolean(template?.market || template?.source === "market");
   const readOnlyMarketCategories = template?.marketCategories ?? template?.market?.marketCategories ?? [];
+  const showAvatarEditor = avatarOpen || avatarBusy;
+  const keepAvatarMounted = avatarMounted || showAvatarEditor;
+  const tplFallbackName = pageDraft.draft.basic.name.trim() || t("written.templates.createTitle", "新建项目组模板");
+  const tplAvatarPreview = pageDraft.draft.basic.avatar.trim() || undefined;
+  const tplFallbackValid = parseGroupFallbackInput(
+    pageDraft.draft.collab.fallbackMaxWaitHours,
+    pageDraft.draft.collab.fallbackMode,
+  ).ok;
+  const tplTagsSummary: AdvancedSummaryItem[] = [
+    ...(pageDraft.draft.userTags.length > 0
+      ? [{ key: "tags", label: t("written.adv.sum.tags", "标签 {count}", { count: pageDraft.draft.userTags.length }) }]
+      : []),
+    ...(isMarketFork && readOnlyMarketCategories.length > 0
+      ? [{ key: "market", label: t("written.adv.sum.market", "市场蓝图") }]
+      : []),
+  ];
+  const tplFallbackSummary: AdvancedSummaryItem[] = [
+    ...(pageDraft.draft.collab.fallbackMode === "auto"
+      ? [{ key: "fbAuto", label: t("written.adv.sum.fbAuto", "替补自动") }]
+      : []),
+    ...(pageDraft.draft.collab.fallbackMaxWaitHours.trim() && pageDraft.draft.collab.fallbackMaxWaitHours.trim() !== "10"
+      ? [{ key: "fbWait", label: t("written.adv.sum.fbWait", "降级 {hours}h", { hours: pageDraft.draft.collab.fallbackMaxWaitHours.trim() }) }]
+      : []),
+  ];
 
   const basicSection = (
     <ConfigSectionCard
       title={t("written.templates.secBlueprint.title", "蓝图配置")}
       dirty={!isNew && basicDirty}
       tone={isNew ? "highlight" : "default"}
-      subtitle={
-        isNew
-          ? t("written.templates.secBlueprint.subCreate", "填写名称、说明、初始标签、成员岗位、共享工具与默认组规矩后，在页面底部点击「创建模板」统一落盘。")
-          : t("written.templates.secBlueprint.subEdit", "调整模板名称、说明与默认负责人；所有页签改动与「我的标签」均随页面底部「保存」一次落盘。")
+      actions={
+        <HelpTip
+          fieldLabel={t("written.templates.secBlueprint.title", "蓝图配置")}
+          content={t(
+            "written.templates.infoBanner",
+            "项目组模板是独立蓝图资产：按模板新建项目组是一次性实例化，建后项目组与原模板双向独立、互不影响。",
+          )}
+        />
       }
     >
       <div className="sp-form-row">
@@ -458,21 +492,56 @@ export function TemplateEditorPane({
           label={t("written.templates.field.name", "模板名称")}
           required
           htmlFor="tpl-edit-name"
-          reserveMessageSlot
+          reserveMessageSlot={1}
           error={nameSubmitAttempted && !pageDraft.draft.basic.name.trim() ? "请填写模板名称。" : undefined}
         >
-          <input
-            ref={nameInputRef}
-            id="tpl-edit-name"
-            className="sp-input"
-            aria-invalid={nameSubmitAttempted && !pageDraft.draft.basic.name.trim() ? "true" : undefined}
-            value={pageDraft.draft.basic.name}
-            placeholder={t("written.templates.field.namePh", "例如：多线研发标准团队")}
-            onChange={(e) => {
-              clearSaveError();
-              pageDraft.setDraft((prev) => ({ ...prev, basic: { ...prev.basic, name: e.target.value } }));
-            }}
-          />
+          <div className="written-name-avatar-row">
+            <input
+              ref={nameInputRef}
+              id="tpl-edit-name"
+              className="sp-input"
+              aria-invalid={nameSubmitAttempted && !pageDraft.draft.basic.name.trim() ? "true" : undefined}
+              value={pageDraft.draft.basic.name}
+              placeholder={t("written.templates.field.namePh", "例如：多线研发标准团队")}
+              onChange={(e) => {
+                clearSaveError();
+                pageDraft.setDraft((prev) => ({ ...prev, basic: { ...prev.basic, name: e.target.value } }));
+              }}
+            />
+            <button
+              type="button"
+              className="written-inline-avatar-btn"
+              disabled={avatarBusy && showAvatarEditor}
+              aria-expanded={showAvatarEditor}
+              aria-label={t("written.groups.field.avatarToggle", "头像")}
+              onClick={() => {
+                if (avatarBusy && showAvatarEditor) return;
+                setAvatarMounted(true);
+                setAvatarOpen((v) => !v);
+              }}
+            >
+              <AvatarBadge src={tplAvatarPreview} name={tplFallbackName} size="xs" tone="ink" />
+              <span>{t("written.groups.field.avatarToggle", "头像")}</span>
+            </button>
+          </div>
+          {keepAvatarMounted && (
+            <div className="written-inline-avatar-panel" hidden={!showAvatarEditor}>
+              <AvatarPickerField
+                key={entityKey ?? "new"}
+                inputId="tpl-avatar"
+                label={t("written.groups.field.avatarToggle", "头像")}
+                hint=""
+                value={pageDraft.draft.basic.avatar}
+                fallbackName={tplFallbackName}
+                tone="ink"
+                onChange={(nextAvatar) => {
+                  clearSaveError();
+                  pageDraft.setDraft((prev) => ({ ...prev, basic: { ...prev.basic, avatar: nextAvatar } }));
+                }}
+                onBusyChange={setAvatarBusy}
+              />
+            </div>
+          )}
         </Field>
         <Field label={t("written.templates.field.lead", "默认负责人")} required htmlFor="tpl-edit-lead" reserveMessageSlot>
           <Select
@@ -498,42 +567,34 @@ export function TemplateEditorPane({
           }}
         />
       </Field>
-      <AvatarPickerField
-        key={entityKey ?? "new"}
-        inputId="tpl-avatar"
-        label={t("written.templates.field.avatar", "模板头像（选填）")}
-        value={pageDraft.draft.basic.avatar}
-        fallbackName={pageDraft.draft.basic.name.trim() || t("written.templates.createTitle", "新建项目组模板")}
-        tone="ink"
-        onChange={(nextAvatar) => {
-          clearSaveError();
-          pageDraft.setDraft((prev) => ({ ...prev, basic: { ...prev.basic, avatar: nextAvatar } }));
-        }}
-        onBusyChange={setAvatarBusy}
-      />
       {isNew && (
-        <div data-field-id="tpl-edit-tags">
-          <UserTagEditor
-            itemKey="__new__"
-            userTags={pageDraft.draft.userTags}
-            suggestions={userTagSuggestions}
-            hint={t("written.templates.secTags.subCreate", "仅用于本机归类与筛选，随页面底部「创建模板」一并落盘本机。")}
-            onChange={(next) => {
-              clearSaveError();
-              pageDraft.patchDraft({ userTags: next });
-            }}
-          />
-        </div>
+        <AdvancedSection
+          id="tpl-create-tags-adv"
+          title={t("written.templates.secTags.title", "我的标签")}
+          summaryItems={tplTagsSummary}
+        >
+          <div data-field-id="tpl-edit-tags">
+            <UserTagEditor
+              itemKey="__new__"
+              userTags={pageDraft.draft.userTags}
+              suggestions={userTagSuggestions}
+              onChange={(next) => {
+                clearSaveError();
+                pageDraft.patchDraft({ userTags: next });
+              }}
+            />
+          </div>
+        </AdvancedSection>
       )}
     </ConfigSectionCard>
   );
 
   const tagsSection = !isNew && template ? (
-    <ConfigSectionCard
+    <AdvancedSection
+      id="tpl-edit-tags-adv"
       title={t("written.templates.secTags.title", "我的标签")}
+      summaryItems={tplTagsSummary}
       dirty={tagsDirty}
-      subtitle={t("written.templates.secTags.sub", "仅用于本机归类与筛选，增删改动随页面底部「保存」一并落盘本机。")}
-      ariaLabel="我的标签"
     >
       {isMarketFork && (
         <MarketCategoryList
@@ -554,7 +615,7 @@ export function TemplateEditorPane({
           }}
         />
       </div>
-    </ConfigSectionCard>
+    </AdvancedSection>
   ) : null;
 
   const membersSection = (
@@ -562,11 +623,6 @@ export function TemplateEditorPane({
       portable
       returnPageId="written-templates"
       title={t("written.templates.secMembers.title", "默认成员席位")}
-      subtitle={
-        isNew
-          ? t("written.templates.secMembers.subCreate", "维护蓝图成员岗位、员工手册与岗位工具，随页面底部「创建模板」一并落盘。")
-          : t("written.templates.secMembers.sub", "维护蓝图成员岗位、员工手册与岗位工具，统一随页面底部「保存」落盘。")
-      }
       members={pageDraft.draft.members}
       leadMemberId={effectiveLead}
       identities={identities}
@@ -605,97 +661,99 @@ export function TemplateEditorPane({
   );
 
   const collabSection = (
-    <ConfigSectionCard
-      title={t("written.templates.secToolsRules.title", "共享工具与默认组规矩")}
-      dirty={!isNew && collabDirty}
-      subtitle={
-        isNew
-          ? t("written.templates.secToolsRules.subCreate", "按此蓝图实例化新建项目组时自动带入，随页面底部「创建模板」一并落盘。")
-          : t("written.templates.secToolsRules.sub", "按此蓝图实例化新建项目组时自动带入，统一随页面底部「保存」落盘。")
-      }
-    >
-      <ToolSelectionField
-        label={t("written.templates.field.sharedTools", "全组共享工具（选填）")}
-        toolsCatalog={toolsCatalog}
-        loading={catalogLoading}
-        value={pageDraft.draft.collab.sharedTools}
-        onChange={(sharedTools) => {
-          clearSaveError();
-          pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, sharedTools } }));
-        }}
-      />
-      <GroupFallbackPolicySection
-        idPrefix="tpl"
-        maxWaitHours={pageDraft.draft.collab.fallbackMaxWaitHours}
-        mode={pageDraft.draft.collab.fallbackMode}
-        maxWaitError={
-          !parseGroupFallbackInput(
-            pageDraft.draft.collab.fallbackMaxWaitHours,
-            pageDraft.draft.collab.fallbackMode,
-          ).ok
-            ? t(
-                "written.fallback.err.maxWaitHours",
-                "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
-              )
-            : undefined
-        }
-        onMaxWaitHoursChange={(fallbackMaxWaitHours) => {
-          clearSaveError();
-          pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, fallbackMaxWaitHours } }));
-        }}
-        onModeChange={(fallbackMode) => {
-          clearSaveError();
-          pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, fallbackMode } }));
-        }}
-      />
-      <div className="written-rules-field">
-        <div className="written-rules-head">
-          <label className="sp-label" htmlFor="tpl-edit-rules">
-            {t("written.templates.field.rules", "默认组规矩")}
-            <AiContextIndicator
-              tooltip={t("written.aiTip.templateRules", "实例化为项目组后，默认组规矩会注入每位成员的系统提示词")}
-            />
-          </label>
-          <div className="written-rules-actions">
-            {defaultRules && (
-              <Button
-                size="small"
-                variant="quiet"
-                onClick={() => {
-                  clearSaveError();
-                  pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: defaultRules } }));
-                }}
-              >
-                {t("written.action.resetDefault", "恢复默认")}
-              </Button>
-            )}
-            {pageDraft.draft.collab.rules && (
-              <Button
-                size="small"
-                variant="quiet"
-                onClick={() => {
-                  clearSaveError();
-                  pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: "" } }));
-                }}
-              >
-                {t("written.action.clear", "清空")}
-              </Button>
-            )}
-          </div>
-        </div>
-        <textarea
-          id="tpl-edit-rules"
-          className="sp-textarea"
-          rows={5}
-          value={pageDraft.draft.collab.rules}
-          placeholder={t("written.templates.field.rulesPh", "填写实例化后默认带入的协作规矩…")}
-          onChange={(e) => {
+    <>
+      <ConfigSectionCard
+        title={t("written.templates.secToolsRules.title", "共享工具与默认组规矩")}
+        dirty={!isNew && collabDirty}
+      >
+        <ToolSelectionField
+          label={t("written.groups.field.sharedToolsShort", "全组共享工具")}
+          toolsCatalog={toolsCatalog}
+          loading={catalogLoading}
+          value={pageDraft.draft.collab.sharedTools}
+          onChange={(sharedTools) => {
             clearSaveError();
-            pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: e.target.value } }));
+            pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, sharedTools } }));
           }}
         />
-      </div>
-    </ConfigSectionCard>
+        <div className="written-rules-field">
+          <div className="written-rules-head">
+            <label className="sp-label" htmlFor="tpl-edit-rules">
+              {t("written.templates.field.rules", "默认组规矩")}
+              <AiContextIndicator
+                tooltip={t("written.aiTip.templateRules", "实例化为项目组后，默认组规矩会注入每位成员的系统提示词")}
+              />
+            </label>
+            <div className="written-rules-actions">
+              {defaultRules && (
+                <Button
+                  size="small"
+                  variant="quiet"
+                  onClick={() => {
+                    clearSaveError();
+                    pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: defaultRules } }));
+                  }}
+                >
+                  {t("written.action.resetDefault", "恢复默认")}
+                </Button>
+              )}
+              {pageDraft.draft.collab.rules && (
+                <Button
+                  size="small"
+                  variant="quiet"
+                  onClick={() => {
+                    clearSaveError();
+                    pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: "" } }));
+                  }}
+                >
+                  {t("written.action.clear", "清空")}
+                </Button>
+              )}
+            </div>
+          </div>
+          <textarea
+            id="tpl-edit-rules"
+            className="sp-textarea"
+            rows={5}
+            value={pageDraft.draft.collab.rules}
+            placeholder={t("written.templates.field.rulesPh", "填写实例化后默认带入的协作规矩…")}
+            onChange={(e) => {
+              clearSaveError();
+              pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, rules: e.target.value } }));
+            }}
+          />
+        </div>
+      </ConfigSectionCard>
+
+      <AdvancedSection
+        id="tpl-collab-fallback-adv"
+        title={t("written.fallback.policy.title", "身份降级策略")}
+        summaryItems={tplFallbackSummary}
+        hasError={!tplFallbackValid}
+      >
+        <GroupFallbackPolicySection
+          idPrefix="tpl"
+          maxWaitHours={pageDraft.draft.collab.fallbackMaxWaitHours}
+          mode={pageDraft.draft.collab.fallbackMode}
+          maxWaitError={
+            !tplFallbackValid
+              ? t(
+                  "written.fallback.err.maxWaitHours",
+                  "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
+                )
+              : undefined
+          }
+          onMaxWaitHoursChange={(fallbackMaxWaitHours) => {
+            clearSaveError();
+            pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, fallbackMaxWaitHours } }));
+          }}
+          onModeChange={(fallbackMode) => {
+            clearSaveError();
+            pageDraft.setDraft((prev) => ({ ...prev, collab: { ...prev.collab, fallbackMode } }));
+          }}
+        />
+      </AdvancedSection>
+    </>
   );
 
   const templateSetup = useMemo(
@@ -1005,14 +1063,6 @@ export function TemplateEditorPane({
               </div>
             </div>
           )}
-
-          <Notice
-            tone="info"
-            text={t(
-              "written.templates.infoBanner",
-              "项目组模板是独立蓝图资产：按模板新建项目组是一次性实例化，建后项目组与原模板双向独立、互不影响。",
-            )}
-          />
 
           {isNew ? (
             <>

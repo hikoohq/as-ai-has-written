@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Button, Field, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import type { AdapterCapabilitiesMap, ToolCatalog, ToolSelection } from "./types.js";
@@ -47,7 +47,8 @@ export function unsupportedAdapterToolWarning(
 }
 
 export interface ToolSelectionFieldProps {
-  label: string;
+  label: ReactNode;
+  helpTip?: ReactNode;
   hint?: string;
   toolsCatalog?: ToolCatalog;
   /** True while the tool catalog is still loading; suppresses the empty-catalog hint. */
@@ -58,6 +59,7 @@ export interface ToolSelectionFieldProps {
 
 export function ToolSelectionField({
   label,
+  helpTip,
   hint,
   toolsCatalog,
   loading = false,
@@ -115,7 +117,7 @@ export function ToolSelectionField({
   };
 
   return (
-    <Field label={label} hint={hint}>
+    <Field label={label} helpTip={helpTip} hint={hint}>
       <div className="written-tool-picker">
         <div className="written-tool-bar">
           <div className="written-tool-chips">

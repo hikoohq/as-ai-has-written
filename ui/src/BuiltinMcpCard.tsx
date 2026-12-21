@@ -54,13 +54,17 @@ export function BuiltinMcpCard({ scope }: BuiltinMcpCardProps) {
   if (!server) return null;
 
   const copy = localizedCopy(scope);
+  const summaryTitle =
+    scope === "member"
+      ? t("written.builtinMcp.member.inlineShort", "内置 · 自动挂载")
+      : copy.title;
 
   return (
     <CollapsibleDocBlock
       summary={
         <span className="written-builtin-mcp-summary">
           <code className="written-builtin-mcp-name">{server.name}</code>
-          <span className="written-builtin-mcp-title">{copy.title}</span>
+          <span className="written-builtin-mcp-title">{summaryTitle}</span>
         </span>
       }
       badge={t("written.builtinMcp.toolCount", "{count} 个工具", { count: server.tools.length })}

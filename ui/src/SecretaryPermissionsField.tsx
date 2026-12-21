@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { isHistorianFeatureEnabled, type HistorianFeatureMode } from "@hikoo-core/ai-law-contracts";
-import { Button, ConfirmDialog, PaperTooltip, sound, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, ConfirmDialog, HelpTip, PaperTooltip, sound, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
   DEFAULT_SECRETARY_PERMISSIONS,
@@ -149,16 +149,47 @@ export function SecretaryPermissionsField({
     onChange({ ...value, [domain]: checked });
   };
 
+  const governanceNote = isChief
+    ? t(
+        "written.sec.perms.chiefNote",
+        "秘书长拥有本应用全部管理权限（含其他秘书管理与自管理，受下方已开启权限域、审批模式与前台回合约束）；明文凭据读取、审批自批与宿主底层协议永久禁止。",
+      )
+    : t(
+        "written.sec.perms.lockNote",
+        "仅您或秘书长可调整权限开关与审批级别；普通秘书永远无法自行开启被关闭的权限、提权或管理其他秘书。",
+      );
+  const scopedScopeNote = isHistorianFeatureEnabled()
+    ? t(
+        "written.sec.chief.scopedNote",
+        "普通秘书可按上方勾选管理自身设定、名下项目组、工作区、AI 基建与知识归档/历史会话；外部渠道/插件、全局设置及秘书管理仅对唯一「秘书长」开放。",
+      )
+    : t(
+        "written.sec.chief.scopedNoteEchoesOnly",
+        "普通秘书可按上方勾选管理自身设定、名下项目组、工作区、AI 基建与本组回响；外部渠道/插件、全局设置及秘书管理仅对唯一「秘书长」开放。",
+      );
+
   return (
     <div className="wsc-perms-wrap" data-wsc-permissions="" data-is-chief={isChief ? "true" : "false"}>
       <div className="wsc-perms-bar">
-        <span className="wsc-perms-count">
-          {t("written.sec.perms.enabledCount", "已开启 {enabled} / {total} 个域", {
-            enabled: enabledCount,
-            total: visibleDomains.length,
-          })}
+        <span className="wsc-perms-count" data-perms-governance-note={isChief ? "chief" : "scoped"}>
+          {isChief ? <ChiefShieldIcon /> : <LockIcon />}
+          <span>
+            {t("written.sec.perms.enabledCount", "已开启 {enabled} / {total} 个域", {
+              enabled: enabledCount,
+              total: visibleDomains.length,
+            })}
+          </span>
+          <HelpTip
+            fieldLabel={t("written.sec.perms.gridAria", "秘书分域权限开关")}
+            content={isChief ? governanceNote : `${governanceNote} ${scopedScopeNote}`}
+          />
         </span>
         <div className="wsc-perms-actions">
+          {!isChief && onPromoteToChief && (
+            <Button size="small" variant="quiet" type="button" onClick={onPromoteToChief}>
+              {t("written.sec.chief.makeBtn", "设为秘书长")}
+            </Button>
+          )}
           <Button
             size="small"
             variant="quiet"
@@ -178,25 +209,6 @@ export function SecretaryPermissionsField({
             {t("written.sec.perms.resetDefault", "恢复默认")}
           </Button>
         </div>
-      </div>
-
-      <div
-        className={`wsc-perms-lock${isChief ? " is-chief" : ""}`}
-        role="note"
-        data-perms-governance-note={isChief ? "chief" : "scoped"}
-      >
-        {isChief ? <ChiefShieldIcon /> : <LockIcon />}
-        <span className="wsc-perms-lock-copy">
-          {isChief
-            ? t(
-                "written.sec.perms.chiefNote",
-                "秘书长拥有本应用全部管理权限（含其他秘书管理与自管理，受下方已开启权限域、审批模式与前台回合约束）；明文凭据读取、审批自批与宿主底层协议永久禁止。",
-              )
-            : t(
-                "written.sec.perms.lockNote",
-                "仅您或秘书长可调整权限开关与审批级别；普通秘书永远无法自行开启被关闭的权限、提权或管理其他秘书。",
-              )}
-        </span>
       </div>
 
       <div
@@ -261,27 +273,6 @@ export function SecretaryPermissionsField({
           );
         })}
       </div>
-
-      {!isChief && (
-        <div className="wsc-perms-chief-note" role="note" data-scoped-chief-note="">
-          <span className="wsc-perms-chief-note-text">
-            {isHistorianFeatureEnabled()
-              ? t(
-                  "written.sec.chief.scopedNote",
-                  "普通秘书可按上方勾选管理自身设定、名下项目组、工作区、AI 基建与知识归档/历史会话；外部渠道/插件、全局设置及秘书管理仅对唯一「秘书长」开放。",
-                )
-              : t(
-                  "written.sec.chief.scopedNoteEchoesOnly",
-                  "普通秘书可按上方勾选管理自身设定、名下项目组、工作区、AI 基建与本组回响；外部渠道/插件、全局设置及秘书管理仅对唯一「秘书长」开放。",
-                )}
-          </span>
-          {onPromoteToChief && (
-            <Button size="small" variant="quiet" type="button" onClick={onPromoteToChief}>
-              {t("written.sec.chief.makeBtn", "设为秘书长")}
-            </Button>
-          )}
-        </div>
-      )}
 
       <ConfirmDialog
         open={confirmAll}

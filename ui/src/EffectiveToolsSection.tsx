@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Button, Field, Notice, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, Field, HelpTip, Notice, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { unsupportedAdapterToolWarning } from "./ToolSelectionField.js";
 import type {
@@ -235,10 +235,15 @@ export function EffectiveToolsSection({
   return (
     <Field
       label={t("written.effTools.label", "本席位生效工具（共 {n} 项）", { n: totalCount })}
-      hint={t(
-        "written.effTools.hint",
-        "展示该席位最终生效的全部工具：身份自带与全组共享为只读继承，仅岗位追加项可在此增删。",
-      )}
+      helpTip={
+        <HelpTip
+          fieldLabel={t("written.effTools.label", "本席位生效工具（共 {n} 项）", { n: totalCount })}
+          content={t(
+            "written.tip.member.effectiveTools",
+            "展示身份自带、全组共享（只读继承）与岗位追加的全部生效工具，仅岗位追加项可增删。",
+          )}
+        />
+      }
     >
       <div className="written-tool-picker">
         <div className="written-tool-bar">

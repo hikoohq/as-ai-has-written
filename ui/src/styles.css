@@ -20,6 +20,7 @@
 @import "@hikoo-core/ai-weaver-ui/styles/terminal.css";
 @import "@hikoo-core/ai-weaver-ui/styles/progressive-guide.css";
 @import "@hikoo-core/ai-weaver-ui/styles/config-card.css";
+@import "@hikoo-core/ai-weaver-ui/styles/declutter-primitives.css";
 @import "@hikoo-core/ai-weaver-ui/styles/historian.css";
 @import "@hikoo-core/ai-weaver-ui/styles/usage.css";
 @import "@hikoo-core/ai-weaver-ui/styles/quota-components.css";
@@ -7427,4 +7428,172 @@ b .written-mention-inline {
   color: var(--sp-ink-2);
   font-size: var(--sp-text-data-tiny);
   line-height: 1.4;
+}
+
+/* Config Declutter — compact name+avatar row, compact initial task bar & member primary strip */
+.written-name-avatar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.written-name-avatar-row > .sp-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.written-inline-avatar-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 3px 8px 3px 4px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 999px;
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    border-color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out),
+    color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out),
+    background-color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .written-inline-avatar-btn:hover {
+    border-color: var(--sp-line-hover);
+    color: var(--sp-ink);
+    background: var(--sp-hover);
+  }
+}
+
+.written-inline-avatar-btn[aria-expanded="true"] {
+  border-color: color-mix(in srgb, var(--sp-action) 45%, var(--sp-line-strong));
+  color: var(--sp-action);
+  background: var(--sp-action-soft);
+}
+
+.written-inline-avatar-btn:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+.written-inline-avatar-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: color-mix(in srgb, var(--sp-paper-sunken) 48%, transparent);
+}
+
+.written-inline-avatar-panel[hidden] {
+  display: none;
+}
+
+.written-initial-task-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-l);
+  background: var(--sp-paper-raised);
+}
+
+.written-member-primary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--sp-line);
+  background: color-mix(in srgb, var(--sp-paper-sunken) 35%, transparent);
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-2);
+}
+
+.written-member-primary-info {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.written-member-primary-name {
+  color: var(--sp-ink);
+  font-weight: 500;
+}
+
+.written-member-primary-meta {
+  color: var(--sp-ink-3);
+}
+
+.written-member-primary-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.written-member-add-backup-link {
+  appearance: none;
+  padding: 2px 7px;
+  border: 1px dashed var(--sp-line-strong);
+  border-radius: var(--sp-radius-s);
+  background: transparent;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  cursor: pointer;
+  transition:
+    color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out),
+    border-color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .written-member-add-backup-link:hover {
+    color: var(--sp-action);
+    border-color: color-mix(in srgb, var(--sp-action) 50%, var(--sp-line-strong));
+  }
+}
+
+.written-lead-control-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+  cursor: pointer;
+}
+
+.written-toggle-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+}
+
+.wsc-perms-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .written-inline-avatar-btn,
+  .written-member-add-backup-link {
+    transition: none !important;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .written-inline-avatar-btn,
+:root[data-sp-reduced-motion="true"] .written-member-add-backup-link {
+  transition: none !important;
 }

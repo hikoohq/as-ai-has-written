@@ -1729,8 +1729,15 @@ test('hot reload adopts an attached live session, and explicit stop, failed resu
   f.emit((await f.start(secretaryId)).session.sessionId, { type: 'metrics', metrics: { contextPercent: 50 } });
   assert.equal((await f.secretary(secretaryId, 'session.reset')).session.metrics, undefined);
 });
-test('a secretary session alert resolves when the secretary starts again', async t => {
-  const f = await fixture(t, { chief: {} });
+test('session alerts use display names and resolve when the secretary starts again', async t => {
+  const f = await fixture(t, { chief: { name: '助理 · {identity}' } });
+  const { id: memberSessionId } = await f.rpc<{ id: string }>('members.start', { workspaceId: 'main', memberId: 'lead' });
+  const memberKey = 'system:written:session:member:main:lead';
+  f.live.delete(memberSessionId);
+  f.emit(memberSessionId, { type: 'session-closed', reason: 'Fixture disconnected.' });
+  await until(() => f.called('notifications.upsert').some(params => params.dedupKey === memberKey));
+  assert.equal(f.called('notifications.upsert').find(params => params.dedupKey === memberKey)?.body,
+    '项目组「Project」的成员「Lead」会话需要检查。');
   const { session } = await f.start('chief');
   const sessionId = session.sessionId!;
   const dedupKey = 'system:written:session:secretary:chief';
@@ -1739,6 +1746,7 @@ test('a secretary session alert resolves when the secretary starts again', async
   await until(() => f.called('notifications.upsert').some(params => params.dedupKey === dedupKey));
   const [notice] = f.called('notifications.upsert').filter(params => params.dedupKey === dedupKey);
   assert.equal(notice.category, 'system');
+  assert.equal(notice.body, '秘书「助理 · Worker」的会话需要检查。');
   assert.deepEqual(notice.actions, [{ kind: 'navigate', label: '查看秘书',
     payload: { pageId: 'written-secretary', section: 'secretary', secretaryId: 'chief' } }]);
   await f.start('chief');

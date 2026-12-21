@@ -7,9 +7,10 @@ import {
 } from '@hikoo-core/ai-law-contracts';
 import {
   assertIdentityIdAvailable, collectGroupModels, collectProviderModels, getGatewayIngressProtocols, isExternalGateway, isGatewayGroup, isProviderGateway,
-  readCatalog, validateGateway, type Document, type ExternalGateway, type Gateway, type GatewayEntryKind,
+  readCatalog, validateGateway, type Document, type ExternalGateway, type Gateway, type GatewayEntryKind, type Resource,
 } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
+import { resolveFallbackRef } from './rules.js';
 
 export interface MarketIdentityHint {
   name?: string;
@@ -56,6 +57,7 @@ export interface SeatChainEntryAudit {
   status: 'exact' | 'matched-existing' | 'derivable' | 'missing';
   resolvedIdentityId?: string;
   resolvedIdentityName?: string;
+  resolvedRef?: CoreIdentityRef;
 }
 
 export interface SeatChainAudit {
@@ -391,6 +393,7 @@ function usableNamedIdentities(identities: CoreIdentityItem[], harnesses: readon
 }
 
 export type FallbackInventory = {
+  resources: readonly Resource[];
   exact: ReadonlyMap<string, { name: string }>;
   existing: CoreIdentityItem[];
   harnesses: MatchHarness[];
@@ -410,32 +413,37 @@ export async function readFallbackInventory(home: string, host: PluginHostBridge
     return row.kind === 'identity' && row.harness && ready.has(row.harness) && !unready.has(row.id)
       ? [[row.id, { name: row.name }] as const] : [];
   }));
-  return { exact, existing: usableNamedIdentities(identities, inventory.harnesses, usable),
+  return { resources, exact, existing: usableNamedIdentities(identities, inventory.harnesses, usable),
     harnesses: inventory.harnesses.filter(row => usable(row.targetId)), capabilities: inventory.capabilities };
 }
 
-function auditIdentity(id: string, hint: MarketIdentityHint | undefined, inventory: FallbackInventory | undefined,
+function auditIdentity(ref: CoreIdentityRef, hint: MarketIdentityHint | undefined, inventory: FallbackInventory | undefined,
   position: number, derivable: boolean): SeatChainEntryAudit {
+  const id = ref.identity ?? ref.harness;
   const entry = { position, role: position === 0 ? 'primary' as const : 'fallback' as const, templateIdentityId: id,
     ...(position > 0 && { fallbackRank: position }), ...(hint && { hint }) };
+  if (ref.harness) {
+    const harness = inventory?.harnesses.find(row => row.id === ref.harness && readyHarness(row));
+    return harness ? { ...entry, status: 'exact', resolvedIdentityName: harness.name, resolvedRef: ref }
+      : { ...entry, status: 'missing' };
+  }
   const exact = inventory?.exact.get(id);
-  if (exact) return { ...entry, status: 'exact', resolvedIdentityId: id, resolvedIdentityName: exact.name };
+  if (exact) return { ...entry, status: 'exact', resolvedIdentityId: id, resolvedIdentityName: exact.name, resolvedRef: ref };
   const model = normalizeModelKey(hint?.model);
   const match = model && inventory && rankTier1ExistingCandidates(hint, model, inventory.existing).find(row => row.score > 0)?.item;
-  if (match) return { ...entry, status: 'matched-existing', resolvedIdentityId: match.id, resolvedIdentityName: match.name };
+  if (match) return { ...entry, status: 'matched-existing', resolvedIdentityId: match.id, resolvedIdentityName: match.name,
+    resolvedRef: { identity: match.id } };
   return { ...entry, status: derivable ? 'derivable' : 'missing' };
 }
 
 function seatChainEntries(slot: MarketIdentitySlot, inventory?: FallbackInventory, derivable = false): SeatChainEntryAudit[] {
   const entries: SeatChainEntryAudit[] = [];
-  if (slot.missingIdentityId) entries.push(auditIdentity(slot.missingIdentityId, slot.hint, inventory, 0, derivable));
-  else if (slot.harnessId) {
-    const harness = inventory?.harnesses.find(row => row.id === slot.harnessId && readyHarness(row));
-    entries.push({ position: 0, role: 'primary', templateIdentityId: slot.harnessId,
-      status: harness ? 'exact' : 'missing', ...(harness && { resolvedIdentityName: harness.name }) });
+  if (slot.missingIdentityId) entries.push(auditIdentity({ identity: slot.missingIdentityId }, slot.hint, inventory, 0, derivable));
+  else if (slot.harnessId) entries.push(auditIdentity({ harness: slot.harnessId }, slot.hint, inventory, 0, false));
+  for (const [index, id] of (slot.fallbackIdentities ?? []).entries()) {
+    const ref = resolveFallbackRef(inventory?.resources ?? [], id);
+    entries.push(auditIdentity(ref, slot.fallbackIdentityHints?.[id], inventory, index + 1, false));
   }
-  for (const [index, id] of (slot.fallbackIdentities ?? []).entries())
-    entries.push(auditIdentity(id, slot.fallbackIdentityHints?.[id], inventory, index + 1, false));
   return entries;
 }
 
@@ -513,12 +521,13 @@ export function resolveSeatChainImport({ slot, explicitBinding, inventory, polic
   let primaryMissing = !explicitBinding && primary?.status !== 'exact';
   let identityHint = slot.hint;
   const fallbacks = new Map<string, MarketIdentityHint | undefined>();
-  const occupied = (id: string) => (binding && 'identity' in binding && binding.identity === id) || fallbacks.has(id);
   for (const entry of entries.filter(row => row.role === 'fallback')) {
-    const id = clear ? entry.resolvedIdentityId : entry.templateIdentityId;
-    if (!id || occupied(id)) continue;
+    const ref = clear ? entry.resolvedRef : resolveFallbackRef(inventory?.resources ?? [], entry.templateIdentityId);
+    if (!ref) continue;
+    const id = ref.identity ?? ref.harness;
+    if (fallbacks.has(id) || id === (ref.identity ? binding?.identity : binding?.harness)) continue;
     if (!binding && clear) {
-      binding = { identity: id };
+      binding = ref;
       primaryMissing = false;
       identityHint = entry.hint;
     } else fallbacks.set(id, entry.hint);

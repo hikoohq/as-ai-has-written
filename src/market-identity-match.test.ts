@@ -61,7 +61,7 @@ test('the replacement RPCs bind a chosen gateway substitute and resolve a secret
     return [];
   });
   const { rpc } = await fixturePlugin(t, fixtureContext(home, host));
-  const member = { ...group.members[0], harness: undefined, identity: 'pending', fallbackIdentities: ['missing', 'backup'],
+  const member = { ...group.members[0], harness: undefined, identity: 'pending', fallbackIdentities: ['missing', 'backup', 'local'],
     identityHint: { model: 'author/chat', reasoningEffort: 'max' }, fallbackIdentityHints: { backup: { model: 'other-model' } } };
   const target = { kind: 'group-template', id: 'team' };
   await rpc('templates.save', { id: target.id, group: { ...group, members: [member] } });
@@ -74,30 +74,39 @@ test('the replacement RPCs bind a chosen gateway substitute and resolve a secret
   const applied = await rpc<{ updatedBindings: { lead: { identity: string } } }>('identities.applySeatReplacements', replacement);
   const { templates } = await rpc<{ templates: ListedTemplate[] }>('templates.list');
   assert.deepEqual([templates[0].members[0].identity, templates[0].members[0].fallbackIdentities, templates[0].members[0].fallbackIdentityHints],
-    [applied.updatedBindings.lead.identity, ['missing', 'backup'], { backup: { model: 'other-model' } }]);
+    [applied.updatedBindings.lead.identity, ['missing', 'backup', 'local'], { backup: { model: 'other-model' } }]);
   assert.deepEqual(derived.map(row => [row.model, row.reasoningEffort]), [['cheap', 'low']]);
 
   const pruneTarget = { ...target, id: 'prune' };
   const matched = { ...member, identity: 'pending-match', identityHint: { model: 'other-model' },
     fallbackIdentities: undefined, fallbackIdentityHints: undefined };
   const worker = { ...member, id: 'worker' };
-  const reader = { ...worker, id: 'reader', fallbackIdentityHints: undefined };
+  const reader = { ...worker, id: 'reader', fallbackIdentities: ['missing', 'local', 'backup'], fallbackIdentityHints: undefined };
   await rpc('templates.save', { id: pruneTarget.id, group: { ...group, members: [matched, worker, reader] } });
   const { seatChains } = await rpc<Awaited<ReturnType<typeof inspectSeatIdentityChains>>>('identities.inspectPendingSeats', pruneTarget);
   assert.equal(seatChains[0].entries[0].status, 'matched-existing');
+  assert.deepEqual(seatChains[1].entries[3].resolvedRef, { harness: 'local' });
   const pruned = await rpc<{ updatedBindings: Record<string, unknown> }>('identities.applySeatReplacements', {
     ...pruneTarget, resolutions: { lead: { mode: 'keep' }, worker: { mode: 'keep' } }, missingIdentityPolicy: 'clear',
   });
-  assert.deepEqual(pruned.updatedBindings, { worker: { identity: 'backup' }, reader: { identity: 'backup' } });
+  assert.deepEqual(pruned.updatedBindings, { worker: { identity: 'backup' }, reader: { harness: 'local' } });
   const saved = (await rpc<{ templates: ListedTemplate[] }>('templates.list')).templates.find(row => row.id === pruneTarget.id)!;
-  assert.deepEqual(saved.members.map(row => [row.identity, row.identityHint]),
-    [['pending-match', { model: 'other-model' }], ['backup', { model: 'other-model' }], ['backup', undefined]]);
+  assert.deepEqual(saved.members.map(row => [row.identity, row.harness, row.fallbackIdentities, row.identityHint]),
+    [['pending-match', undefined, undefined, { model: 'other-model' }], ['backup', undefined, ['local'], { model: 'other-model' }],
+      [undefined, 'local', ['backup'], undefined]]);
 
   await rpc('secretary.create', { id: 'writer', enabled: false, identity: 'pending', identityHint: { model: 'chat' },
-    fallbackIdentities: ['missing', 'backup'] });
+    fallbackIdentities: ['missing', 'local', 'backup'] });
   await rpc('identities.applySeatReplacements', { kind: 'secretary-template', id: 'writer', resolutions: {}, missingIdentityPolicy: 'clear' });
   const { config } = await rpc<{ config: SecretaryConfig }>('secretary.get', { secretaryId: 'writer' });
-  assert.deepEqual([config.identity, config.identityHint, config.fallbackIdentities, config.enabled], ['backup', undefined, undefined, false]);
+  assert.deepEqual([config.identity, config.harness, config.identityHint, config.fallbackIdentities, config.enabled],
+    [undefined, 'local', undefined, ['backup'], false]);
+
+  await writeResource(home, 'identity', 'local', { name: 'Saved and awaiting setup' });
+  const [collision] = await auditSeatIdentityChains(home, host, [{
+    slotKey: 'secretary', slotLabel: 'Secretary', fallbackIdentities: ['local'],
+  }], true);
+  assert.equal(collision.entries[0].status, 'missing');
 });
 
 test('backend and rendered candidate effort alignment agree for whitespace and declared restrictions', () => {

@@ -5,7 +5,7 @@ import { configDigest, gatewayDestinationDigest, legacyPermissionIdentity, resol
 import { hikooIdSchema, redactLogText, z } from '@hikoo-core/ai-tide-core';
 import { fallbackConfigSchema, type GroupFallbackConfig } from './contract.js';
 import { isBlockingExhaustion, quotaBucketLabel, quotaWarning, scopedQuota, type GatewayQuota } from './quota.js';
-import { memberRef, memberTools, resolveMemberIdentityName } from './rules.js';
+import { memberRef, memberTools, resolveFallbackRef, resolveMemberIdentityName } from './rules.js';
 import type { SecretaryConfig } from './secretary-store.js';
 import type { ProjectGroup, ProjectGroupMember } from './store.js';
 
@@ -217,10 +217,7 @@ export interface MemberFallbackStatus {
 
 const identityKey = (ref: CoreIdentityRef) => ref.identity ? 'identity:' + ref.identity : 'harness:' + ref.harness;
 
-export function resolveFallbackRef(resources: readonly Resource[], id: string): CoreIdentityRef {
-  const saved = resources.some(row => row.kind === 'identity' && row.id === id);
-  return !saved && resources.some(row => row.kind === 'harness' && row.id === id) ? { harness: id } : { identity: id };
-}
+export { resolveFallbackRef } from './rules.js';
 
 function fallbackCandidateRef(slot: ChainSlot, id: string, catalog: Catalog): CoreIdentityRef | undefined {
   const ref = resolveFallbackRef(catalog.resources, id);

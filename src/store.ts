@@ -594,10 +594,11 @@ export class GroupStore {
     });
     const catalogIssues = new Map([...workspaceIssues, ...catalog.errors, ...core.issues].map(issue => [`${issue.kind}:${issue.file}`, issue]));
     const issues = [...catalogIssues.values(), ...groupIssues];
-    const identities = core.identities.map(({ ref, name, targetId, harnessId, gateway, gatewayName, issues, userTags,
+    const identities = core.identities.map(({ ref, name, targetId, harnessId, gateway, gatewayName, issues, userTags, pendingSetup,
       avatar, tags, description, accountId, accountPool, permissionMode, model, quotaBuckets, quotaScopeBucket, reasoningEffort, contextWindowTokens, systemPrompt, tools, resolvedTools,
       default: isDefault, fromMarket, marketCategories }) => ({
       ref, name, targetId, harnessId, gateway, gatewayName, issues, userTags, avatar, tags, description, accountId, model, reasoningEffort,
+      ...(pendingSetup !== undefined && { pendingSetup }),
       ...(quotaBuckets?.length && { quotaBuckets }),
       ...(quotaScopeBucket && { quotaScopeBucket }), ...(accountPool === true && { accountPool }),
       ...(permissionMode && permissionMode !== 'inherit' && { legacyPermissionMode: permissionMode }),

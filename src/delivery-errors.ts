@@ -1,4 +1,3 @@
-import { isAbsolute } from 'node:path';
 import { isVortexError, type SerializedVortexError } from '@hikoo-core/ai-law-contracts';
 
 export type DeliveryOutcome = 'not-sent' | 'unverified' | 'follow-up-failed';
@@ -9,20 +8,17 @@ export const deliveryFollowUpMessage = '消息已处理，后续操作未能完�
 export const sandboxWriteDeniedMessage = '工作区写入被拒绝。';
 export type SandboxWriteDenial = { code: 'SANDBOX_WRITE_DENIED'; path: string };
 
-const writeCalls = 'open|write|mkdir|rename|unlink|rmdir|copyfile|truncate|symlink|link|chmod';
-const writeCall = new RegExp('^(?:' + writeCalls + ')$');
-const writeDenied = new RegExp("(?:^|\\n)(?:Error: )?EPERM: operation not permitted, (?:"
-  + writeCalls + ") '([^\\r\\n]+?)'(?: -> '([^\\r\\n]+?)')?(?=\\r?$|\\n)", 'm');
+const writeCalls = new Set(['write', 'mkdir', 'rename', 'unlink', 'rmdir', 'copyfile', 'truncate', 'symlink', 'link', 'chmod']);
+const directoryPermissionMessage = '权限不足，请检查目录权限';
 
 export function sandboxWriteDenial(error: unknown): SandboxWriteDenial | undefined {
   const fault = error as (NodeJS.ErrnoException & { details?: { code?: string; sysCode?: string; path?: string; syscall?: string } }) | undefined;
   const syscall = fault?.details?.syscall ?? fault?.syscall;
-  if (syscall && !writeCall.test(syscall)) return;
-  const report = typeof error === 'string' ? error : fault?.message;
-  const match = typeof report === 'string' && writeDenied.exec(report);
-  const structured = fault?.code === 'EPERM' || fault?.details?.sysCode === 'EPERM' || fault?.details?.code === 'SANDBOX_WRITE_DENIED';
-  const path = (structured && (fault?.details?.path ?? fault?.path)) || (match && (match[2] ?? match[1]));
-  if (typeof path === 'string' && isAbsolute(path) && !/[\p{Cc}\u2028\u2029]/u.test(path)) {
+  const path = fault?.details?.path ?? fault?.path;
+  const code = fault?.details?.code ?? fault?.code;
+  const deniedWrite = code === 'SANDBOX_WRITE_DENIED' ||
+    ((fault?.details?.sysCode ?? code) === 'EPERM' && syscall !== undefined && writeCalls.has(syscall));
+  if (deniedWrite && typeof path === 'string' && path) {
     return { code: 'SANDBOX_WRITE_DENIED', path };
   }
 }
@@ -53,8 +49,8 @@ const reasons = new Map([
   ['CONFLICT', '会话状态已变化'],
   ['NOT_FOUND', '找不到对应会话'],
   ['FORBIDDEN', '当前账号没有这项操作权限'],
-  ['EACCES', '当前账号没有访问权限'],
-  ['EPERM', '当前账号没有访问权限'],
+  ['EACCES', directoryPermissionMessage],
+  ['EPERM', directoryPermissionMessage],
   ['ENOSPC', '磁盘空间不足'],
   ['ENOTFOUND', '找不到服务地址，请检查网络连接与设置'],
   ['ECONNREFUSED', '本机服务没有响应，请确认对应应用已打开'],
@@ -72,7 +68,7 @@ export function safeFailureReason(error: unknown, fallback = '所选服务暂未
 
 export function deliveryIssue(error: unknown, attempted: boolean, defaultCode = 'DELIVERY_FAILED') {
   const fault = error as Partial<SerializedVortexError> | null | undefined;
-  const { code, deliveryUncertain, deliveredExternalMessageIds } = fault?.details ?? {};
+  const { code, sysCode, deliveryUncertain, deliveredExternalMessageIds } = fault?.details ?? {};
   const details = sandboxWriteDenial(error);
   const delivered = Array.isArray(deliveredExternalMessageIds) ? deliveredExternalMessageIds.length : 0;
   const outcome: DeliveryOutcome = delivered > 0 ? 'follow-up-failed'
@@ -80,8 +76,10 @@ export function deliveryIssue(error: unknown, attempted: boolean, defaultCode = 
       (rejectedDetails.has(code ?? '') || rejectedCodes.has(fault?.code ?? ''))) ? 'not-sent' : 'unverified';
   const reviewedReason = outcome === 'not-sent' && code === 'NOT_SENT' && isVortexError(error) &&
     error.code === 'UNAVAILABLE' && reviewedNotSentMessages.has(error.message) ? error.message.replace(/。$/, '') : undefined;
-  const reason = details ? sandboxWriteDeniedMessage
-    : outcome === 'unverified' ? deliveryUnverifiedMessage : outcome === 'follow-up-failed' ? deliveryFollowUpMessage
+  const permissionCode = sysCode ?? code ?? fault?.code;
+  const reason = details ? sandboxWriteDeniedMessage : outcome === 'follow-up-failed' ? deliveryFollowUpMessage
+    : permissionCode === 'EACCES' || permissionCode === 'EPERM' ? directoryPermissionMessage
+    : outcome === 'unverified' ? deliveryUnverifiedMessage
     : reviewedReason ?? safeFailureReason(error);
   return { outcome, reason, code: fault?.code ?? defaultCode, detailCode: details?.code ?? code, delivered, ...(details && { details }) };
 }

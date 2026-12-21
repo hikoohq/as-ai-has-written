@@ -1,4 +1,4 @@
-import { invalidArgument, resolveIdentityNameTemplate, type ChatImageAttachment } from '@hikoo-core/ai-law-contracts';
+import { invalidArgument, resolveIdentityNameTemplate, type ChatImageAttachment, type CoreIdentityRef } from '@hikoo-core/ai-law-contracts';
 import type { Group, GroupEvent, GroupMember, Resource } from '@hikoo-core/ai-scroll-spec';
 import type { SandboxWriteDenial } from './delivery-errors.js';
 import { chatBody, type MessageQuote } from './quotes.js';
@@ -252,6 +252,10 @@ export function lastHandled(events: GroupEvent[], memberId: string): Message | u
 }
 export function canDispatch(state: string): boolean { return state === 'idle'; }
 export const memberRef = (member: GroupMember) => member.identity ? { identity: member.identity } : { harness: member.harness! };
+export function resolveFallbackRef(resources: readonly Resource[], id: string): CoreIdentityRef {
+  const saved = resources.some(row => row.kind === 'identity' && row.id === id);
+  return !saved && resources.some(row => row.kind === 'harness' && row.id === id) ? { harness: id } : { identity: id };
+}
 export function memberDisplayName(member: GroupMember, identityName?: string) {
   const raw = member.overrideName?.trim() || member.name;
   return resolveIdentityNameTemplate(raw, identityName, [member.identity, member.harness, member.id]);

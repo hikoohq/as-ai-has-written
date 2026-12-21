@@ -267,14 +267,16 @@ test('groups.list maps core identity options, labels and tools alongside local t
     userTags: ['Private'], fromMarket: true, marketCategories: ['研发'] } satisfies CoreIdentityItem;
   const { gateway: _gateway, gatewayName: _label, ...native } = identity;
   const account = { ...native, ref: { identity: 'managed' }, id: 'managed', accountId: 'review-account' };
+  const pending = { ...native, ref: { identity: 'pending' }, id: 'pending', harnessId: undefined, targetId: undefined, pendingSetup: true };
   t.mock.method(store.host, 'callCapability', async (capability: string, method: string, params: Document) => {
     assert.deepEqual([capability, method, params], ['hikoo.core', 'identities.list',
       { includeDefault: true, includeResolvedTools: true, includeSystemPrompt: true }]);
-    return { identities: [identity, account], issues: [issue] };
+    return { identities: [identity, account, pending], issues: [issue] };
   });
-  const { identities: [row, managed], issues, tools } = await store.list(); const { id: _id, ...expected } = identity;
+  const { identities: [row, managed, pendingRow], issues, tools } = await store.list(); const { id: _id, ...expected } = identity;
   assert.deepEqual(row, { ...expected, accountId: undefined }); assert.deepEqual(issues, [issue]);
   assert.equal(managed.accountId, 'review-account');
+  assert.equal(pendingRow.pendingSetup, true);
   assert.deepEqual([tools.mcps, tools.skills], resolvedTools.map(({ id, name, targetId, digest }) => [{ id, name, targetId, digest }]));
 });
 

@@ -366,7 +366,7 @@ const groupTools = {
   search_member_context: mcpTool(searchContextSchema,
     'Search your own session history. Group leads can search across this group.', { readOnlyHint: true }),
   add_member: mcpTool(teamPlanMemberSchema,
-    'Lead only: add a member from a saved or default identity, optionally creating Git branches and worktrees under that member and starting the session. The workspace root is the default cwd, with or without worktrees. Optional fallbackIdentities lists up to 8 distinct saved identity IDs in preference order.'),
+    'Lead only: add a member from a saved or default identity, optionally creating Git branches and worktrees under that member and starting the session. The workspace root is the default cwd, with or without worktrees. Optional fallbackIdentities lists up to 8 distinct saved or default identity IDs in preference order.'),
   propose_team_plan: mcpTool(z.strictObject({ members: z.array(teamPlanMemberSchema).min(1).max(20), reason }),
     'Lead only: ask the assigned secretary to approve a team plan with identities, optional worktrees and startup preferences. Each member may specify up to 8 distinct saved identity IDs in preference order via fallbackIdentities.'),
   configure_group: mcpTool(z.strictObject({

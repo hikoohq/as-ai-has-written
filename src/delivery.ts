@@ -3,7 +3,8 @@ import { busy, failedPrecondition, HARNESS_STEER_REASONS, invalidArgument, notSu
 import { readCatalog, resolveIdentity, writeCursors, type Document, type Group } from '@hikoo-core/ai-scroll-spec';
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
 import { formatAttachmentPromptBlock, groupImageScope, resolveHarnessImages } from './attachments.js';
-import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage } from './delivery-errors.js';
+import { deliveryFollowUpMessage, deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage,
+  sandboxWriteDenial, sandboxWriteDeniedMessage } from './delivery-errors.js';
 import { classifyRuntimeTurnError, runtimeResult, runtimeTerminal, runtimeTurnInterrupted, sanitizeRuntimeErrorSummary, withCaughtRuntimeError,
   type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { GroupStore, id, idleSettings, isActiveGroup, type GroupHistory, type Project, type Snapshot } from './store.js';
@@ -28,7 +29,7 @@ type CcContext = { messages: Message[]; total: number };
 type Batch = { attempts: Attempt[]; group: Group; cc: CcContext; quoteTargets?: ReadonlyMap<string, Message> };
 const NO_CC: CcContext = { messages: [], total: 0 };
 type ExplicitAttempt = Attempt & { group: Group };
-type Receipt = Pick<DeliveryIntent, 'status' | 'reason' | 'xTurnId' | 'xSteerSessionId'>;
+type Receipt = Pick<DeliveryIntent, 'status' | 'reason' | 'xTurnId' | 'xSteerSessionId' | 'xDeliveryError'>;
 type DeliveryFailure = ReturnType<typeof deliveryIssue> & { sessionId: string; hard?: boolean };
 type FinishOptions = { advanceCursor?: boolean; failure?: DeliveryFailure; targetId?: string };
 type AfterSend = 'drain' | 'recheck' | 'check-rotation';
@@ -45,6 +46,8 @@ const hardDeliveryFailure = ({ code, detailCode }: ReturnType<typeof deliveryIss
   hardDeliveryCodes.has(code) || (detailCode !== undefined && hardDeliveryCodes.has(detailCode));
 
 function sendReceipt(result?: HarnessTurnResult): Receipt {
+  const denied = sandboxWriteDenial(result?.error);
+  if (denied) return { status: 'failed', reason: sandboxWriteDeniedMessage, xDeliveryError: denied };
   if (result?.error && result.complete !== true && !runtimeTurnInterrupted(result.error))
     return { status: 'failed', reason: sanitizeRuntimeErrorSummary(result.error) || deliveryInterruptedMessage };
   const status = deliveryResult(result);
@@ -740,6 +743,7 @@ export class DeliveryQueue {
       }
       const snapshotTarget = (result.status === 'failed' || result.status === 'unverified') && !isIdleReminderCancelled(result.reason);
       await this.store.append(snapshot, { type: 'delivery', messageId: message.id, to: memberId, auto: delivery.auto, ...result,
+        ...(snapshotTarget && failure?.details && { xDeliveryError: failure.details }),
         ...(snapshotTarget && { xTargetSnapshot: { name: member ? memberDisplayName(member) : memberId, targetId } }) });
       if (advanceCursor && result.status === 'delivered') cursor = Math.max(cursor, message.seq);
       if (result.reason === FALLBACK) fallback = true;
@@ -880,9 +884,11 @@ export class DeliveryQueue {
         await this.finish(snapshot, memberId, batch.attempts, ({ previousReason }) => {
           if (queuedReason) return { status: 'queued', reason: mustDeliverBehindCursor(previousReason) || waitsForIdle(previousReason)
             ? previousReason : queuedReason };
-          if (outcome?.failed && outcome.error && !runtimeTurnInterrupted(outcome.error) && !result?.error) return {
-            status: 'failed', reason: sanitizeRuntimeErrorSummary(outcome.error) || deliveryInterruptedMessage,
-          };
+          if (outcome?.failed && outcome.error && !runtimeTurnInterrupted(outcome.error) && !result?.error) {
+            const denied = sandboxWriteDenial(outcome.error);
+            return denied ? { status: 'failed', reason: sandboxWriteDeniedMessage, xDeliveryError: denied }
+              : { status: 'failed', reason: sanitizeRuntimeErrorSummary(outcome.error) || deliveryInterruptedMessage };
+          }
           if (!failure) return sendReceipt(result);
           const unverified = failure.outcome === 'unverified';
           return { status: failure.outcome === 'follow-up-failed' ? 'delivered' : 'failed', reason: failure.reason,

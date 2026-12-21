@@ -409,7 +409,7 @@ async function executeClaimedApproval(deps: SecretaryToolsDeps, approval: Secret
 async function assertGovernedInputAccess(
   templates: GroupTemplates, config: SecretaryConfig, isChief: boolean, action: string, params: Record<string, unknown>,
 ) {
-  if (action === 'groups.create') requireCreateGroupWorkspaceAccess(config, isChief, params, action);
+  if (action === 'groups.create') requireCreateGroupWorkspaceAccess(config, params);
   if (!isChief && (action === 'templates.save' || action === 'templates.extract') && isValidHikooId(params.id) && await templates.has(params.id))
     throw chiefSecretaryRequired(action);
 }
@@ -474,9 +474,9 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
 
 async function proposeCreateGroup(deps: SecretaryToolsDeps, input: SecretaryToolInput<'propose_create_group'>, recordId: string) {
   const { approval, execute } = await deps.chat.store.queue.run(async () => {
-    const { config, isChief } = await deps.requireToolSession(recordId);
+    const { config } = await deps.requireToolSession(recordId);
     assertIdleScope(deps.runningEscalation()?.workspaceId, input.workspaceId ?? '');
-    requireCreateGroupWorkspaceAccess(config, isChief, input, 'propose_create_group');
+    requireCreateGroupWorkspaceAccess(config, input);
     const draft = await prepareCreateGroup(deps, input);
     if (resolveApprovalMode(config) !== 'auto-all') return { approval: await savePendingApproval(deps, draft), execute: false };
     const approval = pendingApproval(draft);
@@ -663,7 +663,7 @@ export async function decideSecretaryApproval(
     }
     if (approve && (approval.kind === 'create-group' || approval.kind === 'team-plan')) {
       if (approval.kind === 'create-group' && approval.createGroup)
-        requireCreateGroupWorkspaceAccess(config, isChief, approval.createGroup, 'propose_create_group');
+        requireCreateGroupWorkspaceAccess(config, approval.createGroup);
       if (approval.kind === 'team-plan' && !teamDecision) {
         assertManagedGroup(config.id, await store.project(approval.workspaceId), isChief, 'secretary.approvals.approve');
       }

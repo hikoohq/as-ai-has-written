@@ -17,7 +17,7 @@ import type { UnboundChannelAccount } from './channel-bridge.js';
 import { isElevatedExecutionPermission, SECRETARY_TOOLS, type GroupToolInput } from './contract.js';
 import type { DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
-import { legacyBindingPermissionMode, resolveChainUsability, type FallbackIdentity } from './fallback.js';
+import { legacyBindingPermissionMode, resolveChainUsability, resolveFallbackRef, type FallbackIdentity } from './fallback.js';
 import { stripSessionSpeed, type SessionSummary } from './members.js';
 import { parseFallbackIdentityHints } from './market-identity-match.js';
 import { deliveries, displayLine, idleWatchNotice, memberDisplayName, memberRef, pendingBatch, resolveMemberIdentityName, SECRETARY_MENTION_PREFIX, type GroupReplyVia, type Message } from './rules.js';
@@ -488,10 +488,18 @@ export class Secretary {
       throw invalidArgument('备选身份不能包含秘书的原身份。', { code: 'FALLBACK_SELF_IDENTITY', secretaryId: config.id, identity: primary });
     }
     const newIdentities = new Set(config.fallbackIdentities.filter(identity => !previous.includes(identity)));
-    if (!newIdentities.size) return;
+    const primaryHarness = config.fallbackOrigin ? config.fallbackOrigin.harness : config.harness;
+    const checkNativeSelf = primaryHarness !== undefined && config.fallbackIdentities.includes(primaryHarness);
+    if (!newIdentities.size && !checkNativeSelf) return;
     const catalog = await readCatalog(this.store.home, ['identity', 'harness']);
-    const targets = new Map(catalog.resources.flatMap(row => row.kind === 'harness' ? [[row.id, row.targetId] as const] : []));
-    const known = catalog.resources.flatMap(row => row.kind === 'identity' && row.harness && newIdentities.has(row.id) ? [targets.get(row.harness)] : []);
+    const refs = [...newIdentities].map(id => resolveFallbackRef(catalog.resources, id));
+    if (checkNativeSelf && resolveFallbackRef(catalog.resources, primaryHarness).harness === primaryHarness) {
+      throw invalidArgument('备选身份不能包含秘书的原身份。', { code: 'FALLBACK_SELF_IDENTITY', secretaryId: config.id, identity: primaryHarness });
+    }
+    const known = refs.flatMap(ref => {
+      const { harness } = resolveIdentity(catalog.resources, ref, {}, true);
+      return harness ? [harness.targetId] : [];
+    });
     if (!known.length) return;
     const members = this.chat.delivery.members, adapters = await members.adapters();
     for (const targetId of known) await members.requireInteractiveHarness(targetId, adapters);
@@ -501,7 +509,7 @@ export class Secretary {
     if (config.enabled && this.fallback) {
       const replacement = await this.fallback.prepareSetupBinding(config);
       if (replacement) {
-        Object.assign(config, { identity: replacement.ref.identity, harness: undefined, nativeSessionId: undefined,
+        Object.assign(config, { identity: replacement.ref.identity, harness: replacement.ref.harness, nativeSessionId: undefined,
           fallbackOrigin: replacement.origin, fallbackRun: { ...replacement.run, switchedAt: new Date().toISOString() } });
         return replacement.notice;
       }

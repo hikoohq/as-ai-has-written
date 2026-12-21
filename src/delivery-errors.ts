@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { isVortexError, type SerializedVortexError } from '@hikoo-core/ai-law-contracts';
 
 export type DeliveryOutcome = 'not-sent' | 'unverified' | 'follow-up-failed';
@@ -5,6 +6,26 @@ export type DeliveryOutcome = 'not-sent' | 'unverified' | 'follow-up-failed';
 export const deliveryUnverifiedMessage = '暂时无法确认消息是否送达。请先查看对应会话，确认没收到再重发。';
 export const deliveryInterruptedMessage = '回复意外中断。请先查看对应会话中已有的内容，再决定是否继续。';
 export const deliveryFollowUpMessage = '消息已处理，后续操作未能完成。请先查看已有结果，无需重发。';
+export const sandboxWriteDeniedMessage = '工作区写入被拒绝。';
+export type SandboxWriteDenial = { code: 'SANDBOX_WRITE_DENIED'; path: string };
+
+const writeCalls = 'open|write|mkdir|rename|unlink|rmdir|copyfile|truncate|symlink|link|chmod';
+const writeCall = new RegExp('^(?:' + writeCalls + ')$');
+const writeDenied = new RegExp("(?:^|\\n)(?:Error: )?EPERM: operation not permitted, (?:"
+  + writeCalls + ") '([^\\r\\n]+?)'(?: -> '([^\\r\\n]+?)')?(?=\\r?$|\\n)", 'm');
+
+export function sandboxWriteDenial(error: unknown): SandboxWriteDenial | undefined {
+  const fault = error as (NodeJS.ErrnoException & { details?: { code?: string; sysCode?: string; path?: string; syscall?: string } }) | undefined;
+  const syscall = fault?.details?.syscall ?? fault?.syscall;
+  if (syscall && !writeCall.test(syscall)) return;
+  const report = typeof error === 'string' ? error : fault?.message;
+  const match = typeof report === 'string' && writeDenied.exec(report);
+  const structured = fault?.code === 'EPERM' || fault?.details?.sysCode === 'EPERM' || fault?.details?.code === 'SANDBOX_WRITE_DENIED';
+  const path = (structured && (fault?.details?.path ?? fault?.path)) || (match && (match[2] ?? match[1]));
+  if (typeof path === 'string' && isAbsolute(path) && !/[\p{Cc}\u2028\u2029]/u.test(path)) {
+    return { code: 'SANDBOX_WRITE_DENIED', path };
+  }
+}
 
 const rejectedCodes = new Set(['BUSY', 'CONFLICT', 'INVALID_ARGUMENT', 'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'NOT_SUPPORTED']);
 const rejectedDetails = new Set([
@@ -52,13 +73,15 @@ export function safeFailureReason(error: unknown, fallback = '所选服务暂未
 export function deliveryIssue(error: unknown, attempted: boolean, defaultCode = 'DELIVERY_FAILED') {
   const fault = error as Partial<SerializedVortexError> | null | undefined;
   const { code, deliveryUncertain, deliveredExternalMessageIds } = fault?.details ?? {};
+  const details = sandboxWriteDenial(error);
   const delivered = Array.isArray(deliveredExternalMessageIds) ? deliveredExternalMessageIds.length : 0;
   const outcome: DeliveryOutcome = delivered > 0 ? 'follow-up-failed'
     : !attempted || deliveryUncertain === false || (deliveryUncertain !== true &&
       (rejectedDetails.has(code ?? '') || rejectedCodes.has(fault?.code ?? ''))) ? 'not-sent' : 'unverified';
   const reviewedReason = outcome === 'not-sent' && code === 'NOT_SENT' && isVortexError(error) &&
     error.code === 'UNAVAILABLE' && reviewedNotSentMessages.has(error.message) ? error.message.replace(/。$/, '') : undefined;
-  const reason = outcome === 'unverified' ? deliveryUnverifiedMessage : outcome === 'follow-up-failed' ? deliveryFollowUpMessage
+  const reason = details ? sandboxWriteDeniedMessage
+    : outcome === 'unverified' ? deliveryUnverifiedMessage : outcome === 'follow-up-failed' ? deliveryFollowUpMessage
     : reviewedReason ?? safeFailureReason(error);
-  return { outcome, reason, code: fault?.code ?? defaultCode, detailCode: code, delivered };
+  return { outcome, reason, code: fault?.code ?? defaultCode, detailCode: details?.code ?? code, delivered, ...(details && { details }) };
 }

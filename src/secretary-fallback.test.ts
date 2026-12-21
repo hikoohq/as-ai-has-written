@@ -246,6 +246,19 @@ test('a disabled secretary can save a pending primary and enable it once install
   assert.equal(f.opened[0].identity, 'pending');
 });
 
+test('secretary fallback accepts a configured harness as the native backup', async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.create({ identity: undefined, harness: 'primary-cli', fallbackIdentities: ['primary-cli'] }), {
+    details: { code: 'FALLBACK_SELF_IDENTITY', secretaryId: 'writer', identity: 'primary-cli' },
+  });
+  await f.create({ fallbackIdentities: ['backup-cli'] });
+  await f.rpc('secretary.fallback.apply', { ...f.target, identityId: 'backup-cli' });
+  const { config } = await f.state();
+  assert.deepEqual([config.identity, config.harness, config.fallbackOrigin], [undefined, 'backup-cli', { identity: 'primary' }]);
+  await f.rpc('secretary.session.start', f.target);
+  assert.equal(f.opened[0].harness, 'backup-cli');
+});
+
 test('enabling with a pending primary adopts the ready backup in prompt mode and retains the original', async t => {
   const f = await fixture(t);
   await writeResource(f.home, 'identity', 'primary', { specVersion: '1', name: 'Pending' }, { replace: true });

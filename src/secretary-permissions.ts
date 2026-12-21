@@ -7,7 +7,7 @@ export const SECRETARY_PERMISSION_DOMAINS = [
 ] as const;
 export type SecretaryPermissionDomain = (typeof SECRETARY_PERMISSION_DOMAINS)[number];
 export type SecretaryPermissions = Record<SecretaryPermissionDomain, boolean>;
-export const CHIEF_ONLY_DOMAINS = ['workspaceAndRepos', 'aiInfraAndTooling', 'channelsAndPlugins'] as const;
+export const CHIEF_ONLY_DOMAINS = ['channelsAndPlugins'] as const;
 export const isChiefOnlyDomain = (domain: SecretaryPermissionDomain) => CHIEF_ONLY_DOMAINS.some(key => key === domain);
 export const chiefSecretaryRequired = (action?: string) => forbidden('This action requires the chief secretary.', {
   code: 'CHIEF_SECRETARY_REQUIRED', ...(action && { action }),

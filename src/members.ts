@@ -14,7 +14,8 @@ import { readProgress } from './progress.js';
 import { fallbackSetupRequired, memberFallbackStatus, unavailableFallbackBindings, withCaughtRuntimeError, type RuntimeTurnObservation } from './fallback.js';
 import type { FallbackStartGuards, ValidateColdStart } from './member-fallback.js';
 import type { AuthorSnapshot, MemberRestartInput } from './contract.js';
-import { deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
+import { deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, sandboxWriteDenial,
+  sandboxWriteDeniedMessage, type DeliveryOutcome, type SandboxWriteDenial } from './delivery-errors.js';
 import type { LiveTurnTracker } from './live-turns.js';
 import { bucketedTargetsFromAdapters, quotaScopeForRoute, quotaScopeOf, scopedQuota, type GatewayQuota } from './quota.js';
 import { remoteTui, TuiTakeover, waitForHeadlessIdle, type TuiTakeoverStatus } from './tui-takeover.js';
@@ -46,14 +47,14 @@ type BeforeColdStart = (member: ProjectGroupMember) => void;
 interface SessionProblem { state: 'exited' | 'error'; reason?: string; warnings?: { code: string }[] }
 interface AutoRecovery { attempts: number; timer?: NodeJS.Timeout; stableTimer?: NodeJS.Timeout }
 interface EarlySessionClose { intentional: boolean; normal: boolean; reason?: string }
-export interface DirectFailure { messageId: string; error: string; ts: string; outcome?: DeliveryOutcome }
+export interface DirectFailure { messageId: string; error: string; ts: string; outcome?: DeliveryOutcome; details?: SandboxWriteDenial }
 const directMessageSchema = z.object({ messageId: z.string(), text: z.string(), createdAt: z.string() });
 const directQueueSchema = z.object({
   sessionId: z.string(), pending: z.array(directMessageSchema), claimed: directMessageSchema.optional(),
 });
 type DirectMessage = z.infer<typeof directMessageSchema>;
 type DirectQueue = z.infer<typeof directQueueSchema>;
-type DirectIssue = { reason: string; outcome: DeliveryOutcome };
+type DirectIssue = { reason: string; outcome: DeliveryOutcome; details?: SandboxWriteDenial };
 type DirectTerminal = { sessionId: string; messageId?: string; issue?: DirectIssue };
 type DirectDispatch = { sessionId: string; messageId: string; runtime?: RuntimeTurnObservation };
 interface MemberLiveStatus {
@@ -81,6 +82,8 @@ const STATELESS_IDLE_MS = 2000;
 const permanentRecoveryErrors = new Set(['FORBIDDEN', 'NOT_FOUND', 'FAILED_PRECONDITION']);
 const isNormalExitReason = (reason?: string) => reason !== undefined && /\(code=0,\s*signal=null\)/i.test(reason);
 function directReceiptIssue(receipt: HarnessTurnResult): DirectIssue | undefined {
+  const details = sandboxWriteDenial(receipt.error);
+  if (details) return { reason: sandboxWriteDeniedMessage, outcome: receipt.accepted ? 'follow-up-failed' : 'not-sent', details };
   if (!receipt.accepted) return { reason: safeFailureReason({ code: receipt.error }, directFailureFallback), outcome: 'not-sent' };
   if (receipt.complete === false || receipt.error) return { reason: deliveryInterruptedMessage, outcome: 'follow-up-failed' };
 }
@@ -1101,10 +1104,11 @@ export class Members {
     this.logger.warn('Could not advance a private member queue.', { code: isVortexError(error) ? error.code : undefined });
   }
 
-  private recordDirectFailure(workspaceId: string, memberId: string, messageId: string, error: string, outcome: DeliveryOutcome) {
+  private recordDirectFailure(workspaceId: string, memberId: string, messageId: string, error: string, outcome: DeliveryOutcome,
+    details?: SandboxWriteDenial) {
     const key = this.key(workspaceId, memberId), failures = this.directFailures.get(key) ?? [];
     this.directFailures.set(key, failures);
-    const failure = { messageId, error, outcome, ts: new Date().toISOString() };
+    const failure = { messageId, error, outcome, ts: new Date().toISOString(), ...(details && { details }) };
     failures.push(failure);
     if (failures.length > 5) failures.shift();
     this.onDirectFailure?.({ workspaceId, memberId, ...failure });
@@ -1179,8 +1183,8 @@ export class Members {
     this.directTurns.set(key, dispatch);
     let acknowledged = queued;
     let caught: RuntimeTurnObservation | undefined;
-    const reportFailure = (reason: string, outcome: DeliveryOutcome) => {
-      if (this.directTurns.get(key) === dispatch) this.recordDirectFailure(workspaceId, memberId, messageId, reason, outcome);
+    const reportFailure = (reason: string, outcome: DeliveryOutcome, details?: SandboxWriteDenial) => {
+      if (this.directTurns.get(key) === dispatch) this.recordDirectFailure(workspaceId, memberId, messageId, reason, outcome, details);
     };
     const release = () => {
       if (this.directTurns.get(key) !== dispatch) return;
@@ -1208,18 +1212,20 @@ export class Members {
     const confirmation = delivery.then(receipt => {
         const issue = directReceiptIssue(receipt);
         if (!issue) return;
-        if (issue.outcome === 'not-sent' && !acknowledged) throw failedPrecondition(issue.reason);
-        reportFailure(issue.reason, issue.outcome);
+        if (issue.outcome === 'not-sent' && !acknowledged)
+          throw issue.details ? forbidden(issue.reason, issue.details) : failedPrecondition(issue.reason);
+        reportFailure(issue.reason, issue.outcome, issue.details);
       }, error => {
         caught = withCaughtRuntimeError(sessionId, messageId, error, dispatch.runtime);
         const issue = deliveryIssue(error, true);
         const outcome = issue.outcome === 'not-sent' ? 'not-sent' : 'unverified';
-        const reason = outcome === 'not-sent' ? issue.reason : deliveryUnverifiedMessage;
+        const reason = outcome === 'not-sent' || issue.details ? issue.reason : deliveryUnverifiedMessage;
         if (!acknowledged) {
+          if (issue.details) throw forbidden(reason, issue.details);
           if (isVortexError(error)) throw new VortexError(error.code, reason, error.details);
           throw failedPrecondition(reason);
         }
-        reportFailure(reason, outcome);
+        reportFailure(reason, outcome, issue.details);
       }).finally(async () => {
         if (this.directTurns.get(key) !== dispatch) return;
         try {

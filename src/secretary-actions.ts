@@ -247,12 +247,9 @@ export function needsActionApproval(config: SecretaryConfig, { action, level }: 
   return level === 'routine' ? mode === 'manual' : level === 'high' && mode !== 'auto-all';
 }
 
-export function requireCreateGroupWorkspaceAccess(
-  config: SecretaryConfig, isChief: boolean, input: { workspace?: unknown; repos?: unknown }, action: string,
-) {
+export function requireCreateGroupWorkspaceAccess(config: SecretaryConfig, input: { workspace?: unknown; repos?: unknown }) {
   const registersRepos = Array.isArray(input.repos) && input.repos.length > 0;
   if (input.workspace === undefined && !registersRepos) return;
-  if (!isChief) throw chiefSecretaryRequired(action);
   requireSecretaryPermission(config, 'workspaceAndRepos');
 }
 

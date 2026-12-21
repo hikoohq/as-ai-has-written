@@ -48,6 +48,7 @@ export const PLUGIN_ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   { code: 'RELAY_ACTIVE', ref: 'AW-1440', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'RELAY_WORKTREE_CLEANUP_FAILED', ref: 'AW-1457', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'RESEND_CONFIRMATION_REQUIRED', ref: 'AW-1469', categories: ['FAILED_PRECONDITION'], retryable: false },
+  { code: 'SANDBOX_WRITE_DENIED', ref: 'AW-1770', categories: ['FORBIDDEN'], retryable: false },
   { code: 'SCHEDULED_TASK_LIMIT_REACHED', ref: 'AW-1710', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'SCHEDULED_TASK_NOT_FOUND', ref: 'AW-1720', categories: ['NOT_FOUND'], retryable: false },
   { code: 'SCHEDULED_TASK_FORBIDDEN', ref: 'AW-1730', categories: ['FORBIDDEN'], retryable: false },

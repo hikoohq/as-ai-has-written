@@ -1,5 +1,6 @@
 import { invalidArgument, resolveIdentityNameTemplate, type ChatImageAttachment } from '@hikoo-core/ai-law-contracts';
 import type { Group, GroupEvent, GroupMember, Resource } from '@hikoo-core/ai-scroll-spec';
+import type { SandboxWriteDenial } from './delivery-errors.js';
 import { chatBody, type MessageQuote } from './quotes.js';
 import type { AuthorSnapshot } from './secretary-store.js';
 import type { ProjectGroup } from './store.js';
@@ -11,8 +12,13 @@ export type Message = Extract<GroupEvent, { type: 'message' }> & {
   attachments?: ChatImageAttachment[]; xAttachmentOnly?: true;
   xAuthorSnapshot?: AuthorSnapshot;
 };
-export type Delivery = Extract<GroupEvent, { type: 'delivery' }> & { xTargetSnapshot?: TargetSnapshot; xSteerSessionId?: string };
-export interface DeliveryIntent { type: 'delivery'; messageId: string; to: string; status: Delivery['status']; auto: boolean; reason?: string; xTurnId?: string; xTargetSnapshot?: TargetSnapshot; xSteerSessionId?: string }
+export type Delivery = Extract<GroupEvent, { type: 'delivery' }> & {
+  xTargetSnapshot?: TargetSnapshot; xSteerSessionId?: string; xDeliveryError?: SandboxWriteDenial;
+};
+export interface DeliveryIntent {
+  type: 'delivery'; messageId: string; to: string; status: Delivery['status']; auto: boolean; reason?: string;
+  xTurnId?: string; xTargetSnapshot?: TargetSnapshot; xSteerSessionId?: string; xDeliveryError?: SandboxWriteDenial;
+}
 export interface SecretaryAuthor extends AuthorSnapshot { id?: string }
 export type GroupReplyVia = 'mention' | 'reply';
 export const SECRETARY_ID = 'secretary';

@@ -3,7 +3,7 @@ import { readCatalog, type Catalog } from '@hikoo-core/ai-scroll-spec';
 import type { KeyedSerialQueue } from '@hikoo-core/ai-tide-core';
 import type { DeliveryQueue } from './delivery.js';
 import { AutoRestoreCooldown, bindingConfigFingerprint, defaultFallbackConfig, fallbackApprovalPending, fallbackSetupRequired, fallbackSwitchNotice, resolveChainUsability,
-  resolveManualFallbackTarget, runtimeFallbackPaused, runtimeTurnInterrupted, RuntimeFailures, secretaryFallbackStatus, unavailableFallbackBindings,
+  resolveFallbackRef, resolveManualFallbackTarget, runtimeFallbackPaused, runtimeTurnInterrupted, RuntimeFailures, secretaryFallbackStatus, unavailableFallbackBindings,
   type FallbackDecision, type FallbackIdentity, type RuntimeFallbackFault, type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { bucketedTargetsFromAdapters, quotaBucketLabel, scopedQuota, type GatewayQuota } from './quota.js';
 import { resolveMemberIdentityName } from './rules.js';
@@ -58,7 +58,7 @@ export class SecretaryFallback {
     const status = await this.status(config, undefined, context), decision = status?.decision;
     if (decision?.decision !== 'fallback' || decision.reason !== 'primary_unavailable')
       throw fallbackSetupRequired();
-    const binding = this.backupBinding(config, decision.recommendedFallback);
+    const binding = this.backupBinding(config, decision.recommendedFallback, context.catalog);
     const name = secretaryDisplayName(config, resolveMemberIdentityName(config, context.catalog.resources));
     return { ...binding, notice: fallbackSwitchNotice(name, status?.recommendedLabel ?? decision.recommendedFallback, decision) };
   }
@@ -105,8 +105,9 @@ export class SecretaryFallback {
         throw failedPrecondition('额度或备选身份状态已变化，请刷新后重试。', { code: 'FALLBACK_RECOMMENDATION_CHANGED', secretaryId });
       if (decision?.decision === 'fallback' && identity === decision.recommendedFallback)
         return this.switchToBackup(slot, config, decision, status?.currentBucket, status?.recommendedLabel, { approvalId }, displayName, context);
-      const label = context.catalog.resources.find(row => row.kind === 'identity' && row.id === identity)?.name ?? identity;
-      const result = await slot.switchFallback(config, this.backupBinding(config, identity, { manual: true }),
+      const binding = this.backupBinding(config, identity, context.catalog, { manual: true });
+      const label = resolveMemberIdentityName(binding.ref, context.catalog.resources) ?? identity;
+      const result = await slot.switchFallback(config, binding,
         `${displayName} 已手动切换至备选身份 ${label} 续跑。`, { approvalId });
       this.runtime.reset(secretaryId);
       return result;
@@ -125,10 +126,10 @@ export class SecretaryFallback {
         slot: config, requestedIdentityId: identity, catalog: context.catalog, adapterTargets: context.targets,
         unavailable: context.unavailable, quota: this.quota, bucketedTargets: context.bucketedTargets,
       }))) continue;
-      const binding = this.backupBinding(config, identity, { fault });
+      const binding = this.backupBinding(config, identity, context.catalog, { fault });
       tried.add(identity);
       binding.run.tried = [...tried];
-      const name = (identity === first ? label : context.catalog.resources.find(row => row.kind === 'identity' && row.id === identity)?.name) ?? identity;
+      const name = (identity === first ? label : resolveMemberIdentityName(binding.ref, context.catalog.resources)) ?? identity;
       try {
         const result = await slot.switchFallback(config, binding, fallbackSwitchNotice(displayName, name, decision, bucket), options);
         this.runtime.reset(config.id);
@@ -145,13 +146,14 @@ export class SecretaryFallback {
     `${displayName} ${cause}，且暂无可用备选身份，已暂停运行。`);
   }
 
-  private backupBinding(config: SecretaryConfig, identity: string, { fault, manual }: { fault?: RuntimeFallbackFault; manual?: boolean } = {}) {
+  private backupBinding(config: SecretaryConfig, identity: string, catalog: Catalog,
+    { fault, manual }: { fault?: RuntimeFallbackFault; manual?: boolean } = {}) {
     const origin = config.fallbackOrigin ?? secretaryBinding(config);
     if (!origin) throw failedPrecondition('请先选择秘书身份。');
     const originFault = config.fallbackRun?.originRuntimeFault ?? (config.fallbackOrigin ? undefined : fault);
     const run = { ...config.fallbackRun, tried: [...new Set([...(config.fallbackRun?.tried ?? []), identity])], stopped: undefined,
       ...(originFault && { originRuntimeFault: originFault }), ...(manual && { manualOverride: true as const }) };
-    return { ref: { identity }, origin, run, ...(fault && { runtimeFailure: true as const }) };
+    return { ref: resolveFallbackRef(catalog.resources, identity), origin, run, ...(fault && { runtimeFailure: true as const }) };
   }
 
   runtimeTurn(secretaryId: string, turn: RuntimeTurnObservation, requeue: () => Promise<boolean>): Promise<RuntimeFallbackOutcome> {

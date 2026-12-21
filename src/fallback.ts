@@ -5,7 +5,7 @@ import { configDigest, gatewayDestinationDigest, legacyPermissionIdentity, resol
 import { hikooIdSchema, redactLogText, z } from '@hikoo-core/ai-tide-core';
 import { fallbackConfigSchema, type GroupFallbackConfig } from './contract.js';
 import { isBlockingExhaustion, quotaBucketLabel, quotaWarning, scopedQuota, type GatewayQuota } from './quota.js';
-import { memberRef, memberTools } from './rules.js';
+import { memberRef, memberTools, resolveMemberIdentityName } from './rules.js';
 import type { SecretaryConfig } from './secretary-store.js';
 import type { ProjectGroup, ProjectGroupMember } from './store.js';
 
@@ -217,6 +217,18 @@ export interface MemberFallbackStatus {
 
 const identityKey = (ref: CoreIdentityRef) => ref.identity ? 'identity:' + ref.identity : 'harness:' + ref.harness;
 
+export function resolveFallbackRef(resources: readonly Resource[], id: string): CoreIdentityRef {
+  const saved = resources.some(row => row.kind === 'identity' && row.id === id);
+  return !saved && resources.some(row => row.kind === 'harness' && row.id === id) ? { harness: id } : { identity: id };
+}
+
+function fallbackCandidateRef(slot: ChainSlot, id: string, catalog: Catalog): CoreIdentityRef | undefined {
+  const ref = resolveFallbackRef(catalog.resources, id);
+  const same = ref.identity !== undefined ? ref.identity === slot.identity || ref.identity === slot.fallbackOrigin?.identity
+    : ref.harness === slot.harness || ref.harness === slot.fallbackOrigin?.harness;
+  return same ? undefined : ref;
+}
+
 export type FallbackIdentity = Pick<CoreIdentityItem, 'ref' | 'pendingSetup' | 'issues'>;
 
 export async function unavailableFallbackBindings(host: PluginHostBridge, identities?: readonly FallbackIdentity[]) {
@@ -246,8 +258,10 @@ export function resolveChainUsability(slot: ChainSlot, catalog: Catalog, adapter
   unavailable: ReadonlySet<string>, tools?: Selection[]) {
   const ref = slot.identity ? { identity: slot.identity } : { harness: slot.harness! };
   const currentReason = bindingUnavailableReason(ref, catalog, adapterTargets, unavailable, tools);
-  const firstAvailableFallback = slot.fallbackIdentities?.find(identity => identity !== slot.identity &&
-    identity !== slot.fallbackOrigin?.identity && !bindingUnavailableReason({ identity }, catalog, adapterTargets, unavailable, tools));
+  const firstAvailableFallback = slot.fallbackIdentities?.find(id => {
+    const candidate = fallbackCandidateRef(slot, id, catalog);
+    return candidate && !bindingUnavailableReason(candidate, catalog, adapterTargets, unavailable, tools);
+  });
   return { currentAvailable: !currentReason, ...(currentReason && { currentReason }),
     ...(firstAvailableFallback && { firstAvailableFallback }), anyAvailable: !currentReason || Boolean(firstAvailableFallback) };
 }
@@ -292,10 +306,9 @@ async function bindingFallbackStatus(slot: ChainSlot,
   const { scope, snapshot: currentQuota } = primaryUnavailable ? {} : await scopedQuota(quota, current, catalog, session, bucketedTargets);
   const available = (ref: CoreIdentityRef) => !bindingUnavailableReason(ref, catalog, adapterTargets, unavailable, tools);
   const candidates = new Map(await Promise.all((runtimeFault || primaryUnavailable || isBlockingExhaustion(currentQuota) ? slot.fallbackIdentities ?? [] : []).map(async identity => {
-    const ref = { identity };
-    const exists = available(ref);
-    const projected = exists ? await scopedQuota(quota, ref, catalog, undefined, bucketedTargets) : undefined;
-    return [identity, { exists: exists && !projected?.poolExhausted, quota: projected?.snapshot }] as const;
+    const ref = fallbackCandidateRef(slot, identity, catalog);
+    const projected = ref && available(ref) ? await scopedQuota(quota, ref, catalog, undefined, bucketedTargets) : undefined;
+    return [identity, { exists: Boolean(projected && !projected.poolExhausted), quota: projected?.snapshot }] as const;
   })));
   const decision = decideFallback({
     nowMs: Date.now(), groupFallback: policy, member: slot, currentQuota,
@@ -317,9 +330,8 @@ async function bindingFallbackStatus(slot: ChainSlot,
       (autoQuota.state === 'ok' && quotaWarning(autoQuota, false) === undefined))
     : !originTracksQuota);
   const blockingBucket = scope?.bucket ?? quotaWarning(currentQuota, false)?.bucket;
-  const recommendedLabel = decision?.decision === 'fallback'
-    ? catalog.resources.find(resource => resource.kind === 'identity' && resource.id === decision.recommendedFallback)?.name
-    : undefined;
+  const recommended = decision?.decision === 'fallback' && resolveFallbackRef(catalog.resources, decision.recommendedFallback);
+  const recommendedLabel = recommended ? resolveMemberIdentityName(recommended, catalog.resources) : undefined;
   return {
     active: Boolean(origin),
     ...(blockingBucket && { currentBucket: blockingBucket }),
@@ -340,9 +352,8 @@ export async function resolveManualFallbackTarget({ slot, requestedIdentityId, d
   const recommended = decision?.decision === 'fallback' ? decision.recommendedFallback : undefined;
   const candidates = requestedIdentityId ? [requestedIdentityId] : recommended ? [...new Set([recommended, ...configured])] : configured;
   for (const identity of candidates) {
-    const ref = { identity };
-    if (identity === slot.identity || identity === slot.fallbackOrigin?.identity ||
-        bindingUnavailableReason(ref, catalog, adapterTargets, unavailable, tools)) continue;
+    const ref = fallbackCandidateRef(slot, identity, catalog);
+    if (!ref || bindingUnavailableReason(ref, catalog, adapterTargets, unavailable, tools)) continue;
     const projected = await scopedQuota(quota, ref, catalog, undefined, bucketedTargets);
     if (!projected.poolExhausted && !isBlockingExhaustion(projected.snapshot)) return identity;
   }

@@ -3,7 +3,7 @@ import { readCatalog } from '@hikoo-core/ai-scroll-spec';
 import type { KeyedSerialQueue } from '@hikoo-core/ai-tide-core';
 import type { DeliveryQueue } from './delivery.js';
 import { AutoRestoreCooldown, bindingConfigFingerprint, defaultFallbackConfig, fallbackSetupRequired, fallbackSwitchNotice, memberFallbackStatus,
-  resolveManualFallbackTarget, runtimeFallbackPaused, runtimeTurnInterrupted, RuntimeFailures, unavailableFallbackBindings,
+  resolveFallbackRef, resolveManualFallbackTarget, runtimeFallbackPaused, runtimeTurnInterrupted, RuntimeFailures, unavailableFallbackBindings,
   type RuntimeFallbackFault, type RuntimeFallbackOutcome, type RuntimeTurnObservation } from './fallback.js';
 import { isColdSession } from './members.js';
 import { bucketedTargetsFromAdapters, quotaBucketLabel, type GatewayQuota } from './quota.js';
@@ -202,10 +202,11 @@ export class MemberFallback {
         if (identity) {
           const manual = action === 'apply' && identity !== recommendation?.recommendedFallback;
           const backup = (from: ProjectGroupMember, identity: string): Change => {
-            const label = catalog.resources.find(row => row.kind === 'identity' && row.id === identity)?.name ?? identity;
+            const ref = resolveFallbackRef(catalog.resources, identity);
+            const label = resolveMemberIdentityName(ref, catalog.resources) ?? identity;
             const originFault = from.fallbackRun?.originRuntimeFault ?? (from.fallbackOrigin ? undefined : runtime?.fault);
             return { kind: 'switch', switchedToBackup: true, startIfStopped: true, member: {
-              ...withBinding(from, { identity }), fallbackOrigin: from.fallbackOrigin ?? memberRef(from),
+              ...withBinding(from, ref), fallbackOrigin: from.fallbackOrigin ?? memberRef(from),
               fallbackRun: { ...from.fallbackRun, tried: [...new Set([...(from.fallbackRun?.tried ?? []), identity])], stopped: undefined,
                 ...(originFault && { originRuntimeFault: originFault }), ...(manual && { manualOverride: true }) },
             }, message: manual || !recommendation ? `${name} 已手动切换至备选身份 ${label} 续跑。`
@@ -276,9 +277,10 @@ export class MemberFallback {
           break;
         } catch (error) {
           if (change.autoRestore && !this.closed) this.cooldown.failed(key, retry);
-          if (!runtimeBackup || !savedMember?.identity || members.isChanging(workspaceId, memberId) ||
+          const failedIdentity = savedMember?.identity ?? savedMember?.harness;
+          if (!runtimeBackup || !savedMember || !failedIdentity || members.isChanging(workspaceId, memberId) ||
               (isVortexError(error) && error.code === 'BUSY')) throw error;
-          const backup = runtimeBackup, failedIdentity = savedMember.identity;
+          const backup = runtimeBackup, failedMember = savedMember;
           let next: Change | undefined;
           const result = await store.updateGroup(workspaceId, group => ({
             ...group, members: group.members.map(member => member.id === memberId ? next!.member : member),
@@ -286,7 +288,8 @@ export class MemberFallback {
             fallbackTransitionMemberId: memberId,
             when: async project => {
               const { group } = project, member = group.members.find(row => row.id === memberId);
-              if (!isActiveGroup(project) || !member || member.disabled || member.identity !== failedIdentity) return false;
+              if (!isActiveGroup(project) || !member || member.disabled ||
+                  member.identity !== failedMember.identity || member.harness !== failedMember.harness) return false;
               const chain = member.fallbackIdentities ?? [];
               const remaining = chain.slice(chain.indexOf(failedIdentity) + 1).filter(id => !member.fallbackRun?.tried.includes(id));
               const identity = await resolveManualFallbackTarget({

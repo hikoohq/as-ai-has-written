@@ -98,17 +98,26 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   const { approval: clear } = await invoke('gateways.save', { id: 'fixture', clearApiKey: true, clearProxyAuth: true });
   await f.reload(); assert.equal((await approve(clear.id)).approval.status, 'approved');
   await assert.rejects(f.secretary('aster', 'delete'), { code: 'CONFLICT', details: { code: 'CHIEF_SECRETARY_HANDOFF_REQUIRED' } });
-  const old = await Promise.all([invoke('gateways.save', { id: 'fixture', clearApiKey: true }), invoke('echoes.sources.save')]);
+  const [{ approval: infra }, { approval: chiefOnly }] =
+    await Promise.all([invoke('gateways.save', { id: 'fixture', clearApiKey: true }), invoke('echoes.sources.save')]);
   await f.secretary('beryl', 'setChief'); await f.reload();
   assert.deepEqual([(await f.state('aster')).isChief, (await f.state('beryl')).isChief], [false, true]);
-  for (const { approval } of old) await assert.rejects(approve(approval.id), denied('CHIEF_SECRETARY_REQUIRED', { action: approval.governedAction?.action }));
-  for (const { approval: { id } } of old) assert.equal((await f.secretary<{ approval: SecretaryApproval }>('aster', 'approvals.reject', { id })).approval.status, 'rejected');
+  assert.equal((await approve(infra.id)).approval.status, 'approved');
+  await assert.rejects(approve(chiefOnly.id), denied('CHIEF_SECRETARY_REQUIRED', { action: 'echoes.sources.save' }));
+  await f.secretary('aster', 'approvals.reject', { id: chiefOnly.id });
   await f.bind('beryl', outside.workspaceId);
-  for (const [action, params] of [['gateways.list', {}], ['preferences.get', {}], ['echoes.list', {}],
+  for (const [action, params] of [['preferences.get', {}], ['echoes.list', {}],
     ['self.configure', { secretaryId: 'beryl' }], ['groups.get', outside], ['groups.historian.get', outside],
     ['historian.jobs.start', { ...ws, targetTier: 'global' }]] as const) await assert.rejects(invoke(action, params), denied('CHIEF_SECRETARY_REQUIRED', { action }));
+  await assert.rejects(invoke('workspaces.list'), denied('PERMISSION_DOMAIN_DISABLED', { domain: 'workspaceAndRepos' }));
+  await edit({ permissions: { workspaceAndRepos: true, channelsAndPlugins: true } });
+  await invoke('workspaces.list');
+  await invoke('gateways.list');
+  await assert.rejects(invoke('channels.list'), denied('CHIEF_SECRETARY_REQUIRED', { action: 'channels.list' }));
   const limited = await f.tool<typeof catalog & { actions: { action: string }[] }>(id, 'list_hikoo_actions');
-  assert.deepEqual(limited.enabledDomains, catalog.enabledDomains); assert.ok(!limited.actions.some(({ action }) => action === 'preferences.get' || action.startsWith('echoes.')));
+  assert.deepEqual(limited.enabledDomains, [...catalog.enabledDomains, 'workspaceAndRepos', 'aiInfraAndTooling']);
+  assert.ok(limited.actions.some(({ action }) => action === 'workspaces.list'));
+  assert.ok(!limited.actions.some(({ action }) => action === 'preferences.get' || action.startsWith('echoes.')));
   assert.deepEqual(await groupIds(), [ws.workspaceId]);
   assert.deepEqual(Object.keys((await invoke<{ workspaceNames: Document }>('historian.knowledge.list')).result.workspaceNames), [ws.workspaceId]);
 });

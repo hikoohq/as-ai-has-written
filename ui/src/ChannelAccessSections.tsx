@@ -2,10 +2,16 @@ import { useState } from "react";
 import {
   Button,
   ConfigSectionCard,
-  formatVortexError,
   useUiBridge,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  formatChannelError,
+  isLarkChannelPlugin,
+  resolveChannelTestSendDisabledReason,
+  validateChannelChatId,
+  validateChannelSenderId,
+} from "./channel-field-validation.js";
 import { t } from "./i18n.js";
 import {
   Icon,
@@ -37,11 +43,15 @@ export function ChannelAccessSections({
   const [newSenderId, setNewSenderId] = useState("");
   const [newSenderLabel, setNewSenderLabel] = useState("");
   const [newSenderPrivateChat, setNewSenderPrivateChat] = useState("");
+  const [senderValidationError, setSenderValidationError] = useState<string | null>(null);
   const [newChatId, setNewChatId] = useState("");
   const [newChatLabel, setNewChatLabel] = useState("");
+  const [chatValidationError, setChatValidationError] = useState<string | null>(null);
 
+  const isLark = isLarkChannelPlugin(pluginId);
   const showPrivateChatInput =
-    pluginId.includes("lark") || Boolean(account.pairing?.allowlist.some((item) => item.privateChatId));
+    isLark || Boolean(account.pairing?.allowlist.some((item) => item.privateChatId));
+  const testSendDisabledReason = resolveChannelTestSendDisabledReason(account);
 
   const runPairing = async (payload: {
     action: "start" | "addSender" | "revoke";
@@ -50,6 +60,21 @@ export function ChannelAccessSections({
     privateChatId?: string;
   }) => {
     if (!bridge || busyAction) return;
+    if (payload.action === "addSender") {
+      const senderErr = validateChannelSenderId(pluginId, payload.senderId ?? "");
+      if (senderErr) {
+        setSenderValidationError(senderErr);
+        return;
+      }
+      if (payload.privateChatId) {
+        const privateChatErr = validateChannelChatId(pluginId, payload.privateChatId, { optional: true });
+        if (privateChatErr) {
+          setSenderValidationError(privateChatErr);
+          return;
+        }
+      }
+      setSenderValidationError(null);
+    }
     setBusyAction(`pair:${payload.action}`);
     onNotice(null);
     try {
@@ -58,6 +83,7 @@ export function ChannelAccessSections({
         setNewSenderId("");
         setNewSenderLabel("");
         setNewSenderPrivateChat("");
+        setSenderValidationError(null);
       }
       await onRefresh();
       onStatus(
@@ -68,7 +94,7 @@ export function ChannelAccessSections({
             : "已撤销该发件人授权。",
       );
     } catch (err) {
-      const msg = formatVortexError(err);
+      const msg = formatChannelError(err);
       onNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
@@ -78,6 +104,12 @@ export function ChannelAccessSections({
 
   const handleUpsertBinding = async (binding: ChannelBinding) => {
     if (!bridge || busyAction) return;
+    const chatErr = validateChannelChatId(pluginId, binding.externalChatId);
+    if (chatErr) {
+      setChatValidationError(chatErr);
+      return;
+    }
+    setChatValidationError(null);
     setBusyAction(`bind:${binding.externalChatId}`);
     onNotice(null);
     try {
@@ -88,10 +120,11 @@ export function ChannelAccessSections({
       });
       setNewChatId("");
       setNewChatLabel("");
+      setChatValidationError(null);
       await onRefresh();
       onStatus("外部会话已添加到当前账号。");
     } catch (err) {
-      const msg = formatVortexError(err);
+      const msg = formatChannelError(err);
       onNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
@@ -107,14 +140,14 @@ export function ChannelAccessSections({
       await onRefresh();
       onStatus("已移除该外部会话记录。");
     } catch (err) {
-      onStatus(formatVortexError(err), true);
+      onStatus(formatChannelError(err), true);
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleSendTest = async (externalChatId: string) => {
-    if (!bridge || busyAction) return;
+    if (!bridge || busyAction || testSendDisabledReason) return;
     setBusyAction(`send:${externalChatId}`);
     onNotice(null);
     try {
@@ -122,7 +155,7 @@ export function ChannelAccessSections({
       onNotice({ tone: "ok", text: `已通过账号「${account.label || accountId}」向 ${externalChatId} 发送测试消息。` });
       onStatus(`已向 ${externalChatId} 发送测试消息。`);
     } catch (err) {
-      const msg = formatVortexError(err);
+      const msg = formatChannelError(err);
       onNotice({ tone: "error", text: msg });
       onStatus(msg, true);
     } finally {
@@ -181,8 +214,12 @@ export function ChannelAccessSections({
             <input
               className="sp-input sp-input--mono"
               value={newSenderId}
-              placeholder="手动添加发件人 ID"
-              onChange={(e) => setNewSenderId(e.target.value)}
+              aria-invalid={senderValidationError ? "true" : undefined}
+              placeholder={isLark ? "ou_xxx" : "手动添加发件人 ID"}
+              onChange={(e) => {
+                setNewSenderId(e.target.value);
+                if (senderValidationError) setSenderValidationError(null);
+              }}
             />
             <input
               className="sp-input"
@@ -194,8 +231,11 @@ export function ChannelAccessSections({
               <input
                 className="sp-input sp-input--mono"
                 value={newSenderPrivateChat}
-                placeholder="私聊 chat_id（选填）"
-                onChange={(e) => setNewSenderPrivateChat(e.target.value)}
+                placeholder={isLark ? "oc_xxx" : "私聊 chat_id（选填）"}
+                onChange={(e) => {
+                  setNewSenderPrivateChat(e.target.value);
+                  if (senderValidationError) setSenderValidationError(null);
+                }}
               />
             )}
             <Button
@@ -214,6 +254,11 @@ export function ChannelAccessSections({
               添加白名单
             </Button>
           </div>
+          {senderValidationError && (
+            <p className="sp-field-error" role="alert">
+              {senderValidationError}
+            </p>
+          )}
         </ConfigSectionCard>
       )}
 
@@ -239,6 +284,8 @@ export function ChannelAccessSections({
                   <Button
                     size="small"
                     variant="quiet"
+                    disabled={Boolean(testSendDisabledReason)}
+                    title={testSendDisabledReason ?? undefined}
                     busy={busyAction === `send:${binding.externalChatId}`}
                     onClick={() => void handleSendTest(binding.externalChatId)}
                   >
@@ -262,8 +309,12 @@ export function ChannelAccessSections({
           <input
             className="sp-input sp-input--mono"
             value={newChatId}
-            placeholder="外部聊天 ID（配对后通常自动登记）"
-            onChange={(e) => setNewChatId(e.target.value)}
+            aria-invalid={chatValidationError ? "true" : undefined}
+            placeholder={isLark ? "oc_xxx" : "外部聊天 ID（配对后通常自动登记）"}
+            onChange={(e) => {
+              setNewChatId(e.target.value);
+              if (chatValidationError) setChatValidationError(null);
+            }}
           />
           <input
             className="sp-input"
@@ -289,6 +340,11 @@ export function ChannelAccessSections({
             添加会话
           </Button>
         </div>
+        {chatValidationError && (
+          <p className="sp-field-error" role="alert">
+            {chatValidationError}
+          </p>
+        )}
       </ConfigSectionCard>
     </>
   );

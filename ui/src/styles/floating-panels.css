@@ -1,12 +1,12 @@
-/* #4 Floating popovers (z-index: 2050), resizable right sidebar,
+/* Floating panels (below modal backdrop 1200 / transient popover 2100), resizable right sidebar,
    reading-first ProgressBar timeline, IdleAlertsBar & SecretaryApprovals.
    Only --sp-* tokens. */
 
-/* ---- Shared floating panel surface (below 2090 ConfirmDialog / 2100 Select) ---- */
+/* ---- Shared floating panel surface (below 1200 modal / 2100 transient popover) ---- */
 
 .written-floating-panel {
   position: fixed;
-  z-index: var(--sp-z-popover);
+  z-index: var(--sp-z-floating);
   box-sizing: border-box;
   display: flex;
   flex-direction: column;

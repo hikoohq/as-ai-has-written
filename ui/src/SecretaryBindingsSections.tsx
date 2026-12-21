@@ -9,12 +9,17 @@ import {
   PaperSegmented,
   Select,
   StatusBadge,
-  formatVortexError,
+  focusFormField,
   usePaperToast,
   useUiBridge,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { formatWrittenError as formatVortexError } from "./written-errors.js";
+import {
+  validateSecretaryAttachCwd,
+  validateSecretaryAttachSessionId,
+} from "./secretary-draft-sync.js";
 import {
   affectedChannelAccountsForSecretary,
   buildSecretaryDeleteDialogCopy,
@@ -103,6 +108,7 @@ export function SecretaryBindingsSections({
 
   const [attachId, setAttachId] = useState(config.nativeSessionId ?? "");
   const [attachCwd, setAttachCwd] = useState(config.cwd ?? "");
+  const [attachSubmitAttempted, setAttachSubmitAttempted] = useState(false);
   const [attachBusy, setAttachBusy] = useState(false);
   const [nativeCandidates, setNativeCandidates] = useState<NativeSessionCandidate[]>([]);
   const [nativeStatus, setNativeStatus] = useState<"unavailable" | "unsupported" | null>(null);
@@ -148,6 +154,7 @@ export function SecretaryBindingsSections({
   useEffect(() => {
     setAttachId(config.nativeSessionId ?? "");
     setAttachCwd(config.cwd ?? "");
+    setAttachSubmitAttempted(false);
     setConfirmDelete(false);
     setConfirmRemount(false);
   }, [secretaryId, config.nativeSessionId, config.cwd]);
@@ -318,8 +325,27 @@ export function SecretaryBindingsSections({
     }
   };
 
+  const attachIdError =
+    attachSubmitAttempted || attachId.trim().length > 0
+      ? validateSecretaryAttachSessionId(attachId) ?? undefined
+      : undefined;
+  const attachCwdError =
+    attachCwd.trim().length > 0 ? validateSecretaryAttachCwd(attachCwd) ?? undefined : undefined;
+
   const handleAttach = async () => {
-    if (!bridge || attachBusy || !attachId.trim()) return;
+    if (!bridge || attachBusy) return;
+    setAttachSubmitAttempted(true);
+    const idErr = validateSecretaryAttachSessionId(attachId);
+    if (idErr) {
+      toast.push({ tone: "error", text: idErr });
+      focusFormField("sec-edit-native-id");
+      return;
+    }
+    const cwdErr = validateSecretaryAttachCwd(attachCwd);
+    if (cwdErr) {
+      toast.push({ tone: "error", text: cwdErr });
+      return;
+    }
     setAttachBusy(true);
     try {
       await bridge.invoke("secretary.session.attach", {
@@ -327,6 +353,7 @@ export function SecretaryBindingsSections({
         nativeSessionId: attachId.trim(),
         ...(attachCwd.trim() ? { cwd: attachCwd.trim() } : {}),
       });
+      setAttachSubmitAttempted(false);
       await onRefresh();
       const msg = t("written.sec.native.attachedOk", "已绑定原生会话（{id}）。", { id: shortNativeId(attachId) });
       toast.push({ tone: "ok", text: msg, sound: "knock" });
@@ -736,16 +763,24 @@ export function SecretaryBindingsSections({
           </div>
         </Field>
         <div className="sp-form-row">
-          <Field label={t("written.sec.native.idLabel", "原生会话编号")} htmlFor="sec-edit-native-id">
+          <Field
+            label={t("written.sec.native.idLabel", "原生会话编号")}
+            htmlFor="sec-edit-native-id"
+            error={attachIdError}
+          >
             <input
               id="sec-edit-native-id"
               className="sp-input sp-input--mono"
+              aria-invalid={attachIdError ? "true" : undefined}
               value={attachId}
               placeholder={t("written.sec.native.idPh", "选择上方会话，或手动粘贴原生会话编号")}
               onChange={(e) => setAttachId(e.target.value)}
             />
           </Field>
-          <Field label={t("written.sec.native.cwdLabel", "原会话工作目录（选填）")}>
+          <Field
+            label={t("written.sec.native.cwdLabel", "原会话工作目录（选填）")}
+            error={attachCwdError}
+          >
             <DirectoryPickerField
               value={attachCwd}
               onChange={setAttachCwd}

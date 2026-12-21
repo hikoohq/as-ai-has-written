@@ -7,13 +7,17 @@ import {
   Notice,
   Select,
   focusFormField,
-  formatVortexError,
   usePaperToast,
   useUiBridge,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import {
+  resolveInlineWorkspaceForSubmit,
+  validateInlineWorkspaceBeforeSubmit,
+} from "./inline-workspace-submit.js";
 import { buildRelayPermissionOptions, RELAY_DEFAULT_PERMISSION_MODE } from "./relay-presentation.js";
+import { formatWrittenError } from "./written-errors.js";
 import {
   EmptyEngineScanBar,
   IdentitySelect,
@@ -194,25 +198,30 @@ export function RelayCreateDrawer({
   );
 
   const workspaceSelectRef = useRef<WorkspaceSelectHandle | null>(null);
+  const titleTooLongError =
+    Array.from(title.trim()).length > 120
+      ? t("written.relay.rename.tooLongErr", "标题不超过 120 字。")
+      : undefined;
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!bridge || saving) return;
     setSubmitAttempted(true);
-    const pendingInlineCreate = Boolean(workspaceSelectRef.current?.isCreateOpen());
-    if (!workspaceId && !pendingInlineCreate) {
-      toast.push({
-        tone: "error",
-        text: t("written.relay.create.workspaceRequiredErr", "请先选择一个工作区，或点击右侧「+ 新建工作区」就地创建。"),
-      });
-      focusFormField("relay-create-ws");
+    const wsPreflight = validateInlineWorkspaceBeforeSubmit(workspaceSelectRef.current, workspaceId);
+    if (!wsPreflight.ok) {
+      if (wsPreflight.reason === "missing-workspace") {
+        toast.push({
+          tone: "error",
+          text: t("written.relay.create.workspaceRequiredErr", "请先选择一个工作区，或点击右侧「+ 新建工作区」就地创建。"),
+        });
+        focusFormField("relay-create-ws");
+      }
       return;
     }
-    if (pendingInlineCreate) {
-      const wsErr = workspaceSelectRef.current?.validatePendingCreate();
-      if (wsErr) {
-        return;
-      }
+    if (titleTooLongError) {
+      toast.push({ tone: "error", text: titleTooLongError });
+      focusFormField("relay-create-title");
+      return;
     }
     const decoded = decodeSecretaryIdentityKey(identityKey);
     const identityRef: RelayIdentityRef | undefined = decoded.identity
@@ -223,20 +232,18 @@ export function RelayCreateDrawer({
 
     setSaving(true);
     try {
-      let resolvedWorkspaceId = workspaceId;
-      if (workspaceSelectRef.current?.isCreateOpen()) {
-        const createdId = await workspaceSelectRef.current.commitPendingCreate();
-        if (!createdId) return;
-        resolvedWorkspaceId = createdId;
-      }
-      if (!resolvedWorkspaceId) {
-        toast.push({
-          tone: "error",
-          text: t("written.relay.create.workspaceRequiredErr", "请先选择一个工作区，或点击右侧「+ 新建工作区」就地创建。"),
-        });
-        focusFormField("relay-create-ws");
+      const wsResolved = await resolveInlineWorkspaceForSubmit(workspaceSelectRef.current, workspaceId);
+      if (!wsResolved.ok) {
+        if (wsResolved.reason === "missing-workspace") {
+          toast.push({
+            tone: "error",
+            text: t("written.relay.create.workspaceRequiredErr", "请先选择一个工作区，或点击右侧「+ 新建工作区」就地创建。"),
+          });
+          focusFormField("relay-create-ws");
+        }
         return;
       }
+      const resolvedWorkspaceId = wsResolved.workspaceId;
       const meta = await bridge.invoke<RelayThreadMeta>("relay.create", {
         workspaceId: resolvedWorkspaceId,
         permissionMode,
@@ -247,7 +254,7 @@ export function RelayCreateDrawer({
       onCreated(meta);
       onClose();
     } catch (err) {
-      toast.push({ tone: "error", text: formatVortexError(err) });
+      toast.push({ tone: "error", text: formatWrittenError(err) });
     } finally {
       setSaving(false);
     }
@@ -393,13 +400,17 @@ export function RelayCreateDrawer({
             />
           </Field>
 
-          <Field label={t("written.relay.create.titleLabel", "线程标题（可选）")} htmlFor="relay-create-title">
+          <Field
+            label={t("written.relay.create.titleLabel", "线程标题（可选）")}
+            htmlFor="relay-create-title"
+            error={titleTooLongError}
+          >
             <input
               id="relay-create-title"
               data-drawer-autofocus=""
               className="sp-input"
+              aria-invalid={titleTooLongError ? "true" : undefined}
               value={title}
-              maxLength={120}
               placeholder={t("written.relay.create.titlePlaceholder", "例如：架构排查与补丁联调（留空自动取首条消息）")}
               onChange={(e) => setTitle(e.target.value)}
             />

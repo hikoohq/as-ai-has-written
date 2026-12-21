@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import {
   EXECUTION_PERMISSION_MODES,
   isExecutionPermissionMode,
@@ -75,12 +75,14 @@ import { buildScopedPreviewId } from "./preview-helpers.js";
 import {
   buildRelayPermissionOptions,
   classifyHandoffEvent,
+  decodeRelayIdentityRefFromKey,
   formatCheckpointAnchor,
   formatCheckpointCardTitle,
   formatCheckpointFocus,
   formatHandoffDividerText,
   formatSummarizingHint,
   formatSyncModeBrief,
+  indexRelaySubagents,
   resolveHistoricalSubagentRun,
   resolveRelayActivityState,
   resolveRelayPermissionMode,
@@ -102,6 +104,10 @@ import {
   resolveEffectiveNativeCommands,
   usePrivateSlash,
 } from "./usePrivateSlash.js";
+import {
+  useRegisterWorkbenchFileGuard,
+  type WorkbenchFileDirtyGuard,
+} from "./useWorkbenchUnsavedFileGuard.js";
 import { useChatScrollAnchor } from "./useChatScrollAnchor.js";
 import {
   AvatarBadge,
@@ -142,13 +148,7 @@ import {
 
 const RELAY_INITIAL_EVENT_LIMIT = 300;
 const RELAY_MAX_EVENT_LIMIT = 500;
-
-function refFromKey(key: string): RelayIdentityRef | undefined {
-  const decoded = decodeSecretaryIdentityKey(key);
-  if (decoded.identity) return { identity: decoded.identity };
-  if (decoded.harness) return { harness: decoded.harness };
-  return undefined;
-}
+const refFromKey = decodeRelayIdentityRefFromKey;
 
 export interface RelayWorkspaceViewProps {
   previews: ChatPreviews;
@@ -160,6 +160,7 @@ export interface RelayWorkspaceViewProps {
   refreshSignal: number;
   filesSignal?: WorkspaceFilesSignal;
   visible: boolean;
+  fileDirtyGuardRef?: MutableRefObject<WorkbenchFileDirtyGuard | null>;
   onBack?: () => void;
   onOpenWorkspace: (workspaceId: string, tab?: string) => void;
   onRefreshCatalog: () => Promise<void>;
@@ -178,6 +179,7 @@ export function RelayWorkspaceView({
   refreshSignal,
   filesSignal,
   visible,
+  fileDirtyGuardRef,
   onBack,
   onOpenWorkspace,
   onRefreshCatalog,
@@ -268,15 +270,7 @@ export function RelayWorkspaceView({
   const pendingJumpRef = useRef<MessageQuote | null>(null);
   const expandingJumpRef = useRef(false);
 
-  const subagentMap = useMemo(
-    () =>
-      new Map(
-        (detail?.subagents ?? [])
-          .filter((sub): sub is typeof sub => Boolean(sub && typeof sub.id === "string" && sub.id))
-          .map((sub) => [sub.id, sub]),
-      ),
-    [detail?.subagents],
-  );
+  const subagentMap = useMemo(() => indexRelaySubagents(detail?.subagents), [detail?.subagents]);
 
   const itemKeys = useMemo(() => {
     const keys: string[] = [];
@@ -370,14 +364,8 @@ export function RelayWorkspaceView({
     () => buildScopedPreviewId("relay", threadId),
     [threadId],
   );
-  const rightDrawerGuardRef = useRef<((proceed: () => void) => void) | null>(null);
-  const guardDrawerThen = useCallback((proceed: () => void) => {
-    if (rightDrawerGuardRef.current) {
-      rightDrawerGuardRef.current(proceed);
-      return;
-    }
-    proceed();
-  }, []);
+  const rightDrawerGuardRef = useRef<WorkbenchFileDirtyGuard | null>(null);
+  const guardDrawerThen = useRegisterWorkbenchFileGuard(fileDirtyGuardRef, rightDrawerGuardRef);
   const handleOpenFileLink = useCallback(
     (file: FileLinkTarget) => {
       guardDrawerThen(() => {

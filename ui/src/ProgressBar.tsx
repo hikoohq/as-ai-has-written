@@ -8,6 +8,7 @@ import {
   PopoverPortal,
   Select,
   StatusBadge,
+  dialogStack,
   useAnchoredPopover,
   type StatusTone,
 } from "@hikoo-core/ai-weaver-ui/react";
@@ -209,6 +210,19 @@ export function ProgressBar({
     if (!focusFilter) return;
     setOpen(true);
   }, [focusFilter]);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeIfModalOpened = () => {
+      if (dialogStack.topLayer()) {
+        setMenuOpen(false);
+        setOpen(false);
+        setZoomed(false);
+      }
+    };
+    closeIfModalOpened();
+    return dialogStack.subscribe(closeIfModalOpened);
+  }, [open]);
 
   const closeOpsMenu = (restore: boolean) => {
     setMenuOpen(false);

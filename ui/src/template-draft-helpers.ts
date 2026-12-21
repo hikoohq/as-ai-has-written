@@ -1,0 +1,244 @@
+import { deepEqualSlice, type ActionMenuItem } from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
+import {
+  decodeIdentityRef,
+  resolveMemberNamesForSave,
+  type MemberDraft,
+} from "./GroupMemberFields.js";
+import {
+  resolveFallbackDraftValues,
+  resolvePrimaryIdentityId,
+  validateMemberFallbackIdentities,
+} from "./member-fallback.js";
+import {
+  isExplicitPermissionMode,
+  memberDisplayName,
+  type GroupFallbackConfig,
+  type GroupFallbackMode,
+  type GroupMember,
+  type GroupTemplateItem,
+  type IdentityOption,
+  type ToolSelection,
+} from "./types.js";
+
+export type TemplateSubTab = "basic" | "members" | "collab";
+
+export interface TemplateBasicSlice {
+  name: string;
+  avatar: string;
+  description: string;
+  leadMemberId: string;
+}
+
+export interface TemplateCollabSlice {
+  sharedTools: ToolSelection[];
+  fallbackMaxWaitHours: string;
+  fallbackMode: GroupFallbackMode;
+  rules: string;
+}
+
+export interface TemplatePageDraft {
+  basic: TemplateBasicSlice;
+  userTags: string[];
+  members: MemberDraft[];
+  collab: TemplateCollabSlice;
+}
+
+export interface TemplateDraftPreview {
+  name: string;
+  avatar?: string;
+  memberCount: number;
+}
+
+export interface TemplateSavePayload {
+  id?: string;
+  description?: string;
+  userTags?: string[];
+  group: {
+    specVersion: "1";
+    name: string;
+    avatar?: string;
+    leadMemberId: string;
+    leadDispatchOnly?: boolean;
+    allowNonLeadSecretaryContact?: boolean;
+    rules: string;
+    sharedTools?: ToolSelection[];
+    idleWatch?: GroupTemplateItem["idleWatch"];
+    patrol?: GroupTemplateItem["patrol"];
+    fallback?: GroupFallbackConfig;
+    members: GroupMember[];
+  };
+}
+
+export interface TemplateDetailActionCallbacks {
+  template: GroupTemplateItem;
+  onOpenEvaluate?: (template: GroupTemplateItem) => void;
+  onOpenPublish?: (template: GroupTemplateItem) => void;
+  onClone?: (template: GroupTemplateItem) => void;
+  onRequestDelete?: (template: GroupTemplateItem) => void;
+}
+
+function stripMemberKey(m: MemberDraft) {
+  const { key: _key, ...rest } = m;
+  return rest;
+}
+
+export function equalTemplateMemberDrafts(a: readonly MemberDraft[], b: readonly MemberDraft[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!deepEqualSlice(stripMemberKey(a[i]), stripMemberKey(b[i]))) return false;
+  }
+  return true;
+}
+
+export function equalTemplateDraft(a: TemplatePageDraft, b: TemplatePageDraft): boolean {
+  return (
+    deepEqualSlice(a.basic, b.basic) &&
+    deepEqualSlice(a.userTags, b.userTags) &&
+    equalTemplateMemberDrafts(a.members, b.members) &&
+    deepEqualSlice(a.collab, b.collab)
+  );
+}
+
+export function templateToBasic(tpl: GroupTemplateItem | null): TemplateBasicSlice {
+  if (!tpl) return { name: "", avatar: "", description: "", leadMemberId: "lead" };
+  return {
+    name: tpl.name,
+    avatar: tpl.avatar ?? "",
+    description: tpl.description ?? "",
+    leadMemberId: tpl.leadMemberId,
+  };
+}
+
+export function templateToCollab(tpl: GroupTemplateItem | null, defaultRules: string): TemplateCollabSlice {
+  const fb = resolveFallbackDraftValues(tpl?.fallback);
+  if (!tpl) {
+    return {
+      sharedTools: [],
+      fallbackMaxWaitHours: fb.maxWaitHours,
+      fallbackMode: fb.mode,
+      rules: defaultRules,
+    };
+  }
+  return {
+    sharedTools: tpl.sharedTools ? tpl.sharedTools.map((item) => ({ ...item })) : [],
+    fallbackMaxWaitHours: fb.maxWaitHours,
+    fallbackMode: fb.mode,
+    rules: tpl.rules ?? "",
+  };
+}
+
+export function pickPreservedTemplateGroupFlags(
+  existing: Pick<GroupTemplateItem, "leadDispatchOnly" | "allowNonLeadSecretaryContact"> | null | undefined,
+): { leadDispatchOnly?: true; allowNonLeadSecretaryContact?: true } {
+  return {
+    ...(existing?.leadDispatchOnly === true ? { leadDispatchOnly: true as const } : {}),
+    ...(existing?.allowNonLeadSecretaryContact === true ? { allowNonLeadSecretaryContact: true as const } : {}),
+  };
+}
+
+export function buildTemplateDetailActionItems({
+  template,
+  onOpenEvaluate,
+  onOpenPublish,
+  onClone,
+  onRequestDelete,
+}: TemplateDetailActionCallbacks): ActionMenuItem[] {
+  return [
+    {
+      id: "evaluate",
+      label: t("written.templates.evaluate", "评测"),
+      hidden: !onOpenEvaluate,
+      onSelect: () => onOpenEvaluate?.(template),
+    },
+    {
+      id: "publish",
+      label: t("written.templates.publish", "发布到市场"),
+      hidden: !onOpenPublish,
+      onSelect: () => onOpenPublish?.(template),
+    },
+    {
+      id: "clone",
+      label: t("written.templates.clone", "克隆模板"),
+      hidden: !onClone,
+      onSelect: () => onClone?.(template),
+    },
+    {
+      id: "delete",
+      label: t("written.templates.delete", "删除模板"),
+      danger: true,
+      separatorBefore: true,
+      hidden: !onRequestDelete,
+      onSelect: () => onRequestDelete?.(template),
+    },
+  ];
+}
+
+export function parseTemplateMembersSlice(params: {
+  list: readonly MemberDraft[];
+  identities: readonly IdentityOption[];
+  identityByValue: ReadonlyMap<string, IdentityOption>;
+  knownNamedIdentityIds: ReadonlySet<string>;
+}): GroupMember[] | string {
+  const { list, identities, identityByValue, knownNamedIdentityIds } = params;
+  if (list.length === 0) return "模板至少需要 1 名成员岗位。";
+  const seen = new Map<string, number>();
+  const parsedMembers: GroupMember[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const m = list[i];
+    const mId = m.id.trim();
+    if (!mId) return `第 ${i + 1} 位成员缺少 ID。`;
+    const prevIdx = seen.get(mId);
+    if (prevIdx !== undefined) {
+      return `模板没能保存，第 ${prevIdx} 位和第 ${i + 1} 位成员使用了相同的 ID「${mId}」。请修改其中一个后再保存。`;
+    }
+    seen.set(mId, i + 1);
+    const decoded = decodeIdentityRef(m.identityRef);
+    const matchedIdentity = identityByValue.get(m.identityRef);
+    const resolvedNames = resolveMemberNamesForSave(m, matchedIdentity?.name);
+    const displayLabel =
+      memberDisplayName(
+        { id: mId, name: resolvedNames.name, overrideName: resolvedNames.overrideName, ...decoded },
+        identities,
+      ) || mId;
+    if (!decoded.identity && !decoded.harness) return `成员「${displayLabel}」需要指定一个底层身份。`;
+    if (!resolvedNames.name) return `成员「${mId}」缺少名称。`;
+    const primaryId = resolvePrimaryIdentityId({ identityRef: m.identityRef });
+    const fbCheck = validateMemberFallbackIdentities(m.fallbackIdentities, primaryId, knownNamedIdentityIds);
+    if (!fbCheck.ok) {
+      if (fbCheck.code === "FALLBACK_SELF_IDENTITY") {
+        return t("written.fallback.err.selfIdentity", "成员「{name}」的备选身份链不能包含自身主身份。", { name: displayLabel });
+      }
+      if (fbCheck.code === "FALLBACK_INVALID_ID") {
+        return t("written.fallback.err.invalidId", "成员「{name}」的备选身份 ID「{id}」格式无效。", {
+          name: displayLabel,
+          id: fbCheck.identityId ?? "",
+        });
+      }
+      return t("written.fallback.err.limitExceeded", "成员「{name}」的备选身份最多可配置 8 项。", { name: displayLabel });
+    }
+    const keptHints =
+      m.fallbackIdentityHints && fbCheck.ids.length > 0
+        ? Object.fromEntries(
+            Object.entries(m.fallbackIdentityHints).filter(([k]) => fbCheck.ids.includes(k)),
+          )
+        : undefined;
+    parsedMembers.push({
+      id: mId,
+      name: resolvedNames.name,
+      ...(resolvedNames.overrideName ? { overrideName: resolvedNames.overrideName } : {}),
+      ...(m.overrideAvatar?.trim() ? { overrideAvatar: m.overrideAvatar.trim() } : {}),
+      role: m.role.trim(),
+      ...decoded,
+      ...(isExplicitPermissionMode(m.permissionMode) ? { permissionMode: m.permissionMode } : {}),
+      ...(m.memoryMode === "stateless" ? { memoryMode: "stateless" as const } : {}),
+      ...(m.identityHint ? { identityHint: { ...m.identityHint } } : {}),
+      ...(m.recommendedHarness ? { recommendedHarness: m.recommendedHarness } : {}),
+      ...(fbCheck.ids.length > 0 ? { fallbackIdentities: fbCheck.ids } : {}),
+      ...(keptHints && Object.keys(keptHints).length > 0 ? { fallbackIdentityHints: keptHints } : {}),
+      ...(m.instructions.trim() ? { instructions: m.instructions } : {}),
+      ...(m.tools.length > 0 ? { tools: m.tools.map((item) => ({ ...item })) } : {}),
+    });
+  }
+  return parsedMembers;
+}

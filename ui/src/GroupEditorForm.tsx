@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { isValidHikooId } from "@hikoo-core/ai-law-contracts";
 import {
   AiContextIndicator,
   Button,
@@ -17,13 +16,11 @@ import {
   usePersistedSubView,
   useUiBridge,
   useUiLocale,
-  validateHikooIdInput,
   type ConfigSubTabItem,
   type PageSaveBarDirtySection,
   type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
-  readRecentWorkspaceIds,
   recordRecentWorkspace,
   toWorkspaceSelectOption,
   useWrittenIdentityContext,
@@ -35,11 +32,6 @@ import {
 import { AdvancedConfigDisclosure } from "./AdvancedConfigDisclosure.js";
 import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
 import { t } from "./i18n.js";
-function normalizePathForMatch(raw: string): string {
-  const trimmed = raw.trim();
-  if (/^[/\\]+$/.test(trimmed) || /^[A-Za-z]:[/\\]+$/.test(trimmed)) return trimmed;
-  return trimmed.replace(/[/\\]+$/g, "");
-}
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import {
   isOrgChartConflictError,
@@ -47,7 +39,6 @@ import {
   useOrgChartDraft,
   type GroupOrgChartUpdateInput,
 } from "./OrgChartEditorSection.js";
-import type { OrgChartGetResult } from "./org-chart-types.js";
 import {
   decodeIdentityRef,
   encodeIdentityRef,
@@ -55,24 +46,46 @@ import {
   LeadDispatchOnlySwitch,
   makeMemberDraft,
   memberDraftDisplayName,
-  RESERVED_MEMBER_IDS_ALL,
-  RESERVED_MEMBER_IDS_LEGACY,
   resolveMemberNamesForSave,
   type MemberDraft,
 } from "./GroupMemberFields.js";
+import {
+  equalCollabSlice,
+  equalGroupDraft,
+  equalMemberDrafts,
+  GROUP_SUB_TABS,
+  groupToBasicSlice,
+  groupToCollabSlice,
+  normalizeCoSecretaries,
+  normalizePathForMatch,
+  parseGroupCollabSlice,
+  parseGroupMembersSlice,
+  pickDefaultAvailableWorkspace,
+  pickDefaultEnabledSecretaryId,
+  seedToBasicSlice,
+  seedToCollabSlice,
+  selectionCarriesSkill,
+  type GroupBasicSlice,
+  type GroupCollabSlice,
+  type GroupDraftPreview,
+  type GroupPageDraft,
+  type GroupSubTab,
+  type GroupUpdateResult,
+} from "./group-editor-draft.js";
+export type { GroupDraftPreview, GroupUpdateResult };
+import {
+  resolveInlineWorkspaceForSubmit,
+  validateInlineWorkspaceBeforeSubmit,
+} from "./inline-workspace-submit.js";
 import { hasAuthQuotaError } from "./identity-options.js";
 import { GroupSourceBar, type PortableGroupSeed } from "./GroupSourceBar.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
 import {
   parseGroupFallbackInput,
   resolveFallbackDraftValues,
-  resolvePrimaryIdentityId,
-  validateMemberFallbackIdentities,
 } from "./member-fallback.js";
 import {
   IdleWatchSection,
-  makeLaneDraft,
-  type IdleWatchLaneDraft,
   type IdleWatchMemberItem,
 } from "./IdleWatchSection.js";
 import { BuiltinMcpCard } from "./BuiltinMcpCard.js";
@@ -80,18 +93,13 @@ import { ToolSelectionField } from "./ToolSelectionField.js";
 import {
   applyAllowNonLeadSecretaryContact,
   clearStaleSubViewHash,
-  groupAllowsNonLeadSecretaryContact,
-  groupLifecycle,
   Icon,
   memberDisplayName,
   type AdapterCapabilitiesMap,
   type Group,
-  type GroupFallbackMode,
   type GroupMember,
   type GroupSummary,
   type IdentityOption,
-  type IdleWatchLane,
-  type IdleWatchMode,
   type MemberStatusItem,
   type SecretarySummary,
   type ToolCatalog,
@@ -101,183 +109,6 @@ import {
 
 const OFFICIAL_LEAD_SKILL_ID = "hikoo-group-lead";
 const EMPTY_STATUS_MAP: ReadonlyMap<string, MemberStatusItem> = new Map();
-
-export interface GroupUpdateResult {
-  orgChart?: OrgChartGetResult;
-}
-
-function pickDefaultAvailableWorkspace(list: readonly WorkspaceItem[]): string {
-  const active = list.filter((w) => !w.archived);
-  const recent = readRecentWorkspaceIds();
-  for (const id of recent) {
-    if (active.some((w) => w.id === id)) return id;
-  }
-  return active[0]?.id ?? "";
-}
-
-type GroupSubTab = "basic" | "members" | "collab" | "org";
-const GROUP_SUB_TABS: readonly GroupSubTab[] = ["basic", "members", "collab", "org"];
-
-interface GroupBasicSlice {
-  groupName: string;
-  avatar: string;
-  leadMemberId: string;
-  lifecycle: "active" | "paused" | "completed";
-  secretaryId: string;
-  coSecretaryIds: string[];
-  leadFullControl: boolean;
-  leadDispatchOnly: boolean;
-  allowNonLeadSecretaryContact: boolean;
-}
-
-function normalizeCoSecretaries(ids: readonly string[] | undefined, primaryId: string): string[] {
-  const primary = primaryId.trim();
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of ids ?? []) {
-    const id = raw.trim();
-    if (!id || id === primary || seen.has(id)) continue;
-    seen.add(id);
-    out.push(id);
-  }
-  return out;
-}
-
-interface GroupCollabSlice {
-  sharedTools: ToolSelection[];
-  idleEnabled: boolean;
-  idleMode: IdleWatchMode;
-  idleMinutes: string;
-  escalateMinutes: string;
-  laneRepeatMinutes: string;
-  idleLanes: IdleWatchLaneDraft[];
-  patrolEnabled: boolean;
-  patrolInterval: string;
-  patrolMemberId: string;
-  sessionRotationMb: string;
-  fallbackMaxWaitHours: string;
-  fallbackMode: GroupFallbackMode;
-  rules: string;
-}
-
-function selectionCarriesSkill(
-  sel: ToolSelection,
-  comboMap: ReadonlyMap<string, { items: { kind: string; id: string }[] }>,
-): boolean {
-  if (sel.kind === "skill") return true;
-  if (sel.kind === "combination") return Boolean(comboMap.get(sel.id)?.items.some((item) => item.kind === "skill"));
-  return false;
-}
-
-function stripMemberKey(m: MemberDraft) {
-  const { key: _key, persistedId: _persistedId, ...rest } = m;
-  return rest;
-}
-
-function equalMemberDrafts(a: readonly MemberDraft[], b: readonly MemberDraft[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (!deepEqualSlice(stripMemberKey(a[i]), stripMemberKey(b[i]))) return false;
-  }
-  return true;
-}
-
-function stripLaneKeys(list: readonly IdleWatchLaneDraft[]): IdleWatchLane[] {
-  return list.map(({ id, name, memberIds }) => ({ id, name, memberIds: [...memberIds] }));
-}
-
-interface GroupPageDraft {
-  basic: GroupBasicSlice;
-  members: MemberDraft[];
-  collab: GroupCollabSlice;
-}
-
-function equalCollabSlice(a: GroupCollabSlice, b: GroupCollabSlice): boolean {
-  const { idleLanes: lanesA, ...restA } = a;
-  const { idleLanes: lanesB, ...restB } = b;
-  return deepEqualSlice(restA, restB) && deepEqualSlice(stripLaneKeys(lanesA), stripLaneKeys(lanesB));
-}
-
-function equalGroupDraft(a: GroupPageDraft, b: GroupPageDraft): boolean {
-  return (
-    deepEqualSlice(a.basic, b.basic) &&
-    equalMemberDrafts(a.members, b.members) &&
-    equalCollabSlice(a.collab, b.collab)
-  );
-}
-
-function groupToBasicSlice(g: Group | null, fallbackLead = "lead"): GroupBasicSlice {
-  if (!g) {
-    return {
-      groupName: "",
-      avatar: "",
-      leadMemberId: fallbackLead,
-      lifecycle: "active",
-      secretaryId: "",
-      coSecretaryIds: [],
-      leadFullControl: true,
-      leadDispatchOnly: false,
-      allowNonLeadSecretaryContact: false,
-    };
-  }
-  const primary = g.secretaryId ?? "";
-  const rawCo = (g as Group & { coSecretaryIds?: readonly string[] }).coSecretaryIds;
-  return {
-    groupName: g.name,
-    avatar: g.avatar ?? "",
-    leadMemberId: g.leadMemberId,
-    lifecycle: groupLifecycle(g),
-    secretaryId: primary,
-    coSecretaryIds: normalizeCoSecretaries(rawCo, primary),
-    leadFullControl: g.leadFullControl !== false,
-    leadDispatchOnly: g.leadDispatchOnly === true,
-    allowNonLeadSecretaryContact: groupAllowsNonLeadSecretaryContact(g),
-  };
-}
-
-function groupToCollabSlice(g: Group | null, defaultRules: string): GroupCollabSlice {
-  const fb = resolveFallbackDraftValues(g?.fallback);
-  if (!g) {
-    return {
-      sharedTools: [],
-      idleEnabled: true,
-      idleMode: "team",
-      idleMinutes: "2",
-      escalateMinutes: "10",
-      laneRepeatMinutes: "",
-      idleLanes: [],
-      patrolEnabled: false,
-      patrolInterval: "2",
-      patrolMemberId: "",
-      sessionRotationMb: "20",
-      fallbackMaxWaitHours: fb.maxWaitHours,
-      fallbackMode: fb.mode,
-      rules: defaultRules,
-    };
-  }
-  return {
-    sharedTools: g.sharedTools ? g.sharedTools.map((item) => ({ ...item })) : [],
-    idleEnabled: g.idleWatch?.enabled !== false,
-    idleMode: g.idleWatch?.mode === "lanes" ? "lanes" : "team",
-    idleMinutes: String(g.idleWatch?.leadMinutes ?? 2),
-    escalateMinutes: String(g.idleWatch?.escalateMinutes ?? 10),
-    laneRepeatMinutes: g.idleWatch?.laneRepeatMinutes !== undefined ? String(g.idleWatch.laneRepeatMinutes) : "",
-    idleLanes: (g.idleWatch?.lanes ?? []).map((lane) => makeLaneDraft(lane)),
-    patrolEnabled: g.patrol?.enabled === true,
-    patrolInterval: String(g.patrol?.intervalMinutes ?? 2),
-    patrolMemberId: g.patrol?.memberId ?? "",
-    sessionRotationMb: String(g.sessionRotation?.maxFileSizeMb ?? 20),
-    fallbackMaxWaitHours: fb.maxWaitHours,
-    fallbackMode: fb.mode,
-    rules: g.rules ?? "",
-  };
-}
-
-export interface GroupDraftPreview {
-  name: string;
-  avatar?: string;
-  memberCount: number;
-}
 
 export interface GroupEditorFormProps {
   active: boolean;
@@ -455,23 +286,16 @@ export function GroupEditorForm({
     latestServerGroupRef.current = editingGroup;
   }
 
+  const defaultSecretaryId = useMemo(
+    () => pickDefaultEnabledSecretaryId(secretaries),
+    [secretaries],
+  );
+
   const serverBasic = useMemo<GroupBasicSlice>(() => {
     if (mode === "edit" && editingGroup) return groupToBasicSlice(editingGroup);
-    if (initialSeed) {
-      return {
-        groupName: initialSeed.name,
-        avatar: initialSeed.avatar ?? "",
-        leadMemberId: initialSeed.leadMemberId,
-        lifecycle: "active",
-        secretaryId: "",
-        coSecretaryIds: [],
-        leadFullControl: true,
-        leadDispatchOnly: initialSeed.leadDispatchOnly === true,
-        allowNonLeadSecretaryContact: groupAllowsNonLeadSecretaryContact(initialSeed),
-      };
-    }
-    return groupToBasicSlice(null);
-  }, [mode, editingGroup, initialSeed]);
+    if (initialSeed) return seedToBasicSlice(initialSeed, defaultSecretaryId);
+    return groupToBasicSlice(null, "lead", defaultSecretaryId);
+  }, [mode, editingGroup, initialSeed, defaultSecretaryId]);
 
   const serverMembers = useMemo<MemberDraft[]>(() => {
     if (mode === "edit" && editingGroup) {
@@ -489,28 +313,7 @@ export function GroupEditorForm({
 
   const serverCollab = useMemo<GroupCollabSlice>(() => {
     if (mode === "edit" && editingGroup) return groupToCollabSlice(editingGroup, defaultRules);
-    if (initialSeed) {
-      const seedFb = resolveFallbackDraftValues(initialSeed.fallback);
-      return {
-        sharedTools: initialSeed.sharedTools ? initialSeed.sharedTools.map((item) => ({ ...item })) : [],
-        idleEnabled: initialSeed.idleWatch?.enabled !== false,
-        idleMode: initialSeed.idleWatch?.mode === "lanes" ? "lanes" : "team",
-        idleMinutes: String(initialSeed.idleWatch?.leadMinutes ?? 2),
-        escalateMinutes: String(initialSeed.idleWatch?.escalateMinutes ?? 10),
-        laneRepeatMinutes:
-          initialSeed.idleWatch?.laneRepeatMinutes !== undefined
-            ? String(initialSeed.idleWatch.laneRepeatMinutes)
-            : "",
-        idleLanes: (initialSeed.idleWatch?.lanes ?? []).map((lane) => makeLaneDraft(lane)),
-        patrolEnabled: initialSeed.patrol?.enabled === true,
-        patrolInterval: String(initialSeed.patrol?.intervalMinutes ?? 2),
-        patrolMemberId: initialSeed.patrol?.memberId ?? "",
-        sessionRotationMb: "20",
-        fallbackMaxWaitHours: seedFb.maxWaitHours,
-        fallbackMode: seedFb.mode,
-        rules: initialSeed.rules ?? "",
-      };
-    }
+    if (initialSeed) return seedToCollabSlice(initialSeed);
     return groupToCollabSlice(null, defaultRules);
   }, [mode, editingGroup, initialSeed, defaultRules]);
 
@@ -697,58 +500,31 @@ export function GroupEditorForm({
     setPrefillCreateRoot("");
     setSaveError("");
     pageDraft.setDraft({
-      basic: groupToBasicSlice(null),
+      basic: groupToBasicSlice(null, "lead", defaultSecretaryId),
       members: makeBlankLeadMembers(),
       collab: groupToCollabSlice(null, defaultRules),
     });
     setBasicSubmitAttempted(false);
     setCollabSubmitAttempted(false);
-  }, [availableWorkspaces, defaultRules, makeBlankLeadMembers, pageDraft]);
+  }, [availableWorkspaces, defaultRules, defaultSecretaryId, makeBlankLeadMembers, pageDraft]);
 
   const applySeed = useCallback(
     (seed: PortableGroupSeed) => {
       setWorkspaceChoice("");
       setPrefillCreateRoot("");
       setSaveError("");
-      const seedFb = resolveFallbackDraftValues(seed.fallback);
       pageDraft.setDraft({
-        basic: {
-          groupName: seed.name,
-          avatar: seed.avatar ?? "",
-          leadMemberId: seed.leadMemberId,
-          lifecycle: "active",
-          secretaryId: "",
-          coSecretaryIds: [],
-          leadFullControl: true,
-          leadDispatchOnly: seed.leadDispatchOnly === true,
-          allowNonLeadSecretaryContact: groupAllowsNonLeadSecretaryContact(seed),
-        },
+        basic: seedToBasicSlice(seed, defaultSecretaryId),
         members:
           seed.members.length > 0
             ? seed.members.map((m) => makeMemberDraft(m, "", identities))
             : makeBlankLeadMembers(),
-        collab: {
-          sharedTools: seed.sharedTools ? seed.sharedTools.map((item) => ({ ...item })) : [],
-          idleEnabled: seed.idleWatch?.enabled !== false,
-          idleMode: seed.idleWatch?.mode === "lanes" ? "lanes" : "team",
-          idleMinutes: String(seed.idleWatch?.leadMinutes ?? 2),
-          escalateMinutes: String(seed.idleWatch?.escalateMinutes ?? 10),
-          laneRepeatMinutes:
-            seed.idleWatch?.laneRepeatMinutes !== undefined ? String(seed.idleWatch.laneRepeatMinutes) : "",
-          idleLanes: (seed.idleWatch?.lanes ?? []).map((lane) => makeLaneDraft(lane)),
-          patrolEnabled: seed.patrol?.enabled === true,
-          patrolInterval: String(seed.patrol?.intervalMinutes ?? 2),
-          patrolMemberId: seed.patrol?.memberId ?? "",
-          sessionRotationMb: "20",
-          fallbackMaxWaitHours: seedFb.maxWaitHours,
-          fallbackMode: seedFb.mode,
-          rules: seed.rules ?? "",
-        },
+        collab: seedToCollabSlice(seed),
       });
       setBasicSubmitAttempted(false);
       setCollabSubmitAttempted(false);
     },
-    [identities, makeBlankLeadMembers, pageDraft],
+    [defaultSecretaryId, identities, makeBlankLeadMembers, pageDraft],
   );
 
   // Live preview group for OrgChartEditorSection so adding/disabling members in Tab 2
@@ -1082,275 +858,21 @@ export function GroupEditorForm({
   // Validators for each slice
   const parseMembersSlice = (
     draftList: readonly MemberDraft[],
-  ): GroupMember[] | { error: string; memberKey?: string; focusId?: string } => {
-    if (draftList.length === 0) {
-      return { error: t("written.groups.err.membersMinOne", "至少需要 1 名成员。") };
-    }
-    const seenIds = new Map<string, number>();
-    const parsedMembers: GroupMember[] = [];
-    for (let i = 0; i < draftList.length; i += 1) {
-      const m = draftList[i];
-      const mId = m.id.trim();
-      if (!mId) {
-        return {
-          error: t("written.groups.err.memberIdMissing", "第 {index} 位成员缺少 ID。", { index: i + 1 }),
-          memberKey: m.key,
-          focusId: "member-modal-id",
-        };
-      }
-      const prevIdx = seenIds.get(mId);
-      if (prevIdx !== undefined) {
-        return {
-          error: t(
-            "written.groups.err.memberIdDuplicate",
-            "项目组没能保存，第 {first} 位和第 {second} 位成员使用了相同的 ID「{id}」。请修改其中一个后再保存。",
-            { first: prevIdx, second: i + 1, id: mId },
-          ),
-          memberKey: m.key,
-          focusId: "member-modal-id",
-        };
-      }
-      const reservedForMember =
-        !isCreate && m.persistedId === "secretary" && mId === "secretary"
-          ? RESERVED_MEMBER_IDS_LEGACY
-          : RESERVED_MEMBER_IDS_ALL;
-      const idCheck = validateHikooIdInput(mId, {
-        required: true,
-        reservedIds: reservedForMember,
-      });
-      if (!idCheck.valid) {
-        return {
-          error: idCheck.message,
-          memberKey: m.key,
-          focusId: "member-modal-id",
-        };
-      }
-      seenIds.set(mId, i + 1);
-      const decoded = decodeIdentityRef(m.identityRef);
-      const matchedIdentity = identityByValue.get(m.identityRef);
-      const resolvedNames = resolveMemberNamesForSave(m, matchedIdentity?.name);
-      const displayLabel =
-        memberDisplayName(
-          { id: mId, name: resolvedNames.name, overrideName: resolvedNames.overrideName, ...decoded },
-          identities,
-        ) || mId;
-      if (!decoded.identity && !decoded.harness) {
-        return {
-          error: t("written.groups.err.memberIdentityRequired", "成员「{name}」需要选择一个底层身份。", {
-            name: displayLabel,
-          }),
-          memberKey: m.key,
-        };
-      }
-      const isPendingNamedIdentity = Boolean(decoded.identity && isValidHikooId(decoded.identity));
-      if (
-        !knownIdentityRefs.has(m.identityRef) &&
-        !isPendingNamedIdentity &&
-        (!m.disabled ||
-          m.identityRef !== encodeIdentityRef(latestServerGroupRef.current?.members.find((orig) => orig.id === mId)))
-      ) {
-        return {
-          error: t(
-            "written.groups.err.memberIdentityMissing",
-            "成员「{name}」绑定的身份已不存在，请重新选择可用身份。",
-            { name: displayLabel },
-          ),
-          memberKey: m.key,
-        };
-      }
-      if (!resolvedNames.name) {
-        return {
-          error: t("written.groups.err.memberNameRequired", "成员「{id}」缺少显示名称。", { id: mId }),
-          memberKey: m.key,
-        };
-      }
-      const primaryId = resolvePrimaryIdentityId({
-        identityRef: m.identityRef,
-        fallbackOrigin: m.fallbackOrigin,
-      });
-      const fbCheck = validateMemberFallbackIdentities(m.fallbackIdentities, primaryId, knownNamedIdentityIds);
-      if (!fbCheck.ok) {
-        if (fbCheck.code === "FALLBACK_SELF_IDENTITY") {
-          return {
-            error: t("written.fallback.err.selfIdentity", "成员「{name}」的备选身份链不能包含自身主身份。", {
-              name: displayLabel,
-            }),
-            memberKey: m.key,
-          };
-        }
-        if (fbCheck.code === "FALLBACK_INVALID_ID") {
-          return {
-            error: t("written.fallback.err.invalidId", "成员「{name}」的备选身份 ID「{id}」格式无效。", {
-              name: displayLabel,
-              id: fbCheck.identityId ?? "",
-            }),
-            memberKey: m.key,
-          };
-        }
-        return {
-          error: t("written.fallback.err.limitExceeded", "成员「{name}」的备选身份最多可配置 8 项。", {
-            name: displayLabel,
-          }),
-          memberKey: m.key,
-        };
-      }
-      const keptHints =
-        m.fallbackIdentityHints && fbCheck.ids.length > 0
-          ? Object.fromEntries(
-              Object.entries(m.fallbackIdentityHints).filter(([k]) => fbCheck.ids.includes(k)),
-            )
-          : undefined;
-      const row: GroupMember = {
-        id: mId,
-        name: resolvedNames.name,
-        ...(resolvedNames.overrideName ? { overrideName: resolvedNames.overrideName } : {}),
-        ...(m.overrideAvatar?.trim() ? { overrideAvatar: m.overrideAvatar.trim() } : {}),
-        role: m.role.trim(),
-        ...decoded,
-        ...(m.permissionMode !== undefined ? { permissionMode: m.permissionMode } : {}),
-        ...(m.memoryMode === "stateless" ? { memoryMode: "stateless" as const } : {}),
-        ...(m.identityHint ? { identityHint: { ...m.identityHint } } : {}),
-        ...(m.recommendedHarness ? { recommendedHarness: m.recommendedHarness } : {}),
-        ...(fbCheck.ids.length > 0 ? { fallbackIdentities: fbCheck.ids } : !isCreate ? { fallbackIdentities: [] } : {}),
-        ...(keptHints && Object.keys(keptHints).length > 0 ? { fallbackIdentityHints: keptHints } : {}),
-        ...(m.fallbackOrigin ? { fallbackOrigin: { ...m.fallbackOrigin } } : {}),
-        ...(m.disabled ? { disabled: true } : {}),
-      };
-      if (m.instructions.trim()) row.instructions = m.instructions;
-      if (m.tools.length > 0) row.tools = m.tools.map((item) => ({ ...item }));
-      if (m.cwd.trim()) row.cwd = m.cwd.trim();
-      parsedMembers.push(row);
-    }
-    if (!parsedMembers.some((m) => !m.disabled)) {
-      return { error: t("written.groups.err.membersActiveMinOne", "至少需要 1 名已启用成员。") };
-    }
-    return parsedMembers;
-  };
+  ): GroupMember[] | { error: string; memberKey?: string; focusId?: string } =>
+    parseGroupMembersSlice({
+      draftList,
+      isCreate,
+      identities,
+      identityByValue,
+      knownIdentityRefs,
+      knownNamedIdentityIds,
+      latestServerGroup: latestServerGroupRef.current,
+    });
 
   const parseCollabSlice = (
     slice: GroupCollabSlice,
     validMemberIds: ReadonlySet<string>,
-  ):
-    | Pick<Group, "sharedTools" | "idleWatch" | "patrol" | "sessionRotation" | "fallback" | "rules">
-    | { error: string; fieldId?: string } => {
-    const idleMinNum = Number.parseInt(slice.idleMinutes, 10);
-    const escalateMinNum = Number.parseInt(slice.escalateMinutes, 10);
-    if (slice.idleEnabled) {
-      if (!Number.isSafeInteger(idleMinNum) || idleMinNum < 1 || idleMinNum > 1440) {
-        return {
-          error: t("written.groups.err.idleMin", "空闲提醒负责人间隔需为 1～1440 分钟。"),
-          fieldId: "grp-idle-min",
-        };
-      }
-      if (!Number.isSafeInteger(escalateMinNum) || escalateMinNum <= idleMinNum || escalateMinNum > 1440) {
-        return {
-          error: t("written.groups.err.escalateMin", "转交提醒时间需大于提醒负责人间隔（且 ≤ 1440 分钟）。"),
-          fieldId: "grp-esc-min",
-        };
-      }
-    }
-    const rawLaneRepeat = slice.laneRepeatMinutes.trim();
-    let laneRepeatNum: number | undefined;
-    if (rawLaneRepeat !== "") {
-      laneRepeatNum = Number.parseInt(rawLaneRepeat, 10);
-      if (!/^\d+$/.test(rawLaneRepeat) || !Number.isSafeInteger(laneRepeatNum) || laneRepeatNum < 0 || laneRepeatNum > 1440) {
-        return {
-          error: t("written.groups.err.laneRepeat", "角色组复提醒间隔需为 0～1440 的整数（0 关闭，留空同首报间隔）。"),
-          fieldId: "grp-lane-repeat-min",
-        };
-      }
-    }
-    const rawRotateMb = slice.sessionRotationMb.trim();
-    let rotateMbNum: number | undefined;
-    if (rawRotateMb !== "") {
-      rotateMbNum = Number.parseInt(rawRotateMb, 10);
-      if (!/^\d+$/.test(rawRotateMb) || !Number.isSafeInteger(rotateMbNum) || rotateMbNum < 0 || rotateMbNum > 1024) {
-        return {
-          error: t("written.groups.err.sessionRotateMb", "单次会话记录上限需为 0～1024 的整数（0 表示关闭）。"),
-          fieldId: "grp-session-rotate-mb",
-        };
-      }
-    }
-    const normalizedLanes: IdleWatchLane[] = [];
-    const usedLaneIds = new Set<string>();
-    for (let i = 0; i < slice.idleLanes.length; i += 1) {
-      const raw = slice.idleLanes[i];
-      const laneName = raw.name.replace(/[\r\n]+/g, " ").trim();
-      if (!laneName) {
-        if (slice.idleEnabled && slice.idleMode === "lanes") {
-          return {
-            error: t("written.groups.err.laneNameRequired", "请为第 {index} 个角色组填写名称。", { index: i + 1 }),
-            fieldId: `grp-idle-lane-${raw.key}`,
-          };
-        }
-        continue;
-      }
-      if (Array.from(laneName).length > 60) {
-        return {
-          error: t("written.groups.err.laneNameTooLong", "角色组「{prefix}…」名称需在 60 字以内。", {
-            prefix: laneName.slice(0, 12),
-          }),
-          fieldId: `grp-idle-lane-${raw.key}`,
-        };
-      }
-      let laneId = raw.id.trim();
-      if (!laneId || usedLaneIds.has(laneId)) {
-        let n = i + 1;
-        while (usedLaneIds.has(`lane-${n}`)) n += 1;
-        laneId = `lane-${n}`;
-      }
-      usedLaneIds.add(laneId);
-      const memberIds = [...new Set(raw.memberIds.filter((mid) => validMemberIds.has(mid)))];
-      normalizedLanes.push({ id: laneId, name: laneName, memberIds });
-    }
-    const patrolMinNum = Number.parseInt(slice.patrolInterval, 10);
-    if (slice.patrolEnabled && (!Number.isSafeInteger(patrolMinNum) || patrolMinNum < 1 || patrolMinNum > 60)) {
-      return {
-        error: t("written.groups.err.patrolInterval", "持续巡检间隔需为 1～60 分钟。"),
-        fieldId: "grp-patrol-min",
-      };
-    }
-    const parsedFallback = parseGroupFallbackInput(slice.fallbackMaxWaitHours, slice.fallbackMode);
-    if (!parsedFallback.ok) {
-      return {
-        error: t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为 0～720 之间的数字（0 表示遇阻断耗尽立即降级）。"),
-        fieldId: "grp-fallback-hours",
-      };
-    }
-    const validPatrolTarget = validMemberIds.has(slice.patrolMemberId) ? slice.patrolMemberId : undefined;
-    return {
-      ...(slice.sharedTools.length > 0 ? { sharedTools: slice.sharedTools.map((item) => ({ ...item })) } : { sharedTools: undefined }),
-      idleWatch: slice.idleEnabled
-        ? {
-            enabled: true,
-            ...(slice.idleMode === "lanes" ? { mode: "lanes" as const } : {}),
-            leadMinutes: idleMinNum,
-            escalateMinutes: escalateMinNum,
-            ...(laneRepeatNum !== undefined ? { laneRepeatMinutes: laneRepeatNum } : {}),
-            ...(normalizedLanes.length > 0 ? { lanes: normalizedLanes } : {}),
-          }
-        : {
-            enabled: false,
-            ...(slice.idleMode === "lanes" ? { mode: "lanes" as const } : {}),
-            ...(Number.isFinite(idleMinNum) && idleMinNum >= 1 ? { leadMinutes: idleMinNum } : {}),
-            ...(Number.isFinite(escalateMinNum) && escalateMinNum >= 1 ? { escalateMinutes: escalateMinNum } : {}),
-            ...(laneRepeatNum !== undefined ? { laneRepeatMinutes: laneRepeatNum } : {}),
-            ...(normalizedLanes.length > 0 ? { lanes: normalizedLanes } : {}),
-          },
-      ...(slice.patrolEnabled
-        ? {
-            patrol: {
-              enabled: true,
-              intervalMinutes: patrolMinNum,
-              ...(validPatrolTarget ? { memberId: validPatrolTarget } : {}),
-            },
-          }
-        : { patrol: undefined }),
-      ...(rotateMbNum !== undefined ? { sessionRotation: { maxFileSizeMb: rotateMbNum } } : { sessionRotation: undefined }),
-      fallback: parsedFallback.config,
-      rules: slice.rules,
-    };
-  };
+  ) => parseGroupCollabSlice(slice, validMemberIds);
 
   // Unified single-submit handler (edit mode: Basic + Members + Collab + OrgChart in one groups.update)
   const handleSaveEdit = async (opts?: { forceOrgOverwrite?: boolean }): Promise<boolean> => {
@@ -1527,19 +1049,15 @@ export function GroupEditorForm({
     if (saving || savingRef.current || avatarBusy) return;
     setBasicSubmitAttempted(true);
     setCollabSubmitAttempted(true);
-    const pendingInlineCreate = Boolean(workspaceSelectRef.current?.isCreateOpen());
-    if (!workspaceChoice && !pendingInlineCreate) {
-      reportSaveError(
-        t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"),
-        { fieldId: "grp-ws-select" },
-      );
-      return;
-    }
-    if (pendingInlineCreate) {
-      const wsErr = workspaceSelectRef.current?.validatePendingCreate();
-      if (wsErr) {
-        return;
+    const wsPreflight = validateInlineWorkspaceBeforeSubmit(workspaceSelectRef.current, workspaceChoice);
+    if (!wsPreflight.ok) {
+      if (wsPreflight.reason === "missing-workspace") {
+        reportSaveError(
+          t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"),
+          { fieldId: "grp-ws-select" },
+        );
       }
+      return;
     }
     const trimmedName = pageDraft.draft.basic.groupName.trim();
     if (!trimmedName) {
@@ -1609,20 +1127,18 @@ export function GroupEditorForm({
     setSaving(true);
     setSaveError("");
     try {
-      let resolvedWorkspaceId = workspaceChoice;
-      if (workspaceSelectRef.current?.isCreateOpen()) {
-        const createdId = await workspaceSelectRef.current.commitPendingCreate();
-        if (reqId !== genRef.current) return;
-        if (!createdId) return;
-        resolvedWorkspaceId = createdId;
-      }
-      if (!resolvedWorkspaceId) {
-        reportSaveError(
-          t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"),
-          { fieldId: "grp-ws-select" },
-        );
+      const wsResolved = await resolveInlineWorkspaceForSubmit(workspaceSelectRef.current, workspaceChoice);
+      if (reqId !== genRef.current) return;
+      if (!wsResolved.ok) {
+        if (wsResolved.reason === "missing-workspace") {
+          reportSaveError(
+            t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"),
+            { fieldId: "grp-ws-select" },
+          );
+        }
         return;
       }
+      const resolvedWorkspaceId = wsResolved.workspaceId;
       const trimmedInitialTaskTitle = initialTaskTitle.trim();
       const trimmedInitialTaskNote = initialTaskNote.trim();
       const isCreateActive = pageDraft.draft.basic.lifecycle === "active";

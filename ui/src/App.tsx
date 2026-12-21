@@ -27,6 +27,10 @@ import {
 import { t } from "./i18n.js";
 import { ChatWorkbenchPage } from "./ChatWorkbenchPage.js";
 import {
+  runWorkbenchFileGuard,
+  type WorkbenchFileDirtyGuard,
+} from "./useWorkbenchUnsavedFileGuard.js";
+import {
   createCompletionUnreadTracker,
   type CompletionUnreadSnapshot,
   type CompletionUnreadTracker,
@@ -733,25 +737,38 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, [applySectionNav]);
 
+  const chatFileGuardRef = useRef<WorkbenchFileDirtyGuard | null>(null);
+
   const navigateSection = useCallback(
     (payload: MainSectionNavPayload) => {
-      if (payload.section) applySectionNav(payload);
-      if (!bridge) return;
-      void bridge
-        .invoke("shell.navigate", {
-          ...(payload.pageId ? { pageId: payload.pageId } : {}),
-          ...(payload.section ? { section: payload.section } : {}),
-          ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
-          ...(payload.secretaryId ? { secretaryId: payload.secretaryId } : {}),
-          ...(payload.tab ? { tab: payload.tab } : {}),
-          ...(payload.itemId ? { itemId: payload.itemId } : payload.memberId ? { itemId: payload.memberId } : {}),
-          ...(payload.action ? { action: payload.action } : {}),
-          ...(payload.returnPageId ? { returnPageId: payload.returnPageId } : {}),
-          ...(payload.selectedHarnessId ? { selectedHarnessId: payload.selectedHarnessId } : {}),
-          ...(payload.cwd ? { cwd: payload.cwd } : {}),
-          ...(payload.firstTask ? { firstTask: payload.firstTask } : {}),
-        })
-        .catch(() => undefined);
+      const execute = () => {
+        if (payload.section) applySectionNav(payload);
+        if (!bridge) return;
+        void bridge
+          .invoke("shell.navigate", {
+            ...(payload.pageId ? { pageId: payload.pageId } : {}),
+            ...(payload.section ? { section: payload.section } : {}),
+            ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
+            ...(payload.secretaryId ? { secretaryId: payload.secretaryId } : {}),
+            ...(payload.tab ? { tab: payload.tab } : {}),
+            ...(payload.itemId ? { itemId: payload.itemId } : payload.memberId ? { itemId: payload.memberId } : {}),
+            ...(payload.action ? { action: payload.action } : {}),
+            ...(payload.returnPageId ? { returnPageId: payload.returnPageId } : {}),
+            ...(payload.selectedHarnessId ? { selectedHarnessId: payload.selectedHarnessId } : {}),
+            ...(payload.cwd ? { cwd: payload.cwd } : {}),
+            ...(payload.firstTask ? { firstTask: payload.firstTask } : {}),
+          })
+          .catch(() => undefined);
+      };
+      const leavingChat =
+        activeSectionRef.current === "chat" &&
+        ((payload.section && payload.section !== "chat") ||
+          (payload.pageId && payload.pageId !== "written-chat"));
+      if (leavingChat) {
+        runWorkbenchFileGuard(chatFileGuardRef, execute);
+        return;
+      }
+      execute();
     },
     [bridge, applySectionNav],
   );
@@ -1611,10 +1628,24 @@ export function App() {
                         secId && secretaries.some((s) => s.id === secId)
                           ? secId
                           : pickFallbackSecretaryId(secretaries);
-                      if (targetId) handleUserSelectChatId(secretarySelection(targetId), { reveal: true });
-                      else navigateSection({ section: "secretary" });
+                      if (targetId) {
+                        const nextSel = secretarySelection(targetId);
+                        if (chatSelectedId === nextSel) {
+                          handleUserSelectChatId(nextSel, { reveal: true });
+                        } else {
+                          runWorkbenchFileGuard(chatFileGuardRef, () => handleUserSelectChatId(nextSel, { reveal: true }));
+                        }
+                      } else {
+                        navigateSection({ section: "secretary" });
+                      }
                     }}
-                    onOpenWorkspace={(wsId) => handleUserSelectChatId(wsId, { reveal: true })}
+                    onOpenWorkspace={(wsId) => {
+                      if (chatSelectedId === wsId) {
+                        handleUserSelectChatId(wsId, { reveal: true });
+                      } else {
+                        runWorkbenchFileGuard(chatFileGuardRef, () => handleUserSelectChatId(wsId, { reveal: true }));
+                      }
+                    }}
                     onDismiss={handleDismissAlert}
                   />
                   <ChatWorkbenchPage
@@ -1624,6 +1655,7 @@ export function App() {
                     guideTrigger={guideTrigger}
                     selectedId={chatSelectedId}
                     onSelectId={handleUserSelectChatId}
+                    fileDirtyGuardRef={chatFileGuardRef}
                     standardIdentities={standardIdentities}
                     chatSignal={chatSignal}
                     chatRevealSeq={chatRevealSeq}

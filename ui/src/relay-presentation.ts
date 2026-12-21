@@ -288,3 +288,25 @@ export function resolveHistoricalSubagentRun(
     ...(doneEv?.ts ? { finishedAt: doneEv.ts } : {}),
   };
 }
+
+export function indexRelaySubagents(
+  subagents: readonly RelaySubagentRun[] | null | undefined,
+): Map<string, RelaySubagentRun> {
+  return new Map(
+    (subagents ?? [])
+      .filter((sub): sub is RelaySubagentRun => Boolean(sub && typeof sub.id === "string" && sub.id))
+      .map((sub) => [sub.id, sub]),
+  );
+}
+
+export function decodeRelayIdentityRefFromKey(key: string): { identity?: string; harness?: string } | undefined {
+  if (key.startsWith("identity:")) {
+    const id = key.slice("identity:".length).trim();
+    return id ? { identity: id } : undefined;
+  }
+  if (key.startsWith("harness:")) {
+    const id = key.slice("harness:".length).trim();
+    return id ? { harness: id } : undefined;
+  }
+  return undefined;
+}

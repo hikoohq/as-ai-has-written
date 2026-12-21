@@ -26,6 +26,12 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { ChannelAccessSections } from "./ChannelAccessSections.js";
 import {
+  formatChannelError,
+  resolveChannelFieldPlaceholder,
+  validateChannelAppId,
+  validateChannelCustomBaseUrl,
+} from "./channel-field-validation.js";
+import {
   formatAuthActionSuccessText,
   parseChannelAuthFailureReason,
   resolveAuthFlowHintTone,
@@ -156,17 +162,19 @@ export interface ChannelValidationError {
   tab: "secrets" | "params";
   fieldKey: string;
   label: string;
-  kind: "secret" | "required" | "number";
+  kind: "secret" | "required" | "number" | "format";
+  message?: string;
 }
 
 export function validateChannelSaveDraft(params: {
+  pluginId?: string;
   enabled: boolean;
   secretFields: readonly ChannelConfigField[];
   regularFields: readonly ChannelConfigField[];
   fields: Readonly<Record<string, string | boolean>>;
   normalizedSecrets: Readonly<Record<string, string | null>>;
 }): ChannelValidationError | null {
-  const { enabled, secretFields, regularFields, fields, normalizedSecrets } = params;
+  const { pluginId = "", enabled, secretFields, regularFields, fields, normalizedSecrets } = params;
   if (enabled) {
     for (const field of secretFields) {
       if (!field.required) continue;
@@ -184,10 +192,25 @@ export function validateChannelSaveDraft(params: {
     }
   }
   for (const field of regularFields) {
-    if (field.readOnly || field.kind !== "number") continue;
+    if (field.readOnly || field.kind === "boolean") continue;
     const text = String(fields[field.key] ?? "").trim();
-    if (text !== "" && !Number.isFinite(Number(text))) {
-      return { tab: "params", fieldKey: field.key, label: field.label, kind: "number" };
+    if (field.kind === "number") {
+      if (text !== "" && !Number.isFinite(Number(text))) {
+        return { tab: "params", fieldKey: field.key, label: field.label, kind: "number" };
+      }
+      continue;
+    }
+    if (field.key === "customBaseUrl") {
+      const urlErr = validateChannelCustomBaseUrl(text);
+      if (urlErr) {
+        return { tab: "params", fieldKey: field.key, label: field.label, kind: "format", message: urlErr };
+      }
+    }
+    if (field.key === "appId" && pluginId) {
+      const appIdErr = validateChannelAppId(pluginId, text);
+      if (appIdErr) {
+        return { tab: "params", fieldKey: field.key, label: field.label, kind: "format", message: appIdErr };
+      }
     }
   }
   return null;
@@ -492,23 +515,26 @@ export function ChannelDetailPane({
   );
 
   const channelIssueMessage = (issue: NonNullable<ReturnType<typeof validateChannelSaveDraft>>) =>
-    issue.kind === "secret"
-      ? t(
-          "written.channels.requiredSecret",
-          "启用此渠道前必须配置必填凭据「{label}」（如需清除请先取消启用）。",
-          { label: issue.label },
-        )
-      : issue.kind === "required"
-        ? t("written.channels.requiredField", "启用此渠道前必须填写必填参数「{label}」。", {
-            label: issue.label,
-          })
-        : t("written.channels.invalidNumber", "参数「{label}」请输入有效数字。", { label: issue.label });
+    issue.kind === "format" && issue.message
+      ? issue.message
+      : issue.kind === "secret"
+        ? t(
+            "written.channels.requiredSecret",
+            "启用此渠道前必须配置必填凭据「{label}」（如需清除请先取消启用）。",
+            { label: issue.label },
+          )
+        : issue.kind === "required"
+          ? t("written.channels.requiredField", "启用此渠道前必须填写必填参数「{label}」。", {
+              label: issue.label,
+            })
+          : t("written.channels.invalidNumber", "参数「{label}」请输入有效数字。", { label: issue.label });
 
   const validateBeforeSave = (
     submitted: ChannelPageDraft,
     submittedSecrets: Record<string, string | null>,
   ): boolean => {
     const issue = validateChannelSaveDraft({
+      pluginId,
       enabled: submitted.enabled,
       secretFields,
       regularFields,
@@ -597,7 +623,7 @@ export function ChannelDetailPane({
       pushActionNotice({ tone: "ok", text: t("written.channels.savedAll", "渠道账号配置已保存。") });
       onStatus(`${displayTitle}：${t("written.channels.savedAll", "渠道账号配置已保存。")}`);
     } catch (err) {
-      const msg = formatVortexError(err);
+      const msg = formatChannelError(err);
       setSaveError(msg);
       onStatus(msg, true);
     } finally {
@@ -811,6 +837,7 @@ export function ChannelDetailPane({
   const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
     if (!pageDraft.dirty) return [];
     const issue = validateChannelSaveDraft({
+      pluginId,
       enabled: pageDraft.draft.enabled,
       secretFields,
       regularFields,
@@ -827,7 +854,7 @@ export function ChannelDetailPane({
         tabId: issue.tab,
       },
     ];
-  }, [pageDraft.dirty, pageDraft.draft.enabled, pageDraft.draft.fields, secretFields, regularFields, normalizedSecrets, locale]);
+  }, [pluginId, pageDraft.dirty, pageDraft.draft.enabled, pageDraft.draft.fields, secretFields, regularFields, normalizedSecrets, locale]);
 
   const countChTabIssues = (tab: "connection" | "secrets" | "params") =>
     validationIssues.filter((i) => i.tabId === tab).length;
@@ -1243,14 +1270,29 @@ export function ChannelDetailPane({
                       </Field>
                     );
                   }
+                  const fieldText = String(val ?? "");
+                  const fieldInlineError =
+                    field.key === "customBaseUrl"
+                      ? validateChannelCustomBaseUrl(fieldText) ?? undefined
+                      : field.key === "appId"
+                        ? validateChannelAppId(pluginId, fieldText) ?? undefined
+                        : undefined;
                   return (
-                    <Field key={field.key} htmlFor={`wch-field-${field.key}`} label={field.label} required={field.required} hint={field.description}>
+                    <Field
+                      key={field.key}
+                      htmlFor={`wch-field-${field.key}`}
+                      label={field.label}
+                      required={field.required}
+                      hint={field.description}
+                      error={fieldInlineError}
+                    >
                       <input
                         id={`wch-field-${field.key}`}
                         type={field.kind === "number" ? "number" : "text"}
                         className="sp-input sp-input--mono"
-                        value={String(val ?? "")}
-                        placeholder={field.placeholder}
+                        aria-invalid={fieldInlineError ? "true" : undefined}
+                        value={fieldText}
+                        placeholder={resolveChannelFieldPlaceholder(pluginId, field)}
                         onChange={(e) => {
                           setSaveError("");
                           pageDraft.setDraft((prev) => ({

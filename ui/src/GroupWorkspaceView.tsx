@@ -6,6 +6,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MutableRefObject,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
@@ -49,7 +50,16 @@ import { MemberRestartDialog } from "./MemberRestartDialog.js";
 import { MembersPane } from "./MembersPane.js";
 import { PreviewPanel, type PreviewNavigationRequest } from "./PreviewPanel.js";
 import { WorkspaceFilesPanel } from "./WorkspaceFilesPanel.js";
-import { extractRecentLocalhostUrls, matchWorkspaceDocName } from "./preview-helpers.js";
+import {
+  extractRecentLocalhostUrls,
+  matchWorkspaceDocName,
+  readStoredSidebarWidth,
+  writeStoredSidebarWidth,
+} from "./preview-helpers.js";
+import {
+  useRegisterWorkbenchFileGuard,
+  type WorkbenchFileDirtyGuard,
+} from "./useWorkbenchUnsavedFileGuard.js";
 import { clearNoticeIfMatching } from "./seat-resume-notice.js";
 import { ProgressBar } from "./ProgressBar.js";
 import { ProgressEditorDrawer } from "./ProgressEditorDrawer.js";
@@ -93,26 +103,6 @@ const SIDEBAR_MIN_READING = 320;
 const CHAT_MAIN_MIN_WIDTH = 320;
 const SIDEBAR_KEY_STEP = 24;
 
-function readStoredSidebarWidth(key: string, min: number): number | null {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return null;
-    const parsed = Number.parseInt(raw, 10);
-    return Number.isFinite(parsed) && parsed >= min && parsed <= 2400 ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeStoredSidebarWidth(key: string, value: number | null): void {
-  try {
-    if (value === null) window.localStorage.removeItem(key);
-    else window.localStorage.setItem(key, String(Math.round(value)));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
 export interface GroupWorkspaceViewProps {
   previews: ChatPreviews;
   summary: GroupSummary;
@@ -133,6 +123,7 @@ export interface GroupWorkspaceViewProps {
   onSeatResumeHandled?: (seq: number) => void;
   sectionEpoch: number;
   visible?: boolean;
+  fileDirtyGuardRef?: MutableRefObject<WorkbenchFileDirtyGuard | null>;
   onBack?: () => void;
   onOpenSecretary: (secretaryId: string) => void;
   onOpenGroupConfig: (workspaceId: string) => void;
@@ -163,6 +154,7 @@ export function GroupWorkspaceView({
   onSeatResumeHandled,
   sectionEpoch,
   visible = true,
+  fileDirtyGuardRef,
   onBack,
   onOpenSecretary,
   onOpenGroupConfig,
@@ -190,14 +182,8 @@ export function GroupWorkspaceView({
 
   const [activeTab, setActiveTab] = useState<"members" | "docs" | "files" | "preview">("members");
   const [filesReading, setFilesReading] = useState(false);
-  const filesDirtyGuardRef = useRef<((proceed: () => void) => void) | null>(null);
-  const guardFilesTabThen = useCallback((proceed: () => void) => {
-    if (filesDirtyGuardRef.current) {
-      filesDirtyGuardRef.current(proceed);
-      return;
-    }
-    proceed();
-  }, []);
+  const filesDirtyGuardRef = useRef<WorkbenchFileDirtyGuard | null>(null);
+  const guardFilesTabThen = useRegisterWorkbenchFileGuard(fileDirtyGuardRef, filesDirtyGuardRef);
   const [localFileTarget, setLocalFileTarget] = useState<{ file: FileLinkTarget; seq: number } | null>(null);
   const [previewNavRequest, setPreviewNavRequest] = useState<PreviewNavigationRequest | null>(null);
   const previewNavSeqRef = useRef(0);

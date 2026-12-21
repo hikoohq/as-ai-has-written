@@ -21,7 +21,6 @@ import {
   useUiBridge,
   UserTagEditor,
   useUiLocale,
-  type ActionMenuItem,
   type ConfigSubTabItem,
   type PageSaveBarDirtySection,
   type PageSaveValidationIssue,
@@ -31,34 +30,47 @@ import { t } from "./i18n.js";
 import { inspectTemplatePendingSetup, isIdentityItemPendingSetup } from "./pending-setup.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import {
-  decodeIdentityRef,
   encodeIdentityRef,
   GroupMemberFields,
   makeMemberDraft,
   memberDraftDisplayName,
-  resolveMemberNamesForSave,
   type MemberDraft,
 } from "./GroupMemberFields.js";
 import { clonePortableIdleWatch } from "./GroupSourceBar.js";
 import { ToolSelectionField } from "./ToolSelectionField.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
 import { SeatQuickReplaceDialog } from "./MarketIdentityReplacePanel.js";
+import { UnsavedActionConfirmDialog } from "./UnsavedActionConfirmDialog.js";
 import { toIdentityOptions, useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   parseGroupFallbackInput,
   resolveFallbackDraftValues,
-  resolvePrimaryIdentityId,
-  validateMemberFallbackIdentities,
 } from "./member-fallback.js";
+import {
+  buildTemplateDetailActionItems,
+  equalTemplateDraft,
+  equalTemplateMemberDrafts,
+  parseTemplateMembersSlice,
+  pickPreservedTemplateGroupFlags,
+  templateToBasic,
+  templateToCollab,
+  type TemplateDetailActionCallbacks,
+  type TemplateDraftPreview,
+  type TemplatePageDraft,
+  type TemplateSavePayload,
+  type TemplateSubTab,
+} from "./template-draft-helpers.js";
+export {
+  buildTemplateDetailActionItems,
+  pickPreservedTemplateGroupFlags,
+  type TemplateDetailActionCallbacks,
+  type TemplateDraftPreview,
+  type TemplateSavePayload,
+};
 import {
   formatDocTime,
   Icon,
-  isExplicitPermissionMode,
-  memberDisplayName,
   type AdapterCapabilitiesMap,
-  type GroupFallbackConfig,
-  type GroupFallbackMode,
-  type GroupMember,
   type GroupTemplateItem,
   type IdentityOption,
   type ToolCatalog,
@@ -67,114 +79,6 @@ import {
 
 const INNER_LAYER_SELECTOR =
   '.paper-popover, .sp-confirm-backdrop, .sp-menu-list, .sp-drawer-backdrop, [role="dialog"]';
-
-type TemplateSubTab = "basic" | "members" | "collab";
-
-interface TemplateBasicSlice {
-  name: string;
-  avatar: string;
-  description: string;
-  leadMemberId: string;
-}
-
-interface TemplateCollabSlice {
-  sharedTools: ToolSelection[];
-  fallbackMaxWaitHours: string;
-  fallbackMode: GroupFallbackMode;
-  rules: string;
-}
-
-interface TemplatePageDraft {
-  basic: TemplateBasicSlice;
-  userTags: string[];
-  members: MemberDraft[];
-  collab: TemplateCollabSlice;
-}
-
-function stripMemberKey(m: MemberDraft) {
-  const { key: _key, ...rest } = m;
-  return rest;
-}
-
-function equalMemberDrafts(a: readonly MemberDraft[], b: readonly MemberDraft[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (!deepEqualSlice(stripMemberKey(a[i]), stripMemberKey(b[i]))) return false;
-  }
-  return true;
-}
-
-function equalTemplateDraft(a: TemplatePageDraft, b: TemplatePageDraft): boolean {
-  return (
-    deepEqualSlice(a.basic, b.basic) &&
-    deepEqualSlice(a.userTags, b.userTags) &&
-    equalMemberDrafts(a.members, b.members) &&
-    deepEqualSlice(a.collab, b.collab)
-  );
-}
-
-function templateToBasic(tpl: GroupTemplateItem | null): TemplateBasicSlice {
-  if (!tpl) return { name: "", avatar: "", description: "", leadMemberId: "lead" };
-  return {
-    name: tpl.name,
-    avatar: tpl.avatar ?? "",
-    description: tpl.description ?? "",
-    leadMemberId: tpl.leadMemberId,
-  };
-}
-
-function templateToCollab(tpl: GroupTemplateItem | null, defaultRules: string): TemplateCollabSlice {
-  const fb = resolveFallbackDraftValues(tpl?.fallback);
-  if (!tpl) {
-    return {
-      sharedTools: [],
-      fallbackMaxWaitHours: fb.maxWaitHours,
-      fallbackMode: fb.mode,
-      rules: defaultRules,
-    };
-  }
-  return {
-    sharedTools: tpl.sharedTools ? tpl.sharedTools.map((item) => ({ ...item })) : [],
-    fallbackMaxWaitHours: fb.maxWaitHours,
-    fallbackMode: fb.mode,
-    rules: tpl.rules ?? "",
-  };
-}
-
-export interface TemplateDraftPreview {
-  name: string;
-  avatar?: string;
-  memberCount: number;
-}
-
-export interface TemplateSavePayload {
-  id?: string;
-  description?: string;
-  userTags?: string[];
-  group: {
-    specVersion: "1";
-    name: string;
-    avatar?: string;
-    leadMemberId: string;
-    leadDispatchOnly?: boolean;
-    allowNonLeadSecretaryContact?: boolean;
-    rules: string;
-    sharedTools?: ToolSelection[];
-    idleWatch?: GroupTemplateItem["idleWatch"];
-    patrol?: GroupTemplateItem["patrol"];
-    fallback?: GroupFallbackConfig;
-    members: GroupMember[];
-  };
-}
-
-export function pickPreservedTemplateGroupFlags(
-  existing: Pick<GroupTemplateItem, "leadDispatchOnly" | "allowNonLeadSecretaryContact"> | null | undefined,
-): { leadDispatchOnly?: true; allowNonLeadSecretaryContact?: true } {
-  return {
-    ...(existing?.leadDispatchOnly === true ? { leadDispatchOnly: true as const } : {}),
-    ...(existing?.allowNonLeadSecretaryContact === true ? { allowNonLeadSecretaryContact: true as const } : {}),
-  };
-}
 
 export interface TemplateEditorPaneProps {
   template: GroupTemplateItem | null;
@@ -200,51 +104,6 @@ export interface TemplateEditorPaneProps {
   onInstantiate?: (template: GroupTemplateItem) => void;
   onReloadTemplates?: () => Promise<void>;
   onCancelNew?: () => void;
-}
-
-export interface TemplateDetailActionCallbacks {
-  template: GroupTemplateItem;
-  onOpenEvaluate?: (template: GroupTemplateItem) => void;
-  onOpenPublish?: (template: GroupTemplateItem) => void;
-  onClone?: (template: GroupTemplateItem) => void;
-  onRequestDelete?: (template: GroupTemplateItem) => void;
-}
-
-export function buildTemplateDetailActionItems({
-  template,
-  onOpenEvaluate,
-  onOpenPublish,
-  onClone,
-  onRequestDelete,
-}: TemplateDetailActionCallbacks): ActionMenuItem[] {
-  return [
-    {
-      id: "evaluate",
-      label: t("written.templates.evaluate", "评测"),
-      hidden: !onOpenEvaluate,
-      onSelect: () => onOpenEvaluate?.(template),
-    },
-    {
-      id: "publish",
-      label: t("written.templates.publish", "发布到市场"),
-      hidden: !onOpenPublish,
-      onSelect: () => onOpenPublish?.(template),
-    },
-    {
-      id: "clone",
-      label: t("written.templates.clone", "克隆模板"),
-      hidden: !onClone,
-      onSelect: () => onClone?.(template),
-    },
-    {
-      id: "delete",
-      label: t("written.templates.delete", "删除模板"),
-      danger: true,
-      separatorBefore: true,
-      hidden: !onRequestDelete,
-      onSelect: () => onRequestDelete?.(template),
-    },
-  ];
 }
 
 export function TemplateEditorPane({
@@ -381,7 +240,7 @@ export function TemplateEditorPane({
     [pageDraft.draft.userTags, pageDraft.baseline.userTags],
   );
   const membersDirty = useMemo(
-    () => !equalMemberDrafts(pageDraft.draft.members, pageDraft.baseline.members),
+    () => !equalTemplateMemberDrafts(pageDraft.draft.members, pageDraft.baseline.members),
     [pageDraft.draft.members, pageDraft.baseline.members],
   );
   const collabDirty = useMemo(
@@ -433,102 +292,47 @@ export function TemplateEditorPane({
     ? pageDraft.draft.basic.leadMemberId
     : (memberOptions[0]?.value ?? "");
 
-  const parseMembersSlice = (list: readonly MemberDraft[]): GroupMember[] | string => {
-    if (list.length === 0) return "模板至少需要 1 名成员岗位。";
-    const seen = new Map<string, number>();
-    const parsedMembers: GroupMember[] = [];
-    for (let i = 0; i < list.length; i += 1) {
-      const m = list[i];
-      const mId = m.id.trim();
-      if (!mId) return `第 ${i + 1} 位成员缺少 ID。`;
-      const prevIdx = seen.get(mId);
-      if (prevIdx !== undefined) {
-        return `模板没能保存，第 ${prevIdx} 位和第 ${i + 1} 位成员使用了相同的 ID「${mId}」。请修改其中一个后再保存。`;
-      }
-      seen.set(mId, i + 1);
-      const decoded = decodeIdentityRef(m.identityRef);
-      const matchedIdentity = identityByValue.get(m.identityRef);
-      const resolvedNames = resolveMemberNamesForSave(m, matchedIdentity?.name);
-      const displayLabel =
-        memberDisplayName(
-          { id: mId, name: resolvedNames.name, overrideName: resolvedNames.overrideName, ...decoded },
-          identities,
-        ) || mId;
-      if (!decoded.identity && !decoded.harness) return `成员「${displayLabel}」需要指定一个底层身份。`;
-      if (!resolvedNames.name) return `成员「${mId}」缺少名称。`;
-      const primaryId = resolvePrimaryIdentityId({ identityRef: m.identityRef });
-      const fbCheck = validateMemberFallbackIdentities(m.fallbackIdentities, primaryId, knownNamedIdentityIds);
-      if (!fbCheck.ok) {
-        if (fbCheck.code === "FALLBACK_SELF_IDENTITY") {
-          return t("written.fallback.err.selfIdentity", "成员「{name}」的备选身份链不能包含自身主身份。", { name: displayLabel });
-        }
-        if (fbCheck.code === "FALLBACK_INVALID_ID") {
-          return t("written.fallback.err.invalidId", "成员「{name}」的备选身份 ID「{id}」格式无效。", {
-            name: displayLabel,
-            id: fbCheck.identityId ?? "",
-          });
-        }
-        return t("written.fallback.err.limitExceeded", "成员「{name}」的备选身份最多可配置 8 项。", { name: displayLabel });
-      }
-      const keptHints =
-        m.fallbackIdentityHints && fbCheck.ids.length > 0
-          ? Object.fromEntries(
-              Object.entries(m.fallbackIdentityHints).filter(([k]) => fbCheck.ids.includes(k)),
-            )
-          : undefined;
-      parsedMembers.push({
-        id: mId,
-        name: resolvedNames.name,
-        ...(resolvedNames.overrideName ? { overrideName: resolvedNames.overrideName } : {}),
-        ...(m.overrideAvatar?.trim() ? { overrideAvatar: m.overrideAvatar.trim() } : {}),
-        role: m.role.trim(),
-        ...decoded,
-        ...(isExplicitPermissionMode(m.permissionMode) ? { permissionMode: m.permissionMode } : {}),
-        ...(m.memoryMode === "stateless" ? { memoryMode: "stateless" as const } : {}),
-        ...(m.identityHint ? { identityHint: { ...m.identityHint } } : {}),
-        ...(m.recommendedHarness ? { recommendedHarness: m.recommendedHarness } : {}),
-        ...(fbCheck.ids.length > 0 ? { fallbackIdentities: fbCheck.ids } : {}),
-        ...(keptHints && Object.keys(keptHints).length > 0 ? { fallbackIdentityHints: keptHints } : {}),
-        ...(m.instructions.trim() ? { instructions: m.instructions } : {}),
-        ...(m.tools.length > 0 ? { tools: m.tools.map((item) => ({ ...item })) } : {}),
-      });
-    }
-    return parsedMembers;
-  };
+  const [dirtyInstantiateOpen, setDirtyInstantiateOpen] = useState(false);
+  const [dirtyInstantiateSaving, setDirtyInstantiateSaving] = useState(false);
 
-  const handleSaveAll = async () => {
-    if (saving || avatarBusy) return;
+  const handleSaveAll = async (): Promise<GroupTemplateItem | null> => {
+    if (saving || avatarBusy) return null;
     const latest = latestServerRef.current;
-    if (!isNew && !latest) return;
+    if (!isNew && !latest) return null;
 
     const submitted = pageDraft.draft;
     const trimmedName = submitted.basic.name.trim();
     if (!trimmedName) {
       setNameSubmitAttempted(true);
       reportSaveError("请填写模板名称。", { fieldId: "tpl-edit-name", tab: "basic" });
-      return;
+      return null;
     }
     const avatarErr = getAvatarUriValidationError(submitted.basic.avatar);
     if (avatarErr) {
       reportSaveError(avatarErr, { fieldId: "tpl-avatar", tab: "basic" });
-      return;
+      return null;
     }
 
     if (tagsDirty) {
       if (submitted.userTags.length > 32) {
         reportSaveError(t("written.tags.overLimit", "「我的标签」最多保存 32 项，请先删减至上限内。"), { tab: "basic" });
-        return;
+        return null;
       }
       if (submitted.userTags.some((tag) => tag.length > 40)) {
         reportSaveError(t("written.tags.tooLong", "「我的标签」存在超过 40 字的条目，请先移除。"), { tab: "basic" });
-        return;
+        return null;
       }
     }
 
-    const parsedMembers = parseMembersSlice(submitted.members);
+    const parsedMembers = parseTemplateMembersSlice({
+      list: submitted.members,
+      identities,
+      identityByValue,
+      knownNamedIdentityIds,
+    });
     if (typeof parsedMembers === "string") {
       reportSaveError(parsedMembers, { tab: "members" });
-      return;
+      return null;
     }
 
     const parsedFallback = parseGroupFallbackInput(
@@ -540,7 +344,7 @@ export function TemplateEditorPane({
         t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为 0～720 之间的数字（0 表示遇阻断耗尽立即降级）。"),
         { fieldId: "tpl-fallback-hours", tab: "collab" },
       );
-      return;
+      return null;
     }
 
     const trimmedAvatar = submitted.basic.avatar.trim();
@@ -596,9 +400,9 @@ export function TemplateEditorPane({
     setSaveError("");
     try {
       await onSave(payload);
-      if (reqId !== genRef.current) return;
+      if (reqId !== genRef.current) return null;
       if (!isNew && latest) {
-        latestServerRef.current = {
+        const nextSavedTemplate: GroupTemplateItem = {
           ...latest,
           name: trimmedName,
           avatar: trimmedAvatar || undefined,
@@ -610,6 +414,7 @@ export function TemplateEditorPane({
           rules: submitted.collab.rules,
           ...(includeUserTags ? { userTags: [...submitted.userTags] } : {}),
         };
+        latestServerRef.current = nextSavedTemplate;
         pageDraft.setDraft((cur) =>
           equalTemplateDraft(cur, submitted)
             ? {
@@ -621,10 +426,13 @@ export function TemplateEditorPane({
         pageDraft.commit(savedDraft, submittedKey);
         setNameSubmitAttempted(false);
         toast.push({ tone: "ok", text: t("written.templates.savedAll", "模板配置已保存。"), sound: "knock" });
+        return nextSavedTemplate;
       }
+      return null;
     } catch (err) {
-      if (reqId !== genRef.current) return;
+      if (reqId !== genRef.current) return null;
       reportSaveError(formatVortexError(err));
+      return null;
     } finally {
       if (reqId === genRef.current) setSaving(false);
     }
@@ -932,7 +740,12 @@ export function TemplateEditorPane({
         });
       }
     }
-    const parsedMembers = parseMembersSlice(submitted.members);
+    const parsedMembers = parseTemplateMembersSlice({
+      list: submitted.members,
+      identities,
+      identityByValue,
+      knownNamedIdentityIds,
+    });
     if (typeof parsedMembers === "string") {
       issues.push({
         fieldId: "tpl-members-panel",
@@ -957,7 +770,7 @@ export function TemplateEditorPane({
       });
     }
     return issues;
-  }, [pageDraft.draft, tagsDirty, isNew, parseMembersSlice, locale]);
+  }, [pageDraft.draft, tagsDirty, isNew, identities, identityByValue, knownNamedIdentityIds, locale]);
 
   const activeEditIssues = pageDraft.dirty ? validationIssues : [];
   const countTplTabIssues = (tab: TemplateSubTab) => activeEditIssues.filter((i) => i.tabId === tab).length;
@@ -1075,7 +888,17 @@ export function TemplateEditorPane({
           ) : template ? (
             <>
               {onInstantiate && (
-                <Button size="small" variant="primary" onClick={() => onInstantiate(template)}>
+                <Button
+                  size="small"
+                  variant="primary"
+                  onClick={() => {
+                    if (anyDirty) {
+                      setDirtyInstantiateOpen(true);
+                      return;
+                    }
+                    onInstantiate(template);
+                  }}
+                >
                   <Icon name="plus" />
                   <span>{t("written.templates.instantiate", "以此模板新建项目组")}</span>
                 </Button>
@@ -1221,7 +1044,9 @@ export function TemplateEditorPane({
           saveLabel={t("written.templates.createSubmit", "创建模板")}
           cancelLabel={t("written.action.cancel", "取消")}
           changeToken={pageDraft.changeToken}
-          onSave={handleSaveAll}
+          onSave={async () => {
+            await handleSaveAll();
+          }}
           onCancel={onCancelNew}
         />
       ) : (
@@ -1234,8 +1059,41 @@ export function TemplateEditorPane({
           onSwitchTab={(tabId) => setSubTab(tabId as TemplateSubTab)}
           errorText={saveError || undefined}
           changeToken={pageDraft.changeToken}
-          onSave={handleSaveAll}
+          onSave={async () => {
+            await handleSaveAll();
+          }}
           onReset={handleResetAll}
+        />
+      )}
+      {!isNew && template && onInstantiate && (
+        <UnsavedActionConfirmDialog
+          open={dirtyInstantiateOpen}
+          title={t("written.templates.dirtyInstantiate.title", "尚未保存模板配置")}
+          text={t(
+            "written.templates.dirtyInstantiate.text",
+            "当前模板有尚未保存的修改。是否先保存再以此模板新建项目组？",
+          )}
+          saveAndContinueLabel={t("written.templates.dirtyInstantiate.saveAndGo", "保存并新建项目组")}
+          continueWithoutSavingLabel={t("written.unsavedAction.continueWithoutSaving", "不保存直接继续")}
+          saving={dirtyInstantiateSaving}
+          onCancel={() => setDirtyInstantiateOpen(false)}
+          onContinueWithoutSaving={() => {
+            setDirtyInstantiateOpen(false);
+            onInstantiate(template);
+          }}
+          onSaveAndContinue={async () => {
+            if (dirtyInstantiateSaving) return;
+            setDirtyInstantiateSaving(true);
+            try {
+              const savedTemplate = await handleSaveAll();
+              setDirtyInstantiateOpen(false);
+              if (savedTemplate) {
+                onInstantiate(savedTemplate);
+              }
+            } finally {
+              setDirtyInstantiateSaving(false);
+            }
+          }}
         />
       )}
       {!isNew && template && (

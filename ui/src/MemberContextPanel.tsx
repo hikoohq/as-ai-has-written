@@ -13,7 +13,6 @@ import {
   StatusBadge,
   TranscriptLayoutToggle,
   dialogStack,
-  formatTargetDisplayLabel,
   formatVortexError,
   supportsTuiResume,
   useAnchoredPopover,
@@ -29,6 +28,13 @@ import { readDirectDraft, saveDirectDraft } from "./composer-drafts.js";
 import { formatFallbackDecisionCopy, isPrimaryUnavailableDecision } from "./GroupFallbackBanner.js";
 import { WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import { t } from "./i18n.js";
+import {
+  buildMemberRecordOptions,
+  buildMergedMemberMessages,
+  formatLatestDirectFailureText,
+  formatMemberSourceBadge,
+  resolveMemberContextSubtitle,
+} from "./member-context-format.js";
 import { fallbackOriginDisplayLabel, getFallbackActionGuard } from "./member-fallback.js";
 import { ScrollToBottomButton } from "./ScrollToBottomButton.js";
 import { SlashCommandMenu } from "./SlashCommandMenu.js";
@@ -74,7 +80,6 @@ import {
   type MemberQueuedMessage,
 } from "./live-context.js";
 import {
-  formatDocTime,
   Icon,
   isSendShortcutTriggered,
   memberDisplayName,
@@ -997,13 +1002,7 @@ export function MemberContextPanel({
   const activeViewMode = snapshot?.activeViewMode ?? (viewMode === "history" || origin === "desktop" ? "history" : "live");
   const canToggleSource = !isViewingPredecessor && origin === "client";
 
-  const sourceBadge = isViewingPredecessor
-    ? "历史前任 · 离线转述"
-    : origin === "desktop"
-      ? "原生桌面端 · 历史转述"
-      : activeViewMode === "history"
-        ? "应用内 Client · 历史转述"
-        : "应用内 Client · 实时流";
+  const sourceBadge = formatMemberSourceBadge({ isViewingPredecessor, origin, activeViewMode });
 
   const memberOptions = useMemo(
     () =>
@@ -1143,15 +1142,7 @@ export function MemberContextPanel({
   };
 
   const records = snapshot?.records ?? [];
-  const recordOptions = useMemo(() => {
-    let predecessorIndex = 0;
-    return records.map((rec) => {
-      const stamp = formatDocTime(rec.createdAt);
-      if (rec.isCurrent) return { value: "", label: `当前会话${stamp ? ` · ${stamp}` : ""}` };
-      predecessorIndex++;
-      return { value: rec.id, label: `前任 #${predecessorIndex}${stamp ? ` · ${stamp}` : ""} (${rec.id.slice(0, 8)})` };
-    });
-  }, [records]);
+  const recordOptions = useMemo(() => buildMemberRecordOptions(records), [records]);
 
   const latestNotice = recentNotices[recentNotices.length - 1];
   const latestNoticeMeta = latestNotice ? noticePresentation(latestNotice) : null;
@@ -1174,64 +1165,23 @@ export function MemberContextPanel({
   const latestFailedText = latestDirectFailure
     ? optimisticMessages.find((opt) => opt.messageId === latestDirectFailure.messageId)?.text
     : undefined;
-  const latestDirectFailureText = latestDirectFailure && latestDirectPresentation
-    ? (() => {
-        const prefix = latestFailedText
-          ? `「${latestFailedText.length > 36 ? `${latestFailedText.slice(0, 36)}…` : latestFailedText}」${latestDirectPresentation.summaryPrefix}：`
-          : `消息 #${latestDirectFailure.messageId.slice(0, 8)} ${latestDirectPresentation.summaryPrefix}：`;
-        const extraGuidance =
-          latestDirectPresentation.guidance && !latestDirectFailure.error.includes("查看")
-            ? ` ${latestDirectPresentation.guidance}`
-            : "";
-        return `${prefix}${latestDirectFailure.error}${extraGuidance}`;
-      })()
-    : null;
-  const mergedMessages = useMemo(() => {
-    const base =
-      liveTurn && !isViewingPredecessor && activeViewMode === "live"
-        ? messages.filter((m) => !(m.role === "assistant" && m.id === liveTurn.messageId))
-        : messages;
-    const seenUserIds = new Set(base.filter((m) => m.role === "user").map((m) => m.id));
-    const optBubbles: HarnessMessage[] = optimisticMessages.map((opt) => {
-      const pres = opt.failedReason ? resolveDirectFailurePresentation(opt.failedOutcome) : null;
-      if (opt.messageId) seenUserIds.add(opt.messageId);
-      return {
-        id: opt.messageId ?? opt.localId,
-        role: "user",
-        createdAt: opt.createdAt,
-        parts: opt.failedReason && pres
-          ? [
-              { type: "text", text: opt.text },
-              { type: "notice", level: pres.bubbleLevel, code: "DIRECT_SEND_FAILED", text: `${pres.bubblePrefix}：${opt.failedReason}` },
-            ]
-          : [{ type: "text", text: opt.text }],
-      };
-    });
-    const liveCreatedMs =
-      liveTurn && !isViewingPredecessor && activeViewMode === "live" && liveTurn.createdAt
-        ? Date.parse(liveTurn.createdAt)
-        : Number.NaN;
-    const queuedBubbles: HarnessMessage[] = !isViewingPredecessor && activeViewMode === "live"
-      ? queuedMessages
-          .filter((q) => !seenUserIds.has(q.messageId))
-          .map((q, idx) => {
-            const parsedMs = Date.parse(q.createdAt);
-            const safeMs = Number.isFinite(liveCreatedMs)
-              ? Math.max(Number.isFinite(parsedMs) ? parsedMs : liveCreatedMs, liveCreatedMs + 1 + idx)
-              : Number.isFinite(parsedMs)
-                ? parsedMs
-                : Date.now() + idx;
-            return {
-              id: q.messageId,
-              role: "user",
-              createdAt: new Date(safeMs).toISOString(),
-              parts: [{ type: "text", text: q.text }],
-            };
-          })
-      : [];
-    if (!optBubbles.length && !queuedBubbles.length) return base;
-    return [...base, ...queuedBubbles, ...optBubbles];
-  }, [messages, optimisticMessages, queuedMessages, liveTurn, isViewingPredecessor, activeViewMode]);
+  const latestDirectFailureText = formatLatestDirectFailureText(latestDirectFailure, latestFailedText);
+  const mergedMessages = useMemo(
+    () =>
+      buildMergedMemberMessages({
+        messages,
+        optimisticMessages,
+        queuedMessages,
+        liveTurn,
+        isViewingPredecessor,
+        activeViewMode,
+      }),
+    [messages, optimisticMessages, queuedMessages, liveTurn, isViewingPredecessor, activeViewMode],
+  );
+  const memberSubtitle = useMemo(
+    () => resolveMemberContextSubtitle({ identityName: matchedMemberIdentity?.name, targetId: snapshot?.targetId }),
+    [matchedMemberIdentity?.name, snapshot?.targetId],
+  );
 
   const itemKeys = useMemo(() => mergedMessages.map((m) => m.id), [mergedMessages]);
   const activeLiveTurn = !isViewingPredecessor && activeViewMode === "live" ? liveTurn : null;
@@ -1319,11 +1269,11 @@ export function MemberContextPanel({
               </div>
               <div className="written-ctx-sub">
                 <span className="written-ctx-meta-id" title={member.id}>
-                  {matchedMemberIdentity?.name || t("written.memberCtx.memberRole", "席位成员")}
+                  {memberSubtitle.primaryLabel}
                 </span>
-                {snapshot?.targetId && (
+                {memberSubtitle.engineLabel && snapshot?.targetId && (
                   <span className="written-ctx-meta-item" title={snapshot.targetId}>
-                    · {formatTargetDisplayLabel(snapshot.targetId, matchedMemberIdentity?.name, t("written.identity.unnamedEngine", "未知引擎"))}
+                    · {memberSubtitle.engineLabel}
                   </span>
                 )}
                 <QuotaAlertPill quota={liveStatus?.quota} fullSnapshot={resolveFullQuotaSnapshotForProjected(liveStatus?.quota, quotaMap)} />

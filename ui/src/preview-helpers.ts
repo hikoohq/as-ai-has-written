@@ -262,3 +262,23 @@ export function parseLineRangeHash(hash?: string): { start: number; end: number 
   }
   return { start, end };
 }
+
+export function readStoredSidebarWidth(key: string, min: number): number | null {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed >= min && parsed <= 2400 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeStoredSidebarWidth(key: string, value: number | null): void {
+  try {
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, String(Math.round(value)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}

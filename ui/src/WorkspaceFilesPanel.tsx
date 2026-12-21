@@ -22,23 +22,32 @@ import {
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import {
+  formatFileError,
+  getDetailCode,
+  gitStatusTone,
+  gitStatusTooltip,
+  isWorkspaceFileNotFoundError,
+  localizeSkipReason,
+  matchesDeleted,
+  parseDirtyConfirm,
+  readonlyBadgeText,
+  splitEntryPath,
+} from "./workspace-file-errors.js";
 import { WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import {
   Icon,
   formatByteSize,
   formatDocTime,
   type WorkspaceDirtyGitConfirmation,
-  type WorkspaceDirtyRepoDetail,
   type WorkspaceFileEntry,
   type WorkspaceFileReadResponse,
-  type WorkspaceFileReadonlyReason,
   type WorkspaceFileWriteResponse,
   type WorkspaceFilesListResponse,
   type WorkspaceFilesSignal,
   type WorkspaceFilesTrashResponse,
   type WorkspaceRepoGitSummary,
 } from "./types.js";
-import { formatWrittenError } from "./written-errors.js";
 
 export interface WorkspaceFilesPanelProps {
   workspaceId: string;
@@ -58,140 +67,6 @@ interface PendingTrashState {
 interface PendingDiscardState {
   name: string;
   run: () => void;
-}
-
-function getDetailCode(err: unknown): string {
-  const details = (err as { details?: Record<string, unknown> } | null | undefined)?.details;
-  return typeof details?.code === "string" ? details.code : "";
-}
-
-function parseDirtyConfirm(err: unknown): WorkspaceDirtyGitConfirmation | null {
-  const details = (err as { details?: Record<string, unknown> } | null | undefined)?.details;
-  if (!details || details.code !== "GIT_DIRTY_CONFIRM_REQUIRED") return null;
-  if (!Array.isArray(details.dirtyRepos) || typeof details.confirmToken !== "string" || !details.confirmToken) {
-    return null;
-  }
-  return {
-    code: "GIT_DIRTY_CONFIRM_REQUIRED",
-    dirtyRepos: details.dirtyRepos as WorkspaceDirtyRepoDetail[],
-    confirmToken: details.confirmToken,
-  };
-}
-
-function formatFileError(err: unknown): string {
-  const code = getDetailCode(err);
-  if (code === "FILE_CONFLICT") {
-    return t("written.files.errConflict", "文件已在外部被修改，请刷新最新内容后再保存。");
-  }
-  if (code === "TRASH_UNAVAILABLE") {
-    return t("written.files.errTrashUnavailable", "当前环境无法调用系统废纸篓，未删除任何文件。");
-  }
-  return formatWrittenError(err);
-}
-
-const KNOWN_REASON_CODES = new Set([
-  "EXTERNAL_MOUNT",
-  "HAS_OTHER_WORKTREES",
-  "GROUP_ACTIVE",
-  "ACTIVE_SESSION",
-  "RELAY_ACTIVE",
-  "HISTORIAN_BUSY",
-  "WORKTREE_LOCKED",
-  "PROTECTED_PATH",
-  "SCAN_INCOMPLETE",
-  "TMP_LINK_UNSAFE",
-  "RISK_UNCONFIRMED",
-  "IN_USE",
-  "NOT_FOUND",
-  "TRASH_UNAVAILABLE",
-  "FAILED",
-]);
-
-function localizeSkipReason(
-  reasonCode?: string,
-  fallbackCode?: string,
-  fallbackReason?: string,
-): string {
-  const normalized =
-    reasonCode && KNOWN_REASON_CODES.has(reasonCode)
-      ? reasonCode
-      : fallbackCode === "PROTECTED"
-        ? "PROTECTED_PATH"
-        : fallbackCode && KNOWN_REASON_CODES.has(fallbackCode)
-          ? fallbackCode
-          : "";
-  if (normalized) {
-    return t(`written.files.reason.${normalized}`, fallbackReason || normalized);
-  }
-  return fallbackReason || fallbackCode || "";
-}
-
-function readonlyBadgeText(
-  reason?: WorkspaceFileReadonlyReason,
-  kind?: WorkspaceFileReadResponse["kind"],
-): string | null {
-  switch (reason) {
-    case "HIKOO_INTERNAL":
-      return t("written.files.readonlyHikoo", ".hikoo 只读");
-    case "GIT_INTERNAL":
-      return t("written.files.readonlyGit", ".git 只读");
-    case "SYMLINK":
-      return t("written.files.readonlySymlink", "软链只读");
-    case "TOO_LARGE":
-      return kind === "image"
-        ? t("written.files.readonlyImageTooLarge", "超过 10 MiB · 只读")
-        : t("written.files.readonlyTooLarge", "超过 512 KiB · 只读");
-    case "BINARY":
-      return t("written.files.readonlyBinary", "二进制只读");
-    default:
-      return null;
-  }
-}
-
-function splitEntryPath(relativePath: string): { fileName: string; dirPath: string } {
-  const idx = relativePath.lastIndexOf("/");
-  if (idx < 0) return { fileName: relativePath, dirPath: "" };
-  return { fileName: relativePath.slice(idx + 1), dirPath: relativePath.slice(0, idx) };
-}
-
-function matchesDeleted(filePath: string, deletedPaths: readonly string[]): boolean {
-  return deletedPaths.some((p) => filePath === p || filePath.startsWith(`${p}/`));
-}
-
-function gitStatusTone(status?: string): "ok" | "waiting" | "info" | "error" | "idle" {
-  switch (status) {
-    case "A":
-    case "U":
-      return "ok";
-    case "D":
-      return "error";
-    case "R":
-      return "info";
-    case "M":
-    case "dirty":
-      return "waiting";
-    default:
-      return "idle";
-  }
-}
-
-function gitStatusTooltip(status?: string): string | undefined {
-  switch (status) {
-    case "M":
-      return t("written.files.gitStatusM", "已修改 (M)");
-    case "A":
-      return t("written.files.gitStatusA", "已暂存新增 (A)");
-    case "U":
-      return t("written.files.gitStatusU", "未跟踪新文件 (U)");
-    case "D":
-      return t("written.files.gitStatusD", "已在工作区删除 (D)");
-    case "R":
-      return t("written.files.gitStatusR", "已重命名 (R)");
-    case "dirty":
-      return t("written.files.gitStatusDirty", "包含未提交改动");
-    default:
-      return undefined;
-  }
 }
 
 export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
@@ -487,8 +362,9 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
       toast.push({ tone: "ok", text: msg, sound: "knock" });
       void reloadAll({ keepExpanded: true });
     } catch (err) {
-      const msg = formatFileError(err);
+      const msg = formatFileError(err, "save");
       const isConflict = getDetailCode(err) === "FILE_CONFLICT";
+      const isMissing = !isConflict && isWorkspaceFileNotFoundError(err);
       const conflictWsId = workspaceId;
       const targetPath = fileData.relativePath;
       if (isConflict) dismissConflictToast();
@@ -510,7 +386,18 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
                 },
               },
             }
-          : {}),
+          : isMissing
+            ? {
+                durationMs: 7000,
+                action: {
+                  label: t("written.files.refreshTree", "刷新文件树"),
+                  onClick: () => {
+                    if (workspaceIdRef.current !== conflictWsId) return;
+                    void reloadAll({ keepExpanded: true });
+                  },
+                },
+              }
+            : {}),
       });
       if (isConflict && id) conflictToastIdRef.current = id;
       onStatus?.(msg, true);

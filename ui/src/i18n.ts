@@ -121,7 +121,7 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.groups.leadControl.sub": { "zh-CN": "开启后，负责人可通过 MCP 调整本组名称、规矩、共享工具、巡检与空闲监控、生命周期及成员岗位与启停（默认开启）。", en: "When enabled, the group lead can update group name, rules, shared tools, patrol/idle watch, lifecycle, and member roles/status via MCP (on by default)." },
   "written.groups.leadControl.lock": { "zh-CN": "锁死本组范围且禁停/删负责人自身；「整组管理开关 / 指定负责人 / 负责秘书」仅限您在此页面调整。", en: "Scoped strictly to this group; lead cannot disable or remove itself. This switch, lead selection, and assigned secretary are UI-only." },
   "written.groups.secBasic.title": { "zh-CN": "基本信息与归属", en: "Basics & Ownership" },
-  "written.groups.secBasic.subCreate": { "zh-CN": "选定所属工作区、项目组名称、状态与负责秘书。", en: "Choose workspace, group name, status, and secretary." },
+  "written.groups.secBasic.subCreate": { "zh-CN": "选定工作区、组名与成员即可创建。", en: "Choose workspace, name, and members to create." },
   "written.groups.secBasic.subEdit": { "zh-CN": "调整名称、负责人、项目状态、负责秘书与负责人整组权限；修改后点击页面底部「保存」统一生效。", en: "Edit name, lead, lifecycle, secretary, and lead control; saved together via the bottom Save bar." },
   "written.groups.wsPlaceholder": { "zh-CN": "请选择目标工作区，或点击右侧「+ 新建工作区」…", en: "Choose a workspace, or click \"+ New Workspace\"…" },
   "written.groups.wsPlaceholderEmpty": { "zh-CN": "暂无可用工作区，请在下方输入名称快速新建…", en: "No available workspace — enter a name below to create one…" },
@@ -4387,6 +4387,178 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.avatar.resetLabel": {
     "zh-CN": "恢复默认",
     en: "Reset to default",
+  },
+  "written.channels.err.chatIdRequired": {
+    "zh-CN": "请填写外部会话 ID。",
+    en: "Enter an external chat ID.",
+  },
+  "written.channels.err.customBaseUrl": {
+    "zh-CN": "自定义接口地址须为有效的 https:// 地址，且不能包含空白或账密。",
+    en: "Custom base URL must be a valid https:// URL without spaces or credentials.",
+  },
+  "written.channels.err.customBaseUrlCredentials": {
+    "zh-CN": "自定义接口地址不能包含用户名或密码。",
+    en: "Custom base URL must not contain a username or password.",
+  },
+  "written.channels.err.larkAppId": {
+    "zh-CN": "App ID 须为 6～128 位字母、数字、下划线或连字符。",
+    en: "App ID must be 6-128 letters, digits, underscores, or hyphens.",
+  },
+  "written.channels.err.larkChatId": {
+    "zh-CN": "飞书会话 ID 须以 oc_ 开头（如 oc_xxx）。",
+    en: "Lark chat ID must start with oc_ (e.g. oc_xxx).",
+  },
+  "written.channels.err.larkCredsMissing": {
+    "zh-CN": "当前账号缺少必填凭据，请先配置并保存后再测发。",
+    en: "Configure and save required credentials before sending a test message.",
+  },
+  "written.channels.err.larkDisabled": {
+    "zh-CN": "当前账号未启用，请先启用并保存后再测发。",
+    en: "Enable and save this account before sending a test message.",
+  },
+  "written.channels.err.larkSenderId": {
+    "zh-CN": "飞书发件人 ID 须以 ou_ 开头（如 ou_xxx）。",
+    en: "Lark sender ID must start with ou_ (e.g. ou_xxx).",
+  },
+  "written.channels.err.senderIdRequired": {
+    "zh-CN": "请填写发件人 ID。",
+    en: "Enter a sender ID.",
+  },
+  "written.channels.fieldLabel.customBaseUrl": {
+    "zh-CN": "自定义接口地址",
+    en: "Custom Base URL",
+  },
+  "written.channels.fieldLabel.domain": {
+    "zh-CN": "服务域名",
+    en: "Service Domain",
+  },
+  "written.channels.fieldLabel.externalChatId": {
+    "zh-CN": "外部会话 ID",
+    en: "External Chat ID",
+  },
+  "written.channels.fieldLabel.label": {
+    "zh-CN": "备注名",
+    en: "Label",
+  },
+  "written.channels.fieldLabel.privateChatId": {
+    "zh-CN": "私聊会话 ID",
+    en: "Private Chat ID",
+  },
+  "written.channels.fieldLabel.secretary": {
+    "zh-CN": "归属秘书",
+    en: "Assigned Secretary",
+  },
+  "written.channels.fieldLabel.senderId": {
+    "zh-CN": "发件人 ID",
+    en: "Sender ID",
+  },
+  "written.channels.testSendDisabledOff": {
+    "zh-CN": "请先启用当前账号并保存后再测发。",
+    en: "Enable and save this account before sending a test message.",
+  },
+  "written.channels.testSendMissingCreds": {
+    "zh-CN": "请先配置并保存必填凭据后再测发。",
+    en: "Configure and save required credentials before sending a test message.",
+  },
+  "written.err.loginRequired": {
+    "zh-CN": "请先在对应 CLI 完成登录认证，或改用托管账号/网关。",
+    en: "Sign in with the CLI first to share local credentials, or use a managed account/gateway.",
+  },
+  "written.err.memberCwdOutsideWorkspace": {
+    "zh-CN": "成员工作目录必须在当前工作区内且不可指向 .hikoo 内部目录。",
+    en: "Member working directory must stay inside the workspace and outside .hikoo.",
+  },
+  "written.err.secretaryAttachCwdInvalid": {
+    "zh-CN": "工作目录无效，请填写已存在的绝对目录路径。",
+    en: "Invalid working directory. Enter an existing absolute path.",
+  },
+  "written.err.secretaryAttachSessionIdInvalid": {
+    "zh-CN": "原生会话 ID 无效，请填写非空且不含换行或路径分隔符的会话标识。",
+    en: "Invalid native session ID. Enter a non-empty ID without newlines or path separators.",
+  },
+  "written.err.titleTooLong": {
+    "zh-CN": "标题不超过 120 字。",
+    en: "Title must be at most 120 characters.",
+  },
+  "written.files.errMissingOnSave": {
+    "zh-CN": "原文件已被移动或删除，请先复制保留当前内容再刷新。",
+    en: "The file was moved or deleted. Copy your draft to keep it, then refresh.",
+  },
+  "written.files.refreshTree": {
+    "zh-CN": "刷新文件树",
+    en: "Refresh File Tree",
+  },
+  "written.memberCtx.currentSession": {
+    "zh-CN": "当前会话",
+    en: "Current session",
+  },
+  "written.memberCtx.predecessorLabel": {
+    "zh-CN": "前任 #{index}",
+    en: "Previous #{index}",
+  },
+  "written.memberCtx.sourceDesktop": {
+    "zh-CN": "原生桌面端 · 历史转述",
+    en: "Native desktop · history",
+  },
+  "written.memberCtx.sourceInAppHistory": {
+    "zh-CN": "应用内会话 · 历史转述",
+    en: "In-app session · history",
+  },
+  "written.memberCtx.sourceInAppLive": {
+    "zh-CN": "应用内会话 · 实时流",
+    en: "In-app session · live",
+  },
+  "written.memberCtx.sourcePredecessor": {
+    "zh-CN": "历史前任 · 离线转述",
+    en: "Previous session · offline",
+  },
+  "written.memberModal.cwdInvalid": {
+    "zh-CN": "工作目录须为工作区内的相对路径，且不能进入 .hikoo 或越出工作区。",
+    en: "Working directory must be a relative path inside the workspace and outside .hikoo.",
+  },
+  "written.sec.native.errCwdInvalid": {
+    "zh-CN": "工作目录须为有效的绝对路径。",
+    en: "Working directory must be a valid absolute path.",
+  },
+  "written.sec.native.errSessionIdInvalid": {
+    "zh-CN": "原生会话编号不能包含路径分隔符或控制字符。",
+    en: "Native session ID cannot contain path separators or control characters.",
+  },
+  "written.sec.native.errSessionIdRequired": {
+    "zh-CN": "请填写原生会话编号。",
+    en: "Enter a native session ID.",
+  },
+  "written.templates.dirtyInstantiate.saveAndGo": {
+    "zh-CN": "保存并新建项目组",
+    en: "Save & Create Group",
+  },
+  "written.templates.dirtyInstantiate.text": {
+    "zh-CN": "当前模板有尚未保存的修改。是否先保存再以此模板新建项目组？",
+    en: "This template has unsaved changes. Save before creating a project group from it?",
+  },
+  "written.templates.dirtyInstantiate.title": {
+    "zh-CN": "尚未保存模板配置",
+    en: "Unsaved Template Changes",
+  },
+  "written.unsavedAction.continueWithoutSaving": {
+    "zh-CN": "不保存直接继续",
+    en: "Continue Without Saving",
+  },
+  "written.unsavedAction.keepEditing": {
+    "zh-CN": "继续编辑",
+    en: "Keep Editing",
+  },
+  "written.unsavedAction.saveAndContinue": {
+    "zh-CN": "保存并继续",
+    en: "Save & Continue",
+  },
+  "written.unsavedAction.text": {
+    "zh-CN": "当前有尚未保存的配置修改。是否先保存再继续？",
+    en: "There are unsaved configuration changes. Save before continuing?",
+  },
+  "written.unsavedAction.title": {
+    "zh-CN": "当前配置尚未保存",
+    en: "Unsaved Changes",
   },
 };
 

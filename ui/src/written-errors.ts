@@ -63,6 +63,16 @@ export const WRITTEN_ERROR_OVERRIDES: VortexErrorOverrides = {
       ? `模板没能保存，ID「${id}」已经被使用了。请换一个新 ID，或回到模板列表直接编辑原模板。`
       : "模板没能保存，该 ID 已经被使用了。请换一个新 ID，或回到模板列表直接编辑原模板。";
   },
+  WORKSPACE_FILE_NOT_FOUND: () =>
+    t("written.files.errMissingOnSave", "原文件已被移动或删除，请先复制保留当前内容再刷新。"),
+  MEMBER_CWD_OUTSIDE_WORKSPACE: () =>
+    t("written.err.memberCwdOutsideWorkspace", "成员工作目录必须在当前工作区内且不可指向 .hikoo 内部目录。"),
+  SECRETARY_ATTACH_SESSION_ID_INVALID: () =>
+    t("written.err.secretaryAttachSessionIdInvalid", "原生会话 ID 无效，请填写非空且不含换行或路径分隔符的会话标识。"),
+  SECRETARY_ATTACH_CWD_INVALID: () =>
+    t("written.err.secretaryAttachCwdInvalid", "工作目录无效，请填写已存在的绝对目录路径。"),
+  LOGIN_REQUIRED: () =>
+    t("written.err.loginRequired", "无法共享本地凭据：请先在对应 CLI 中完成登录，或改用托管账号/网关。"),
 };
 
 const RAW_MESSAGE_MAP: ReadonlyArray<readonly [RegExp, string | (() => string)]> = [
@@ -75,7 +85,15 @@ const RAW_MESSAGE_MAP: ReadonlyArray<readonly [RegExp, string | (() => string)]>
   )],
   [/member ids? .* reserved/i, () => t(
     "written.err.reservedMemberId",
-    "成员 ID 不可使用系统保留名（user、system、secretary），请更换其他标识。",
+    "成员 ID 不可使用系统保留名（user、system、secretary、all），请更换其他标识。",
+  )],
+  [/\btitle\b.*(?:120|too long|exceed|at most|max)/i, () => t(
+    "written.err.titleTooLong",
+    "标题不超过 120 字。",
+  )],
+  [/log in with the cli before sharing credentials/i, () => t(
+    "written.err.loginRequired",
+    "无法共享本地凭据：请先在对应 CLI 中完成登录，或改用托管账号/网关。",
   )],
   [/project group not found/i, "未找到对应项目组，可能已被解绑，请刷新列表。"],
   [/only unverified delivery can be resent|this delivery cannot be resent/i, "当前投递状态不支持重发，请刷新消息流后确认最新状态。"],

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionMenu,
   AiContextIndicator,
@@ -41,7 +41,7 @@ import {
   isSecretaryIdentityReady,
 } from "./pending-setup.js";
 import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
-import { DirtyNavigationDialog } from "./DirtyNavigationDialog.js";
+import { UnsavedActionConfirmDialog } from "./UnsavedActionConfirmDialog.js";
 import { BuiltinMcpCard } from "./BuiltinMcpCard.js";
 import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
@@ -59,7 +59,6 @@ import { SeatQuickReplaceDialog } from "./MarketIdentityReplacePanel.js";
 import {
   isWideningApprovalMode,
   resolveSecretaryApprovalMode,
-  resolveSecretaryDispatchOnly,
   SecretaryApprovalModeField,
   SecretaryDispatchOnlyField,
   SecretaryPatrolIntervalField,
@@ -69,7 +68,24 @@ import {
   type SecretaryGroupRoleValue,
 } from "./SecretaryBindingsSections.js";
 import { SecretaryPermissionsField, secretaryPermissionsEqual } from "./SecretaryPermissionsField.js";
+import {
+  applySavedSecretaryDraftToState,
+  applySecretaryGroupRoleChange,
+  buildServerSecretaryDraft,
+  DEFAULT_SECRETARY_ROTATION_MB,
+  equalSecretaryDraft,
+  fallbackChainKey,
+  fallbackPolicyKey,
+  groupBindingsKey,
+  isBasicDraftDirty,
+  mergeSecretaryServerRefresh,
+  normalizeSortedUniqueIds,
+  resolveServerRotationMb,
+  rotationKey,
+  type SecretaryPageDraft,
+} from "./secretary-draft-sync.js";
 import { isSecretaryNotFoundError } from "./written-errors.js";
+export { mergeSecretaryServerRefresh, type SecretaryPageDraft };
 import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import {
   EmptyEngineScanBar,
@@ -82,7 +98,6 @@ import {
   useWrittenIdentityContext,
 } from "./v21-widgets.js";
 import {
-  DEFAULT_SECRETARY_PERMISSIONS,
   decodeSecretaryIdentityKey,
   encodeSecretaryIdentityKey,
   groupCoSecretaryIds,
@@ -91,230 +106,19 @@ import {
   labelForSecretaryState,
   resolveEffectivePermissionMode,
   resolveSecretaryAvatar,
-  resolveSecretaryPermissions,
   secretaryDisplayName as formatSecretaryDisplayName,
   toneForSecretaryState,
   type ChannelPluginGroup,
   type ExecutionPermissionMode,
-  type GroupFallbackMode,
   type GroupSummary,
   type ListPrefs,
   type MainSectionNavPayload,
-  type SecretaryApprovalMode,
-  type SecretaryPermissions,
   type SecretaryStateResponse,
   type SecretarySummary,
   type StandardIdentityItem,
 } from "./types.js";
 
 type DetailSubTab = "basic" | "persona" | "bindings";
-
-const DEFAULT_SECRETARY_ROTATION_MB = 20;
-
-export interface SecretaryPageDraft {
-  name: string;
-  avatar: string;
-  bio: string;
-  identity: string;
-  enabled: boolean;
-  dispatchOnly: boolean;
-  autoEscalateIdle: boolean;
-  autoStart: boolean;
-  patrolIntervalMinutes: number;
-  rotationEnabled: boolean;
-  rotationMbInput: string;
-  fallbackIdentities: string[];
-  fallbackMaxWaitHours: string;
-  fallbackMode: GroupFallbackMode;
-  permissions: SecretaryPermissions;
-  approvalMode: SecretaryApprovalMode;
-  permissionMode?: ExecutionPermissionMode;
-  userTags: string[];
-  soul: string;
-  memory: string;
-  primaryGroupIds: string[];
-  coGroupIds: string[];
-}
-
-function fallbackChainKey(ids?: readonly string[]): string {
-  return Array.isArray(ids) && ids.length > 0 ? ids.join("\0") : "";
-}
-
-function fallbackPolicyKey(maxWaitHours: string, mode: GroupFallbackMode): string {
-  return `${mode}:${maxWaitHours.trim()}`;
-}
-
-function resolveServerRotationMb(cfg: SecretaryStateResponse["config"]): number {
-  const raw = cfg.sessionRotation?.maxFileSizeMb;
-  return typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : DEFAULT_SECRETARY_ROTATION_MB;
-}
-
-function rotationKey(enabled: boolean, mbInput: string): string {
-  return enabled ? `on:${mbInput.trim()}` : "off";
-}
-
-function groupSetKey(ids: readonly string[]): string {
-  return [...new Set(ids)].sort().join("\0");
-}
-
-function groupBindingsKey(primaryIds: readonly string[], coIds: readonly string[]): string {
-  return `${groupSetKey(primaryIds)}\u0001${groupSetKey(coIds)}`;
-}
-
-function emptySecretaryDraft(): SecretaryPageDraft {
-  return {
-    name: "",
-    avatar: "",
-    bio: "",
-    identity: "",
-    enabled: false,
-    dispatchOnly: true,
-    autoEscalateIdle: true,
-    autoStart: false,
-    patrolIntervalMinutes: 0,
-    rotationEnabled: true,
-    rotationMbInput: String(DEFAULT_SECRETARY_ROTATION_MB),
-    fallbackIdentities: [],
-    fallbackMaxWaitHours: "10",
-    fallbackMode: "prompt",
-    permissions: { ...DEFAULT_SECRETARY_PERMISSIONS },
-    approvalMode: "manual",
-    permissionMode: undefined,
-    userTags: [],
-    soul: "",
-    memory: "",
-    primaryGroupIds: [],
-    coGroupIds: [],
-  };
-}
-
-function buildServerSecretaryDraft(
-  state: SecretaryStateResponse | null,
-  groups: readonly GroupSummary[],
-): SecretaryPageDraft {
-  if (!state) return emptySecretaryDraft();
-  const cfg = state.config;
-  const mb = resolveServerRotationMb(cfg);
-  const fb = resolveFallbackDraftValues(cfg.fallback);
-  const primaryGroupIds = [...new Set(state.managedGroupIds ?? [])];
-  const primarySet = new Set(primaryGroupIds);
-  const coSource =
-    state.coManagedGroupIds ??
-    groups.filter((g) => groupCoSecretaryIds(g).includes(cfg.id)).map((g) => g.workspaceId);
-  const coGroupIds = [...new Set(coSource)].filter((id) => !primarySet.has(id));
-  return {
-    name: cfg.name ?? "秘书",
-    avatar: cfg.avatar ?? "",
-    bio: cfg.bio ?? "",
-    identity: encodeSecretaryIdentityKey(cfg),
-    enabled: Boolean(cfg.enabled),
-    dispatchOnly: resolveSecretaryDispatchOnly(cfg),
-    autoEscalateIdle: cfg.autoEscalateIdle !== false,
-    autoStart: Boolean(cfg.autoStart),
-    patrolIntervalMinutes: cfg.patrolIntervalMinutes ?? 0,
-    rotationEnabled: mb > 0,
-    rotationMbInput: String(mb > 0 ? mb : DEFAULT_SECRETARY_ROTATION_MB),
-    fallbackIdentities: Array.isArray(cfg.fallbackIdentities) ? [...cfg.fallbackIdentities] : [],
-    fallbackMaxWaitHours: fb.maxWaitHours,
-    fallbackMode: fb.mode,
-    permissions: resolveSecretaryPermissions(cfg),
-    approvalMode: resolveSecretaryApprovalMode(cfg),
-    permissionMode: cfg.permissionMode,
-    userTags: state.userTags ? [...state.userTags] : [],
-    soul: state.soul ?? "",
-    memory: state.memory ?? "",
-    primaryGroupIds,
-    coGroupIds,
-  };
-}
-
-function isBasicDraftDirty(draft: SecretaryPageDraft, baseline: SecretaryPageDraft): boolean {
-  return (
-    draft.name !== baseline.name ||
-    draft.avatar !== baseline.avatar ||
-    draft.bio !== baseline.bio ||
-    draft.identity !== baseline.identity ||
-    draft.enabled !== baseline.enabled ||
-    draft.dispatchOnly !== baseline.dispatchOnly ||
-    draft.autoEscalateIdle !== baseline.autoEscalateIdle ||
-    draft.autoStart !== baseline.autoStart ||
-    draft.patrolIntervalMinutes !== baseline.patrolIntervalMinutes ||
-    rotationKey(draft.rotationEnabled, draft.rotationMbInput) !==
-      rotationKey(baseline.rotationEnabled, baseline.rotationMbInput) ||
-    fallbackChainKey(draft.fallbackIdentities) !== fallbackChainKey(baseline.fallbackIdentities) ||
-    fallbackPolicyKey(draft.fallbackMaxWaitHours, draft.fallbackMode) !==
-      fallbackPolicyKey(baseline.fallbackMaxWaitHours, baseline.fallbackMode)
-  );
-}
-
-function equalSecretaryDraft(a: SecretaryPageDraft, b: SecretaryPageDraft): boolean {
-  return (
-    !isBasicDraftDirty(a, b) &&
-    a.approvalMode === b.approvalMode &&
-    a.permissionMode === b.permissionMode &&
-    secretaryPermissionsEqual(a.permissions, b.permissions) &&
-    deepEqualSlice(a.userTags, b.userTags) &&
-    a.soul === b.soul &&
-    a.memory === b.memory &&
-    groupBindingsKey(a.primaryGroupIds, a.coGroupIds) === groupBindingsKey(b.primaryGroupIds, b.coGroupIds)
-  );
-}
-
-/**
- * 3-way server refresh merge: fields/slices untouched by the user (draft === prevBaseline)
- * absorb fresh server values so partial edits never clobber concurrent memory/binding updates.
- */
-export function mergeSecretaryServerRefresh(
-  draft: SecretaryPageDraft,
-  prevBaseline: SecretaryPageDraft,
-  nextBaseline: SecretaryPageDraft,
-): SecretaryPageDraft {
-  const rotationUnchanged =
-    rotationKey(draft.rotationEnabled, draft.rotationMbInput) ===
-    rotationKey(prevBaseline.rotationEnabled, prevBaseline.rotationMbInput);
-  const fallbackPolicyUnchanged =
-    fallbackPolicyKey(draft.fallbackMaxWaitHours, draft.fallbackMode) ===
-    fallbackPolicyKey(prevBaseline.fallbackMaxWaitHours, prevBaseline.fallbackMode);
-  const groupsUnchanged =
-    groupBindingsKey(draft.primaryGroupIds, draft.coGroupIds) ===
-    groupBindingsKey(prevBaseline.primaryGroupIds, prevBaseline.coGroupIds);
-  return {
-    name: draft.name === prevBaseline.name ? nextBaseline.name : draft.name,
-    avatar: draft.avatar === prevBaseline.avatar ? nextBaseline.avatar : draft.avatar,
-    bio: draft.bio === prevBaseline.bio ? nextBaseline.bio : draft.bio,
-    identity: draft.identity === prevBaseline.identity ? nextBaseline.identity : draft.identity,
-    enabled: draft.enabled === prevBaseline.enabled ? nextBaseline.enabled : draft.enabled,
-    dispatchOnly: draft.dispatchOnly === prevBaseline.dispatchOnly ? nextBaseline.dispatchOnly : draft.dispatchOnly,
-    autoEscalateIdle:
-      draft.autoEscalateIdle === prevBaseline.autoEscalateIdle
-        ? nextBaseline.autoEscalateIdle
-        : draft.autoEscalateIdle,
-    autoStart: draft.autoStart === prevBaseline.autoStart ? nextBaseline.autoStart : draft.autoStart,
-    patrolIntervalMinutes:
-      draft.patrolIntervalMinutes === prevBaseline.patrolIntervalMinutes
-        ? nextBaseline.patrolIntervalMinutes
-        : draft.patrolIntervalMinutes,
-    rotationEnabled: rotationUnchanged ? nextBaseline.rotationEnabled : draft.rotationEnabled,
-    rotationMbInput: rotationUnchanged ? nextBaseline.rotationMbInput : draft.rotationMbInput,
-    fallbackIdentities:
-      fallbackChainKey(draft.fallbackIdentities) === fallbackChainKey(prevBaseline.fallbackIdentities)
-        ? nextBaseline.fallbackIdentities
-        : draft.fallbackIdentities,
-    fallbackMaxWaitHours: fallbackPolicyUnchanged ? nextBaseline.fallbackMaxWaitHours : draft.fallbackMaxWaitHours,
-    fallbackMode: fallbackPolicyUnchanged ? nextBaseline.fallbackMode : draft.fallbackMode,
-    permissions: secretaryPermissionsEqual(draft.permissions, prevBaseline.permissions)
-      ? nextBaseline.permissions
-      : draft.permissions,
-    approvalMode: draft.approvalMode === prevBaseline.approvalMode ? nextBaseline.approvalMode : draft.approvalMode,
-    permissionMode:
-      draft.permissionMode === prevBaseline.permissionMode ? nextBaseline.permissionMode : draft.permissionMode,
-    userTags: deepEqualSlice(draft.userTags, prevBaseline.userTags) ? nextBaseline.userTags : draft.userTags,
-    soul: draft.soul === prevBaseline.soul ? nextBaseline.soul : draft.soul,
-    memory: draft.memory === prevBaseline.memory ? nextBaseline.memory : draft.memory,
-    primaryGroupIds: groupsUnchanged ? nextBaseline.primaryGroupIds : draft.primaryGroupIds,
-    coGroupIds: groupsUnchanged ? nextBaseline.coGroupIds : draft.coGroupIds,
-  };
-}
 
 export interface SecretaryDetailEditorProps {
   secretaryId: string;
@@ -556,31 +360,22 @@ export function SecretaryDetailEditor({
     };
   }, [subTab, issueFocusSeq]);
 
-  const serverDraft = useMemo(() => buildServerSecretaryDraft(state, groups), [state, groups]);
+  const fallbackCoGroupIdsKey = useMemo(() => {
+    if (!state || Array.isArray(state.coManagedGroupIds)) return "";
+    return normalizeSortedUniqueIds(
+      groups.filter((g) => groupCoSecretaryIds(g).includes(state.config.id)).map((g) => g.workspaceId),
+    ).join("\0");
+  }, [state, groups]);
+  const serverDraft = useMemo(
+    () => buildServerSecretaryDraft(state, groups),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [state, fallbackCoGroupIdsKey],
+  );
   const draftEntityKey = state ? state.config.id : null;
   const pageDraft = usePageDraftState<SecretaryPageDraft>(serverDraft, {
     entityKey: draftEntityKey,
     isEqual: equalSecretaryDraft,
   });
-  const syncedBaselineRef = useRef<{ key: string | null; snapshot: SecretaryPageDraft }>({
-    key: draftEntityKey,
-    snapshot: serverDraft,
-  });
-  useLayoutEffect(() => {
-    const prev = syncedBaselineRef.current;
-    if (prev.key !== draftEntityKey) {
-      syncedBaselineRef.current = { key: draftEntityKey, snapshot: serverDraft };
-      return;
-    }
-    if (!equalSecretaryDraft(prev.snapshot, serverDraft)) {
-      const prevBase = prev.snapshot;
-      syncedBaselineRef.current = { key: draftEntityKey, snapshot: serverDraft };
-      pageDraft.setDraft((cur) => {
-        const merged = mergeSecretaryServerRefresh(cur, prevBase, serverDraft);
-        return equalSecretaryDraft(cur, merged) ? cur : merged;
-      });
-    }
-  }, [draftEntityKey, serverDraft, pageDraft.setDraft]);
   const isHydrated = Boolean(state && state.config.id === secretaryId);
   const d = pageDraft.draft;
   const b = pageDraft.baseline;
@@ -879,13 +674,7 @@ export function SecretaryDetailEditor({
   const handleChangeGroupRole = useCallback(
     (workspaceId: string, role: SecretaryGroupRoleValue) => {
       setSaveError("");
-      pageDraft.setDraft((prev) => {
-        const nextPrimary = prev.primaryGroupIds.filter((id) => id !== workspaceId);
-        const nextCo = prev.coGroupIds.filter((id) => id !== workspaceId);
-        if (role === "primary") nextPrimary.push(workspaceId);
-        else if (role === "co") nextCo.push(workspaceId);
-        return { ...prev, primaryGroupIds: nextPrimary, coGroupIds: nextCo };
-      });
+      pageDraft.setDraft((prev) => applySecretaryGroupRoleChange(prev, workspaceId, role));
     },
     [pageDraft],
   );
@@ -1115,9 +904,9 @@ export function SecretaryDetailEditor({
     }
 
     if (groupsDirty) {
-      const savedPrimary = [...new Set(submitted.primaryGroupIds)];
+      const savedPrimary = normalizeSortedUniqueIds(submitted.primaryGroupIds);
       const primarySet = new Set(savedPrimary);
-      const savedCo = [...new Set(submitted.coGroupIds)].filter((id) => !primarySet.has(id));
+      const savedCo = normalizeSortedUniqueIds(submitted.coGroupIds).filter((id) => !primarySet.has(id));
       payload.groupBindings = {
         workspaceIds: savedPrimary,
         coWorkspaceIds: savedCo,
@@ -1145,9 +934,8 @@ export function SecretaryDetailEditor({
       }
       setConfirmReassignSave(false);
       invalidateReads();
-      syncedBaselineRef.current = { key: submittedKey, snapshot: validated.savedDraft };
-      pageDraft.setDraft((cur) => (equalSecretaryDraft(cur, submittedSnapshot) ? validated.savedDraft : cur));
-      pageDraft.commit(validated.savedDraft, submittedKey);
+      setState((prev) => applySavedSecretaryDraftToState(prev, validated.savedDraft));
+      pageDraft.commit(validated.savedDraft, submittedKey, submittedSnapshot);
       setSubmitAttempted(false);
       setIdentityFocusHint(false);
       const savedMsg = validated.widenedWithPending
@@ -2177,21 +1965,22 @@ export function SecretaryDetailEditor({
         onReset={handleResetAll}
       />
 
-      <DirtyNavigationDialog
+      <UnsavedActionConfirmDialog
         open={dirtyChatOpen}
         title={t("written.sec.dirtyOpenChat.title", "尚未保存秘书配置")}
         text={t(
           "written.sec.dirtyOpenChat.text",
           "当前秘书有尚未保存的配置修改。是否先保存再前往私聊？",
         )}
-        saveAndGoLabel={t("written.sec.dirtyOpenChat.saveAndGo", "保存并去私聊")}
+        saveAndContinueLabel={t("written.sec.dirtyOpenChat.saveAndGo", "保存并去私聊")}
+        continueWithoutSavingLabel={t("written.unsavedAction.continueWithoutSaving", "不保存直接继续")}
         saving={dirtyChatSaving}
         onCancel={() => setDirtyChatOpen(false)}
-        onLeaveWithoutSaving={() => {
+        onContinueWithoutSaving={() => {
           setDirtyChatOpen(false);
           onNavigateSection({ section: "chat", secretaryId });
         }}
-        onSaveAndGo={async () => {
+        onSaveAndContinue={async () => {
           if (dirtyChatSaving) return;
           setDirtyChatSaving(true);
           const goChat = () => onNavigateSection({ section: "chat", secretaryId });

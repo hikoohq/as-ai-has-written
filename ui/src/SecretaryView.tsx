@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { quotaScopeKey, type QuotaGetResult } from "@hikoo-core/ai-law-contracts";
 import { i18n, stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import {
@@ -67,10 +67,13 @@ import {
 import { resolveFullQuotaSnapshotForProjected } from "./identity-options.js";
 import {
   evictSecretarySnapshot,
+  isSecretaryRotating,
   MAX_ANCHOR_BACKFILL_PAGES,
   mergeIncomingSecretaryChat,
   readSecretarySnapshot,
   SECRETARY_PAGE_LIMIT,
+  setSecretaryRotating,
+  subscribeSecretaryRotating,
   writeSecretarySnapshot,
   type SecretaryViewSnapshot,
 } from "./secretary-snapshot.js";
@@ -165,6 +168,11 @@ export function SecretaryView({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loginRequired, setLoginRequired] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const isRotating = useSyncExternalStore(
+    subscribeSecretaryRotating,
+    () => isSecretaryRotating(secretaryId),
+    () => false,
+  );
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [confirmAutoAll, setConfirmAutoAll] = useState(false);
   const [confirmInterruptTui, setConfirmInterruptTui] = useState(false);
@@ -1024,7 +1032,7 @@ export function SecretaryView({
     overrideText?: string,
     busyMode?: BusySendMode,
   ): Promise<boolean> => {
-    if (!bridge || !state || sending) return false;
+    if (!bridge || !state || sending || isSecretaryRotating(secretaryId)) return false;
     const text = overrideText ?? draftRef.current;
     const isSlashExec = overrideText !== undefined && commandMode !== "text";
     const activeItems = isSlashExec ? [] : quoteQueueRef.current;
@@ -1246,9 +1254,45 @@ export function SecretaryView({
 
   const runHeaderAction = async (action: string) => {
     if (!bridge || busyAction) return;
+    const isSessionAction = action !== "refresh" && action !== "refresh-quota";
+    if (isSessionAction && isSecretaryRotating(secretaryId)) return;
     const identityReady = isSecretaryIdentityReady(state?.config, identities, adapterCapabilities);
     if (action === "enable" && !identityReady) {
       onOpenSecretaryConfig(secretaryId, { subTab: "basic", focus: "identity" });
+      return;
+    }
+    if (action === "rotate") {
+      const targetSecId = secretaryId;
+      const targetSecName = secretaryName;
+      setConfirmRotate(false);
+      setSecretaryRotating(targetSecId, true);
+      if (restoringAnchorRef.current) pendingScrollToBottomRef.current = true;
+      cancelAnchorBackfill();
+      try {
+        const res = await bridge.invoke<SecretaryRotateResponse>("secretary.session.rotate", {
+          secretaryId: targetSecId,
+        });
+        if (mountedRef.current && secretaryIdRef.current === targetSecId) {
+          clearLiveTurn();
+          scrollAnchor.scrollToBottom({ behavior: "auto" });
+          await syncBoth();
+        } else {
+          void onRefreshList();
+        }
+        onStatus(
+          res?.nativeArchived
+            ? t("written.sec.rotate.doneArchived", "已完成「{name}」无损换代，已注入三层上下文并归档旧原生会话。", { name: targetSecName })
+            : t("written.sec.rotate.done", "已完成「{name}」无损换代，已注入摘要、近期原文与项目组快照。", { name: targetSecName }),
+        );
+      } catch (err) {
+        const msg = formatVortexError(err);
+        if (mountedRef.current && secretaryIdRef.current === targetSecId && isLoginRequiredError(err)) {
+          setLoginRequired(true);
+        }
+        onStatus(msg, true);
+      } finally {
+        setSecretaryRotating(targetSecId, false);
+      }
       return;
     }
     setBusyAction(action);
@@ -1263,19 +1307,6 @@ export function SecretaryView({
         await bridge.invoke("secretary.session.stop", { secretaryId }); clearLiveTurn(); await syncBoth(); onStatus(`${secretaryName}已停止。`);
       } else if (action === "interrupt") {
         await bridge.invoke("secretary.session.interrupt", { secretaryId }); onStatus("已请求中断当前回合。");
-      } else if (action === "rotate") {
-        if (restoringAnchorRef.current) pendingScrollToBottomRef.current = true;
-        cancelAnchorBackfill();
-        const res = await bridge.invoke<SecretaryRotateResponse>("secretary.session.rotate", { secretaryId });
-        setConfirmRotate(false);
-        clearLiveTurn();
-        scrollAnchor.scrollToBottom({ behavior: "auto" });
-        await syncBoth();
-        onStatus(
-          res?.nativeArchived
-            ? t("written.sec.rotate.doneArchived", "已完成「{name}」无损换代，已注入三层上下文并归档旧原生会话。", { name: secretaryName })
-            : t("written.sec.rotate.done", "已完成「{name}」无损换代，已注入摘要、近期原文与项目组快照。", { name: secretaryName }),
-        );
       } else if (action === "reset" || action === "detach") {
         if (restoringAnchorRef.current) pendingScrollToBottomRef.current = true;
         cancelAnchorBackfill();
@@ -1554,7 +1585,9 @@ export function SecretaryView({
   );
   const hasRotatableSession = Boolean(config.sessionRecordId || session.recordId);
   const hasPendingApprovals = state.approvals.some((a) => a.status === "pending");
-  const rotateDisabledReason = !config.enabled
+  const rotateDisabledReason = isRotating
+    ? t("written.sec.rotate.busy", "正在换代…")
+    : !config.enabled
     ? t("written.sec.rotate.disabledUnenabled", "请先启用秘书后再无损换代")
     : tuiStatus
       ? t("written.sec.rotate.disabledTui", "原生 TUI 接管期间暂不可换代")
@@ -1565,7 +1598,7 @@ export function SecretaryView({
           : !hasRotatableSession
             ? t("written.sec.rotate.disabledNoSession", "尚无可换代的会话记录，请先启动或发起对话")
             : "";
-  const canRotate = !rotateDisabledReason && busyAction === null;
+  const canRotate = !rotateDisabledReason && busyAction === null && !isRotating;
   const resetActionKey = config.nativeSessionId ? "detach" : "reset";
   const slashAlternativeActions: PrivateSlashAlternativeHandlers = {
     ...(canEnterTui ? { tui: () => void runHeaderAction("enter-tui") } : {}),
@@ -1590,7 +1623,7 @@ export function SecretaryView({
   const moreMenuItems: ActionMenuItem[] = [
     {
       id: "rotate",
-      label: busyAction === "rotate" ? t("written.sec.rotate.busy", "正在换代…") : t("written.sec.rotate.btn", "无损换代"),
+      label: isRotating ? t("written.sec.rotate.busy", "正在换代…") : t("written.sec.rotate.btn", "无损换代"),
       description: rotateDisabledReason || t("written.sec.rotate.menuHint", "交接摘要、近轮原文与项目组快照"),
       icon: <Icon name="refresh" />,
       disabled: !canRotate,
@@ -1613,7 +1646,7 @@ export function SecretaryView({
       id: "enter-tui",
       label: t("written.sec.more.tui", "原生 TUI"),
       icon: <Icon name="terminal" />,
-      disabled: busyAction !== null,
+      disabled: busyAction !== null || isRotating,
       hidden: !canEnterTui,
       onSelect: () => void runHeaderAction("enter-tui"),
     },
@@ -1662,7 +1695,7 @@ export function SecretaryView({
         : t("written.sec.reset.menuLabel", "清空重开"),
       icon: <Icon name="trash" />,
       danger: true,
-      disabled: busyAction !== null,
+      disabled: busyAction !== null || isRotating,
       hidden: !config.enabled,
       separatorBefore: true,
       onSelect: () => setConfirmReset(true),
@@ -1708,7 +1741,7 @@ export function SecretaryView({
           ) : (
             <>
               {showInterrupt && (
-                <Button size="small" variant="danger" busy={busyAction === "interrupt"} onClick={() => void runHeaderAction("interrupt")}>
+                <Button size="small" variant="danger" busy={busyAction === "interrupt"} disabled={isRotating} onClick={() => void runHeaderAction("interrupt")}>
                   {t("written.action.interrupt", "中断")}
                 </Button>
               )}
@@ -1717,6 +1750,7 @@ export function SecretaryView({
                   size="small"
                   variant={config.enabled ? "quiet" : "primary"}
                   busy={busyAction === (config.enabled ? (running ? "stop" : "start") : "enable")}
+                  disabled={isRotating}
                   onClick={() => void runHeaderAction(config.enabled ? (running ? "stop" : "start") : "enable")}
                 >
                   {!config.enabled
@@ -1829,7 +1863,7 @@ export function SecretaryView({
           variant="chat"
           secretaryName={secretaryName}
           enabled={Boolean(config.enabled)}
-          busy={Boolean(session.busy) || sending || busyAction !== null}
+          busy={Boolean(session.busy) || sending || busyAction !== null || isRotating}
           tuiActive={Boolean(tuiStatus)}
           fallbackStatus={fallbackStatus}
           onApplyFallback={handleApplyFallback}
@@ -1838,8 +1872,20 @@ export function SecretaryView({
         />
       )}
 
-      {!tuiStatus && (!config.enabled || hasConflict || needsLogin || hasSessionError) && (
+      {!tuiStatus && (isRotating || !config.enabled || hasConflict || needsLogin || hasSessionError) && (
         <div className="written-notices">
+          {isRotating && (
+            <div data-secretary-rotating="true">
+              <Notice
+                tone="info"
+                title={t("written.sec.rotate.inProgressTitle", "正在为「{name}」无损换代…", { name: secretaryName })}
+                text={t(
+                  "written.sec.rotate.inProgressText",
+                  "正在开启新底层会话并注入三层上下文，期间可自由切换其他项目组或页面。",
+                )}
+              />
+            </div>
+          )}
           {!config.enabled && (
             <Notice
               tone="info"
@@ -1985,7 +2031,7 @@ export function SecretaryView({
                 liveTurn={liveTurn}
                 tuiHistory={state.tuiHistory}
                 nativeCommands={effectiveNativeCommands}
-                canSend={Boolean(config.enabled && (config.identity || config.harness))}
+                canSend={!isRotating && Boolean(config.enabled && (config.identity || config.harness))}
                 sending={sending}
                 draft={draft}
                 quotes={quoteQueue}
@@ -2043,16 +2089,9 @@ export function SecretaryView({
           "written.sec.rotate.confirmText",
           "将开启全新底层会话，并自动注入三层上下文（结构化摘要、最近 8–10 轮对话原文、在管项目组实时快照）。旧会话保留且可按需回查，聊天记录不会清空。",
         )}
-        confirmLabel={
-          busyAction === "rotate"
-            ? t("written.sec.rotate.busy", "正在换代…")
-            : t("written.sec.rotate.confirmBtn", "开始无损换代")
-        }
+        confirmLabel={t("written.sec.rotate.confirmBtn", "开始无损换代")}
         cancelLabel={t("written.action.cancel", "取消")}
-        busy={busyAction === "rotate"}
-        onCancel={() => {
-          if (busyAction !== "rotate") setConfirmRotate(false);
-        }}
+        onCancel={() => setConfirmRotate(false)}
         onConfirm={() => void runHeaderAction("rotate")}
       />
 

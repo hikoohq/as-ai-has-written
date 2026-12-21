@@ -53,6 +53,7 @@ export interface ChatRowMemoPropsLike {
   onStartMember?: unknown;
   onApplyFallback?: unknown;
   onEditMemberIdentity?: unknown;
+  onOpenWorkspaceSettings?: unknown;
 }
 
 export interface StableMapCache {
@@ -151,7 +152,9 @@ function sameDeliveries(a: readonly DeliveryEvent[], b: readonly DeliveryEvent[]
       a[i].reason !== b[i].reason ||
       a[i].xTurnId !== b[i].xTurnId ||
       a[i].xTargetSnapshot?.name !== b[i].xTargetSnapshot?.name ||
-      a[i].xTargetSnapshot?.targetId !== b[i].xTargetSnapshot?.targetId
+      a[i].xTargetSnapshot?.targetId !== b[i].xTargetSnapshot?.targetId ||
+      a[i].xDeliveryError?.code !== b[i].xDeliveryError?.code ||
+      a[i].xDeliveryError?.path !== b[i].xDeliveryError?.path
     ) {
       return false;
     }
@@ -197,7 +200,8 @@ export function areChatRowPropsEqual(prev: ChatRowMemoPropsLike, next: ChatRowMe
     prev.onRetryDelivery !== next.onRetryDelivery ||
     prev.onStartMember !== next.onStartMember ||
     prev.onApplyFallback !== next.onApplyFallback ||
-    prev.onEditMemberIdentity !== next.onEditMemberIdentity
+    prev.onEditMemberIdentity !== next.onEditMemberIdentity ||
+    prev.onOpenWorkspaceSettings !== next.onOpenWorkspaceSettings
   ) {
     return false;
   }

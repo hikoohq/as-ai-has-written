@@ -15,7 +15,7 @@ import { makeLaneDraft, type IdleWatchLaneDraft } from "./IdleWatchSection.js";
 import {
   parseGroupFallbackInput,
   resolveFallbackDraftValues,
-  resolvePrimaryIdentityId,
+  resolvePrimaryFallbackKey,
   validateMemberFallbackIdentities,
 } from "./member-fallback.js";
 import type { OrgChartGetResult } from "./org-chart-types.js";
@@ -376,7 +376,7 @@ export function parseGroupMembersSlice(params: {
         memberKey: m.key,
       };
     }
-    const primaryId = resolvePrimaryIdentityId({
+    const primaryId = resolvePrimaryFallbackKey({
       identityRef: m.identityRef,
       fallbackOrigin: m.fallbackOrigin,
     });

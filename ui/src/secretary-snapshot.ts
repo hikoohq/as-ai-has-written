@@ -17,6 +17,31 @@ export interface SecretaryViewSnapshot {
 
 const secretarySnapshotCache = new Map<string, SecretaryViewSnapshot>();
 let snapshotCacheBridge: unknown = null;
+const rotatingSecretaries = new Set<string>();
+const rotatingListeners = new Set<() => void>();
+
+function notifyRotatingListeners(): void {
+  for (const listener of rotatingListeners) listener();
+}
+
+export function isSecretaryRotating(secretaryId: string): boolean {
+  return rotatingSecretaries.has(secretaryId);
+}
+
+export function setSecretaryRotating(secretaryId: string, active: boolean): void {
+  const had = rotatingSecretaries.has(secretaryId);
+  if (active === had) return;
+  if (active) rotatingSecretaries.add(secretaryId);
+  else rotatingSecretaries.delete(secretaryId);
+  notifyRotatingListeners();
+}
+
+export function subscribeSecretaryRotating(listener: () => void): () => void {
+  rotatingListeners.add(listener);
+  return () => {
+    rotatingListeners.delete(listener);
+  };
+}
 
 export function syncSecretarySnapshotBridge(bridge: unknown): void {
   if (!bridge) {
@@ -103,6 +128,10 @@ export function pruneSecretarySnapshots(validIds: ReadonlySet<string>): void {
 export function clearSecretarySnapshots(): void {
   secretarySnapshotCache.clear();
   snapshotCacheBridge = null;
+  if (rotatingSecretaries.size > 0) {
+    rotatingSecretaries.clear();
+    notifyRotatingListeners();
+  }
 }
 
 function sameMessage(a: SecretaryMessage, b: SecretaryMessage): boolean {

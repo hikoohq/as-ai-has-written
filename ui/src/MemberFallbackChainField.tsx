@@ -4,10 +4,13 @@ import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
 import {
   appendFallbackIdentity,
+  indexFallbackIdentityCatalog,
   isActiveFallbackCandidate,
   MAX_FALLBACK_IDENTITIES,
   moveFallbackIdentity,
   removeFallbackIdentity,
+  resolveFallbackCandidateId,
+  resolvePrimaryFallbackKey,
   resolvePrimaryIdentityCandidate,
   resolvePrimaryIdentityId,
   resolvePrimaryIdentityRef,
@@ -45,44 +48,44 @@ export function MemberFallbackChainField({
   onChange,
 }: MemberFallbackChainFieldProps) {
   useUiLocale();
-  const { quotaMap, quotaAccounts, adapterCapabilities } = useWrittenIdentityContext();
+  const { quotaMap, quotaAccounts, adapterCapabilities, openQuickDerive } = useWrittenIdentityContext();
 
   const primaryIdentityId = resolvePrimaryIdentityId({ identityRef, fallbackOrigin });
+  const primaryFallbackKey = resolvePrimaryFallbackKey({ identityRef, fallbackOrigin });
 
-  const namedIdentitiesById = useMemo(() => {
-    const map = new Map<string, IdentityOption | StandardIdentityItem>();
-    for (const item of identities) {
-      if (item.default) continue;
-      const id = item.ref?.identity?.trim();
-      if (id) map.set(id, item);
-    }
-    return map;
-  }, [identities]);
+  const identitiesByFallbackId = useMemo(
+    () => indexFallbackIdentityCatalog(identities),
+    [identities],
+  );
 
   const selectedSet = useMemo(() => new Set(fallbackIdentities), [fallbackIdentities]);
 
   const candidateOptions = useMemo(() => {
     const eligible = identities.filter((item) => {
-      if (item.default) return false;
-      const id = item.ref?.identity?.trim();
+      const id = resolveFallbackCandidateId(item);
       if (!id) return false;
-      if (primaryIdentityId && id === primaryIdentityId) return false;
+      // Preserve backend precedence: when a saved identity shares a harness ID, only offer the saved identity.
+      if (identitiesByFallbackId.get(id) !== item) return false;
+      if (primaryFallbackKey && id === primaryFallbackKey) return false;
       if (selectedSet.has(id)) return false;
       if (interactiveOnly && isDispatchOnlyIdentity(item, adapterCapabilities)) return false;
       return true;
     });
-    return toIdentityOptions(eligible, quotaMap, (item) => item.ref?.identity ?? "", quotaAccounts);
-  }, [identities, primaryIdentityId, selectedSet, quotaMap, quotaAccounts, interactiveOnly, adapterCapabilities]);
+    return toIdentityOptions(eligible, quotaMap, (item) => resolveFallbackCandidateId(item), quotaAccounts);
+  }, [identities, identitiesByFallbackId, primaryFallbackKey, selectedSet, quotaMap, quotaAccounts, interactiveOnly, adapterCapabilities]);
 
   const atLimit = fallbackIdentities.length >= MAX_FALLBACK_IDENTITIES;
 
   const originText = useMemo(() => {
     if (!fallbackOrigin) return "";
     if (fallbackOrigin.identity) {
-      return namedIdentitiesById.get(fallbackOrigin.identity)?.name || fallbackOrigin.identity;
+      return identitiesByFallbackId.get(fallbackOrigin.identity)?.name || fallbackOrigin.identity;
     }
-    return fallbackOrigin.harness ?? "";
-  }, [fallbackOrigin, namedIdentitiesById]);
+    if (fallbackOrigin.harness) {
+      return identitiesByFallbackId.get(fallbackOrigin.harness)?.name || fallbackOrigin.harness;
+    }
+    return "";
+  }, [fallbackOrigin, identitiesByFallbackId]);
 
   const primaryRef = useMemo(
     () => resolvePrimaryIdentityRef({ identityRef, fallbackOrigin }),
@@ -213,9 +216,9 @@ export function MemberFallbackChainField({
 
           {/* Cards 1..N: Fallback candidates */}
           {fallbackIdentities.map((id, idx) => {
-            const info = namedIdentitiesById.get(id);
+            const info = identitiesByFallbackId.get(id);
             const hint = fallbackIdentityHints?.[id];
-            const isSelfConflict = Boolean(primaryIdentityId && id === primaryIdentityId);
+            const isSelfConflict = Boolean(primaryFallbackKey && id === primaryFallbackKey);
             const isCurrentFallback = isActiveFallbackCandidate(id, { identityRef, fallbackOrigin });
             const isPending = !info;
             const isDispatchOnly = Boolean(info && interactiveOnly && isDispatchOnlyIdentity(info, adapterCapabilities));
@@ -350,7 +353,7 @@ export function MemberFallbackChainField({
                 size="small"
                 options={candidateOptions}
                 value=""
-                disabled={disabled || atLimit || candidateOptions.length === 0}
+                disabled={disabled || atLimit}
                 placeholder={
                   atLimit
                     ? t("written.fallback.chain.limitReached", "已达上限（最多 8 位替补）")
@@ -360,12 +363,23 @@ export function MemberFallbackChainField({
                 }
                 emptyHint={
                   interactiveOnly
-                    ? t("written.fallback.chain.emptyHintSecretary", "仅支持在「身份」已配置且支持对话的命名身份")
-                    : t("written.fallback.chain.emptyHint", "仅支持在「身份」已配置的命名身份")
+                    ? t("written.fallback.chain.emptyHintSecretary", "可选择本机原生引擎或已配置命名身份，也可直接快速派生新身份")
+                    : t("written.fallback.chain.emptyHint", "可选择本机原生引擎或已配置命名身份，也可直接快速派生新身份")
+                }
+                footerAction={
+                  !disabled && !atLimit
+                    ? {
+                        label: t("written.fallback.chain.quickDerive", "+ 快速派生身份"),
+                        onClick: () =>
+                          openQuickDerive((created) => {
+                            onChange(appendFallbackIdentity(fallbackIdentities, created.id, primaryFallbackKey));
+                          }),
+                      }
+                    : undefined
                 }
                 onChange={(pickedId) => {
                   if (!pickedId) return;
-                  onChange(appendFallbackIdentity(fallbackIdentities, pickedId, primaryIdentityId));
+                  onChange(appendFallbackIdentity(fallbackIdentities, pickedId, primaryFallbackKey));
                 }}
               />
             </div>

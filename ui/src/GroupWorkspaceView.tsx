@@ -1281,6 +1281,7 @@ export function GroupWorkspaceView({
               onStartMember={data.startMember}
               onApplyFallback={data.applyMemberFallback}
               onEditMemberIdentity={handleEditMemberIdentity}
+              onOpenWorkspaceSettings={() => onOpenWorkspace(workspaceId, "overview")}
               onQuote={handleAddQuote}
               onReplyMessage={handleReplyMessage}
               onResend={data.resendMessage}

@@ -28,6 +28,7 @@ import {
   formatFallbackHoursCompact,
   formatFallbackWaitHours,
   getFallbackActionGuard,
+  indexFallbackIdentityCatalog,
   isActiveFallbackCandidate,
   MAX_FALLBACK_IDENTITIES,
   memberDraftContentSignature,
@@ -38,8 +39,10 @@ import {
   reconcileMemberModalEdit,
   removeFallbackIdentity,
   resolveFallbackAvatarMeta,
+  resolveFallbackCandidateId,
   resolveFallbackDraftValues,
   resolveGroupMessageAvatar,
+  resolvePrimaryFallbackKey,
   resolvePrimaryIdentityId,
   resolveSecretaryMessageAuthor,
   resolveSnapshotAvatar,
@@ -257,12 +260,13 @@ describe("fallback wait formatting & group chat alert collection (#1 UI)", () =>
       false,
     );
     assert.equal(isActiveFallbackCandidate("main-1", { identityRef: "identity:main-1" }), false);
+    assert.equal(isActiveFallbackCandidate("codex", { identityRef: "harness:codex" }), false);
     assert.equal(
       isActiveFallbackCandidate("codex", {
         identityRef: "harness:codex",
         fallbackOrigin: { identity: "main-1" },
       }),
-      false,
+      true,
     );
 
     assert.deepEqual(getFallbackActionGuard({ groupActive: true, memberBusy: false }), {
@@ -1270,5 +1274,34 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
       }),
       "avatar://whale.png",
     );
+  });
+
+  it("indexes native default engines in fallback catalog with saved-identity precedence (#125)", () => {
+    const identities: IdentityOption[] = [
+      { name: "Codex 原生", default: true, ref: { harness: "codex" }, issues: [] },
+      { name: "Claude 原生", default: true, ref: { harness: "claude-code" }, issues: [] },
+      { name: "自定义 Codex", ref: { identity: "codex" }, issues: [] },
+      { name: "猫猫", ref: { identity: "neko" }, issues: [] },
+    ];
+    const catalog = indexFallbackIdentityCatalog(identities);
+    assert.equal(catalog.get("claude-code")?.name, "Claude 原生");
+    // Saved identity wins when ID collides with native harness ID
+    assert.equal(catalog.get("codex")?.name, "自定义 Codex");
+    assert.equal(resolveFallbackCandidateId(identities[1]!), "claude-code");
+    assert.equal(resolvePrimaryFallbackKey({ identityRef: "harness:codex" }), "codex");
+    assert.equal(
+      isActiveFallbackCandidate("claude-code", {
+        identityRef: "harness:claude-code",
+        fallbackOrigin: { identity: "neko" },
+      }),
+      true,
+    );
+    const summary = buildMemberFallbackChainSummary({
+      identityRef: "identity:neko",
+      fallbackIdentities: ["claude-code"],
+      identities,
+    });
+    assert.equal(summary.fallbacks[0]?.displayName, "Claude 原生");
+    assert.equal(summary.fallbacks[0]?.pending, false);
   });
 });

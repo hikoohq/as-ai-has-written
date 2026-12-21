@@ -60,6 +60,7 @@ import {
 import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
 import { readChatScrollAnchor, resolveVisibleAnchorId, useChatScrollAnchor } from "./useChatScrollAnchor.js";
 import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
+import { extractSandboxDeniedPath, formatWrittenError } from "./written-errors.js";
 import {
   formatDay,
   formatTime,
@@ -91,6 +92,11 @@ const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const EMPTY_DELIVERIES: DeliveryEvent[] = [];
 const EMPTY_ACKS: string[] = [];
 const EMPTY_UNREPORTED: readonly UnreportedTurnNotice[] = [];
+
+function useStableBySignature<T>(sig: string, build: () => T): T {
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  return useMemo(build, [sig]);
+}
 
 const deliveryTargetLabel = (del: DeliveryEvent, memberNames: ReadonlyMap<string, string>) =>
   del.xTargetSnapshot?.name?.trim() || memberNames.get(del.to) || del.to;
@@ -216,6 +222,7 @@ interface ChatMessageRowProps {
   onStartMember?: (memberId: string) => void;
   onApplyFallback?: (memberId: string, identityId?: string) => void;
   onEditMemberIdentity?: (memberId: string) => void;
+  onOpenWorkspaceSettings?: () => void;
   onOpenLightbox: (images: readonly ChatAttachmentItem[], index: number) => void;
 }
 
@@ -256,6 +263,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   onStartMember,
   onApplyFallback,
   onEditMemberIdentity,
+  onOpenWorkspaceSettings,
   onOpenLightbox,
 }: ChatMessageRowProps) {
   const { msg, day, showDay, continued, replyTarget, replyInWindow, deliveries, acks } = item;
@@ -285,12 +293,22 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const visibleReasons = useMemo(
     () =>
       deliveries
-        .filter((d) => d.reason && !INTERNAL_DELIVERY_REASONS.has(d.reason))
+        .filter((d) => (d.reason && !INTERNAL_DELIVERY_REASONS.has(d.reason)) || Boolean(extractSandboxDeniedPath(d.xDeliveryError)))
         .map((d) => {
+          const deniedPath = extractSandboxDeniedPath(d.xDeliveryError);
+          if (deniedPath !== null) {
+            return {
+              text: `${deliveryTargetLabel(d, memberNames)}：${formatWrittenError({ details: d.xDeliveryError })}`,
+              sandboxDenied: true,
+            };
+          }
           const uncertain = d.status === "unverified" || (d.status === "failed" && isUncertainDelivery(d));
-          return `${deliveryTargetLabel(d, memberNames)}：${friendlyDeliveryReason(d.reason!, uncertain)}`;
+          return {
+            text: `${deliveryTargetLabel(d, memberNames)}：${friendlyDeliveryReason(d.reason!, uncertain)}`,
+            sandboxDenied: false,
+          };
         }),
-    [deliveries, memberNames],
+    [deliveries, memberNames, locale],
   );
   const hasFooter =
     docRefs.length > 0 ||
@@ -653,7 +671,12 @@ const ChatMessageRow = memo(function ChatMessageRow({
             )}
             {visibleReasons.map((reason, idx) => (
               <div key={idx} className="written-delivery-reason">
-                {reason}
+                <span>{reason.text}</span>
+                {reason.sandboxDenied && onOpenWorkspaceSettings && (
+                  <Button size="small" variant="quiet" data-action="open-workspace-sandbox-settings" onClick={onOpenWorkspaceSettings}>
+                    {t("written.action.openWorkspaceSettings", "去工作区设置")}
+                  </Button>
+                )}
               </div>
             ))}
           </div>
@@ -738,6 +761,7 @@ export interface ChatTimelineProps {
   onStartMember?: (memberId: string) => Promise<boolean | void>;
   onApplyFallback?: (memberId: string, identityId?: string) => Promise<void>;
   onEditMemberIdentity?: (memberId: string) => void;
+  onOpenWorkspaceSettings?: () => void;
   onQuote: (quote: Omit<DraftQuoteItem, "localId">, focusNote: boolean) => void;
   onReplyMessage?: (msg: ChatMessage) => void;
   onResend: (messageId: string, to: string, confirmUncertain?: boolean) => Promise<void>;
@@ -771,6 +795,7 @@ export function ChatTimeline({
   onStartMember,
   onApplyFallback,
   onEditMemberIdentity,
+  onOpenWorkspaceSettings,
   onQuote,
   onReplyMessage,
   onResend,
@@ -838,9 +863,6 @@ export function ChatTimeline({
 
   const locale = useUiLocale();
   const { identities } = useWrittenIdentityContext();
-  const useStableBySignature = <T,>(sig: string, build: () => T): T =>
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    useMemo(build, [sig]);
   const memberNamesEntries = group.members.map(
     (m) => [m.id, memberDisplayName(m, identities)] as const,
   );
@@ -1250,6 +1272,7 @@ export function ChatTimeline({
                     onStartMember={onRowStartMember}
                     onApplyFallback={onRowApplyFallback}
                     onEditMemberIdentity={onEditMemberIdentity}
+                    onOpenWorkspaceSettings={onOpenWorkspaceSettings}
                     onOpenLightbox={handleOpenLightbox}
                   />
                   {trailingTurns?.map(renderUnreportedTurn)}

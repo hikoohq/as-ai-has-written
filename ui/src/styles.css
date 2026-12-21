@@ -834,6 +834,10 @@ b .written-mention-inline {
 }
 
 .written-delivery-reason {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
   max-width: 100%;
   padding: 4px 8px;
   border-radius: var(--sp-radius-m);

@@ -7,7 +7,7 @@ import {
 } from "./GroupMemberFields.js";
 import {
   resolveFallbackDraftValues,
-  resolvePrimaryIdentityId,
+  resolvePrimaryFallbackKey,
   validateMemberFallbackIdentities,
 } from "./member-fallback.js";
 import {
@@ -203,7 +203,7 @@ export function parseTemplateMembersSlice(params: {
       ) || mId;
     if (!decoded.identity && !decoded.harness) return `成员「${displayLabel}」需要指定一个底层身份。`;
     if (!resolvedNames.name) return `成员「${mId}」缺少名称。`;
-    const primaryId = resolvePrimaryIdentityId({ identityRef: m.identityRef });
+    const primaryId = resolvePrimaryFallbackKey({ identityRef: m.identityRef });
     const fbCheck = validateMemberFallbackIdentities(m.fallbackIdentities, primaryId, knownNamedIdentityIds);
     if (!fbCheck.ok) {
       if (fbCheck.code === "FALLBACK_SELF_IDENTITY") {

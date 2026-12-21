@@ -16,6 +16,14 @@ import {
   resolveDeliveryStatusInfo,
 } from "./system-notice-pref.js";
 import {
+  clearSecretarySnapshots,
+  isSecretaryRotating,
+  setSecretaryRotating,
+  subscribeSecretaryRotating,
+} from "./secretary-snapshot.js";
+import { CHIEF_ONLY_SECRETARY_DOMAINS, SCOPED_SECRETARY_DOMAINS } from "./types.js";
+import {
+  extractSandboxDeniedPath,
   formatDirectFailureReason,
   formatDirectFailureToast,
   formatWrittenError,
@@ -329,5 +337,57 @@ describe("W5-B LOGIN_REQUIRED detection and direct-failure Toast humanization (#
     assert.equal(merged[0]?.error, liveItem.error);
     assert.equal(merged[0]?.outcome, "not-sent");
     assert.doesNotMatch(merged[0]?.error ?? "", /Member did not accept/);
+  });
+
+  it("formats SANDBOX_WRITE_DENIED with path and extracts denied path (#143③)", () => {
+    const err = { code: "FORBIDDEN", message: "EPERM", details: { code: "SANDBOX_WRITE_DENIED", path: "/tmp/out.txt" } };
+    assert.equal(extractSandboxDeniedPath(err), "/tmp/out.txt");
+    assert.equal(extractSandboxDeniedPath({ code: "SANDBOX_WRITE_DENIED", path: "/var/data" }), "/var/data");
+    assert.equal(extractSandboxDeniedPath({ code: "OTHER" }), null);
+
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const zh = formatWrittenError(err);
+      assert.match(zh, /\/tmp\/out\.txt/);
+      assert.match(zh, /工作区设置/);
+      assert.doesNotMatch(zh, /EPERM/);
+
+      i18n.set("en");
+      const en = formatWrittenError(err);
+      assert.match(en, /\/tmp\/out\.txt/);
+      assert.match(en, /Workspace Settings/);
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("aligns scoped secretary permission domains with backend (#144)", () => {
+    assert.equal(SCOPED_SECRETARY_DOMAINS.includes("workspaceAndRepos"), true);
+    assert.equal(SCOPED_SECRETARY_DOMAINS.includes("aiInfraAndTooling"), true);
+    assert.equal(SCOPED_SECRETARY_DOMAINS.includes("channelsAndPlugins"), false);
+    assert.deepEqual(CHIEF_ONLY_SECRETARY_DOMAINS, ["channelsAndPlugins"]);
+  });
+
+  it("tracks per-secretary rotating state independently across view switches (C1)", () => {
+    clearSecretarySnapshots();
+    let notifications = 0;
+    const unsub = subscribeSecretaryRotating(() => {
+      notifications += 1;
+    });
+    try {
+      assert.equal(isSecretaryRotating("sec-a"), false);
+      setSecretaryRotating("sec-a", true);
+      assert.equal(isSecretaryRotating("sec-a"), true);
+      assert.equal(isSecretaryRotating("sec-b"), false);
+      assert.equal(notifications, 1);
+
+      setSecretaryRotating("sec-a", false);
+      assert.equal(isSecretaryRotating("sec-a"), false);
+      assert.equal(notifications, 2);
+    } finally {
+      unsub();
+      clearSecretarySnapshots();
+    }
   });
 });

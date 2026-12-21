@@ -522,6 +522,7 @@ export function TemplateEditorPane({
             itemKey="__new__"
             userTags={pageDraft.draft.userTags}
             suggestions={userTagSuggestions}
+            hint={t("written.templates.secTags.subCreate", "仅用于本机归类与筛选，随页面底部「创建模板」一并落盘本机。")}
             onChange={(next) => {
               clearSaveError();
               pageDraft.patchDraft({ userTags: next });
@@ -566,7 +567,11 @@ export function TemplateEditorPane({
       portable
       returnPageId="written-templates"
       title={t("written.templates.secMembers.title", "默认成员席位")}
-      subtitle={t("written.templates.secMembers.sub", "维护蓝图成员岗位、员工手册与岗位工具，统一随页面底部「保存」落盘。")}
+      subtitle={
+        isNew
+          ? t("written.templates.secMembers.subCreate", "维护蓝图成员岗位、员工手册与岗位工具，随页面底部「创建模板」一并落盘。")
+          : t("written.templates.secMembers.sub", "维护蓝图成员岗位、员工手册与岗位工具，统一随页面底部「保存」落盘。")
+      }
       members={pageDraft.draft.members}
       leadMemberId={effectiveLead}
       identities={identities}
@@ -608,7 +613,11 @@ export function TemplateEditorPane({
     <ConfigSectionCard
       title={t("written.templates.secToolsRules.title", "共享工具与默认组规矩")}
       dirty={!isNew && collabDirty}
-      subtitle={t("written.templates.secToolsRules.sub", "按此蓝图实例化新建项目组时自动带入，统一随页面底部「保存」落盘。")}
+      subtitle={
+        isNew
+          ? t("written.templates.secToolsRules.subCreate", "按此蓝图实例化新建项目组时自动带入，随页面底部「创建模板」一并落盘。")
+          : t("written.templates.secToolsRules.sub", "按此蓝图实例化新建项目组时自动带入，统一随页面底部「保存」落盘。")
+      }
     >
       <ToolSelectionField
         label={t("written.templates.field.sharedTools", "全组共享工具（选填）")}

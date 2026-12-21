@@ -40,8 +40,8 @@ import {
   memberDraftContentSignature,
   normalizeFallbackIdentities,
   reconcileMemberModalEdit,
+  resolvePrimaryFallbackKey,
   resolvePrimaryIdentityCandidate,
-  resolvePrimaryIdentityId,
   resolvePrimaryIdentityRef,
 } from "./member-fallback.js";
 import {
@@ -765,7 +765,7 @@ export function GroupMemberFields({
                   emptyAction={makeEmptyScanAction(handleScanForModal)}
                   onChange={(val) => {
                     if (val === editingMember.identityRef) return;
-                    const nextPrimary = resolvePrimaryIdentityId({ identityRef: val });
+                    const nextPrimary = resolvePrimaryFallbackKey({ identityRef: val });
                     patchModalDraft({
                       identityRef: val,
                       fallbackOrigin: undefined,

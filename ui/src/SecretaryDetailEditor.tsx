@@ -48,10 +48,11 @@ import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
 import { IdentityEffectiveSummary } from "./IdentityEffectiveSummary.js";
 import {
   fallbackOriginDisplayLabel,
+  indexFallbackIdentityCatalog,
   normalizeFallbackIdentities,
   parseGroupFallbackInput,
   resolveFallbackDraftValues,
-  resolvePrimaryIdentityId,
+  resolvePrimaryFallbackKey,
   validateMemberFallbackIdentities,
 } from "./member-fallback.js";
 import { MemberFallbackChainField } from "./MemberFallbackChainField.js";
@@ -487,12 +488,10 @@ export function SecretaryDetailEditor({
   );
   const isBoundDispatchOnly = Boolean(d.identity && incompatibleCurrentKeys.has(d.identity));
   const { knownNamedIdentityIds, dispatchOnlyNamedIds } = useMemo(() => {
+    const indexed = indexFallbackIdentityCatalog(identities);
     const known = new Set<string>();
     const dispatchOnly = new Set<string>();
-    for (const item of identities) {
-      if (item.default) continue;
-      const id = item.ref?.identity?.trim();
-      if (!id) continue;
+    for (const [id, item] of indexed.entries()) {
       known.add(id);
       if (isDispatchOnlyIdentity(item, adapterCapabilities)) dispatchOnly.add(id);
     }
@@ -589,7 +588,7 @@ export function SecretaryDetailEditor({
     const fallbackIdsChanged =
       fallbackChainKey(submitted.fallbackIdentities) !== fallbackChainKey(base.fallbackIdentities);
     if (fallbackIdsChanged || identityChanged) {
-      const primaryId = resolvePrimaryIdentityId({
+      const primaryId = resolvePrimaryFallbackKey({
         identityRef: submitted.identity,
         fallbackOrigin: effectiveFallbackOrigin,
       });
@@ -821,7 +820,7 @@ export function SecretaryDetailEditor({
     const fallbackIdsChanged =
       fallbackChainKey(submitted.fallbackIdentities) !== fallbackChainKey(base.fallbackIdentities);
     if (fallbackIdsChanged || identityChanged) {
-      const primaryId = resolvePrimaryIdentityId({
+      const primaryId = resolvePrimaryFallbackKey({
         identityRef: submitted.identity,
         fallbackOrigin: effectiveFallbackOrigin,
       });
@@ -1164,7 +1163,7 @@ export function SecretaryDetailEditor({
 
   const applyIdentityChange = (nextVal: string) => {
     const nextOrigin = nextVal === persistedIdentityKey ? config.fallbackOrigin : undefined;
-    const nextPrimary = resolvePrimaryIdentityId({ identityRef: nextVal, fallbackOrigin: nextOrigin });
+    const nextPrimary = resolvePrimaryFallbackKey({ identityRef: nextVal, fallbackOrigin: nextOrigin });
     const nextChain = normalizeFallbackIdentities(d.fallbackIdentities, nextPrimary);
     patchDraft({
       identity: nextVal,

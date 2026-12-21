@@ -160,11 +160,11 @@ export const SCOPED_SECRETARY_DOMAINS: readonly SecretaryPermissionDomain[] = [
   "selfAndPreferences",
   "groupOperations",
   "knowledgeAndArchive",
+  "workspaceAndRepos",
+  "aiInfraAndTooling",
 ];
 
 export const CHIEF_ONLY_SECRETARY_DOMAINS: readonly SecretaryPermissionDomain[] = [
-  "workspaceAndRepos",
-  "aiInfraAndTooling",
   "channelsAndPlugins",
 ];
 
@@ -601,7 +601,10 @@ export type RelayEvent = RawRelayEvent extends infer E
     : E
   : never;
 export type { ChatAttachmentItem };
-export type DeliveryEvent = RawDeliveryEvent & { xTurnId?: string };
+export type DeliveryEvent = RawDeliveryEvent & {
+  xTurnId?: string;
+  xDeliveryError?: { code?: string; path?: string };
+};
 export type AckEvent = Extract<ScrollGroupEvent, { type: "ack" }>;
 export type GroupEvent = ChatMessage | DeliveryEvent | AckEvent;
 

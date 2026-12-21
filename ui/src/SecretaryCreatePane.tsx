@@ -28,9 +28,10 @@ import { IdentityEffectiveSummary } from "./IdentityEffectiveSummary.js";
 import {
   DEFAULT_FALLBACK_MAX_WAIT_HOURS,
   DEFAULT_FALLBACK_MODE,
+  indexFallbackIdentityCatalog,
   normalizeFallbackIdentities,
   parseGroupFallbackInput,
-  resolvePrimaryIdentityId,
+  resolvePrimaryFallbackKey,
   validateMemberFallbackIdentities,
 } from "./member-fallback.js";
 import { MemberFallbackChainField } from "./MemberFallbackChainField.js";
@@ -367,12 +368,10 @@ export function SecretaryCreatePane({
   );
 
   const { knownNamedIdentityIds, dispatchOnlyNamedIds } = useMemo(() => {
+    const indexed = indexFallbackIdentityCatalog(identities);
     const known = new Set<string>();
     const dispatchOnly = new Set<string>();
-    for (const item of identities) {
-      if (item.default) continue;
-      const id = item.ref?.identity?.trim();
-      if (!id) continue;
+    for (const [id, item] of indexed.entries()) {
       known.add(id);
       if (isDispatchOnlyIdentity(item, adapterCapabilities)) dispatchOnly.add(id);
     }
@@ -539,7 +538,7 @@ export function SecretaryCreatePane({
         tabId: "advanced",
       });
     }
-    const primaryId = resolvePrimaryIdentityId({ identityRef: identityKey });
+    const primaryId = resolvePrimaryFallbackKey({ identityRef: identityKey });
     const fbCheck = validateMemberFallbackIdentities(
       fallbackIdentities,
       primaryId,
@@ -672,7 +671,7 @@ export function SecretaryCreatePane({
     identityTouchedRef.current = true;
     setIdentityTouched(true);
     setServerIdentityError("");
-    const nextPrimary = resolvePrimaryIdentityId({ identityRef: nextVal });
+    const nextPrimary = resolvePrimaryFallbackKey({ identityRef: nextVal });
     setDraft((prev) => ({
       ...prev,
       identityKey: nextVal,

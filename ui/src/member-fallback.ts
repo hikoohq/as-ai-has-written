@@ -109,6 +109,59 @@ export function resolvePrimaryIdentityCandidate<T extends MemberChainIdentityCan
   return undefined;
 }
 
+/**
+ * Canonical fallback chain string ID for an identity option (#125):
+ * saved identities use `ref.identity`; native default engines use `ref.harness` (or `harnessId`).
+ */
+export function resolveFallbackCandidateId(item: MemberChainIdentityCandidate): string {
+  const named = !item.default ? item.ref?.identity?.trim() : "";
+  if (named) return named;
+  return item.ref?.harness?.trim() || item.harnessId?.trim() || "";
+}
+
+/**
+ * Indexes identities by fallback chain string ID (#125):
+ * native default engines map to their harness ID; saved identities map to `ref.identity`
+ * and take precedence over native default engines with the same ID.
+ */
+export function indexFallbackIdentityCatalog<T extends MemberChainIdentityCandidate>(
+  identities: readonly T[],
+): Map<string, T> {
+  const map = new Map<string, T>();
+  for (const item of identities) {
+    if (!item.default && item.ref?.identity?.trim()) continue;
+    const harnessId = item.ref?.harness?.trim() || item.harnessId?.trim();
+    if (harnessId && !map.has(harnessId)) map.set(harnessId, item);
+  }
+  for (const item of identities) {
+    if (item.default) continue;
+    const id = item.ref?.identity?.trim();
+    if (id) map.set(id, item);
+  }
+  return map;
+}
+
+/**
+ * Canonical primary key for fallback self-exclusion (#125):
+ * returns either the primary named identity ID or the primary native harness ID.
+ */
+export function resolvePrimaryFallbackKey(seat: {
+  identityRef?: string;
+  identity?: string;
+  harness?: string;
+  fallbackOrigin?: FallbackOriginRef;
+}): string | undefined {
+  if (seat.fallbackOrigin) {
+    return seat.fallbackOrigin.identity?.trim() || seat.fallbackOrigin.harness?.trim() || undefined;
+  }
+  if (seat.identity?.trim()) return seat.identity.trim();
+  if (seat.harness?.trim()) return seat.harness.trim();
+  const ref = seat.identityRef?.trim() ?? "";
+  if (ref.startsWith("identity:")) return ref.slice("identity:".length).trim() || undefined;
+  if (ref.startsWith("harness:")) return ref.slice("harness:".length).trim() || undefined;
+  return undefined;
+}
+
 export function buildMemberFallbackChainSummary(input: {
   identityRef: string;
   fallbackOrigin?: FallbackOriginRef;
@@ -129,12 +182,17 @@ export function buildMemberFallbackChainSummary(input: {
     const harness = item.ref?.harness?.trim() || item.harnessId?.trim();
     if (harness) harnessCandidates.push(item);
   }
+  const fallbackById = indexFallbackIdentityCatalog(input.identities);
 
   const primaryRef = resolvePrimaryIdentityRef({
     identityRef: input.identityRef,
     fallbackOrigin: input.fallbackOrigin,
   });
   const primaryId = resolvePrimaryIdentityId({
+    identityRef: input.identityRef,
+    fallbackOrigin: input.fallbackOrigin,
+  });
+  const primaryFallbackKey = resolvePrimaryFallbackKey({
     identityRef: input.identityRef,
     fallbackOrigin: input.fallbackOrigin,
   });
@@ -183,13 +241,13 @@ export function buildMemberFallbackChainSummary(input: {
   }
 
   const seen = new Set<string>();
-  if (primaryId) seen.add(primaryId);
+  if (primaryFallbackKey) seen.add(primaryFallbackKey);
   const fallbacks: FallbackChainNodeView[] = [];
   for (const raw of input.fallbackIdentities) {
     const id = typeof raw === "string" ? raw.trim() : "";
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    const info = namedById.get(id);
+    const info = fallbackById.get(id);
     const hintName = input.fallbackIdentityHints?.[id]?.name?.trim();
     const displayName = (info && cleanChainDisplayName(info.name)) || hintName || pendingLabel;
     const rank = fallbacks.length + 1;
@@ -523,8 +581,11 @@ export function isActiveFallbackCandidate(
 ): boolean {
   if (!seat.fallbackOrigin) return false;
   const ref = seat.identityRef?.trim() ?? "";
-  if (!ref.startsWith("identity:")) return false;
-  const currentId = ref.slice("identity:".length).trim();
+  const currentId = ref.startsWith("identity:")
+    ? ref.slice("identity:".length).trim()
+    : ref.startsWith("harness:")
+      ? ref.slice("harness:".length).trim()
+      : "";
   return Boolean(currentId && candidateId.trim() === currentId);
 }
 

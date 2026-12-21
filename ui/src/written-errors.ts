@@ -73,6 +73,19 @@ export const WRITTEN_ERROR_OVERRIDES: VortexErrorOverrides = {
     t("written.err.secretaryAttachCwdInvalid", "工作目录无效，请填写已存在的绝对目录路径。"),
   LOGIN_REQUIRED: () =>
     t("written.err.loginRequired", "无法共享本地凭据：请先在对应 CLI 中完成登录，或改用托管账号/网关。"),
+  SANDBOX_WRITE_DENIED: (err) => {
+    const deniedPath = typeof err.details?.path === "string" ? err.details.path.trim() : "";
+    return deniedPath
+      ? t(
+          "written.err.sandboxWriteDeniedWithPath",
+          "写入「{path}」被工作区写边界沙箱拦截；请前往工作区设置添加允许写入目录，或关闭沙箱后重试。",
+          { path: deniedPath },
+        )
+      : t(
+          "written.err.sandboxWriteDenied",
+          "写入操作被工作区写边界沙箱拦截；请前往工作区设置添加允许写入目录，或关闭沙箱后重试。",
+        );
+  },
 };
 
 const RAW_MESSAGE_MAP: ReadonlyArray<readonly [RegExp, string | (() => string)]> = [
@@ -149,6 +162,31 @@ export function isSecretaryNotFoundError(error: unknown): boolean {
     cur = rec.cause;
   }
   return false;
+}
+
+/**
+ * Extracts the denied path when an error or delivery error payload carries `SANDBOX_WRITE_DENIED` (#143③).
+ * Returns `""` when the error is a sandbox write denial without a specific path, or `null` otherwise.
+ */
+export function extractSandboxDeniedPath(error: unknown): string | null {
+  let cur: unknown = error;
+  for (let depth = 0; depth <= 2 && cur && typeof cur === "object"; depth += 1) {
+    const rec = cur as {
+      code?: unknown;
+      path?: unknown;
+      details?: { code?: unknown; path?: unknown };
+      cause?: unknown;
+    };
+    if (rec.details?.code === "SANDBOX_WRITE_DENIED") {
+      return typeof rec.details.path === "string" ? rec.details.path.trim() : "";
+    }
+    if (rec.code === "SANDBOX_WRITE_DENIED") {
+      const p = typeof rec.path === "string" ? rec.path : typeof rec.details?.path === "string" ? rec.details.path : "";
+      return p.trim();
+    }
+    cur = rec.cause;
+  }
+  return null;
 }
 
 export function formatWrittenError(error: unknown): string {

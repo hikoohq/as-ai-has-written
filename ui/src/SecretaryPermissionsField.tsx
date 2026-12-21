@@ -268,11 +268,11 @@ export function SecretaryPermissionsField({
             {isHistorianFeatureEnabled()
               ? t(
                   "written.sec.chief.scopedNote",
-                  "普通秘书仅管理自身设定、名下项目组与本组知识归档/历史会话；工作区、AI 基建与外部渠道/插件等 3 个全局域及全局设置仅对唯一「秘书长」开放。",
+                  "普通秘书可按上方勾选管理自身设定、名下项目组、工作区、AI 基建与知识归档/历史会话；外部渠道/插件、全局设置及秘书管理仅对唯一「秘书长」开放。",
                 )
               : t(
                   "written.sec.chief.scopedNoteEchoesOnly",
-                  "普通秘书仅管理自身设定、名下项目组与本组回响；工作区、AI 基建与外部渠道/插件等 3 个全局域及全局设置仅对唯一「秘书长」开放。",
+                  "普通秘书可按上方勾选管理自身设定、名下项目组、工作区、AI 基建与本组回响；外部渠道/插件、全局设置及秘书管理仅对唯一「秘书长」开放。",
                 )}
           </span>
           {onPromoteToChief && (

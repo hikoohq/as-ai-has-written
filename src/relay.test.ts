@@ -1202,16 +1202,19 @@ test('relay cleanup without Library protects dirty and registered worktrees and 
 test('relay imports an authorized handoff as one historical seed', async t => {
   const f = await relayFixture(t);
   const seedText = ['摘录', '### 用户\n' + '前'.repeat(1300), '### 助手\n' + '中'.repeat(1200), '### 助手\n末条决定'].join('\n\n');
-  const seed = { workspaceId: f.key.workspaceId, title: 'Handoff', seedText, identityRef: a, sourceEchoKey: 'rec:r-1' };
+  const seed = { workspaceId: f.key.workspaceId, title: 'Handoff', seedText, identityRef: a, sourceEchoKey: 'rec:r-1',
+    sourceSummary: '  继续\n 开发  ' };
+  const echoes = { callerKind: 'plugin', callerId: 'hikoo.echoes-of-ai' } as const;
   await assert.rejects(f.rpc('relay.importHandoff', seed, { callerKind: 'plugin', callerId: 'fixture.other' }), { code: 'FORBIDDEN' });
-  const imported = await f.rpc<{ threadId: string; meta: RelayThreadMeta }>('relay.importHandoff', seed,
-    { callerKind: 'plugin', callerId: 'hikoo.echoes-of-ai' });
+  const imported = await f.rpc<{ threadId: string; meta: RelayThreadMeta }>('relay.importHandoff', seed, echoes);
   const key = { workspaceId: seed.workspaceId, threadId: imported.threadId };
-  assert.deepEqual([imported.meta.lastSeq, imported.meta.sourceEchoKey], [1, seed.sourceEchoKey]);
+  assert.deepEqual([imported.meta.title, imported.meta.lastSeq, imported.meta.sourceEchoKey], [seed.title, 1, seed.sourceEchoKey]);
   await f.rpc('relay.send', { ...key, text: 'Continue excerpt' });
   await until(async () => (await f.rpc<RelayThreadDetailResponse>('relay.get', key)).meta.status === 'idle');
   assert.match(f.sent(), /### 助手\n末条决定/);
   await f.rpc('relay.delete', key);
+  const inherited = await f.rpc<{ meta: RelayThreadMeta }>('relay.importHandoff', { ...seed, title: ' ' }, echoes);
+  assert.equal(inherited.meta.title, '继续 开发');
 });
 
 test('relay and project groups cannot share the same workspace', async t => {

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { failedPrecondition, hasIdentityNamePlaceholder, isValidQuotaBucket, MARKET_MARKER, notFound, resolveIdentityNameTemplate, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
+import { failedPrecondition, hasIdentityNamePlaceholder, invalidArgument, isValidQuotaBucket, MARKET_MARKER, notFound, resolveIdentityNameTemplate, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
   type QuotaAlertLevel, type QuotaScopeKind, type QuotaScopeRef, type QuotaUnit, type SecretarySoulSummary, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, readResource, resolveIdentity, validateAvatarUri, type GroupEvent, type Harness, type Identity, type Resource } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, readJsonFile, readJsonValidated, hikooIdSchema, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
@@ -532,7 +532,17 @@ export const secretaryTemplateInputSchema = secretarySettingsSchema.pick({
 export const secretaryCreateInputSchema = secretarySettingsSchema.extend({ id: hikooIdSchema.optional() }).refine(singleSecretaryIdentity, identityConflict);
 export const secretaryConfigureInputSchema = secretaryTargetInputSchema.extend(secretarySettingsSchema.shape).refine(singleSecretaryIdentity, identityConflict);
 export const secretarySetGroupsInputSchema = secretaryTargetInputSchema.extend(groupBindingsSchema.shape);
-export const secretaryAttachInputSchema = secretaryTargetInputSchema.extend({ nativeSessionId: nativeSessionIdSchema, cwd: cwdSchema.optional() });
+export const secretaryAttachInputSchema = secretaryTargetInputSchema.extend({
+  nativeSessionId: z.unknown().optional(), cwd: z.unknown().optional(),
+}).transform(({ secretaryId, nativeSessionId, cwd }) => {
+  const session = nativeSessionIdSchema.safeParse(nativeSessionId);
+  if (!session.success)
+    throw invalidArgument('请输入有效的会话 ID。', { code: 'SECRETARY_ATTACH_SESSION_ID_INVALID', field: 'nativeSessionId' });
+  const directory = cwdSchema.optional().safeParse(cwd);
+  if (!directory.success || directory.data?.includes('\0'))
+    throw invalidArgument('工作目录须为绝对路径。', { code: 'SECRETARY_ATTACH_CWD_INVALID', field: 'cwd' });
+  return { secretaryId, nativeSessionId: session.data, cwd: directory.data };
+});
 
 export const secretarySendInputSchema = secretaryTargetInputSchema.extend({
   text: z.string().optional(),

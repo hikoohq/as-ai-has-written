@@ -8,10 +8,10 @@ import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
 import { groupImageScope, imageReadInput, imageUploadInput, readImage, uploadImage, type AttachmentScope } from './attachments.js';
 import { AskUserCoordinator, askUserInputs } from './ask-user.js';
-import { GROUP_TOOLS, groupUsageRangeSchema, initialTaskSchema, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS, startModeSchema,
+import { ECHOES_PLUGIN_ID, GROUP_TOOLS, groupUsageRangeSchema, initialTaskSchema, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS, startModeSchema,
   setupWorkspaceSchema, workspaceInspectTargetsSchema, type WorkspaceCleanupSummary, type WorkspaceInspectTargetsResult } from './contract.js';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
-import { createStoreQueue, GroupStore, hasGroupSecretary, id, isActiveGroup, text, type InactiveGroupSaved, type ProjectGroup } from './store.js';
+import { createStoreQueue, GroupStore, hasGroupSecretary, id, isActiveGroup, text, workspaceBoundToGroup, type InactiveGroupSaved, type ProjectGroup } from './store.js';
 import { ScheduledTasksService, type ScheduledTaskHost } from './scheduled-tasks.js';
 import { getGroupUsage } from './group-usage.js';
 import { getSecretaryUsage } from './secretary-usage.js';
@@ -60,6 +60,7 @@ registerErrorRefs(PLUGIN_ERROR_REGISTRY);
 const GROUP_FORBIDDEN = 'Group controls require the host or their own window.';
 const MEMBER_FORBIDDEN = 'Member connection required.';
 const CHANNEL_FORBIDDEN = 'Channel bridge requires the host or a channel provider.';
+const echoesOrOwnUi = { kind: 'plugin', allowPlugins: [ECHOES_PLUGIN_ID], allowOwnUi: true } as const;
 
 function catalogChannel(tools: unknown[]) {
   return { tools, fingerprint: configDigest(tools), count: tools.length };
@@ -347,10 +348,11 @@ export const createAsAiHasWrittenPlugin = (
     }
     return { ...saved, ...(previousGroup ? await stop(previousGroup) : { stopped: [], failed: [] }) };
   };
-  const prepareWorkspaceArchive = async (workspaceId: string, stopActive = false) => {
+  const prepareWorkspaceArchive = async (workspaceId: string, stopActive = false, standaloneOnly = false) => {
     await pendingSelfStops.get(workspaceId);
     const { root } = await store.location(workspaceId);
     const project = await store.workspaceGroup(workspaceId);
+    if (standaloneOnly && project) throw workspaceBoundToGroup(workspaceId);
     if (!stopActive) {
       await store.requireWorkspaceArchivable(workspaceId, root, hasActiveSessions);
       if (project?.group.members.some(member => members.isChanging(workspaceId, member.id)))
@@ -889,11 +891,13 @@ export const createAsAiHasWrittenPlugin = (
         return { ...result, workspaces, groups, idleAlerts, ...summaries, adapterCapabilities, relayThreads, listPrefs: prefs };
       },
     }),
-    'workspaces.inspectTargets': ownUi({
+    'workspaces.inspectTargets': rpcMethod({
+      access: echoesOrOwnUi, capability: 'groups', forbiddenMessage: GROUP_FORBIDDEN,
       input: workspaceInspectTargetsSchema,
       handler: input => library<WorkspaceInspectTargetsResult>('workspaces.inspectTargets', input),
     }),
-    'workspaces.quickCreate': ownUi({
+    'workspaces.quickCreate': rpcMethod({
+      access: echoesOrOwnUi, capability: 'groups', forbiddenMessage: GROUP_FORBIDDEN,
       input: workspaceQuickCreateInput,
       handler: async p => {
         groupList = undefined;
@@ -915,14 +919,15 @@ export const createAsAiHasWrittenPlugin = (
       },
     }),
     'workspaces.setArchived': rpcMethod({
-      access: { kind: 'plugin', allowPlugins: ['hikoo.library-of-ai'], allowOwnUi: true },
+      access: { kind: 'plugin', allowPlugins: ['hikoo.library-of-ai', ECHOES_PLUGIN_ID], allowOwnUi: true },
       capability: 'groups', forbiddenMessage: GROUP_FORBIDDEN,
       input: workspaceSetArchivedInput,
-      handler: ({ workspaceId, archived, stopActive }) => runWorkspaceLifecycle(workspaceId, async () => {
+      handler: ({ workspaceId, archived, stopActive }, caller) => runWorkspaceLifecycle(workspaceId, async () => {
+        const standaloneOnly = caller?.callerKind === 'plugin' && caller.callerId === ECHOES_PLUGIN_ID;
         groupList = undefined;
         const result = await store.withArchiving(archived ? [workspaceId] : [], async () => {
-          if (archived) await prepareWorkspaceArchive(workspaceId, stopActive);
-          return store.setWorkspaceArchived(workspaceId, archived, { hasActiveSessions });
+          if (archived) await prepareWorkspaceArchive(workspaceId, stopActive, standaloneOnly);
+          return store.setWorkspaceArchived(workspaceId, archived, { hasActiveSessions, standaloneOnly });
         });
         if (result.hasGroup) {
           if (!archived) await chat.syncScheduledTasks(workspaceId);
@@ -1297,7 +1302,7 @@ export const createAsAiHasWrittenPlugin = (
     'relay.stop': ownUi({ input: relayInputs.stop, handler: p => relay.stop(p) }),
     'relay.importHandoff': rpcMethod({
       capability: 'groups',
-      access: { kind: 'plugin', allowPlugins: ['hikoo.echoes-of-ai'], allowOwnUi: true },
+      access: echoesOrOwnUi,
       input: relayInputs.importHandoff, handler: p => relay.importHandoff(p),
     }),
     'hostMcp.catalog': rpcMethod({

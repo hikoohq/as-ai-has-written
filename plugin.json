@@ -20,6 +20,8 @@
       "version": 1,
       "methods": [
         "groups.pinLegacyIdentityPermission",
+        "workspaces.inspectTargets",
+        "workspaces.quickCreate",
         "workspaces.setArchived",
         "historian.jobs.enqueueEchoes",
         "market.templates.export",

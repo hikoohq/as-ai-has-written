@@ -54,6 +54,8 @@ export const PLUGIN_ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   { code: 'SECRETARY_ACTION_DENIED', ref: 'AW-1474', categories: ['FORBIDDEN'], retryable: false },
   { code: 'SECRETARY_ACTION_SECRET_EXPIRED', ref: 'AW-1480', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'SECRETARY_AMBIGUOUS', ref: 'AW-1495', categories: ['FAILED_PRECONDITION'], retryable: false },
+  { code: 'SECRETARY_ATTACH_CWD_INVALID', ref: 'AW-1760', categories: ['INVALID_ARGUMENT'], retryable: false },
+  { code: 'SECRETARY_ATTACH_SESSION_ID_INVALID', ref: 'AW-1750', categories: ['INVALID_ARGUMENT'], retryable: false },
   { code: 'SECRETARY_CONTACT_RESTRICTED', ref: 'AW-1506', categories: ['FORBIDDEN'], retryable: false },
   { code: 'SECRETARY_DISABLED', ref: 'AW-1514', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'SECRETARY_META_LOCKED', ref: 'AW-1521', categories: ['FORBIDDEN'], retryable: false },

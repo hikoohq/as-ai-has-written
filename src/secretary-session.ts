@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -713,6 +713,13 @@ export class SecretarySlot {
   }
 
   async attach(attachment: Attachment) {
+    if (attachment.cwd !== undefined) {
+      const directory = await stat(attachment.cwd).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      });
+      if (!directory?.isDirectory())
+        throw invalidArgument('请选择已存在的工作目录。', { code: 'SECRETARY_ATTACH_CWD_INVALID', field: 'cwd' });
+    }
     const { stopped, opening } = await this.store.queue.run(async () => {
       const config = await this.config();
       await this.requireIdentity(config);

@@ -177,7 +177,7 @@ export const relayInputs = {
   exitTui: threadInput,
   openDesktop: threadInput.extend({ identityRef: coreIdentityRefSchema.optional() }),
   importHandoff: z.strictObject({ workspaceId, title, identityRef: coreIdentityRefSchema.optional(),
-    seedText: nonEmptyStringSchema.max(48_000), sourceEchoKey: z.string().max(320).optional() }),
+    seedText: nonEmptyStringSchema.max(48_000), sourceEchoKey: z.string().max(320).optional(), sourceSummary: z.string().optional() }),
 };
 export type RelayInput<K extends keyof typeof relayInputs> = z.infer<(typeof relayInputs)[K]>;
 export type RelayEventInput = RelayEventData;

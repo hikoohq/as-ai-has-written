@@ -349,6 +349,26 @@ test('group RPCs round-trip avatars and clear them without reviving saved values
   assert.equal(Object.hasOwn(await list(), 'avatar'), false);
 });
 
+test('group create and update reject reserved member IDs and invalid working directories', async t => {
+  const f = await groupFixture(t, null);
+  const workspaceId = f.workspaceId;
+  const create = (draft: ProjectGroup) => f.store.create({ workspace: f.workspace, group: draft });
+  const update = (draft: ProjectGroup) => f.store.update({ workspaceId, group: draft });
+  const withMember = (member: Partial<ProjectGroup['members'][number]>) =>
+    ({ ...group, members: [...group.members, { ...group.members[1], id: 'new', ...member }] });
+  const rejectInvalid = async (save: typeof create | typeof update) => {
+    await assert.rejects(save(withMember({ id: 'all' })), { code: 'INVALID_ARGUMENT', details: { memberId: 'all' } });
+    const cwd = 'subdir/../../outside';
+    await assert.rejects(save(withMember({ cwd })), {
+      code: 'INVALID_ARGUMENT', details: { code: 'MEMBER_CWD_OUTSIDE_WORKSPACE', cwd },
+    });
+  };
+  await rejectInvalid(create);
+  await create(group);
+  await rejectInvalid(update);
+  assert.deepEqual((await f.snapshot()).group.members.map(member => member.id), group.members.map(member => member.id));
+});
+
 test('creating a group reports a readable registration mismatch without persisting the group', async t => {
   const f = await groupFixture(t, null);
   const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin')));

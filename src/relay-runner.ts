@@ -276,7 +276,8 @@ export class RelayService {
   }
   create(p: RelayInput<'create'>) { return this.newThread(p); }
   async importHandoff(p: RelayInput<'importHandoff'>) {
-    const meta = await this.newThread(p, p.sourceEchoKey, p.seedText);
+    const title = p.title || Array.from(p.sourceSummary?.replace(/\s+/g, ' ').trim() ?? '').slice(0, 120).join('');
+    const meta = await this.newThread({ ...p, title }, p.sourceEchoKey, p.seedText);
     return { workspaceId: meta.workspaceId, threadId: meta.id, meta };
   }
 

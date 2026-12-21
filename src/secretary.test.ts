@@ -515,7 +515,7 @@ for (const interruptFails of [false, true]) {
     });
 }
 
-test('own UI workspace proxies pin Library and return only the cleanup summary fields', async t => {
+test('workspace proxies pin Library and allow Echoes to manage independent workspaces', async t => {
   const base = await mkdtemp(join(tmpdir(), 'workspace-proxies-'));
   const calls: Array<{ method: string; params: Document; pluginId?: string }> = [];
   const summary = { workspaceId: 'project', totalBytes: 40, totalBytesPartial: false, ownership: 'managed',
@@ -558,12 +558,21 @@ test('own UI workspace proxies pin Library and return only the cleanup summary f
   ]);
   const workspace = { name: 'Target project', targets: [{ sourcePath: join(base, 'target'), targetName: 'target' }],
     targetMode: 'isolated-copy', storageParentDir: join(base, 'managed') };
-  await rpc('workspaces.quickCreate', { ...workspace, id: 'quick' });
+  const echoes = { callerKind: 'plugin', callerId: 'hikoo.echoes-of-ai' } as const;
+  assert.deepEqual(await rpc('workspaces.inspectTargets', targetInput, echoes), inspection);
+  await rpc('workspaces.quickCreate', { ...workspace, id: 'quick' }, echoes);
   const { workspaceId } = await rpc<{ workspaceId: string }>('groups.create', { workspace: { ...workspace, id: 'group' }, group });
   assert.ok(await readGroup(join(base, workspaceId)));
   for (const [call, id] of calls.slice(-2).map((call, index) => [call, ['quick', 'group'][index]] as const)) {
     assert.deepEqual(call, { method: 'workspaces.create', pluginId: 'hikoo.library-of-ai', params: { ...workspace, id, repos: [] } });
   }
+  const archive = (id: string, archived: boolean) =>
+    rpc<{ archived: boolean }>('workspaces.setArchived', { workspaceId: id, archived }, echoes);
+  assert.equal((await archive('quick', true)).archived, true);
+  assert.equal((await archive('quick', false)).archived, false);
+  await assert.rejects(archive(workspaceId, true), {
+    code: 'FAILED_PRECONDITION', details: { code: 'WORKSPACE_BOUND_TO_GROUP', workspaceId },
+  });
 });
 
 test('secretary catalog ignores user messages, silent patrols and system notices', async t => {
@@ -1685,6 +1694,22 @@ test('upgrading a live secretary sends each queued private message once after re
     firstSend.resolve({ accepted: true, complete: true });
   }
 });
+test('secretary takeover validates its fields before changing an active session', async t => {
+  const f = await fixture(t, { native: {} }), id = 'native';
+  const { session } = await f.start(id);
+  f.calls.length = 0;
+  const attach = (nativeSessionId: string, cwd: string) => f.secretary(id, 'session.attach', { nativeSessionId, cwd });
+  await assert.rejects(attach(' ', f.root), {
+    code: 'INVALID_ARGUMENT', details: { code: 'SECRETARY_ATTACH_SESSION_ID_INVALID', field: 'nativeSessionId' },
+  });
+  const badCwd = { code: 'INVALID_ARGUMENT', details: { code: 'SECRETARY_ATTACH_CWD_INVALID', field: 'cwd' } };
+  await assert.rejects(attach('thread', 'relative'), badCwd);
+  await assert.rejects(attach('thread', join(f.root, 'missing')), badCwd);
+  assert.equal((await f.state(id)).session.sessionId, session.sessionId);
+  assert.equal(f.called('harness.closeSession').length, 0);
+  assert.equal(f.called('sessions.open').length, 0);
+});
+
 test('hot reload adopts an attached live session, and explicit stop, failed resume and detach preserve the binding contract', async t => {
   const f = await fixture(t, { native: {} }), secretaryId = 'native';
   const { config } = await f.secretary(secretaryId, 'session.attach', { nativeSessionId: 'thread', cwd: f.root });

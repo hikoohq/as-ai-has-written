@@ -7,8 +7,8 @@ import {
   alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge,
 } from '@hikoo-core/ai-law-contracts';
 import { isPathWithin, KeyedSerialQueue, hikooIdSchema, z, parseWithSchema, runProcess } from '@hikoo-core/ai-tide-core';
-import { appendEvent, canonicalSandboxPath, checkId, createWorkspace, createWorkspaceInDefaultDir, inspectRelayCleanupGuard, normalizeUserTags, object, otherWorkspaceLocations, readCatalog, readCursors, readEvents, readGroup, readResource, readUserTagsFile, readWorkspaceFile, resolveIdentity, resolveResourceUserTags, resolveTools, resolveWorkspaceArchived, validateGroup, validateWorkspaceFile, workspacePaths, writeGroup, writeWorkspaceFile, type Catalog, type Cursors, type Document, type Group, type GroupEvent, type GroupMember, type WorkspaceEntry, type WorkspaceRepo } from '@hikoo-core/ai-scroll-spec';
-import { DEFAULT_GROUP_RULES, memberDisplayName, memberRef, memberTools, SECRETARY_ID, type DeliveryIntent, type IdleWatchNotice, type Message, type MessagePart, type SecretaryAuthor } from './rules.js';
+import { appendEvent, canonicalSandboxPath, checkId, createWorkspace, createWorkspaceInDefaultDir, inspectRelayCleanupGuard, normalizeUserTags, object, otherWorkspaceLocations, readCatalog, readCursors, readEvents, readGroup, readResource, readUserTagsFile, readWorkspaceFile, RESERVED_GROUP_MEMBER_IDS, resolveIdentity, resolveResourceUserTags, resolveTools, resolveWorkspaceArchived, validateGroup, validateWorkspaceFile, workspacePaths, writeGroup, writeWorkspaceFile, type Catalog, type Cursors, type Document, type Group, type GroupEvent, type GroupMember, type WorkspaceEntry, type WorkspaceRepo } from '@hikoo-core/ai-scroll-spec';
+import { DEFAULT_GROUP_RULES, memberDisplayName, memberRef, memberTools, type DeliveryIntent, type IdleWatchNotice, type Message, type MessagePart, type SecretaryAuthor } from './rules.js';
 import { ChatEventLog, ChatEventReader, type ChatWindowInput, type InspectChatEvents } from './chat-events.js';
 import { fallbackConfigSchema, fallbackIdentitiesSchema, idleWatchConfigSchema, initialTaskSchema, memberMemoryModeSchema, sessionRotationConfigSchema,
   storedFallbackConfigSchema, workspaceTargetFields, type GroupFallbackConfig, type GroupSessionRotationConfig } from './contract.js';
@@ -157,9 +157,11 @@ export function text(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.trim()) throw invalidArgument(field + ' must be a non-empty string.'); return value;
 }
 export function requireNewMemberId(memberId: string) {
-  if (memberId === 'user' || memberId === 'system' || memberId === SECRETARY_ID)
-    throw invalidArgument('Member IDs user, system and secretary are reserved.');
+  if (RESERVED_GROUP_MEMBER_IDS.some(id => id === memberId))
+    throw invalidArgument(`Member ID "${memberId}" is reserved.`, { memberId });
 }
+export const workspaceBoundToGroup = (workspaceId: string) =>
+  failedPrecondition('请改选独立工作区。', { code: 'WORKSPACE_BOUND_TO_GROUP', workspaceId });
 export function enabledMembers(group: Pick<ProjectGroup, 'members'>): ProjectGroupMember[] {
   return group.members.filter(m => m.disabled !== true);
 }
@@ -753,11 +755,12 @@ export class GroupStore {
   async setWorkspaceArchived(
     workspaceId: unknown,
     archived: boolean,
-    options?: { hasActiveSessions?: (workspaceId: string) => Promise<boolean> },
+    options?: { hasActiveSessions?: (workspaceId: string) => Promise<boolean>; standaloneOnly?: boolean },
   ): Promise<{ workspaceId: string; archived: boolean; hasGroup: boolean; groupChanged: boolean }> {
     const key = id(workspaceId);
     return this.queue.run(key, async () => {
       const { root } = await this.location(key);
+      if (options?.standaloneOnly && await readGroup(root)) throw workspaceBoundToGroup(key);
       if (archived) await this.requireWorkspaceArchivable(key, root, options?.hasActiveSessions);
       const workspace = await this.readRegisteredWorkspace(root, key);
       if (workspace.archived !== archived) {

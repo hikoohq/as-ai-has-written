@@ -106,6 +106,7 @@ const SIDEBAR_KEY_STEP = 24;
 export interface GroupWorkspaceViewProps {
   previews: ChatPreviews;
   summary: GroupSummary;
+  workspaceName?: string;
   archived?: boolean;
   groups: GroupSummary[];
   secretaries: SecretarySummary[];
@@ -137,6 +138,7 @@ export interface GroupWorkspaceViewProps {
 export function GroupWorkspaceView({
   previews,
   summary,
+  workspaceName,
   archived: _archived = false,
   groups,
   secretaries,
@@ -1041,7 +1043,7 @@ export function GroupWorkspaceView({
         backLabel={t("written.action.back", "返回")}
         leading={<AvatarBadge src={data.group ? data.group.avatar : summary.avatar} name={groupTitle} tone="seal" />}
         title={groupTitle}
-        subtitle={workspaceId}
+        subtitle={workspaceName?.trim() || workspaceId}
         actions={
           <>
             {isCompactTier && (
@@ -1547,6 +1549,7 @@ export function GroupWorkspaceView({
           onDirectSend={data.directSendMember}
           onOpenDesktop={data.openDesktop}
           onOpenTerminal={data.openTerminal}
+          onOpenWorkspaceSettings={() => onOpenWorkspace(workspaceId, "overview")}
           onEnterTui={data.enterTui}
           onExitTui={data.exitTui}
           pendingTuiInterrupt={

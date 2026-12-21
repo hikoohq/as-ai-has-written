@@ -1362,7 +1362,7 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.sec.openChat": { "zh-CN": "去私聊", en: "Chat" },
   "written.sec.state.busy": { "zh-CN": "工作中", en: "Working" },
   "written.sec.state.working": { "zh-CN": "工作中", en: "Working" },
-  "written.sec.state.disabled": { "zh-CN": "未启用", en: "Disabled" },
+  "written.sec.state.disabled": { "zh-CN": "已停用", en: "Disabled" },
   "written.sec.state.stopped": { "zh-CN": "待命", en: "Standby" },
   "written.sec.state.starting": { "zh-CN": "工作中", en: "Working" },
   "written.sec.state.idle": { "zh-CN": "空闲", en: "Idle" },
@@ -1876,12 +1876,12 @@ const WRITTEN_MESSAGES: MessageBundle = {
     en: "Starting a fresh underlying session with three-tier context handoff; you can switch to other groups or pages freely.",
   },
   "written.sec.rotate.done": {
-    "zh-CN": "已完成「{name}」无损换代，已注入摘要、近期原文与项目组快照。",
-    en: "Lossless rotation complete for \"{name}\" with 3-layer handoff context.",
+    "zh-CN": "已完成「{name}」无损换代。",
+    en: "Lossless rotation complete for \"{name}\".",
   },
   "written.sec.rotate.doneArchived": {
-    "zh-CN": "已完成「{name}」无损换代，已注入三层上下文并归档旧原生会话。",
-    en: "Lossless rotation complete for \"{name}\"; previous native session archived.",
+    "zh-CN": "已完成「{name}」无损换代并归档旧会话。",
+    en: "Lossless rotation complete for \"{name}\"; previous session archived.",
   },
   "written.sec.rotate.disabledUnenabled": { "zh-CN": "请先启用秘书后再无损换代", en: "Enable this secretary before rotating" },
   "written.sec.rotate.disabledTui": { "zh-CN": "原生 TUI 接管期间暂不可换代", en: "Unavailable during native TUI takeover" },
@@ -4150,7 +4150,7 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.progress.err.titleSingleLine": { "zh-CN": "项目进展标题须为单行文本。", en: "Progress title must be a single line." },
   "written.progress.err.titleTooLong": { "zh-CN": "项目进展标题不能超过 {max} 字。", en: "Progress title cannot exceed {max} characters." },
   "written.progress.err.tooManySteps": { "zh-CN": "执行步骤最多保留 {max} 项。", en: "At most {max} steps are allowed." },
-  "written.progress.eyebrow": { "zh-CN": "项目组实时进展 · .hikoo/progress.json", en: "Live Group Progress · .hikoo/progress.json" },
+  "written.progress.eyebrow": { "zh-CN": "项目组实时进展", en: "Live Group Progress" },
   "written.progress.field.status": { "zh-CN": "总体状态", en: "Overall Status" },
   "written.progress.field.stepDoc": { "zh-CN": "关联文档", en: "Linked Doc" },
   "written.progress.field.stepNote": { "zh-CN": "步骤备注", en: "Step Note" },
@@ -4219,8 +4219,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
   },
   "written.sec.chat.actionResult": { "zh-CN": "执行回执", en: "Action Receipt" },
   "written.sec.chat.disabledHint": {
-    "zh-CN": "该秘书当前已停用；历史记录与项目组绑定已保留，可随时重新启用。",
-    en: "This secretary is disabled. History and group bindings are preserved and you can re-enable it anytime.",
+    "zh-CN": "该秘书当前已停用；历史记录与项目组绑定已保留，可随时启用。",
+    en: "This secretary is disabled. History and group bindings are preserved and you can enable it anytime.",
   },
   "written.sec.chat.empty": {
     "zh-CN": "这里是你与秘书的独立私聊空间。可直接询问任意项目组进展、文档或让秘书起草群消息。",
@@ -4490,12 +4490,12 @@ const WRITTEN_MESSAGES: MessageBundle = {
     en: "Title must be at most 120 characters.",
   },
   "written.err.sandboxWriteDenied": {
-    "zh-CN": "写入操作被工作区写边界沙箱拦截；请前往工作区设置添加允许写入目录，或关闭沙箱后重试。",
-    en: "Write blocked by the workspace write-boundary sandbox. Add the folder to allowed write paths or disable the sandbox in Workspace Settings, then retry.",
+    "zh-CN": "写入被工作区沙箱拦截，请在工作区设置中添加允许写入目录。",
+    en: "Write was blocked by the workspace sandbox. Add the folder to allowed paths in Workspace Settings.",
   },
   "written.err.sandboxWriteDeniedWithPath": {
-    "zh-CN": "写入「{path}」被工作区写边界沙箱拦截；请前往工作区设置添加允许写入目录，或关闭沙箱后重试。",
-    en: "Write to \"{path}\" was blocked by the workspace write-boundary sandbox. Add this path to allowed write paths or disable the sandbox in Workspace Settings, then retry.",
+    "zh-CN": "写入「{path}」被工作区沙箱拦截，请在工作区设置中添加允许写入目录。",
+    en: "Write to \"{path}\" was blocked by the workspace sandbox. Add this folder to allowed paths in Workspace Settings.",
   },
   "written.action.openWorkspaceSettings": {
     "zh-CN": "去工作区设置",

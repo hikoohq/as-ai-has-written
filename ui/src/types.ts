@@ -1367,7 +1367,7 @@ export function toneForSecretaryState(state: string, busy = false): StatusTone {
 export function labelForSecretaryState(state: string, busy = false): string {
   if (busy) return t("written.sec.state.working", "工作中");
   const map: Record<string, string> = {
-    disabled: t("written.sec.state.disabled", "未启用"),
+    disabled: t("written.sec.state.disabled", "已停用"),
     stopped: t("written.sec.state.stopped", "待命"),
     starting: t("written.sec.state.working", "工作中"),
     idle: t("written.sec.state.idle", "空闲"),

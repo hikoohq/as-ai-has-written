@@ -18,6 +18,7 @@ export interface SecretaryViewSnapshot {
 const secretarySnapshotCache = new Map<string, SecretaryViewSnapshot>();
 let snapshotCacheBridge: unknown = null;
 const rotatingSecretaries = new Set<string>();
+let rotatingSnapshot: ReadonlySet<string> = new Set();
 const rotatingListeners = new Set<() => void>();
 
 function notifyRotatingListeners(): void {
@@ -28,11 +29,16 @@ export function isSecretaryRotating(secretaryId: string): boolean {
   return rotatingSecretaries.has(secretaryId);
 }
 
+export function getSecretaryRotatingSnapshot(): ReadonlySet<string> {
+  return rotatingSnapshot;
+}
+
 export function setSecretaryRotating(secretaryId: string, active: boolean): void {
   const had = rotatingSecretaries.has(secretaryId);
   if (active === had) return;
   if (active) rotatingSecretaries.add(secretaryId);
   else rotatingSecretaries.delete(secretaryId);
+  rotatingSnapshot = new Set(rotatingSecretaries);
   notifyRotatingListeners();
 }
 

@@ -326,7 +326,7 @@ export function ProgressEditorDrawer({
       size="md"
       busy={saving}
       onClose={onClose}
-      eyebrow={t("written.progress.eyebrow", "项目组实时进展 · .hikoo/progress.json")}
+      eyebrow={t("written.progress.eyebrow", "项目组实时进展")}
       title={progress ? t("written.progress.editTitle", "编辑实时进展") : t("written.progress.createTitle", "记录项目实时进展")}
     >
       <div className="written-drawer-form">
@@ -485,7 +485,7 @@ export function ProgressEditorDrawer({
                       id={`prog-step-doc-${step.key}`}
                       className="sp-input"
                       value={step.doc}
-                      placeholder={t("written.progress.stepDocPh", "关联 docs/ 文件名（选填）")}
+                      placeholder={t("written.progress.stepDocPh", "关联文档名（选填）")}
                       onChange={(e) => updateStep(step.key, { doc: e.target.value })}
                     />
                     <input

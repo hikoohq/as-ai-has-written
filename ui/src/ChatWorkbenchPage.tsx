@@ -27,7 +27,7 @@ import { GroupWorkspaceView } from "./GroupWorkspaceView.js";
 import { RelayCreateDrawer } from "./RelayCreateDrawer.js";
 import { RelayWorkspaceView } from "./RelayWorkspaceView.js";
 import { SecretaryView } from "./SecretaryView.js";
-import { clearSecretarySnapshots, pruneSecretarySnapshots, syncSecretarySnapshotBridge } from "./secretary-snapshot.js";
+import { clearSecretarySnapshots, isSecretaryRotating, pruneSecretarySnapshots, syncSecretarySnapshotBridge } from "./secretary-snapshot.js";
 import { RelayRenameDialog } from "./SidebarMenu.js";
 import { TaskAssignDrawer } from "./TaskAssignDrawer.js";
 import {
@@ -597,6 +597,7 @@ export function ChatWorkbenchPage({
 
   const handleSecretaryQuickAction = useCallback(
     (sec: SecretarySummary) => {
+      if (isSecretaryRotating(sec.id)) return;
       if (!sec.configured) {
         onNavigateSection({ section: "secretary", secretaryId: sec.id });
         return;
@@ -844,6 +845,7 @@ export function ChatWorkbenchPage({
               key={`${selectedGroup.workspaceId}:${selectedGroup.rootPath}`}
               previews={previews}
               summary={selectedGroup}
+              workspaceName={catalog.workspaces.find((w) => w.id === selectedGroup.workspaceId)?.name}
               archived={isGroupArchived(selectedGroup, catalog.listPrefs)}
               groups={catalog.groups}
               secretaries={secretaries}

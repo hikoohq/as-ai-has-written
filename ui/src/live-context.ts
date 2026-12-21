@@ -21,6 +21,7 @@ export interface DirectFailedEventPayload {
   code?: string;
   outcome?: DirectFailureOutcome;
   error?: string;
+  details?: { code: "SANDBOX_WRITE_DENIED"; path: string };
   ts?: string;
 }
 

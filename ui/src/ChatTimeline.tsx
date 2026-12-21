@@ -60,7 +60,7 @@ import {
 import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
 import { readChatScrollAnchor, resolveVisibleAnchorId, useChatScrollAnchor } from "./useChatScrollAnchor.js";
 import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
-import { extractSandboxDeniedPath, formatWrittenError } from "./written-errors.js";
+import { formatWrittenError } from "./written-errors.js";
 import {
   formatDay,
   formatTime,
@@ -293,10 +293,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const visibleReasons = useMemo(
     () =>
       deliveries
-        .filter((d) => (d.reason && !INTERNAL_DELIVERY_REASONS.has(d.reason)) || Boolean(extractSandboxDeniedPath(d.xDeliveryError)))
+        .filter((d) => (d.reason && !INTERNAL_DELIVERY_REASONS.has(d.reason)) || d.xDeliveryError?.code === "SANDBOX_WRITE_DENIED")
         .map((d) => {
-          const deniedPath = extractSandboxDeniedPath(d.xDeliveryError);
-          if (deniedPath !== null) {
+          if (d.xDeliveryError?.code === "SANDBOX_WRITE_DENIED") {
             return {
               text: `${deliveryTargetLabel(d, memberNames)}：${formatWrittenError({ details: d.xDeliveryError })}`,
               sandboxDenied: true,

@@ -152,6 +152,7 @@ export interface MemberContextPanelProps {
   }>;
   onOpenDesktop?: (memberId: string) => Promise<void>;
   onOpenTerminal?: (memberId: string, mode?: "embedded" | "external") => Promise<void>;
+  onOpenWorkspaceSettings?: () => void;
   onEnterTui?: (memberId: string, interruptIfRunning?: boolean, recordId?: string) => Promise<{ needInterruptConfirm?: boolean }>;
   onExitTui?: (memberId: string) => Promise<void>;
   pendingTuiInterrupt?: { recordId: string; seq: number } | null;
@@ -182,6 +183,7 @@ export function MemberContextPanel({
   onDirectSend,
   onOpenDesktop,
   onOpenTerminal,
+  onOpenWorkspaceSettings,
   onEnterTui,
   onExitTui,
   pendingTuiInterrupt,
@@ -620,6 +622,7 @@ export function MemberContextPanel({
       error: reasonText,
       ts: payload.ts || new Date().toISOString(),
       ...(payload.outcome ? { outcome: payload.outcome } : {}),
+      ...(payload.details ? { details: payload.details } : {}),
     };
     const nextFailures = mergeDirectFailures(directFailuresRef.current, [item]);
     directFailuresRef.current = nextFailures;
@@ -1166,6 +1169,7 @@ export function MemberContextPanel({
     ? optimisticMessages.find((opt) => opt.messageId === latestDirectFailure.messageId)?.text
     : undefined;
   const latestDirectFailureText = formatLatestDirectFailureText(latestDirectFailure, latestFailedText);
+  const latestDirectSandboxDenied = latestDirectFailure?.details?.code === "SANDBOX_WRITE_DENIED";
   const mergedMessages = useMemo(
     () =>
       buildMergedMemberMessages({
@@ -1644,10 +1648,21 @@ export function MemberContextPanel({
                     title={latestDirectPresentation.title}
                     text={latestDirectFailureText}
                     actions={
-                      canOperateMember && ((latestDirectPresentation.allowRetry && latestFailedText && !isQuotaExhausted) || changeIdentityBtn)
+                      (latestDirectSandboxDenied && onOpenWorkspaceSettings) ||
+                      (canOperateMember && ((latestDirectPresentation.allowRetry && latestFailedText && !isQuotaExhausted) || changeIdentityBtn))
                         ? (
                           <>
-                            {latestDirectPresentation.allowRetry && latestFailedText && !isQuotaExhausted && (
+                            {latestDirectSandboxDenied && onOpenWorkspaceSettings && (
+                              <Button
+                                size="small"
+                                variant="quiet"
+                                data-action="open-workspace-sandbox-settings"
+                                onClick={onOpenWorkspaceSettings}
+                              >
+                                {t("written.action.openWorkspaceSettings", "去工作区设置")}
+                              </Button>
+                            )}
+                            {canOperateMember && latestDirectPresentation.allowRetry && latestFailedText && !isQuotaExhausted && (
                               <Button size="small" variant="quiet" busy={sendingDirect} disabled={sendingDirect} onClick={() => void handleDirectSubmit(latestFailedText)}>重试发送</Button>
                             )}
                             {changeIdentityBtn}

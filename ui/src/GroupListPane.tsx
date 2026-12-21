@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Button, EmptyState, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { buildArchiveCompletedPlan, deriveGroupRuntimeStatus, getGroupActivityTs } from "./group-runtime-status.js";
@@ -27,6 +27,7 @@ import {
   type SidebarSectionId,
 } from "./sidebar-section-state.js";
 import { SidebarFloatingMenu, type SidebarMenuAction } from "./SidebarMenu.js";
+import { getSecretaryRotatingSnapshot, subscribeSecretaryRotating } from "./secretary-snapshot.js";
 import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import type { FallbackAvatarSource, FallbackStatusSnapshot } from "./member-fallback.js";
 import { AvatarBadge } from "./v21-widgets.js";
@@ -72,7 +73,7 @@ function visualStateLabel(state: SessionVisualState): string {
     case "completed":
       return t("written.lifecycle.completed", "已归档");
     case "disabled":
-      return t("written.sec.state.disabled", "未启用");
+      return t("written.sec.state.disabled", "已停用");
   }
 }
 
@@ -584,6 +585,10 @@ export function SessionListPane({
 
   const query = search.trim().toLowerCase();
   const hasQuery = query.length > 0;
+  const rotatingSecretaries = useSyncExternalStore(
+    subscribeSecretaryRotating,
+    getSecretaryRotatingSnapshot,
+  );
 
   const allEntries = useMemo<SidebarEntry[]>(() => {
     const list: SidebarEntry[] = [];
@@ -593,9 +598,10 @@ export function SessionListPane({
       const archived = archivedSet.has(key);
       const pinned = !archived && pinnedSet.has(key);
       const pending = sec.pendingApprovals ?? 0;
+      const isRotating = rotatingSecretaries.has(sec.id);
       const isLive = sec.enabled && (sec.state === "running" || sec.state === "starting" || sec.state === "idle");
-      const isWorking = sec.enabled && (sec.busy || sec.state === "running" || sec.state === "starting");
-      const isError = sec.enabled && isErrorSessionState(sec.state);
+      const isWorking = isRotating || (sec.enabled && (sec.busy || sec.state === "running" || sec.state === "starting"));
+      const isError = !isRotating && sec.enabled && isErrorSessionState(sec.state);
       const activeGroupCount = activeGroupsBySecretary.get(sec.id) ?? 0;
 
       let state: SessionVisualState;
@@ -608,7 +614,7 @@ export function SessionListPane({
         state = "working";
       } else if (!sec.configured || !sec.enabled || sec.state === "disabled") {
         state = "disabled";
-        stateLabel = t("written.sec.state.disabled", "未启用");
+        stateLabel = t("written.sec.state.disabled", "已停用");
       } else if (sec.state === "stopped") {
         state = "standby";
         stateLabel = t("written.status.stopped", "待命");
@@ -620,7 +626,9 @@ export function SessionListPane({
       let summary: string;
       let summaryTone: "error" | "warn" | undefined;
       let alertBadge: string | undefined;
-      if (pending > 0) {
+      if (isRotating) {
+        summary = t("written.sec.rotate.busy", "正在换代…");
+      } else if (pending > 0) {
         alertBadge = t("written.sidebar.alertPending", "待处理");
         summary = t("written.sidebar.pendingApprovals", "{count} 项待审批", { count: pending });
         summaryTone = "warn";
@@ -655,13 +663,15 @@ export function SessionListPane({
         if (!hay.includes(query)) continue;
       }
 
-      const secQuickSpec: { icon: string; label: string } | null = !sec.configured
-        ? { icon: "settings", label: t("written.sidebar.secActionConfig", "配置身份") }
-        : !sec.enabled
-          ? { icon: "play", label: t("written.sidebar.secActionEnable", "启用秘书") }
-          : isLive || sec.busy || isError
-            ? { icon: "stop", label: t("written.sidebar.secActionStop", "停止会话") }
-            : null;
+      const secQuickSpec: { icon: string; label: string } | null = isRotating
+        ? null
+        : !sec.configured
+          ? { icon: "settings", label: t("written.sidebar.secActionConfig", "配置身份") }
+          : !sec.enabled
+            ? { icon: "play", label: t("written.sidebar.secActionEnable", "启用秘书") }
+            : isLive || sec.busy || isError
+              ? { icon: "stop", label: t("written.sidebar.secActionStop", "停止会话") }
+              : null;
 
       const quickAction = archived
         ? { icon: "unarchive", label: t("written.sidebar.unarchive", "取消归档"), onClick: () => onToggleArchive(key, false) }
@@ -1011,6 +1021,7 @@ export function SessionListPane({
     return list;
   }, [
     secretaries,
+    rotatingSecretaries,
     relayThreads,
     groups,
     identities,

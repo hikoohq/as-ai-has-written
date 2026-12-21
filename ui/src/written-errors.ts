@@ -10,6 +10,7 @@ export interface DirectFailureInput {
   readonly code?: string;
   readonly outcome?: DirectFailureOutcome;
   readonly error?: string;
+  readonly details?: { readonly code?: string; readonly path?: string };
 }
 
 export interface DirectFailurePresentation {
@@ -78,12 +79,12 @@ export const WRITTEN_ERROR_OVERRIDES: VortexErrorOverrides = {
     return deniedPath
       ? t(
           "written.err.sandboxWriteDeniedWithPath",
-          "写入「{path}」被工作区写边界沙箱拦截；请前往工作区设置添加允许写入目录，或关闭沙箱后重试。",
+          "写入「{path}」被工作区沙箱拦截，请在工作区设置中添加允许写入目录。",
           { path: deniedPath },
         )
       : t(
           "written.err.sandboxWriteDenied",
-          "写入操作被工作区写边界沙箱拦截；请前往工作区设置添加允许写入目录，或关闭沙箱后重试。",
+          "写入被工作区沙箱拦截，请在工作区设置中添加允许写入目录。",
         );
   },
 };
@@ -164,31 +165,6 @@ export function isSecretaryNotFoundError(error: unknown): boolean {
   return false;
 }
 
-/**
- * Extracts the denied path when an error or delivery error payload carries `SANDBOX_WRITE_DENIED` (#143③).
- * Returns `""` when the error is a sandbox write denial without a specific path, or `null` otherwise.
- */
-export function extractSandboxDeniedPath(error: unknown): string | null {
-  let cur: unknown = error;
-  for (let depth = 0; depth <= 2 && cur && typeof cur === "object"; depth += 1) {
-    const rec = cur as {
-      code?: unknown;
-      path?: unknown;
-      details?: { code?: unknown; path?: unknown };
-      cause?: unknown;
-    };
-    if (rec.details?.code === "SANDBOX_WRITE_DENIED") {
-      return typeof rec.details.path === "string" ? rec.details.path.trim() : "";
-    }
-    if (rec.code === "SANDBOX_WRITE_DENIED") {
-      const p = typeof rec.path === "string" ? rec.path : typeof rec.details?.path === "string" ? rec.details.path : "";
-      return p.trim();
-    }
-    cur = rec.cause;
-  }
-  return null;
-}
-
 export function formatWrittenError(error: unknown): string {
   const formatted = formatVortexError(error, WRITTEN_ERROR_OVERRIDES);
   const raw = !hasStructuredDetailCode(error) ? readRawErrorMessage(error) : "";
@@ -201,8 +177,11 @@ export function formatWrittenError(error: unknown): string {
 }
 
 export function formatDirectFailureReason(
-  payload: Pick<DirectFailureInput, "error" | "code"> | null | undefined,
+  payload: Pick<DirectFailureInput, "error" | "code" | "details"> | null | undefined,
 ): string {
+  if (payload?.details?.code === "SANDBOX_WRITE_DENIED") {
+    return formatWrittenError({ details: payload.details });
+  }
   const raw = payload?.error?.trim() ?? "";
   const explicitCode = typeof payload?.code === "string" && payload.code.trim() ? payload.code.trim() : undefined;
   if (!raw && !explicitCode) return "";
@@ -259,14 +238,26 @@ export function resolveDirectFailurePresentation(
 }
 
 export function normalizeDirectFailure<
-  T extends { messageId: string; error: string; ts: string; outcome?: DirectFailureOutcome },
+  T extends {
+    messageId: string;
+    error: string;
+    ts: string;
+    outcome?: DirectFailureOutcome;
+    details?: { readonly code?: string; readonly path?: string };
+  },
 >(item: T): T {
   const formatted = formatDirectFailureReason(item) || "成员未能接收该条直发消息。";
   return formatted === item.error ? item : { ...item, error: formatted };
 }
 
 export function mergeNormalizedDirectFailures<
-  T extends { messageId: string; error: string; ts: string; outcome?: DirectFailureOutcome },
+  T extends {
+    messageId: string;
+    error: string;
+    ts: string;
+    outcome?: DirectFailureOutcome;
+    details?: { readonly code?: string; readonly path?: string };
+  },
 >(prev: readonly T[], incoming: readonly T[], maxItems = 50): T[] {
   const byId = new Map<string, T>();
   for (const raw of prev) {

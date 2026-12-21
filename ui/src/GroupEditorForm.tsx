@@ -1892,7 +1892,7 @@ export function GroupEditorForm({
         tabId: isCreate ? "advanced" : "collab",
       });
     }
-    return issues;
+    return issues.map((issue) => ({ ...issue, message: issue.message.replace(/[。.]$/, "") }));
   }, [pageDraft.draft.basic.groupName, pageDraft.draft.members, pageDraft.draft.collab, isCreate, parseMembersSlice, parseCollabSlice, locale]);
 
   if (isCreate) {

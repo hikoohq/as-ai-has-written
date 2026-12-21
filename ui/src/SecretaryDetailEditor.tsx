@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActionMenu,
   AiContextIndicator,
@@ -57,6 +57,7 @@ import {
 } from "./member-fallback.js";
 import { MemberFallbackChainField } from "./MemberFallbackChainField.js";
 import { SeatQuickReplaceDialog } from "./MarketIdentityReplacePanel.js";
+import { isSecretaryRotating, subscribeSecretaryRotating } from "./secretary-snapshot.js";
 import {
   isWideningApprovalMode,
   resolveSecretaryApprovalMode,
@@ -619,7 +620,7 @@ export function SecretaryDetailEditor({
         });
       }
     }
-    return issues;
+    return issues.map((issue) => ({ ...issue, message: issue.message.replace(/[。.]$/, "") }));
   }, [
     anyDirty,
     pageDraft.draft,
@@ -971,8 +972,14 @@ export function SecretaryDetailEditor({
     pageDraft.reset();
   };
 
+  const isRotating = useSyncExternalStore(
+    subscribeSecretaryRotating,
+    () => isSecretaryRotating(secretaryId),
+  );
+
   const handleHeaderAction = async (action: "start" | "stop" | "refresh") => {
     if (!bridge || headerBusy) return;
+    if (action !== "refresh" && isSecretaryRotating(secretaryId)) return;
     setHeaderBusy(action);
     try {
       if (action === "refresh") {
@@ -1252,6 +1259,7 @@ export function SecretaryDetailEditor({
                 size="small"
                 variant="quiet"
                 busy={headerBusy === (running ? "stop" : "start")}
+                disabled={isRotating}
                 onClick={() => void handleHeaderAction(running ? "stop" : "start")}
               >
                 {running ? t("written.action.stop", "停止") : t("written.action.retryStart", "重试启动")}

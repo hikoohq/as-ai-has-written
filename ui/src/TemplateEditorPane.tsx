@@ -773,7 +773,7 @@ export function TemplateEditorPane({
         tabId: isNew ? undefined : "collab",
       });
     }
-    return issues;
+    return issues.map((issue) => ({ ...issue, message: issue.message.replace(/[。.]$/, "") }));
   }, [pageDraft.draft, tagsDirty, isNew, identities, identityByValue, knownNamedIdentityIds, locale]);
 
   const activeEditIssues = pageDraft.dirty ? validationIssues : [];

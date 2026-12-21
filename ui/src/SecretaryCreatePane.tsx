@@ -36,7 +36,7 @@ import {
 } from "./member-fallback.js";
 import { MemberFallbackChainField } from "./MemberFallbackChainField.js";
 import { resolveOnboardingSecretaryHarness } from "./onboarding-nav.js";
-import { inspectMemberSeatSetup } from "./pending-setup.js";
+import { inspectSecretarySetup } from "./pending-setup.js";
 import {
   SecretaryApprovalModeField,
   SecretaryDispatchOnlyField,
@@ -433,23 +433,23 @@ export function SecretaryCreatePane({
   const draftIdentitySetup = useMemo(
     () =>
       enabled && (decodedDraftIdentity.identity || decodedDraftIdentity.harness)
-        ? inspectMemberSeatSetup(
+        ? inspectSecretarySetup(
             {
-              identityRef: identityKey,
               identity: decodedDraftIdentity.identity,
               harness: decodedDraftIdentity.harness,
               fallbackIdentities,
             },
             identities,
+            adapterCapabilities,
           )
         : { pending: false as const },
     [
       enabled,
       decodedDraftIdentity.identity,
       decodedDraftIdentity.harness,
-      identityKey,
       fallbackIdentities,
       identities,
+      adapterCapabilities,
     ],
   );
 
@@ -564,7 +564,7 @@ export function SecretaryCreatePane({
         tabId: "advanced",
       });
     }
-    return issues;
+    return issues.map((issue) => ({ ...issue, message: issue.message.replace(/[。.]$/, "") }));
   }, [
     pendingOnboardingResolve,
     effectiveIdentityError,

@@ -1289,6 +1289,7 @@ export function SecretaryView({
         if (mountedRef.current && secretaryIdRef.current === targetSecId && isLoginRequiredError(err)) {
           setLoginRequired(true);
         }
+        toast.push({ tone: "error", text: msg });
         onStatus(msg, true);
       } finally {
         setSecretaryRotating(targetSecId, false);
@@ -1879,10 +1880,6 @@ export function SecretaryView({
               <Notice
                 tone="info"
                 title={t("written.sec.rotate.inProgressTitle", "正在为「{name}」无损换代…", { name: secretaryName })}
-                text={t(
-                  "written.sec.rotate.inProgressText",
-                  "正在开启新底层会话并注入三层上下文，期间可自由切换其他项目组或页面。",
-                )}
               />
             </div>
           )}
@@ -1893,7 +1890,7 @@ export function SecretaryView({
                 isSecretaryIdentityReady(config, identities, adapterCapabilities)
                   ? t(
                       "written.sec.chat.disabledHint",
-                      "该秘书当前已停用；历史记录与项目组绑定已保留，可随时重新启用。",
+                      "该秘书当前已停用；历史记录与项目组绑定已保留，可随时启用。",
                     )
                   : t(
                       "written.sec.chat.unboundHint",
@@ -1911,7 +1908,7 @@ export function SecretaryView({
                   }
                 >
                   {isSecretaryIdentityReady(config, identities, adapterCapabilities)
-                    ? t("written.sec.chat.reEnable", "重新启用")
+                    ? t("written.action.enable", "启用")
                     : t("written.sec.chat.goConfig", "前往配置")}
                 </Button>
               }

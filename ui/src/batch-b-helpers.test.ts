@@ -22,8 +22,8 @@ import {
   subscribeSecretaryRotating,
 } from "./secretary-snapshot.js";
 import { CHIEF_ONLY_SECRETARY_DOMAINS, SCOPED_SECRETARY_DOMAINS } from "./types.js";
+import { inspectSecretarySetup } from "./pending-setup.js";
 import {
-  extractSandboxDeniedPath,
   formatDirectFailureReason,
   formatDirectFailureToast,
   formatWrittenError,
@@ -339,19 +339,21 @@ describe("W5-B LOGIN_REQUIRED detection and direct-failure Toast humanization (#
     assert.doesNotMatch(merged[0]?.error ?? "", /Member did not accept/);
   });
 
-  it("formats SANDBOX_WRITE_DENIED with path and extracts denied path (#143③)", () => {
+  it("formats SANDBOX_WRITE_DENIED with path for group and direct failures (#143③, F4/F5/F9)", () => {
     const err = { code: "FORBIDDEN", message: "EPERM", details: { code: "SANDBOX_WRITE_DENIED", path: "/tmp/out.txt" } };
-    assert.equal(extractSandboxDeniedPath(err), "/tmp/out.txt");
-    assert.equal(extractSandboxDeniedPath({ code: "SANDBOX_WRITE_DENIED", path: "/var/data" }), "/var/data");
-    assert.equal(extractSandboxDeniedPath({ code: "OTHER" }), null);
-
     const prevLocale = i18n.get();
     try {
       i18n.set("zh-CN");
       const zh = formatWrittenError(err);
       assert.match(zh, /\/tmp\/out\.txt/);
       assert.match(zh, /工作区设置/);
-      assert.doesNotMatch(zh, /EPERM/);
+      assert.doesNotMatch(zh, /EPERM|写边界沙箱/);
+
+      const directZh = formatDirectFailureReason({
+        error: "EPERM",
+        details: { code: "SANDBOX_WRITE_DENIED", path: "/tmp/out.txt" },
+      });
+      assert.equal(directZh, zh);
 
       i18n.set("en");
       const en = formatWrittenError(err);
@@ -360,6 +362,32 @@ describe("W5-B LOGIN_REQUIRED detection and direct-failure Toast humanization (#
     } finally {
       i18n.set(prevLocale);
     }
+  });
+
+  it("treats ready native default harness in fallback chain as usable for secretary setup (F7)", () => {
+    const identities = [
+      { id: "identity:pending-main", ref: { identity: "pending-main" }, name: "待配主身份", pendingSetup: true, issues: [] },
+      { id: "harness:codex-cli", ref: { harness: "codex-cli" }, name: "Codex · 本机原生", default: true, harnessId: "codex-cli", targetId: "codex-cli", issues: [] },
+      { id: "harness:cursor-desktop", ref: { harness: "cursor-desktop" }, name: "Cursor · 本机原生", default: true, harnessId: "cursor-desktop", targetId: "cursor-desktop", issues: [] },
+    ];
+    const caps = {
+      "codex-cli": { mcp: true, skills: true, modelOverride: true, dispatchOnly: false },
+      "cursor-desktop": { mcp: true, skills: true, modelOverride: false, dispatchOnly: true },
+    };
+    const withDispatchOnly = inspectSecretarySetup(
+      { identity: "pending-main", fallbackIdentities: ["cursor-desktop"] },
+      identities,
+      caps,
+    );
+    assert.equal(withDispatchOnly.hasUsableFallback, undefined);
+
+    const withNativeInteractive = inspectSecretarySetup(
+      { identity: "pending-main", fallbackIdentities: ["cursor-desktop", "codex-cli"] },
+      identities,
+      caps,
+    );
+    assert.equal(withNativeInteractive.hasUsableFallback, true);
+    assert.equal(withNativeInteractive.usableFallbackId, "codex-cli");
   });
 
   it("aligns scoped secretary permission domains with backend (#144)", () => {

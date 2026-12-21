@@ -1,5 +1,6 @@
 import { t } from "./i18n.js";
 import type { MarketIdentityHint } from "./market-identity-replace.js";
+import { indexFallbackIdentityCatalog } from "./member-fallback.js";
 import type { AdapterCapabilitiesMap, IdentityOption, SecretaryConfig, StandardIdentityItem } from "./types.js";
 
 export type IdentitySetupItem = {
@@ -119,18 +120,19 @@ function findMatchingIdentity<T extends IdentitySetupItem>(
 
 function findFirstUsableFallback<T extends IdentitySetupItem>(
   fallbackIdentities: readonly string[] | null | undefined,
-  primaryIdentityId: string | undefined,
+  primaryFallbackKey: string | undefined,
   identities: readonly T[],
   options?: { interactiveOnly?: boolean; adapterCapabilities?: AdapterCapabilitiesMap },
 ): { id: string; identity: T } | undefined {
   if (!Array.isArray(fallbackIdentities) || fallbackIdentities.length === 0 || identities.length === 0) {
     return undefined;
   }
-  const primary = primaryIdentityId?.trim() ?? "";
+  const primary = primaryFallbackKey?.trim() ?? "";
+  const indexed = indexFallbackIdentityCatalog(identities);
   for (const raw of fallbackIdentities) {
     const id = typeof raw === "string" ? raw.trim() : "";
     if (!id || id === primary) continue;
-    const matched = findMatchingIdentity(identities, { identity: id });
+    const matched = indexed.get(id);
     if (!matched) continue;
     if (isIdentityItemPendingSetup(matched) || isIdentityItemHarnessMissing(matched) || hasErrorSeverityIssue(matched.issues)) {
       continue;
@@ -150,7 +152,12 @@ function attachUsableFallback<T extends IdentitySetupItem>(
   options?: { interactiveOnly?: boolean; adapterCapabilities?: AdapterCapabilitiesMap },
 ): SeatSetupInspection<T> {
   if (!inspection.pending) return inspection;
-  const usable = findFirstUsableFallback(fallbackIdentities, inspection.identityId, identities, options);
+  const usable = findFirstUsableFallback(
+    fallbackIdentities,
+    inspection.identityId ?? inspection.harnessId,
+    identities,
+    options,
+  );
   if (!usable) return inspection;
   return {
     ...inspection,

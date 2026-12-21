@@ -16,19 +16,17 @@ import {
   type PageSaveBarDirtySection,
   type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
-import { GroupBasicGovernanceSection, GroupGovernanceFields } from "./GroupBasicGovernanceSection.js";
+import { buildSecretarySelectOptions, GroupBasicGovernanceSection, GroupGovernanceFields } from "./GroupBasicGovernanceSection.js";
 import {
   buildIdleWatchMemberItems,
   buildPatrolTargetNoticeText,
   buildPatrolTargetSelectOptions,
-  buildSecretarySelectOptions,
-  computeCollabFieldErrors,
   GroupCollabAdvancedFields,
   GroupCollabPolicySection,
   GroupCollabPrimaryFields,
   SkillGuardBanner,
 } from "./GroupCollabPolicySection.js";
-import { GroupCreateInitialTaskRow } from "./GroupCreateInitialTaskRow.js";
+import { GroupCreateInitialTaskRow, resolveEffectiveCreateStartMode } from "./GroupCreateInitialTaskRow.js";
 import {
   decodeIdentityRef,
   encodeIdentityRef,
@@ -38,6 +36,7 @@ import {
   resolveMemberNamesForSave,
   type MemberDraft,
 } from "./GroupMemberFields.js";
+import { computeCollabFieldErrors, parseGroupCollabSlice, parseGroupMembersSlice } from "./group-editor-validators.js";
 import { GroupSourceBar, type PortableGroupSeed } from "./GroupSourceBar.js";
 import {
   equalCollabSlice,
@@ -47,8 +46,6 @@ import {
   groupToBasicSlice,
   groupToCollabSlice,
   normalizePathForMatch,
-  parseGroupCollabSlice,
-  parseGroupMembersSlice,
   pickDefaultAvailableWorkspace,
   pickDefaultEnabledSecretaryId,
   seedToBasicSlice,
@@ -443,15 +440,15 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
   useEffect(() => { onDirtyChange?.(anyDirty); }, [anyDirty, onDirtyChange]);
   useEffect(() => {
     if (!active || !isCreate || !onPreviewChange) return;
-    onPreviewChange({ name: pageDraft.draft.basic.groupName.trim() || "新建项目组", avatar: pageDraft.draft.basic.avatar.trim() || undefined, memberCount: pageDraft.draft.members.length });
-  }, [active, isCreate, pageDraft.draft.basic.groupName, pageDraft.draft.basic.avatar, pageDraft.draft.members.length, onPreviewChange]);
+    onPreviewChange({ name: pageDraft.draft.basic.groupName.trim() || t("written.groups.createTitle", "新建项目组"), avatar: pageDraft.draft.basic.avatar.trim() || undefined, memberCount: pageDraft.draft.members.length });
+  }, [active, isCreate, locale, pageDraft.draft.basic.groupName, pageDraft.draft.basic.avatar, pageDraft.draft.members.length, onPreviewChange]);
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   const availableWorkspaceOptions = useMemo<WorkspaceOption[]>(() => availableWorkspaces.map(toWorkspaceSelectOption), [availableWorkspaces]);
   const allWorkspaceOptions = useMemo<WorkspaceOption[]>(() => effectiveWorkspaces.map(toWorkspaceSelectOption), [effectiveWorkspaces]);
 
   const handleQuickCreateWorkspace = useCallback(async (input: WorkspaceQuickCreateInput): Promise<WorkspaceOption> => {
-    if (!bridge) throw new Error("暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。");
+    if (!bridge) throw new Error(t("written.err.bridgeUnavailable", "暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。"));
     const created = await bridge.invoke<WorkspaceItem>("workspaces.quickCreate", {
       name: input.name,
       ...(input.rootPath?.trim() ? { rootPath: input.rootPath.trim() } : {}),
@@ -468,13 +465,13 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
   }, [bridge, onRefreshCatalog, pageDraft.draft.basic.groupName, patchBasic]);
 
   const handleUnarchiveWorkspace = useCallback(async (targetWorkspaceId: string) => {
-    if (!bridge) throw new Error("暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。");
+    if (!bridge) throw new Error(t("written.err.bridgeUnavailable", "暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。"));
     await bridge.invoke("workspaces.setArchived", { workspaceId: targetWorkspaceId, archived: false });
     setUnarchivedWorkspaceIds((prev) => (prev.includes(targetWorkspaceId) ? prev : [...prev, targetWorkspaceId]));
     void Promise.resolve(onRefreshCatalog?.()).catch(() => undefined);
   }, [bridge, onRefreshCatalog]);
 
-  const secretaryOptions = useMemo(() => buildSecretarySelectOptions(secretaries, pageDraft.draft.basic.secretaryId, identityByValue), [secretaries, pageDraft.draft.basic.secretaryId, identityByValue]);
+  const secretaryOptions = useMemo(() => buildSecretarySelectOptions(secretaries, pageDraft.draft.basic.secretaryId, identityByValue), [locale, secretaries, pageDraft.draft.basic.secretaryId, identityByValue]);
   const enabledMemberOptions = useMemo(
     () => pageDraft.draft.members.filter((m) => m.id.trim() && !m.disabled).map((m) => ({ value: m.id.trim(), label: memberDraftDisplayName(m, identityByValue, m.id.trim()) })),
     [pageDraft.draft.members, identityByValue],
@@ -498,8 +495,8 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
     });
   };
 
-  const patrolTargetOptions = useMemo(() => buildPatrolTargetSelectOptions(enabledMemberOptions, pageDraft.draft.members, pageDraft.draft.collab.patrolMemberId, identityByValue), [enabledMemberOptions, pageDraft.draft.members, pageDraft.draft.collab.patrolMemberId, identityByValue]);
-  const patrolTargetNotice = useMemo(() => buildPatrolTargetNoticeText(isCreate, pageDraft.draft.collab, enabledMemberOptions, statuses, effectiveLeadId), [isCreate, pageDraft.draft.collab, enabledMemberOptions, statuses, effectiveLeadId]);
+  const patrolTargetOptions = useMemo(() => buildPatrolTargetSelectOptions(enabledMemberOptions, pageDraft.draft.members, pageDraft.draft.collab.patrolMemberId, identityByValue), [locale, enabledMemberOptions, pageDraft.draft.members, pageDraft.draft.collab.patrolMemberId, identityByValue]);
+  const patrolTargetNotice = useMemo(() => buildPatrolTargetNoticeText(isCreate, pageDraft.draft.collab, enabledMemberOptions, statuses, effectiveLeadId), [locale, isCreate, pageDraft.draft.collab, enabledMemberOptions, statuses, effectiveLeadId]);
   const idleWatchMembers = useMemo(() => buildIdleWatchMemberItems(pageDraft.draft.members, identityByValue, effectiveLeadId), [pageDraft.draft.members, identityByValue, effectiveLeadId]);
 
   const skillGuard = useMemo(
@@ -640,7 +637,7 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
       const resolvedWorkspaceId = wsResolved.workspaceId;
       const trimmedTitle = initialTaskTitle.trim();
       const trimmedNote = initialTaskNote.trim();
-      const effectiveStartMode = pageDraft.draft.basic.lifecycle !== "active" ? "none" : trimmedTitle && !createStartModeTouched ? "lead" : createStartMode;
+      const effectiveStartMode = resolveEffectiveCreateStartMode(pageDraft.draft.basic.lifecycle, trimmedTitle, createStartMode, createStartModeTouched);
       await onSubmitCreate({
         workspaceId: resolvedWorkspaceId,
         group: built.group,
@@ -665,10 +662,21 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
 
   const collabFieldErrors = useMemo(() => computeCollabFieldErrors(pageDraft.draft.collab, collabSubmitAttempted), [pageDraft.draft.collab, collabSubmitAttempted, locale]);
   const hasCollabError = Boolean(
-    collabFieldErrors.idleLeadError || collabFieldErrors.idleEscalateError || collabFieldErrors.laneRepeatError ||
-      collabFieldErrors.laneNameErrors.size > 0 || collabFieldErrors.patrolIntervalError ||
-      collabFieldErrors.sessionRotateMbError || collabFieldErrors.fallbackMaxWaitError,
+    collabFieldErrors.idleLeadError || collabFieldErrors.idleEscalateError || collabFieldErrors.laneRepeatError || collabFieldErrors.laneNameErrors.size > 0 || collabFieldErrors.patrolIntervalError || collabFieldErrors.sessionRotateMbError || collabFieldErrors.fallbackMaxWaitError,
   );
+
+  const openMemberValidationModalIfNeeded = useCallback(() => {
+    const parsed = parseMembers(pageDraft.draft.members);
+    if (Array.isArray(parsed) || !parsed.memberKey) return false;
+    setMemberModalRequest({ target: parsed.memberKey, seq: ++memberOpenSeqRef.current, focusId: parsed.focusId });
+    return true;
+  }, [pageDraft.draft.members, parseMembers]);
+
+  const handleValidationBlocked = useCallback(() => {
+    setBasicSubmitAttempted(true);
+    setCollabSubmitAttempted(true);
+    if (pageDraft.draft.basic.groupName.trim() && openMemberValidationModalIfNeeded() && !isCreate) setSubTab("members");
+  }, [isCreate, openMemberValidationModalIfNeeded, pageDraft.draft.basic.groupName, setSubTab]);
 
   const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
     const issues: PageSaveValidationIssue[] = [];
@@ -761,13 +769,11 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
     );
     const createBar = (
       <PageSaveBar
-        mode="create" dirty={anyDirty} saving={saving} canSave={!avatarBusy}
-        validationIssues={validationIssues}
-        onValidationBlocked={() => { setBasicSubmitAttempted(true); setCollabSubmitAttempted(true); }}
-        onSwitchTab={(tabId) => { if (tabId === "advanced-collab") setCreateCollabOpen(true); }}
+        mode="create" dirty={anyDirty} saving={saving} canSave={!avatarBusy} validationIssues={validationIssues}
+        onValidationBlocked={handleValidationBlocked}
+        onSwitchTab={(tabId) => { if (tabId === "advanced-collab") setCreateCollabOpen(true); else if (tabId === "members") openMemberValidationModalIfNeeded(); }}
         errorText={saveError || undefined} saveLabel={t("written.groups.createSubmit", "创建项目组")}
-        cancelLabel={t("written.action.cancel", "取消")} changeToken={pageDraft.changeToken}
-        onSave={handleCreateSubmit} onCancel={onCancel}
+        cancelLabel={t("written.action.cancel", "取消")} changeToken={pageDraft.changeToken} onSave={handleCreateSubmit} onCancel={onCancel}
       />
     );
     return framedScroll ? (<><div className="paper-scroll-body written-config-scroll">{createBody}</div>{createBar}</>) : (<>{createBody}{createBar}</>);
@@ -815,9 +821,8 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
   const editSaveBar = (
     <PageSaveBar
       dirty={anyDirty} saving={saving} canSave={!avatarBusy && !orgChartCtrl.generating} dirtySections={dirtySections}
-      validationIssues={activeEditIssues}
-      onValidationBlocked={() => { setBasicSubmitAttempted(true); setCollabSubmitAttempted(true); }}
-      onSwitchTab={(tabId) => setSubTab(tabId as GroupSubTab)}
+      validationIssues={activeEditIssues} onValidationBlocked={handleValidationBlocked}
+      onSwitchTab={(tabId) => { setSubTab(tabId as GroupSubTab); if (tabId === "members") openMemberValidationModalIfNeeded(); }}
       errorText={saveError || undefined} changeToken={`${pageDraft.changeToken}:${orgChartCtrl.changeToken}`}
       onSave={async () => { await handleSaveEdit(); }} onReset={handleResetEdit}
     />

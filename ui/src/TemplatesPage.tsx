@@ -678,7 +678,7 @@ export function TemplatesPage({
             </Button>
             <Button
               size="small"
-              variant="primary"
+              variant={templates.length === 0 ? "quiet" : "primary"}
               onClick={openCreatePane}
             >
               <Icon name="plus" />

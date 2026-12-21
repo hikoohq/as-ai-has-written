@@ -12,6 +12,17 @@ export interface GroupCreateInitialTaskRowProps {
   onCreateStartModeChange: (mode: "none" | "lead" | "all", touched: boolean) => void;
 }
 
+export function resolveEffectiveCreateStartMode(
+  lifecycle: "active" | "paused" | "completed",
+  initialTaskTitle: string,
+  createStartMode: "none" | "lead" | "all",
+  createStartModeTouched: boolean,
+): "none" | "lead" | "all" {
+  if (lifecycle !== "active") return "none";
+  if (createStartModeTouched) return createStartMode;
+  return initialTaskTitle.trim() ? "lead" : "none";
+}
+
 export function GroupCreateInitialTaskRow({
   lifecycle,
   initialTaskTitle,
@@ -24,6 +35,12 @@ export function GroupCreateInitialTaskRow({
 }: GroupCreateInitialTaskRowProps) {
   useUiLocale();
   const isActive = lifecycle === "active";
+  const effectiveStartMode = resolveEffectiveCreateStartMode(
+    lifecycle,
+    initialTaskTitle,
+    createStartMode,
+    createStartModeTouched,
+  );
 
   return (
     <section className="written-initial-task-bar" aria-label={t("written.groups.initialTask.cardTitle", "首个任务与启动")}>
@@ -55,7 +72,7 @@ export function GroupCreateInitialTaskRow({
           <Select
             id="grp-create-start-mode"
             disabled={!isActive}
-            value={isActive ? createStartMode : "none"}
+            value={effectiveStartMode}
             options={[
               { value: "none", label: t("written.groups.startMode.none", "暂不自动启动") },
               { value: "lead", label: t("written.groups.startMode.lead", "仅启动负责人") },

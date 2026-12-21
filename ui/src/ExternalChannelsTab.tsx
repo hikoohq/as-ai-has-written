@@ -321,7 +321,14 @@ export function ExternalChannelsTab({
 
     return {
       title,
-      meta: `${acc.accountId}${acc.accountLabel ? ` · ${acc.accountLabel}` : ""} · ${secName ? `秘书 ${secName}` : "未绑定秘书"}`,
+      meta: [
+        acc.accountLabel || platform,
+        secName
+          ? t("written.channels.cardSec", "秘书 {name}", { name: secName })
+          : t("written.channels.cardNoSec", "未绑定秘书"),
+      ]
+        .filter(Boolean)
+        .join(" · "),
       status: meta,
       summary: formatChannelCardSummary({
         lastError: acc.lastError,
@@ -330,12 +337,22 @@ export function ExternalChannelsTab({
       }),
       tags: [
         platform,
-        acc.enabled ? "已启用" : "未启用",
-        secName ? `归属：${secName}` : "未绑秘书",
+        acc.enabled ? t("written.sec.status.enabled", "已启用") : t("written.channels.disabledTag", "未启用"),
+        secName
+          ? t("written.channels.cardOwnerTag", "归属：{name}", { name: secName })
+          : t("written.channels.cardNoSecShort", "未绑秘书"),
       ],
       metrics: [
-        { label: "归属秘书", value: secName || "未绑定" },
-        { label: "白名单", value: `${acc.pairing?.allowlist.length ?? 0} 人` },
+        {
+          label: t("written.channels.field.secretaryShort", "归属秘书"),
+          value: secName || t("written.channels.unbound", "未绑定"),
+        },
+        {
+          label: t("written.channels.metricAllowlist", "白名单"),
+          value: t("written.channels.allowlistCount", "{count} 人", {
+            count: acc.pairing?.allowlist.length ?? 0,
+          }),
+        },
       ],
     };
   };

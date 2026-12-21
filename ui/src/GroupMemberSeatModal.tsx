@@ -384,7 +384,12 @@ export function GroupMemberSeatModal(props: GroupMemberSeatModalProps) {
             </div>
           </AdvancedSection>
 
-          {saveBusy && !modalSaving && <Notice tone="info" text="另一项配置正在保存，请稍候完成后再保存当前改动（草稿已保留）。" />}
+          {saveBusy && !modalSaving && (
+            <Notice
+              tone="info"
+              text={t("written.memberModal.otherSavingNotice", "另一项配置正在保存，请稍候完成后再保存当前改动（草稿已保留）。")}
+            />
+          )}
 
           <div className="written-member-drawer-foot">
             <div className="written-inline-actions">

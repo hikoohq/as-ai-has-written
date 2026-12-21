@@ -903,7 +903,7 @@ export function ChannelDetailPane({
         backLabel={t("written.action.back", "返回")}
         leading={<AvatarBadge name={platformName} tone="ink" />}
         title={displayTitle}
-        subtitle={`${accountId}${account.accountLabel ? ` · ${account.accountLabel}` : ""}`}
+        subtitle={account.accountLabel || platformName}
         actions={
           <ActionMenu
             ariaLabel={t("written.channels.moreActions", "更多渠道操作")}
@@ -960,15 +960,7 @@ export function ChannelDetailPane({
                 <span>{t("written.channels.field.enabled", "启用此渠道账号")}</span>
               </label>
               <div className="sp-form-row">
-                <Field
-                  label={t("written.channels.field.secretaryShort", "归属秘书")}
-                  helpTip={
-                    <HelpTip
-                      fieldLabel={t("written.channels.field.secretaryShort", "归属秘书")}
-                      content={t("written.channels.field.secretaryHint", "同一位秘书可同时挂载多个渠道账号（含同平台多个账号）。")}
-                    />
-                  }
-                >
+                <Field label={t("written.channels.field.secretaryShort", "归属秘书")}>
                   <Select
                     options={secretaryOptions}
                     value={pageDraft.draft.secretaryId}
@@ -978,18 +970,7 @@ export function ChannelDetailPane({
                     }}
                   />
                 </Field>
-                <Field
-                  label={t("written.channels.field.labelShort", "账号名称")}
-                  helpTip={
-                    <HelpTip
-                      fieldLabel={t("written.channels.field.labelShort", "账号名称")}
-                      content={t("written.channels.field.labelHint", "实例 ID：{id}（所属渠道 {platform}）", {
-                        id: accountId,
-                        platform: platformName,
-                      })}
-                    />
-                  }
-                >
+                <Field label={t("written.channels.field.labelShort", "账号名称")}>
                   <input
                     className="sp-input"
                     value={pageDraft.draft.label}
@@ -1017,8 +998,7 @@ export function ChannelDetailPane({
                             ? t("written.adv.sum.egressDirect", "直连")
                             : pageDraft.draft.egressNodeId === PROXY_NODE_SYSTEM
                               ? t("written.adv.sum.egressSystem", "系统代理")
-                              : networkRouting?.nodes.find((n) => n.id === pageDraft.draft.egressNodeId)?.name ??
-                                t("written.adv.sum.egressCustom", "指定节点"),
+                              : t("written.adv.sum.egressCustom", "指定节点"),
                       },
                     ]
                   : []
@@ -1053,9 +1033,9 @@ export function ChannelDetailPane({
                   {account.authFlow?.qr && <QrMatrixSvg qr={account.authFlow.qr} />}
                   {account.authFlow?.pairingCode && (
                     <div className="written-code-callout">
-                      <span className="written-code-label">配对码</span>
+                      <span className="written-code-label">{t("written.channels.pairing.codeLabel", "配对码")}</span>
                       <code className="written-code-value">{account.authFlow.pairingCode}</code>
-                      <Button size="small" variant="quiet" onClick={() => void copyText(account.authFlow!.pairingCode!, "配对码")}>
+                      <Button size="small" variant="quiet" onClick={() => void copyText(account.authFlow!.pairingCode!, t("written.channels.pairing.codeLabel", "配对码"))}>
                         <Icon name="copy" /><span>{t("written.action.copy", "复制")}</span>
                       </Button>
                     </div>
@@ -1092,7 +1072,7 @@ export function ChannelDetailPane({
                         disabled={Boolean(busyAction) && busyAction !== "action:cancelQr"}
                         onClick={() => void runAuthAction("cancelQr")}
                       >
-                        取消扫码
+                        {t("written.channels.auth.cancelQr", "取消扫码")}
                       </Button>
                     )}
                     {actions.includes("logout") && (
@@ -1103,7 +1083,7 @@ export function ChannelDetailPane({
                         disabled={Boolean(busyAction) && busyAction !== "action:logout"}
                         onClick={() => void runAuthAction("logout")}
                       >
-                        退出登录
+                        {t("written.channels.auth.logout", "退出登录")}
                       </Button>
                     )}
                   </div>
@@ -1113,7 +1093,7 @@ export function ChannelDetailPane({
                       <input
                         className="sp-input sp-input--mono"
                         value={phoneNumber}
-                        placeholder="国际手机号（含国家码，如 +8613800138000）"
+                        placeholder={t("written.channels.auth.phonePh", "国际手机号（含国家码，如 +8613800138000）")}
                         onChange={(e) => setPhoneNumber(e.target.value)}
                       />
                       <Button
@@ -1121,7 +1101,7 @@ export function ChannelDetailPane({
                         busy={busyAction === "action:startCode"}
                         onClick={() => void runAuthAction("startCode", { phoneNumber: phoneNumber.trim() })}
                       >
-                        获取配对码
+                        {t("written.channels.auth.getCode", "获取配对码")}
                       </Button>
                     </div>
                   )}
@@ -1386,13 +1366,21 @@ export function ChannelDetailPane({
 
       <ConfirmDialog
         open={confirmRebindSave}
-        title="确认改绑外部渠道账号？"
+        title={t("written.channels.rebind.title", "确认改绑外部渠道账号？")}
         text={
           confirmRebindSave
-            ? `账号「${displayTitle}」当前已专属绑定给秘书「${boundSecretaryName ?? account.secretaryId}」。确认改绑给「${secretaries.find((s) => s.id === pageDraft.draft.secretaryId)?.name ?? pageDraft.draft.secretaryId}」后，该账号将从原秘书解绑，后续外部消息统一路由至新秘书。`
+            ? t(
+                "written.channels.rebind.text",
+                "账号「{account}」当前已专属绑定给秘书「{from}」。确认改绑给「{to}」后，该账号将从原秘书解绑，后续外部消息统一路由至新秘书。",
+                {
+                  account: displayTitle,
+                  from: boundSecretaryName ?? account.secretaryId,
+                  to: secretaries.find((s) => s.id === pageDraft.draft.secretaryId)?.name ?? pageDraft.draft.secretaryId,
+                },
+              )
             : ""
         }
-        confirmLabel="确认改绑并保存"
+        confirmLabel={t("written.channels.rebind.confirm", "确认改绑并保存")}
         busy={savingPage}
         onCancel={() => {
           if (!savingPage) setConfirmRebindSave(false);
@@ -1404,13 +1392,13 @@ export function ChannelDetailPane({
 
       <ConfirmDialog
         open={confirmDelete}
-        title={`删除渠道账号「${displayTitle}」？`}
+        title={t("written.channels.deleteConfirmTitle", "删除渠道账号「{name}」？", { name: displayTitle })}
         text={t(
           "written.channels.deleteConfirmText",
           "删除后将立即停止该账号连接，并彻底清除账号「{id}」对应的本地加密凭据、扫码登录态与会话白名单（不影响同渠道其他账号及秘书历史）。",
           { id: accountId },
         )}
-        confirmLabel="确认删除"
+        confirmLabel={t("written.action.confirmDelete", "确认删除")}
         busy={busyAction === "delete"}
         onCancel={() => {
           if (busyAction !== "delete") setConfirmDelete(false);

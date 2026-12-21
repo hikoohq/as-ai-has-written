@@ -18,33 +18,9 @@ import { IdleWatchSection, type IdleWatchMemberItem } from "./IdleWatchSection.j
 import { ToolSelectionField } from "./ToolSelectionField.js";
 import type { GroupCollabSlice } from "./group-editor-draft.js";
 import { buildCollabAdvancedSummary } from "./group-editor-model.js";
+import { type CollabFieldErrors } from "./group-editor-validators.js";
 import { t } from "./i18n.js";
-import { parseGroupFallbackInput } from "./member-fallback.js";
-import { Icon, type IdentityOption, type MemberStatusItem, type SecretarySummary, type ToolCatalog } from "./types.js";
-
-export function buildSecretarySelectOptions(
-  secretaries: readonly SecretarySummary[],
-  curSec: string,
-  identityByValue: ReadonlyMap<string, IdentityOption>,
-): SelectOptionItem[] {
-  const secDesc = (s: SecretarySummary) => {
-    const refKey = s.identity ? `identity:${s.identity}` : s.harness ? `harness:${s.harness}` : "";
-    const idObj = refKey ? identityByValue.get(refKey) : undefined;
-    return [
-      idObj?.name || s.identity || s.harness || "未配身份",
-      idObj?.model,
-      !s.configured ? "未配身份" : !s.enabled ? "已停用" : "已启用",
-    ].filter(Boolean).join(" · ");
-  };
-  const opts: SelectOptionItem[] = [
-    { value: "", label: "暂不指定秘书（全员空闲超时直接提醒您）" },
-    ...secretaries.map((s) => ({ value: s.id, label: s.name, description: secDesc(s) })),
-  ];
-  if (curSec && !secretaries.some((s) => s.id === curSec)) {
-    opts.push({ value: curSec, label: "原绑定秘书（已不存在，请重新选择）" });
-  }
-  return opts;
-}
+import { Icon, type IdentityOption, type MemberStatusItem, type ToolCatalog } from "./types.js";
 
 export function buildPatrolTargetSelectOptions(
   enabledMemberOptions: readonly SelectOptionItem[],
@@ -52,11 +28,19 @@ export function buildPatrolTargetSelectOptions(
   patrolMemberId: string,
   identityByValue: ReadonlyMap<string, IdentityOption>,
 ): SelectOptionItem[] {
-  const options: SelectOptionItem[] = [{ value: "", label: "跟随现任负责人（默认）" }, ...enabledMemberOptions];
+  const options: SelectOptionItem[] = [
+    { value: "", label: t("written.groups.patrolOpt.followLead", "跟随现任负责人（默认）") },
+    ...enabledMemberOptions,
+  ];
   const assigned = patrolMemberId && members.find((m) => m.disabled && m.id.trim() === patrolMemberId);
   if (assigned) {
     const assignedLabel = memberDraftDisplayName(assigned, identityByValue, patrolMemberId);
-    options.push({ value: patrolMemberId, label: `${assignedLabel} (${patrolMemberId})（已停用 · 当前由负责人代班）` });
+    options.push({
+      value: patrolMemberId,
+      label: t("written.groups.patrolOpt.disabledFallback", "{name}（已停用 · 当前由负责人代班）", {
+        name: assignedLabel,
+      }),
+    });
   }
   return options;
 }
@@ -71,8 +55,12 @@ export function buildPatrolTargetNoticeText(
   if (isCreate || !collab.patrolEnabled || enabledMemberOptions.length <= 1 || !statuses) return null;
   const targetId = collab.patrolMemberId && enabledMemberOptions.some((o) => o.value === collab.patrolMemberId) ? collab.patrolMemberId : effectiveLeadId;
   const state = statuses.get(targetId)?.status.state;
-  if (state === "stopped") return "持续巡检已开启 · 目标待命中（不会自动冷启动，请先启动该成员会话）";
-  if (state === "error" || state === "exited" || state === "unknown") return "持续巡检已开启 · 目标异常（请检查或重启该成员会话）";
+  if (state === "stopped") {
+    return t("written.groups.patrolNotice.stopped", "持续巡检已开启 · 目标待命中（不会自动冷启动，请先启动该成员会话）");
+  }
+  if (state === "error" || state === "exited" || state === "unknown") {
+    return t("written.groups.patrolNotice.error", "持续巡检已开启 · 目标异常（请检查或重启该成员会话）");
+  }
   return null;
 }
 
@@ -132,85 +120,6 @@ export function SkillGuardBanner({
       </div>
     </div>
   );
-}
-
-export interface CollabFieldErrors {
-  idleLeadError?: string;
-  idleEscalateError?: string;
-  laneRepeatError?: string;
-  laneNameErrors: Map<string, string>;
-  patrolIntervalError?: string;
-  sessionRotateMbError?: string;
-  fallbackMaxWaitError?: string;
-}
-
-export function computeCollabFieldErrors(slice: GroupCollabSlice, submitted: boolean): CollabFieldErrors {
-  const laneNameErrors = new Map<string, string>();
-  const fallbackMaxWaitError = !parseGroupFallbackInput(slice.fallbackMaxWaitHours, slice.fallbackMode).ok
-    ? t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为 0～720 之间的数字（0 表示遇阻断耗尽立即降级）。")
-    : undefined;
-  if (!submitted) {
-    return { laneNameErrors, fallbackMaxWaitError };
-  }
-  const idleMinNum = Number.parseInt(slice.idleMinutes, 10);
-  const escalateMinNum = Number.parseInt(slice.escalateMinutes, 10);
-  const idleLeadError =
-    slice.idleEnabled && (!Number.isSafeInteger(idleMinNum) || idleMinNum < 1 || idleMinNum > 1440)
-      ? t("written.groups.err.idleMin", "空闲提醒负责人间隔需为 1～1440 分钟。")
-      : undefined;
-  const idleEscalateError =
-    slice.idleEnabled &&
-    !idleLeadError &&
-    (!Number.isSafeInteger(escalateMinNum) || escalateMinNum <= idleMinNum || escalateMinNum > 1440)
-      ? t("written.groups.err.escalateMin", "转交提醒时间需大于提醒负责人间隔（且 ≤ 1440 分钟）。")
-      : undefined;
-  const rawLaneRepeat = slice.laneRepeatMinutes.trim();
-  const laneRepeatNum = Number.parseInt(rawLaneRepeat, 10);
-  const laneRepeatError =
-    rawLaneRepeat !== "" &&
-    (!/^\d+$/.test(rawLaneRepeat) || !Number.isSafeInteger(laneRepeatNum) || laneRepeatNum < 0 || laneRepeatNum > 1440)
-      ? t("written.groups.err.laneRepeat", "角色组复提醒间隔需为 0～1440 的整数（0 关闭，留空同首报间隔）。")
-      : undefined;
-  for (let i = 0; i < slice.idleLanes.length; i += 1) {
-    const raw = slice.idleLanes[i];
-    const laneName = raw.name.replace(/[\r\n]+/g, " ").trim();
-    if (!laneName) {
-      if (slice.idleEnabled && slice.idleMode === "lanes") {
-        laneNameErrors.set(
-          raw.key,
-          t("written.groups.err.laneNameRequired", "请为第 {index} 个角色组填写名称。", { index: i + 1 }),
-        );
-      }
-    } else if (Array.from(laneName).length > 60) {
-      laneNameErrors.set(
-        raw.key,
-        t("written.groups.err.laneNameTooLong", "角色组「{prefix}…」名称需在 60 字以内。", {
-          prefix: laneName.slice(0, 12),
-        }),
-      );
-    }
-  }
-  const patrolMinNum = Number.parseInt(slice.patrolInterval, 10);
-  const patrolIntervalError =
-    slice.patrolEnabled && (!Number.isSafeInteger(patrolMinNum) || patrolMinNum < 1 || patrolMinNum > 60)
-      ? t("written.groups.err.patrolInterval", "持续巡检间隔需为 1～60 分钟。")
-      : undefined;
-  const rawRotateMb = slice.sessionRotationMb.trim();
-  const rotateMbNum = Number.parseInt(rawRotateMb, 10);
-  const sessionRotateMbError =
-    rawRotateMb !== "" &&
-    (!/^\d+$/.test(rawRotateMb) || !Number.isSafeInteger(rotateMbNum) || rotateMbNum < 0 || rotateMbNum > 1024)
-      ? t("written.groups.err.sessionRotateMb", "单次会话记录上限需为 0～1024 的整数（0 表示关闭）。")
-      : undefined;
-  return {
-    idleLeadError,
-    idleEscalateError,
-    laneRepeatError,
-    laneNameErrors,
-    patrolIntervalError,
-    sessionRotateMbError,
-    fallbackMaxWaitError,
-  };
 }
 
 export interface GroupCollabPrimaryFieldsProps {
@@ -306,9 +215,7 @@ export function GroupCollabAdvancedFields({
   onPatchCollab,
 }: GroupCollabAdvancedFieldsProps) {
   useUiLocale();
-  const patrolHasInvalidValue =
-    collab.patrolEnabled && Boolean(computeCollabFieldErrors(collab, true).patrolIntervalError);
-  const showPatrolBlock = !isSingleEnabled || patrolHasInvalidValue || Boolean(fieldErrors.patrolIntervalError);
+  const showPatrolBlock = !isSingleEnabled || fieldErrors.patrolHasInvalidValue || Boolean(fieldErrors.patrolIntervalError);
   return (
     <>
       <IdleWatchSection

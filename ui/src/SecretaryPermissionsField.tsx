@@ -151,21 +151,12 @@ export function SecretaryPermissionsField({
 
   const governanceNote = isChief
     ? t(
-        "written.sec.perms.chiefNote",
-        "秘书长拥有本应用全部管理权限（含其他秘书管理与自管理，受下方已开启权限域、审批模式与前台回合约束）；明文凭据读取、审批自批与宿主底层协议永久禁止。",
+        "written.sec.perms.chiefNoteShort",
+        "秘书长可按勾选域管理全局与秘书；明文密钥、自批审批与底层协议永久禁止。",
       )
     : t(
-        "written.sec.perms.lockNote",
-        "仅您或秘书长可调整权限开关与审批级别；普通秘书永远无法自行开启被关闭的权限、提权或管理其他秘书。",
-      );
-  const scopedScopeNote = isHistorianFeatureEnabled()
-    ? t(
-        "written.sec.chief.scopedNote",
-        "普通秘书可按上方勾选管理自身设定、名下项目组、工作区、AI 基建与知识归档/历史会话；外部渠道/插件、全局设置及秘书管理仅对唯一「秘书长」开放。",
-      )
-    : t(
-        "written.sec.chief.scopedNoteEchoesOnly",
-        "普通秘书可按上方勾选管理自身设定、名下项目组、工作区、AI 基建与本组回响；外部渠道/插件、全局设置及秘书管理仅对唯一「秘书长」开放。",
+        "written.sec.perms.scopedNoteShort",
+        "普通秘书仅能按勾选域管理自身与名下项目组；权限仅由您或秘书长调整，不可自行提权。",
       );
 
   return (
@@ -181,7 +172,7 @@ export function SecretaryPermissionsField({
           </span>
           <HelpTip
             fieldLabel={t("written.sec.perms.gridAria", "秘书分域权限开关")}
-            content={isChief ? governanceNote : `${governanceNote} ${scopedScopeNote}`}
+            content={governanceNote}
           />
         </span>
         <div className="wsc-perms-actions">

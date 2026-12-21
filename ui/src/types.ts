@@ -1506,7 +1506,15 @@ export function channelAccountTitle(
   acc: Pick<ChannelAccountItem, "pluginId" | "displayName" | "accountId" | "label">,
 ): string {
   const platform = channelLabelOf(acc);
-  const name = acc.label?.trim() || (acc.accountId === "default" ? "默认账号" : acc.accountId);
+  const rawLabel = acc.label?.trim();
+  const isUuidLike = /^account-[0-9a-f-]{12,}$/i.test(acc.accountId);
+  const name =
+    rawLabel ||
+    (acc.accountId === "default"
+      ? t("written.channels.defaultAccount", "默认账号")
+      : isUuidLike
+        ? t("written.channels.unnamedAccount", "未命名账号")
+        : acc.accountId);
   return `${platform} · ${name}`;
 }
 

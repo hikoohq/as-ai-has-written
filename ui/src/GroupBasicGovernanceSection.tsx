@@ -15,6 +15,33 @@ import { normalizeCoSecretaries, type GroupBasicSlice } from "./group-editor-dra
 import { buildBasicGovernanceSummary } from "./group-editor-model.js";
 import { t } from "./i18n.js";
 import { Icon, type GroupSummary, type IdentityOption, type SecretarySummary, type WorkspaceItem } from "./types.js";
+
+export function buildSecretarySelectOptions(
+  secretaries: readonly SecretarySummary[],
+  curSec: string,
+  identityByValue: ReadonlyMap<string, IdentityOption>,
+): SelectOptionItem[] {
+  const unconfiguredLabel = t("written.groups.coSec.unconfigured", "未配身份");
+  const disabledLabel = t("written.groups.coSec.disabled", "已停用");
+  const enabledLabel = t("written.sec.status.enabled", "已启用");
+  const secDesc = (s: SecretarySummary) => {
+    const refKey = s.identity ? `identity:${s.identity}` : s.harness ? `harness:${s.harness}` : "";
+    const idObj = refKey ? identityByValue.get(refKey) : undefined;
+    return [
+      idObj?.name || s.identity || s.harness || unconfiguredLabel,
+      idObj?.model,
+      !s.configured ? unconfiguredLabel : !s.enabled ? disabledLabel : enabledLabel,
+    ].filter(Boolean).join(" · ");
+  };
+  const opts: SelectOptionItem[] = [
+    { value: "", label: t("written.groups.secOpt.none", "暂不指定秘书（全员空闲超时直接提醒您）") },
+    ...secretaries.map((s) => ({ value: s.id, label: s.name, description: secDesc(s) })),
+  ];
+  if (curSec && !secretaries.some((s) => s.id === curSec)) {
+    opts.push({ value: curSec, label: t("written.groups.secOpt.missing", "原绑定秘书（已不存在，请重新选择）") });
+  }
+  return opts;
+}
 import {
   AvatarBadge,
   recordRecentWorkspace,
@@ -129,7 +156,7 @@ export function GroupGovernanceFields({
                 const stateTag = !sec.configured ? t("written.groups.coSec.unconfigured", "未配身份") : !sec.enabled ? t("written.groups.coSec.disabled", "已停用") : null;
                 const coRef = sec.identity ? `identity:${sec.identity}` : sec.harness ? `harness:${sec.harness}` : "";
                 const coIdentity = coRef ? identityByValue.get(coRef) : undefined;
-                const coSub = [coIdentity?.name || sec.identity || sec.harness || "未配身份", coIdentity?.model].filter(Boolean).join(" · ");
+                const coSub = [coIdentity?.name || sec.identity || sec.harness || t("written.groups.coSec.unconfigured", "未配身份"), coIdentity?.model].filter(Boolean).join(" · ");
                 return (
                   <label key={sec.id} className={`written-co-sec-item${checked ? " is-checked" : ""}`} data-co-secretary-id={sec.id} title={`${sec.name} · ${coSub}`}>
                     <input type="checkbox" className="written-co-sec-check" checked={checked} onChange={() => toggleCoSecretary(sec.id)} />

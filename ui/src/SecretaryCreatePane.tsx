@@ -658,7 +658,14 @@ export function SecretaryCreatePane({
     ...(fallbackIdentities.length > 0
       ? [{ key: "backups", label: t("written.adv.sum.backups", "替补 {count}席", { count: fallbackIdentities.length }) }]
       : []),
+    ...(fallbackMode === "auto"
+      ? [{ key: "fbAuto", label: t("written.adv.sum.fbAuto", "替补自动") }]
+      : []),
+    ...(fallbackMaxWaitHours.trim() && fallbackMaxWaitHours.trim() !== String(DEFAULT_FALLBACK_MAX_WAIT_HOURS)
+      ? [{ key: "fbWait", label: t("written.adv.sum.fbWait", "等待 {h}h", { h: fallbackMaxWaitHours.trim() }) }]
+      : []),
     ...(!dispatchOnly ? [{ key: "directExec", label: t("written.adv.sum.directExec", "允许实操") }] : []),
+    ...(!autoEscalateIdle ? [{ key: "idleOff", label: t("written.adv.sum.idleOff", "空闲关"), tone: "warn" as const }] : []),
     ...(autoStart ? [{ key: "autoStart", label: t("written.adv.sum.autoStart", "自启动") }] : []),
   ];
   const hasAdvancedError = validationIssues.some((issue) => issue.tabId === "advanced");
@@ -928,23 +935,17 @@ export function SecretaryCreatePane({
               onModeChange={(next) => patchDraft({ fallbackMode: next })}
             />
 
-            <div className="written-toggle-row">
-              <label className="written-sec-checkbox">
-                <input
-                  type="checkbox"
-                  checked={enabled}
-                  onChange={(e) => {
-                    enabledTouchedRef.current = true;
-                    patchDraft({ enabled: e.target.checked });
-                  }}
-                />
-                <span>{t("written.sec.field.enabledShort", "启用该秘书")}</span>
-              </label>
-              <HelpTip
-                fieldLabel={t("written.sec.field.enabledShort", "启用该秘书")}
-                content={t("written.sec.field.enabledToggle", "启用该秘书（停用会立即关闭会话并保留历史与项目组绑定）")}
+            <label className="written-sec-checkbox">
+              <input
+                type="checkbox"
+                checked={enabled}
+                onChange={(e) => {
+                  enabledTouchedRef.current = true;
+                  patchDraft({ enabled: e.target.checked });
+                }}
               />
-            </div>
+              <span>{t("written.sec.field.enabledShort", "启用该秘书")}</span>
+            </label>
 
             <label className="written-sec-checkbox">
               <input
@@ -955,16 +956,10 @@ export function SecretaryCreatePane({
               <span>{t("written.sec.field.autoEscalateToggle", "自动处理所负责项目组的超时空闲提醒")}</span>
             </label>
 
-            <div className="written-toggle-row">
-              <label className="written-sec-checkbox">
-                <input type="checkbox" checked={autoStart} onChange={(e) => patchDraft({ autoStart: e.target.checked })} />
-                <span>{t("written.sec.detail.autoStartToggle", "随应用启动自动拉起并续接原会话")}</span>
-              </label>
-              <HelpTip
-                fieldLabel={t("written.sec.detail.autoStartToggle", "随应用启动自动拉起并续接原会话")}
-                content={t("written.sec.field.autoStartToggle", "随应用启动自动拉起并续接原会话（仅就绪至空闲态，不耗模型额度）")}
-              />
-            </div>
+            <label className="written-sec-checkbox">
+              <input type="checkbox" checked={autoStart} onChange={(e) => patchDraft({ autoStart: e.target.checked })} />
+              <span>{t("written.sec.detail.autoStartToggle", "随应用启动自动拉起并续接原会话")}</span>
+            </label>
           </AdvancedSection>
         </div>
       </div>

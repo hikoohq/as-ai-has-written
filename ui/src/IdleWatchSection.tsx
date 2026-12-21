@@ -230,7 +230,7 @@ export function IdleWatchSection({
         <div className="iw-reveal-inner">
           <div className="iw-panel">
             <div className="iw-mode-row">
-              <span className="iw-mode-label" id="iw-mode-label">监控模式</span>
+              <span className="iw-mode-label" id="iw-mode-label">{t("written.idleWatch.modeLabel", "监控模式")}</span>
               <div
                 className="iw-seg"
                 role="radiogroup"
@@ -246,7 +246,7 @@ export function IdleWatchSection({
                   className="iw-seg-btn"
                   onClick={() => onModeChange("team")}
                 >
-                  全队共同空闲
+                  {t("written.idleWatch.modeTeam", "全队共同空闲")}
                 </button>
                 <button
                   ref={lanesRadioRef}
@@ -257,14 +257,14 @@ export function IdleWatchSection({
                   className="iw-seg-btn"
                   onClick={() => onModeChange("lanes")}
                 >
-                  按角色组分别监控
+                  {t("written.idleWatch.modeLanes", "按角色组分别监控")}
                 </button>
               </div>
             </div>
 
             <div className="iw-thresholds">
               <Field
-                label="提醒负责人（分钟）"
+                label={t("written.idleWatch.leadMinLabel", "提醒负责人（分钟）")}
                 htmlFor="grp-idle-min"
                 reserveMessageSlot
                 error={leadMinutesError}
@@ -283,7 +283,7 @@ export function IdleWatchSection({
                 />
               </Field>
               <Field
-                label="全队超时转交秘书/您（分钟）"
+                label={t("written.idleWatch.escMinLabel", "全队超时转交秘书/您（分钟）")}
                 htmlFor="grp-esc-min"
                 reserveMessageSlot
                 error={escalateMinutesError}
@@ -341,8 +341,8 @@ export function IdleWatchSection({
                   )}
                   <div className="iw-lanes-head">
                     <div className="iw-lanes-title-wrap">
-                      <span className="iw-lanes-title">角色组清单</span>
-                      <span className="iw-count-badge">{lanes.length} 组</span>
+                      <span className="iw-lanes-title">{t("written.idleWatch.lanesTitle", "角色组清单")}</span>
+                      <span className="iw-count-badge">{t("written.idleWatch.lanesCount", "{count} 组", { count: lanes.length })}</span>
                     </div>
                     <Button
                       size="small"
@@ -351,13 +351,13 @@ export function IdleWatchSection({
                       onClick={handleAddLane}
                     >
                       <Icon name="plus" />
-                      <span>新增角色组</span>
+                      <span>{t("written.idleWatch.addLane", "新增角色组")}</span>
                     </Button>
                   </div>
 
                   {lanes.length === 0 ? (
                     <div className="iw-empty">
-                      暂无角色组，当前回退全队监控；可点右上角新增。
+                      {t("written.idleWatch.lanesEmpty", "暂无角色组，当前回退全队监控；可点右上角新增。")}
                     </div>
                   ) : (
                     <div className="iw-lane-list">
@@ -383,23 +383,31 @@ export function IdleWatchSection({
                                 tabIndex={lanesOpen ? 0 : -1}
                                 aria-invalid={laneErr ? "true" : undefined}
                                 value={lane.name}
-                                placeholder="例如：线 1 · 主应用研发"
-                                aria-label="角色组名称"
-                                title={lane.name || "角色组名称"}
+                                placeholder={t("written.idleWatch.laneNamePh", "例如：线 1 · 主应用研发")}
+                                aria-label={t("written.idleWatch.laneNameAria", "角色组名称")}
+                                title={lane.name || t("written.idleWatch.laneNameAria", "角色组名称")}
                                 onChange={(e) => handleRenameLane(lane.key, e.target.value)}
                               />
                               <span
                                 className="iw-lane-count"
-                                title={`共选 ${lane.memberIds.length} 人，其中已启用 ${activeCount} 人`}
+                                title={t("written.idleWatch.laneCountTitle", "共选 {total} 人，其中已启用 {active} 人", {
+                                  total: lane.memberIds.length,
+                                  active: activeCount,
+                                })}
                               >
-                                {activeCount}/{lane.memberIds.length} 人
+                                {t("written.idleWatch.laneCountShort", "{active}/{total} 人", {
+                                  active: activeCount,
+                                  total: lane.memberIds.length,
+                                })}
                               </span>
                               <button
                                 type="button"
                                 className="iw-icon-btn is-danger"
                                 tabIndex={lanesOpen ? 0 : -1}
-                                aria-label={`删除角色组 ${lane.name.trim() || "未命名"}`}
-                                title="删除该角色组"
+                                aria-label={t("written.idleWatch.removeLaneAria", "删除角色组 {name}", {
+                                  name: lane.name.trim() || t("written.idleWatch.unnamedLane", "未命名"),
+                                })}
+                                title={t("written.idleWatch.removeLaneTitle", "删除该角色组")}
                                 onClick={() => handleRemoveLane(lane.key)}
                               >
                                 <Icon name="trash" />
@@ -412,11 +420,11 @@ export function IdleWatchSection({
                             <div className="iw-chip-row">
                               {lane.memberIds.map((mid) => {
                                 const info = memberById.get(mid);
-                                const label = info?.label ?? "已移除成员";
+                                const label = info?.label ?? t("written.idleWatch.removedMember", "已移除成员");
                                 const muted = !info || info.disabled === true;
                                 const tip = info
-                                  ? `${info.label}${info.role ? ` · ${info.role}` : ""}${info.disabled ? "（已停用）" : ""}`
-                                  : "该成员已不在当前成员清单中，保存后将自动清理";
+                                  ? `${info.label}${info.role ? ` · ${info.role}` : ""}${info.disabled ? ` (${t("written.groups.coSec.disabled", "已停用")})` : ""}`
+                                  : t("written.idleWatch.removedMemberTip", "该成员已不在当前成员清单中，保存后将自动清理");
                                 return (
                                   <span
                                     key={mid}
@@ -424,13 +432,13 @@ export function IdleWatchSection({
                                     title={tip}
                                   >
                                     <span className="iw-member-chip-name">{label}</span>
-                                    {info?.disabled && <span className="iw-member-chip-tag">已停用</span>}
-                                    {!info && <span className="iw-member-chip-tag">已移除</span>}
+                                    {info?.disabled && <span className="iw-member-chip-tag">{t("written.groups.coSec.disabled", "已停用")}</span>}
+                                    {!info && <span className="iw-member-chip-tag">{t("written.idleWatch.removedTag", "已移除")}</span>}
                                     <button
                                       type="button"
                                       className="iw-chip-remove"
                                       tabIndex={lanesOpen ? 0 : -1}
-                                      aria-label={`从角色组移除 ${label}`}
+                                      aria-label={t("written.idleWatch.removeMemberAria", "从角色组移除 {name}", { name: label })}
                                       onClick={() => handleToggleMember(lane.key, mid)}
                                     >
                                       ×
@@ -450,7 +458,7 @@ export function IdleWatchSection({
                                 }}
                               >
                                 <Icon name={pickerOpen ? "chevron-down" : "plus"} />
-                                <span>{pickerOpen ? "收起成员" : "成员"}</span>
+                                <span>{pickerOpen ? t("written.idleWatch.collapseMembers", "收起成员") : t("written.idleWatch.pickMembers", "成员")}</span>
                               </button>
                             </div>
 
@@ -460,13 +468,13 @@ export function IdleWatchSection({
                                   <input
                                     className="iw-picker-search"
                                     value={memberQuery}
-                                    placeholder="搜索成员名称或职责…"
-                                    aria-label="搜索成员"
+                                    placeholder={t("written.idleWatch.searchPh", "搜索成员名称或职责…")}
+                                    aria-label={t("written.idleWatch.searchAria", "搜索成员")}
                                     onChange={(e) => setMemberQuery(e.target.value)}
                                   />
                                 )}
                                 {filteredMembers.length === 0 ? (
-                                  <div className="iw-picker-empty">未找到匹配成员</div>
+                                  <div className="iw-picker-empty">{t("written.idleWatch.searchEmpty", "未找到匹配成员")}</div>
                                 ) : (
                                   <div className="iw-picker-list">
                                     {filteredMembers.map((m) => {
@@ -485,8 +493,8 @@ export function IdleWatchSection({
                                           </span>
                                           <span className="iw-pick-name">{m.label}</span>
                                           {m.role && <span className="iw-pick-role">{m.role}</span>}
-                                          {m.isLead && <span className="iw-pick-badge">负责人</span>}
-                                          {m.disabled && <span className="iw-pick-badge">已停用</span>}
+                                          {m.isLead && <span className="iw-pick-badge">{t("written.role.lead", "负责人")}</span>}
+                                          {m.disabled && <span className="iw-pick-badge">{t("written.groups.coSec.disabled", "已停用")}</span>}
                                         </button>
                                       );
                                     })}
@@ -503,15 +511,20 @@ export function IdleWatchSection({
                   {unassignedEnabled.length > 0 && (
                     <div
                       className="iw-unassigned"
-                      title={unassignedEnabled.map((m) => m.label).join("、")}
+                      title={unassignedEnabled.map((m) => m.label).join(", ")}
                     >
                       <span className="iw-unassigned-label">
-                        未分组已启用（{unassignedEnabled.length}）：
+                        {t("written.idleWatch.unassignedLabel", "未分组已启用（{count}）：", {
+                          count: unassignedEnabled.length,
+                        })}
                       </span>
                       <span>
                         {unassignedEnabled.length > 6
-                          ? `${unassignedEnabled.slice(0, 6).map((m) => m.label).join("、")} 等 ${unassignedEnabled.length} 人`
-                          : unassignedEnabled.map((m) => m.label).join("、")}
+                          ? t("written.idleWatch.unassignedMore", "{names} 等 {count} 人", {
+                              names: unassignedEnabled.slice(0, 6).map((m) => m.label).join(", "),
+                              count: unassignedEnabled.length,
+                            })
+                          : unassignedEnabled.map((m) => m.label).join(", ")}
                       </span>
                     </div>
                   )}

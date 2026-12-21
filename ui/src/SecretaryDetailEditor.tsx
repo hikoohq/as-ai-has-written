@@ -52,6 +52,7 @@ import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
 import { IdentityEffectiveSummary } from "./IdentityEffectiveSummary.js";
 import {
+  DEFAULT_FALLBACK_MAX_WAIT_HOURS,
   fallbackOriginDisplayLabel,
   indexFallbackIdentityCatalog,
   normalizeFallbackIdentities,
@@ -1436,6 +1437,9 @@ export function SecretaryDetailEditor({
                 ...(d.fallbackMode === "auto"
                   ? [{ key: "fbAuto", label: t("written.adv.sum.fbAuto", "替补自动") }]
                   : []),
+                ...(d.fallbackMaxWaitHours.trim() && d.fallbackMaxWaitHours.trim() !== String(DEFAULT_FALLBACK_MAX_WAIT_HOURS)
+                  ? [{ key: "fbWait", label: t("written.adv.sum.fbWait", "等待 {h}h", { h: d.fallbackMaxWaitHours.trim() }) }]
+                  : []),
                 ...(!d.dispatchOnly ? [{ key: "directExec", label: t("written.adv.sum.directExec", "允许实操") }] : []),
                 ...(!d.autoEscalateIdle ? [{ key: "idleOff", label: t("written.adv.sum.idleOff", "空闲关"), tone: "warn" as const }] : []),
                 ...(d.autoStart ? [{ key: "autoStart", label: t("written.adv.sum.autoStart", "自启动") }] : []),
@@ -1455,6 +1459,26 @@ export function SecretaryDetailEditor({
                       i.fieldId === `sec-detail-${secretaryId}-fallback-chain`,
                   ),
               );
+              const permsEnabledCount = Object.values(d.permissions).filter(Boolean).length;
+              const permsTotalCount = Object.keys(d.permissions).length;
+              const permsAdvSummary: AdvancedSummaryItem[] = [
+                ...(d.approvalMode === "auto-all"
+                  ? [{ key: "approval", label: t("written.adv.sum.autoAll", "全自动"), tone: "warn" as const }]
+                  : d.approvalMode === "auto-routine"
+                    ? [{ key: "approval", label: t("written.adv.sum.autoRoutine", "常规自动") }]
+                    : []),
+                ...(permsEnabledCount < permsTotalCount
+                  ? [
+                      {
+                        key: "domains",
+                        label: t("written.adv.sum.domains", "{enabled}/{total} 域", {
+                          enabled: permsEnabledCount,
+                          total: permsTotalCount,
+                        }),
+                      },
+                    ]
+                  : []),
+              ];
               const moreAdvSummary: AdvancedSummaryItem[] = [
                 ...(displayedPermissionMode !== "inherit"
                   ? [
@@ -1687,21 +1711,15 @@ export function SecretaryDetailEditor({
                         />
                       </Field>
 
-                      <div className="written-toggle-row">
-                        <label className="written-sec-checkbox">
-                          <input
-                            type="checkbox"
-                            checked={d.enabled}
-                            disabled={draftSetup.pending && !draftSetup.hasUsableFallback && !d.enabled}
-                            onChange={(e) => patchDraft({ enabled: e.target.checked })}
-                          />
-                          <span>{t("written.sec.field.enabledShort", "启用该秘书")}</span>
-                        </label>
-                        <HelpTip
-                          fieldLabel={t("written.sec.field.enabledShort", "启用该秘书")}
-                          content={t("written.sec.field.enabledToggle", "启用该秘书（停用会立即关闭会话并保留历史与项目组绑定）")}
+                      <label className="written-sec-checkbox">
+                        <input
+                          type="checkbox"
+                          checked={d.enabled}
+                          disabled={draftSetup.pending && !draftSetup.hasUsableFallback && !d.enabled}
+                          onChange={(e) => patchDraft({ enabled: e.target.checked })}
                         />
-                      </div>
+                        <span>{t("written.sec.field.enabledShort", "启用该秘书")}</span>
+                      </label>
                       {draftSetup.pending && draftSetup.hasUsableFallback && (
                         <div className="written-sec-pending-hint" role="status" data-secretary-fallback-ready="true">
                           {t(
@@ -1877,35 +1895,38 @@ export function SecretaryDetailEditor({
                   </AdvancedSection>
 
                   <div data-wsc-section="permissions">
-                    <ConfigSectionCard
+                    <AdvancedSection
+                      id={`sec-detail-${secretaryId}-perms-adv`}
                       title={t("written.sec.cardPerms.title", "授权权限与审批")}
+                      summaryItems={permsAdvSummary}
                       dirty={permissionsDirty}
-                      ariaLabel={t("written.sec.cardPerms.title", "授权权限与审批")}
                     >
-                      {govHintSummary && (
-                        <div className="written-rec-hint" data-secretary-gov-hint="">
-                          <span className="written-rec-hint-label">{t("written.sec.recGov.prefix", "模板推荐治理：")}</span>
-                          <span className="written-rec-hint-value">{govHintSummary}</span>
-                        </div>
-                      )}
-                      <SecretaryPermissionsField
-                        value={d.permissions}
-                        approvalMode={d.approvalMode}
-                        onChange={(permissions) => patchDraft({ permissions })}
-                        disabled={savingAll}
-                        isChief={isChief}
-                        onPromoteToChief={!isChief ? () => setConfirmSetChief(true) : undefined}
-                      />
+                      <div className="sp-form">
+                        {govHintSummary && (
+                          <div className="written-rec-hint" data-secretary-gov-hint="">
+                            <span className="written-rec-hint-label">{t("written.sec.recGov.prefix", "模板推荐治理：")}</span>
+                            <span className="written-rec-hint-value">{govHintSummary}</span>
+                          </div>
+                        )}
+                        <SecretaryPermissionsField
+                          value={d.permissions}
+                          approvalMode={d.approvalMode}
+                          onChange={(permissions) => patchDraft({ permissions })}
+                          disabled={savingAll}
+                          isChief={isChief}
+                          onPromoteToChief={!isChief ? () => setConfirmSetChief(true) : undefined}
+                        />
 
-                      <SecretaryApprovalModeField
-                        value={d.approvalMode}
-                        effectiveValue={resolveSecretaryApprovalMode(config)}
-                        isChief={isChief}
-                        onChange={(approvalMode) => patchDraft({ approvalMode })}
-                        disabled={savingAll}
-                        idPrefix={`sec-detail-approval-${secretaryId}`}
-                      />
-                    </ConfigSectionCard>
+                        <SecretaryApprovalModeField
+                          value={d.approvalMode}
+                          effectiveValue={resolveSecretaryApprovalMode(config)}
+                          isChief={isChief}
+                          onChange={(approvalMode) => patchDraft({ approvalMode })}
+                          disabled={savingAll}
+                          idPrefix={`sec-detail-approval-${secretaryId}`}
+                        />
+                      </div>
+                    </AdvancedSection>
                   </div>
 
                   <AdvancedSection
@@ -1967,8 +1988,7 @@ export function SecretaryDetailEditor({
                       fieldLabel={t("written.sec.cardSoul.title", "SOUL.md · 性格与风格")}
                       content={t(
                         "written.sec.cardSoul.sub",
-                        "落盘于 ~/.hikoo/secretary/items/{id}/SOUL.md。保存后若当前会话在运行将自动重置，下次新会话按新人格启动。",
-                        { id: secretaryId },
+                        "保存后若当前会话在运行将自动重置，下次新会话按更新后的人格启动。",
                       )}
                     />
                   }
@@ -2001,8 +2021,7 @@ export function SecretaryDetailEditor({
                       fieldLabel={t("written.sec.cardMemory.title", "MEMORY.md · 个人长期记忆")}
                       content={t(
                         "written.sec.cardMemory.sub",
-                        "落盘于 ~/.hikoo/secretary/items/{id}/MEMORY.md。仅改动记忆时保存不打断正在运行的会话，秘书亦可在私聊中读写记忆。",
-                        { id: secretaryId },
+                        "保存后立即生效且不打断当前运行中的会话，秘书亦可在私聊中读写记忆。",
                       )}
                     />
                   }

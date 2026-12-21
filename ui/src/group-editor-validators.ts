@@ -170,72 +170,126 @@ export function parseGroupMembersSlice(params: {
   return parsedMembers;
 }
 
+const idleLaneFieldPrefix = "grp-idle-lane-";
+
+function readGroupCollabFields(slice: GroupCollabSlice) {
+  const errors = new Map<string, string>();
+  const idleMinNum = Number.parseInt(slice.idleMinutes, 10);
+  const escalateMinNum = Number.parseInt(slice.escalateMinutes, 10);
+  if (slice.idleEnabled) {
+    if (!Number.isSafeInteger(idleMinNum) || idleMinNum < 1 || idleMinNum > 1440) {
+      errors.set("grp-idle-min", t("written.groups.err.idleMin", "空闲提醒负责人间隔需为 1～1440 分钟。"));
+    } else if (!Number.isSafeInteger(escalateMinNum) || escalateMinNum <= idleMinNum || escalateMinNum > 1440) {
+      errors.set(
+        "grp-esc-min",
+        t("written.groups.err.escalateMin", "转交提醒时间需大于提醒负责人间隔（且 ≤ 1440 分钟）。"),
+      );
+    }
+  }
+  const rawLaneRepeat = slice.laneRepeatMinutes.trim();
+  const laneRepeatNum = rawLaneRepeat ? Number.parseInt(rawLaneRepeat, 10) : undefined;
+  if (
+    laneRepeatNum !== undefined &&
+    (!/^\d+$/.test(rawLaneRepeat) || !Number.isSafeInteger(laneRepeatNum) || laneRepeatNum < 0 || laneRepeatNum > 1440)
+  ) {
+    errors.set(
+      "grp-lane-repeat-min",
+      t("written.groups.err.laneRepeat", "角色组复提醒间隔需为 0～1440 的整数（0 关闭，留空同首报间隔）。"),
+    );
+  }
+  const rawRotateMb = slice.sessionRotationMb.trim();
+  const rotateMbNum = rawRotateMb ? Number.parseInt(rawRotateMb, 10) : undefined;
+  if (
+    rotateMbNum !== undefined &&
+    (!/^\d+$/.test(rawRotateMb) || !Number.isSafeInteger(rotateMbNum) || rotateMbNum < 0 || rotateMbNum > 1024)
+  ) {
+    errors.set(
+      "grp-session-rotate-mb",
+      t("written.groups.err.sessionRotateMb", "单次会话记录上限需为 0～1024 的整数（0 表示关闭）。"),
+    );
+  }
+  const laneNames = slice.idleLanes.map((lane, i) => {
+    const name = lane.name.replace(/[\r\n]+/g, " ").trim();
+    const fieldId = `${idleLaneFieldPrefix}${lane.key}`;
+    if (!name && slice.idleEnabled && slice.idleMode === "lanes") {
+      errors.set(fieldId, t("written.groups.err.laneNameRequired", "请为第 {index} 个角色组填写名称。", { index: i + 1 }));
+    } else if (Array.from(name).length > 60) {
+      errors.set(fieldId, t("written.groups.err.laneNameTooLong", "角色组「{prefix}…」名称需在 60 字以内。", {
+        prefix: name.slice(0, 12),
+      }));
+    }
+    return name;
+  });
+  const patrolMinNum = Number.parseInt(slice.patrolInterval, 10);
+  if (slice.patrolEnabled && (!Number.isSafeInteger(patrolMinNum) || patrolMinNum < 1 || patrolMinNum > 60)) {
+    errors.set("grp-patrol-min", t("written.groups.err.patrolInterval", "持续巡检间隔需为 1～60 分钟。"));
+  }
+  const parsedFallback = parseGroupFallbackInput(slice.fallbackMaxWaitHours, slice.fallbackMode);
+  const fallback = parsedFallback.ok ? parsedFallback.config : undefined;
+  if (!fallback) {
+    errors.set(
+      "grp-fallback-hours",
+      t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为 0～720 之间的数字（0 表示遇阻断耗尽立即降级）。"),
+    );
+  }
+  return { errors, idleMinNum, escalateMinNum, laneRepeatNum, rotateMbNum, laneNames, patrolMinNum, fallback };
+}
+
+export interface CollabFieldErrors {
+  idleLeadError?: string;
+  idleEscalateError?: string;
+  laneRepeatError?: string;
+  laneNameErrors: Map<string, string>;
+  patrolIntervalError?: string;
+  patrolHasInvalidValue: boolean;
+  sessionRotateMbError?: string;
+  fallbackMaxWaitError?: string;
+}
+
+export function computeCollabFieldErrors(slice: GroupCollabSlice, submitted: boolean): CollabFieldErrors {
+  const { errors } = readGroupCollabFields(slice);
+  const patrolIntervalError = errors.get("grp-patrol-min");
+  const result = {
+    laneNameErrors: new Map<string, string>(),
+    patrolHasInvalidValue: Boolean(patrolIntervalError),
+    fallbackMaxWaitError: errors.get("grp-fallback-hours"),
+  };
+  if (!submitted) return result;
+  for (const [fieldId, message] of errors) {
+    if (fieldId.startsWith(idleLaneFieldPrefix)) {
+      result.laneNameErrors.set(fieldId.slice(idleLaneFieldPrefix.length), message);
+    }
+  }
+  return {
+    ...result,
+    idleLeadError: errors.get("grp-idle-min"),
+    idleEscalateError: errors.get("grp-esc-min"),
+    laneRepeatError: errors.get("grp-lane-repeat-min"),
+    patrolIntervalError,
+    sessionRotateMbError: errors.get("grp-session-rotate-mb"),
+  };
+}
+
 export function parseGroupCollabSlice(
   slice: GroupCollabSlice,
   validMemberIds: ReadonlySet<string>,
 ):
   | Pick<Group, "sharedTools" | "idleWatch" | "patrol" | "sessionRotation" | "fallback" | "rules">
   | { error: string; fieldId?: string } {
-  const idleMinNum = Number.parseInt(slice.idleMinutes, 10);
-  const escalateMinNum = Number.parseInt(slice.escalateMinutes, 10);
-  if (slice.idleEnabled) {
-    if (!Number.isSafeInteger(idleMinNum) || idleMinNum < 1 || idleMinNum > 1440) {
-      return {
-        error: t("written.groups.err.idleMin", "空闲提醒负责人间隔需为 1～1440 分钟。"),
-        fieldId: "grp-idle-min",
-      };
-    }
-    if (!Number.isSafeInteger(escalateMinNum) || escalateMinNum <= idleMinNum || escalateMinNum > 1440) {
-      return {
-        error: t("written.groups.err.escalateMin", "转交提醒时间需大于提醒负责人间隔（且 ≤ 1440 分钟）。"),
-        fieldId: "grp-esc-min",
-      };
-    }
+  const { errors, idleMinNum, escalateMinNum, laneRepeatNum, rotateMbNum, laneNames, patrolMinNum, fallback } =
+    readGroupCollabFields(slice);
+  const [firstIssue] = errors;
+  if (firstIssue) {
+    const [fieldId, error] = firstIssue;
+    return { fieldId, error };
   }
-  const rawLaneRepeat = slice.laneRepeatMinutes.trim();
-  let laneRepeatNum: number | undefined;
-  if (rawLaneRepeat !== "") {
-    laneRepeatNum = Number.parseInt(rawLaneRepeat, 10);
-    if (!/^\d+$/.test(rawLaneRepeat) || !Number.isSafeInteger(laneRepeatNum) || laneRepeatNum < 0 || laneRepeatNum > 1440) {
-      return {
-        error: t("written.groups.err.laneRepeat", "角色组复提醒间隔需为 0～1440 的整数（0 关闭，留空同首报间隔）。"),
-        fieldId: "grp-lane-repeat-min",
-      };
-    }
-  }
-  const rawRotateMb = slice.sessionRotationMb.trim();
-  let rotateMbNum: number | undefined;
-  if (rawRotateMb !== "") {
-    rotateMbNum = Number.parseInt(rawRotateMb, 10);
-    if (!/^\d+$/.test(rawRotateMb) || !Number.isSafeInteger(rotateMbNum) || rotateMbNum < 0 || rotateMbNum > 1024) {
-      return {
-        error: t("written.groups.err.sessionRotateMb", "单次会话记录上限需为 0～1024 的整数（0 表示关闭）。"),
-        fieldId: "grp-session-rotate-mb",
-      };
-    }
-  }
+
   const normalizedLanes: IdleWatchLane[] = [];
   const usedLaneIds = new Set<string>();
   for (let i = 0; i < slice.idleLanes.length; i += 1) {
     const raw = slice.idleLanes[i];
-    const laneName = raw.name.replace(/[\r\n]+/g, " ").trim();
-    if (!laneName) {
-      if (slice.idleEnabled && slice.idleMode === "lanes") {
-        return {
-          error: t("written.groups.err.laneNameRequired", "请为第 {index} 个角色组填写名称。", { index: i + 1 }),
-          fieldId: `grp-idle-lane-${raw.key}`,
-        };
-      }
-      continue;
-    }
-    if (Array.from(laneName).length > 60) {
-      return {
-        error: t("written.groups.err.laneNameTooLong", "角色组「{prefix}…」名称需在 60 字以内。", {
-          prefix: laneName.slice(0, 12),
-        }),
-        fieldId: `grp-idle-lane-${raw.key}`,
-      };
-    }
+    const laneName = laneNames[i];
+    if (!laneName) continue;
     let laneId = raw.id.trim();
     if (!laneId || usedLaneIds.has(laneId)) {
       let n = i + 1;
@@ -245,20 +299,6 @@ export function parseGroupCollabSlice(
     usedLaneIds.add(laneId);
     const memberIds = [...new Set(raw.memberIds.filter((mid) => validMemberIds.has(mid)))];
     normalizedLanes.push({ id: laneId, name: laneName, memberIds });
-  }
-  const patrolMinNum = Number.parseInt(slice.patrolInterval, 10);
-  if (slice.patrolEnabled && (!Number.isSafeInteger(patrolMinNum) || patrolMinNum < 1 || patrolMinNum > 60)) {
-    return {
-      error: t("written.groups.err.patrolInterval", "持续巡检间隔需为 1～60 分钟。"),
-      fieldId: "grp-patrol-min",
-    };
-  }
-  const parsedFallback = parseGroupFallbackInput(slice.fallbackMaxWaitHours, slice.fallbackMode);
-  if (!parsedFallback.ok) {
-    return {
-      error: t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为 0～720 之间的数字（0 表示遇阻断耗尽立即降级）。"),
-      fieldId: "grp-fallback-hours",
-    };
   }
   const validPatrolTarget = validMemberIds.has(slice.patrolMemberId) ? slice.patrolMemberId : undefined;
   return {
@@ -290,7 +330,7 @@ export function parseGroupCollabSlice(
         }
       : { patrol: undefined }),
     ...(rotateMbNum !== undefined ? { sessionRotation: { maxFileSizeMb: rotateMbNum } } : { sessionRotation: undefined }),
-    fallback: parsedFallback.config,
+    fallback,
     rules: slice.rules,
   };
 }

@@ -318,15 +318,6 @@ export function SecretaryDispatchOnlyField({
   );
 }
 
-export const PATROL_INTERVAL_OPTIONS: readonly PaperSelectOption[] = [
-  { value: "0", label: "关闭（默认）" },
-  { value: "5", label: "每 5 分钟" },
-  { value: "10", label: "每 10 分钟" },
-  { value: "15", label: "每 15 分钟" },
-  { value: "30", label: "每 30 分钟" },
-  { value: "60", label: "每 60 分钟" },
-];
-
 export function SecretaryPatrolIntervalField({
   value,
   approvalMode,
@@ -351,27 +342,13 @@ export function SecretaryPatrolIntervalField({
   const options: PaperSelectOption[] = baseOptions.some((opt) => opt.value === String(normalized))
     ? baseOptions
     : [...baseOptions, { value: String(normalized), label: t("written.sec.patrol.everyMin", "每 {m} 分钟", { m: normalized }) }];
-  const modeHint =
-    approvalMode === "auto-all"
-      ? t(
-          "written.sec.patrol.hintAutoAll",
-          "当前为「全部自动通过」，巡检发现停用滞留或异常时可直接拉起成员、发催单并推进下一步，重大拍板仍上报。",
-        )
-      : approvalMode === "auto-routine"
-        ? t(
-            "written.sec.patrol.hintAutoRoutine",
-            "当前为「常规群务自动通过」，巡检可自动发催单群消息与更新进展；拉起成员与扩编仍走审批卡片。",
-          )
-        : t(
-            "written.sec.patrol.hintManual",
-            "当前为「每步需审批」，巡检发现卡点或新进展后仅起草建议与审批卡片，等待您确认。",
-          );
   const label = t("written.sec.patrol.label", "自主巡检间隔");
-  const patrolTip = t(
-    "written.sec.patrol.hint",
-    "到点先做零 Token 本地扫描名下活跃项目组（无变化、无滞留、无异常不触发会话）；{modeHint}",
-    { modeHint },
-  );
+  const patrolTip =
+    approvalMode === "auto-all"
+      ? t("written.sec.patrol.tipAutoAll", "到点零 Token 本地巡检，发现异常或滞留时自动拉起并推进，重大拍板仍上报。")
+      : approvalMode === "auto-routine"
+        ? t("written.sec.patrol.tipAutoRoutine", "到点零 Token 本地巡检，常规催单与进展自动处理，拉起成员仍需审批。")
+        : t("written.sec.patrol.tipManual", "到点零 Token 本地巡检（无异常不耗额度），发现卡点后生成审批建议待您确认。");
 
   return (
     <Field

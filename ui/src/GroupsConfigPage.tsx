@@ -796,24 +796,34 @@ export function GroupsConfigPage({
                 total: item.members,
               }),
             }
-          : { label: t("written.groups.card.metricMembers", "团队成员"), value: `${item.members} 人` };
+          : {
+              label: t("written.groups.card.metricMembers", "团队成员"),
+              value: t("written.groups.memberCount", "{n} 名成员", { n: item.members }),
+            };
+    const wsName = catalog.workspaces.find((w) => w.id === item.workspaceId)?.name?.trim();
+    const memberCountMeta = t("written.groups.memberCount", "{n} 名成员", { n: item.members });
     return {
       title: item.name,
       leading: <AvatarBadge src={item.avatar} name={item.name} tone="seal" />,
-      meta: `${item.workspaceId} · ${item.members} 人${secMetaSuffix}`,
+      meta: `${wsName ? `${wsName} · ` : ""}${memberCountMeta}${secMetaSuffix}`,
       status: { tone: runtime.tone, icon: runtime.icon, label: runtime.cardLabel },
-      summary: `工作区：${item.rootPath}`,
+      summary: t("written.groups.card.wsSummary", "工作区：{path}", { path: item.rootPath }),
       tags: [
         ...(isArchived ? [t("written.groups.card.archivedTag", "已归档")] : []),
         secName
           ? t("written.groups.card.primaryTag", "主秘书：{name}", { name: secName })
           : t("written.groups.card.noSecTag", "未指派主秘书"),
         ...(coTag ? [coTag] : []),
-        ...(item.disabledMembers ? [`${item.disabledMembers} 已停用`] : []),
+        ...(item.disabledMembers
+          ? [t("written.groups.card.disabledTag", "{count} 已停用", { count: item.disabledMembers })]
+          : []),
       ],
       metrics: [
         memberRuntimeMetric,
-        { label: "负责秘书", value: secName || "未指定" },
+        {
+          label: t("written.groups.card.metricSec", "负责秘书"),
+          value: secName || t("written.groups.card.secUnassigned", "未指定"),
+        },
       ],
     };
   };
@@ -1054,7 +1064,11 @@ export function GroupsConfigPage({
                   />
                 }
                 title={selectedSummary.name}
-                subtitle={`${selectedSummary.workspaceId} · ${t("written.groups.memberCount", "{n} 名成员", { n: selectedSummary.members })}`}
+                subtitle={(() => {
+                  const wsName = catalog.workspaces.find((w) => w.id === selectedSummary.workspaceId)?.name?.trim();
+                  const countText = t("written.groups.memberCount", "{n} 名成员", { n: selectedSummary.members });
+                  return wsName ? `${wsName} · ${countText}` : countText;
+                })()}
                 meta={(() => {
                   const runtime = deriveGroupRuntimeStatus(
                     selectedSummary,

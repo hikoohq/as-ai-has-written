@@ -162,14 +162,14 @@ export function ChannelAccessSections({
         >
           <div className="written-inline-actions">
             <Button size="small" busy={busyAction === "pair:start"} onClick={() => void runPairing({ action: "start" })}>
-              生成 6 位配对码
+              {t("written.channels.pairing.genCode", "生成 6 位配对码")}
             </Button>
             {account.pairing.code && (
               <div className="written-code-callout">
-                <span className="written-code-label">当前配对码</span>
+                <span className="written-code-label">{t("written.channels.pairing.currentCode", "当前配对码")}</span>
                 <code className="written-code-value">{account.pairing.code}</code>
-                <Button size="small" variant="quiet" onClick={() => void onCopy(account.pairing!.code!, "配对码")}>
-                  <Icon name="copy" /><span>复制</span>
+                <Button size="small" variant="quiet" onClick={() => void onCopy(account.pairing!.code!, t("written.channels.pairing.codeLabel", "配对码"))}>
+                  <Icon name="copy" /><span>{t("written.action.copy", "复制")}</span>
                 </Button>
               </div>
             )}
@@ -183,7 +183,9 @@ export function ChannelAccessSections({
                     <span className="written-simple-item-title">{sender.label || sender.senderId}</span>
                     <span className="written-simple-item-sub">
                       {sender.senderId}
-                      {sender.privateChatId ? ` · 私聊 ${sender.privateChatId}` : ""}
+                      {sender.privateChatId
+                        ? ` · ${t("written.channels.pairing.privateChat", "私聊 {id}", { id: sender.privateChatId })}`
+                        : ""}
                     </span>
                   </div>
                   <Button
@@ -192,7 +194,7 @@ export function ChannelAccessSections({
                     busy={busyAction === "pair:revoke"}
                     onClick={() => void runPairing({ action: "revoke", senderId: sender.senderId })}
                   >
-                    移除
+                    {t("written.action.remove", "移除")}
                   </Button>
                 </div>
               ))}
@@ -204,7 +206,7 @@ export function ChannelAccessSections({
               className="sp-input sp-input--mono"
               value={newSenderId}
               aria-invalid={senderValidationError ? "true" : undefined}
-              placeholder={isLark ? "ou_xxx" : "手动添加发件人 ID"}
+              placeholder={isLark ? "ou_xxx" : t("written.channels.pairing.senderIdPh", "手动添加发件人 ID")}
               onChange={(e) => {
                 setNewSenderId(e.target.value);
                 if (senderValidationError) setSenderValidationError(null);
@@ -213,14 +215,14 @@ export function ChannelAccessSections({
             <input
               className="sp-input"
               value={newSenderLabel}
-              placeholder="备注名（选填）"
+              placeholder={t("written.channels.pairing.senderLabelPh", "备注名（选填）")}
               onChange={(e) => setNewSenderLabel(e.target.value)}
             />
             {showPrivateChatInput && (
               <input
                 className="sp-input sp-input--mono"
                 value={newSenderPrivateChat}
-                placeholder={isLark ? "oc_xxx" : "私聊 chat_id（选填）"}
+                placeholder={isLark ? "oc_xxx" : t("written.channels.pairing.privateChatPh", "私聊 chat_id（选填）")}
                 onChange={(e) => {
                   setNewSenderPrivateChat(e.target.value);
                   if (senderValidationError) setSenderValidationError(null);
@@ -240,7 +242,7 @@ export function ChannelAccessSections({
                 })
               }
             >
-              添加白名单
+              {t("written.channels.pairing.addBtn", "添加白名单")}
             </Button>
           </div>
           {senderValidationError && (

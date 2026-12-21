@@ -1441,6 +1441,7 @@ export function App() {
           systemPrompt: i.systemPrompt,
           tools: i.tools,
           resolvedTools: i.resolvedTools,
+          pendingSetup: i.pendingSetup,
           issues: i.issues,
         })),
     [catalog.identities],

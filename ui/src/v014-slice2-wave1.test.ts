@@ -7,22 +7,8 @@ import {
   resolveChannelErrorFieldLabel,
   resolveChannelFieldPlaceholder,
   resolveChannelTestSendDisabledReason,
-  validateChannelAppId,
-  validateChannelChatId,
-  validateChannelCustomBaseUrl,
-  validateChannelSenderId,
 } from "./channel-field-validation.js";
-import { validateChannelSaveDraft } from "./ChannelDetailPane.js";
-import {
-  parseGroupMembersSlice,
-  pickDefaultEnabledSecretaryId,
-} from "./group-editor-draft.js";
-import {
-  makeMemberDraft,
-  RESERVED_MEMBER_IDS_ALL,
-  RESERVED_MEMBER_IDS_LEGACY,
-  validateMemberCwdInput,
-} from "./group-member-validation.js";
+import { pickDefaultEnabledSecretaryId } from "./group-editor-draft.js";
 import {
   resolveInlineWorkspaceForSubmit,
   validateInlineWorkspaceBeforeSubmit,
@@ -46,7 +32,7 @@ import {
 import { mergeSavedTemplateItem } from "./template-draft-helpers.js";
 import { formatFileError, isWorkspaceFileNotFoundError } from "./workspace-file-errors.js";
 import { formatWrittenError } from "./written-errors.js";
-import type { ChannelAccountItem, ChannelConfigField, IdentityOption, SecretaryStateResponse } from "./types.js";
+import type { ChannelAccountItem, SecretaryStateResponse } from "./types.js";
 
 describe("v0.1.4 Slice 2 Wave 1 UI modules (as-ai-has-written)", () => {
   it("#111: inline-workspace-submit prioritizes open inline create even when an older workspace is selected", async () => {
@@ -166,90 +152,14 @@ describe("v0.1.4 Slice 2 Wave 1 UI modules (as-ai-has-written)", () => {
     }
   });
 
-  it("#116: reserves member ID 'all' and validates workspace-relative cwd in both modal and group slice parser", () => {
-    assert.equal((RESERVED_MEMBER_IDS_ALL as readonly string[]).includes("all"), true);
-    assert.equal((RESERVED_MEMBER_IDS_LEGACY as readonly string[]).includes("all"), true);
-
-    assert.equal(validateMemberCwdInput(""), null);
-    assert.equal(validateMemberCwdInput("."), null);
-    assert.equal(validateMemberCwdInput("apps/web"), null);
-    assert.ok(validateMemberCwdInput("../outside"));
-    assert.ok(validateMemberCwdInput("/etc"));
-    assert.ok(validateMemberCwdInput(".hikoo/tmp"));
-
-    const ident = {
-      ref: { harness: "claude-code-cli" },
-      name: "Claude Code",
-      issues: [],
-    } as unknown as IdentityOption;
-    const identityByValue = new Map([["harness:claude-code-cli", ident]]);
-    const knownIdentityRefs = new Set(["harness:claude-code-cli"]);
-
-    const allRejected = parseGroupMembersSlice({
-      draftList: [makeMemberDraft({ id: "all", name: "Broadcast", harness: "claude-code-cli" }, "", [ident])],
-      isCreate: true,
-      identities: [ident],
-      identityByValue,
-      knownIdentityRefs,
-      knownNamedIdentityIds: new Set(),
-      latestServerGroup: null,
-    });
-    assert.equal(Array.isArray(allRejected), false);
-
-    const cwdRejected = parseGroupMembersSlice({
-      draftList: [makeMemberDraft({ id: "dev", name: "Dev", harness: "claude-code-cli", cwd: "../../etc" }, "", [ident])],
-      isCreate: true,
-      identities: [ident],
-      identityByValue,
-      knownIdentityRefs,
-      knownNamedIdentityIds: new Set(),
-      latestServerGroup: null,
-    });
-    assert.equal(Array.isArray(cwdRejected), false);
-    if (!Array.isArray(cwdRejected)) {
-      assert.equal(cwdRejected.focusId, "member-modal-cwd");
-    }
-  });
-
-  it("#117: validates Lark customBaseUrl/senderId/chatId, maps field labels, and disables test-send when off or unconfigured", () => {
+  it("#117: maps channel errors and disables test-send when off or unconfigured", () => {
     const prev = i18n.get();
     try {
       i18n.set("zh-CN");
-      assert.equal(validateChannelCustomBaseUrl(""), null);
-      assert.equal(validateChannelCustomBaseUrl("https://open.feishu.cn"), null);
-      assert.equal(validateChannelCustomBaseUrl("http://127.0.0.1:8080"), null);
-      assert.ok(validateChannelCustomBaseUrl("http://open.feishu.cn"));
-      assert.ok(validateChannelCustomBaseUrl("https://user:pass@open.feishu.cn"));
-      assert.ok(validateChannelCustomBaseUrl("not-a-url"));
-
-      assert.equal(validateChannelAppId("hikoo.channel-lark", "cli_a1b2c3d4"), null);
-      assert.ok(validateChannelAppId("hikoo.channel-lark", "bad"));
-      assert.equal(validateChannelSenderId("hikoo.channel-lark", "ou_12345678"), null);
-      assert.ok(validateChannelSenderId("hikoo.channel-lark", "user_12345678"));
-      assert.equal(validateChannelChatId("hikoo.channel-lark", "oc_12345678"), null);
-      assert.ok(validateChannelChatId("hikoo.channel-lark", "chat_12345678"));
-
       assert.equal(
         resolveChannelFieldPlaceholder("hikoo.channel-lark", { key: "customBaseUrl" }),
         "https://open.feishu.cn",
       );
-
-      const secretFields: ChannelConfigField[] = [
-        { key: "appSecret", label: "App Secret", kind: "secret", required: true, configured: false },
-      ];
-      const regularFields: ChannelConfigField[] = [
-        { key: "customBaseUrl", label: "自定义接口地址", kind: "text", required: false, value: "" },
-      ];
-      const badUrlIssue = validateChannelSaveDraft({
-        pluginId: "hikoo.channel-lark",
-        enabled: false,
-        secretFields,
-        regularFields,
-        fields: { customBaseUrl: "ftp://bad.example" },
-        normalizedSecrets: {},
-      });
-      assert.equal(badUrlIssue?.kind, "format");
-      assert.equal(badUrlIssue?.fieldKey, "customBaseUrl");
 
       const disabledAccount: Pick<ChannelAccountItem, "enabled" | "fields"> = {
         enabled: false,

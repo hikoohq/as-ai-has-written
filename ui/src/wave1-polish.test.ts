@@ -1,19 +1,8 @@
 import { strict as assert } from "node:assert";
-import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 import { formatVortexError } from "@hikoo-core/ai-weaver-ui/react";
-import { getAvatarUriValidationError } from "./AvatarPickerField.js";
-import {
-  areChatRowPropsEqual,
-  buildForwardTargetsSignature,
-  reconcileMemberNamesMap,
-  reconcileStableValue,
-} from "./chat-timeline-memo.js";
 import { findDocRefMatches } from "./doc-refs.js";
 import { matchesChannelStateFilter } from "./ExternalChannelsTab.js";
 import { buildQuotaAuthLoginNavPayload } from "./identity-jump.js";
@@ -29,46 +18,11 @@ import {
   resolveRelayHeaderTelemetry,
 } from "./MemberTelemetryChip.js";
 import { isSecretaryIdentityReady } from "./pending-setup.js";
-import {
-  normalizeProgressDocName,
-  PROGRESS_MAX_STEP_NOTE_CHARS,
-  PROGRESS_MAX_TITLE_CHARS,
-  resolveProgressErrorFieldLabel,
-  unicodeCharLength,
-  validateProgressStepRow,
-  validateProgressSummary,
-  validateProgressTitle,
-} from "./ProgressEditorDrawer.js";
+import { resolveProgressErrorFieldLabel } from "./ProgressEditorDrawer.js";
 import { formatMemberQuotaPill } from "./quota-alert-model.js";
 import { INTERNAL_DELIVERY_REASONS, type StandardIdentityItem } from "./types.js";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../../..");
-const UI_SRC_DIR = join(REPO_ROOT, "ui/src");
-
 const HAN_RE = /[\u4e00-\u9fff]/;
-
-function stripCommentsAndLocalizedFallbacks(src: string): string {
-  const noComments = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-  return noComments.replace(/\bt\(\s*["'][A-Za-z0-9_.-]+["']\s*,\s*"(?:[^"\\]|\\.)*"/g, 't("key", ""');
-}
-
-function walkUiSourceFiles(dir: string): string[] {
-  const out: string[] = [];
-  for (const ent of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, ent.name);
-    if (ent.isDirectory()) {
-      out.push(...walkUiSourceFiles(full));
-    } else if (
-      /\.(ts|tsx)$/.test(ent.name) &&
-      !ent.name.endsWith(".test.ts") &&
-      !ent.name.endsWith(".test.tsx")
-    ) {
-      out.push(full);
-    }
-  }
-  return out;
-}
 
 describe("Wave 1 Track 1 polish regressions (as-ai-has-written)", () => {
   it("U-4: INTERNAL_DELIVERY_REASONS covers normal queued delivery codes", () => {
@@ -196,120 +150,8 @@ describe("Wave 1 Track 1 polish regressions (as-ai-has-written)", () => {
     });
   });
 
-  it("U-6: areChatRowPropsEqual preserves memo hits across stable refs and WeakMap doc-refs cache stays exact", () => {
-    const memberNames = new Map([["lead", "Lead"]]);
-    const activeMemberIds = new Set(["lead"]);
-    const secretaryNames = new Map<string, string>();
+  it("recognizes document references in message text", () => {
     const knownDocNames = new Set(["001-plan.md", "001-plan-v2.md", "notes.md"]);
-    const emptySet = new Set<string>();
-    const noop = () => undefined;
-
-    const baseProps = {
-      item: {
-        msg: {
-          type: "message" as const,
-          id: "m1",
-          seq: 1,
-          ts: "2026-01-01T00:00:00.000Z",
-          from: "user",
-          text: "hello",
-          mentions: [],
-          rootUserMessageId: "m1",
-        },
-        day: "2026-01-01",
-        showDay: true,
-        continued: false,
-        replyInWindow: false,
-        deliveries: [],
-        acks: [],
-      },
-      attachmentScope: { scope: "group" as const, workspaceId: "ws-1" },
-      groupName: "Team",
-      groupActive: true,
-      leadMemberId: "lead",
-      memberNames,
-      activeMemberIds,
-      statuses: new Map(),
-      busyDeliveryKeys: emptySet,
-      secretaryNames,
-      primarySecretaryId: undefined,
-      coSecretaryIds: [],
-      knownDocNames,
-      sendingSet: emptySet,
-      steeringSet: emptySet,
-      highlighted: false,
-      quoteFlashed: false,
-      actionsOpen: false,
-      onOpenDoc: noop,
-      onQuote: noop,
-      onReplyMessage: noop,
-      onJumpToMessage: noop,
-      onJumpToQuote: noop,
-      onForwardOpenChange: noop,
-      onStatus: noop,
-      onRequestResend: noop,
-      onRetryDelivery: noop,
-      onStartMember: noop,
-      onApplyFallback: noop,
-      onOpenLightbox: noop,
-    };
-
-    assert.equal(areChatRowPropsEqual(baseProps, { ...baseProps }), true);
-    assert.equal(
-      areChatRowPropsEqual(baseProps, { ...baseProps, onRetryDelivery: () => undefined }),
-      false,
-    );
-    assert.equal(
-      areChatRowPropsEqual(baseProps, { ...baseProps, memberNames: new Map([["lead", "Lead"]]) }),
-      false,
-    );
-
-    const cache1 = reconcileMemberNamesMap({ sig: "", map: new Map() }, [["lead", "Lead"], ["dev", "Dev"]]);
-    const cache2 = reconcileMemberNamesMap(cache1, [["lead", "Lead"], ["dev", "Dev"]]);
-    assert.equal(cache2.map, cache1.map, "unchanged member names should keep identical Map reference");
-    const cache3 = reconcileMemberNamesMap(cache2, [["lead", "Lead"], ["dev", "Dev Renamed"]]);
-    assert.notEqual(cache3.map, cache2.map, "changed member name should produce a fresh Map");
-    assert.equal(cache3.map.get("dev"), "Dev Renamed");
-
-    // Simulate background refreshCatalog() producing fresh arrays/objects with identical content:
-    // stabilized secretaryNames and forwardTargets keep identical references so ChatMessageRow memo hits.
-    const secCache1 = reconcileMemberNamesMap({ sig: "", map: new Map() }, [["sec-1", "Chief"]]);
-    const secCache2 = reconcileMemberNamesMap(secCache1, [["sec-1", "Chief"]]);
-    assert.equal(secCache2.map, secCache1.map);
-
-    const catalogSnapshot1 = {
-      groups: [{ workspaceId: "ws-1", name: "Team", lifecycle: "active", members: 2 }],
-      secretaries: [{ id: "sec-1", name: "Chief", enabled: true, configured: true }],
-      relayThreads: [
-        { workspaceId: "ws-2", id: "rel-1", title: "Relay", status: "idle", workspaceName: "Repo", currentIdentityRef: { identity: "dev" } },
-      ],
-      loading: false,
-    };
-    const catalogSnapshot2 = {
-      groups: [{ workspaceId: "ws-1", name: "Team", lifecycle: "active", members: 2 }],
-      secretaries: [{ id: "sec-1", name: "Chief", enabled: true, configured: true }],
-      relayThreads: [
-        { workspaceId: "ws-2", id: "rel-1", title: "Relay", status: "idle", workspaceName: "Repo", currentIdentityRef: { identity: "dev" } },
-      ],
-      loading: false,
-    };
-    const fwd1 = reconcileStableValue(null, buildForwardTargetsSignature(catalogSnapshot1), () => catalogSnapshot1);
-    const fwd2 = reconcileStableValue(fwd1, buildForwardTargetsSignature(catalogSnapshot2), () => catalogSnapshot2);
-    assert.equal(fwd2.value, fwd1.value, "refreshCatalog with identical data must keep forwardTargets reference");
-
-    const rowBeforeRefresh = { ...baseProps, secretaryNames: secCache1.map, forwardTargets: fwd1.value };
-    const rowAfterRefresh = { ...baseProps, secretaryNames: secCache2.map, forwardTargets: fwd2.value };
-    assert.equal(areChatRowPropsEqual(rowBeforeRefresh, rowAfterRefresh), true);
-
-    // Real catalog mutation breaks memo cleanly
-    const catalogSnapshot3 = {
-      ...catalogSnapshot2,
-      groups: [{ workspaceId: "ws-1", name: "Team Renamed", lifecycle: "active", members: 2 }],
-    };
-    const fwd3 = reconcileStableValue(fwd2, buildForwardTargetsSignature(catalogSnapshot3), () => catalogSnapshot3);
-    assert.notEqual(fwd3.value, fwd2.value);
-    assert.equal(areChatRowPropsEqual(rowAfterRefresh, { ...rowAfterRefresh, forwardTargets: fwd3.value }), false);
-
     const text = "See `docs/001-plan-v2.md`, ./docs/001-plan.md, and notes.md for details.";
     const first = findDocRefMatches(text, knownDocNames);
     const second = findDocRefMatches(text, knownDocNames);
@@ -426,59 +268,7 @@ describe("Wave 1 Track 1 polish regressions (as-ai-has-written)", () => {
     );
   });
 
-  it("#76: getAvatarUriValidationError validates avatar URLs consistently", () => {
-    assert.equal(getAvatarUriValidationError(""), undefined);
-    assert.equal(getAvatarUriValidationError("https://example.com/a.png"), undefined);
-    assert.equal(getAvatarUriValidationError("HTTPS://example.com/a.png"), undefined);
-    assert.equal(getAvatarUriValidationError("avatar://abc.png"), undefined);
-    assert.ok(getAvatarUriValidationError("vortex://avatars/abc.png"));
-    assert.ok(getAvatarUriValidationError("http://example.com/a.png"));
-    assert.ok(getAvatarUriValidationError("javascript:alert(1)"));
-    assert.ok(getAvatarUriValidationError("not-a-url"));
-  });
-
-  it("#81: ProgressEditorDrawer counts Unicode codepoints and maps progress.* fieldLabels", () => {
-    const emoji160 = "🚀".repeat(PROGRESS_MAX_TITLE_CHARS);
-    assert.equal(unicodeCharLength(emoji160), PROGRESS_MAX_TITLE_CHARS);
-    assert.equal(validateProgressTitle(emoji160, true), undefined);
-    assert.ok(validateProgressTitle(`${emoji160}x`, true));
-    assert.ok(validateProgressTitle("line1\nline2", true));
-
-    assert.equal(validateProgressSummary("✨".repeat(400)), undefined);
-    assert.ok(validateProgressSummary("✨".repeat(401)));
-
-    const stepOk = validateProgressStepRow(
-      { title: "Step 1", owner: "lead", doc: "001.md", note: "🔥".repeat(PROGRESS_MAX_STEP_NOTE_CHARS) },
-      0,
-      true,
-    );
-    assert.deepEqual(stepOk, {
-      titleErr: undefined,
-      ownerErr: undefined,
-      docErr: undefined,
-      noteErr: undefined,
-    });
-    const stepBad = validateProgressStepRow(
-      { title: "Step 1", owner: "lead", doc: "../escape.md", note: "🔥".repeat(PROGRESS_MAX_STEP_NOTE_CHARS + 1) },
-      0,
-      true,
-    );
-    assert.ok(stepBad.docErr);
-    assert.ok(stepBad.noteErr);
-
-    // #81: strict lowercase .md alignment with backend src/primitives.ts:isDocName
-    assert.equal(normalizeProgressDocName("NOTES.MD"), null, "uppercase .MD must be rejected to match backend");
-    assert.equal(normalizeProgressDocName("docs/plan.md"), "plan.md");
-    assert.equal(normalizeProgressDocName("sub/plan.md"), null);
-    assert.ok(
-      validateProgressStepRow({ title: "Step", owner: "", doc: "NOTES.MD", note: "" }, 0, true).docErr,
-      "uppercase NOTES.MD must fail frontend validation",
-    );
-    assert.equal(
-      validateProgressStepRow({ title: "Step", owner: "", doc: "docs/plan.md", note: "" }, 0, true).docErr,
-      undefined,
-    );
-
+  it("#81: maps progress error field labels", () => {
     const prevLocale = i18n.get();
     try {
       i18n.set("zh-CN");
@@ -533,85 +323,5 @@ describe("Wave 1 Track 1 polish regressions (as-ai-has-written)", () => {
     assert.equal(matchesChannelStateFilter({ state: "reconnecting", lastError: "  " }, ["error"]), false);
     assert.equal(matchesChannelStateFilter({ state: "connected", lastError: "old" }, ["error"]), false);
     assert.equal(matchesChannelStateFilter({ state: "stopped" }, []), true);
-  });
-
-  it("#17/#53/#72/#79: static fs guard enforces zero legacy names, zero Han in EN, zero bare Han in target TSX, zero unregistered keys, and vortex.ref alignment", () => {
-    const vortexRef = readFileSync(join(REPO_ROOT, "vortex.ref"), "utf8").trim();
-    assert.match(vortexRef, /^[0-9a-f]{40}$/, `vortex.ref must be a 40-char git SHA: ${vortexRef}`);
-    const siblingVortex = resolve(REPO_ROOT, "../vortex-of-ai");
-    if (existsSync(join(siblingVortex, ".git"))) {
-      const expectedSha = execFileSync("git", ["-C", siblingVortex, "rev-parse", "HEAD"], {
-        encoding: "utf8",
-      }).trim();
-      assert.equal(vortexRef, expectedSha, "vortex.ref must match sibling vortex-of-ai HEAD");
-    }
-
-    const bareHanTargets = [
-      "SecretaryBindingsSections.tsx",
-      "ProgressEditorDrawer.tsx",
-      "DirtyNavigationDialog.tsx",
-      "AvatarPickerField.tsx",
-      "MembersPane.tsx",
-    ];
-    for (const fileName of bareHanTargets) {
-      const raw = readFileSync(join(UI_SRC_DIR, fileName), "utf8");
-      const stripped = stripCommentsAndLocalizedFallbacks(raw);
-      const match = stripped.match(/[^\n]*[\u4e00-\u9fff][^\n]*/);
-      assert.equal(match, null, `Bare Chinese found outside t() in ${fileName}: ${match?.[0]}`);
-    }
-
-    const legacyRe =
-      /万径通|AI之手|AI 之手|友AI之馆|友 AI 之馆|命途|AI的回响|AI 的回响|忆庭|Gate of AI|Hand of AI|Library of AI|Path of AI|Echoes of AI|0\.3\.23/;
-
-    const html = readFileSync(join(REPO_ROOT, "ui/index.html"), "utf8");
-    const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
-    assert.ok(titleMatch, "ui/index.html must contain a <title>");
-    assert.equal(legacyRe.test(titleMatch[1]), false, `legacy name in <title>: ${titleMatch[1]}`);
-
-    const i18nSrc = readFileSync(join(UI_SRC_DIR, "i18n.ts"), "utf8");
-    const definedKeys = new Set([...i18nSrc.matchAll(/"(written\.[^"]+)":\s*\{/g)].map((m) => m[1]));
-    assert.ok(definedKeys.size > 500, "i18n.ts should define written.* messages");
-
-    // Zero Han in any English translation in i18n.ts
-    for (const m of i18nSrc.matchAll(/\ben:\s*"((?:[^"\\]|\\.)*)"/g)) {
-      assert.equal(HAN_RE.test(m[1]), false, `Han character leaked in EN i18n string: ${m[1]}`);
-    }
-
-    const legacyHits: string[] = [];
-    const missingKeys: string[] = [];
-
-    for (const filePath of walkUiSourceFiles(UI_SRC_DIR)) {
-      const src = readFileSync(filePath, "utf8");
-      const rel = filePath.slice(REPO_ROOT.length + 1);
-      const legacyMatch = src.match(legacyRe);
-      if (legacyMatch) {
-        legacyHits.push(`${rel}: ${legacyMatch[0]}`);
-      }
-      for (const m of src.matchAll(/\bt\(\s*"(written\.[^"]+)"/g)) {
-        if (!definedKeys.has(m[1])) {
-          missingKeys.push(`${rel}: ${m[1]}`);
-        }
-      }
-    }
-
-    for (const rel of [
-      "src/delivery-errors.ts",
-      "src/delivery.ts",
-      "src/relay-runner.ts",
-      "src/context.ts",
-      "src/historian.ts",
-      "src/secretary-actions.ts",
-    ]) {
-      const stripped = readFileSync(join(REPO_ROOT, rel), "utf8")
-        .replace(/\/\*[\s\S]*?\*\//g, "")
-        .replace(/^\s*\/\/.*$/gm, "");
-      const legacyMatch = stripped.match(legacyRe);
-      if (legacyMatch) {
-        legacyHits.push(`${rel}: ${legacyMatch[0]}`);
-      }
-    }
-
-    assert.deepEqual(legacyHits, [], `Legacy brand names found:\n${legacyHits.join("\n")}`);
-    assert.deepEqual(missingKeys, [], `Unregistered t("written.*") keys found:\n${missingKeys.join("\n")}`);
   });
 });

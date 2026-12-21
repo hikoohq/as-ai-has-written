@@ -24,7 +24,8 @@ test('lanes isolate activity, skip stopped members, batch L1 and cover the whole
   });
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
-  const watch = f.watch();
+  const alertChanged = t.mock.fn<(workspaceId: string, alert?: { escalatedId: string }) => void>();
+  const watch = f.watch({ onUserAlert: alertChanged });
   const notices = async () => (await f.snapshot()).events.flatMap(event => idleWatchNotice(event) ?? []);
   await scanLanes(watch, f); now += 30_000;
   await watch.notifyActivity(f.workspaceId, undefined, ['worker']); await scanLanes(watch, f);
@@ -35,6 +36,11 @@ test('lanes isolate activity, skip stopped members, batch L1 and cover the whole
   now += 60_001; await scanLanes(watch, f); await until(() => batches.includes(3));
   now += 60_001; await scanLanes(watch, f);
   assert.deepEqual((await notices()).map(n => n.level === 1 ? n.laneId : n.level), ['lead', 'lead', 'worker', 'reader', 2]);
+  const [alert] = await watch.alerts([{ workspaceId: f.workspaceId, name: group.name, rootPath: f.root }]);
+  assert.equal(alertChanged.mock.calls[0]?.arguments[1]?.escalatedId, alert.escalatedId);
+  await watch.dismiss({ workspaceId: f.workspaceId, escalatedId: alert.escalatedId });
+  await scanLanes(watch, f);
+  assert.deepEqual(alertChanged.mock.calls.slice(1).map(call => call.arguments), [[f.workspaceId]]);
 });
 test('warm scans only read new work and repeat reminders once the last round has left the queue', async t => {
   const f = await groupFixture(t, { ...group, idleWatch: { mode: 'lanes', lanes: ['lead', 'worker'].map(lane) } });

@@ -461,6 +461,30 @@ test('a persisted secretary setup proposal inherits the template contact setting
   }
 });
 
+test('a secretary setup proposal inherits fallback and clears only an explicitly empty chain', async t => {
+  const f = await secretaryFixture(t, { chief: { approvalMode: 'manual' } });
+  const { session } = await f.start('chief');
+  const member = secretaryGroup.members[0];
+  await f.rpc('templates.save', { id: 'with-fallback', group: { ...secretaryGroup,
+    fallback: { mode: 'auto', maxWaitHours: 2 },
+    members: [{ ...member, fallbackIdentities: ['replacement'], fallbackIdentityHints: { replacement: { name: 'Reserve' } } }],
+  } });
+  for (const clear of [false, true]) {
+    const workspaceId = clear ? 'clear-fallback' : 'inherit-fallback';
+    await f.workspace(workspaceId, { grouped: false });
+    const { approval } = await f.tool<{ approval: SecretaryApproval }>(session.recordId!, 'propose_create_group', {
+      workspaceId, templateId: 'with-fallback', startMode: 'none',
+      group: { members: [{ ...member, ...(clear && { fallbackIdentities: [] }) }],
+        ...(clear && { fallback: { maxWaitHours: 1 } }) },
+    });
+    assert.equal((await approve(f, 'chief', approval.id)).status, 'approved');
+    const group = await groupAt(f, workspaceId);
+    assert.deepEqual(group.fallback, { mode: 'auto', maxWaitHours: clear ? 1 : 2 });
+    assert.deepEqual(group.members[0].fallbackIdentities, clear ? undefined : ['replacement']);
+    assert.deepEqual(group.members[0].fallbackIdentityHints, clear ? undefined : { replacement: { name: 'Reserve' } });
+  }
+});
+
 test('T4 chief handoff validates before touching channels and keeps the session if reassignment fails', async t => {
   const { channel, account, inbound, receipt } = ownedChannel('chief');
   const f = await secretaryFixture(t, { chief: {}, deputy: {} }, channel);

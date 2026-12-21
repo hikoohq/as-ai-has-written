@@ -119,7 +119,11 @@ export async function prepareCreateGroup({ chat: { store }, templates }: Secreta
     workspaceName = name;
   }
   const template = templateId ? await templates.get(templateId) : undefined;
-  const members = overrides?.members ?? template?.members ?? [];
+  const members = overrides?.members?.map(member => {
+    const base = template?.members.find(row => row.id === member.id);
+    return { ...member, fallbackIdentities: member.fallbackIdentities ?? base?.fallbackIdentities,
+      fallbackIdentityHints: member.fallbackIdentityHints ?? base?.fallbackIdentityHints };
+  }) ?? template?.members ?? [];
   const hasOverride = (key: string) => overrides && Object.hasOwn(overrides, key);
   const avatar = hasOverride('avatar') ? overrides?.avatar : template?.avatar;
   const group = groupDocument({
@@ -130,7 +134,12 @@ export async function prepareCreateGroup({ chat: { store }, templates }: Secreta
     leadDispatchOnly: hasOverride('leadDispatchOnly') ? overrides?.leadDispatchOnly : template?.leadDispatchOnly,
     patrol: (hasOverride('patrol') ? overrides?.patrol : template?.patrol) ?? undefined,
     idleWatch: (hasOverride('idleWatch') ? overrides?.idleWatch : template?.idleWatch) ?? undefined,
-    sharedTools: overrides?.sharedTools ?? template?.sharedTools, fallback: overrides?.fallback ?? template?.fallback, members,
+    sharedTools: overrides?.sharedTools ?? template?.sharedTools,
+    fallback: overrides?.fallback ? {
+      mode: overrides.fallback.mode ?? template?.fallback?.mode,
+      maxWaitHours: overrides.fallback.maxWaitHours ?? template?.fallback?.maxWaitHours,
+    } : template?.fallback,
+    members,
   });
   const selectedChart = hasOverride('orgChart') ? overrides?.orgChart : template?.orgChart;
   const orgChart = sanitizePortableOrgChart(selectedChart, group);

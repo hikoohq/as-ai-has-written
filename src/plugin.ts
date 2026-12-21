@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import type { NotificationUpsertInput } from '@hikoo-core/ai-law-contracts';
 import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, MARKET_CAPABILITY, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type ChannelAccountBindSecretaryInput, type ChannelAccountBindSecretaryResponse, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { configDigest, object, readCatalog, resolveHikooHome, resolveWorkspaceArchived, workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
@@ -217,6 +218,12 @@ export const createAsAiHasWrittenPlugin = (
   { historianMode, evaluationMode }: { historianMode?: HistorianFeatureMode; evaluationMode?: EvaluationFeatureMode } = {},
 ): PluginModule => definePlugin(PLUGIN_MANIFEST, (context, kit) => {
   let groupList: { result: ReturnType<GroupStore['list']>; expiresAt: number } | undefined;
+  const notify = (dedupKey: string, notice?: Omit<NotificationUpsertInput, 'dedupKey' | 'category'>) => {
+    void kit.queue.run(`notifications:${dedupKey}`, () => notice
+      ? context.host.callCapability('hikoo.core', 'notifications.upsert', { ...notice, dedupKey, category: 'system' })
+      : context.host.callCapability('hikoo.core', 'notifications.resolve', { dedupKey }))
+      .catch(error => context.logger.warn('Could not update the notification center.', { dedupKey, message: String(error) }));
+  };
   const store = new GroupStore(
     resolveHikooHome(context.homeDir),
     context.host,
@@ -445,7 +452,12 @@ export const createAsAiHasWrittenPlugin = (
     runtimeTurn: (workspaceId, memberId, turn) => delivery.reconcileRuntimeTurn(workspaceId, memberId, turn),
     onIdle: (workspaceId, memberId) => { void fallback.reconcile(workspaceId, memberId); },
     kick: (workspaceId, memberId) => delivery.kick(workspaceId, memberId),
-  }, context.logger, context.dataDir || undefined);
+  }, context.logger, context.dataDir || undefined, {
+    onSessionProblem: (workspaceId, memberId, active) => notify(`system:written:session:member:${workspaceId}:${memberId}`, active ? {
+      severity: 'error', title: '成员会话异常', body: `项目组「${workspaceId}」的成员「${memberId}」会话需要检查。`,
+      actions: [{ kind: 'navigate', label: '查看成员', payload: { pageId: 'written-groups', section: 'groups', workspaceId, tab: 'members', itemId: memberId } }],
+    } : undefined),
+  });
   const relay = new RelayService(members, liveTurns, askUser, context.logger, ({ workspaceId, threadId }, catalogChanged) => {
     if (catalogChanged) groupList = undefined;
     kit.events.emit('changed', { workspaceId, threadId, relayChanged: true });
@@ -526,6 +538,11 @@ export const createAsAiHasWrittenPlugin = (
   const fallback = new MemberFallback(delivery, quota, kit.queue);
   const patrol = new PatrolCoordinator(store, delivery, context.logger);
   const idleWatch = new IdleWatcher(store, delivery, context.logger, {
+    onUserAlert: (workspaceId, alert) => notify(`system:written:idle:${workspaceId}`, alert ? {
+      severity: 'warn', fingerprint: alert.escalatedId, title: '项目组超时空闲',
+      body: `「${alert.groupName}」正在等待下一步安排。${alert.summary ? ` ${alert.summary}` : ''}`,
+      actions: [{ kind: 'navigate', label: '查看项目组', payload: { pageId: 'written-chat', section: 'chat', workspaceId } }],
+    } : undefined),
     onEscalateToSecretary: info => secretary.prepareEscalation(info),
     wasPatrolDeliveredSince: (wsId, sinceMs) => patrol.wasPatrolDeliveredSince(wsId, sinceMs),
     onSnapshot: (snapshot, states, escalatedToL2) => patrol.onSnapshot(snapshot, states, escalatedToL2),
@@ -564,7 +581,11 @@ export const createAsAiHasWrittenPlugin = (
       : channelBridge.onSecretaryMessage(secretaryId, text, replyTo),
     (secretaryId, messageId, outcome) => channelBridge.onSecretaryFailure(secretaryId, messageId, outcome),
     configs => channelBridge.countBindingsBySecretary(configs), id => channelBridge.hasExplicitBindingsForSecretary(id),
-    (id, configs, nextChiefId, registerRollback) => channelBridge.unbindSecretary(id, configs, nextChiefId, registerRollback), quota, historianMode);
+    (id, configs, nextChiefId, registerRollback) => channelBridge.unbindSecretary(id, configs, nextChiefId, registerRollback), quota, historianMode, undefined,
+    (secretaryId, active) => notify(`system:written:session:secretary:${secretaryId}`, active ? {
+      severity: 'error', title: '秘书会话异常', body: `秘书「${secretaryId}」的会话需要检查。`,
+      actions: [{ kind: 'navigate', label: '查看秘书', payload: { pageId: 'written-secretary', section: 'secretary', secretaryId } }],
+    } : undefined));
   const secretaryUsageStore = new SecretaryStore(store.home);
   const secretaryFallback = secretary.attachFallback(quota, kit.queue);
   quota.setChangeHandler(() => { fallback.quotaChanged(); secretaryFallback.quotaChanged(); });

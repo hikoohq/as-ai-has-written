@@ -122,7 +122,8 @@ export class Secretary {
     private readonly hasExplicitChannelBindings?: (id: string) => Promise<boolean>,
     private readonly unbindChannelBindings?: (id: string, configs: readonly SecretaryConfig[], nextChiefId: string | undefined,
       registerRollback: RegisterDeleteRollback) => Promise<UnboundChannelAccount[]>,
-    private readonly quota?: GatewayQuota, private readonly historianMode?: HistorianFeatureMode, private readonly now = () => Date.now()) {
+    private readonly quota?: GatewayQuota, private readonly historianMode?: HistorianFeatureMode, private readonly now = () => Date.now(),
+    private readonly onSessionProblem?: (secretaryId: string, active: boolean) => void) {
     this.registry = new SecretaryStore(chat.store.home);
   }
 
@@ -143,7 +144,8 @@ export class Secretary {
           if (proposalId) return this.handoffTeamProposalToUser(slot, proposalId);
         }).catch(error => this.logger.error('Could not hand off a team proposal to the user.', { secretaryId: id, message: String(error) }));
       }, trigger => this.fallback?.reconcile(id, trigger) ?? Promise.resolve(), this.historianMode,
-      (turn, requeue) => this.fallback?.runtimeTurn(id, turn, requeue) ?? Promise.resolve(undefined));
+      (turn, requeue) => this.fallback?.runtimeTurn(id, turn, requeue) ?? Promise.resolve(undefined),
+      active => this.onSessionProblem?.(id, active));
     this.slots.set(id, slot);
     return slot;
   }

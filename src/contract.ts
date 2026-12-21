@@ -200,7 +200,7 @@ export const setupGroupSchema = z.strictObject({
     fallbackIdentities: fallbackIdentitiesSchema.optional(),
     fallbackIdentityHints: z.unknown().optional(),
   }).transform(({ fallbackIdentityHints: hints, ...member }) => {
-    const fallbackIdentityHints = parseFallbackIdentityHints(hints, member.fallbackIdentities ?? []);
+    const fallbackIdentityHints = parseFallbackIdentityHints(hints, member.fallbackIdentities);
     return { ...member, ...(fallbackIdentityHints && { fallbackIdentityHints }) };
   })),
 });
@@ -281,7 +281,9 @@ const secretaryTools = {
   list_setup_resources: mcpTool(noArgs, 'List ungrouped workspaces, the effective default workspace directory, saved group templates and available identities.', { readOnlyHint: true }),
   propose_create_group: mcpTool(z.strictObject({
     workspaceId: hikooIdSchema.optional(), workspace: setupWorkspaceSchema.optional(), templateId: hikooIdSchema.optional(),
-    group: setupGroupSchema.partial().optional(), initialTask: initialTaskSchema.optional(), startMode: startModeSchema.default('lead'), reason,
+    group: setupGroupSchema.partial().extend({
+      fallback: z.strictObject(fallbackConfigFields).partial().optional(),
+    }).optional(), initialTask: initialTaskSchema.optional(), startMode: startModeSchema.default('lead'), reason,
   }), 'Propose a project group in an existing or new workspace. Omit workspace.rootPath to use the default workspace directory. Provide members or a template. Creates directly only under autonomous control.'),
   decide_team_proposal: mcpTool(workspaceTarget.extend({ proposalId: nonEmptyStringSchema, approve: z.boolean(), note: reason }),
     'Decide a pending team proposal in your assigned group. Approval requires autonomous group control.'),

@@ -108,6 +108,7 @@ export class SecretarySlot {
   private turnRunning = false;
   private activityStartedAt?: string;
   private problem?: { state: 'error' | 'exited'; reason?: string; warnings: SecretarySessionInfo['warnings'] };
+  private sessionProblemReported = false;
   private disposed = false;
   private bootRecoveryPending = false;
 
@@ -118,7 +119,8 @@ export class SecretarySlot {
       void | Promise<{ deliveredChannels: string[]; warnings: string[] }>, onFailure?: (messageId: string, outcome: DeliveryOutcome) => void,
     private readonly checkFallback?: (trigger: SecretaryFallbackTrigger) => Promise<boolean | void>,
     private readonly historianMode?: HistorianFeatureMode,
-    checkRuntime?: (turn: RuntimeTurnObservation, requeue: () => Promise<boolean>) => Promise<RuntimeFallbackOutcome>) {
+    checkRuntime?: (turn: RuntimeTurnObservation, requeue: () => Promise<boolean>) => Promise<RuntimeFallbackOutcome>,
+    private readonly onSessionProblem?: (active: boolean) => void) {
     this.item = new SecretaryItemStore(registry, id, logger);
     this.tuiHistory = new TuiHistory(this.store.host, logger);
     this.turns = new SecretaryTurns(this.item, askUser, chat, idleWatch, epoch => this.open(epoch), () => this.changed(),
@@ -227,8 +229,18 @@ export class SecretarySlot {
     if (this.problem || !(this.turnRunning || this.turns.busy)) this.activityStartedAt = undefined;
     else this.activityStartedAt ??= new Date().toISOString();
   }
+  private syncSessionProblem() {
+    const state = this.problem ?? this.lastStatus;
+    const active = state?.state === 'error' ||
+      (state?.state === 'exited' && !/\(code=0,\s*signal=null\)/i.test(state.reason ?? ''));
+    if (active !== this.sessionProblemReported) {
+      this.sessionProblemReported = active;
+      this.onSessionProblem?.(active);
+    }
+  }
   changed() {
     this.reconcileActivity();
+    this.syncSessionProblem();
     this.store.changed('', { secretaryChanged: true, secretaryId: this.id });
   }
   private config() { return this.item.requireConfig(); }
@@ -661,6 +673,7 @@ export class SecretarySlot {
     }
     this.activityStartedAt = undefined;
     this.problem = undefined;
+    this.syncSessionProblem();
     this.turns.clearLocal();
   }
 

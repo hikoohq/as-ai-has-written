@@ -44,6 +44,7 @@ const hardDeliveryCodes = new Set(['UNAVAILABLE', 'UNAUTHORIZED', 'FORBIDDEN', '
   'QUOTA_EXHAUSTED', 'GATEWAY_QUOTA_EXHAUSTED', 'HARNESS_UNAVAILABLE']);
 const hardDeliveryFailure = ({ code, detailCode }: ReturnType<typeof deliveryIssue>) =>
   hardDeliveryCodes.has(code) || (detailCode !== undefined && hardDeliveryCodes.has(detailCode));
+const sessionClosedError = /(?:session is closed|transport closed)\.?$/i;
 
 function sendReceipt(result?: HarnessTurnResult): Receipt {
   const denied = sandboxWriteDenial(result?.error);
@@ -857,8 +858,10 @@ export class DeliveryQueue {
       const reported = terminal && runtimeTerminal(sessionId, terminal);
       const response = runtimeResult(sessionId, messageId, result);
       const outcome = response?.failed ? response : reported?.failed ? reported : response ?? reported;
+      const stopped = this.members.isIntentionalClose(sessionId) &&
+        sessionClosedError.test(caught?.error ?? outcome?.error ?? '');
       let requeued = false;
-      const runtime = queuedReason === undefined ? await this.reconcileRuntimeTurn(workspaceId, memberId, caught ?? outcome, async () => {
+      const runtime = !stopped && queuedReason === undefined ? await this.reconcileRuntimeTurn(workspaceId, memberId, caught ?? outcome, async () => {
         await this.requeueRuntimeBatch(workspaceId, memberId, messageId, batch.attempts);
         requeued = true;
       }) : undefined;
@@ -875,6 +878,13 @@ export class DeliveryQueue {
         const settled = this.settledTurns.get(turnKey);
         this.pendingTurns.delete(turnKey);
         this.settledTurns.delete(turnKey);
+        if (stopped) {
+          const latest = deliveries(snapshot.events);
+          if (batch.attempts.every(({ message }) => latest.get(pair(message.id, memberId))?.status === 'delivered')) {
+            failure = undefined;
+            return;
+          }
+        }
         if (settled?.type === 'turn-completed' && settled.result.accepted && !outcome?.failed) {
           result = settled.result;
           queuedReason = undefined;

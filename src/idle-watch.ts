@@ -57,6 +57,7 @@ interface Options {
   wasPatrolDeliveredSince?: (workspaceId: string, sinceMs: number) => boolean;
   onSnapshot?: (snapshot: IdleSnapshot, states: ReadonlyArray<{ memberId: string; status: { state: string; reason?: string } }>, escalatedToL2: boolean) => void;
   onCompleted?: (workspaceId: string) => Promise<void>;
+  onUserAlert?: (workspaceId: string, alert?: { groupName: string; escalatedId: string; summary?: string }) => void;
 }
 type Stalled = { sinceMs: number; highestQueuedSeq: number; leadNotifiedSeq?: number; leadNotifiedAt?: number;
   escalatedSeq?: number; escalatedId?: string; secretaryId?: string };
@@ -243,6 +244,7 @@ async function snapshotOf(project: Project, events: IdleEvents, readPatrolTail: 
 export class IdleWatcher {
   private readonly inFlight = new Set<string>();
   private readonly laneScans = new Map<string, LaneScan>();
+  private readonly userAlerts = new Map<string, string>();
   private readonly timer: NodeJS.Timeout;
   private closed = false;
 
@@ -260,6 +262,16 @@ export class IdleWatcher {
 
   forget(workspaceId: string) {
     this.laneScans.delete(workspaceId);
+    if (this.userAlerts.delete(workspaceId)) this.options.onUserAlert?.(workspaceId);
+  }
+
+  private syncUserAlert({ workspaceId, group }: Pick<Project, 'workspaceId' | 'group'>, cycle: Cycle | null) {
+    const escalatedId = cycle?.recipient === 'user' && cycle.userAlertDismissedAt === null ? cycle.escalatedId : null;
+    if (escalatedId && cycle) {
+      if (this.userAlerts.get(workspaceId) === escalatedId) return;
+      this.userAlerts.set(workspaceId, escalatedId);
+      this.options.onUserAlert?.(workspaceId, { groupName: group.name, escalatedId, summary: cycle.summary ?? cycle.blockedSummary });
+    } else if (this.userAlerts.delete(workspaceId)) this.options.onUserAlert?.(workspaceId);
   }
 
   private log(error: unknown, workspaceId?: string) {
@@ -330,6 +342,7 @@ export class IdleWatcher {
     if (!cycle) return;
     await this.cancelReminder(snapshot, reminder);
     await saveIdleState(snapshot.root, { cycle: null });
+    this.syncUserAlert(snapshot, null);
     if (cycle.recipient === 'user' && cycle.escalatedId !== null && cycle.userAlertDismissedAt === null)
       this.store.changed(snapshot.workspaceId, { idleAlert: false });
   }
@@ -405,7 +418,7 @@ export class IdleWatcher {
   private async observe(workspaceId: string, readPatrolTail = false) {
     if (this.closed) return;
     const project = this.store.isDeleting(workspaceId) ? undefined : await this.store.workspaceGroup(workspaceId);
-    if (!project) { this.laneScans.delete(workspaceId); return; }
+    if (!project) { this.forget(workspaceId); return; }
     const { group, root } = project;
     const { cycle, lanes: previousLanes, stalled } = await readIdleState(root);
     if (group.lifecycle === 'completed' && Object.keys(stalled).length) await saveIdleState(root, { stalled: {} });
@@ -449,6 +462,7 @@ export class IdleWatcher {
     }).map(member => member.id));
     const teamBlocked = !canIdle || busyMembers.size > 0 || notices.didWork || (!laneMode && hadLanes);
     if (teamBlocked) await this.resetCycle(snapshot, cycle, notices.leadDelivery);
+    else this.syncUserAlert(snapshot, cycle);
     if (teamBlocked && !patrol.active && !canStalled) return;
     const coldCandidate = !cycle && !hadLanes && !Object.keys(stalled).length && !patrol.active && !queued.length && !busyMembers.size;
     return { snapshot, cycle: teamBlocked ? null : cycle, settings, notices, queued, sendingPatrol, patrol, busyMembers,
@@ -779,6 +793,7 @@ export class IdleWatcher {
     const next: Cycle = { ...cycle, escalatedId: message.id, escalatedAt: Date.parse(message.ts), recipient, ...details };
     if (!next.blockedSummary) delete next.blockedSummary;
     await saveIdleState(snapshot.root, { cycle: next });
+    this.syncUserAlert(snapshot, next);
     this.store.changed(snapshot.workspaceId, { idleAlert: recipient === 'user', secretaryId: next.secretaryId });
   }
 
@@ -798,7 +813,9 @@ export class IdleWatcher {
       const current = await this.observe(workspaceId);
       const cycle = current?.cycle;
       if (!current || !cycle?.escalatedId || cycle.recipient !== 'secretary') continue;
-      await saveIdleState(current.snapshot.root, { cycle: { ...cycle, recipient: 'user', source, summary } });
+      const next: Cycle = { ...cycle, recipient: 'user', source, summary };
+      await saveIdleState(current.snapshot.root, { cycle: next });
+      this.syncUserAlert(current.snapshot, next);
       this.store.changed(workspaceId, { idleAlert: true, secretaryId: cycle.secretaryId });
     }
   }
@@ -812,7 +829,9 @@ export class IdleWatcher {
       if (cycle?.escalatedId !== escalatedId || cycle.recipient !== 'secretary' || cycle.secretaryId !== secretaryId) {
         return activeSecretaryStall(stalled, escalatedId, secretaryId) ? 'stalled' as const : false;
       }
-      await saveIdleState(snapshot.root, { cycle: { ...cycle, recipient: 'user', source, summary } });
+      const next: Cycle = { ...cycle, recipient: 'user', source, summary };
+      await saveIdleState(snapshot.root, { cycle: next });
+      this.syncUserAlert(snapshot, next);
       this.store.changed(workspaceId, { idleAlert: true, secretaryId: cycle.secretaryId });
       return true;
     });
@@ -841,6 +860,7 @@ export class IdleWatcher {
         throw notFound('Idle alert not found.');
       if (cycle.userAlertDismissedAt === null) {
         await saveIdleState(root, { cycle: { ...cycle, userAlertDismissedAt: Date.now() } });
+        this.syncUserAlert({ workspaceId, group }, null);
         this.store.changed(workspaceId, { idleAlert: false });
       }
       return { dismissed: true };

@@ -1729,6 +1729,22 @@ test('hot reload adopts an attached live session, and explicit stop, failed resu
   f.emit((await f.start(secretaryId)).session.sessionId, { type: 'metrics', metrics: { contextPercent: 50 } });
   assert.equal((await f.secretary(secretaryId, 'session.reset')).session.metrics, undefined);
 });
+test('a secretary session alert resolves when the secretary starts again', async t => {
+  const f = await fixture(t, { chief: {} });
+  const { session } = await f.start('chief');
+  const sessionId = session.sessionId!;
+  const dedupKey = 'system:written:session:secretary:chief';
+  f.live.delete(sessionId);
+  f.emit(sessionId, { type: 'session-closed', reason: 'Fixture disconnected.' });
+  await until(() => f.called('notifications.upsert').some(params => params.dedupKey === dedupKey));
+  const [notice] = f.called('notifications.upsert').filter(params => params.dedupKey === dedupKey);
+  assert.equal(notice.category, 'system');
+  assert.deepEqual(notice.actions, [{ kind: 'navigate', label: '查看秘书',
+    payload: { pageId: 'written-secretary', section: 'secretary', secretaryId: 'chief' } }]);
+  await f.start('chief');
+  await until(() => f.called('notifications.resolve').some(params => params.dedupKey === dedupKey));
+});
+
 test('live secretary adoption applies buffered starts, terminal events and commands in order', async t => {
   const f = await fixture(t, { writer: {} });
   const { session: { sessionId, recordId } } = await f.start('writer');

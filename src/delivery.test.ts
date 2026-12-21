@@ -114,6 +114,46 @@ test('stateless members debounce reclaim after group and direct turns and reopen
   assert.equal((await status()).memoryMode, 'continuous');
 });
 
+test('stopping a member after its reply preserves the confirmed group receipt', { timeout: 5000 }, async t => {
+  const f = await secretaryFixture(t);
+  const workspaceId = 'main', memberId = 'reviewer';
+  const seat = { workspaceId, memberId };
+  await f.rpc('groups.update', { workspaceId, group: { ...secretaryGroup,
+    members: [...secretaryGroup.members, { ...secretaryGroup.members[0], id: memberId, memoryMode: 'stateless' }],
+  } });
+  const { id: sessionId, recordId } = await f.rpc<{ id: string; recordId: string }>('members.start', seat);
+  const base = groupCaller(workspaceId, memberId);
+  const caller = { ...base, member: { ...base.member!, recordId } };
+  const submitted = deferred(), closed = deferred();
+  const original = Members.prototype.call;
+  const mark = t.mock.method(Members.prototype, 'markDeliveryError');
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.send') {
+      submitted.resolve();
+      await closed.promise;
+      throw unavailable('Claude session is closed.');
+    }
+    const result = await original.call(this, method, params);
+    if (method === 'harness.closeSession' && params.sessionId === sessionId) {
+      f.emit(sessionId, { type: 'session-closed', reason: 'Claude session is closed.' });
+      closed.resolve();
+    }
+    return result;
+  });
+  t.after(() => closed.resolve());
+  const { messageId } = await f.rpc<{ messageId: string }>('chat.send', { workspaceId, mentions: [memberId], text: 'Review the plan' });
+  await submitted.promise;
+  await f.tool(recordId, 'send_message', { text: 'Review delivered', handledMessageId: messageId }, caller);
+  await f.tool('lead', 'stop_member', { memberId }, groupCaller(workspaceId));
+  const page = () => f.rpc<{ events: GroupEvent[]; sending: string[] }>('chat.list', { workspaceId });
+  await until(async () => !(await page()).sending.includes(memberId));
+  const events = (await page()).events;
+  const receipt = events.filter(event => event.type === 'delivery' && event.messageId === messageId && event.to === memberId).at(-1);
+  assert.ok(receipt?.type === 'delivery');
+  assert.deepEqual([receipt.status, receipt.reason], ['delivered', 'MEMBER_CONFIRMED']);
+  assert.equal(mark.mock.callCount(), 0);
+});
+
 for (const replace of [false, true]) {
   test(`stateless reclaim rechecks the original session after delayed steer${replace ? ' during replacement' : ''}`,
     { timeout: 5000 }, async t => {

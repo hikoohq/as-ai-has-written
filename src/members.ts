@@ -202,7 +202,8 @@ export class Members {
     private readonly onDirectFailure?: (failure: DirectFailure & { workspaceId: string; memberId: string }) => void,
     private readonly takeoverDelivery?: TakeoverDelivery, private readonly logger: Pick<PluginLogger, 'warn'> = console,
     private readonly dataDir = join(store.home, 'data', pluginId),
-    private readonly options: { statelessIdleMs?: number } = {}) {
+    private readonly options: { statelessIdleMs?: number;
+      onSessionProblem?: (workspaceId: string, memberId: string, active: boolean) => void } = {}) {
     this.workspaceServices = new WorkspaceServices(host, logger);
     const remote = remoteTui(host);
     const target = (key: string) => this.takeoverTargets.get(key)!;
@@ -311,7 +312,7 @@ export class Members {
           await this.closeSession(sessionId);
           this.forgetSession(key);
           this.cancelAutoRecovery(key);
-          this.problems.delete(key);
+          this.setProblem(key);
           this.setMetrics(key, stripSessionSpeed(session.status.metrics ?? this.memberMetrics.get(key)));
           this.reconcileGroupActivity(workspaceId);
           this.store.changed(workspaceId);
@@ -424,7 +425,7 @@ export class Members {
   private markIntentionalClose(sessionId: string) {
     this.liveTurns?.clear(sessionId);
     this.sessionOwners.delete(sessionId);
-    this.rememberClosed(sessionId);
+    this.rememberClosed(sessionId, { intentional: true, normal: true });
     this.intentionalCloses.add(sessionId);
     if (this.intentionalCloses.size > 256) {
       const oldest = this.intentionalCloses.values().next().value;
@@ -448,7 +449,25 @@ export class Members {
     }
     this.liveTurns?.clear(sessionId);
     this.sessionOwners.delete(sessionId);
-    this.rememberClosed(sessionId);
+    this.rememberClosed(sessionId, { intentional: true, normal: true });
+  }
+
+  isIntentionalClose(sessionId: string) {
+    return this.intentionalCloses.has(sessionId) || this.closedSessions.get(sessionId)?.intentional === true;
+  }
+
+  private setProblem(key: string, problem?: SessionProblem) {
+    const previous = this.problems.get(key);
+    if (problem) this.problems.set(key, problem);
+    else this.problems.delete(key);
+    const actionable = (value?: SessionProblem) => value !== undefined &&
+      (value.state === 'error' || !isNormalExitReason(value.reason));
+    const active = actionable(problem);
+    if (active !== actionable(previous)) {
+      const [workspaceId, memberId] = key.split('/');
+      this.options.onSessionProblem?.(workspaceId, memberId, active);
+    }
+    return previous !== undefined;
   }
 
   private setGroupActivity(workspaceId: string, running: boolean) {
@@ -494,7 +513,7 @@ export class Members {
     if (previous?.sessionId === sessionId && previous.hard &&
       (!hard || (!previous.recoverableOnMcp && recoverableOnMcp))) return;
     this.deliveryErrors.set(key, { sessionId, reason, hard, recoverableOnMcp, attemptId });
-    this.problems.set(key, { state: 'error', reason });
+    this.setProblem(key, { state: 'error', reason });
     this.bumpVersion(key);
     this.reconcileGroupActivity(workspaceId);
     this.store.changed(workspaceId);
@@ -506,7 +525,7 @@ export class Members {
       || (failure.hard && !(onMcp && failure.recoverableOnMcp))
       || (attemptId && failure.attemptId !== attemptId)) return;
     this.deliveryErrors.delete(key);
-    this.problems.delete(key);
+    this.setProblem(key);
     this.bumpVersion(key);
     this.reconcileGroupActivity(workspaceId);
     this.store.changed(workspaceId);
@@ -527,7 +546,8 @@ export class Members {
     const intentional = closed && this.intentionalCloses.delete(sessionId);
     const key = this.sessionOwners.get(sessionId);
     if (closed) {
-      this.rememberClosed(sessionId, key ? undefined : { intentional, normal: isNormalExitReason(event.reason), reason: event.reason });
+      this.rememberClosed(sessionId, key && !intentional ? undefined
+        : { intentional, normal: isNormalExitReason(event.reason), reason: event.reason });
       this.sessionOwners.delete(sessionId);
     }
     if (!key) return;
@@ -553,7 +573,7 @@ export class Members {
     }
     const hard = this.deliveryErrors.get(key)?.hard;
     const recovered = (closed || (!hard && (event.type === 'turn-started' || event.type === 'turn-completed'))) && this.deliveryErrors.delete(key);
-    if (recovered) this.problems.delete(key);
+    if (recovered && !closed) this.setProblem(key);
     if (event.type === 'metrics' || event.type === 'async-reply' || event.type === 'turn-completed' || event.type === 'turn-failed' || closed) {
       const prev = this.memberMetrics.get(key) ?? current?.status.metrics;
       const patch = event.type === 'metrics' ? event.metrics
@@ -568,12 +588,12 @@ export class Members {
     }
     if (closed) {
       this.forgetSession(key);
-      if (!intentional) this.problems.set(key, { state: 'exited', reason: event.reason });
+      this.setProblem(key, intentional ? undefined : { state: 'exited', reason: event.reason });
       if (intentional || isNormalExitReason(event.reason)) this.cancelAutoRecovery(key);
       else this.scheduleAutoRecovery(workspaceId, memberId);
     } else if (current && event.type === 'turn-started') {
       current.status = { ...current.status, state: 'running', reason: undefined };
-      if (!hard) this.problems.delete(key);
+      if (!hard) this.setProblem(key);
     } else if (current && event.type === 'turn-failed') {
       current.status = { ...current.status, state: 'error', reason: event.error };
     } else if (current && (event.type === 'turn-completed' || event.type === 'turn-cancelled')) {
@@ -696,7 +716,7 @@ export class Members {
       if (!key.startsWith(prefix)) continue;
       const memberId = key.slice(prefix.length);
       if (preserve.has(memberId) || this.currentSessionId(workspaceId, memberId)) continue;
-      if (this.problems.delete(key)) changed = true;
+      if (this.setProblem(key)) changed = true;
       if (this.deliveryErrors.delete(key)) changed = true;
       this.cancelAutoRecovery(key);
     }
@@ -848,7 +868,7 @@ export class Members {
         // An early close can record a status reason before startup rejects.
         const recordedProblem = this.problems.get(key);
         const reason = recordedProblem !== previousProblem ? recordedProblem?.reason?.trim() : undefined;
-        this.problems.set(key, { state: 'exited', reason: reason || problemReason(error) });
+        this.setProblem(key, { state: 'exited', reason: reason || problemReason(error) });
         this.scheduleAutoRecovery(workspaceId, memberId);
         this.store.changed(workspaceId);
       }
@@ -918,7 +938,7 @@ export class Members {
       this.forgetSession(key);
       if (!this.intentionalCloses.has(known.id) && !this.closedSessions.has(known.id) &&
           this.problems.get(key)?.state !== 'exited') {
-        this.problems.set(key, { state: 'exited', reason: '会话意外退出' });
+        this.setProblem(key, { state: 'exited', reason: '会话意外退出' });
         this.scheduleAutoRecovery(workspaceId, memberId);
       }
     }
@@ -971,7 +991,7 @@ export class Members {
         this.forgetSession(key);
       } else {
         if (recovery) this.cancelAutoRecovery(key);
-        this.problems.delete(key);
+        this.setProblem(key);
         return existing;
       }
     }
@@ -1263,17 +1283,17 @@ export class Members {
       this.closedSessions.set(opened.id, undefined);
       const message = 'Member session closed before it could be registered.';
       if (closed && !closed.intentional && !closed.normal) {
-        this.problems.set(key, { state: 'exited', reason: closed.reason });
+        this.setProblem(key, { state: 'exited', reason: closed.reason });
         if (!recovery) this.scheduleAutoRecovery(workspaceId, memberId);
         this.bumpVersion(key);
         this.store.changed(workspaceId);
         throw unavailable(message);
       }
       this.cancelAutoRecovery(key);
-      if (!this.sessions.has(key)) this.problems.delete(key);
+      if (!this.sessions.has(key)) this.setProblem(key);
       throw failedPrecondition(message);
     }
-    this.problems.delete(key);
+    this.setProblem(key);
     this.trackSession(key, opened);
     this.reconcileGroupActivity(workspaceId);
     this.store.changed(workspaceId);
@@ -1297,7 +1317,7 @@ export class Members {
     const reason = problemReason(error);
     const code = problemCode(error);
     this.bumpVersion(key);
-    this.problems.set(key, {
+    this.setProblem(key, {
       state: 'error',
       ...(reason ? { reason } : {}),
       ...(code === 'LOGIN_REQUIRED' ? { warnings: [{ code }] } : {}),
@@ -1574,7 +1594,7 @@ export class Members {
           const record = sessionBinding ? undefined : await this.currentRecord(project.root, memberId);
           if (sessionBinding ? isDeepStrictEqual(sessionBinding, current) : record?.id === running.recordId && matchesBinding(record, current)) {
             this.bindingChanges.delete(key);
-            if (retry) this.problems.delete(key);
+            if (retry) this.setProblem(key);
             return;
           }
         }
@@ -1588,7 +1608,7 @@ export class Members {
         this.forgetSession(key);
         oldSessionClosed = Boolean(running || takeover);
         detached = true;
-        this.problems.delete(key);
+        this.setProblem(key);
         this.directFailures.delete(key);
         this.memberMetrics.delete(key);
         if (restart) {
@@ -1770,7 +1790,7 @@ export class Members {
       this.forgetSession(key);
       this.cancelAutoRecovery(key);
       this.bindingChanges.delete(key);
-      this.problems.delete(key);
+      this.setProblem(key);
       this.directFailures.delete(key);
       this.directTurns.delete(key);
       await this.cancelDirectQueue(workspaceId, memberId);
@@ -1874,7 +1894,7 @@ export class Members {
     const session = this.bindingChanges.has(key) ? undefined : await this.findSession(workspaceId, memberId, sessions, root, versionSnapshot);
     if (session && !this.bindingChanges.has(key) && !this.closedSessions.has(session.id)) {
       if (isOnline(session.status.state) && this.deliveryErrors.get(key)?.sessionId !== session.id) {
-        this.problems.delete(key);
+        this.setProblem(key);
       }
       const { metrics: _metrics, ...status } = this.deliveryStatus(key, session.id, session.status);
       return { session, warnings: session.warnings, status };

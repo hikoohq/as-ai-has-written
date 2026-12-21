@@ -64,7 +64,7 @@ export interface MarketIdentityReplacePanelProps {
 function tierBadgeText(tier: IdentityReplacementCandidate["tier"]): string {
   if (tier === 1) return t("written.market.idReplace.tier1Badge", "已有身份");
   if (tier === 2) return t("written.market.idReplace.tier2Badge", "本地 Harness 派生");
-  return t("written.market.idReplace.tier3Badge", "万径通派生");
+  return t("written.market.idReplace.tier3Badge", "网关派生");
 }
 
 function candidateTitle(candidate: IdentityReplacementCandidate): string {
@@ -108,7 +108,7 @@ function candidateMeta(
   }
   const base = t(
     "written.market.idReplace.tier3Meta",
-    "通过万径通「{gateway}」+ 本地「{harness}」一键派生 · 模型 {model}",
+    "通过网关「{gateway}」+ 本地「{harness}」一键派生 · 模型 {model}",
     {
       gateway: candidate.gatewayName || candidate.gatewayId,
       harness: candidate.harnessName || candidate.harnessId,
@@ -256,7 +256,7 @@ export function MarketIdentityReplacePanel({
           )
         : t(
             "written.market.idReplace.manageIntroNoCandidates",
-            "暂未扫描到可用的本机派生路线，你可以直接改选本机其他身份或保持原样稍后在「命途」补齐。",
+            "暂未扫描到可用的本机派生路线，你可以直接改选本机其他身份或保持原样稍后在「身份」补齐。",
           )
     : kind === "secretary-template"
       ? hasAnySameModelCandidate
@@ -787,13 +787,13 @@ export function MarketIdentityReplacePanel({
                   >
                     {entry.source === "local-harness"
                       ? t("written.market.idReplace.tier2Badge", "本地 Harness 派生")
-                      : t("written.market.idReplace.tier3Badge", "万径通派生")}
+                      : t("written.market.idReplace.tier3Badge", "网关派生")}
                   </span>
                 </div>
                 <span className="wmir-derive-row-meta">
                   {[
                     entry.gatewayName
-                      ? t("written.market.idReplace.summaryGateway", "万径通 {gateway}", {
+                      ? t("written.market.idReplace.summaryGateway", "网关 {gateway}", {
                           gateway: entry.gatewayName,
                         })
                       : "",
@@ -854,7 +854,10 @@ export function formatFallbackPolicyBadge(policy?: FallbackPolicyConfig): string
   if (!policy) return "";
   const mode = policy.mode === "auto" ? "auto" : DEFAULT_FALLBACK_MODE;
   const hours =
-    typeof policy.maxWaitHours === "number" && Number.isFinite(policy.maxWaitHours) && policy.maxWaitHours >= 0
+    typeof policy.maxWaitHours === "number" &&
+    Number.isFinite(policy.maxWaitHours) &&
+    policy.maxWaitHours >= 0 &&
+    policy.maxWaitHours <= 720
       ? policy.maxWaitHours
       : DEFAULT_FALLBACK_MAX_WAIT_HOURS;
   const modeLabel =
@@ -1424,7 +1427,7 @@ export function SeatQuickReplaceDialog({
         {loading && (
           <Notice
             tone="info"
-            text={t("written.market.idReplace.inspectLoading", "正在扫描本机可用身份、引擎与万径通路线…")}
+            text={t("written.market.idReplace.inspectLoading", "正在扫描本机可用身份、引擎与网关路线…")}
           />
         )}
         {!loading && loadError && (

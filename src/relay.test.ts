@@ -1143,7 +1143,7 @@ test('legacy ledgers retain worktrees until ownership and removal can be verifie
     assert.ok(isVortexError(error));
     assert.equal(error.code, 'FAILED_PRECONDITION');
     assert.deepEqual(error.details, { code: 'RELAY_WORKTREE_CLEANUP_FAILED', paths: residualPaths });
-    assert.ok(residualPaths.every(path => error.message.includes('\n' + path)) && error.message.includes('友AI之馆'));
+    assert.ok(residualPaths.every(path => error.message.includes('\n' + path)) && error.message.includes('工作区'));
     assert.doesNotMatch(error.message, /Fixture worktree still on disk/);
     return true;
   });

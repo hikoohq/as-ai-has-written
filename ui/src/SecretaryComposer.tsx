@@ -732,38 +732,55 @@ export function SecretaryComposer({
                 controlsId="secretary-composer"
                 onToggle={() => setComposerExpanded((prev) => !prev)}
               />
-              {busyPlan.busy &&
-                busyPlan.secondaryModes.map((mode) => (
-                  <Button
-                    key={mode}
-                    size="small"
-                    variant="quiet"
-                    className="written-busy-alt-btn"
-                    data-busy-send-action={mode}
-                    disabled={!canSend || sending}
-                    onClick={() => void handleSubmit(mode)}
-                  >
-                    <span>{busyActionLabel(mode)}</span>
-                  </Button>
-                ))}
-              <Button
-                size="small"
-                variant="primary"
-                id="btn-sec-send"
-                data-busy-send-primary={busyPlan.busy ? busyPlan.primaryMode : "send"}
-                disabled={!canSend || sending}
-                busy={sending}
-                onClick={() => void handleSubmit()}
-              >
-                <Icon name="send" />
-                <span>
-                  {isSlashDraft
-                    ? t("written.slash.execBtn", "执行")
-                    : busyPlan.busy
-                      ? busyActionLabel(busyPlan.primaryMode)
-                      : t("written.composer.btnSend", "发送")}
-                </span>
-              </Button>
+              {(() => {
+                const hasSendableContent = Boolean(
+                  draft.trim() ||
+                    hasAnyQuoteNote(quotes) ||
+                    attachments.readyAttachments.length > 0,
+                );
+                const sendDisabled =
+                  !canSend ||
+                  sending ||
+                  !hasSendableContent ||
+                  attachments.hasPending ||
+                  attachments.hasErrors;
+                return (
+                  <>
+                    {busyPlan.busy &&
+                      busyPlan.secondaryModes.map((mode) => (
+                        <Button
+                          key={mode}
+                          size="small"
+                          variant="quiet"
+                          className="written-busy-alt-btn"
+                          data-busy-send-action={mode}
+                          disabled={sendDisabled}
+                          onClick={() => void handleSubmit(mode)}
+                        >
+                          <span>{busyActionLabel(mode)}</span>
+                        </Button>
+                      ))}
+                    <Button
+                      size="small"
+                      variant="primary"
+                      id="btn-sec-send"
+                      data-busy-send-primary={busyPlan.busy ? busyPlan.primaryMode : "send"}
+                      disabled={sendDisabled}
+                      busy={sending}
+                      onClick={() => void handleSubmit()}
+                    >
+                      <Icon name="send" />
+                      <span>
+                        {isSlashDraft
+                          ? t("written.slash.execBtn", "执行")
+                          : busyPlan.busy
+                            ? busyActionLabel(busyPlan.primaryMode)
+                            : t("written.composer.btnSend", "发送")}
+                      </span>
+                    </Button>
+                  </>
+                );
+              })()}
             </div>
           </div>
         </div>

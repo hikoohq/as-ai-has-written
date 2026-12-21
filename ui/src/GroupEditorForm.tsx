@@ -26,13 +26,14 @@ import {
   readRecentWorkspaceIds,
   recordRecentWorkspace,
   toWorkspaceSelectOption,
+  useWrittenIdentityContext,
   WorkspaceSelect,
   type WorkspaceOption,
   type WorkspaceQuickCreateInput,
   type WorkspaceSelectHandle,
 } from "./v21-widgets.js";
 import { AdvancedConfigDisclosure } from "./AdvancedConfigDisclosure.js";
-import { AvatarPickerField } from "./AvatarPickerField.js";
+import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
 import { t } from "./i18n.js";
 function normalizePathForMatch(raw: string): string {
   const trimmed = raw.trim();
@@ -59,6 +60,7 @@ import {
   resolveMemberNamesForSave,
   type MemberDraft,
 } from "./GroupMemberFields.js";
+import { hasAuthQuotaError } from "./identity-options.js";
 import { GroupSourceBar, type PortableGroupSeed } from "./GroupSourceBar.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
 import {
@@ -308,6 +310,8 @@ export interface GroupEditorFormProps {
   adapterCapabilities?: AdapterCapabilitiesMap;
   defaultRules?: string;
   secretaries?: SecretarySummary[];
+  /** Imperative save hook for parent dirty-navigation dialogs (returns true when saved cleanly). */
+  saveRef?: React.MutableRefObject<(() => Promise<boolean>) | null>;
   onCancel?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   onPreviewChange?: (preview: GroupDraftPreview) => void;
@@ -350,6 +354,7 @@ export function GroupEditorForm({
   adapterCapabilities,
   defaultRules = "",
   secretaries = [],
+  saveRef,
   onCancel,
   onDirtyChange,
   onPreviewChange,
@@ -402,10 +407,14 @@ export function GroupEditorForm({
     return effectiveWorkspaces.filter((w) => !used.has(w.id) && !w.hasRelay);
   }, [effectiveWorkspaces, groups]);
 
+  const { quotaMap, quotaAccounts } = useWrittenIdentityContext();
   const defaultIdentityRef = useMemo(() => {
-    const found = identities.find((i) => i.issues.length === 0) ?? identities[0];
+    const found =
+      identities.find((i) => i.issues.length === 0 && !hasAuthQuotaError(i, quotaMap, quotaAccounts)) ??
+      identities.find((i) => i.issues.length === 0) ??
+      identities[0];
     return found ? encodeIdentityRef(found.ref) : "";
-  }, [identities]);
+  }, [identities, quotaMap, quotaAccounts]);
 
   const knownIdentityRefs = useMemo(
     () => new Set(identities.map((i) => encodeIdentityRef(i.ref))),
@@ -1304,7 +1313,7 @@ export function GroupEditorForm({
     const parsedFallback = parseGroupFallbackInput(slice.fallbackMaxWaitHours, slice.fallbackMode);
     if (!parsedFallback.ok) {
       return {
-        error: t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。"),
+        error: t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为 0～720 之间的数字（0 表示遇阻断耗尽立即降级）。"),
         fieldId: "grp-fallback-hours",
       };
     }
@@ -1344,8 +1353,8 @@ export function GroupEditorForm({
   };
 
   // Unified single-submit handler (edit mode: Basic + Members + Collab + OrgChart in one groups.update)
-  const handleSaveEdit = async (opts?: { forceOrgOverwrite?: boolean }) => {
-    if (!editing || !latestServerGroupRef.current || saving || savingRef.current || avatarBusy) return;
+  const handleSaveEdit = async (opts?: { forceOrgOverwrite?: boolean }): Promise<boolean> => {
+    if (!editing || !latestServerGroupRef.current || saving || savingRef.current || avatarBusy) return false;
     setBasicSubmitAttempted(true);
     setCollabSubmitAttempted(true);
     const latest = latestServerGroupRef.current;
@@ -1356,7 +1365,12 @@ export function GroupEditorForm({
         fieldId: "grp-name",
         tab: "basic",
       });
-      return;
+      return false;
+    }
+    const avatarErr = getAvatarUriValidationError(submitted.basic.avatar);
+    if (avatarErr) {
+      reportSaveError(avatarErr, { fieldId: "grp-avatar", tab: "basic" });
+      return false;
     }
     const parsedMembers = parseMembersSlice(submitted.members);
     if (!Array.isArray(parsedMembers)) {
@@ -1368,7 +1382,7 @@ export function GroupEditorForm({
           focusId: parsedMembers.focusId,
         });
       }
-      return;
+      return false;
     }
     const enabledList = parsedMembers.filter((m) => !m.disabled);
     const resolvedLead =
@@ -1381,7 +1395,7 @@ export function GroupEditorForm({
     const parsedCollab = parseCollabSlice(submitted.collab, validIds);
     if ("error" in parsedCollab) {
       reportSaveError(parsedCollab.error, { fieldId: parsedCollab.fieldId, tab: "collab" });
-      return;
+      return false;
     }
 
     const resolvedAvatar = submitted.basic.avatar.trim() || undefined;
@@ -1450,7 +1464,7 @@ export function GroupEditorForm({
     setSaveError("");
     try {
       const res = await onSubmitUpdate(editing.workspaceId, nextGroup, orgChartPayload);
-      if (reqId !== genRef.current) return;
+      if (reqId !== genRef.current) return false;
       latestServerGroupRef.current = nextGroup;
       const keyedMembers = savedMembers.map((item, idx) => ({
         ...item,
@@ -1479,8 +1493,9 @@ export function GroupEditorForm({
       const msg = t("written.groups.savedAll", "项目组配置已保存。");
       toast.push({ tone: "ok", text: msg, sound: "knock" });
       onStatus?.(msg);
+      return true;
     } catch (err) {
-      if (reqId !== genRef.current) return;
+      if (reqId !== genRef.current) return false;
       if (isOrgChartConflictError(err)) {
         orgChartCtrl.setConflict(true);
         setSubTab("org");
@@ -1490,10 +1505,14 @@ export function GroupEditorForm({
       } else {
         reportSaveError(formatVortexError(err));
       }
+      return false;
     } finally {
       if (reqId === genRef.current) setSaving(false);
     }
   };
+  if (saveRef) {
+    saveRef.current = mode === "edit" ? () => handleSaveEdit() : null;
+  }
 
   const handleResetEdit = () => {
     setSaveError("");
@@ -1508,7 +1527,7 @@ export function GroupEditorForm({
     if (saving || savingRef.current || avatarBusy) return;
     setBasicSubmitAttempted(true);
     setCollabSubmitAttempted(true);
-    const pendingInlineCreate = !workspaceChoice && Boolean(workspaceSelectRef.current?.isCreateOpen());
+    const pendingInlineCreate = Boolean(workspaceSelectRef.current?.isCreateOpen());
     if (!workspaceChoice && !pendingInlineCreate) {
       reportSaveError(
         t("written.groups.err.workspaceRequired", "请先选择目标工作区或点击「+ 新建工作区」就地创建。"),
@@ -1525,6 +1544,11 @@ export function GroupEditorForm({
     const trimmedName = pageDraft.draft.basic.groupName.trim();
     if (!trimmedName) {
       reportSaveError(t("written.groups.err.nameRequired", "请填写项目组名称。"), { fieldId: "grp-name" });
+      return;
+    }
+    const avatarErr = getAvatarUriValidationError(pageDraft.draft.basic.avatar);
+    if (avatarErr) {
+      reportSaveError(avatarErr, { fieldId: "grp-avatar" });
       return;
     }
     const parsedMembers = parseMembersSlice(pageDraft.draft.members);
@@ -1586,7 +1610,7 @@ export function GroupEditorForm({
     setSaveError("");
     try {
       let resolvedWorkspaceId = workspaceChoice;
-      if (!resolvedWorkspaceId && workspaceSelectRef.current?.isCreateOpen()) {
+      if (workspaceSelectRef.current?.isCreateOpen()) {
         const createdId = await workspaceSelectRef.current.commitPendingCreate();
         if (reqId !== genRef.current) return;
         if (!createdId) return;
@@ -1694,7 +1718,7 @@ export function GroupEditorForm({
             setBasicDraft((prev) => ({
               ...prev,
               secretaryId: val,
-              coSecretaryIds: normalizeCoSecretaries(prev.coSecretaryIds, val),
+              coSecretaryIds: val.trim() ? normalizeCoSecretaries(prev.coSecretaryIds, val) : [],
             }))
           }
         />
@@ -1724,7 +1748,14 @@ export function GroupEditorForm({
             )}
           >
             <div className="written-co-sec-wrap" data-co-secretaries-section="">
-              {availableCo.length === 0 && missingCo.length === 0 ? (
+              {!primaryId && missingCo.length === 0 && pageDraft.draft.basic.coSecretaryIds.length === 0 ? (
+                <p className="written-co-sec-empty">
+                  {t(
+                    "written.groups.coSec.requirePrimaryFirst",
+                    "请先在上方指定主秘书，再按需增配协管副秘书。",
+                  )}
+                </p>
+              ) : availableCo.length === 0 && missingCo.length === 0 ? (
                 <p
                   className="written-co-sec-empty"
                   role={catalogLoading ? "status" : undefined}
@@ -1977,7 +2008,7 @@ export function GroupEditorForm({
             {onOpenWorkspace && (
               <Button size="small" variant="quiet" onClick={() => onOpenWorkspace(editing.workspaceId)}>
                 <Icon name="folder" />
-                <span>{t("written.groups.field.openLibrary", "进入友AI之馆管理仓库与分支 ↗")}</span>
+                <span>{t("written.groups.field.openLibrary", "进入工作区管理仓库与分支 ↗")}</span>
               </Button>
             )}
           </div>
@@ -2008,6 +2039,7 @@ export function GroupEditorForm({
 
       <AvatarPickerField
         key={entityKey ?? "create"}
+        inputId="grp-avatar"
         label={t("written.groups.field.avatar", "项目组头像（选填）")}
         value={pageDraft.draft.basic.avatar}
         fallbackName={pageDraft.draft.basic.groupName.trim() || t("written.groups.new", "新建项目组")}
@@ -2600,7 +2632,9 @@ export function GroupEditorForm({
             statuses={statuses ?? EMPTY_STATUS_MAP}
             memberAvatars={memberAvatars}
             saving={saving}
-            onForceOverwriteSave={() => handleSaveEdit({ forceOrgOverwrite: true })}
+            onForceOverwriteSave={async () => {
+              await handleSaveEdit({ forceOrgOverwrite: true });
+            }}
           />
         </ConfigSubTabPanel>
       )}
@@ -2617,7 +2651,9 @@ export function GroupEditorForm({
       onSwitchTab={(tabId) => setSubTab(tabId as GroupSubTab)}
       errorText={saveError || undefined}
       changeToken={`${pageDraft.changeToken}:${orgChartCtrl.changeToken}`}
-      onSave={() => handleSaveEdit()}
+      onSave={async () => {
+        await handleSaveEdit();
+      }}
       onReset={handleResetEdit}
     />
   );

@@ -195,7 +195,12 @@ export function App() {
       ? { id: initialNav.workspaceId, tab: initialNav.tab, memberId: initialNav.memberId, seq: 1 }
       : null;
   });
-  const [focusSecretary, setFocusSecretary] = useState<{ id: string; seq: number } | null>(null);
+  const [focusSecretary, setFocusSecretary] = useState<{
+    id: string;
+    subTab?: "basic" | "bindings";
+    focus?: "identity";
+    seq: number;
+  } | null>(null);
   const [focusSecretaryTab, setFocusSecretaryTab] = useState<{ tab: string; seq: number } | null>(() => {
     const initialNav = parseNavFromHash(window.location.hash);
     return initialNav.section === "secretary" && initialNav.tab ? { tab: initialNav.tab, seq: 1 } : null;
@@ -223,9 +228,10 @@ export function App() {
   const [focusUsage, setFocusUsage] = useState<UsageFocusRequest | null>(() => {
     const initialNav = parseNavFromHash(window.location.hash);
     const range = parseUsageRangeFromAction(initialNav.action);
-    if (initialNav.section === "usage" && (initialNav.workspaceId || range)) {
+    if (initialNav.section === "usage" && (initialNav.workspaceId || initialNav.secretaryId || range)) {
       return {
         ...(initialNav.workspaceId ? { workspaceId: initialNav.workspaceId } : {}),
+        ...(initialNav.secretaryId ? { secretaryId: initialNav.secretaryId } : {}),
         ...(range ? { range } : {}),
         seq: 1,
       };
@@ -647,8 +653,19 @@ export function App() {
         }
       }
     } else if (nextSection === "secretary") {
-      if (payload.secretaryId) setFocusSecretary({ id: payload.secretaryId, seq: ++navSeqRef.current });
-      if (payload.tab) setFocusSecretaryTab({ tab: payload.tab, seq: ++navSeqRef.current });
+      if (payload.secretaryId) {
+        const subTab = payload.tab === "basic" || payload.tab === "bindings" ? payload.tab : undefined;
+        const focus = payload.action === "focus-identity" ? "identity" : undefined;
+        setFocusSecretary({
+          id: payload.secretaryId,
+          ...(subTab ? { subTab } : {}),
+          ...(focus ? { focus } : {}),
+          seq: ++navSeqRef.current,
+        });
+      }
+      if (payload.tab && payload.tab !== "basic" && payload.tab !== "bindings") {
+        setFocusSecretaryTab({ tab: payload.tab, seq: ++navSeqRef.current });
+      }
     } else if (nextSection === "groups") {
       if (payload.workspaceId) {
         const memberId = payload.memberId ?? (payload.tab === "members" ? payload.itemId : undefined);
@@ -1456,7 +1473,7 @@ export function App() {
       const returnPageId = `written-${activeSectionRef.current}` as ShellBookmarkPageId;
       pendingScanRef.current = { returnPageId, onTrusted };
       if (!bridge) {
-        setStatus(t("written.scan.standaloneHint", "请在主窗口或「命途」中扫描并信任本机 AI 引擎后返回刷新。"), true);
+        setStatus(t("written.scan.standaloneHint", "请在主窗口或「身份」中扫描并信任本机 AI 引擎后返回刷新。"), true);
         return;
       }
       void bridge
@@ -1466,7 +1483,7 @@ export function App() {
           returnPageId,
         })
         .catch(() => {
-          setStatus(t("written.scan.standaloneHint", "请在主窗口或「命途」中扫描并信任本机 AI 引擎后返回刷新。"), true);
+          setStatus(t("written.scan.standaloneHint", "请在主窗口或「身份」中扫描并信任本机 AI 引擎后返回刷新。"), true);
         });
     },
     [bridge, setStatus],
@@ -1655,6 +1672,8 @@ export function App() {
                       standardIdentities={standardIdentities}
                       initialSecretaryId={focusSecretary?.id ?? null}
                       initialSecretarySeq={focusSecretary?.seq ?? 0}
+                      initialSecretarySubTab={focusSecretary?.subTab ?? null}
+                      initialSecretaryFocus={focusSecretary?.focus ?? null}
                       initialTab={focusSecretaryTab?.tab ?? null}
                       initialTabSeq={focusSecretaryTab?.seq ?? 0}
                       onboardingCreateRequest={onboardingCreateSecretary}

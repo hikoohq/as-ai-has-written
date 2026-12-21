@@ -330,25 +330,48 @@ export function SecretaryPatrolIntervalField({
   onChange: (minutes: number) => void;
   disabled?: boolean;
 }) {
+  useUiLocale();
   const normalized = Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
-  const options: PaperSelectOption[] = PATROL_INTERVAL_OPTIONS.some((opt) => opt.value === String(normalized))
-    ? [...PATROL_INTERVAL_OPTIONS]
-    : [...PATROL_INTERVAL_OPTIONS, { value: String(normalized), label: `每 ${normalized} 分钟` }];
+  const baseOptions: PaperSelectOption[] = [
+    { value: "0", label: t("written.sec.patrol.off", "关闭（默认）") },
+    { value: "5", label: t("written.sec.patrol.everyMin", "每 {m} 分钟", { m: 5 }) },
+    { value: "10", label: t("written.sec.patrol.everyMin", "每 {m} 分钟", { m: 10 }) },
+    { value: "15", label: t("written.sec.patrol.everyMin", "每 {m} 分钟", { m: 15 }) },
+    { value: "30", label: t("written.sec.patrol.everyMin", "每 {m} 分钟", { m: 30 }) },
+    { value: "60", label: t("written.sec.patrol.everyMin", "每 {m} 分钟", { m: 60 }) },
+  ];
+  const options: PaperSelectOption[] = baseOptions.some((opt) => opt.value === String(normalized))
+    ? baseOptions
+    : [...baseOptions, { value: String(normalized), label: t("written.sec.patrol.everyMin", "每 {m} 分钟", { m: normalized }) }];
   const modeHint =
     approvalMode === "auto-all"
-      ? "当前为「全部自动通过」，巡检发现停用滞留或异常时可直接拉起成员、发催单并推进下一步，重大拍板仍上报。"
+      ? t(
+          "written.sec.patrol.hintAutoAll",
+          "当前为「全部自动通过」，巡检发现停用滞留或异常时可直接拉起成员、发催单并推进下一步，重大拍板仍上报。",
+        )
       : approvalMode === "auto-routine"
-        ? "当前为「常规群务自动通过」，巡检可自动发催单群消息与更新进展；拉起成员与扩编仍走审批卡片。"
-        : "当前为「每步需审批」，巡检发现卡点或新进展后仅起草建议与审批卡片，等待您确认。";
+        ? t(
+            "written.sec.patrol.hintAutoRoutine",
+            "当前为「常规群务自动通过」，巡检可自动发催单群消息与更新进展；拉起成员与扩编仍走审批卡片。",
+          )
+        : t(
+            "written.sec.patrol.hintManual",
+            "当前为「每步需审批」，巡检发现卡点或新进展后仅起草建议与审批卡片，等待您确认。",
+          );
+  const label = t("written.sec.patrol.label", "自主巡检间隔");
 
   return (
     <Field
-      label="自主巡检间隔"
-      hint={`到点先做零 Token 本地扫描名下活跃项目组（无变化、无滞留、无异常不触发会话）；${modeHint}`}
+      label={label}
+      hint={t(
+        "written.sec.patrol.hint",
+        "到点先做零 Token 本地扫描名下活跃项目组（无变化、无滞留、无异常不触发会话）；{modeHint}",
+        { modeHint },
+      )}
     >
       <PaperSelect
         size="small"
-        label="自主巡检间隔"
+        label={label}
         hideLabel
         allowEmpty={false}
         disabled={disabled}

@@ -3,6 +3,7 @@ import {
   Button,
   Field,
   formatVortexError,
+  isInvalidAvatarUri,
   prepareAvatarUpload,
   useUiBridge,
   useUiLocale,
@@ -11,6 +12,7 @@ import { t } from "./i18n.js";
 import { AvatarBadge } from "./v21-widgets.js";
 
 export interface AvatarPickerFieldProps {
+  inputId?: string;
   label: string;
   hint?: string;
   value: string;
@@ -26,14 +28,23 @@ export interface AvatarPickerFieldProps {
   onBusyChange?: (busy: boolean) => void;
 }
 
+export function getAvatarUriValidationError(value: string): string | undefined {
+  if (!isInvalidAvatarUri(value)) return undefined;
+  return t(
+    "written.avatar.invalidUri",
+    "头像地址须为 https:// 网络图片链接或通过本地选图导入的内置头像。",
+  );
+}
+
 export function AvatarPickerField({
+  inputId,
   label,
   hint,
   value,
   inheritedSrc,
-  inheritedLabel = "沿用身份头像",
-  overriddenLabel = "已本席位覆写",
-  resetLabel = "恢复默认",
+  inheritedLabel,
+  overriddenLabel,
+  resetLabel,
   fallbackName,
   tone = "ink",
   placeholder,
@@ -91,8 +102,11 @@ export function AvatarPickerField({
   };
 
   const hasOwn = Boolean(value.trim());
+  const uriError = getAvatarUriValidationError(value);
+  const uriInvalid = Boolean(uriError);
+  const effectiveError = localError || uriError || undefined;
   const inheritsIdentity = inheritedSrc !== undefined;
-  const previewSrc = hasOwn ? value.trim() : (inheritedSrc?.trim() || undefined);
+  const previewSrc = hasOwn && !uriInvalid ? value.trim() : (inheritedSrc?.trim() || undefined);
   const resolvedHint =
     hint ??
     t(
@@ -102,25 +116,30 @@ export function AvatarPickerField({
   const resolvedPlaceholder =
     placeholder ??
     (inheritsIdentity
-      ? t("written.avatar.placeholderInherit", "留空沿用所选身份头像，或输入 https:// / 点本地选图覆写")
+      ? t("written.avatar.placeholderInherit", "留空沿用所选身份头像，或输入 https:// / 点右侧本地选图")
       : t("written.avatar.placeholderOwn", "https://... 或点击右侧上传本地图片"));
+  const resolvedInheritedLabel = inheritedLabel ?? t("written.avatar.inheritedLabel", "沿用身份头像");
+  const resolvedOverriddenLabel = overriddenLabel ?? t("written.avatar.overriddenLabel", "已本席位覆写");
+  const resolvedResetLabel = resetLabel ?? t("written.avatar.resetLabel", "恢复默认");
 
   return (
-    <Field label={label} hint={localError || resolvedHint}>
+    <Field label={label} htmlFor={inputId} hint={resolvedHint} error={effectiveError} reserveMessageSlot={Boolean(effectiveError)}>
       <div className="written-avatar-picker">
         <AvatarBadge src={previewSrc} name={fallbackName} size="l" tone={tone} />
         <div className="written-avatar-picker-controls">
-          <input
-            className="sp-input sp-input--mono"
-            value={value}
-            disabled={uploading}
-            placeholder={resolvedPlaceholder}
-            onChange={(e) => {
-              setLocalError("");
-              onChange(e.target.value);
-            }}
-          />
-          <div className="written-inline-actions">
+          <div className="written-avatar-picker-row">
+            <input
+              id={inputId}
+              className="sp-input sp-input--mono"
+              value={value}
+              disabled={uploading}
+              aria-invalid={effectiveError ? "true" : undefined}
+              placeholder={resolvedPlaceholder}
+              onChange={(e) => {
+                setLocalError("");
+                onChange(e.target.value);
+              }}
+            />
             <input
               ref={fileRef}
               type="file"
@@ -130,33 +149,38 @@ export function AvatarPickerField({
             />
             <Button
               size="small"
-              variant="quiet"
+              variant="default"
+              className="written-avatar-picker-upload-btn"
               busy={uploading}
               onClick={() => fileRef.current?.click()}
             >
               {t("written.avatar.pickLocal", "本地选图")}
             </Button>
-            {hasOwn ? (
-              <>
-                {inheritsIdentity && (
-                  <span className="written-inherit-pill is-overridden">{overriddenLabel}</span>
-                )}
-                <Button
-                  size="small"
-                  variant="quiet"
-                  disabled={uploading}
-                  onClick={() => {
-                    setLocalError("");
-                    onChange("");
-                  }}
-                >
-                  {inheritsIdentity ? resetLabel : t("written.action.clear", "清除")}
-                </Button>
-              </>
-            ) : inheritsIdentity ? (
-              <span className="written-inherit-pill">{inheritedLabel}</span>
-            ) : null}
           </div>
+          {(hasOwn || inheritsIdentity) && (
+            <div className="written-inline-actions written-avatar-picker-meta">
+              {hasOwn ? (
+                <>
+                  {inheritsIdentity && !uriInvalid && (
+                    <span className="written-inherit-pill is-overridden">{resolvedOverriddenLabel}</span>
+                  )}
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    disabled={uploading}
+                    onClick={() => {
+                      setLocalError("");
+                      onChange("");
+                    }}
+                  >
+                    {inheritsIdentity ? resolvedResetLabel : t("written.action.clear", "清除")}
+                  </Button>
+                </>
+              ) : inheritsIdentity ? (
+                <span className="written-inherit-pill">{resolvedInheritedLabel}</span>
+              ) : null}
+            </div>
+          )}
         </div>
       </div>
     </Field>

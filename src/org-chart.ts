@@ -3,7 +3,7 @@ import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   failedPrecondition, invalidArgument, isVortexError,
-  type CoreIdentityRef, type HarnessTurnResult, type IdentitiesListResult, type PluginHostBridge,
+  type CoreIdentityRef, type HarnessAdapterInfo, type HarnessTurnResult, type IdentitiesListResult, type PluginHostBridge,
 } from '@hikoo-core/ai-law-contracts';
 import { isPathWithin, KeyedSerialQueue, parseWithSchema, hikooIdSchema, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { workspacePaths } from '@hikoo-core/ai-scroll-spec';
@@ -37,6 +37,10 @@ const MAX_RELATIONS = 80;
 const READ_LIMIT = 128 * 1024;
 const GENERATE_TIMEOUT_MS = 60_000;
 const AUTO_UPDATED_AT = new Date(0).toISOString();
+const noHeadlessIdentity = () => failedPrecondition(
+  '当前没有支持后台会话的可用 AI 引擎身份。请先在「身份」中配置支持无头会话的 CLI 引擎后再试。',
+  { userFacing: true },
+);
 
 const clip = (value: string, limit: number) => Array.from(value).slice(0, limit).join('');
 const displayLine = (value: string, limit: number) => clip(value.replace(/[\x00\r\n]+/g, ' ').trim(), limit);
@@ -573,11 +577,16 @@ export class OrgChartService {
     const leadRef = lead && memberRef(lead);
     const { identities } = await this.host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list', { includeDefault: true });
     const healthy = identities.filter(item => item.issues.length === 0);
+    if (!healthy.length) throw noHeadlessIdentity();
+    const adapters = await this.host.callCapability<HarnessAdapterInfo[]>('harness.runtime', 'harness.listAdapters', {});
+    const headlessTargets = new Set(adapters.filter(({ capabilities }) =>
+      capabilities.launch && capabilities.toolFreeSessions === true && capabilities.dispatchOnly !== true).map(({ targetId }) => targetId));
+    const usable = healthy.filter(item => item.targetId && headlessTargets.has(item.targetId));
     for (const ref of [secretary, leadRef]) {
-      if (ref && healthy.some(item => item.ref.identity === ref.identity && item.ref.harness === ref.harness)) return ref;
+      if (ref && usable.some(item => item.ref.identity === ref.identity && item.ref.harness === ref.harness)) return ref;
     }
-    if (healthy[0]) return healthy[0].ref;
-    throw failedPrecondition('没有可用于生成组织架构图的健康身份。');
+    if (usable[0]) return usable[0].ref;
+    throw noHeadlessIdentity();
   }
 
   private async requestDraft(workspaceId: string, selection: GenerateInput) {
@@ -600,6 +609,9 @@ export class OrgChartService {
       if (timedOut) throw timeout;
       const { id } = await this.host.callCapability<{ id: string }>('harness.runtime', 'sessions.open', {
         ...ref, cwd: project.root, omitTools: true,
+      }).catch(error => {
+        if (isVortexError(error) && error.code === 'NOT_SUPPORTED') throw noHeadlessIdentity();
+        throw error;
       });
       if (timedOut) {
         void close(id).catch(() => undefined);

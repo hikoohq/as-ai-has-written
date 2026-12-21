@@ -45,7 +45,7 @@ export function SecretaryUsageBody({ scopedData }: { scopedData: SecretaryUsageR
       {(scopedData.dataMode === "local-only" || !scopedData.gatewayAvailable) && (
         <Notice
           tone="info"
-          title={t("written.usage.degradedTitle", "万径通 未在线")}
+          title={t("written.usage.degradedTitle", "网关未在线")}
           text={coverageNoteCopy("gateway_offline_degraded")}
         />
       )}
@@ -232,13 +232,14 @@ export function SecretaryUsageDrawer({
       .invoke("shell.navigate", {
         pageId: "written-usage",
         section: "usage",
+        secretaryId,
         action: `range:${targetRange}`,
       })
       .then(() => onClose())
       .catch((err) => {
         onStatus?.(formatWrittenError(err), true);
       });
-  }, [bridge, range, onClose, onStatus]);
+  }, [bridge, secretaryId, range, onClose, onStatus]);
 
   const scopedData = data && data.secretaryId === secretaryId && data.range === range ? data : null;
 
@@ -266,11 +267,11 @@ export function SecretaryUsageDrawer({
               variant="primary"
               data-action="open-global-usage"
               disabled={!bridge}
-              title={t("written.sec.usage.openGlobalTitle", "前往主应用「全站用量总账」查看全站趋势、热力图与脱敏明细")}
+              title={t("written.sec.usage.openGlobalTitle", "前往「用量」查看该秘书趋势、热力图与脱敏明细")}
               onClick={handleOpenGlobalUsage}
             >
               <Icon name="external" />
-              <span>{t("written.usage.openGlobal", "在全局用量中查看")}</span>
+              <span>{t("written.usage.openGlobal", "前往「用量」查看")}</span>
             </Button>
             <Button size="small" onClick={onClose}>
               {t("written.usage.close", "关闭")}

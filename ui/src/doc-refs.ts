@@ -58,6 +58,35 @@ function matchLiteralToken(
   }
 }
 
+interface CachedKnownNameEntry {
+  name: string;
+  docsPath: string;
+  dotDocsPath: string;
+  backtickDocsPath: string;
+  backtickDotDocsPath: string;
+  backtickName: string;
+}
+
+const knownNamesCache = new WeakMap<ReadonlySet<string>, readonly CachedKnownNameEntry[]>();
+
+function getCachedKnownNameEntries(knownNames: ReadonlySet<string>): readonly CachedKnownNameEntry[] {
+  const hit = knownNamesCache.get(knownNames);
+  if (hit) return hit;
+  const entries = [...knownNames]
+    .filter(isSafeDocName)
+    .sort((a, b) => b.length - a.length)
+    .map((name) => ({
+      name,
+      docsPath: `docs/${name}`,
+      dotDocsPath: `./docs/${name}`,
+      backtickDocsPath: `\`docs/${name}\``,
+      backtickDotDocsPath: `\`./docs/${name}\``,
+      backtickName: `\`${name}\``,
+    }));
+  knownNamesCache.set(knownNames, entries);
+  return entries;
+}
+
 export function findDocRefMatches(
   text: string,
   knownNames: ReadonlySet<string>,
@@ -93,18 +122,18 @@ export function findDocRefMatches(
   }
 
   if (knownNames.size > 0) {
-    const sorted = [...knownNames].filter(isSafeDocName).sort((a, b) => b.length - a.length);
-    for (const name of sorted) {
+    const entries = getCachedKnownNameEntries(knownNames);
+    for (const entry of entries) {
       if (includeBacktick) {
-        matchLiteralToken(text, `\`docs/${name}\``, name, candidates, false);
-        matchLiteralToken(text, `\`./docs/${name}\``, name, candidates, false);
+        matchLiteralToken(text, entry.backtickDocsPath, entry.name, candidates, false);
+        matchLiteralToken(text, entry.backtickDotDocsPath, entry.name, candidates, false);
       }
-      matchLiteralToken(text, `docs/${name}`, name, candidates, true);
-      matchLiteralToken(text, `./docs/${name}`, name, candidates, true);
+      matchLiteralToken(text, entry.docsPath, entry.name, candidates, true);
+      matchLiteralToken(text, entry.dotDocsPath, entry.name, candidates, true);
       if (includeBacktick) {
-        matchLiteralToken(text, `\`${name}\``, name, candidates, false);
+        matchLiteralToken(text, entry.backtickName, entry.name, candidates, false);
       }
-      matchLiteralToken(text, name, name, candidates, true);
+      matchLiteralToken(text, entry.name, entry.name, candidates, true);
     }
   }
 

@@ -360,6 +360,33 @@
   border-color: color-mix(in srgb, var(--sp-tone-error) 52%, var(--sp-line-strong));
 }
 
+.written-telemetry-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.written-telemetry-model-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.written-telemetry-effort {
+  flex: none;
+  color: var(--sp-ink-3);
+}
+
+.written-telemetry-chip--header .written-telemetry-model {
+  max-width: 240px;
+}
+
 .written-telemetry-ctx {
   display: inline-flex;
   align-items: center;

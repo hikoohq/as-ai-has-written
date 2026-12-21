@@ -7,7 +7,7 @@ import { readCatalog, readResource, resolveIdentity, validateAvatarUri, type Gro
 import { nonEmptyStringSchema, readJsonFile, readJsonValidated, hikooIdSchema, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { chatImagesSchema } from './attachments.js';
 import { busySendModeSchema, executionPermissionModeSchema, fallbackConfigSchema, fallbackIdentitiesSchema, initialTaskSchema, marketProvenanceSchema, secretaryMemorySchema, sessionRotationConfigSchema,
-  setupGroupSchema, setupWorkspaceSchema, startModeSchema, teamPlanMemberSchema,
+  setupGroupSchema, setupWorkspaceSchema, startModeSchema, storedFallbackConfigSchema, teamPlanMemberSchema,
   type GroupFallbackConfig, type GroupSessionRotationConfig, type TeamPlanMemberSpec } from './contract.js';
 import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun, type MemberFallbackStatus } from './fallback.js';
 import { jsonlFields, jsonlRows, withJsonlFile } from './jsonl.js';
@@ -396,6 +396,7 @@ const storedSettings = {
   patrolIntervalMinutes: patrolIntervalSchema,
   sessionRotation: sessionRotationConfigSchema.optional(),
   ...secretaryFallbackSettings,
+  fallback: storedFallbackConfigSchema.optional(),
   fallbackOrigin: fallbackOriginSchema.optional(),
   fallbackRun: fallbackRunSchema.optional(),
   approvalMode: secretaryApprovalModeSchema.optional(),

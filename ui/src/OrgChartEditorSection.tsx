@@ -439,6 +439,10 @@ export function OrgChartEditorSection({
               variant="quiet"
               busy={generating}
               disabled={!loaded || busyAny || !activeMembers.length}
+              title={t(
+                "written.org.aiGenerateTip",
+                "使用支持无头会话的可用 AI 身份分析当前成员职责并生成架构草稿",
+              )}
               onClick={() => void generateDraft()}
             >
               <span>{t("written.org.aiGenerate", "AI 生成")}</span>

@@ -29,9 +29,16 @@ export interface QuotaAlertDisplayData {
   affectedNames?: string[];
 }
 
+export function isQuotaAuthError(
+  quota?: Pick<UnifiedQuotaSnapshot, "errorKind"> | null,
+): quota is UnifiedQuotaSnapshot & { errorKind: "auth" } {
+  return quota?.errorKind === "auth";
+}
+
 export function isQuotaAlertState(
-  quota?: Pick<UnifiedQuotaSnapshot, "state"> | null,
+  quota?: Pick<UnifiedQuotaSnapshot, "state" | "errorKind"> | null,
 ): quota is UnifiedQuotaSnapshot & { state: "low" | "exhausted" } {
+  if (quota?.errorKind === "auth") return false;
   return quota?.state === "low" || quota?.state === "exhausted";
 }
 
@@ -298,7 +305,7 @@ export function formatQuotaTelemetrySnippet(
 }
 
 export interface MemberQuotaPillData {
-  level: "ok" | "low" | "exhausted";
+  level: "ok" | "low" | "exhausted" | "auth";
   shortLabel: string;
   compactLabel: string;
   tooltip: string;
@@ -307,6 +314,7 @@ export interface MemberQuotaPillData {
 /**
  * Formats a persistent remaining-quota pill for the workspace member list:
  * - Normal (`ok`): shows concise remaining percentage (e.g. `剩 82%`), window absolute remaining, or balance (`剩 $12.50`).
+ * - `auth`: surfaces credential/login error honestly instead of swallowing to empty or mislabeling exhausted (#19).
  * - `low` / `exhausted`: reuses alert emphasis & color semantics.
  * - Engines without quota data (`unsupported` or `unknown` without numeric readings): returns `null` (zero footprint).
  */
@@ -316,6 +324,16 @@ export function formatMemberQuotaPill(
   nowMs = Date.now(),
 ): MemberQuotaPillData | null {
   if (!quota || quota.state === "unsupported") return null;
+  if (isQuotaAuthError(quota)) {
+    const scopeLine = `${quotaScopeLabel(quota.scope)} · ${quota.scopeId}`;
+    const detail = quota.message?.trim() || t("written.quota.authTipDetail", "凭据已失效或未登录，请前往重新登录。");
+    return {
+      level: "auth",
+      shortLabel: t("written.quota.authActionShort", "凭据异常 · 去登录"),
+      compactLabel: t("written.quota.authCompactShort", "凭据异常"),
+      tooltip: `${scopeLine} · ${detail}`,
+    };
+  }
   if (isQuotaAlertState(quota)) {
     const summary = formatQuotaAlertSummary(quota, fullSnapshot, nowMs);
     return {

@@ -256,7 +256,7 @@ export function HistorianConfigTab({
       });
       onConfigUpdated(next);
       pageDraft.replace({ scope: "global", data: buildGlobalDraft(next.global) });
-      onStatus(t("written.historian.savedGlobal", "已保存全局默认忆庭策略。"));
+      onStatus(t("written.historian.savedGlobal", "已保存全局默认知识策略。"));
     } catch (err) {
       const msg = formatVortexError(err);
       setSaveError(msg);
@@ -324,7 +324,7 @@ export function HistorianConfigTab({
       onConfigUpdated(next);
       const updatedWs = next.workspaces.find((w) => w.workspaceId === selectedWorkspace.workspaceId);
       if (updatedWs) pageDraft.replace({ scope: "workspace", data: buildWorkspaceDraft(updatedWs) });
-      onStatus(t("written.historian.savedWorkspace", "已保存工作区忆庭策略。"));
+      onStatus(t("written.historian.savedWorkspace", "已保存工作区知识策略。"));
     } catch (err) {
       const msg = formatVortexError(err);
       setSaveError(msg);
@@ -364,7 +364,7 @@ export function HistorianConfigTab({
       {missingBanner && (
         <div className="written-historian-missing-banner" role="status">
           <span className="written-historian-missing-banner-text">
-            {t("written.historian.missingIdBanner", "尚未配置忆庭底层身份。请先在下方选择一个自定义身份或本机原生引擎，保存后即可启动知识提炼。")}
+            {t("written.historian.missingIdBanner", "尚未配置知识库底层身份。请先在下方选择一个自定义身份或本机原生引擎，保存后即可启动知识提炼。")}
           </span>
         </div>
       )}
@@ -378,11 +378,11 @@ export function HistorianConfigTab({
         <span>{enableLabel}</span>
       </label>
 
-      <Field fieldId={`${fieldPrefix}-identity`} label={t("written.historian.identityLabel", "忆庭底层身份")}>
+      <Field fieldId={`${fieldPrefix}-identity`} label={t("written.historian.identityLabel", "知识库底层身份")}>
         <div className="written-historian-identity-row">
           <div className="written-historian-identity-picker">
             <IdentitySelect
-              label={t("written.historian.identityLabel", "忆庭底层身份")}
+              label={t("written.historian.identityLabel", "知识库底层身份")}
               options={identityOptions}
               value={draft.identityKey}
               onChange={(val) => update({ identityKey: val })}
@@ -412,7 +412,7 @@ export function HistorianConfigTab({
             className="sp-input"
             maxLength={80}
             value={draft.overrideName}
-            placeholder={t("written.historian.overrideNamePh", "例如：忆庭司书")}
+            placeholder={t("written.historian.overrideNamePh", "例如：知识整理助手")}
             onChange={(e) => update({ overrideName: e.target.value })}
           />
         </Field>
@@ -433,7 +433,7 @@ export function HistorianConfigTab({
           checked={draft.promptOnClose}
           onChange={(e) => update({ promptOnClose: e.target.checked })}
         />
-        <span>{t("written.historian.promptOnClose", "项目组暂停或结项时弹出忆庭归档提醒")}</span>
+        <span>{t("written.historian.promptOnClose", "项目组暂停或结项时弹出知识归档提醒")}</span>
       </label>
 
       <div className="written-historian-field-grid">
@@ -492,7 +492,7 @@ export function HistorianConfigTab({
   );
 
   const listPane = (
-    <div className="written-historian-list" role="listbox" aria-label={t("written.historian.configListAria", "忆庭策略范围列表")}>
+    <div className="written-historian-list" role="listbox" aria-label={t("written.historian.configListAria", "知识策略范围列表")}>
       {config && (
         <button
           type="button"
@@ -561,8 +561,8 @@ export function HistorianConfigTab({
     if (draft.enabled && !draft.identityKey) {
       issues.push({
         fieldId: `${fieldPrefix}-identity`,
-        label: t("written.historian.identityLabel", "忆庭底层身份"),
-        message: t("written.historian.errIdentityRequired", "启用忆庭前请先选择底层身份或本机原生引擎。"),
+        label: t("written.historian.identityLabel", "知识库底层身份"),
+        message: t("written.historian.errIdentityRequired", "启用知识库前请先选择底层身份或本机原生引擎。"),
       });
     }
     const rawMin = draft.autoIntervalMinutes.trim();
@@ -589,12 +589,12 @@ export function HistorianConfigTab({
         <EmptyState
           center
           loading
-          loadingText={t("written.historian.configLoading", "正在读取忆庭配置…")}
+          loadingText={t("written.historian.configLoading", "正在读取知识库配置…")}
         />
       ) : (
         <EmptyState
           center
-          title={t("written.historian.globalTitle", "全局默认忆庭策略")}
+          title={t("written.historian.globalTitle", "全局默认知识策略")}
           text={t("written.historian.globalSub", "存储于 ~/.hikoo/historian.json，所有选择「继承全局」的工作区与回响默认沿用此策略。")}
         />
       )}
@@ -603,7 +603,7 @@ export function HistorianConfigTab({
     <>
       <DetailBar
         className="written-detail-bar"
-        title={`★ ${t("written.historian.globalTitle", "全局默认忆庭策略")}`}
+        title={`★ ${t("written.historian.globalTitle", "全局默认知识策略")}`}
         subtitle="~/.hikoo/historian.json"
         onBack={tier === "mobile" ? () => setMobileView("list") : undefined}
         backLabel={t("written.historian.configListTitle", "策略范围")}
@@ -620,14 +620,14 @@ export function HistorianConfigTab({
           <Notice tone="warn" text={`${config.globalDiagnostic.file}: ${config.globalDiagnostic.message}`} />
         )}
         <ConfigSectionCard
-          title={t("written.historian.secPolicy.title", "忆庭身份与自动化策略")}
-          subtitle={t("written.historian.secPolicy.sub", "配置忆庭底层身份、启用状态、结项提醒、定时周期、L2 仓库知识目录与默认提炼提示词。")}
+          title={t("written.historian.secPolicy.title", "知识身份与自动化策略")}
+          subtitle={t("written.historian.secPolicy.sub", "配置知识库底层身份、启用状态、结项提醒、定时周期、L2 仓库知识目录与默认提炼提示词。")}
           dirty={isDirty}
         >
           {renderPolicyFieldGroups(
             globalDraft,
             updateGlobalDraft,
-            t("written.historian.enableGlobal", "启用全局默认忆庭"),
+            t("written.historian.enableGlobal", "启用全局默认知识归档"),
             !globalDraft.identityKey,
           )}
         </ConfigSectionCard>
@@ -639,7 +639,7 @@ export function HistorianConfigTab({
         errorText={saveError || undefined}
         dirtySections={
           isDirty
-            ? [{ id: "global-policy", label: t("written.historian.secPolicy.title", "忆庭身份与自动化策略") }]
+            ? [{ id: "global-policy", label: t("written.historian.secPolicy.title", "知识身份与自动化策略") }]
             : undefined
         }
         saveLabel={t("written.historian.saveGlobal", "保存全局策略")}
@@ -668,7 +668,7 @@ export function HistorianConfigTab({
 
         <ConfigSectionCard
           title={t("written.historian.secMode.title", "工作区生效模式与策略")}
-          subtitle={t("written.historian.secMode.sub", "选择继承全局默认、按本工作区覆写参数，或在此工作区显式关闭忆庭。")}
+          subtitle={t("written.historian.secMode.sub", "选择继承全局默认、按本工作区覆写参数，或在此工作区显式关闭知识归档。")}
           dirty={isDirty}
         >
           <PaperSegmented
@@ -685,13 +685,13 @@ export function HistorianConfigTab({
             }
           />
           {wsDraft.mode === "disabled" && (
-            <Notice tone="info" text={t("written.historian.disabledNotice", "本工作区已显式关闭忆庭：结项提醒与周期沉淀均不会触发，随时可切回「继承全局」或「工作区覆写」。")} />
+            <Notice tone="info" text={t("written.historian.disabledNotice", "本工作区已显式关闭知识归档：结项提醒与周期沉淀均不会触发，随时可切回「继承全局」或「工作区覆写」。")} />
           )}
           {wsDraft.mode === "override" &&
             renderPolicyFieldGroups(
               wsDraft,
               updateWsDraft,
-              t("written.historian.enableWorkspace", "在本工作区启用忆庭"),
+              t("written.historian.enableWorkspace", "在本工作区启用知识归档"),
               !wsDraft.identityKey,
             )}
         </ConfigSectionCard>
@@ -709,7 +709,7 @@ export function HistorianConfigTab({
             {(config.globalMissingIdentity || !(config.global.identityId || config.global.harnessId)) && (
               <div className="written-historian-missing-banner" role="status">
                 <span className="written-historian-missing-banner-text">
-                  {t("written.historian.missingIdInherit", "全局默认尚未配置忆庭身份，当前工作区继承该设置将无法发起提炼。")}
+                  {t("written.historian.missingIdInherit", "全局默认尚未配置知识身份，当前工作区继承该设置将无法发起提炼。")}
                 </span>
                 <Button size="small" variant="primary" onClick={() => requestSelection(GLOBAL_KEY)}>
                   {t("written.historian.goGlobalConfig", "前往全局默认配置 →")}
@@ -726,7 +726,7 @@ export function HistorianConfigTab({
                 </span>
               </div>
               <div className="written-historian-kv">
-                <span className="written-historian-kv-label">{t("written.historian.identityLabel", "忆庭底层身份")}</span>
+                <span className="written-historian-kv-label">{t("written.historian.identityLabel", "知识库底层身份")}</span>
                 <span className="written-historian-kv-value">
                   {config.globalIdentityName || t("written.historian.badgeMissingId", "未配身份")}
                 </span>
@@ -789,7 +789,7 @@ export function HistorianConfigTab({
 
       <ConfirmDialog
         open={Boolean(pendingSelectKey)}
-        title={t("written.historian.unsavedTitle", "放弃未保存的忆庭策略改动？")}
+        title={t("written.historian.unsavedTitle", "放弃未保存的知识策略改动？")}
         text={t("written.historian.unsavedText", "当前策略表单存在未保存改动，切换目标将丢失这些编辑。")}
         confirmLabel={t("written.historian.discardSwitch", "放弃并切换")}
         cancelLabel={t("written.historian.stayHere", "留在当前")}

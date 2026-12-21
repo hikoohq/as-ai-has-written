@@ -23,19 +23,19 @@ const DOMAIN_FALLBACKS: Record<SecretaryPermissionDomain, { title: string; sub: 
     tip: "覆盖：既有 13 项群务工具、项目组增删改、组织架构、消息与任务进展、成员启停/重开、项目组模板、接力会话与应用重启。",
   },
   knowledgeAndArchive: {
-    title: "忆庭归档与会话回响",
+    title: "知识归档与历史会话",
     sub: "知识提炼、回响检索与索引",
-    tip: "覆盖：忆庭配置/知识库/提炼任务、AI的回响（echoes-of-ai）会话检索、索引同步、元数据与会话续接。",
+    tip: "覆盖：知识库配置/知识文档/提炼任务、历史会话检索、索引同步、元数据与会话续接。",
   },
   workspaceAndRepos: {
     title: "工作区与代码仓",
     sub: "工作区、Git 分支与工作树",
-    tip: "覆盖：友AI之馆（library-of-ai）工作区创建/克隆/导出/清理/注销、Git 分支与 worktree 管理。",
+    tip: "覆盖：工作区创建/克隆/导出/清理/注销、Git 分支与 worktree 管理。",
   },
   aiInfraAndTooling: {
     title: "身份、引擎、网关与工具",
     sub: "身份、AI 引擎、网关与 MCP",
-    tip: "覆盖：命途身份、AI 引擎注册、万径通网关/路由/用量、AI之手技能与 MCP 管理（永久禁止读出 Vault 明文凭据）。",
+    tip: "覆盖：身份管理、AI 引擎注册、网关/路由/用量、工具技能与 MCP 管理（永久禁止读出明文凭据）。",
   },
   channelsAndPlugins: {
     title: "外部渠道与插件生态",
@@ -227,7 +227,7 @@ export function SecretaryPermissionsField({
             : echoesOnlyDomain
               ? t(
                   "written.sec.domain.knowledgeAndArchive.echoesOnlyTip",
-                  "覆盖：AI的回响（echoes-of-ai）会话检索、索引同步、元数据与会话续接。",
+                  "覆盖：历史会话检索、索引同步、元数据与会话续接。",
                 )
               : t(`written.sec.domain.${domain}.tip`, fb.tip);
 
@@ -268,7 +268,7 @@ export function SecretaryPermissionsField({
             {isHistorianFeatureEnabled()
               ? t(
                   "written.sec.chief.scopedNote",
-                  "普通秘书仅管理自身设定、名下项目组与本组忆庭/回响；工作区、AI 基建与外部渠道/插件等 3 个全局域及全局设置仅对唯一「秘书长」开放。",
+                  "普通秘书仅管理自身设定、名下项目组与本组知识归档/历史会话；工作区、AI 基建与外部渠道/插件等 3 个全局域及全局设置仅对唯一「秘书长」开放。",
                 )
               : t(
                   "written.sec.chief.scopedNoteEchoesOnly",

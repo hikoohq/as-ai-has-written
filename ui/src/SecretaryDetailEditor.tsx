@@ -38,8 +38,10 @@ import {
   formatMarketIdentityHintSummary,
   formatRecommendedGovernanceSummary,
   inspectSecretarySetup,
+  isSecretaryIdentityReady,
 } from "./pending-setup.js";
-import { AvatarPickerField } from "./AvatarPickerField.js";
+import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
+import { DirtyNavigationDialog } from "./DirtyNavigationDialog.js";
 import { BuiltinMcpCard } from "./BuiltinMcpCard.js";
 import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
@@ -326,6 +328,9 @@ export interface SecretaryDetailEditorProps {
   channelGroups: ChannelPluginGroup[];
   refreshSignal: number;
   justCreated?: boolean;
+  initialSubTab?: "basic" | "bindings" | null;
+  focusTarget?: "identity" | null;
+  focusTargetSeq?: number;
   userTagSuggestions?: readonly string[];
   onBack?: () => void;
   onRefreshAll: () => Promise<void>;
@@ -442,6 +447,9 @@ export function SecretaryDetailEditor({
   channelGroups,
   refreshSignal,
   justCreated = false,
+  initialSubTab = null,
+  focusTarget = null,
+  focusTargetSeq = 0,
   userTagSuggestions = [],
   onBack,
   onRefreshAll,
@@ -471,6 +479,11 @@ export function SecretaryDetailEditor({
   const [confirmSetChief, setConfirmSetChief] = useState(false);
   const [chiefBusy, setChiefBusy] = useState(false);
   const [quickReplaceOpen, setQuickReplaceOpen] = useState(false);
+  const [dirtyChatOpen, setDirtyChatOpen] = useState(false);
+  const [dirtyChatSaving, setDirtyChatSaving] = useState(false);
+  const pendingAfterSaveRef = useRef<(() => void) | null>(null);
+  const [identityFocusHint, setIdentityFocusHint] = useState(false);
+  const handledFocusTargetSeqRef = useRef(0);
 
   const { loading, loadError, loadDetail, invalidateReads } = useSecretaryDetailLoader({
     bridge,
@@ -481,6 +494,7 @@ export function SecretaryDetailEditor({
       setSaveError("");
       setSubmitAttempted(false);
       setConfirmReassignSave(false);
+      pendingAfterSaveRef.current = null;
       setQuickReplaceOpen(false);
     },
     onLoaded: (next) => {
@@ -494,6 +508,24 @@ export function SecretaryDetailEditor({
   useUiEvent("hikoo.as-ai-has-written.quota.changed", () => {
     void loadDetail();
   });
+
+  const hasDetail = Boolean(state);
+  useEffect(() => {
+    if (loading || !hasDetail) return;
+    if (!focusTargetSeq || focusTargetSeq <= handledFocusTargetSeqRef.current) return;
+    if (!initialSubTab && !focusTarget) return;
+    handledFocusTargetSeqRef.current = focusTargetSeq;
+    if (initialSubTab) setSubTab(initialSubTab);
+    if (focusTarget === "identity") {
+      setSubTab("basic");
+      setIdentityFocusHint(true);
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          if (identityFieldRef.current) focusFormField(identityFieldRef.current);
+        });
+      });
+    }
+  }, [focusTarget, focusTargetSeq, initialSubTab, loading, hasDetail]);
 
   useEffect(() => {
     const targetId = pendingIssueFocusRef.current;
@@ -713,11 +745,11 @@ export function SecretaryDetailEditor({
           : saveSetup.reason === "missing-harness"
             ? t(
                 "written.sec.err.identityHarnessMissing",
-                "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「命途」重新绑定引擎或改选已就绪身份后再启用秘书。",
+                "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「身份」重新绑定引擎或改选已就绪身份后再启用秘书。",
               )
             : t(
                 "written.sec.err.identityPendingSetup",
-                "当前所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」配齐引擎或改选已就绪身份后再启用秘书。",
+                "当前所选身份尚未在「身份」配置 AI 引擎（待配置），请先前往「身份」配齐引擎或改选已就绪身份后再启用秘书。",
               );
       issues.push({
         fieldId: `sec-detail-${secretaryId}-identity`,
@@ -895,6 +927,11 @@ export function SecretaryDetailEditor({
 
     if (submitted.avatar !== base.avatar) {
       const trimmedAvatar = submitted.avatar.trim();
+      const avatarErr = getAvatarUriValidationError(trimmedAvatar);
+      if (avatarErr) {
+        reportSaveError(avatarErr, { tab: "basic", focusTarget: "sec-edit-avatar" });
+        return null;
+      }
       payload.avatar = trimmedAvatar || null;
       savedDraft.avatar = trimmedAvatar;
     }
@@ -928,11 +965,11 @@ export function SecretaryDetailEditor({
           : saveSetup.reason === "missing-harness"
             ? t(
                 "written.sec.err.identityHarnessMissing",
-                "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「命途」重新绑定引擎或改选已就绪身份后再启用秘书。",
+                "当前所选身份绑定的 AI 引擎已失效或未登记，请先前往「身份」重新绑定引擎或改选已就绪身份后再启用秘书。",
               )
             : t(
                 "written.sec.err.identityPendingSetup",
-                "当前所选身份尚未在「命途」配置 AI 引擎（待配置），请先前往「命途」配齐引擎或改选已就绪身份后再启用秘书。",
+                "当前所选身份尚未在「身份」配置 AI 引擎（待配置），请先前往「身份」配齐引擎或改选已就绪身份后再启用秘书。",
               );
       reportSaveError(msg, { tab: "basic", focusTarget: identityFieldRef.current });
       return null;
@@ -980,7 +1017,7 @@ export function SecretaryDetailEditor({
         reportSaveError(
           t(
             "written.fallback.err.maxWaitHours",
-            "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
+            "最大等待恢复时长需为 0～720 之间的数字（0 表示遇阻断耗尽立即降级）。",
           ),
           { tab: "basic", focusTarget: `sec-detail-${secretaryId}-fallback-hours` },
         );
@@ -1092,11 +1129,11 @@ export function SecretaryDetailEditor({
     return { payload, savedDraft, widenedWithPending };
   };
 
-  const performSaveAll = async (preValidated?: ReturnType<typeof buildValidatedSaveRequest>) => {
-    if (!bridge || savingAll || avatarBusy) return;
+  const performSaveAll = async (preValidated?: ReturnType<typeof buildValidatedSaveRequest>): Promise<boolean> => {
+    if (!bridge || savingAll || avatarBusy) return false;
     setSubmitAttempted(true);
     const validated = preValidated ?? buildValidatedSaveRequest();
-    if (!validated) return;
+    if (!validated) return false;
     const submittedSnapshot = pageDraft.draft;
     const submittedKey = draftEntityKey;
 
@@ -1112,6 +1149,7 @@ export function SecretaryDetailEditor({
       pageDraft.setDraft((cur) => (equalSecretaryDraft(cur, submittedSnapshot) ? validated.savedDraft : cur));
       pageDraft.commit(validated.savedDraft, submittedKey);
       setSubmitAttempted(false);
+      setIdentityFocusHint(false);
       const savedMsg = validated.widenedWithPending
         ? t(
             "written.sec.cardPerms.savedWidened",
@@ -1120,31 +1158,34 @@ export function SecretaryDetailEditor({
         : t("written.sec.savedAll", "秘书配置已保存。");
       toast.push({ tone: "ok", text: savedMsg, sound: "knock" });
       onStatus(savedMsg);
+      return true;
     } catch (err) {
       const msg = formatVortexError(err);
       setSaveError(msg);
       onStatus(msg, true);
+      return false;
     } finally {
       setSavingAll(false);
     }
   };
 
-  const handleSaveAll = async () => {
-    if (!bridge || savingAll || avatarBusy) return;
+  const handleSaveAll = async (): Promise<"saved" | "confirm-reassign" | "failed"> => {
+    if (!bridge || savingAll || avatarBusy) return "failed";
     setSubmitAttempted(true);
     const validated = buildValidatedSaveRequest();
-    if (!validated) return;
+    if (!validated) return "failed";
     if (groupsDirty && reassigningGroups.length > 0) {
       setConfirmReassignSave(true);
-      return;
+      return "confirm-reassign";
     }
-    await performSaveAll(validated);
+    return (await performSaveAll(validated)) ? "saved" : "failed";
   };
 
   const handleResetAll = () => {
     setSaveError("");
     setSubmitAttempted(false);
     setConfirmReassignSave(false);
+    pendingAfterSaveRef.current = null;
     pageDraft.reset();
   };
 
@@ -1325,7 +1366,7 @@ export function SecretaryDetailEditor({
     navigateToLocalIdentity(bridge, identityId, "written-secretary", () => {
       toast.push({
         tone: "info",
-        text: t("written.pendingSetup.openPathFallback", "请前往左侧「命途」为该身份配置 AI 引擎。"),
+        text: t("written.pendingSetup.openPathFallback", "请前往左侧「身份」为该身份配置 AI 引擎。"),
       });
     });
   };
@@ -1401,9 +1442,29 @@ export function SecretaryDetailEditor({
         }
         actions={
           <>
-            <Button size="small" variant="primary" onClick={() => onNavigateSection({ section: "chat", secretaryId })}>
-              <Icon name="send" /><span>{t("written.sec.openChat", "去私聊")}</span>
-            </Button>
+            {(() => {
+              const identityReady = isSecretaryIdentityReady(config, identities, adapterCapabilities);
+              return (
+                <Button
+                  size="small"
+                  variant={identityReady ? "primary" : "quiet"}
+                  title={
+                    identityReady
+                      ? undefined
+                      : t("written.sec.openChatNeedIdentity", "请先绑定可用身份后再开始私聊")
+                  }
+                  onClick={() => {
+                    if (anyDirty) {
+                      setDirtyChatOpen(true);
+                      return;
+                    }
+                    onNavigateSection({ section: "chat", secretaryId });
+                  }}
+                >
+                  <Icon name="send" /><span>{t("written.sec.openChat", "去私聊")}</span>
+                </Button>
+              );
+            })()}
             {config.enabled && (running || sessionError) && (
               <Button
                 size="small"
@@ -1473,7 +1534,7 @@ export function SecretaryDetailEditor({
                   {savedSetup.hasUsableFallback
                     ? t(
                         "written.sec.pendingBannerFallbackReady",
-                        "主身份「{name}」当前待配置，但替补链已有可用身份「{fallback}」；启用或启动秘书时将自动由替补顶班运行。你也可一键快捷匹配替换，或前往「命途」配齐主身份。",
+                        "主身份「{name}」当前待配置，但替补链已有可用身份「{fallback}」；启用或启动秘书时将自动由替补顶班运行。你也可一键快捷匹配替换，或前往「身份」配齐主身份。",
                         {
                           name: savedSetup.matchedIdentity?.name || savedSetup.identityId || savedSetup.harnessId || "",
                           fallback: savedFallbackName,
@@ -1482,13 +1543,13 @@ export function SecretaryDetailEditor({
                     : savedSetup.reason === "pending-identity"
                       ? t(
                           "written.sec.pendingBannerIdentity",
-                          "当前绑定的身份「{name}」尚未配置 AI 引擎（待配置）。请先前往「命途」为该身份绑定引擎，或在下方改选已就绪身份后再启用秘书。",
+                          "当前绑定的身份「{name}」尚未配置 AI 引擎（待配置）。请先前往「身份」为该身份绑定引擎，或在下方改选已就绪身份后再启用秘书。",
                           { name: savedSetup.matchedIdentity?.name || savedSetup.identityId || "" },
                         )
                       : savedSetup.reason === "missing-harness" && savedSetup.identityId
                         ? t(
                             "written.sec.pendingBannerMissingHarness",
-                            "当前绑定的身份「{name}」所指向的 AI 引擎已失效或未登记。请先前往「命途」重新绑定引擎，或在下方改选已就绪身份后再启用秘书。",
+                            "当前绑定的身份「{name}」所指向的 AI 引擎已失效或未登记。请先前往「身份」重新绑定引擎，或在下方改选已就绪身份后再启用秘书。",
                             { name: savedSetup.matchedIdentity?.name || savedSetup.identityId },
                           )
                         : t(
@@ -1516,7 +1577,7 @@ export function SecretaryDetailEditor({
                     variant="quiet"
                     onClick={() => openIdentityInPath(savedSetup.identityId!)}
                   >
-                    {t("written.pendingSetup.openInPathShort", "前往命途配置身份")}
+                    {t("written.pendingSetup.openInPathShort", "前往「身份」配置")}
                   </Button>
                 )}
                 {subTab !== "basic" && (
@@ -1583,6 +1644,16 @@ export function SecretaryDetailEditor({
                         );
                         return (
                           <>
+                            {identityFocusHint && !isSecretaryIdentityReady(config, identities, adapterCapabilities) && (
+                              <div className="written-rec-hint is-pending" data-secretary-focus-identity-hint="">
+                                <span>
+                                  {t(
+                                    "written.sec.focusIdentityGuide",
+                                    "请在此为秘书绑定可用的 AI 引擎身份，保存并启用后即可开始私聊。",
+                                  )}
+                                </span>
+                              </div>
+                            )}
                             <IdentitySelect
                               options={richIdentityOptions}
                               value={d.identity}
@@ -1631,7 +1702,7 @@ export function SecretaryDetailEditor({
                                       )
                                     : t(
                                         "written.sec.draftIdentityPending",
-                                        "当前所选身份尚未在「命途」配置 AI 引擎，配齐前暂不可启用秘书。",
+                                        "当前所选身份尚未在「身份」配置 AI 引擎，配齐前暂不可启用秘书。",
                                       )}
                                 </span>
                                 {bridge && (
@@ -1640,7 +1711,7 @@ export function SecretaryDetailEditor({
                                     className="written-inherit-reset"
                                     onClick={() => openIdentityInPath(draftSetup.identityId!)}
                                   >
-                                    {t("written.pendingSetup.openInPath", "前往命途配置该身份")}
+                                    {t("written.pendingSetup.openInPath", "前往「身份」配置该身份")}
                                   </button>
                                 )}
                               </div>
@@ -1754,6 +1825,7 @@ export function SecretaryDetailEditor({
 
                   <AvatarPickerField
                     key={secretaryId}
+                    inputId="sec-edit-avatar"
                     label={t("written.sec.field.avatar", "秘书头像")}
                     hint={t("written.memberModal.fieldAvatarHint", "未覆写时直接沿用所选身份头像；支持本地上传（超 512KB 自动压缩，上限 20MB）或 https:// 链接。")}
                     value={d.avatar}
@@ -1818,11 +1890,11 @@ export function SecretaryDetailEditor({
                       {draftSetup.reason === "missing-harness"
                         ? t(
                             "written.sec.enableBlockedMissingHarness",
-                            "绑定身份指向的 AI 引擎已失效，请前往「命途」重新绑定引擎或改选已就绪身份后再启用。",
+                            "绑定身份指向的 AI 引擎已失效，请前往「身份」重新绑定引擎或改选已就绪身份后再启用。",
                           )
                         : t(
                             "written.sec.enableBlockedHint",
-                            "请先前往「命途」为绑定身份配置 AI 引擎，或改选已就绪身份后再启用。",
+                            "请先前往「身份」为绑定身份配置 AI 引擎，或改选已就绪身份后再启用。",
                           )}
                     </div>
                   )}
@@ -2099,8 +2171,44 @@ export function SecretaryDetailEditor({
         }}
         errorText={saveError || undefined}
         changeToken={pageDraft.changeToken}
-        onSave={handleSaveAll}
+        onSave={async () => {
+          await handleSaveAll();
+        }}
         onReset={handleResetAll}
+      />
+
+      <DirtyNavigationDialog
+        open={dirtyChatOpen}
+        title={t("written.sec.dirtyOpenChat.title", "尚未保存秘书配置")}
+        text={t(
+          "written.sec.dirtyOpenChat.text",
+          "当前秘书有尚未保存的配置修改。是否先保存再前往私聊？",
+        )}
+        saveAndGoLabel={t("written.sec.dirtyOpenChat.saveAndGo", "保存并去私聊")}
+        saving={dirtyChatSaving}
+        onCancel={() => setDirtyChatOpen(false)}
+        onLeaveWithoutSaving={() => {
+          setDirtyChatOpen(false);
+          onNavigateSection({ section: "chat", secretaryId });
+        }}
+        onSaveAndGo={async () => {
+          if (dirtyChatSaving) return;
+          setDirtyChatSaving(true);
+          const goChat = () => onNavigateSection({ section: "chat", secretaryId });
+          pendingAfterSaveRef.current = goChat;
+          try {
+            const outcome = await handleSaveAll();
+            setDirtyChatOpen(false);
+            if (outcome === "saved") {
+              pendingAfterSaveRef.current = null;
+              goChat();
+            } else if (outcome !== "confirm-reassign") {
+              pendingAfterSaveRef.current = null;
+            }
+          } finally {
+            setDirtyChatSaving(false);
+          }
+        }}
       />
 
       <ConfirmDialog
@@ -2119,9 +2227,18 @@ export function SecretaryDetailEditor({
         confirmLabel={t("written.sec.cardGroups.confirmReassign", "确认改派并保存")}
         cancelLabel={t("written.action.cancel", "取消")}
         busy={savingAll}
-        onConfirm={() => void performSaveAll()}
+        onConfirm={() => {
+          void performSaveAll().then((ok) => {
+            const next = pendingAfterSaveRef.current;
+            pendingAfterSaveRef.current = null;
+            if (ok) next?.();
+          });
+        }}
         onCancel={() => {
-          if (!savingAll) setConfirmReassignSave(false);
+          if (!savingAll) {
+            setConfirmReassignSave(false);
+            pendingAfterSaveRef.current = null;
+          }
         }}
       />
 

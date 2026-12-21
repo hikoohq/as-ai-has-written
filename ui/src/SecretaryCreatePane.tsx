@@ -20,7 +20,7 @@ import {
   type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AdvancedConfigDisclosure } from "./AdvancedConfigDisclosure.js";
-import { AvatarPickerField } from "./AvatarPickerField.js";
+import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { t } from "./i18n.js";
@@ -179,6 +179,8 @@ export function SecretaryCreatePane({
         : pickPreferredInteractiveIdentity(identities, adapterCapabilities, {
             preferredTag: "秘书",
             allowWithIssues: true,
+            quotaMap,
+            quotaAccounts,
           });
     return makeSecretaryCreateDraft(id, Boolean(id));
   });
@@ -312,6 +314,8 @@ export function SecretaryCreatePane({
     const { changed, nextKey } = reconcileUntouchedInteractiveIdentity(identityKey, identities, adapterCapabilities, {
       preferredTag: "秘书",
       allowWithIssues: true,
+      quotaMap,
+      quotaAccounts,
     });
     if (!changed) return;
     syncUntouchedIdentity(nextKey);
@@ -423,9 +427,10 @@ export function SecretaryCreatePane({
   const maxWaitError = !parsedFallbackLive.ok
     ? t(
         "written.fallback.err.maxWaitHours",
-        "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。",
+        "最大等待恢复时长需为 0～720 之间的数字（0 表示遇阻断耗尽立即降级）。",
       )
     : undefined;
+  const avatarError = getAvatarUriValidationError(avatar);
 
   const draftIdentitySetup = useMemo(
     () =>
@@ -561,6 +566,14 @@ export function SecretaryCreatePane({
         tabId: "advanced",
       });
     }
+    if (avatarError) {
+      issues.push({
+        fieldId: "sec-create-avatar",
+        label: t("written.sec.field.avatar", "秘书头像"),
+        message: avatarError,
+        tabId: "advanced",
+      });
+    }
     return issues;
   }, [
     pendingOnboardingResolve,
@@ -570,6 +583,7 @@ export function SecretaryCreatePane({
     customId,
     existingSecretaryIds,
     maxWaitError,
+    avatarError,
     identityKey,
     fallbackIdentities,
     knownNamedIdentityIds,
@@ -894,6 +908,7 @@ export function SecretaryCreatePane({
                   />
 
                   <AvatarPickerField
+                    inputId="sec-create-avatar"
                     label={t("written.sec.field.avatar", "秘书头像")}
                     hint={t("written.memberModal.fieldAvatarHint", "未覆写时直接沿用所选身份头像；支持本地上传（超 512KB 自动压缩，上限 20MB）或 https:// 链接。")}
                     value={avatar}

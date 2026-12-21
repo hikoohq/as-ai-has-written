@@ -3,7 +3,7 @@ import { quotaScopeKey, type QuotaGetResult } from "@hikoo-core/ai-law-contracts
 import { i18n, stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import {
   ActionMenu, Button, ConfirmDialog, DetailBar, EmptyState, Notice, Select, StatusBadge,
-  isFreshValidQuotaSnapshot, supportsTuiResume, useAutoQuotaRefresh, useUiBridge, useUiEvent, useUiPreferences, formatVortexError,
+  isFreshValidQuotaSnapshot, supportsTuiResume, useAutoQuotaRefresh, usePaperToast, useUiBridge, useUiEvent, useUiPreferences, formatVortexError,
   type ActionMenuItem, type AutoQuotaRefreshTarget, type FileLinkTarget, type SessionLiveTurn,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { EmbeddedTerminalView } from "@hikoo-core/ai-weaver-ui/terminal";
@@ -16,6 +16,7 @@ import {
 } from "./composer-drafts.js";
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
+import { isSecretaryIdentityReady } from "./pending-setup.js";
 import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
 import { fallbackOriginDisplayLabel, primarySeatAvatarHint } from "./member-fallback.js";
 import { secretaryActionTitle } from "./secretary-action-titles.js";
@@ -120,7 +121,10 @@ export interface SecretaryViewProps {
   onBack?: () => void;
   onRefreshList: () => Promise<void>;
   onOpenWorkspace: (workspaceId: string) => void;
-  onOpenSecretaryConfig: (secretaryId: string) => void;
+  onOpenSecretaryConfig: (
+    secretaryId: string,
+    options?: { subTab?: "basic" | "bindings"; focus?: "identity" },
+  ) => void;
   onStatus: (text: string, error?: boolean) => void;
   onAtBottomChange?: (sessionKey: string, atBottom: boolean) => void;
   onSessionDeleted?: (sessionKey: string) => void;
@@ -132,6 +136,7 @@ export function SecretaryView({
   onBack, onRefreshList, onOpenWorkspace, onOpenSecretaryConfig, onStatus, onAtBottomChange, onSessionDeleted,
 }: SecretaryViewProps) {
   const bridge = useUiBridge();
+  const toast = usePaperToast();
 
   const initialSnapshotRef = useRef<SecretaryViewSnapshot | null | undefined>(undefined);
   if (initialSnapshotRef.current === undefined) {
@@ -1241,7 +1246,11 @@ export function SecretaryView({
 
   const runHeaderAction = async (action: string) => {
     if (!bridge || busyAction) return;
-    if (action === "enable" && !(state?.config.identity || state?.config.harness)) { onOpenSecretaryConfig(secretaryId); return; }
+    const identityReady = isSecretaryIdentityReady(state?.config, identities, adapterCapabilities);
+    if (action === "enable" && !identityReady) {
+      onOpenSecretaryConfig(secretaryId, { subTab: "basic", focus: "identity" });
+      return;
+    }
     setBusyAction(action);
     try {
       if (action === "refresh") {
@@ -1342,6 +1351,7 @@ export function SecretaryView({
             hasPriorCache,
           });
           onStatus(feedback.text, feedback.error);
+          toast.push({ tone: feedback.error ? "warn" : "ok", text: feedback.text });
         }
       }
     } catch (err) {
@@ -1756,11 +1766,15 @@ export function SecretaryView({
             <>
               <span className="written-tui-pill">
                 <span className="written-tui-dot" aria-hidden="true" />
-                TUI 接管中
+                {t("written.members.tuiBadge", "TUI 接管中")}
               </span>
-              {(session.metrics || state.quota) && (
-                <MemberTelemetryChip metrics={session.metrics} quota={state.quota} fullSnapshot={secretaryFullQuotaSnapshot} variant="header" />
-              )}
+              <MemberTelemetryChip
+                metrics={session.metrics}
+                quota={state.quota}
+                fullSnapshot={secretaryFullQuotaSnapshot}
+                activeIdentity={matchedIdentity}
+                variant="header"
+              />
             </>
           ) : (
             <>
@@ -1784,15 +1798,14 @@ export function SecretaryView({
                 </span>
               )}
               <QuotaAlertPill quota={state.quota} fullSnapshot={secretaryFullQuotaSnapshot} />
-              {(session.metrics || state.quota) && (
-                <MemberTelemetryChip
-                  metrics={session.metrics}
-                  quota={state.quota}
-                  fullSnapshot={secretaryFullQuotaSnapshot}
-                  variant="header"
-                  hideInlineAlertQuota
-                />
-              )}
+              <MemberTelemetryChip
+                metrics={session.metrics}
+                quota={state.quota}
+                fullSnapshot={secretaryFullQuotaSnapshot}
+                activeIdentity={matchedIdentity}
+                variant="header"
+                hideInlineAlertQuota
+              />
               <Select
                 size="small"
                 align="end"
@@ -1821,7 +1834,7 @@ export function SecretaryView({
           fallbackStatus={fallbackStatus}
           onApplyFallback={handleApplyFallback}
           onRestoreFallback={handleRestoreFallback}
-          onEditIdentity={() => onOpenSecretaryConfig(secretaryId)}
+          onEditIdentity={() => onOpenSecretaryConfig(secretaryId, { subTab: "basic", focus: "identity" })}
         />
       )}
 
@@ -1831,30 +1844,52 @@ export function SecretaryView({
             <Notice
               tone="info"
               text={
-                config.identity || config.harness
-                  ? "该秘书当前已停用；历史记录与项目组绑定已保留，可随时重新启用。"
-                  : "该秘书尚未绑定身份，请前往「秘书」书签选定默认或自定义身份并启用。"
+                isSecretaryIdentityReady(config, identities, adapterCapabilities)
+                  ? t(
+                      "written.sec.chat.disabledHint",
+                      "该秘书当前已停用；历史记录与项目组绑定已保留，可随时重新启用。",
+                    )
+                  : t(
+                      "written.sec.chat.unboundHint",
+                      "该秘书尚未绑定可用身份，请前往「秘书」配置基础信息并绑定身份后再启用。",
+                    )
               }
               actions={
                 <Button
                   size="small"
                   variant="primary"
-                  onClick={() => (config.identity || config.harness ? void runHeaderAction("enable") : onOpenSecretaryConfig(secretaryId))}
+                  onClick={() =>
+                    isSecretaryIdentityReady(config, identities, adapterCapabilities)
+                      ? void runHeaderAction("enable")
+                      : onOpenSecretaryConfig(secretaryId, { subTab: "basic", focus: "identity" })
+                  }
                 >
-                  {config.identity || config.harness ? "重新启用" : "前往配置"}
+                  {isSecretaryIdentityReady(config, identities, adapterCapabilities)
+                    ? t("written.sec.chat.reEnable", "重新启用")
+                    : t("written.sec.chat.goConfig", "前往配置")}
                 </Button>
               }
             />
           )}
           {hasConflict && (
-            <Notice tone="warn" text="当前身份包含名为 hikoo-secretary 的自定义 MCP，底座保留了您的配置，未注入内置秘书工具；空闲自动跟进将直接转交您处理。" />
+            <Notice
+              tone="warn"
+              text={t(
+                "written.sec.chat.mcpConflictNotice",
+                "当前身份包含名为 hikoo-secretary 的自定义 MCP，底座保留了您的配置，未注入内置秘书工具；空闲自动跟进将直接转交您处理。",
+              )}
+            />
           )}
           {hasSessionError && !needsLogin && (
             <Notice
               tone="error"
-              title="秘书会话异常"
+              title={t("written.sec.chat.sessionErrorTitle", "秘书会话异常")}
               text={session.reason!}
-              actions={<Button size="small" variant="quiet" onClick={() => onOpenSecretaryConfig(secretaryId)}>前往配置</Button>}
+              actions={
+                <Button size="small" variant="quiet" onClick={() => onOpenSecretaryConfig(secretaryId)}>
+                  {t("written.sec.chat.goConfig", "前往配置")}
+                </Button>
+              }
             />
           )}
           {needsLogin && (
@@ -1904,7 +1939,11 @@ export function SecretaryView({
               />
             ) : (
               <div className="written-empty-center">
-                <EmptyState center title="正在切入原生 TUI…" text="正在准备秘书隔离终端会话。" />
+                <EmptyState
+                  center
+                  title={t("written.sec.chat.tuiEnteringTitle", "正在切入原生 TUI…")}
+                  text={t("written.sec.chat.tuiEnteringText", "正在准备秘书隔离终端会话。")}
+                />
               </div>
             )}
           </div>
@@ -2009,7 +2048,7 @@ export function SecretaryView({
             ? t("written.sec.rotate.busy", "正在换代…")
             : t("written.sec.rotate.confirmBtn", "开始无损换代")
         }
-        cancelLabel="取消"
+        cancelLabel={t("written.action.cancel", "取消")}
         busy={busyAction === "rotate"}
         onCancel={() => {
           if (busyAction !== "rotate") setConfirmRotate(false);
@@ -2041,7 +2080,7 @@ export function SecretaryView({
             ? t("written.sec.reset.detachConfirmBtn", "解绑并清空重开")
             : t("written.sec.reset.confirmBtn", "确认清空重开")
         }
-        cancelLabel="取消"
+        cancelLabel={t("written.action.cancel", "取消")}
         busy={busyAction === resetActionKey}
         onCancel={() => {
           if (busyAction !== resetActionKey) setConfirmReset(false);
@@ -2051,10 +2090,15 @@ export function SecretaryView({
 
       <ConfirmDialog
         open={confirmInterruptTui}
-        title={`中断「${secretaryName}」当前回合并切入原生 TUI？`}
-        text="秘书正在执行后台回合。中断后即可在内嵌终端中接管原会话，退出 TUI 后自动恢复后台托管。"
-        confirmLabel="中断并切入 TUI"
-        cancelLabel="取消"
+        title={t("written.sec.chat.interruptTuiTitle", "中断「{name}」当前回合并切入原生 TUI？", {
+          name: secretaryName,
+        })}
+        text={t(
+          "written.sec.chat.interruptTuiText",
+          "秘书正在执行后台回合。中断后即可在内嵌终端中接管原会话，退出 TUI 后自动恢复后台托管。",
+        )}
+        confirmLabel={t("written.sec.chat.interruptTuiConfirm", "中断并切入 TUI")}
+        cancelLabel={t("written.action.cancel", "取消")}
         busy={busyAction === "enter-tui-force"}
         onCancel={() => {
           if (busyAction !== "enter-tui-force") setConfirmInterruptTui(false);

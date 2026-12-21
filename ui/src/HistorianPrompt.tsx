@@ -96,13 +96,13 @@ export function useHistorianClosePrompt(
       });
       const msg = t(
         "written.historian.promptQueued",
-        "已为「{name}」入队忆庭归档任务，可在「知识库 → 提炼任务」审阅草稿。",
+        "已为「{name}」入队知识归档任务，可在「知识库 → 提炼任务」审阅草稿。",
         { name: request.groupName },
       );
       onStatus(msg);
       toast.push({
         tone: "ok",
-        title: t("written.historian.queuedJobToast", "已加入忆庭提炼队列"),
+        title: t("written.historian.queuedJobToast", "已加入知识提炼队列"),
         text: request.groupName,
         sound: "stamp",
         durationMs: 5200,
@@ -143,7 +143,7 @@ export function useHistorianClosePrompt(
       onClose={() => {
         if (!running) setRequest(null);
       }}
-      title={t("written.historian.promptTitle", "触发忆庭归档提炼？")}
+      title={t("written.historian.promptTitle", "触发知识归档提炼？")}
       eyebrow={t("written.historian.promptEyebrow", "轻量触发 · 后台生成草稿供审阅")}
     >
       {request && (
@@ -170,14 +170,14 @@ export function useHistorianClosePrompt(
                 });
               }}
             >
-              {t("written.historian.promptAdjust", "调整忆庭策略 →")}
+              {t("written.historian.promptAdjust", "调整知识策略 →")}
             </Button>
           </div>
 
           {missingIdentity && (
             <div className="written-historian-missing-banner" role="status">
               <span className="written-historian-missing-banner-text">
-                {t("written.historian.promptMissingId", "当前生效策略尚未绑定忆庭身份，请先前往「忆庭配置」选择身份后再发起归档。")}
+                {t("written.historian.promptMissingId", "当前生效策略尚未绑定知识身份，请先前往「知识库配置」选择身份后再发起归档。")}
               </span>
               <Button
                 size="small"
@@ -193,7 +193,7 @@ export function useHistorianClosePrompt(
                   });
                 }}
               >
-                {t("written.historian.goConfigIdentity", "去忆庭配置选择身份 →")}
+                {t("written.historian.goConfigIdentity", "去知识库配置选择身份 →")}
               </Button>
             </div>
           )}

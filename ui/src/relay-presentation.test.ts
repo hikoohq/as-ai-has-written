@@ -221,12 +221,12 @@ describe("relay-presentation: 3-state handoff, syncMode, bilingual copy & orphan
     try {
       i18n.set("zh-CN");
       const zh = formatWrittenError(err);
-      assert.match(zh, /友AI之馆/);
+      assert.match(zh, /工作区/);
       assert.ok(zh.includes(`${paths[0]}\n${paths[1]}`), `Expected full multiline paths in zh: ${zh}`);
 
       i18n.set("en");
       const en = formatWrittenError(err);
-      assert.match(en, /Library/);
+      assert.match(en, /Workspaces/);
       assert.ok(en.includes(`${paths[0]}\n${paths[1]}`), `Expected full multiline paths in en: ${en}`);
       assert.equal(CJK_RE.test(en), false, `CJK leaked in EN delete error: ${en}`);
 

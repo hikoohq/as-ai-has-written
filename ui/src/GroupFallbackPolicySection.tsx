@@ -52,13 +52,14 @@ export function GroupFallbackPolicySection({
           error={maxWaitError}
           hint={t(
             "written.fallback.policy.maxWaitHint",
-            "默认 10 小时；设为 0 表示遇到阻断耗尽立即降级。",
+            "默认 10 小时（范围 0～720 小时 / 30 天）；设为 0 表示遇到阻断耗尽立即降级。",
           )}
         >
           <input
             id={hoursId}
             type="number"
             min={0}
+            max={720}
             step="any"
             aria-invalid={maxWaitError ? "true" : undefined}
             className="sp-input iw-num-input written-fallback-hours-input"

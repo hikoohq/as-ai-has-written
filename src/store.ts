@@ -11,7 +11,7 @@ import { appendEvent, canonicalSandboxPath, checkId, createWorkspace, createWork
 import { DEFAULT_GROUP_RULES, memberDisplayName, memberRef, memberTools, SECRETARY_ID, type DeliveryIntent, type IdleWatchNotice, type Message, type MessagePart, type SecretaryAuthor } from './rules.js';
 import { ChatEventLog, ChatEventReader, type ChatWindowInput, type InspectChatEvents } from './chat-events.js';
 import { fallbackConfigSchema, fallbackIdentitiesSchema, idleWatchConfigSchema, initialTaskSchema, memberMemoryModeSchema, sessionRotationConfigSchema,
-  workspaceTargetFields, type GroupFallbackConfig, type GroupSessionRotationConfig } from './contract.js';
+  storedFallbackConfigSchema, workspaceTargetFields, type GroupFallbackConfig, type GroupSessionRotationConfig } from './contract.js';
 import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun } from './fallback.js';
 import { parseFallbackIdentityHints, parseMarketIdentityHint, type MarketIdentityHint } from './market-identity-match.js';
 import { prepareOrgChartChange, removeOrgChartFile, type OrgChartChange, type OrgChartGetResult } from './org-chart.js';
@@ -210,6 +210,8 @@ const groupExtrasSchema = z.object({
   }).optional(),
   members: z.array(z.object({ disabled: z.boolean().optional() })),
 });
+const storedGroupExtrasSchema = groupExtrasSchema.extend({ fallback: storedFallbackConfigSchema.optional() });
+
 export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored', transitionMemberId?: string): ProjectGroup {
   if (previous !== 'stored' && value && typeof value === 'object' && !Array.isArray(value)) {
     const document = { ...value } as Document;
@@ -223,7 +225,8 @@ export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored'
   if (group.members.some(m => m.id === 'user' || m.id === 'system')) {
     throw invalidArgument('Member IDs user and system are reserved.');
   }
-  const { idleWatch, sessionRotation, coSecretaryIds, fallback } = parseWithSchema(groupExtrasSchema, group, 'group');
+  const { idleWatch, sessionRotation, coSecretaryIds, fallback } = parseWithSchema(
+    previous === 'stored' ? storedGroupExtrasSchema : groupExtrasSchema, group, 'group');
   if (coSecretaryIds !== undefined) group.coSecretaryIds = coSecretaries(coSecretaryIds, group.secretaryId);
   if (sessionRotation !== undefined) group.sessionRotation = sessionRotation;
   if (fallback !== undefined) group.fallback = fallback;

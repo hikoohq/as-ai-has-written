@@ -23,7 +23,7 @@ import {
   useUiLocale,
   validateHikooIdInput,
 } from "@hikoo-core/ai-weaver-ui/react";
-import { AvatarPickerField } from "./AvatarPickerField.js";
+import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
 import { EffectiveToolsSection } from "./EffectiveToolsSection.js";
 import { t } from "./i18n.js";
 import {
@@ -412,6 +412,12 @@ export function GroupMemberFields({
       focusFormField("member-modal-id");
       return;
     }
+    const avatarErr = getAvatarUriValidationError(nextItem.overrideAvatar ?? "");
+    if (avatarErr) {
+      setModalErr(avatarErr);
+      focusFormField("member-modal-avatar");
+      return;
+    }
     let nextMembers: MemberDraft[];
     let appliedItem = nextItem;
     let matchedKey = nextItem.key;
@@ -529,7 +535,7 @@ export function GroupMemberFields({
     navigateToLocalIdentity(bridge, identityId, effectiveReturnPageId, () => {
       toast.push({
         tone: "info",
-        text: t("written.pendingSetup.openPathFallback", "请前往左侧「命途」为该身份配置 AI 引擎。"),
+        text: t("written.pendingSetup.openPathFallback", "请前往左侧「身份」为该身份配置 AI 引擎。"),
       });
     });
   };
@@ -672,6 +678,7 @@ export function GroupMemberFields({
 
               <AvatarPickerField
                 key={editingMember.key}
+                inputId="member-modal-avatar"
                 label={t("written.memberModal.fieldAvatar", "岗位头像")}
                 hint={t(
                   "written.memberModal.fieldAvatarHint",

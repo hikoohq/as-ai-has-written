@@ -1,12 +1,14 @@
 import { strict as assert } from 'node:assert';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_ACCOUNTS_CHANGED_EVENT, timeoutError, unavailable, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
-import { readCatalog, readGroup, writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
-import { JsonRpcPeer, LineTransport } from '@hikoo-core/ai-tide-core';
-import { GROUP_TOOLS, type TeamPlanMemberSpec } from './contract.js';
+import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_ACCOUNTS_CHANGED_EVENT, timeoutError, unavailable, type HarnessAccountSummary, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { readCatalog, readGroup, writeGroup, writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
+import { JsonRpcPeer, LineTransport, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
+import { fallbackConfigSchema, GROUP_TOOLS, type TeamPlanMemberSpec } from './contract.js';
 import { classifyRuntimeTurnError, decideFallback, memberFallbackStatus, resolveChainUsability, runtimeResult, RuntimeFailures, withCaughtRuntimeError } from './fallback.js';
-import { bucketedTargetsFromAdapters, quotaScopeOf, scopedQuota } from './quota.js';
+import { bucketedTargetsFromAdapters, quotaScopeOf, scopedExhausted, scopedQuota } from './quota.js';
+import { SecretaryStore } from './secretary-store.js';
 import { GroupTemplates, extractPortableGroupTemplate } from './templates.js';
 import { capabilityStub, group, groupFixture, stamp, until } from '../testing/groups.js';
 
@@ -19,6 +21,30 @@ const policyInput = {
   nowMs, member: { identity: 'primary', fallbackIdentities: ['gone', 'limited', 'backup'] },
   resolveCandidate: (id: string) => ({ exists: id !== 'gone', quota: id === 'limited' ? exhausted : undefined }),
 };
+
+test('fallback wait configuration accepts 0 through 720 hours', () => {
+  for (const maxWaitHours of [0, 720]) assert.equal(fallbackConfigSchema.parse({ maxWaitHours }).maxWaitHours, maxWaitHours);
+  for (const maxWaitHours of [721, 1e30, -1]) assert.equal(fallbackConfigSchema.safeParse({ maxWaitHours }).success, false);
+});
+
+test('existing groups, templates, and secretaries can read an older wait threshold', async t => {
+  const { home, root, store, workspaceId } = await groupFixture(t);
+  const fallback = { maxWaitHours: 1e30, mode: 'auto' as const };
+  await writeGroup(root, { ...group, fallback });
+  await writeJsonAtomic(join(home, 'templates', 'groups', 'existing.json'), { ...group, fallback, updatedAt: stamp });
+  const secretaries = new SecretaryStore(home);
+  await secretaries.saveConfigs([{ id: 'existing', enabled: true, fallback }]);
+
+  const groupFallback = (await store.project(workspaceId)).group.fallback;
+  const templates = new GroupTemplates(home);
+  assert.equal(groupFallback?.maxWaitHours, 720);
+  assert.equal((await templates.get('existing')).fallback?.maxWaitHours, 720);
+  const exported = (await templates.marketExport('existing')).document;
+  assert.ok(exported && 'fallback' in exported);
+  assert.deepEqual(exported.fallback, { ...fallback, maxWaitHours: 720 });
+  assert.equal((await secretaries.requireConfig('existing')).fallback?.maxWaitHours, 720);
+  assert.equal(decideFallback({ ...policyInput, groupFallback, currentQuota: { ...exhausted, resetsAt: after(721) } })?.decision, 'fallback');
+});
 
 test('runtime failures bypass quota waiting, redact diagnostics, and count each failed turn once', () => {
   const error = "API Error: 400 Model 'claude-opus' isn't included in subscribed plan, authorization=Bearer sk-fixture-secret";
@@ -233,6 +259,67 @@ test('pool quota selects the healthy model bucket, follows the live account and 
   const worker = { ...group.members[1], fallbackIdentities: [ref.identity] };
   const result = await memberFallbackStatus(group, worker, catalog, new Set([targetId]), new Set(), quota);
   assert.equal(result?.decision?.decision, 'none_available');
+});
+
+test('pool quota distinguishes auth from quota exhaustion', async t => {
+  const f = await groupFixture(t, null);
+  const quota = f.delivery.quota!, targetId = 'test-cli', ref = { identity: 'pool' };
+  await writeResource(f.home, 'harness', targetId, { id: targetId, targetId, entryPath: process.execPath });
+  await writeResource(f.home, 'identity', ref.identity, { harness: targetId, accountPool: true });
+  const catalog = await readCatalog(f.home);
+  const now = Date.now();
+  const checkedAt = new Date(now - 60_000).toISOString();
+  const auth: UnifiedQuotaSnapshot = {
+    scope: 'account', scopeId: 'auth', source: 'adapter-query', checkedAt, state: 'unknown', errorKind: 'auth',
+  };
+  const full: UnifiedQuotaSnapshot = { ...exhausted, scope: 'account', scopeId: 'full', source: 'adapter-query',
+    checkedAt, resetsAt: new Date(now + 7_200_000).toISOString() };
+  const cooldown: UnifiedQuotaSnapshot = { ...full, scopeId: 'cooldown', source: 'runtime-error',
+    resetsAt: new Date(now + 3_600_000).toISOString() };
+  const account = (id: string, fields: Partial<HarnessAccountSummary>): HarnessAccountSummary => ({
+    id, targetId, label: id, rank: 1, enabled: true, usedBy: [], createdAt: checkedAt, updatedAt: checkedAt, ...fields,
+  });
+  const authAccount = account(auth.scopeId, { quota: auth });
+  const loggedOut = account('logged-out', { lastAuthState: 'logged-out' });
+  const depleted = account(full.scopeId, { quota: full });
+  const disabled = { ...authAccount, enabled: false };
+  let accounts: HarnessAccountSummary[] = [];
+  const original = f.store.host.callCapability.bind(f.store.host);
+  t.mock.method(f.store.host, 'callCapability', capabilityStub((method, params, capability, pluginId) =>
+    method === 'harnessAccounts.list' ? { accounts } : original(capability, method, params, { pluginId })));
+  const resolvePool = (...rows: HarnessAccountSummary[]) => {
+    accounts = rows;
+    f.emit(HARNESS_ACCOUNTS_CHANGED_EVENT, { action: 'updated', accountId: rows[0].id, targetId });
+    return quota.resolvePoolScope(targetId);
+  };
+
+  for (const { name, rows, authId } of [
+    { name: 'auth snapshot', rows: [authAccount], authId: authAccount.id },
+    { name: 'logged-out account without a snapshot', rows: [loggedOut], authId: loggedOut.id },
+    { name: 'mixed auth and exhausted accounts', rows: [depleted, loggedOut, authAccount], authId: authAccount.id },
+    { name: 'auth snapshot with an exhausted state', rows: [account(auth.scopeId, { quota: { ...auth, state: 'exhausted' } })], authId: authAccount.id },
+  ]) {
+    await t.test(name, async () => {
+      const { poolExhausted, poolSnapshot } = await resolvePool(...rows);
+      assert.ok(!poolExhausted);
+      assert.equal(await scopedExhausted(quota, ref, catalog), false);
+      assert.equal(poolSnapshot?.errorKind, 'auth');
+      assert.equal(poolSnapshot.scopeId, authId);
+      assert.equal(poolSnapshot.state, 'unknown');
+      if (authId === auth.scopeId) assert.deepEqual(poolSnapshot, auth);
+    });
+  }
+  await t.test('exhausted and cooling-down accounts report the earliest reset', async () => {
+    const { poolExhausted, poolSnapshot } = await resolvePool(disabled, depleted, account(cooldown.scopeId, { quota: cooldown }));
+    assert.equal(poolExhausted, true);
+    assert.equal(poolSnapshot?.state, 'exhausted');
+    assert.equal(poolSnapshot?.resetsAt, cooldown.resetsAt);
+    assert.equal(await scopedExhausted(quota, ref, catalog), true);
+  });
+  await t.test('an all-disabled pool projects no quota', async () => {
+    assert.deepEqual(await resolvePool(disabled), {});
+    assert.equal(await scopedExhausted(quota, ref, catalog), false);
+  });
 });
 
 test('validates seat configuration and restores a portable template from the active bindings', async t => {

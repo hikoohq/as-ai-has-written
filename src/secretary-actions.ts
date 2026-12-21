@@ -87,29 +87,29 @@ export const ACTION_REGISTRY: ReadonlyMap<string, SecretaryAction> = new Map([
   ...entries('groupOperations', 'core', { high: [['app.restart', '重启 Hikoo']] }),
   ...entries('knowledgeAndArchive', 'local', {
     read: [
-      ['historian.config.get', '查看忆庭设定'], ['historian.knowledge.list', '列出知识条目'], ['historian.knowledge.read', '读取知识条目'],
-      ['historian.jobs.list', '列出忆庭任务'], ['historian.jobs.get', '查看忆庭任务'], ['groups.historian.get', '查看项目组忆庭'],
+      ['historian.config.get', '查看知识提炼设定'], ['historian.knowledge.list', '列出知识条目'], ['historian.knowledge.read', '读取知识条目'],
+      ['historian.jobs.list', '列出知识提炼任务'], ['historian.jobs.get', '查看知识提炼任务'], ['groups.historian.get', '查看项目组知识库'],
     ],
     routine: [
-      ['historian.config.saveGlobal', '保存全局忆庭设定'], ['historian.config.saveWorkspace', '保存工作区忆庭设定'],
-      ['historian.knowledge.save', '保存知识条目'], ['historian.jobs.start', '启动忆庭任务'], ['historian.jobs.cancel', '取消忆庭任务'],
-      ['historian.jobs.saveDraft', '保存忆庭草稿'], ['groups.historian.run', '运行项目组忆庭'],
+      ['historian.config.saveGlobal', '保存全局知识提炼设定'], ['historian.config.saveWorkspace', '保存工作区知识提炼设定'],
+      ['historian.knowledge.save', '保存知识条目'], ['historian.jobs.start', '启动知识提炼任务'], ['historian.jobs.cancel', '取消知识提炼任务'],
+      ['historian.jobs.saveDraft', '保存知识提炼草稿'], ['groups.historian.run', '提炼项目组知识'],
     ],
   }),
   ...entries('knowledgeAndArchive', 'hikoo.echoes-of-ai', {
     read: [
-      ['echoes.list', '列出会话回响'], ['echoes.history', '读取会话回响'], ['echoes.search', '搜索会话回响'],
-      ['echoes.catalog', '查看会话目录'], ['echoes.sources.list', '查看回响来源', 'echoes.sources.get'],
-      ['echoes.index.status', '查看回响索引状态', 'echoes.sources.status'],
+      ['echoes.list', '列出历史会话'], ['echoes.history', '读取历史会话'], ['echoes.search', '搜索历史会话'],
+      ['echoes.catalog', '查看会话目录'], ['echoes.sources.list', '查看历史会话来源', 'echoes.sources.get'],
+      ['echoes.index.status', '查看历史会话索引状态', 'echoes.sources.status'],
       ['echoes.handoff.prepare', '预览会话交接', 'echoes.handoff.preview'],
-      ['echoes.historian.get', '查看回响忆庭设定', 'echoes.historian.configGet'],
-      ['echoes.knowledge.list', '列出回响知识'], ['echoes.knowledge.read', '读取回响知识'],
+      ['echoes.historian.get', '查看历史会话知识提炼设定', 'echoes.historian.configGet'],
+      ['echoes.knowledge.list', '列出历史会话知识条目'], ['echoes.knowledge.read', '读取历史会话知识条目'],
     ],
     routine: [
-      ['echoes.meta.update', '更新回响信息'], ['echoes.sources.save', '保存回响来源', 'echoes.sources.set'],
-      ['echoes.index.sync', '同步回响索引'], ['echoes.historian.run', '提炼会话回响', 'echoes.historian.distill'],
+      ['echoes.meta.update', '更新历史会话信息'], ['echoes.sources.save', '保存历史会话来源', 'echoes.sources.set'],
+      ['echoes.index.sync', '同步历史会话索引'], ['echoes.historian.run', '提炼历史会话知识', 'echoes.historian.distill'],
     ],
-    high: [['echoes.continue', '续接回响会话']],
+    high: [['echoes.continue', '续接历史会话']],
   }),
   ...entries('workspaceAndRepos', 'hikoo.library-of-ai', {
     read: [

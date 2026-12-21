@@ -32,12 +32,14 @@ import { useWrittenIdentityContext } from "./v21-widgets.js";
 
 export interface UsageFocusRequest {
   workspaceId?: string;
+  secretaryId?: string;
   range?: UnifiedUsageRange;
   seq: number;
 }
 
 export interface UsageJumpDedupe {
   key: string;
+  scoped: boolean;
   at: number;
 }
 
@@ -52,25 +54,34 @@ export function parseUsageRangeFromAction(action?: string): UnifiedUsageRange | 
   return match ? (match[1] as UnifiedUsageRange) : undefined;
 }
 
+const BARE_USAGE_ACTIVATION_GRACE_MS = 1200;
+
 export function resolveNextUsageFocus(
-  payload: { workspaceId?: string; action?: string },
+  payload: { workspaceId?: string; secretaryId?: string; action?: string },
   prevDedupe: UsageJumpDedupe | null,
   now: number,
   nextSeq: () => number,
 ): { focus: UsageFocusRequest | null; dedupe: UsageJumpDedupe } {
   const targetWorkspaceId = payload.workspaceId?.trim() || undefined;
+  const targetSecretaryId = payload.secretaryId?.trim() || undefined;
   const targetRange = parseUsageRangeFromAction(payload.action);
-  const key = `${targetWorkspaceId ?? ""}|${targetRange ?? ""}`;
+  const scoped = Boolean(targetWorkspaceId || targetSecretaryId || targetRange);
+  const key = `${targetWorkspaceId ?? ""}|${targetSecretaryId ?? ""}|${targetRange ?? ""}`;
   if (prevDedupe && prevDedupe.key === key && now - prevDedupe.at <= 600) {
+    return { focus: null, dedupe: prevDedupe };
+  }
+  // Bare shell activation arriving shortly after a scoped deep-link must preserve the active scope.
+  if (!scoped && prevDedupe?.scoped && now - prevDedupe.at <= BARE_USAGE_ACTIVATION_GRACE_MS) {
     return { focus: null, dedupe: prevDedupe };
   }
   return {
     focus: {
       ...(targetWorkspaceId ? { workspaceId: targetWorkspaceId } : {}),
+      ...(targetSecretaryId ? { secretaryId: targetSecretaryId } : {}),
       ...(targetRange ? { range: targetRange } : {}),
       seq: nextSeq(),
     },
-    dedupe: { key, at: now },
+    dedupe: { key, scoped, at: now },
   };
 }
 
@@ -241,13 +252,21 @@ export function UsageOverviewPage({
     [bridge],
   );
 
-  const initialFilters = useMemo<UnifiedUsageFilters | undefined>(
-    () => (focusRequest?.workspaceId ? { workspaceId: focusRequest.workspaceId } : undefined),
-    [focusRequest?.workspaceId],
-  );
+  const initialFilters = useMemo<UnifiedUsageFilters | undefined>(() => {
+    if (!focusRequest?.workspaceId && !focusRequest?.secretaryId) return undefined;
+    return {
+      ...(focusRequest.workspaceId ? { workspaceId: focusRequest.workspaceId } : {}),
+      ...(focusRequest.secretaryId ? { secretaryId: focusRequest.secretaryId } : {}),
+    };
+  }, [focusRequest?.workspaceId, focusRequest?.secretaryId]);
 
-  const initialRange: UnifiedUsageRange = focusRequest?.range ?? (focusRequest?.workspaceId ? "90d" : "7d");
-  const initialGroupBy = focusRequest?.workspaceId ? "member" : "workspace";
+  const initialRange: UnifiedUsageRange =
+    focusRequest?.range ?? (focusRequest?.workspaceId || focusRequest?.secretaryId ? "90d" : "7d");
+  const initialGroupBy: UsageDimensionGroupBy = focusRequest?.workspaceId
+    ? "member"
+    : focusRequest?.secretaryId
+      ? "secretary"
+      : "workspace";
 
   return (
     <div className="paper-scroll-body written-usage-page" data-section="usage" data-testid="written-usage-page">
@@ -260,7 +279,7 @@ export function UsageOverviewPage({
             <p className="written-usage-subtitle">
               {t(
                 "written.usage.page.subtitle",
-                "汇总万径通网关、官方账号池与本机原生 CLI 的全站 Token、等效 API 费用与 5h/7d 周期额度消耗，支持多维交叉筛选与明细下钻；卸载万径通仍按内置参考价完整可用。",
+                "汇总网关、官方账号池与本机原生 CLI 的全站 Token、等效 API 费用与 5h/7d 周期额度消耗，支持多维交叉筛选与明细下钻；卸载网关仍按内置参考价完整可用。",
               )}
             </p>
           </div>

@@ -271,7 +271,7 @@ const SecretaryMediaItemRow = memo(function SecretaryMediaItemRow({
       </span>
       {canPreview && (
         <span className="wsp-media-cue" aria-hidden="true">
-          <span>预览</span>
+          <span>{t("written.media.preview", "预览")}</span>
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
             <path d="M6 4l4 4-4 4" />
           </svg>
@@ -299,7 +299,7 @@ const SecretaryMediaItemRow = memo(function SecretaryMediaItemRow({
       )}
       {transcript && (
         <div className="wsp-media-transcript" data-expanded={expanded ? "true" : "false"}>
-          <span className="wsp-media-transcript-label">语音转文字</span>
+          <span className="wsp-media-transcript-label">{t("written.media.transcript", "语音转文字")}</span>
           <p className={`wsp-media-transcript-text${longTranscript && !expanded ? " is-clamped" : ""}`}>
             {transcript}
           </p>
@@ -310,7 +310,7 @@ const SecretaryMediaItemRow = memo(function SecretaryMediaItemRow({
               aria-expanded={expanded}
               onClick={() => setExpanded((prev) => !prev)}
             >
-              {expanded ? "收起" : "展开全文"}
+              {expanded ? t("written.action.collapse", "收起") : t("written.media.expandAll", "展开全文")}
             </button>
           )}
         </div>
@@ -349,7 +349,9 @@ const PatrolPill = memo(function PatrolPill({ msg }: { msg: SecretaryMessage }) 
           <span className="wsp-patrol-text" title={parsed.summary}>
             {parsed.summary}
           </span>
-          <span className="wsp-audience-tag is-to-secretary">发给秘书 · 同步知悉</span>
+          <span className="wsp-audience-tag is-to-secretary">
+            {t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉")}
+          </span>
           <time className="wsp-patrol-time" dateTime={msg.ts}>
             {formatTime(msg.ts)}
           </time>
@@ -360,7 +362,11 @@ const PatrolPill = memo(function PatrolPill({ msg }: { msg: SecretaryMessage }) 
               aria-expanded={detailOpen}
               onClick={() => setDetailOpen((v) => !v)}
             >
-              <span>{detailOpen ? "收起详情" : "查看详情"}</span>
+              <span>
+                {detailOpen
+                  ? t("written.sec.chat.hideDetail", "收起详情")
+                  : t("written.sec.chat.showDetail", "查看详情")}
+              </span>
               <FoldChevron />
             </button>
           )}
@@ -414,9 +420,9 @@ const PatrolRunBlock = memo(function PatrolRunBlock({
               onClick={() => setOlderOpen((v) => !v)}
             >
               <span>
-                {olderOpen ? "收起较早巡检（" : "已收纳 "}
-                <span className="wsp-num">{older.length}</span>
-                {olderOpen ? " 条）" : " 条较早巡检"}
+                {olderOpen
+                  ? t("written.sec.chat.hideOlderPatrols", "收起较早巡检（{count} 条）", { count: older.length })
+                  : t("written.sec.chat.showOlderPatrols", "已收纳 {count} 条较早巡检", { count: older.length })}
               </span>
               <FoldChevron />
             </button>
@@ -518,19 +524,19 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
     if (msg.escalation?.workspaceId) {
       gotoWs = { id: msg.escalation.workspaceId, name: msg.escalation.groupName };
     }
-    audienceBadge = { label: "需您关注", tone: "user-action" };
+    audienceBadge = { label: t("written.sec.chat.needAttention", "需您关注"), tone: "user-action" };
   } else if (isSystem) {
     if (msg.kind === "escalation") {
       author = msg.escalation?.groupName
-        ? `超时空闲提醒 · ${msg.escalation.groupName}`
-        : "超时空闲提醒";
+        ? t("written.sec.chat.escalationWithGroup", "超时空闲提醒 · {group}", { group: msg.escalation.groupName })
+        : t("written.sec.chat.escalation", "超时空闲提醒");
       if (msg.escalation?.workspaceId) {
         gotoWs = { id: msg.escalation.workspaceId, name: msg.escalation.groupName };
       }
     } else if (msg.kind === "group-reply") {
       author = msg.groupReply
         ? `${msg.groupReply.fromName} · ${msg.groupReply.groupName}`
-        : "群消息回复";
+        : t("written.sec.chat.groupReply", "群消息回复");
       if (msg.groupReply?.workspaceId) {
         gotoWs = { id: msg.groupReply.workspaceId, name: msg.groupReply.groupName };
       }
@@ -542,18 +548,18 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
       }
     } else if (msg.kind === "team-plan") {
       author = msg.teamProposal?.groupName
-        ? `组队方案 · ${msg.teamProposal.groupName}`
-        : "组队方案";
+        ? t("written.sec.chat.teamPlanWithGroup", "组队方案 · {group}", { group: msg.teamProposal.groupName })
+        : t("written.sec.chat.teamPlan", "组队方案");
       if (msg.teamProposal?.workspaceId) {
         gotoWs = { id: msg.teamProposal.workspaceId, name: msg.teamProposal.groupName };
       }
     } else if (msg.kind === "action-result") {
-      author = "执行回执";
+      author = t("written.sec.chat.actionResult", "执行回执");
       if (msg.actionResult?.workspaceId) {
         gotoWs = { id: msg.actionResult.workspaceId, name: msg.actionResult.groupName };
       }
     } else if (msg.kind === "recovery") {
-      author = "重启恢复交接";
+      author = t("written.sec.chat.recovery", "重启恢复交接");
     } else if (msg.kind === "quota-alert") {
       author = t("written.quota.alertAuthor", "额度预警");
       const exhausted = msg.quotaAlert?.level === "exhausted";
@@ -572,13 +578,13 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
     } else {
       const legacyTeam = !msg.kind ? LEGACY_TEAM_PLAN_RE.exec(msg.text.trim()) : null;
       if (legacyTeam) {
-        author = `组队方案 · ${legacyTeam[1]}`;
-        audienceBadge = { label: "发给秘书 · 同步知悉", tone: "to-secretary" };
+        author = t("written.sec.chat.teamPlanWithGroup", "组队方案 · {group}", { group: legacyTeam[1] });
+        audienceBadge = { label: t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉"), tone: "to-secretary" };
       }
     }
 
     if (!audienceBadge && SYSTEM_TO_SECRETARY_KINDS.has(msg.kind)) {
-      audienceBadge = { label: "发给秘书 · 同步知悉", tone: "to-secretary" };
+      audienceBadge = { label: t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉"), tone: "to-secretary" };
     }
   }
 
@@ -667,10 +673,12 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
               size="small"
               variant="quiet"
               className="wsp-goto-btn"
-              title={`前往「${gotoWs.name || gotoWs.id}」`}
+              title={t("written.sec.chat.gotoGroup", "前往「{name}」", { name: gotoWs.name || gotoWs.id })}
               onClick={() => onOpenWorkspace(gotoWs.id)}
             >
-              <span className="wsp-goto-label">前往「{gotoWs.name || gotoWs.id}」</span>
+              <span className="wsp-goto-label">
+                {t("written.sec.chat.gotoGroup", "前往「{name}」", { name: gotoWs.name || gotoWs.id })}
+              </span>
             </Button>
           </div>
         ) : undefined
@@ -991,12 +999,16 @@ export function SecretaryChatList({
         {hasMore && (
           <div className="written-sec-load-more">
             <Button size="small" variant="quiet" disabled={loadingMore} onClick={onLoadOlder}>
-              {loadingMore ? "加载中…" : "加载更早消息"}
+              {loadingMore ? t("written.action.loading", "加载中…") : t("written.chat.loadOlder", "加载更早消息")}
             </Button>
           </div>
         )}
 
-        <TranscriptStream id="secretary-messages" ariaLabel="秘书私聊消息" className="written-transcript">
+        <TranscriptStream
+          id="secretary-messages"
+          ariaLabel={t("written.sec.chat.streamAria", "秘书私聊消息")}
+          className="written-transcript"
+        >
           {renderItems.length === 0 && !liveTurnHost ? (
             hideSystemNotices && hiddenSystemCount > 0 ? (
               <div className="written-sys-hidden-empty" data-system-notices-empty="">
@@ -1009,7 +1021,10 @@ export function SecretaryChatList({
               </div>
             ) : (
               <p className="spt-empty">
-                这里是你与秘书的独立私聊空间。可直接询问任意项目组进展、文档或让秘书起草群消息。
+                {t(
+                  "written.sec.chat.empty",
+                  "这里是你与秘书的独立私聊空间。可直接询问任意项目组进展、文档或让秘书起草群消息。",
+                )}
               </p>
             )
           ) : (

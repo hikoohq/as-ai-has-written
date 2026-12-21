@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, MARKET_CAPABILITY, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type ChannelAccountBindSecretaryInput, type ChannelAccountBindSecretaryResponse, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type QuotaScopeRef, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
+import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, MARKET_CAPABILITY, notFound, registerErrorRefs, TERMINAL_TUI_EXITED_EVENT, type ChannelAccountBindSecretaryInput, type ChannelAccountBindSecretaryResponse, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { configDigest, object, readCatalog, resolveHikooHome, resolveWorkspaceArchived, workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
@@ -45,7 +45,7 @@ import { LiveTurnTracker } from './live-turns.js';
 import { RelayService } from './relay-runner.js';
 import { relayInputs } from './relay-types.js';
 import { ChannelBridge, channelBindingInputSchema, channelBridgeAccess, channelBridgeInboundInputSchema, type ChannelAccountItem } from './channel-bridge.js';
-import { GatewayQuota, quotaScopeOf } from './quota.js';
+import { GatewayQuota } from './quota.js';
 import { Tasks, taskAssignSchema, taskReassignSchema, taskSetStatusSchema, type TaskActor } from './tasks.js';
 import { memberDisplayName, memberRef, resolveMemberIdentityName } from './rules.js';
 import { ListPrefsStore, listPrefsSetInput, listPrefsSetManyInput } from './list-prefs.js';
@@ -1176,13 +1176,11 @@ export const createAsAiHasWrittenPlugin = (
         const targets = project.group.members.filter(member => memberId === undefined ? member.disabled !== true : member.id === memberId);
         if (memberId !== undefined && !targets.length) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
         const states = await members.liveStatuses(project, targets);
-        const bucketedTargets = quota.bucketedTargets();
-        const scopes = targets.flatMap((member, index) => [
-          quotaScopeOf(memberRef(member), catalog, states[index].session, bucketedTargets),
-          member.fallbackOrigin ? quotaScopeOf(member.fallbackOrigin, catalog, undefined, bucketedTargets) : undefined,
-        ])
-          .filter((scope): scope is QuotaScopeRef => scope !== undefined);
-        return quota.refreshScopes(scopes, { auto });
+        const scopes = await Promise.all(targets.flatMap((member, index) => [
+          quota.resolveRefreshScopes(memberRef(member), catalog, states[index].session, auto),
+          ...(member.fallbackOrigin ? [quota.resolveRefreshScopes(member.fallbackOrigin, catalog, undefined, auto)] : []),
+        ]));
+        return quota.refreshScopes(scopes.flat(), { auto });
       },
     }),
     'members.context': ownUi({ input: memberContextInputSchema, handler: p => readMemberContextView({ store, members, liveTurns }, p) }),

@@ -950,39 +950,55 @@ export function Composer({
               controlsId="chat-composer"
               onToggle={() => setComposerExpanded((prev) => !prev)}
             />
-            {busyPlan.busy &&
-              busyPlan.secondaryModes.map((mode) => (
-                <Button
-                  key={mode}
-                  size="small"
-                  variant="quiet"
-                  className="written-busy-alt-btn"
-                  data-busy-send-action={mode}
-                  disabled={sending}
-                  onClick={() => void handleSubmit(mode)}
-                >
-                  <span>{busyActionLabel(mode)}</span>
-                </Button>
-              ))}
-            <Button
-              size="small"
-              variant="primary"
-              id="btn-send-chat"
-              data-busy-send-primary={busyPlan.busy ? busyPlan.primaryMode : steerTarget ? "steer" : "send"}
-              busy={sending}
-              onClick={() => void handleSubmit()}
-            >
-              <Icon name="send" />
-              <span>
-                {steerTarget
-                  ? t("written.composer.btnSteer", "实时引导")
-                  : isSlashDraft
-                    ? t("written.composer.btnExec", "执行")
-                    : busyPlan.busy
-                      ? busyActionLabel(busyPlan.primaryMode)
-                      : t("written.composer.btnSend", "发送")}
-              </span>
-            </Button>
+            {(() => {
+              const hasSendableContent = Boolean(
+                text.trim() ||
+                  (!steerTarget && hasAnyQuoteNote(quotes)) ||
+                  (!steerTarget && attachments.readyAttachments.length > 0),
+              );
+              const sendDisabled =
+                sending ||
+                !hasSendableContent ||
+                (!steerTarget && (attachments.hasPending || attachments.hasErrors));
+              return (
+                <>
+                  {busyPlan.busy &&
+                    busyPlan.secondaryModes.map((mode) => (
+                      <Button
+                        key={mode}
+                        size="small"
+                        variant="quiet"
+                        className="written-busy-alt-btn"
+                        data-busy-send-action={mode}
+                        disabled={sendDisabled}
+                        onClick={() => void handleSubmit(mode)}
+                      >
+                        <span>{busyActionLabel(mode)}</span>
+                      </Button>
+                    ))}
+                  <Button
+                    size="small"
+                    variant="primary"
+                    id="btn-send-chat"
+                    data-busy-send-primary={busyPlan.busy ? busyPlan.primaryMode : steerTarget ? "steer" : "send"}
+                    disabled={sendDisabled}
+                    busy={sending}
+                    onClick={() => void handleSubmit()}
+                  >
+                    <Icon name="send" />
+                    <span>
+                      {steerTarget
+                        ? t("written.composer.btnSteer", "实时引导")
+                        : isSlashDraft
+                          ? t("written.composer.btnExec", "执行")
+                          : busyPlan.busy
+                            ? busyActionLabel(busyPlan.primaryMode)
+                            : t("written.composer.btnSend", "发送")}
+                    </span>
+                  </Button>
+                </>
+              );
+            })()}
           </div>
         </div>
       </div>

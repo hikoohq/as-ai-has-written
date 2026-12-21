@@ -46,7 +46,7 @@ import {
   type HarnessSessionEventPayload,
   type InFlightTurnBuffer,
 } from "./live-context.js";
-import { MemberTelemetryChip } from "./MemberTelemetryChip.js";
+import { MemberTelemetryChip, resolveRelayHeaderTelemetry } from "./MemberTelemetryChip.js";
 import { MessageActionsBar } from "./MessageActionsBar.js";
 import { resolveSequencedLiveTurnIndex, sortSequencedChatByAnchor } from "./live-turn-anchor.js";
 import { readQuoteDraft, readRelayDraft, saveQuoteDraft, saveRelayDraft } from "./composer-drafts.js";
@@ -1176,7 +1176,7 @@ export function RelayWorkspaceView({
         text: msg,
         durationMs: 6500,
         action: {
-          label: t("written.relay.subagent.viewInLibrary", "前往友AI之馆查看"),
+          label: t("written.relay.subagent.viewInLibrary", "前往工作区查看"),
           onClick: () => {
             setConfirmDelete(false);
             onOpenWorkspace(workspaceId, "branches");
@@ -1238,10 +1238,24 @@ export function RelayWorkspaceView({
   const activity = resolveRelayActivityState({ isRunning, summarizingFrom, handoffPending });
   const isStoppable = activity.isStoppable;
   const selectedIdentity = selectedIdentityKey ? identityByKey.get(selectedIdentityKey) : undefined;
+  const persistedIdentity = persistedIdentityKey ? identityByKey.get(persistedIdentityKey) : undefined;
   const activeIdentityName = selectedIdentity?.name || "AI";
   const selectedIdentityOverride = selectedIdentityKey
     ? meta.identityOverrides?.[selectedIdentityKey]
     : undefined;
+  const persistedIdentityOverride = persistedIdentityKey
+    ? meta.identityOverrides?.[persistedIdentityKey]
+    : undefined;
+  const headerTelemetry = resolveRelayHeaderTelemetry({
+    isActiveTurn: isRunning || Boolean(tuiStatus),
+    activeMetrics: detail.activeMetrics,
+    persistedIdentityKey: persistedIdentityKey || undefined,
+    persistedIdentity,
+    persistedOverride: persistedIdentityOverride,
+    selectedIdentityKey: selectedIdentityKey || undefined,
+    selectedIdentity,
+    selectedOverride: selectedIdentityOverride,
+  });
   const selectedParticipant = selectedIdentityKey
     ? meta.participantSessions?.[selectedIdentityKey]
     : undefined;
@@ -1376,14 +1390,20 @@ export function RelayWorkspaceView({
                 <span className="written-tui-dot" aria-hidden="true" />
                 {t("written.relay.header.tuiActive", "TUI 接管中")}
               </span>
-              {detail.activeMetrics && <MemberTelemetryChip metrics={detail.activeMetrics} variant="header" />}
+              <MemberTelemetryChip
+                metrics={headerTelemetry.metrics}
+                activeIdentity={headerTelemetry.activeIdentity}
+                overrideModel={headerTelemetry.overrideModel}
+                overrideEffort={headerTelemetry.overrideEffort}
+                variant="header"
+              />
             </>
           ) : (
             <>
               <button
                 type="button"
                 className="relay-workspace-pill"
-                title={t("written.relay.header.openWorkspaceTitle", "打开工作区「{name}」（友AI之馆）", {
+                title={t("written.relay.header.openWorkspaceTitle", "打开工作区「{name}」", {
                   name: detail.workspaceName ?? workspaceId,
                 })}
                 onClick={() => onOpenWorkspace(workspaceId)}
@@ -1407,7 +1427,13 @@ export function RelayWorkspaceView({
                 </span>
               )}
               <StatusBadge tone={activity.badgeTone}>{activity.badgeLabel}</StatusBadge>
-              {detail.activeMetrics && <MemberTelemetryChip metrics={detail.activeMetrics} variant="header" />}
+              <MemberTelemetryChip
+                metrics={headerTelemetry.metrics}
+                activeIdentity={headerTelemetry.activeIdentity}
+                overrideModel={headerTelemetry.overrideModel}
+                overrideEffort={headerTelemetry.overrideEffort}
+                variant="header"
+              />
               <span
                 className={`relay-permission-select-wrap${permissionDisabled ? " is-disabled" : ""}`}
                 title={permissionSelectTitle}
@@ -1731,7 +1757,7 @@ export function RelayWorkspaceView({
                           <summary className="relay-seed-summary">
                             <span className="relay-seed-title">
                               {meta.sourceEchoKey
-                                ? t("written.relay.seed.titleEcho", "已预载历史上下文（来自 AI 的回响）")
+                                ? t("written.relay.seed.titleEcho", "已预载历史上下文（来自历史会话）")
                                 : t("written.relay.seed.title", "已预载历史上下文")}
                             </span>
                             <span className="relay-seed-meta">

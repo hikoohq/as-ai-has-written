@@ -26,7 +26,7 @@ describe("written-usage deep-link hash & action parsing", () => {
     assert.equal(parseUsageRangeFromAction(undefined), undefined);
   });
 
-  it("resets previous workspace scope on explicit unscoped global navigation and debounces identical echoes", () => {
+  it("preserves scoped jump across bare shell activation echoes and resets on later explicit global jumps", () => {
     let seq = 0;
     const nextSeq = () => ++seq;
 
@@ -38,14 +38,27 @@ describe("written-usage deep-link hash & action parsing", () => {
     assert.equal(echo.focus, null);
     assert.equal(seq, 1);
 
-    // Explicit unscoped global jump from Gate/Path clears workspaceId & range and increments seq
-    const globalJump = resolveNextUsageFocus({}, echo.dedupe, 1300, nextSeq);
+    // Bare shell activation arriving right after a scoped deep-link must NOT wipe workspaceId/range (#22)
+    const bareActivation = resolveNextUsageFocus({}, echo.dedupe, 1300, nextSeq);
+    assert.equal(bareActivation.focus, null);
+    assert.equal(seq, 1);
+
+    // Explicit later unscoped global jump clears workspaceId & range and increments seq
+    const globalJump = resolveNextUsageFocus({}, bareActivation.dedupe, 3000, nextSeq);
     assert.deepEqual(globalJump.focus, { seq: 2 });
     assert.equal(globalJump.focus?.workspaceId, undefined);
+    assert.equal(globalJump.focus?.secretaryId, undefined);
     assert.equal(globalJump.focus?.range, undefined);
 
+    // Secretary-scoped deep-link preserves secretaryId and range (#22)
+    const secScoped = resolveNextUsageFocus({ secretaryId: "sec-chief", action: "range:90d" }, globalJump.dedupe, 3500, nextSeq);
+    assert.deepEqual(secScoped.focus, { secretaryId: "sec-chief", range: "90d", seq: 3 });
+    const secBareEcho = resolveNextUsageFocus({}, secScoped.dedupe, 3700, nextSeq);
+    assert.equal(secBareEcho.focus, null);
+    assert.equal(seq, 3);
+
     // Subsequent scoped deep-link re-applies target workspace & range cleanly
-    const reScoped = resolveNextUsageFocus({ workspaceId: "ws-beta", action: "range:90d" }, globalJump.dedupe, 1400, nextSeq);
-    assert.deepEqual(reScoped.focus, { workspaceId: "ws-beta", range: "90d", seq: 3 });
+    const reScoped = resolveNextUsageFocus({ workspaceId: "ws-beta", action: "range:90d" }, secBareEcho.dedupe, 4000, nextSeq);
+    assert.deepEqual(reScoped.focus, { workspaceId: "ws-beta", range: "90d", seq: 4 });
   });
 });

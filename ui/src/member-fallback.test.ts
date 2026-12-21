@@ -75,10 +75,22 @@ describe("group fallback policy parsing (#1 UI)", () => {
       ok: true,
       config: { maxWaitHours: 240, mode: "auto" },
     });
+    assert.deepEqual(parseGroupFallbackInput("720", "prompt"), {
+      ok: true,
+      config: { maxWaitHours: 720, mode: "prompt" },
+    });
   });
 
-  it("rejects negative, NaN, and non-finite maxWaitHours", () => {
+  it("rejects negative, over-limit (> 720), NaN, and non-finite maxWaitHours", () => {
     assert.deepEqual(parseGroupFallbackInput("-1", "prompt"), {
+      ok: false,
+      code: "INVALID_MAX_WAIT_HOURS",
+    });
+    assert.deepEqual(parseGroupFallbackInput("721", "prompt"), {
+      ok: false,
+      code: "INVALID_MAX_WAIT_HOURS",
+    });
+    assert.deepEqual(parseGroupFallbackInput("1e30", "auto"), {
       ok: false,
       code: "INVALID_MAX_WAIT_HOURS",
     });

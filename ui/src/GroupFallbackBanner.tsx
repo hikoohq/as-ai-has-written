@@ -48,12 +48,12 @@ export function formatFallbackDecisionCopy(
     if (dec.reason === "no_candidates_configured") {
       return t(
         "written.fallback.card.primaryUnavailableNoCandidatesDesc",
-        "主身份当前待配置或不可用，且该席位未配置备选身份，请前往「命途」配齐引擎或改选其他身份。",
+        "主身份当前待配置或不可用，且该席位未配置备选身份，请前往「身份」配齐引擎或改选其他身份。",
       );
     }
     return t(
       "written.fallback.card.primaryUnavailableAllUnavailableDesc",
-      "主身份与备选身份链当前均待配置或不可用，请前往「命途」至少配齐一个可用身份。",
+      "主身份与备选身份链当前均待配置或不可用，请前往「身份」至少配齐一个可用身份。",
     );
   }
 

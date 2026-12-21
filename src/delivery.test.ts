@@ -1493,6 +1493,43 @@ test('members.status exposes quotaScope and members.quota.refresh covers gateway
   await assert.rejects(rpc('members.quota.refresh', { workspaceId: f.workspaceId, memberId: 'missing' }), { details: { code: 'MEMBER_NOT_FOUND' } });
 });
 
+test('members.quota.refresh probes a waiting account pool without starting a session', async t => {
+  const pool = { id: 'pool', name: 'Pool', identity: 'pooled', role: '' };
+  const f = await groupFixture(t, null);
+  const targetId = 'test-cli';
+  await writeResource(f.home, 'harness', targetId, { id: targetId, targetId, entryPath: process.execPath });
+  await writeResource(f.home, 'identity', 'pooled', { harness: targetId, accountPool: true });
+  await f.store.create({ workspace: f.workspace, group: { ...group, members: [group.members[0], pool] } });
+  const refresh = t.mock.fn(({ scope, scopeId }: Document) => ({
+    snapshot: { scope, scopeId, state: 'ok', checkedAt: stamp, source: 'adapter-query' },
+  }));
+  const calls = stubCapabilities(t, f, {
+    'harnessAccounts.list': () => ({ accounts: [
+      { id: 'ready', targetId, enabled: true, lastAuthState: 'logged-in' },
+      { id: 'stale-login', targetId, enabled: true, lastAuthState: 'logged-out' },
+      { id: 'native-test-cli', targetId, isNative: true, enabled: true, lastAuthState: 'logged-out' },
+      { id: 'disabled', targetId, enabled: false, lastAuthState: 'logged-in' },
+      { id: 'other', targetId: 'other-cli', enabled: true, lastAuthState: 'logged-in' },
+    ] }),
+    'quota.refresh': refresh,
+  });
+  const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin-quota-pool')));
+  const request = (auto?: boolean) => rpc<{ snapshots: { scope: string; scopeId: string }[] }>('members.quota.refresh', {
+    workspaceId: f.workspaceId, memberId: pool.id, auto,
+  });
+  const manual = await request();
+  assert.deepEqual(refresh.mock.calls.map(call => call.arguments[0]), [
+    { scope: 'account', scopeId: 'ready' }, { scope: 'account', scopeId: 'stale-login' },
+  ]);
+  assert.deepEqual(manual.snapshots.map(row => row.scopeId), ['ready', 'stale-login']);
+  refresh.mock.resetCalls();
+  assert.deepEqual((await request(true)).snapshots.map(row => row.scopeId), ['ready']);
+  assert.deepEqual(refresh.mock.calls.map(call => call.arguments[0]), [{ scope: 'account', scopeId: 'ready', auto: true }]);
+  assert.equal(f.states.size, 0);
+  assert.equal(await readSessionIndex(f.root, pool.id), undefined);
+  assert.equal(calls.mock.calls.some(({ arguments: [, method] }) => method === 'sessions.openMember' || method === 'harness.send'), false);
+});
+
 const delayedSteer = { accepted: false, outcome: 'unverified', reason: HARNESS_STEER_REASONS.UNVERIFIED } as const;
 async function steeringGroup(t: TestContext, response: (params: Document) => unknown = () => delayedSteer) {
   const f = await groupFixture(t), to = 'worker', { workspaceId } = f;

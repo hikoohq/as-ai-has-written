@@ -4,10 +4,14 @@ import {
   Button,
   PaperSegmented,
   StatusBadge,
+  formatVortexError,
+  usePaperToast,
+  useUiBridge,
   type ActionMenuItem,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import { hasMemberQuotaScope, useWrittenIdentityContext } from "./v21-widgets.js";
+import { buildQuotaAuthLoginNavPayload } from "./identity-jump.js";
 import { resolveFullQuotaSnapshotForProjected } from "./identity-options.js";
 import { t } from "./i18n.js";
 import { fallbackOriginDisplayLabel, getFallbackActionGuard } from "./member-fallback.js";
@@ -21,6 +25,7 @@ import {
   isErrorSessionState,
   memberAvatarTone,
   memberDisplayName,
+  resolveMemberIdentity,
   statusLabel,
   statusTone,
   type Group,
@@ -84,8 +89,11 @@ const MemberCompactRow = memo(function MemberCompactRow({
   onRestoreFallback,
   onOpenContext,
 }: MemberCompactRowProps) {
+  const bridge = useUiBridge();
+  const toast = usePaperToast();
   const { identities, quotaMap } = useWrittenIdentityContext();
   const fullQuotaSnapshot = resolveFullQuotaSnapshotForProjected(live?.quota, quotaMap);
+  const hasQuotaAuthError = live?.quota?.errorKind === "auth";
   const displayName = memberDisplayName(member, identities);
   const statusPending = !statusesLoaded && !live;
   const state = live?.status.state ?? "stopped";
@@ -239,11 +247,34 @@ const MemberCompactRow = memo(function MemberCompactRow({
               </span>
             )}
           </span>
-          <MemberTelemetryChip metrics={live?.metrics} quota={live?.quota} fullSnapshot={fullQuotaSnapshot} variant="compact" />
+          <MemberTelemetryChip
+            metrics={live?.metrics}
+            quota={live?.quota}
+            fullSnapshot={fullQuotaSnapshot}
+            activeIdentity={resolveMemberIdentity(member, identities)}
+            variant="compact"
+          />
         </span>
       </button>
 
       <div className="written-mcompact-right">
+        {hasQuotaAuthError && bridge && (
+          <Button
+            size="small"
+            variant="quiet"
+            className="written-mcompact-restore-btn"
+            title={t("written.quota.authGoLoginTip", "当前账号凭据异常或已过期，点击前往「身份」重新登录")}
+            onClick={(e) => {
+              e.stopPropagation();
+              const payload = buildQuotaAuthLoginNavPayload(member, identities ?? [], "written-chat");
+              void bridge
+                .invoke("shell.navigate", payload)
+                .catch((err) => toast.push({ tone: "error", text: formatVortexError(err) }));
+            }}
+          >
+            {t("written.quota.goLogin", "去登录")}
+          </Button>
+        )}
         {fallback?.active && fallback.originRecovered && onRestoreFallback && (
           <Button
             size="small"
@@ -380,7 +411,7 @@ export function MembersPane({
           <button
             type="button"
             className="written-mcompact-link"
-            title={t("written.members.openWorkspaceTip", "前往「友AI之馆」查看仓库与工作区")}
+            title={t("written.members.openWorkspaceTip", "前往「工作区」查看仓库与工作区")}
             onClick={() => onOpenWorkspace(workspaceId)}
           >
             <span>{t("written.members.openWorkspace", "工作区 ↗")}</span>
@@ -469,7 +500,13 @@ export function MembersPane({
                     />
                     <span className="written-mcompact-text">
                       <span className="written-mcompact-name">{displayName}</span>
-                      <MemberTelemetryChip metrics={statuses.get(member.id)?.metrics} quota={statuses.get(member.id)?.quota} fullSnapshot={resolveFullQuotaSnapshotForProjected(statuses.get(member.id)?.quota, quotaMap)} variant="compact" />
+                      <MemberTelemetryChip
+                        metrics={statuses.get(member.id)?.metrics}
+                        quota={statuses.get(member.id)?.quota}
+                        fullSnapshot={resolveFullQuotaSnapshotForProjected(statuses.get(member.id)?.quota, quotaMap)}
+                        activeIdentity={resolveMemberIdentity(member, identities)}
+                        variant="compact"
+                      />
                     </span>
                     <StatusBadge tone="idle" plain>
                       {t("written.members.disabledShort", "停用")}

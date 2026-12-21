@@ -159,12 +159,12 @@ export function coverageNoteCopy(note: GroupUsageCoverageNote): string {
     case "gateway_offline_degraded":
       return t(
         "written.usage.note.gateway_offline_degraded",
-        "万径通 未启用：当前已完整统计本机离线日志、官方账号池与运行时消耗，并按内置主流模型参考价估算等效 API 费用；网关实流与自定义单价需万径通在线。",
+        "网关未启用：当前已完整统计本机离线日志、官方账号池与运行时消耗，并按内置主流模型参考价估算等效 API 费用；网关实流与自定义单价需网关在线。",
       );
     case "history_boundary":
       return t(
         "written.usage.note.history_boundary",
-        "实时归因自 0.3.23 起采集；更早记录依赖本机离线日志，不含无离线日志或未上报用量的历史会话。",
+        "当前支持实时归因采集；更早历史记录依赖本机离线日志，不含无离线日志或未上报用量的旧会话。",
       );
     case "quota_apportioned":
       return t(
@@ -463,7 +463,7 @@ export function GroupUsageBody({
       {(scopedData.dataMode === "local-only" || !scopedData.gatewayAvailable) && (
         <Notice
           tone="info"
-          title={t("written.usage.degradedTitle", "万径通 未在线")}
+          title={t("written.usage.degradedTitle", "网关未在线")}
           text={coverageNoteCopy("gateway_offline_degraded")}
         />
       )}
@@ -627,7 +627,7 @@ export function GroupUsageBody({
           title={t("written.usage.emptyTitle", "所选时段暂无 Token 消耗记录")}
           text={t(
             "written.usage.emptyText",
-            "成员完成对话回合或经由万径通 发起模型请求后，将在此按席位与实际执行身份汇总展示。",
+            "成员完成对话回合或经由网关发起模型请求后，将在此按席位与实际执行身份汇总展示。",
           )}
         />
       )}
@@ -784,11 +784,11 @@ export function GroupUsageDrawer({
               variant="primary"
               data-action="open-global-usage"
               disabled={!onNavigateSection && !bridge}
-              title={t("written.usage.openGlobalTitle", "前往主应用「用量」总账查看本组趋势、热力图与脱敏明细")}
+              title={t("written.usage.openGlobalTitle", "前往「用量」查看本组趋势、热力图与脱敏明细")}
               onClick={handleOpenGlobalUsage}
             >
               <Icon name="external" />
-              <span>{t("written.usage.openGlobal", "在全局用量中查看")}</span>
+              <span>{t("written.usage.openGlobal", "前往「用量」查看")}</span>
             </Button>
             <Button size="small" onClick={onClose}>
               {t("written.usage.close", "关闭")}

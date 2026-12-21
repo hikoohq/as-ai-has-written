@@ -3,13 +3,114 @@ import type { UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import { PaperTooltip, PopoverPortal, useAnchoredPopover, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { formatQuotaTelemetrySnippet } from "./QuotaAlertPill.js";
-import type { HarnessSessionMetrics } from "./types.js";
+import type { HarnessSessionMetrics, IdentityOption, StandardIdentityItem } from "./types.js";
+
+export interface EffectiveModelEffortInput {
+  overrideModel?: string | null;
+  overrideEffort?: string | null;
+  metrics?: Pick<HarnessSessionMetrics, "model"> | null;
+  activeIdentity?: Pick<IdentityOption | StandardIdentityItem, "model" | "reasoningEffort"> | null;
+}
+
+export interface EffectiveModelEffort {
+  model?: string;
+  reasoningEffort?: string;
+  label?: string;
+}
+
+export function resolveEffectiveModelEffort({
+  overrideModel,
+  overrideEffort,
+  metrics,
+  activeIdentity,
+}: EffectiveModelEffortInput): EffectiveModelEffort {
+  const model =
+    overrideModel?.trim() ||
+    metrics?.model?.trim() ||
+    activeIdentity?.model?.trim() ||
+    undefined;
+  const reasoningEffort =
+    overrideEffort?.trim() ||
+    activeIdentity?.reasoningEffort?.trim() ||
+    undefined;
+  if (!model && !reasoningEffort) return {};
+  const label = model
+    ? reasoningEffort
+      ? `${model} (${reasoningEffort})`
+      : model
+    : reasoningEffort;
+  return {
+    ...(model ? { model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(label ? { label } : {}),
+  };
+}
+
+export interface RelayHeaderTelemetryInput {
+  isActiveTurn: boolean;
+  activeMetrics?: HarnessSessionMetrics;
+  persistedIdentityKey?: string;
+  persistedIdentity?: Pick<IdentityOption | StandardIdentityItem, "model" | "reasoningEffort">;
+  persistedOverride?: { model?: string; reasoningEffort?: string };
+  selectedIdentityKey?: string;
+  selectedIdentity?: Pick<IdentityOption | StandardIdentityItem, "model" | "reasoningEffort">;
+  selectedOverride?: { model?: string; reasoningEffort?: string };
+}
+
+export interface RelayHeaderTelemetryResult {
+  metrics?: HarnessSessionMetrics;
+  activeIdentity?: Pick<IdentityOption | StandardIdentityItem, "model" | "reasoningEffort">;
+  overrideModel?: string;
+  overrideEffort?: string;
+}
+
+/**
+ * Resolves RelayWorkspaceView header telemetry without cross-identity mixing (U-5):
+ * - When a turn (or TUI) is actively running for identity A while the composer pre-selected identity B,
+ *   the header keeps showing A's live metrics and A's identity/override.
+ * - When idle and composer pre-selected a different identity B, drops A's stale metrics so B's standby
+ *   model/effort renders cleanly without mixing A's model with B's reasoningEffort.
+ */
+export function resolveRelayHeaderTelemetry(input: RelayHeaderTelemetryInput): RelayHeaderTelemetryResult {
+  const sameIdentity =
+    !input.persistedIdentityKey ||
+    !input.selectedIdentityKey ||
+    input.persistedIdentityKey === input.selectedIdentityKey;
+  if (input.isActiveTurn && input.persistedIdentityKey) {
+    return {
+      metrics: input.activeMetrics,
+      activeIdentity: input.persistedIdentity ?? input.selectedIdentity,
+      overrideModel: input.persistedOverride?.model,
+      overrideEffort: input.persistedOverride?.reasoningEffort,
+    };
+  }
+  if (!sameIdentity) {
+    return {
+      metrics: undefined,
+      activeIdentity: input.selectedIdentity,
+      overrideModel: input.selectedOverride?.model,
+      overrideEffort: input.selectedOverride?.reasoningEffort,
+    };
+  }
+  return {
+    metrics: input.activeMetrics,
+    activeIdentity: input.selectedIdentity ?? input.persistedIdentity,
+    overrideModel: input.selectedOverride?.model ?? input.persistedOverride?.model,
+    overrideEffort: input.selectedOverride?.reasoningEffort ?? input.persistedOverride?.reasoningEffort,
+  };
+}
 
 export interface MemberTelemetryChipProps {
   metrics?: HarnessSessionMetrics;
   quota?: UnifiedQuotaSnapshot | null;
   /** Untrimmed provider/account snapshot; hover tooltip expands every bucket with active ones pinned. */
   fullSnapshot?: UnifiedQuotaSnapshot | null;
+  /** Active (or currently active fallback) identity metadata for effective model + reasoning effort display. */
+  activeIdentity?: Pick<IdentityOption | StandardIdentityItem, "model" | "reasoningEffort"> | null;
+  /** Session-level model override (e.g. relay temporary override). */
+  overrideModel?: string | null;
+  /** Session-level reasoning effort override (e.g. relay temporary override). */
+  overrideEffort?: string | null;
   variant?: "compact" | "header";
   /** When a dedicated QuotaAlertPill is adjacent, suppress duplicate inline low/exhausted text in header chip while keeping tooltip partition. */
   hideInlineAlertQuota?: boolean;
@@ -35,23 +136,28 @@ function formatPreciseSpeed(rate: number): string {
   return rate.toFixed(1).replace(/\.0$/, "");
 }
 
-export function MemberTelemetryChip({
+export interface MemberTelemetryDisplayModel {
+  effectiveModel: EffectiveModelEffort;
+  tone: TelemetryTone;
+  ctxPctLabel: string | null;
+  ctxDetailLabel: string | null;
+  speedLabel: string | null;
+  quotaSnippet: ReturnType<typeof formatQuotaTelemetrySnippet>;
+  showInlineQuota: boolean;
+  tooltipLabel: string;
+}
+
+export function buildMemberTelemetryDisplay({
   metrics,
   quota,
   fullSnapshot,
+  activeIdentity,
+  overrideModel,
+  overrideEffort,
   variant = "compact",
   hideInlineAlertQuota = false,
-}: MemberTelemetryChipProps) {
-  useUiLocale();
+}: MemberTelemetryChipProps): MemberTelemetryDisplayModel | null {
   const isHeader = variant === "header";
-  const [tapTipOpen, setTapTipOpen] = useState(false);
-  const closeTapTip = useCallback(() => setTapTipOpen(false), []);
-  const { anchorRef, popoverRef } = useAnchoredPopover<HTMLButtonElement, HTMLDivElement>(
-    isHeader && tapTipOpen,
-    closeTapTip,
-    { align: "start", offset: 6, matchWidth: false },
-  );
-
   const pct =
     metrics && typeof metrics.contextPercent === "number" && Number.isFinite(metrics.contextPercent)
       ? Math.max(0, Math.min(100, Math.round(metrics.contextPercent)))
@@ -80,6 +186,13 @@ export function MemberTelemetryChip({
 
   const hasContext = pct !== undefined || (used !== undefined && used > 0);
   const hasMetrics = hasContext || rate !== undefined;
+  const effectiveModel = resolveEffectiveModelEffort({
+    overrideModel,
+    overrideEffort,
+    metrics,
+    activeIdentity,
+  });
+  const hasModel = Boolean(effectiveModel.label);
 
   const quotaSnippet = formatQuotaTelemetrySnippet(quota, fullSnapshot);
   const showInlineQuota =
@@ -87,8 +200,8 @@ export function MemberTelemetryChip({
     Boolean(quotaSnippet) &&
     !(hideInlineAlertQuota && (quota?.state === "low" || quota?.state === "exhausted"));
 
-  // 264px compact sidebar strictly keeps ZERO extra inline footprint when no live metrics exist.
-  if (!hasMetrics && !showInlineQuota) return null;
+  // Keep ZERO extra inline footprint when neither live metrics, effective model/effort, nor quota exist.
+  if (!hasMetrics && !showInlineQuota && !hasModel) return null;
 
   const metricsTone: TelemetryTone =
     pct !== undefined && pct >= 90 ? "error" : pct !== undefined && pct >= 80 ? "warn" : "normal";
@@ -149,14 +262,80 @@ export function MemberTelemetryChip({
       tipParts.push(t("written.metrics.tipSpeed", "速度 {rate} tok/s", { rate: precise }));
     }
   }
-  if (metrics?.model?.trim()) {
-    tipParts.push(t("written.metrics.tipModel", "模型 {model}", { model: metrics.model.trim() }));
+  if (effectiveModel.model && effectiveModel.reasoningEffort) {
+    tipParts.push(
+      t("written.metrics.tipModelEffort", "模型 {model} · 思考档位 {effort}", {
+        model: effectiveModel.model,
+        effort: effectiveModel.reasoningEffort,
+      }),
+    );
+  } else if (effectiveModel.model) {
+    tipParts.push(t("written.metrics.tipModel", "模型 {model}", { model: effectiveModel.model }));
+  } else if (effectiveModel.reasoningEffort) {
+    tipParts.push(
+      t("written.metrics.tipEffort", "思考档位 {effort}", { effort: effectiveModel.reasoningEffort }),
+    );
   }
 
   const tooltipLabel = [tipParts.join(" · "), quotaSnippet?.tooltip].filter(Boolean).join(" | ");
+  return {
+    effectiveModel,
+    tone,
+    ctxPctLabel,
+    ctxDetailLabel,
+    speedLabel,
+    quotaSnippet,
+    showInlineQuota,
+    tooltipLabel,
+  };
+}
+
+export function MemberTelemetryChip(props: MemberTelemetryChipProps) {
+  useUiLocale();
+  const variant = props.variant ?? "compact";
+  const isHeader = variant === "header";
+  const [tapTipOpen, setTapTipOpen] = useState(false);
+  const closeTapTip = useCallback(() => setTapTipOpen(false), []);
+  const { anchorRef, popoverRef } = useAnchoredPopover<HTMLButtonElement, HTMLDivElement>(
+    isHeader && tapTipOpen,
+    closeTapTip,
+    { align: "start", offset: 6, matchWidth: false },
+  );
+
+  const display = buildMemberTelemetryDisplay(props);
+  if (!display) return null;
+  const {
+    effectiveModel,
+    tone,
+    ctxPctLabel,
+    ctxDetailLabel,
+    speedLabel,
+    quotaSnippet,
+    showInlineQuota,
+    tooltipLabel,
+  } = display;
 
   const chipBody = (
     <>
+      {effectiveModel.label && (
+        <span className="written-telemetry-model" data-telemetry-model="">
+          {effectiveModel.model ? (
+            <>
+              <span className="written-telemetry-model-name">{effectiveModel.model}</span>
+              {effectiveModel.reasoningEffort && (
+                <span className="written-telemetry-effort">({effectiveModel.reasoningEffort})</span>
+              )}
+            </>
+          ) : (
+            <span className="written-telemetry-effort">{effectiveModel.reasoningEffort}</span>
+          )}
+        </span>
+      )}
+      {effectiveModel.label && (ctxPctLabel || speedLabel) && (
+        <span className="written-telemetry-sep written-telemetry-sep--model" aria-hidden="true">
+          ·
+        </span>
+      )}
       {ctxPctLabel && (
         <span className="written-telemetry-ctx">
           <span className="written-telemetry-ctx-pct">{ctxPctLabel}</span>
@@ -171,7 +350,7 @@ export function MemberTelemetryChip({
       {speedLabel && <span className="written-telemetry-speed">{speedLabel}</span>}
       {showInlineQuota && quotaSnippet && (
         <>
-          {(ctxPctLabel || speedLabel) && (
+          {(effectiveModel.label || ctxPctLabel || speedLabel) && (
             <span className="written-telemetry-sep written-telemetry-sep--quota" aria-hidden="true">
               ·
             </span>

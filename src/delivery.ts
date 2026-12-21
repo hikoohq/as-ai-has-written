@@ -591,7 +591,7 @@ export class DeliveryQueue {
     if (scope && isBlockingExhaustion(snapshot)) {
       const bucket = quotaWarning(snapshot, true)?.bucket ?? scope.bucket;
       if (scope.scope === 'gateway') throw failedPrecondition(
-        '该成员会话绑定的模型网关额度已耗尽，请在「万径通」恢复额度，或切换身份并重启成员后重试。',
+        '该成员会话绑定的模型网关额度已耗尽，请在「网关」恢复额度，或切换身份并重启成员后重试。',
         { code: 'GATEWAY_QUOTA_EXHAUSTED', gatewayId: scope.id },
       );
       if (scope.scope === 'harness' && bucket) throw failedPrecondition(

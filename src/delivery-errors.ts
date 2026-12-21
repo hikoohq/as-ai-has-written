@@ -18,8 +18,8 @@ const reviewedNotSentMessages = new Set([
   'Antigravity 桌面端未能接收该条消息，请确认桌面端处于就绪状态后重试。',
 ]);
 const reasons = new Map([
-  ['LOGIN_REQUIRED', '所选 AI 引擎还没有登录，请先在「命途」完成登录'],
-  ['CLI_UNSUPPORTED', '当前程序与 Hikoo 不兼容，请在「命途」检查引擎路径'],
+  ['LOGIN_REQUIRED', '所选 AI 引擎还没有登录，请先在「身份」完成登录'],
+  ['CLI_UNSUPPORTED', '当前程序与 Hikoo 不兼容，请在「身份」检查引擎路径'],
   ['MODEL_REQUIRED', '当前 AI 引擎还没有选择可用模型'],
   ['HARNESS_UNAVAILABLE', '所选 AI 引擎暂时不可用'],
   ['MACOS_PERMISSION_DENIED', 'Hikoo 缺少 macOS 桌面控制权限，请在「系统设置 → 隐私与安全性」中授予「辅助功能」或「自动化」权限后重试'],

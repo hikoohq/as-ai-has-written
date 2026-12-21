@@ -53,7 +53,7 @@ export const WRITTEN_ERROR_OVERRIDES: VortexErrorOverrides = {
       : [];
     return t(
       "written.relay.delete.residualWorktrees",
-      "存在无法自动清理的历史残余工作树，已保留该线程账本，请前往「友AI之馆」检查处理：\n{paths}",
+      "存在无法自动清理的历史残余工作树，已保留该线程账本，请前往「工作区」检查处理：\n{paths}",
       { paths: paths.join("\n") },
     );
   },

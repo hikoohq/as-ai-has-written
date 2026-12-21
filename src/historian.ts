@@ -217,7 +217,7 @@ export class HistorianService {
 
   private requireFeatureEnabled() {
     if (!isHistorianFeatureEnabled(this.historianMode))
-      throw failedPrecondition('忆庭功能即将上线，当前暂未开放。', { code: HISTORIAN_COMING_SOON_CODE });
+      throw failedPrecondition('知识库功能即将上线，当前暂未开放。', { code: HISTORIAN_COMING_SOON_CODE });
   }
 
   private global() { return readGlobalHistorianConfigWithDiagnostic(this.store.home); }
@@ -370,7 +370,7 @@ export class HistorianService {
   private async writeEntry(scope: KnowledgeScope, relativePath: string, content: string, mode: KnowledgeWriteMode, startRoot?: string) {
     const targets = await this.entryTargets(scope, startRoot);
     if (scope.tier !== 'global') await preflightTarget(this.knowledge.resolveFolder(scope, targets));
-    if (this.disposed) throw failedPrecondition('忆庭已停止。');
+    if (this.disposed) throw failedPrecondition('知识库已停止。');
     return this.knowledge.save(scope, relativePath, content, mode, targets);
   }
 
@@ -432,7 +432,7 @@ export class HistorianService {
   async groupRun({ workspaceId, scope = 'workspace', repoId, reason, note, maxMessages }: z.infer<typeof historianInputs.run>) {
     this.requireFeatureEnabled();
     if (this.running(workspaceId) || this.ticking.has(workspaceId))
-      throw failedPrecondition('该工作区已有忆庭归档任务正在运行，请稍候。', { code: 'HISTORIAN_BUSY' });
+      throw failedPrecondition('该工作区已有知识库归档任务正在运行，请稍候。', { code: 'HISTORIAN_BUSY' });
     const hint = [reason && '触发原因：' + reason, note].filter(Boolean).join('\n');
     this.ticking.add(workspaceId);
     try {
@@ -445,9 +445,9 @@ export class HistorianService {
 
   private async checkedIdentity(selection: Selection) {
     const { identityId, harnessId } = selection, id = identityId ?? harnessId;
-    if (!id) throw failedPrecondition('请先选择忆庭身份或默认 Harness。', { code: 'HISTORIAN_IDENTITY_REQUIRED' });
+    if (!id) throw failedPrecondition('请先选择知识库身份或默认 Harness。', { code: 'HISTORIAN_IDENTITY_REQUIRED' });
     await readResource(this.store.home, identityId ? 'identity' : 'harness', id).catch(error => {
-      if (absent(error)) throw notFound('忆庭身份不存在，请重新选择。', { code: 'HISTORIAN_IDENTITY_NOT_FOUND' });
+      if (absent(error)) throw notFound('知识库身份不存在，请重新选择。', { code: 'HISTORIAN_IDENTITY_NOT_FOUND' });
       throw error;
     });
     return { identityId, harnessId };
@@ -468,7 +468,7 @@ export class HistorianService {
       await mkdir(defaultCwd, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
       if (!(await lstat(defaultCwd)).isDirectory()) throw invalidArgument('Expected a global knowledge directory.');
     }
-    if (this.disposed) throw failedPrecondition('忆庭已停止。');
+    if (this.disposed) throw failedPrecondition('知识库已停止。');
     const instruction = [input.instruction ?? effective.config.defaultInstruction ?? defaultInstruction, hint].filter(Boolean).join('\n');
     const started = this.runner.start({ ...identity, instruction, sources, sourceKind, targetTier, workspaceId, repoId, cwd: location?.root, defaultCwd, topic });
     if (location) this.origins.set(started.jobId, { root: location.root, automatic });
@@ -539,7 +539,7 @@ export class HistorianService {
       if (this.schedules.get(id)?.minutes === minutes) continue;
       this.clearSchedule(id);
       const timer = setInterval(() => {
-        void this.tick(id).catch(error => this.logger.warn('忆庭周期提炼失败。', { workspaceId: id, message: String(error) }));
+        void this.tick(id).catch(error => this.logger.warn('知识库周期提炼失败。', { workspaceId: id, message: String(error) }));
       }, minutes * 60_000).unref();
       this.schedules.set(id, { minutes, timer });
     }

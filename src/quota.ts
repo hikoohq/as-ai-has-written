@@ -89,6 +89,13 @@ function resolveQuotaIdentity(ref: { identity?: string; harness?: string } | und
   return identityRef && catalog && resolveIdentity(catalog.resources, identityRef, {}, true);
 }
 
+function quotaPoolOf(ref: { identity?: string; harness?: string }, catalog: Catalog) {
+  const resolved = resolveQuotaIdentity(ref, catalog);
+  if (resolved?.harness && resolveSessionRoute(resolved.identity).mode === 'account-pool') {
+    return { targetId: resolved.harness.targetId, model: resolved.options.model };
+  }
+}
+
 /** Resolves the declared quota buckets for a member/secretary identity's effective model. */
 export async function effectiveModelBuckets(ref: { identity?: string; harness?: string } | undefined,
   catalog: Catalog | undefined, session: SessionQuota | undefined, resolve: QuotaBucketsResolver): Promise<readonly string[] | undefined> {
@@ -104,10 +111,10 @@ async function resolveScopedBuckets(
   session?: SessionQuota, bucketedTargets = quota.bucketedTargets(),
 ): Promise<{ scope?: QuotaScopeRef; buckets?: readonly string[]; poolExhausted?: true; poolSnapshot?: UnifiedQuotaSnapshot }> {
   const scope = quotaScopeOf(ref, catalog, session, bucketedTargets);
-  const resolved = scope ? undefined : resolveQuotaIdentity(ref, catalog);
-  if (!scope && resolved?.harness && resolved.identity?.accountPool) {
-    const { targetId } = resolved.harness;
-    const buckets = await quota.resolveModelBuckets(targetId, resolved.options.model);
+  const pool = scope ? undefined : quotaPoolOf(ref, catalog);
+  if (pool) {
+    const { targetId, model } = pool;
+    const buckets = await quota.resolveModelBuckets(targetId, model);
     return { buckets, ...await quota.resolvePoolScope(targetId, buckets) };
   }
   const buckets = scope && scope.scope !== 'gateway'
@@ -292,10 +299,14 @@ export class GatewayQuota {
     return this.accountsRead = read;
   }
 
+  private async poolAccounts(targetId: string) {
+    return (await this.readAccounts())?.filter(account => account.targetId === targetId);
+  }
+
   async resolvePoolScope(targetId: string, buckets?: readonly string[]) {
-    const accounts = await this.readAccounts();
+    const accounts = await this.poolAccounts(targetId);
     if (!accounts) return {};
-    const rows = accounts.filter(account => account.targetId === targetId).map(account => {
+    const rows = accounts.map(account => {
       const scope: QuotaScopeRef = { scope: 'account', id: account.id };
       const quota = this.getScope(scope) ?? account.quota;
       return { ...account, quota };
@@ -307,10 +318,36 @@ export class GatewayQuota {
       const snapshot = rows.find(row => row.id === selectedAccountId)?.quota;
       return { scope, ...(snapshot && { poolSnapshot: projectQuotaForBuckets(projectQuotaSnapshot(snapshot, now), buckets) }) };
     }
-    const first = candidates.find(candidate => candidate.resetsAt === earliestResetAt) ?? candidates[0];
-    const poolSnapshot: UnifiedQuotaSnapshot | undefined = first && { scope: 'account', scopeId: first.accountId,
-      state: 'exhausted', source: 'adapter-query', checkedAt: new Date(now).toISOString(), ...(earliestResetAt && { resetsAt: earliestResetAt }) };
-    return { poolExhausted: true as const, poolSnapshot };
+    const enabled = candidates.filter(candidate => candidate.enabled);
+    if (!enabled.length) return {};
+    const checkedAt = new Date(now).toISOString();
+    if (enabled.every(candidate => candidate.tier === 'exhausted' || candidate.tier === 'cooldown')) {
+      const first = enabled.find(candidate => candidate.resetsAt === earliestResetAt) ?? enabled[0];
+      const poolSnapshot: UnifiedQuotaSnapshot = { scope: 'account', scopeId: first.accountId,
+        state: 'exhausted', source: 'adapter-query', checkedAt, ...(earliestResetAt && { resetsAt: earliestResetAt }) };
+      return { poolExhausted: true as const, poolSnapshot };
+    }
+    const authSnapshot = rows.find(row => row.enabled !== false && row.quota?.errorKind === 'auth')?.quota;
+    if (authSnapshot) {
+      return { poolSnapshot: authSnapshot.state === 'exhausted' ? { ...authSnapshot, state: 'unknown' as const } : authSnapshot };
+    }
+    const authCandidate = enabled.find(candidate => candidate.tier === 'unavailable' &&
+      (candidate.reason === 'auth' || candidate.reason === 'logged-out'));
+    if (!authCandidate) return {};
+    const poolSnapshot: UnifiedQuotaSnapshot = { scope: 'account', scopeId: authCandidate.accountId,
+      state: 'unknown', source: 'adapter-query', checkedAt, errorKind: 'auth' };
+    return { poolSnapshot };
+  }
+
+  async resolveRefreshScopes(ref: { identity?: string; harness?: string }, catalog: Catalog, session?: SessionQuota, auto?: boolean): Promise<QuotaScopeRef[]> {
+    const scope = quotaScopeOf(ref, catalog, session, this.bucketedTargets());
+    if (scope) return [scope];
+    const pool = quotaPoolOf(ref, catalog);
+    if (!pool) return [];
+    const accounts = await this.poolAccounts(pool.targetId) ?? [];
+    return accounts.filter(account => account.enabled !== false &&
+      (account.lastAuthState !== 'logged-out' || (auto !== true && account.isNative !== true)))
+      .map(({ id }) => ({ scope: 'account', id }));
   }
 
   getScopeForBuckets(scope?: QuotaScopeRef, buckets?: readonly string[] | null): UnifiedQuotaSnapshot | undefined {

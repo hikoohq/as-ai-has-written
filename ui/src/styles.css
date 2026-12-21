@@ -4324,7 +4324,8 @@ b .written-mention-inline {
   color: var(--sp-ink);
 }
 
-.written-quota-alert-pill[data-level="exhausted"] {
+.written-quota-alert-pill[data-level="exhausted"],
+.written-quota-alert-pill[data-level="auth"] {
   border-color: var(--sp-tone-error);
   background: var(--sp-tone-error-soft);
   color: var(--sp-ink);
@@ -4338,7 +4339,8 @@ b .written-mention-inline {
   background: var(--sp-tone-waiting);
 }
 
-.written-quota-alert-pill[data-level="exhausted"] .written-quota-alert-dot {
+.written-quota-alert-pill[data-level="exhausted"] .written-quota-alert-dot,
+.written-quota-alert-pill[data-level="auth"] .written-quota-alert-dot {
   background: var(--sp-tone-error);
 }
 
@@ -5026,6 +5028,33 @@ b .written-mention-inline {
   min-width: 0;
   display: grid;
   gap: 6px;
+}
+
+.written-avatar-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.written-avatar-picker-row > .sp-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.written-avatar-picker-upload-btn {
+  flex: none;
+  white-space: nowrap;
+}
+
+.written-avatar-picker-meta {
+  min-width: 0;
+}
+
+.written-relay-create-footer-hint {
+  margin-right: auto;
+  font-size: var(--sp-text-data-small);
+  color: var(--sp-ink-3);
 }
 
 /* Keep portrait/arbitrary-aspect avatar images locked to the 1:1 padding box without clipping status dots */

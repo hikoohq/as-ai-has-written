@@ -15,6 +15,7 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { ChatPreviews } from "./chat-previews.js";
+import { buildForwardTargetsSignature } from "./chat-timeline-memo.js";
 import {
   buildArchiveCompletedPlan,
   buildUndoArchivedCompletedItems,
@@ -188,9 +189,16 @@ export function ChatWorkbenchPage({
 
   const secretaries = catalog.secretaries ?? [];
   const relayThreads = catalog.relayThreads ?? [];
+  const forwardTargetsSig = buildForwardTargetsSignature({
+    groups: catalog.groups,
+    secretaries,
+    relayThreads,
+    loading: !loaded,
+  });
   const forwardTargets = useMemo(
     () => ({ groups: catalog.groups, secretaries, relayThreads, loading: !loaded }),
-    [catalog.groups, secretaries, relayThreads, loaded],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [forwardTargetsSig],
   );
   const activeSecretaryId = parseSecretaryId(selectedId);
   const activeRelay = parseRelaySelection(selectedId);
@@ -618,7 +626,7 @@ export function ChatWorkbenchPage({
         text: msg,
         durationMs: 6500,
         action: {
-          label: t("written.relay.subagent.viewInLibrary", "前往友AI之馆查看"),
+          label: t("written.relay.subagent.viewInLibrary", "前往工作区查看"),
           onClick: () => {
             setDeleteTarget(null);
             onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, tab: "branches" });
@@ -753,7 +761,14 @@ export function ChatWorkbenchPage({
               onBack={mobileBack}
               onRefreshList={onRefreshCatalog}
               onOpenWorkspace={openWorkspaceWithReveal}
-              onOpenSecretaryConfig={(id) => onNavigateSection({ section: "secretary", secretaryId: id })}
+              onOpenSecretaryConfig={(id, opts) =>
+                onNavigateSection({
+                  section: "secretary",
+                  secretaryId: id,
+                  ...(opts?.subTab ? { tab: opts.subTab } : {}),
+                  ...(opts?.focus === "identity" ? { action: "focus-identity" } : {}),
+                })
+              }
               onStatus={onStatus}
               onAtBottomChange={onSessionAtBottomChange}
               onSessionDeleted={onSessionDeleted}

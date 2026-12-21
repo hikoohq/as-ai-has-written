@@ -582,7 +582,10 @@ export function parseFallbackPolicyPreview(raw: unknown): FallbackPolicyConfig |
   const obj = raw as Record<string, unknown>;
   const mode = obj.mode === "auto" ? "auto" : obj.mode === "prompt" ? "prompt" : undefined;
   const maxWaitHours =
-    typeof obj.maxWaitHours === "number" && Number.isFinite(obj.maxWaitHours) && obj.maxWaitHours >= 0
+    typeof obj.maxWaitHours === "number" &&
+    Number.isFinite(obj.maxWaitHours) &&
+    obj.maxWaitHours >= 0 &&
+    obj.maxWaitHours <= 720
       ? obj.maxWaitHours
       : undefined;
   if (mode === undefined && maxWaitHours === undefined) return undefined;

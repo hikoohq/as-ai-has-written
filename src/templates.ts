@@ -6,7 +6,7 @@ import { alreadyExists, conflict, failedPrecondition, invalidArgument, isExecuti
 import { checkId, configDigest, normalizeUserTags, object, readMarketAdoptedIds, readUserTagsFile, resolveResourceUserTags,
   type Document, type Selection } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema, readJsonFile, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
-import { marketProvenanceSchema } from './contract.js';
+import { marketProvenanceSchema, storedFallbackConfigSchema } from './contract.js';
 import { sanitizePortableOrgChart, type OrgChartDocument } from './org-chart.js';
 import { memberRef } from './rules.js';
 import { groupDocument, type ProjectGroup } from './store.js';
@@ -89,13 +89,15 @@ async function createTemplateFile(path: string, document: Document) {
 }
 
 function readTemplate(value: unknown): GroupTemplateRecord {
-  const { specVersion, updatedAt } = object(value, 'template');
+  const document = object(value, 'template');
+  const { specVersion, updatedAt } = document;
   if (typeof specVersion !== 'string' || !/^1(?:\.\d+){0,2}$/.test(specVersion)
     || typeof updatedAt !== 'string' || !Number.isFinite(Date.parse(updatedAt))) {
     throw invalidArgument('Invalid group template metadata.');
   }
   const { orgChart: _rawOrgChart, ...metadata } = parseWithSchema(templateMetadataSchema, value, 'group template metadata');
-  const parsedGroup = groupDocument(value);
+  const fallback = parseWithSchema(storedFallbackConfigSchema.optional(), document.fallback, 'group template fallback');
+  const parsedGroup = groupDocument({ ...document, fallback });
   const orgChart = extractOrgChart(value, parsedGroup);
   return {
     specVersion: '1', updatedAt, ...metadata, source: metadata[MARKET_MARKER] ? 'market' : metadata.source ?? 'local',
@@ -262,13 +264,13 @@ export class GroupTemplates {
     });
   }
 
-  private async marketSnapshot(path: string) {
+  private async marketSnapshot(path: string): Promise<{ document: Document; revision: string } | undefined> {
     const info = await statIfPresent(path);
     if (!info) return;
     if (!info.isFile()) throw failedPrecondition('Expected a regular group template file.');
     const document = object(await readJsonFile(path), 'group template');
-    readTemplate(document);
-    return { document, revision: configDigest({ ...document, updatedAt: undefined }) };
+    const { fallback } = readTemplate(document);
+    return { document: { ...document, ...(fallback && { fallback }) }, revision: configDigest({ ...document, updatedAt: undefined }) };
   }
 
   async marketExport(id: string) {

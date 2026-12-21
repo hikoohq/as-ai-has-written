@@ -43,6 +43,18 @@ import {
   type SecretarySummary,
 } from "./types.js";
 
+export function matchesChannelStateFilter(
+  acc: Pick<ChannelAccountItem, "state" | "lastError">,
+  stateFilter: readonly string[],
+): boolean {
+  if (stateFilter.length === 0) return true;
+  if (stateFilter.includes(acc.state)) return true;
+  if (stateFilter.includes("error") && acc.state === "reconnecting" && Boolean(acc.lastError?.trim())) {
+    return true;
+  }
+  return false;
+}
+
 export interface ExternalChannelsTabProps {
   channelGroups: ChannelPluginGroup[];
   networkRouting?: NetworkRoutingConfig;
@@ -203,7 +215,7 @@ export function ExternalChannelsTab({
     const boundFilter = filter.values.bound ?? [];
     const platformFilter = filter.values.platform ?? [];
     return accounts.filter((acc) => {
-      if (stateFilter.length > 0 && !stateFilter.includes(acc.state)) return false;
+      if (!matchesChannelStateFilter(acc, stateFilter)) return false;
       if (platformFilter.length > 0 && !platformFilter.includes(acc.pluginId)) return false;
       if (boundFilter.length > 0) {
         const key = acc.secretaryId ? "bound" : "unbound";
@@ -361,7 +373,14 @@ export function ExternalChannelsTab({
                 <span>{t("written.channels.new", "新建账号")}</span>
               </Button>
             )}
-            <Button size="small" variant="quiet" busy={loading} onClick={() => void onRefresh()}>
+            <Button
+              size="small"
+              variant="quiet"
+              busy={loading}
+              aria-label={t("written.action.refresh", "刷新")}
+              title={t("written.action.refresh", "刷新")}
+              onClick={() => void onRefresh()}
+            >
               <Icon name="refresh" />
             </Button>
           </>
@@ -418,37 +437,16 @@ export function ExternalChannelsTab({
                   }
                   text={
                     accounts.length
-                      ? "调整状态、平台或关键词筛选试试。"
+                      ? t("written.channels.noMatchText", "调整状态、平台或关键词筛选试试。")
                       : channelGroups.length
                         ? t(
                             "written.channels.emptyNoAccountsText",
-                            "点「新建账号」在同一渠道下添加多个独立机器人/账号并按 N:1 挂载给秘书，或从市场安装更多渠道插件。",
+                            "点上方「新建账号」或右侧按钮添加独立机器人/账号并绑定给秘书，也可从市场安装更多渠道插件。",
                           )
                         : t(
                             "written.channels.emptyNoPluginsText",
                             "从外部渠道市场安装官方或社区聊天渠道插件，在手机上随时联系秘书。",
                           )
-                  }
-                  actions={
-                    !loading && !accounts.length ? (
-                      <>
-                        {channelGroups.length > 0 && (
-                          <Button size="small" variant="primary" onClick={openCreateDrawer}>
-                            <Icon name="plus" />
-                            <span>{t("written.channels.new", "新建账号")}</span>
-                          </Button>
-                        )}
-                        <Button
-                          size="small"
-                          variant={channelGroups.length > 0 ? "default" : "primary"}
-                          data-action="open-channel-market"
-                          onClick={() => guardUnsavedThen(onOpenMarket)}
-                        >
-                          <Icon name="globe" />
-                          <span>{t("written.market.installFromMarket", "从市场安装")}</span>
-                        </Button>
-                      </>
-                    ) : undefined
                   }
                 />
               )
@@ -481,10 +479,10 @@ export function ExternalChannelsTab({
             <div className="written-empty-center">
               <EmptyState
                 center
-                title={t("written.channels.emptyCenterTitle", "外部渠道多账号收口中心")}
+                title={t("written.channels.emptyCenterTitle", "外部渠道账号管理")}
                 text={t(
                   "written.channels.emptyCenterText",
-                  "支持同一平台新建多个独立账号（独立 Vault 凭据与运行态），严格 N:1 挂载给秘书（1 账号 ≤ 1 秘书，1 秘书可挂多账号）。",
+                  "支持同一平台添加多个独立账号，凭据在本地加密隔离保存；每个账号仅绑定 1 位秘书，1 位秘书可同时挂载多个账号。",
                 )}
                 actions={
                   <>
@@ -529,8 +527,8 @@ export function ExternalChannelsTab({
         open={createOpen}
         size="md"
         busy={creating}
-        eyebrow="单渠道多账号实例 · N:1 归属秘书"
-        title="新建外部渠道账号"
+        eyebrow={t("written.channels.create.eyebrow", "单渠道多账号 · 独立绑定秘书")}
+        title={t("written.channels.create.title", "新建外部渠道账号")}
         onClose={() => {
           if (!creating) setCreateOpen(false);
         }}
@@ -538,7 +536,10 @@ export function ExternalChannelsTab({
         <form className="sp-form" noValidate onSubmit={(e) => void handleCreateAccount(e)}>
           <Notice
             tone="info"
-            text="同平台可创建任意多个账号（如多个飞书应用、多个 Telegram Bot），每个账号独立隔离 Vault 凭据与运行态，且仅归属 1 位秘书防串线。"
+            text={t(
+              "written.channels.create.notice",
+              "同平台可创建任意多个账号（如多个飞书应用、多个 Telegram 机器人），每个账号的凭据与运行态独立加密隔离，且仅绑定 1 位秘书防串线。",
+            )}
           />
           <Field label="选择渠道平台" required>
             <Select

@@ -472,7 +472,7 @@ export class RelayService {
         await this.disk.saveSubagents(state);
         this.changed(scope);
       }
-      const message = ['历史工作树未能清理，请前往友AI之馆处理。', ...blocked.map(({ path, reason }) => path + ' · ' + reason)].join('\n');
+      const message = ['历史工作树未能清理，请前往「工作区」处理。', ...blocked.map(({ path, reason }) => path + ' · ' + reason)].join('\n');
       throw failedPrecondition(message, { code: 'RELAY_WORKTREE_CLEANUP_FAILED', paths: [...new Set(blocked.map(row => row.path))] });
     }
   }

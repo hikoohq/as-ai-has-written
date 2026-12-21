@@ -99,12 +99,12 @@ export function GroupServicesDrawer({
                   data-action="open-workspace-services"
                   title={t(
                     "written.services.openGlobalTitle",
-                    "前往友AI之馆查看本工作区完整服务配置与跨工作区全局端口占用",
+                    "前往工作区查看本工作区完整服务配置与跨工作区全局端口占用",
                   )}
                   onClick={handleOpenGlobalServices}
                 >
                   <Icon name="external" />
-                  <span>{t("written.services.openGlobal", "在友AI之馆管理")}</span>
+                  <span>{t("written.services.openGlobal", "在工作区管理")}</span>
                 </Button>
               )}
               <Button size="small" onClick={handleRequestClose}>

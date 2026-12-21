@@ -11,6 +11,7 @@ import {
   isErrorSessionState,
   memberAvatarTone,
   memberDisplayName,
+  resolveMemberIdentity,
   statusLabel,
   statusTone,
   type Group,
@@ -226,7 +227,11 @@ const OrgTreeSidebarRow = memo(function OrgTreeSidebarRow({
               )}
             </div>
           )}
-          <MemberTelemetryChip metrics={live?.metrics} variant="compact" />
+          <MemberTelemetryChip
+            metrics={live?.metrics}
+            activeIdentity={resolveMemberIdentity(member, identities)}
+            variant="compact"
+          />
         </div>
       </button>
       {!standby && (

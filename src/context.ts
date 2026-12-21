@@ -128,8 +128,8 @@ const archiveCapability = 'sessions.archive';
 const echoesPlugin = 'hikoo.echoes-of-ai';
 const echoesUnavailable = (method: string) => failedPrecondition(
   method === 'echoes.list' || method === 'echoes.historian.collectSources'
-    ? '需要会话档案应用（请启用或升级「AI 的回响」插件）以使用历史会话提炼。'
-    : '未安装或未启用「AI的回响（hikoo.echoes-of-ai）」插件，暂时无法读取或检索成员上下文。',
+    ? '需要会话档案应用（请启用或升级「历史会话」插件）以使用历史会话提炼。'
+    : '未安装或未启用「历史会话（hikoo.echoes-of-ai）」插件，暂时无法读取或检索成员上下文。',
   { code: 'ECHOES_UNAVAILABLE' },
 );
 
@@ -257,7 +257,7 @@ async function searchCoreMemberContext(host: PluginHostBridge, workspaceId: stri
   }
   return {
     hits, degraded: true, searchMode: 'fallback-scan',
-    warnings: [{ code: 'ECHOES_UNAVAILABLE', message: '未启用会话档案应用（AI的回响），当前检索已降级为核心会话记录简单文本匹配，仅覆盖当前工作区近期记录。' },
+    warnings: [{ code: 'ECHOES_UNAVAILABLE', message: '未启用会话档案应用（历史会话），当前检索已降级为核心会话记录简单文本匹配，仅覆盖当前工作区近期记录。' },
       ...scanWarnings],
   };
 }

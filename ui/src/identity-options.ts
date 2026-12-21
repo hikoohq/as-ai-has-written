@@ -171,6 +171,7 @@ function resolveAccountPoolSnapshot(
   activeAccountId?: string;
   quota?: UnifiedQuotaSnapshot;
   quotaFullSnapshot?: UnifiedQuotaSnapshot;
+  authError?: boolean;
 } {
   const targetId = item.targetId?.trim();
   if (!targetId || !quotaAccounts?.length) return {};
@@ -218,12 +219,38 @@ function resolveAccountPoolSnapshot(
     };
   }
 
-  const enabledExhausted = decision.candidates.some(
-    (cand) => cand.enabled && (cand.tier === "exhausted" || cand.tier === "cooldown"),
+  const enabledAccounts = targetAccounts.filter((acc) => acc.enabled);
+  const enabledAuthAccount = enabledAccounts.find(
+    (acc) => acc.quota?.errorKind === "auth" || acc.lastAuthState === "logged-out",
   );
-  if (!enabledExhausted) return {};
+  const enabledCandidates = decision.candidates.filter((cand) => cand.enabled);
+  const allEnabledExhausted =
+    enabledCandidates.length > 0 &&
+    enabledCandidates.every((cand) => cand.tier === "exhausted" || cand.tier === "cooldown");
 
-  const firstEnabled = targetAccounts.find((acc) => acc.enabled && acc.quota);
+  // Mixed auth + exhausted or pure auth-error pool: propagate auth error instead of swallowing to {} or mislabeling exhausted (#19).
+  if (enabledAuthAccount && !allEnabledExhausted) {
+    const rawAuthQuota = enabledAuthAccount.quota ?? {
+      scope: "account" as const,
+      scopeId: enabledAuthAccount.id,
+      state: "unknown" as const,
+      source: "adapter-query" as const,
+      checkedAt: new Date(nowMs).toISOString(),
+      errorKind: "auth" as const,
+    };
+    const authFull = projectQuotaSnapshot(rawAuthQuota, nowMs);
+    const authSnap = projectQuotaForBuckets(authFull, buckets);
+    return {
+      quotaText: t("written.quota.authRequired", "凭据异常 · 需登录"),
+      quota: authSnap,
+      quotaFullSnapshot: authFull,
+      authError: true,
+    };
+  }
+
+  if (!allEnabledExhausted) return {};
+
+  const firstEnabled = enabledAccounts.find((acc) => acc.quota);
   const fallbackFull = firstEnabled?.quota ? projectQuotaSnapshot(firstEnabled.quota, nowMs) : undefined;
   const fallbackSnap = fallbackFull ? projectQuotaForBuckets(fallbackFull, buckets) : undefined;
   const winText = formatWindowRemainingSummary(fallbackSnap, nowMs);
@@ -239,6 +266,36 @@ function resolveAccountPoolSnapshot(
     ...(fallbackSnap ? { quota: fallbackSnap } : {}),
     ...(fallbackFull ? { quotaFullSnapshot: fallbackFull } : {}),
   };
+}
+
+export function hasAuthQuotaError(
+  item: IdentityOptionSource,
+  quotaMap?: QuotaSnapshotMap,
+  quotaAccounts?: readonly QuotaPoolAccountSummary[],
+  nowMs = Date.now(),
+): boolean {
+  const buckets = item.gateway?.trim() ? undefined : item.quotaBuckets;
+  if (item.accountPool && !item.gateway?.trim() && !item.accountId?.trim()) {
+    const poolRes = resolveAccountPoolSnapshot(item, quotaMap, quotaAccounts, buckets, nowMs);
+    return Boolean(poolRes.authError || poolRes.quota?.errorKind === "auth");
+  }
+  const scope = resolveIdentityQuotaScope(item, quotaMap, quotaAccounts, nowMs);
+  if (!scope) return false;
+  let snap: UnifiedQuotaSnapshot | undefined;
+  if (scope.scope === "harness") {
+    const family = item.quotaScopeBucket?.trim() || normalizeModelFamilyBucket(item.model);
+    snap =
+      (family ? quotaMap?.get(quotaMapKey("harness", scope.id, family)) : undefined) ??
+      quotaMap?.get(quotaMapKey("harness", scope.id));
+  } else {
+    snap = quotaMap?.get(quotaMapKey(scope.scope, scope.id));
+  }
+  if (snap?.errorKind === "auth") return true;
+  if (scope.scope === "account" && quotaAccounts?.length) {
+    const acc = quotaAccounts.find((a) => a.id === scope.id);
+    if (acc?.quota?.errorKind === "auth" || acc?.lastAuthState === "logged-out") return true;
+  }
+  return false;
 }
 
 export function resolveIdentityQuotaScope(
@@ -320,6 +377,7 @@ export function toIdentityOption(
   let quotaText: string | undefined;
   let quotaSnap: UnifiedQuotaSnapshot | undefined;
   let quotaFullSnap: UnifiedQuotaSnapshot | undefined;
+  let quotaAuthError = false;
 
   if (item.accountPool && !item.gateway?.trim() && !item.accountId?.trim()) {
     const poolResult = resolveAccountPoolSnapshot(item, quotaMap, quotaAccounts, buckets, nowMs);
@@ -327,6 +385,7 @@ export function toIdentityOption(
     quotaText = poolResult.quotaText;
     quotaSnap = poolResult.quota;
     quotaFullSnap = poolResult.quotaFullSnapshot;
+    quotaAuthError = Boolean(poolResult.authError || poolResult.quota?.errorKind === "auth");
   } else {
     const scope = resolveIdentityQuotaScope(item, quotaMap, quotaAccounts, nowMs);
     let rawSnap: UnifiedQuotaSnapshot | undefined;
@@ -359,11 +418,18 @@ export function toIdentityOption(
     const snap = fullSnap ? projectQuotaForBuckets(fullSnap, buckets) : undefined;
     quotaSnap = snap;
     quotaFullSnap = fullSnap;
-    quotaState = snap && (snap.state === "ok" || snap.state === "low" || snap.state === "exhausted") ? snap.state : undefined;
-    quotaText =
-      quotaState === "ok"
+    quotaAuthError = snap?.errorKind === "auth";
+    quotaState =
+      !quotaAuthError && snap && (snap.state === "ok" || snap.state === "low" || snap.state === "exhausted")
+        ? snap.state
+        : undefined;
+    quotaText = quotaAuthError
+      ? t("written.quota.authRequired", "凭据异常 · 需登录")
+      : quotaState === "ok"
         ? briefOkQuota(snap, nowMs)
-        : quotaState ? briefQuota(snap, nowMs) : undefined;
+        : quotaState
+          ? briefQuota(snap, nowMs)
+          : undefined;
   }
   const resolved = item.resolvedTools ?? item.tools ?? [];
   const combo = (item.tools ?? []).find((x) => x.kind === "combination")?.id;
@@ -387,7 +453,7 @@ export function toIdentityOption(
     accountLabel: item.accountLabel || (item.accountId ? t("written.quota.scopeAccount", "官方账号") : undefined),
     toolSummary,
     isNativeDefault: Boolean(item.default),
-    hasIssue: Boolean(item.issues?.length || pendingSetup),
+    hasIssue: Boolean(item.issues?.length || pendingSetup || quotaAuthError),
     quotaState,
     quotaText,
     ...(quotaSnap ? { quota: quotaSnap } : {}),
@@ -481,6 +547,9 @@ export function pickPreferredInteractiveIdentity<T extends IdentityOptionSource>
     preferredTag?: string;
     allowWithIssues?: boolean;
     idOf?: (item: T) => string;
+    quotaMap?: QuotaSnapshotMap;
+    quotaAccounts?: readonly QuotaPoolAccountSummary[];
+    nowMs?: number;
   },
 ): string {
   const keyOf = (item: T) => (options?.idOf ? options.idOf(item) : item.id ?? encodeIdentityKey(item.ref));
@@ -490,8 +559,13 @@ export function pickPreferredInteractiveIdentity<T extends IdentityOptionSource>
     return suggestedKey;
   }
   const isHealthy = (item: T) => !item.issues?.length && !isIdentityItemPendingSetup(item);
+  const isReadyWithoutAuthError = (item: T) =>
+    isHealthy(item) && !hasAuthQuotaError(item, options?.quotaMap, options?.quotaAccounts, options?.nowMs);
   const tag = options?.preferredTag?.trim();
   const picked =
+    (tag ? interactive.find((item) => isReadyWithoutAuthError(item) && item.userTags?.includes(tag)) : undefined) ??
+    interactive.find((item) => isReadyWithoutAuthError(item) && item.default) ??
+    interactive.find(isReadyWithoutAuthError) ??
     (tag ? interactive.find((item) => isHealthy(item) && item.userTags?.includes(tag)) : undefined) ??
     interactive.find((item) => isHealthy(item) && item.default) ??
     interactive.find(isHealthy) ??
@@ -516,6 +590,8 @@ export function reconcileUntouchedInteractiveIdentity<T extends IdentityOptionSo
     preferredTag?: string;
     allowWithIssues?: boolean;
     idOf?: (item: T) => string;
+    quotaMap?: QuotaSnapshotMap;
+    quotaAccounts?: readonly QuotaPoolAccountSummary[];
   },
 ): { changed: boolean; nextKey: string } {
   if (!currentKey) return { changed: false, nextKey: "" };

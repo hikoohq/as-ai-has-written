@@ -1348,15 +1348,14 @@ export function MemberContextPanel({
                     </button>
                   </>
                 )}
-                {(activeMetrics || liveStatus?.quota) && (
-                  <MemberTelemetryChip
-                    metrics={activeMetrics}
-                    quota={liveStatus?.quota}
-                    fullSnapshot={resolveFullQuotaSnapshotForProjected(liveStatus?.quota, quotaMap)}
-                    variant="header"
-                    hideInlineAlertQuota
-                  />
-                )}
+                <MemberTelemetryChip
+                  metrics={activeMetrics}
+                  quota={liveStatus?.quota}
+                  fullSnapshot={resolveFullQuotaSnapshotForProjected(liveStatus?.quota, quotaMap)}
+                  activeIdentity={matchedMemberIdentity}
+                  variant="header"
+                  hideInlineAlertQuota
+                />
               </div>
             </div>
           </div>

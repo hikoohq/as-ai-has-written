@@ -128,9 +128,15 @@ export type IdleWatchLane = z.output<typeof idleWatchLanes>[number];
 export const sessionRotationConfigSchema = z.object({ maxFileSizeMb: z.number().int().min(0).max(1024).optional() });
 export type GroupSessionRotationConfig = z.output<typeof sessionRotationConfigSchema>;
 
-const fallbackConfigFields = { maxWaitHours: z.number().nonnegative(), mode: z.enum(['prompt', 'auto']) };
+const maxFallbackWaitHours = 720;
+const defaultFallbackWaitHours = 10;
+const fallbackWaitHours = z.number().nonnegative();
+const fallbackConfigFields = { maxWaitHours: fallbackWaitHours.max(maxFallbackWaitHours), mode: z.enum(['prompt', 'auto']) };
 export const fallbackConfigSchema = z.strictObject({
-  maxWaitHours: fallbackConfigFields.maxWaitHours.default(10), mode: fallbackConfigFields.mode.default('prompt'),
+  maxWaitHours: fallbackConfigFields.maxWaitHours.default(defaultFallbackWaitHours), mode: fallbackConfigFields.mode.default('prompt'),
+});
+export const storedFallbackConfigSchema = fallbackConfigSchema.extend({
+  maxWaitHours: fallbackWaitHours.transform(value => Math.min(value, maxFallbackWaitHours)).default(defaultFallbackWaitHours),
 });
 export type GroupFallbackConfig = z.output<typeof fallbackConfigSchema>;
 export const fallbackIdentitiesSchema = z.array(hikooIdSchema)

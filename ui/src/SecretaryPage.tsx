@@ -41,7 +41,7 @@ import { ExternalChannelsTab } from "./ExternalChannelsTab.js";
 import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName, scrollCardKeyIntoView } from "./identity-jump.js";
-import { inspectSecretarySetup } from "./pending-setup.js";
+import { inspectSecretarySetup, isSecretaryIdentityReady } from "./pending-setup.js";
 import { approvalModeBadge } from "./SecretaryApprovalModeField.js";
 import {
   SecretaryCreatePane,
@@ -145,6 +145,8 @@ export interface SecretaryPageProps {
   standardIdentities: StandardIdentityItem[];
   initialSecretaryId?: string | null;
   initialSecretarySeq?: number;
+  initialSecretarySubTab?: "basic" | "bindings" | null;
+  initialSecretaryFocus?: "identity" | null;
   initialTab?: string | null;
   initialTabSeq?: number;
   onboardingCreateRequest?: OnboardingCreateSecretaryRequest | null;
@@ -166,6 +168,8 @@ export function SecretaryPage({
   standardIdentities,
   initialSecretaryId,
   initialSecretarySeq = 0,
+  initialSecretarySubTab = null,
+  initialSecretaryFocus = null,
   initialTab,
   initialTabSeq = 0,
   onboardingCreateRequest = null,
@@ -256,6 +260,8 @@ export function SecretaryPage({
   const createSeqRef = useRef(0);
   const createOpenRef = useRef(false);
   createOpenRef.current = createOpen;
+  const selectedSecIdRef = useRef<string | null>(selectedSecId);
+  selectedSecIdRef.current = selectedSecId;
   const exitTimerRef = useRef<number | null>(null);
   const justCreatedTimerRef = useRef<number | null>(null);
   const createDirtyRef = useRef(false);
@@ -437,21 +443,30 @@ export function SecretaryPage({
     if (consumedInitialSecRef.current === token) return;
     if (secretaries.some((s) => s.id === initialSecretaryId)) {
       consumedInitialSecRef.current = token;
-      createSeqRef.current += 1;
-      pendingFlipRef.current = null;
-      setCreateOpen(false);
-      setCreateExiting(false);
-      setActiveTab("mine");
-      setMarketOpen("none");
-      setFilter((prev) =>
-        prev.query.trim() || Object.keys(prev.values).length > 0
-          ? { ...EMPTY_FILTER_STATE, sort: prev.sort }
-          : prev,
-      );
-      setSelectedSecId(initialSecretaryId);
-      setMode((prev) => (prev === "list" ? "split" : prev));
-      setMobileView("detail");
-      setScrollToSecRequest({ id: initialSecretaryId, seq: initialSecretarySeq });
+      const applyDeepLink = () => {
+        createSeqRef.current += 1;
+        pendingFlipRef.current = null;
+        setCreateOpen(false);
+        setCreateExiting(false);
+        setActiveTab("mine");
+        setMarketOpen("none");
+        setFilter((prev) =>
+          prev.query.trim() || Object.keys(prev.values).length > 0
+            ? { ...EMPTY_FILTER_STATE, sort: prev.sort }
+            : prev,
+        );
+        setSelectedSecId(initialSecretaryId);
+        setMode((prev) => (prev === "list" ? "split" : prev));
+        setMobileView("detail");
+        setScrollToSecRequest({ id: initialSecretaryId, seq: initialSecretarySeq });
+      };
+      // #20/#73: switching to the same secretary (e.g. Enable -> basic/identity focus) must never be blocked;
+      // switching to a different secretary or leaving a dirty create form goes through the unsaved guard.
+      if (!createOpenRef.current && selectedSecIdRef.current === initialSecretaryId) {
+        applyDeepLink();
+      } else {
+        guardInitialTabRef.current(applyDeepLink);
+      }
     }
   }, [initialSecretaryId, initialSecretarySeq, secretaries]);
 
@@ -724,19 +739,31 @@ export function SecretaryPage({
     if (mode === "list") setMode("split");
     setMobileView("detail");
     onStatus(t("written.sec.createdStatus", "已新建秘书「{name}」。", { name: createdName }));
-    toast.push({
-      tone: "ok",
-      title: t("written.sec.createdToastTitle", "秘书已创建"),
-      text: t("written.sec.createdToastText", "「{name}」已创建，现可去私聊或继续编辑人格、记忆与关联配置", {
-        name: createdName,
-      }),
-      durationMs: 5500,
-      action: {
-        label: t("written.sec.openChat", "去私聊"),
-        onClick: () =>
-          onNavigateSection({ pageId: "written-chat", section: "chat", secretaryId: created.config.id }),
-      },
-    });
+    const createdReady = isSecretaryIdentityReady(created.config, standardIdentities, adapterCapabilities);
+    if (createdReady) {
+      toast.push({
+        tone: "ok",
+        title: t("written.sec.createdToastTitle", "秘书已创建"),
+        text: t("written.sec.createdToastText", "「{name}」已创建，现可去私聊或继续编辑人格、记忆与关联配置", {
+          name: createdName,
+        }),
+        durationMs: 5500,
+        action: {
+          label: t("written.sec.openChat", "去私聊"),
+          onClick: () =>
+            onNavigateSection({ pageId: "written-chat", section: "chat", secretaryId: created.config.id }),
+        },
+      });
+    } else {
+      toast.push({
+        tone: "info",
+        title: t("written.sec.createdDraftToastTitle", "已创建秘书草稿"),
+        text: t("written.sec.createdDraftToastText", "已创建秘书草稿「{name}」，绑定可用身份后即可开始对话", {
+          name: createdName,
+        }),
+        durationMs: 5500,
+      });
+    }
   };
 
   const { quotaMap, quotaAccounts, adapterCapabilities, openScanHarness } = useWrittenIdentityContext();
@@ -1154,16 +1181,8 @@ export function SecretaryPage({
                         ? t("written.sec.list.noMatchText", "调整筛选条件或关键词试试。")
                         : t(
                             "written.sec.list.emptyText",
-                            "点「新建秘书」，打造专属人格与手机渠道分身，或直接从市场安装现成秘书模板。",
+                            "点上方「新建秘书」，打造专属人格与手机渠道分身，或在右侧直接从市场安装现成模板。",
                           )
-                    }
-                    actions={
-                      !secretaries.length ? (
-                        <Button size="small" data-action="open-secretary-market" onClick={openSecretaryMarket}>
-                          <Icon name="globe" />
-                          <span>{t("written.market.installFromMarket", "从市场安装")}</span>
-                        </Button>
-                      ) : undefined
                     }
                   />
                 )
@@ -1201,6 +1220,9 @@ export function SecretaryPage({
               channelGroups={channelGroups}
               refreshSignal={secretarySignal + detailReloadTick}
               justCreated={effectiveSelectedSecId === justCreatedId}
+              initialSubTab={effectiveSelectedSecId === initialSecretaryId ? initialSecretarySubTab : null}
+              focusTarget={effectiveSelectedSecId === initialSecretaryId ? initialSecretaryFocus : null}
+              focusTargetSeq={effectiveSelectedSecId === initialSecretaryId ? initialSecretarySeq : 0}
               userTagSuggestions={userTagSuggestions}
               onBack={mobileBack}
               onRefreshAll={refreshAll}
@@ -1596,7 +1618,7 @@ export function SecretaryPage({
     },
     {
       id: "channels",
-      label: `${t("written.sec.tabChannels", "外部渠道")}${totalAccounts ? ` (${totalAccounts})` : channelGroups.length ? ` (${channelGroups.length})` : ""}`,
+      label: `${t("written.sec.tabChannels", "外部渠道")}${totalAccounts > 0 ? ` (${totalAccounts})` : ""}`,
       content: (
         <ExternalChannelsTab
           channelGroups={channelGroups}

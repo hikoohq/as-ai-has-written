@@ -683,6 +683,11 @@ export function TemplatesPage({
               size="small"
               variant="quiet"
               disabled={catalog.groups.length === 0}
+              title={
+                catalog.groups.length === 0
+                  ? t("written.templates.extractDisabledTip", "暂无可用项目组，请先创建项目组后再提取为模板")
+                  : undefined
+              }
               onClick={() => {
                 const first = catalog.groups[0];
                 setExtractWsId(first?.workspaceId ?? "");
@@ -710,7 +715,7 @@ export function TemplatesPage({
             onChange={setFilter}
             fields={filterFields}
             sorts={sortOptions}
-            searchPlaceholder={t("written.templates.search", "搜索模板名称、成员或标签…")}
+            searchPlaceholder={t("written.templates.search", "搜索模板…")}
             resultCount={filteredTemplates.length}
             density={density}
             onDensityChange={setDensity}
@@ -791,22 +796,15 @@ export function TemplatesPage({
                     text={
                       templates.length
                         ? t("written.templates.list.noMatchText", "调整关键词试试。")
-                        : t(
-                            "written.templates.list.emptyText",
-                            "点「新建模板」手写蓝图、点「从组提取」沉淀现有项目组，或直接从市场安装现成模板。",
-                          )
-                    }
-                    actions={
-                      !loading && !templates.length ? (
-                        <Button
-                          size="small"
-                          data-action="open-templates-market"
-                          onClick={() => switchTemplatesTab("market")}
-                        >
-                          <Icon name="globe" />
-                          <span>{t("written.market.installFromMarket", "从市场安装")}</span>
-                        </Button>
-                      ) : undefined
+                        : catalog.groups.length > 0
+                          ? t(
+                              "written.templates.list.emptyText",
+                              "点上方「新建模板」手写蓝图、点「从组提取」沉淀现有项目组，或在右侧直接从市场安装。",
+                            )
+                          : t(
+                              "written.templates.list.emptyNoGroupsText",
+                              "点上方「新建模板」手写蓝图，或在右侧直接从市场安装现成模板。",
+                            )
                     }
                   />
                 )

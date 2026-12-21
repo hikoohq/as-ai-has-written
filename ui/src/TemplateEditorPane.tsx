@@ -26,7 +26,7 @@ import {
   type PageSaveBarDirtySection,
   type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
-import { AvatarPickerField } from "./AvatarPickerField.js";
+import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
 import { t } from "./i18n.js";
 import { inspectTemplatePendingSetup, isIdentityItemPendingSetup } from "./pending-setup.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
@@ -508,6 +508,11 @@ export function TemplateEditorPane({
       reportSaveError("请填写模板名称。", { fieldId: "tpl-edit-name", tab: "basic" });
       return;
     }
+    const avatarErr = getAvatarUriValidationError(submitted.basic.avatar);
+    if (avatarErr) {
+      reportSaveError(avatarErr, { fieldId: "tpl-avatar", tab: "basic" });
+      return;
+    }
 
     if (tagsDirty) {
       if (submitted.userTags.length > 32) {
@@ -532,7 +537,7 @@ export function TemplateEditorPane({
     );
     if (!parsedFallback.ok) {
       reportSaveError(
-        t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为不小于 0 的数字（0 表示遇阻断耗尽立即降级）。"),
+        t("written.fallback.err.maxWaitHours", "最大等待恢复时长需为 0～720 之间的数字（0 表示遇阻断耗尽立即降级）。"),
         { fieldId: "tpl-fallback-hours", tab: "collab" },
       );
       return;
@@ -692,6 +697,7 @@ export function TemplateEditorPane({
       </Field>
       <AvatarPickerField
         key={entityKey ?? "new"}
+        inputId="tpl-avatar"
         label={t("written.templates.field.avatar", "模板头像（选填）")}
         value={pageDraft.draft.basic.avatar}
         fallbackName={pageDraft.draft.basic.name.trim() || t("written.templates.createTitle", "新建项目组模板")}
@@ -1114,18 +1120,18 @@ export function TemplateEditorPane({
                   {!templateSetup.hasBlocked
                     ? t(
                         "written.templates.pendingSetupFallbackReady",
-                        "本模板有 {n} 个成员席位主身份待配置，但替补链均有本机可用身份（实例化后将自动由首个可用备选顶班）；你可快捷匹配替换，或前往「命途」补齐主身份。",
+                        "本模板有 {n} 个成员席位主身份待配置，但替补链均有本机可用身份（实例化后将自动由首个可用备选顶班）；你可快捷匹配替换，或前往「身份」补齐主身份。",
                         { n: templateSetup.fallbackReadyCount },
                       )
                     : templateSetup.fallbackReadyCount > 0
                       ? t(
                           "written.templates.pendingSetupMixed",
-                          "本模板有 {blocked} 个成员席位暂缺可用身份（另 {fallback} 席主待配但替补可用）；可一键快捷匹配替换，或在「成员蓝图」调整绑定、前往「命途」配置引擎。",
+                          "本模板有 {blocked} 个成员席位暂缺可用身份（另 {fallback} 席主待配但替补可用）；可一键快捷匹配替换，或在「成员蓝图」调整绑定、前往「身份」配置引擎。",
                           { blocked: templateSetup.blockedCount, fallback: templateSetup.fallbackReadyCount },
                         )
                       : t(
                           "written.templates.pendingSetupBanner",
-                          "本模板有 {n} 个成员席位尚未绑定可用的本机身份或引擎；请先在「成员蓝图」调整绑定，或前往「命途」为已下载身份配置引擎。",
+                          "本模板有 {n} 个成员席位尚未绑定可用的本机身份或引擎；请先在「成员蓝图」调整绑定，或前往「身份」为已下载身份配置引擎。",
                           { n: templateSetup.pendingCount },
                         )}
                 </span>
@@ -1161,12 +1167,12 @@ export function TemplateEditorPane({
                         .catch(() => {
                           toast.push({
                             tone: "info",
-                            text: t("written.pendingSetup.openPathFallback", "请前往左侧「命途」为该身份配置 AI 引擎。"),
+                            text: t("written.pendingSetup.openPathFallback", "请前往左侧「身份」为该身份配置 AI 引擎。"),
                           });
                         });
                     }}
                   >
-                    {t("written.pendingSetup.openInPathShort", "前往命途配置身份")}
+                    {t("written.pendingSetup.openInPathShort", "前往「身份」配置")}
                   </Button>
                 )}
               </div>

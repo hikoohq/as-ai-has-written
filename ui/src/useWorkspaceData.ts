@@ -7,6 +7,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import {
   useAutoQuotaRefresh,
+  usePaperToast,
   useUiBridge,
   useUiEvent,
   type AutoQuotaRefreshTarget,
@@ -78,6 +79,7 @@ export function useWorkspaceData({
   onNotice,
 }: UseWorkspaceDataOptions) {
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const { mergeQuotaSnapshots, identities, adapterCapabilities, quotaMap } = useWrittenIdentityContext();
   const workspaceId = summary.workspaceId;
   const [groupDetail, setGroupDetail] = useState<GroupDetailResponse | null>(null);
@@ -684,8 +686,8 @@ export function useWorkspaceData({
             BRIDGE_DISCONNECTED: `「${label}」桌面桥接尚未连接，请确认重开原生桌面端恢复。`,
             BRIDGE_RECONNECT_PENDING: `「${label}」桌面端已重新拉起，桥接仍在重连中，请稍候刷新状态。`,
             HOST_MCP_NAME_CONFLICT: conflictTool
-              ? `「${label}」的工具没能重新载入，因为有两个 MCP 工具都叫「${conflictTool}」。请到该成员的工具设置和「AI之手」中检查同名项，改名或停用一个后再重载。`
-              : `「${label}」的工具没能重新载入，因为存在同名 MCP 工具冲突。请到该成员的工具设置和「AI之手」中检查同名项，改名或停用一个后再重载。`,
+              ? `「${label}」的工具没能重新载入，因为有两个 MCP 工具都叫「${conflictTool}」。请到该成员的工具设置和「工具」中检查同名项，改名或停用一个后再重载。`
+              : `「${label}」的工具没能重新载入，因为存在同名 MCP 工具冲突。请到该成员的工具设置和「工具」中检查同名项，改名或停用一个后再重载。`,
           };
           const text =
             (res.reason && reasonMap[res.reason]) ||
@@ -954,8 +956,13 @@ export function useWorkspaceData({
           const total = Array.isArray(res?.snapshots) ? res.snapshots.length : 0;
           const feedback = formatQuotaRefreshFeedback({ target: "members", totalSnapshots: total, freshCount, hasPriorCache });
           onStatus(feedback.text, feedback.error);
+          toast.push({ tone: feedback.error ? "warn" : "ok", text: feedback.text });
         } catch (err) {
-          if (seq === wsLoadSeqRef.current) onStatus(formatVortexError(err), true);
+          if (seq === wsLoadSeqRef.current) {
+            const msg = formatVortexError(err);
+            onStatus(msg, true);
+            toast.push({ tone: "error", text: msg });
+          }
         }
       })().finally(() => {
         if (refreshQuotaInFlightRef.current.get(key) === task) {
@@ -965,7 +972,7 @@ export function useWorkspaceData({
       refreshQuotaInFlightRef.current.set(key, task);
       return task;
     },
-    [adapterCapabilities, autoQuota, bridge, group, identities, loadStatuses, mergeQuotaSnapshots, onStatus, quotaMap, statuses, workspaceId],
+    [adapterCapabilities, autoQuota, bridge, group, identities, loadStatuses, mergeQuotaSnapshots, onStatus, quotaMap, statuses, toast, workspaceId],
   );
 
   const applyMemberFallback = useCallback(

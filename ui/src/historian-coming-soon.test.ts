@@ -104,12 +104,12 @@ describe("Historian feature flag & Coming Soon frontend gating (R5)", () => {
       i18n.set("zh-CN");
       assert.equal(secretaryDomainLabel("knowledgeAndArchive"), "会话回响");
       assert.equal(secretaryDomainLabel("knowledgeAndArchive", "coming-soon"), "会话回响");
-      assert.equal(secretaryDomainLabel("knowledgeAndArchive", "enabled"), "忆庭归档与会话回响");
+      assert.equal(secretaryDomainLabel("knowledgeAndArchive", "enabled"), "知识归档与历史会话");
 
       i18n.set("en");
       assert.equal(secretaryDomainLabel("knowledgeAndArchive"), "Session Echoes");
       assert.equal(secretaryDomainLabel("knowledgeAndArchive", "coming-soon"), "Session Echoes");
-      assert.equal(secretaryDomainLabel("knowledgeAndArchive", "enabled"), "Knowledge & Echoes");
+      assert.equal(secretaryDomainLabel("knowledgeAndArchive", "enabled"), "Knowledge & History");
     } finally {
       i18n.set(prevLocale);
     }

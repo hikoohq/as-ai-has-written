@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import type { CoreIdentityItem, UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { notSupported, type CoreIdentityItem, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { appendEvent, createWorkspace, memberPaths, readEvents, readGroup, readResource, readSessionIndex, readWorkspaceFile, workspacePaths, writeGroup,
   writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent, type Mcp, type Skill } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
@@ -787,6 +787,53 @@ test('AI uses a tool-free session, handles fenced JSON and preserves the origina
   drift = true;
   await assert.rejects(service.generate(workspaceId, { harness: 'local' }), /生成期间项目组资料已变化/);
   assert.deepEqual([await readFile(path, 'utf8'), closed, ...events], [original, 3, workspaceId]);
+});
+
+test('AI chart generation skips unusable identities and prefers the secretary, then the lead', async t => {
+  const { root, store, workspaceId } = await groupFixture(t, { ...chartGroup, secretaryId: 'main' });
+  const secretary = { identity: 'assistant' }, lead = { harness: 'local' }, backup = { identity: 'backup' };
+  let secretaryReady = false, leadReady = false;
+  const opened: Document[] = [];
+  const host = fixtureHost((method, params) => {
+    if (method === 'identities.list') return { identities: [
+      { ref: secretary, targetId: 'secretary-engine', issues: [] },
+      { ref: { identity: 'unhealthy' }, targetId: 'cli', issues: [{ code: 'HARNESS_UNAVAILABLE' }] },
+      { ref: backup, targetId: 'cli', issues: [] },
+      { ref: lead, targetId: 'lead-engine', issues: [] },
+    ], issues: [] };
+    if (method === 'harness.listAdapters') return [
+      { targetId: 'secretary-engine', capabilities: { launch: secretaryReady, openDesktop: true, toolFreeSessions: secretaryReady } },
+      { targetId: 'lead-engine', capabilities: { launch: true, toolFreeSessions: leadReady } },
+      { targetId: 'cli', capabilities: { launch: true, toolFreeSessions: true } },
+    ];
+    if (method === 'sessions.open') { opened.push(params); return { id: 'chart' }; }
+    if (method === 'harness.send') return { accepted: true, complete: true, text: JSON.stringify(manual) };
+    assert.equal(method, 'harness.closeSession');
+  });
+  const service = new OrgChartService(store, host, () => {}, async () => secretary);
+  await service.generate(workspaceId, { draftOnly: true });
+  leadReady = true;
+  await service.generate(workspaceId, { draftOnly: true });
+  secretaryReady = true;
+  await service.generate(workspaceId, { draftOnly: true });
+  const cwd = await realpath(root);
+  assert.deepEqual(opened, [backup, lead, secretary].map(ref => ({ ...ref, cwd, omitTools: true })));
+});
+
+test('AI chart generation gives a clear error when headless sessions are unavailable', async t => {
+  let opens = 0;
+  const { service, workspaceId } = await fixture(t, method => {
+    if (method === 'identities.list') return { identities: [{ ref: { harness: 'local' }, targetId: 'desktop', issues: [] }], issues: [] };
+    if (method === 'harness.listAdapters') return [{ targetId: 'desktop', capabilities: { openDesktop: true, launch: false } }];
+    assert.equal(method, 'sessions.open');
+    opens++;
+    throw notSupported('Fixture cannot open a tool-free session.', { code: 'ADAPTER_TOOL_FREE_UNSUPPORTED' });
+  });
+  const expected = { code: 'FAILED_PRECONDITION', message: /没有支持后台会话的可用 AI 引擎身份.*「身份」.*CLI/, details: { userFacing: true } };
+  await assert.rejects(service.generate(workspaceId, { draftOnly: true }), expected);
+  assert.equal(opens, 0);
+  await assert.rejects(service.generate(workspaceId, { harness: 'local', draftOnly: true }), expected);
+  assert.equal(opens, 1);
 });
 
 for (const draftOnly of [true, false]) {

@@ -384,7 +384,7 @@ export function HistorianJobsTab({
         <EmptyState
           inline
           title={t("written.historian.jobsEmptyTitle", "暂无提炼任务")}
-          text={t("written.historian.jobsEmptyText", "来自「AI的回响」多选提炼、项目组结项归档与手动发起的提炼任务都会统一排队显示在此。")}
+          text={t("written.historian.jobsEmptyText", "来自「历史会话」多选提炼、项目组结项归档与手动发起的提炼任务都会统一排队显示在此。")}
           actions={
             <Button size="small" variant="primary" onClick={onOpenDistillDrawer}>
               {t("written.historian.distillAction", "+ 发起提炼")}
@@ -393,7 +393,7 @@ export function HistorianJobsTab({
         />
       </div>
     ) : (
-      <div className="written-historian-list" role="listbox" aria-label={t("written.historian.jobsListAria", "忆庭提炼任务列表")}>
+      <div className="written-historian-list" role="listbox" aria-label={t("written.historian.jobsListAria", "知识提炼任务列表")}>
         {jobs.map((job) => {
           const active = job.jobId === selectedJobId;
           const st = jobStateMeta(job.state);

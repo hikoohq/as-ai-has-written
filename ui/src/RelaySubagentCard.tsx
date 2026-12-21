@@ -144,7 +144,7 @@ export function RelaySubagentCard({
               onClick={() => onOpenWorkspaceBranches(subagent.workspaceId)}
             >
               <Icon name="branch" />
-              <span>{t("written.relay.subagent.viewInLibrary", "前往友AI之馆查看")}</span>
+              <span>{t("written.relay.subagent.viewInLibrary", "前往工作区查看")}</span>
             </Button>
           </div>
         )}

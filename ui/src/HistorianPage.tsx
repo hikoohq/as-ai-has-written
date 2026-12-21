@@ -548,7 +548,7 @@ function HistorianPageEnabled({
       void loadJobs();
       toast.push({
         tone: "ok",
-        title: t("written.historian.queuedJobToast", "已加入忆庭提炼队列"),
+        title: t("written.historian.queuedJobToast", "已加入知识提炼队列"),
         text:
           distillTopic.trim() ||
           (distillSourceMode === "echoes"
@@ -624,7 +624,7 @@ function HistorianPageEnabled({
       },
       {
         id: "config",
-        label: t("written.historian.tabConfig", "忆庭配置"),
+        label: t("written.historian.tabConfig", "知识库配置"),
         content: (
           <HistorianConfigTab
             config={config}
@@ -703,14 +703,14 @@ function HistorianPageEnabled({
         size="lg"
         busy={distillSubmitting}
         onClose={() => !distillSubmitting && setDistillOpen(false)}
-        title={t("written.historian.drawerTitle", "发起忆庭知识提炼")}
+        title={t("written.historian.drawerTitle", "发起知识提炼")}
         eyebrow={t("written.historian.drawerEyebrow", "统一入队 · 生成草稿后人工审阅落盘")}
       >
         <div className="sp-form">
           {distillMissingIdentity && (
             <div className="written-historian-missing-banner" role="status">
               <span className="written-historian-missing-banner-text">
-                {t("written.historian.missingIdBanner", "尚未配置忆庭底层身份。请先在下方选择一个自定义身份或本机原生引擎，保存后即可启动知识提炼。")}
+                {t("written.historian.missingIdBanner", "尚未配置知识库底层身份。请先在下方选择一个自定义身份或本机原生引擎，保存后即可启动知识提炼。")}
               </span>
               <Button
                 size="small"
@@ -721,7 +721,7 @@ function HistorianPageEnabled({
                   setConfigFocus({ workspaceId: selectedDistillWs?.workspaceId || undefined, seq: Date.now() });
                 }}
               >
-                {t("written.historian.goConfigIdentity", "去忆庭配置选择身份 →")}
+                {t("written.historian.goConfigIdentity", "去知识库配置选择身份 →")}
               </Button>
             </div>
           )}

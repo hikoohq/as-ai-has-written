@@ -44,6 +44,7 @@ import {
   relayListKey,
   relaySelection,
   resolveSecretaryAvatar,
+  resolveSecretaryIdentity,
   secretaryDisplayName,
   secretaryListKey,
   secretarySelection,
@@ -90,6 +91,7 @@ interface SidebarEntry {
   summary: string;
   summaryTone?: "error" | "warn";
   metrics?: HarnessSessionMetrics;
+  activeIdentity?: StandardIdentityItem;
   activeSince?: string;
   lastActivityAt?: string;
   sortTs: number;
@@ -377,7 +379,11 @@ const SessionRow = memo(function SessionRow({
                 </span>
               </span>
               {entry.kind === "secretary" && (
-                <MemberTelemetryChip metrics={entry.metrics} variant="compact" />
+                <MemberTelemetryChip
+                  metrics={entry.metrics}
+                  activeIdentity={entry.activeIdentity}
+                  variant="compact"
+                />
               )}
               {entry.progress && (
                 <span className="wsl-line3">
@@ -715,6 +721,7 @@ export function SessionListPane({
         summary,
         summaryTone,
         metrics: sec.metrics,
+        activeIdentity: resolveSecretaryIdentity(sec, identities),
         activeSince: sec.activeSince,
         lastActivityAt: sec.lastActivityAt,
         sortTs: Math.max(parseTs(sec.lastActivityAt), parseTs(sec.activeSince)),

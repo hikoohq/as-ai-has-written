@@ -34,6 +34,7 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { ChatTimeline } from "./ChatTimeline.js";
+import { buildStringEntriesSignature } from "./chat-timeline-memo.js";
 import { Composer } from "./Composer.js";
 import { DocsPanel } from "./DocsPanel.js";
 import { GroupFallbackBanner } from "./GroupFallbackBanner.js";
@@ -774,14 +775,15 @@ export function GroupWorkspaceView({
     }
     return map;
   }, [secretaries]);
-  const secretaryNames = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const sec of secretaries) {
-      const name = sec.name.trim();
-      if (name) map.set(sec.id, name);
-    }
-    return map;
-  }, [secretaries]);
+  const secretaryNameEntries = secretaries
+    .map((sec) => [sec.id, sec.name.trim()] as const)
+    .filter(([, name]) => Boolean(name));
+  const secretaryNamesSig = buildStringEntriesSignature(secretaryNameEntries);
+  const secretaryNames = useMemo(
+    () => new Map(secretaryNameEntries),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [secretaryNamesSig],
+  );
   const handleCapturePreviewToChat = useCallback(
     (file: File): number => attachComposerFilesRef.current?.([file]) ?? 0,
     [],

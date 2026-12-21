@@ -1222,7 +1222,7 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
                 className="written-files-cleanup-link"
                 onClick={onOpenCleanup}
               >
-                {t("written.files.openLibraryCleanup", "去友AI之馆清理 ↗")}
+                {t("written.files.openLibraryCleanup", "去工作区清理 ↗")}
               </button>
             )}
           </div>

@@ -222,10 +222,17 @@ export function SecretaryBindingsSections({
         const otherSec = acc.secretaryId ? (secNames.get(acc.secretaryId) ?? acc.secretaryId) : null;
         return {
           value: channelAccountKey(acc.pluginId, acc.accountId),
-          label: `${channelAccountTitle(acc)}${otherSec ? `（当前归属：${otherSec} · 将改绑）` : "（空闲可挂载）"}`,
+          label: otherSec
+            ? t("written.sec.cardChannels.mountOptionRebind", "{account}（当前归属：{owner} · 将改绑）", {
+                account: channelAccountTitle(acc),
+                owner: otherSec,
+              })
+            : t("written.sec.cardChannels.mountOptionFree", "{account}（空闲可挂载）", {
+                account: channelAccountTitle(acc),
+              }),
         };
       }),
-    [mountableAccounts, secNames],
+    [mountableAccounts, secNames, locale],
   );
 
   const selectedPrimarySet = useMemo(() => new Set(selectedPrimaryGroups), [selectedPrimaryGroups]);
@@ -275,7 +282,9 @@ export function SecretaryBindingsSections({
       });
       setConfirmRemount(false);
       await onRefresh();
-      const okMsg = `已将「${channelAccountTitle(selectedMountAccount)}」挂载至本秘书。`;
+      const okMsg = t("written.sec.cardChannels.mountedOk", "已将「{account}」挂载至本秘书。", {
+        account: channelAccountTitle(selectedMountAccount),
+      });
       onStatus(okMsg);
       toast.push({ tone: "ok", text: okMsg, sound: "knock" });
     } catch (err) {
@@ -297,7 +306,7 @@ export function SecretaryBindingsSections({
         secretaryId: null,
       });
       await onRefresh();
-      const okMsg = `已解绑渠道账号「${title}」。`;
+      const okMsg = t("written.sec.cardChannels.unboundOk", "已解绑渠道账号「{account}」。", { account: title });
       onStatus(okMsg);
       toast.push({ tone: "ok", text: okMsg, sound: "knock" });
     } catch (err) {
@@ -319,7 +328,7 @@ export function SecretaryBindingsSections({
         ...(attachCwd.trim() ? { cwd: attachCwd.trim() } : {}),
       });
       await onRefresh();
-      const msg = `已绑定原生会话（${shortNativeId(attachId)}）。`;
+      const msg = t("written.sec.native.attachedOk", "已绑定原生会话（{id}）。", { id: shortNativeId(attachId) });
       toast.push({ tone: "ok", text: msg, sound: "knock" });
       onStatus(msg);
     } catch (err) {
@@ -337,7 +346,7 @@ export function SecretaryBindingsSections({
       setAttachId("");
       setAttachCwd("");
       await onRefresh();
-      const msg = "已解绑原生会话（原原生对话历史未受影响）。";
+      const msg = t("written.sec.native.detachedOk", "已解绑原生会话（原原生对话历史未受影响）。");
       toast.push({ tone: "ok", text: msg, sound: "knock" });
       onStatus(msg);
     } catch (err) {
@@ -379,10 +388,10 @@ export function SecretaryBindingsSections({
   return (
     <>
       <ConfigSectionCard
-        title={t("written.sec.cardChannels.title", "已挂载外部渠道账号（N:1）")}
+        title={t("written.sec.cardChannels.title", "已挂载外部渠道账号")}
         count={attachedAccounts.length}
         subtitle={t("written.sec.cardChannels.sub", "挂载或解绑渠道账号会立即生效，无需额外点击其他保存按钮。")}
-        ariaLabel="外部渠道账号"
+        ariaLabel={t("written.sec.cardChannels.aria", "外部渠道账号")}
         actions={
           <Button size="small" variant="quiet" onClick={() => onOpenChannelTab()}>
             <Icon name="link" />
@@ -459,8 +468,15 @@ export function SecretaryBindingsSections({
             {confirmRemount && selectedMountAccount?.secretaryId && (
               <Notice
                 tone="warn"
-                title="确认改绑外部渠道账号"
-                text={`「${channelAccountTitle(selectedMountAccount)}」当前归属秘书「${secNames.get(selectedMountAccount.secretaryId) ?? selectedMountAccount.secretaryId}」。1 个账号仅归属 1 位秘书，确认后将立即切换至本秘书。`}
+                title={t("written.sec.cardChannels.remountTitle", "确认改绑外部渠道账号")}
+                text={t(
+                  "written.sec.cardChannels.remountText",
+                  "「{account}」当前归属秘书「{owner}」。每个账号仅归属 1 位秘书，确认后将立即切换至本秘书。",
+                  {
+                    account: channelAccountTitle(selectedMountAccount),
+                    owner: secNames.get(selectedMountAccount.secretaryId) ?? selectedMountAccount.secretaryId,
+                  },
+                )}
               />
             )}
           </>
@@ -472,18 +488,31 @@ export function SecretaryBindingsSections({
           title={t("written.sec.cardGroups.title", "负责项目组")}
           count={totalSelectedCount}
           dirty={groupsDirty}
-          subtitle={t(
-            "written.sec.cardGroups.subMulti",
-            "按组选择本秘书角色：主秘书独占巡检与 IdleWatch 升级，副秘书可阅读与协助群务且不影响现有主秘书；修改后随页面底部「保存」统一生效。",
-          )}
-          ariaLabel="负责项目组"
+          subtitle={
+            totalSelectedCount > 0
+              ? t(
+                  "written.sec.cardGroups.subMultiSummary",
+                  "当前已选：主秘书 {primary} 组 · 副秘书 {co} 组。主秘书独占巡检与 IdleWatch 升级，副秘书可阅读与协助群务且不影响现有主秘书；修改后随页面底部「保存」统一生效。",
+                  {
+                    primary: selectedPrimarySet.size,
+                    co: selectedCoSet.size,
+                  },
+                )
+              : t(
+                  "written.sec.cardGroups.subMulti",
+                  "按组选择本秘书角色：主秘书独占巡检与 IdleWatch 升级，副秘书可阅读与协助群务且不影响现有主秘书；修改后随页面底部「保存」统一生效。",
+                )
+          }
+          ariaLabel={t("written.sec.cardGroups.title", "负责项目组")}
         >
           {!catalogLoaded && groups.length === 0 ? (
             <p className="written-field-hint" role="status" aria-busy="true">
               {t("written.sec.cardGroups.loading", "正在读取项目组…")}
             </p>
           ) : groups.length === 0 ? (
-            <p className="written-field-hint">当前还没有项目组，可前往「项目组」书签创建。</p>
+            <p className="written-field-hint">
+              {t("written.sec.cardGroups.empty", "当前还没有项目组，可前往「项目组」书签创建。")}
+            </p>
           ) : (
             <>
               <div className="written-sec-bind-toolbar">
@@ -521,7 +550,11 @@ export function SecretaryBindingsSections({
                     : t("written.sec.cardGroups.noActiveHint", "当前没有活跃项目组；可搜索已归档项目组或展开查看。")}
                 </p>
               ) : (
-                <div className="written-sec-bind-list" role="list" aria-label="选择负责的项目组">
+                <div
+                  className="written-sec-bind-list"
+                  role="list"
+                  aria-label={t("written.sec.cardGroups.listAria", "选择负责的项目组")}
+                >
                   {bindableGroups.visible.map(({ group: g, archived }) => {
                     const role: SecretaryGroupRoleValue = selectedPrimarySet.has(g.workspaceId)
                       ? "primary"
@@ -537,7 +570,11 @@ export function SecretaryBindingsSections({
                       g.secretaryId === secretaryId
                         ? t("written.sec.role.primaryCurrent", "当前为主秘书")
                         : isSavedCo
-                          ? `${t("written.sec.role.coCurrent", "当前为协管副秘书")}${otherSec ? `（主秘书：${otherSec}）` : ""}`
+                          ? otherSec
+                            ? t("written.sec.role.coCurrentWithPrimary", "当前为协管副秘书（主秘书：{name}）", {
+                                name: otherSec,
+                              })
+                            : t("written.sec.role.coCurrent", "当前为协管副秘书")
                           : otherSec
                             ? t("written.sec.role.otherPrimary", "当前主秘书：{name}", { name: otherSec })
                             : t("written.sec.role.unassigned", "未指定主秘书")
@@ -573,7 +610,7 @@ export function SecretaryBindingsSections({
                             role="radiogroup"
                             disabled={savingAll}
                             className="written-sec-bind-seg"
-                            ariaLabel={`${g.name} 参与角色`}
+                            ariaLabel={t("written.sec.role.segAria", "{name} 参与角色", { name: g.name })}
                             value={role}
                             onChange={(next) => onChangeGroupRole(g.workspaceId, next)}
                             options={[
@@ -627,7 +664,9 @@ export function SecretaryBindingsSections({
                   tone="warn"
                   title={t("written.sec.cardGroups.reassignWarnTitle", "保存将改派项目组负责秘书")}
                   text={t("written.sec.cardGroups.reassignWarnText", "以下项目组当前由其他秘书负责，保存后将改派给本秘书：{names}。", {
-                    names: reassigningGroups.map((g) => `「${g.name}」`).join("、"),
+                    names: reassigningGroups
+                      .map((g) => (locale.startsWith("en") ? `"${g.name}"` : `「${g.name}」`))
+                      .join(locale.startsWith("en") ? ", " : "、"),
                   })}
                 />
               )}
@@ -640,50 +679,78 @@ export function SecretaryBindingsSections({
         title={t("written.sec.cardDanger.title", "原生会话接管与危险操作")}
         tone="danger"
         subtitle={t("written.sec.cardDanger.sub", "接管本地已有原生会话，或永久删除该秘书。与日常基础配置隔离。")}
-        ariaLabel="原生会话接管与危险删除"
+        ariaLabel={t("written.sec.cardDanger.aria", "原生会话接管与危险删除")}
       >
         {config.nativeSessionId && (
           <Notice
             tone="info"
-            title={`已绑定原生会话：${shortNativeId(config.nativeSessionId)}`}
-            text={`完整编号：${config.nativeSessionId}${config.cwd ? ` · 目录：${config.cwd}` : ""}`}
+            title={t("written.sec.native.boundTitle", "已绑定原生会话：{id}", {
+              id: shortNativeId(config.nativeSessionId),
+            })}
+            text={
+              config.cwd
+                ? t("written.sec.native.boundTextWithCwd", "完整编号：{id} · 目录：{cwd}", {
+                    id: config.nativeSessionId,
+                    cwd: config.cwd,
+                  })
+                : t("written.sec.native.boundText", "完整编号：{id}", { id: config.nativeSessionId })
+            }
             actions={
               <Button size="small" variant="quiet" busy={attachBusy} onClick={() => void handleDetach()}>
-                解绑原生会话
+                {t("written.sec.native.detach", "解绑原生会话")}
               </Button>
             }
           />
         )}
-        <Field label="从本机原生会话选择（可选）" hint="选中后仅自动填入下方原生会话编号，不改写工作目录。">
+        <Field
+          label={t("written.sec.native.pickLabel", "从本机原生会话选择（可选）")}
+          hint={t("written.sec.native.pickHint", "选中后仅自动填入下方原生会话编号，不改写工作目录。")}
+        >
           <div className="written-native-picker-inline">
             <Select
               searchable
               disabled={nativeLoading || nativeSelectOptions.length === 0}
               value={nativeSelectOptions.some((o) => o.value === attachId) ? attachId : ""}
               options={nativeSelectOptions}
-              placeholder={!nativeLoaded ? "点击右侧「加载列表」读取本机候选会话…" : nativeStatus === "unsupported" ? "当前路由或引擎不支持自动枚举（请手动填写）" : nativeStatus === "unavailable" ? "暂无法读取本机原生会话（可重试或手动填写）" : nativeSelectOptions.length === 0 ? "暂未发现可选本机原生会话" : "选择要接管的本机原生会话…"}
+              placeholder={
+                !nativeLoaded
+                  ? t("written.sec.native.phLoad", "点击右侧「加载列表」读取本机候选会话…")
+                  : nativeStatus === "unsupported"
+                    ? t("written.sec.native.phUnsupported", "当前路由或引擎不支持自动枚举（请手动填写）")
+                    : nativeStatus === "unavailable"
+                      ? t("written.sec.native.phUnavailable", "暂无法读取本机原生会话（可重试或手动填写）")
+                      : nativeSelectOptions.length === 0
+                        ? t("written.sec.native.phEmpty", "暂未发现可选本机原生会话")
+                        : t("written.sec.native.phSelect", "选择要接管的本机原生会话…")
+              }
               onChange={(val) => setAttachId(val)}
             />
-            <Button size="small" variant="quiet" busy={nativeLoading} onClick={() => void loadNativeSessions()}>{nativeLoaded ? "刷新" : "加载列表"}</Button>
-            {nativeNextCursor && <Button size="small" variant="quiet" disabled={nativeLoading} onClick={() => void loadNativeSessions(nativeNextCursor)}>更多</Button>}
+            <Button size="small" variant="quiet" busy={nativeLoading} onClick={() => void loadNativeSessions()}>
+              {nativeLoaded ? t("written.action.refresh", "刷新") : t("written.sec.native.loadList", "加载列表")}
+            </Button>
+            {nativeNextCursor && (
+              <Button size="small" variant="quiet" disabled={nativeLoading} onClick={() => void loadNativeSessions(nativeNextCursor)}>
+                {t("written.action.more", "更多")}
+              </Button>
+            )}
           </div>
         </Field>
         <div className="sp-form-row">
-          <Field label="原生会话编号" htmlFor="sec-edit-native-id">
+          <Field label={t("written.sec.native.idLabel", "原生会话编号")} htmlFor="sec-edit-native-id">
             <input
               id="sec-edit-native-id"
               className="sp-input sp-input--mono"
               value={attachId}
-              placeholder="选择上方会话，或手动粘贴原生会话编号"
+              placeholder={t("written.sec.native.idPh", "选择上方会话，或手动粘贴原生会话编号")}
               onChange={(e) => setAttachId(e.target.value)}
             />
           </Field>
-          <Field label="原会话工作目录（选填）">
+          <Field label={t("written.sec.native.cwdLabel", "原会话工作目录（选填）")}>
             <DirectoryPickerField
               value={attachCwd}
               onChange={setAttachCwd}
-              title="选择原生会话工作目录"
-              placeholder="留空使用秘书默认目录"
+              title={t("written.sec.native.cwdTitle", "选择原生会话工作目录")}
+              placeholder={t("written.sec.native.cwdPh", "留空使用秘书默认目录")}
             />
           </Field>
         </div>
@@ -699,7 +766,7 @@ export function SecretaryBindingsSections({
         )}
         <div className="written-sec-danger-row">
           <Button size="small" busy={attachBusy} disabled={!attachId.trim()} onClick={() => void handleAttach()}>
-            绑定并接管会话
+            {t("written.sec.native.attachBtn", "绑定并接管会话")}
           </Button>
           <Button
             size="small"

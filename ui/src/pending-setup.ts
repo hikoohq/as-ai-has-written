@@ -300,6 +300,25 @@ export function inspectTemplatePendingSetup(
 }
 
 /**
+ * Single source of truth for whether a secretary is ready for interactive chat (#73):
+ * unbound or Pending Setup (without a usable fallback identity) is NOT ready.
+ */
+export function isSecretaryIdentityReady<T extends IdentitySetupItem>(
+  secretary: {
+    identity?: string | null;
+    harness?: string | null;
+    fallbackIdentities?: readonly string[] | null;
+    pendingSetup?: boolean;
+  } | null | undefined,
+  identities: readonly T[],
+  adapterCapabilities?: AdapterCapabilitiesMap,
+): boolean {
+  if (!secretary) return false;
+  const setup = inspectSecretarySetup(secretary, identities, adapterCapabilities);
+  return !setup.pending || Boolean(setup.hasUsableFallback);
+}
+
+/**
  * Inspects a secretary's bound identity/harness state, preferring live catalog
  * identities when loaded and falling back to server-computed `pendingSetup`.
  */

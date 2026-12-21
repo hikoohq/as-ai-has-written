@@ -675,9 +675,9 @@ export function describeChannelMatchedEgress(
   routing?: NetworkRoutingConfig,
   fields?: readonly ChannelConfigField[],
 ): string {
-  if (!routing) return t("written.channels.egressAutoRule", "按「万径通 → 网络代理」出口路由规则自动匹配。");
+  if (!routing) return t("written.channels.egressAutoRule", "按「网关 → 网络代理」出口路由规则自动匹配。");
   const probeHost = resolveChannelProbeHost(pluginId, fields);
-  if (!probeHost) return t("written.channels.egressAutoDomain", "按「万径通 → 网络代理」出口路由规则按实际请求域匹配。");
+  if (!probeHost) return t("written.channels.egressAutoDomain", "按「网关 → 网络代理」出口路由规则按实际请求域匹配。");
   const name = probeHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
   if (isLoopbackHost(name)) {
     return t("written.channels.egressHitLoopback", "当前按规则命中（{host}）：本机回环 → {node}", {
@@ -787,6 +787,8 @@ export const INTERNAL_DELIVERY_REASONS = new Set([
   "STEER_INJECTED",
   "STEER_QUEUED",
   "STEER_FALLBACK_QUEUED",
+  "USER_QUEUED",
+  "USER_INTERRUPT_QUEUED",
   "READ_ACKNOWLEDGED",
   "USER_REQUESTED_RESEND",
   "IDLE_WATCH_LEAD",
@@ -826,22 +828,32 @@ export type AdapterCapabilitiesEntry = Pick<
 export type AdapterCapabilitiesMap = Record<string, AdapterCapabilitiesEntry>;
 export { resolveTuiCapabilities } from "./tui-capabilities.js";
 
+export function resolveMemberIdentity<T extends IdentityOption | StandardIdentityItem>(
+  member: Partial<Pick<GroupMember, "identity" | "harness">> | null | undefined,
+  identities?: readonly T[] | null,
+): T | undefined {
+  if (!member || !identities?.length) return undefined;
+  if (member.identity) {
+    return (
+      identities.find((item) => !item.default && item.ref?.identity === member.identity) ??
+      identities.find((item) => item.ref?.identity === member.identity)
+    );
+  }
+  if (member.harness) {
+    return (
+      identities.find((item) => item.default && item.ref?.harness === member.harness) ??
+      identities.find((item) => !item.ref?.identity && item.ref?.harness === member.harness)
+    );
+  }
+  return undefined;
+}
+
 export function resolveMemberIdentityName(
   member: Partial<Pick<GroupMember, "identity" | "harness">>,
   identities?: readonly (IdentityOption | StandardIdentityItem)[] | null,
 ): string {
-  if (!identities?.length) return "";
-  if (member.identity) {
-    const matched = identities.find((item) => !item.default && item.ref?.identity === member.identity);
-    return matched ? stripHarnessDisplaySuffix(matched.name).trim() : "";
-  }
-  if (member.harness) {
-    const matched =
-      identities.find((item) => item.default && item.ref?.harness === member.harness) ??
-      identities.find((item) => !item.ref?.identity && item.ref?.harness === member.harness);
-    return matched ? stripHarnessDisplaySuffix(matched.name).trim() : "";
-  }
-  return "";
+  const matched = resolveMemberIdentity(member, identities);
+  return matched ? stripHarnessDisplaySuffix(matched.name).trim() : "";
 }
 
 export function memberDisplayName(
@@ -996,7 +1008,7 @@ export interface GroupSummary {
 
 /**
  * Unified group archive check across sidebar listPrefs, explicit workspace.archived,
- * and legacy completed groups (so archiving/restoring in Library of AI reflects immediately).
+ * and legacy completed groups (so archiving/restoring in Workspaces reflects immediately).
  */
 export function isGroupArchived(
   group: Pick<GroupSummary, "workspaceId" | "lifecycle" | "workspaceArchived">,

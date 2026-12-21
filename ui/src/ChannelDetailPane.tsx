@@ -371,7 +371,7 @@ export function ChannelDetailPane({
     if (pageDraft.draft.egressNodeId) {
       return t(
         "written.channels.egressPinnedHint",
-        "已为该账号固定出站节点；清空或切回「跟随出口路由规则」后将按「万径通 → 网络代理」顺序自动裁决。",
+        "已为该账号固定出站节点；清空或切回「跟随出口路由规则」后将按「网关 → 网络代理」顺序自动裁决。",
       );
     }
     return describeChannelMatchedEgress(pluginId, networkRouting, account.fields);
@@ -631,7 +631,7 @@ export function ChannelDetailPane({
     try {
       await bridge.invoke("channels.accounts.delete", { pluginId, accountId });
       setConfirmDelete(false);
-      onStatus(`已删除渠道账号「${displayTitle}」并清空其 Vault 凭据与登录态。`);
+      onStatus(t("written.channels.deletedStatus", "已删除渠道账号「{title}」并清空其本地加密凭据与登录态。", { title: displayTitle }));
       onDeleted?.(pluginId, accountId);
       await onRefresh();
     } catch (err) {
@@ -934,7 +934,7 @@ export function ChannelDetailPane({
             <ConfigSectionCard
               title={t("written.channels.secOwner.title", "账号归属、出口与专属秘书")}
               dirty={connectionDirty}
-              subtitle={t("written.channels.secOwner.sub", "严格 N:1 归属（1 账号 ≤ 1 秘书）；修改启停状态、归属秘书、名称或出口节点后随底部保存统一生效。")}
+              subtitle={t("written.channels.secOwner.sub", "每个账号仅绑定 1 位秘书（1 位秘书可挂载多个账号）；修改启停状态、归属秘书、名称或出口节点后随底部保存统一生效。")}
             >
               <label className="written-checkbox-field">
                 <input
@@ -1093,7 +1093,7 @@ export function ChannelDetailPane({
                 title={`${t("written.channels.secVault.title", "加密凭据")} · ${accountId}`}
                 count={secretFields.length}
                 dirty={secretsDirty}
-                subtitle={t("written.channels.secVault.sub", "明文凭据仅加密写入本机 Vault（各账号物理隔离），新增、覆盖或标记清除均随页面底部「保存」一次落盘。")}
+                subtitle={t("written.channels.secVault.sub", "明文凭据仅加密写入本机安全存储（各账号独立隔离），新增、覆盖或标记清除均随页面底部「保存」一次落盘。")}
               >
                 <div className="written-secret-list">
                   {secretFields.map((field) => {
@@ -1116,9 +1116,9 @@ export function ChannelDetailPane({
                             {markedClear
                               ? t("written.channels.vaultPendingClear", "待清除")
                               : hasNewInput
-                                ? t("written.channels.vaultPendingWrite", "待写入 Vault")
+                                ? t("written.channels.vaultPendingWrite", "待加密保存")
                                 : field.configured
-                                  ? t("written.channels.vaultStored", "已存入 Vault")
+                                  ? t("written.channels.vaultStored", "已加密保存")
                                   : t("written.channels.vaultMissing", "未配置")}
                           </StatusBadge>
                         </div>
@@ -1171,7 +1171,7 @@ export function ChannelDetailPane({
                               markedClear
                                 ? t("written.channels.vaultMarkedClearPh", "已标记清除（点击底部保存生效，或输入新值覆盖）…")
                                 : field.configured
-                                  ? t("written.channels.vaultOverwritePh", "输入新值覆盖该账号 Vault 凭据…")
+                                  ? t("written.channels.vaultOverwritePh", "输入新值覆盖该账号已保存的凭据…")
                                   : (field.placeholder ?? field.label)
                             }
                             autoComplete="off"
@@ -1301,7 +1301,11 @@ export function ChannelDetailPane({
       <ConfirmDialog
         open={confirmDelete}
         title={`删除渠道账号「${displayTitle}」？`}
-        text={`删除后将立即停止该账号连接，并彻底清除账号「${accountId}」对应的本地 Vault 凭据、扫码登录态与会话白名单（不影响同渠道其他账号及秘书历史）。`}
+        text={t(
+          "written.channels.deleteConfirmText",
+          "删除后将立即停止该账号连接，并彻底清除账号「{id}」对应的本地加密凭据、扫码登录态与会话白名单（不影响同渠道其他账号及秘书历史）。",
+          { id: accountId },
+        )}
         confirmLabel="确认删除"
         busy={busyAction === "delete"}
         onCancel={() => {

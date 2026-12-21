@@ -124,7 +124,9 @@ const OrgTreeCard = memo(function OrgTreeCard(p: OrgTreeCardProps) {
                 {p.role.label}
               </span>
             )}
-            <span className="woc-card-duty" title={dutyText}>{dutyText}</span>
+            {dutyText && dutyText.trim() !== (p.role?.label ?? "").trim() && (
+              <span className="woc-card-duty" title={dutyText}>{dutyText}</span>
+            )}
           </div>
         </>
       )}

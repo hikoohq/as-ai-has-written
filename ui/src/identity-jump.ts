@@ -73,6 +73,27 @@ export function buildNavigateToLocalIdentityPayload(
   };
 }
 
+/**
+ * Builds a legal `shell.navigate` payload for jumping from an auth-error quota badge to
+ * Identities login/accounts without passing invalid `section` fields (#19).
+ */
+export function buildQuotaAuthLoginNavPayload(
+  rawRef: string | { identity?: string | null; harness?: string | null } | null | undefined,
+  identities: readonly IdentityCandidate[],
+  returnPageId?: ShellBookmarkPageId,
+) {
+  const target = resolveLocalIdentityTarget(rawRef, identities);
+  const fallbackHarness =
+    !target && rawRef && typeof rawRef === "object" ? (rawRef.harness?.trim() ?? "") : "";
+  const itemId = target?.itemId || fallbackHarness;
+  return {
+    pageId: "plugin-hikoo-path-of-ai" as const,
+    tab: "identities" as const,
+    ...(itemId ? { itemId, action: "login" as const } : {}),
+    ...(returnPageId ? { returnPageId } : {}),
+  };
+}
+
 export function navigateToLocalIdentity(
   bridge: UiBridge | null | undefined,
   itemId: string,

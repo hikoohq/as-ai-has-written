@@ -264,6 +264,8 @@ export interface FallbackDecisionSnapshot {
   primaryUnavailable?: true;
 }
 
+export const MAX_FALLBACK_MAX_WAIT_HOURS = 720;
+
 export interface FallbackStatusSnapshot {
   active: boolean;
   origin?: FallbackOriginRef;
@@ -292,7 +294,7 @@ export function resolveFallbackDraftValues(config?: FallbackPolicyConfig | null)
 
 /**
  * Parses group fallback policy form inputs.
- * Allows any finite non-negative number >= 0 (including 0 and decimals); blank falls back to default 10h.
+ * Allows finite numbers within 0..720 hours (including 0 and decimals); blank falls back to default 10h.
  */
 export function parseGroupFallbackInput(
   maxWaitHoursRaw: string,
@@ -307,7 +309,7 @@ export function parseGroupFallbackInput(
     };
   }
   const num = Number(trimmed);
-  if (!Number.isFinite(num) || num < 0) {
+  if (!Number.isFinite(num) || num < 0 || num > MAX_FALLBACK_MAX_WAIT_HOURS) {
     return { ok: false, code: "INVALID_MAX_WAIT_HOURS" };
   }
   return {

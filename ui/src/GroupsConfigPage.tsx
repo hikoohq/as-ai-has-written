@@ -32,6 +32,7 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { prefillChatDraft } from "./composer-drafts.js";
 import { formatCreateGroupFeedback } from "./chat-ux-helpers.js";
+import { DirtyNavigationDialog } from "./DirtyNavigationDialog.js";
 import {
   GroupEditorForm,
   type GroupDraftPreview,
@@ -165,6 +166,14 @@ export function GroupsConfigPage({
 
   const [editorDirty, setEditorDirty] = useState(false);
   const [createSubmitting, setCreateSubmitting] = useState(false);
+  const [dirtyNavTarget, setDirtyNavTarget] = useState<{
+    title: string;
+    text: string;
+    saveAndGoLabel: string;
+    proceed: () => void;
+  } | null>(null);
+  const [dirtyNavSaving, setDirtyNavSaving] = useState(false);
+  const editorSaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const loadSeqRef = useRef(0);
   const inFlightWsRef = useRef<string | null>(null);
   const detailDirtyRef = useRef(false);
@@ -223,6 +232,7 @@ export function GroupsConfigPage({
       setEditorDirty(false);
     }
     setDiscardConfirm(null);
+    setDirtyNavTarget(null);
     setTplTarget(null);
     setDeleteTarget(null);
   }, [sectionEpoch]);
@@ -900,7 +910,9 @@ export function GroupsConfigPage({
                       tone="seal"
                     />
                   }
-                  meta={`新建项目组 · ${createDraftPreview.memberCount} 名成员`}
+                  meta={t("written.groups.draftMeta", "新建项目组 · {count} 名成员", {
+                    count: createDraftPreview.memberCount,
+                  })}
                   exiting={createExiting}
                 />
               ) : undefined
@@ -953,8 +965,16 @@ export function GroupsConfigPage({
               ) : (
                 <EmptyState
                   inline
-                  title={catalog.groups.length ? "没有匹配的项目组" : "还没有项目组"}
-                  text={catalog.groups.length ? "调整筛选条件或关键词试试。" : "点「新建项目组」，可从空白、项目组模板或已有组创建。"}
+                  title={
+                    catalog.groups.length
+                      ? t("written.groups.list.noMatchTitle", "没有匹配的项目组")
+                      : t("written.groups.list.emptyTitle", "还没有项目组")
+                  }
+                  text={
+                    catalog.groups.length
+                      ? t("written.groups.list.noMatchText", "调整筛选条件或关键词试试。")
+                      : t("written.groups.list.emptyText", "点「新建项目组」，可从空白、项目组模板或已有组创建。")
+                  }
                 />
               )
             }
@@ -1047,7 +1067,23 @@ export function GroupsConfigPage({
                     <Button
                       size="small"
                       variant="primary"
-                      onClick={() => onNavigateSection({ section: "chat", workspaceId: selectedSummary.workspaceId })}
+                      onClick={() => {
+                        const goChat = () =>
+                          onNavigateSection({ section: "chat", workspaceId: selectedSummary.workspaceId });
+                        if (editorDirtyRef.current && editorSaveRef.current) {
+                          setDirtyNavTarget({
+                            title: t("written.groups.dirtyEnterChat.title", "尚未保存项目组修改"),
+                            text: t(
+                              "written.groups.dirtyEnterChat.text",
+                              "当前项目组有未保存的改动（含新增成员或配置调整）。先保存再进入群聊即可立即生效。",
+                            ),
+                            saveAndGoLabel: t("written.groups.dirtyEnterChat.saveAndGo", "保存并进入群聊"),
+                            proceed: goChat,
+                          });
+                          return;
+                        }
+                        goChat();
+                      }}
                     >
                       <Icon name="send" />
                       <span>{t("written.groups.enterChat", "进入群聊")}</span>
@@ -1132,10 +1168,25 @@ export function GroupsConfigPage({
                   adapterCapabilities={catalog.adapterCapabilities}
                   defaultRules={catalog.defaultRules}
                   secretaries={secretaries}
+                  saveRef={editorSaveRef}
                   onDirtyChange={handleEditorDirtyChange}
-                  onOpenWorkspace={(wsId) =>
-                    onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId })
-                  }
+                  onOpenWorkspace={(wsId) => {
+                    const goWs = () =>
+                      onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId });
+                    if (editorDirtyRef.current && editorSaveRef.current) {
+                      setDirtyNavTarget({
+                        title: t("written.groups.dirtyOpenWs.title", "尚未保存项目组修改"),
+                        text: t(
+                          "written.groups.dirtyOpenWs.text",
+                          "当前项目组配置尚未保存。是否先保存再前往工作区？",
+                        ),
+                        saveAndGoLabel: t("written.dirtyNav.saveAndGo", "保存并前往"),
+                        proceed: goWs,
+                      });
+                      return;
+                    }
+                    goWs();
+                  }}
                   onSubmitCreate={handleCreateGroup}
                   onSubmitUpdate={handleUpdateGroup}
                   onStatus={onStatus}
@@ -1215,6 +1266,33 @@ export function GroupsConfigPage({
             </div>
           )
         }
+      />
+
+      <DirtyNavigationDialog
+        open={Boolean(dirtyNavTarget)}
+        title={dirtyNavTarget?.title}
+        text={dirtyNavTarget?.text}
+        saveAndGoLabel={dirtyNavTarget?.saveAndGoLabel}
+        saving={dirtyNavSaving}
+        onCancel={() => setDirtyNavTarget(null)}
+        onLeaveWithoutSaving={() => {
+          const proceed = dirtyNavTarget?.proceed;
+          setDirtyNavTarget(null);
+          proceed?.();
+        }}
+        onSaveAndGo={async () => {
+          const proceed = dirtyNavTarget?.proceed;
+          const save = editorSaveRef.current;
+          if (!save || dirtyNavSaving) return;
+          setDirtyNavSaving(true);
+          try {
+            const ok = await save();
+            setDirtyNavTarget(null);
+            if (ok) proceed?.();
+          } finally {
+            setDirtyNavSaving(false);
+          }
+        }}
       />
 
       <ConfirmDialog

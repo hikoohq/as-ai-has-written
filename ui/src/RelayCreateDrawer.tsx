@@ -199,7 +199,7 @@ export function RelayCreateDrawer({
     event.preventDefault();
     if (!bridge || saving) return;
     setSubmitAttempted(true);
-    const pendingInlineCreate = !workspaceId && Boolean(workspaceSelectRef.current?.isCreateOpen());
+    const pendingInlineCreate = Boolean(workspaceSelectRef.current?.isCreateOpen());
     if (!workspaceId && !pendingInlineCreate) {
       toast.push({
         tone: "error",
@@ -224,7 +224,7 @@ export function RelayCreateDrawer({
     setSaving(true);
     try {
       let resolvedWorkspaceId = workspaceId;
-      if (!resolvedWorkspaceId && workspaceSelectRef.current?.isCreateOpen()) {
+      if (workspaceSelectRef.current?.isCreateOpen()) {
         const createdId = await workspaceSelectRef.current.commitPendingCreate();
         if (!createdId) return;
         resolvedWorkspaceId = createdId;
@@ -263,6 +263,14 @@ export function RelayCreateDrawer({
       title={t("written.relay.create.title", "新建多身份接力线程")}
       footer={
         <>
+          {!workspaceId && (
+            <span className="written-relay-create-footer-hint">
+              {t(
+                "written.relay.create.footerNoWsHint",
+                "请先选择工作区，或填写上方「新建工作区」后直接创建",
+              )}
+            </span>
+          )}
           <Button size="small" disabled={saving} onClick={onClose}>
             {t("written.action.cancel", "取消")}
           </Button>
@@ -272,7 +280,6 @@ export function RelayCreateDrawer({
             type="submit"
             form="relay-create-form"
             busy={saving}
-            disabled={!workspaceId}
           >
             {t("written.relay.create.submit", "创建接力线程")}
           </Button>

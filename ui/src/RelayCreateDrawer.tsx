@@ -57,7 +57,7 @@ function pickInitialRelayWorkspace(
   workspaces: readonly WorkspaceItem[],
   defaultWorkspaceId?: string,
 ): string {
-  if (defaultWorkspaceId && workspaces.some((ws) => ws.id === defaultWorkspaceId)) {
+  if (defaultWorkspaceId && workspaces.some((ws) => ws.id === defaultWorkspaceId && !ws.archived)) {
     return defaultWorkspaceId;
   }
   const active = workspaces.filter((ws) => !ws.archived);

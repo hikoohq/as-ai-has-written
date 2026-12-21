@@ -407,7 +407,7 @@ test('confirmed archive closes the active relay before stopping services and kee
   await assert.rejects(f.send('Cannot restart while archived'), /恢复已归档/);
 });
 
-test('ordinary archive releases an idle relay before stopping workspace services', async t => {
+test('ordinary archive releases the idle relay before stopping services and blocks new threads', async t => {
   const f = await relayFixture(t);
   await f.turn('First turn');
   await f.turn('Switch identity', b);
@@ -418,9 +418,15 @@ test('ordinary archive releases an idle relay before stopping workspace services
       return readWorkspaceFile(f.root).then(workspace => { assert.notEqual(workspace?.archived, true); return {}; });
     }
   });
-  await f.rpc('workspaces.setArchived', { workspaceId: f.key.workspaceId, archived: true });
+  const { workspaceId, threadId } = f.key;
+  await f.rpc('workspaces.setArchived', { workspaceId, archived: true });
   assert.equal((await readWorkspaceFile(f.root))?.archived, true);
   assert.ok((await f.get()).events.some(row => row.type === 'assistant'));
+  const archived = { code: 'FAILED_PRECONDITION', message: '请先恢复已归档的工作区。' };
+  await assert.rejects(f.rpc('relay.create', { workspaceId }), archived);
+  await assert.rejects(f.rpc('relay.importHandoff', { workspaceId, seedText: 'Imported context' },
+    { callerKind: 'plugin', callerId: 'hikoo.echoes-of-ai' }), archived);
+  assert.deepEqual(await f.disk.threadIds(f.root), [threadId]);
 });
 
 test('confirmed archive closes a relay session that finishes opening while the workspace is stopping', async t => {

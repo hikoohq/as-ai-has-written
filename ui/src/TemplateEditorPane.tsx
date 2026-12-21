@@ -40,7 +40,7 @@ import { clonePortableIdleWatch } from "./GroupSourceBar.js";
 import { ToolSelectionField } from "./ToolSelectionField.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
 import { SeatQuickReplaceDialog } from "./MarketIdentityReplacePanel.js";
-import { UnsavedActionConfirmDialog } from "./UnsavedActionConfirmDialog.js";
+import { DirtyNavigationDialog } from "./DirtyNavigationDialog.js";
 import { toIdentityOptions, useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   parseGroupFallbackInput,
@@ -94,7 +94,7 @@ export interface TemplateEditorPaneProps {
   defaultRules?: string;
   userTagSuggestions?: readonly string[];
   onBack?: () => void;
-  onSave: (payload: TemplateSavePayload) => Promise<void>;
+  onSave: (payload: TemplateSavePayload) => Promise<GroupTemplateItem | void>;
   onOpenEvaluate?: (template: GroupTemplateItem) => void;
   onOpenPublish?: (template: GroupTemplateItem) => void;
   onClone?: (template: GroupTemplateItem) => void;
@@ -399,10 +399,10 @@ export function TemplateEditorPane({
     setSaving(true);
     setSaveError("");
     try {
-      await onSave(payload);
+      const savedFromServer = await onSave(payload);
       if (reqId !== genRef.current) return null;
       if (!isNew && latest) {
-        const nextSavedTemplate: GroupTemplateItem = {
+        const nextSavedTemplate: GroupTemplateItem = savedFromServer ?? {
           ...latest,
           name: trimmedName,
           avatar: trimmedAvatar || undefined,
@@ -1066,22 +1066,21 @@ export function TemplateEditorPane({
         />
       )}
       {!isNew && template && onInstantiate && (
-        <UnsavedActionConfirmDialog
+        <DirtyNavigationDialog
           open={dirtyInstantiateOpen}
           title={t("written.templates.dirtyInstantiate.title", "尚未保存模板配置")}
           text={t(
             "written.templates.dirtyInstantiate.text",
             "当前模板有尚未保存的修改。是否先保存再以此模板新建项目组？",
           )}
-          saveAndContinueLabel={t("written.templates.dirtyInstantiate.saveAndGo", "保存并新建项目组")}
-          continueWithoutSavingLabel={t("written.unsavedAction.continueWithoutSaving", "不保存直接继续")}
+          saveAndGoLabel={t("written.templates.dirtyInstantiate.saveAndGo", "保存并新建项目组")}
           saving={dirtyInstantiateSaving}
           onCancel={() => setDirtyInstantiateOpen(false)}
-          onContinueWithoutSaving={() => {
+          onLeaveWithoutSaving={() => {
             setDirtyInstantiateOpen(false);
             onInstantiate(template);
           }}
-          onSaveAndContinue={async () => {
+          onSaveAndGo={async () => {
             if (dirtyInstantiateSaving) return;
             setDirtyInstantiateSaving(true);
             try {

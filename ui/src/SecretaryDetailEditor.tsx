@@ -41,7 +41,7 @@ import {
   isSecretaryIdentityReady,
 } from "./pending-setup.js";
 import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
-import { UnsavedActionConfirmDialog } from "./UnsavedActionConfirmDialog.js";
+import { DirtyNavigationDialog } from "./DirtyNavigationDialog.js";
 import { BuiltinMcpCard } from "./BuiltinMcpCard.js";
 import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
@@ -1965,22 +1965,21 @@ export function SecretaryDetailEditor({
         onReset={handleResetAll}
       />
 
-      <UnsavedActionConfirmDialog
+      <DirtyNavigationDialog
         open={dirtyChatOpen}
         title={t("written.sec.dirtyOpenChat.title", "尚未保存秘书配置")}
         text={t(
           "written.sec.dirtyOpenChat.text",
           "当前秘书有尚未保存的配置修改。是否先保存再前往私聊？",
         )}
-        saveAndContinueLabel={t("written.sec.dirtyOpenChat.saveAndGo", "保存并去私聊")}
-        continueWithoutSavingLabel={t("written.unsavedAction.continueWithoutSaving", "不保存直接继续")}
+        saveAndGoLabel={t("written.sec.dirtyOpenChat.saveAndGo", "保存并去私聊")}
         saving={dirtyChatSaving}
         onCancel={() => setDirtyChatOpen(false)}
-        onContinueWithoutSaving={() => {
+        onLeaveWithoutSaving={() => {
           setDirtyChatOpen(false);
           onNavigateSection({ section: "chat", secretaryId });
         }}
-        onSaveAndContinue={async () => {
+        onSaveAndGo={async () => {
           if (dirtyChatSaving) return;
           setDirtyChatSaving(true);
           const goChat = () => onNavigateSection({ section: "chat", secretaryId });

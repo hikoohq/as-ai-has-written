@@ -28,6 +28,7 @@ import { t } from "./i18n.js";
 import { ChatWorkbenchPage } from "./ChatWorkbenchPage.js";
 import {
   runWorkbenchFileGuard,
+  shouldGuardChatFileOnSectionNav,
   type WorkbenchFileDirtyGuard,
 } from "./useWorkbenchUnsavedFileGuard.js";
 import {
@@ -715,6 +716,19 @@ export function App() {
     syncSectionToHash(activeSection);
   }, [activeSection]);
 
+  const chatFileGuardRef = useRef<WorkbenchFileDirtyGuard | null>(null);
+
+  const guardApplySectionNav = useCallback(
+    (payload: MainSectionNavPayload) => {
+      if (shouldGuardChatFileOnSectionNav(activeSectionRef.current, chatSelectedIdRef.current, payload)) {
+        runWorkbenchFileGuard(chatFileGuardRef, () => applySectionNav(payload));
+        return;
+      }
+      applySectionNav(payload);
+    },
+    [applySectionNav],
+  );
+
   useEffect(() => {
     const onHash = () => {
       const parsed = parseNavFromHash(window.location.hash);
@@ -730,14 +744,12 @@ export function App() {
         parsed.action ||
         parsed.selectedHarnessId
       ) {
-        applySectionNav({ ...parsed, section: nextSec });
+        guardApplySectionNav({ ...parsed, section: nextSec });
       }
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, [applySectionNav]);
-
-  const chatFileGuardRef = useRef<WorkbenchFileDirtyGuard | null>(null);
+  }, [guardApplySectionNav]);
 
   const navigateSection = useCallback(
     (payload: MainSectionNavPayload) => {
@@ -760,11 +772,7 @@ export function App() {
           })
           .catch(() => undefined);
       };
-      const leavingChat =
-        activeSectionRef.current === "chat" &&
-        ((payload.section && payload.section !== "chat") ||
-          (payload.pageId && payload.pageId !== "written-chat"));
-      if (leavingChat) {
+      if (shouldGuardChatFileOnSectionNav(activeSectionRef.current, chatSelectedIdRef.current, payload)) {
         runWorkbenchFileGuard(chatFileGuardRef, execute);
         return;
       }
@@ -1032,13 +1040,13 @@ export function App() {
   useUiEvent<MainSectionNavPayload>("shell.section", (payload) => {
     if (!payload?.section) return;
     setVisibleState(true);
-    applySectionNav(payload);
+    guardApplySectionNav(payload);
   });
 
   useUiEvent<MainSectionNavPayload>("shell.focus", (payload) => {
     if (!payload) return;
     setVisibleState(true);
-    applySectionNav(payload);
+    guardApplySectionNav(payload);
   });
 
   useUiEvent<{ visible?: boolean }>("shell.visibility", (payload) => {

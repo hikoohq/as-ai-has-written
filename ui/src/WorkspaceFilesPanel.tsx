@@ -717,6 +717,7 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
           setPendingDiscard(null);
           setEditDraft(fileData?.content ?? "");
           setEditMode(false);
+          if (dirtyGuardRef) dirtyGuardRef.current = null;
           fn?.();
         }}
       />

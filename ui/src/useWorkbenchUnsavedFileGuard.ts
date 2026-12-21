@@ -1,6 +1,34 @@
 import { useCallback, useEffect, useRef, type MutableRefObject } from "react";
+import {
+  relaySelection,
+  secretarySelection,
+  type MainAppSection,
+  type MainSectionNavPayload,
+} from "./types.js";
 
 export type WorkbenchFileDirtyGuard = (proceed: () => void) => void;
+
+/**
+ * Determines whether a top-level section/focus navigation payload would navigate away from
+ * the currently selected chat workbench item (leaving `chat` or switching secretary/relay/group).
+ */
+export function shouldGuardChatFileOnSectionNav(
+  activeSection: MainAppSection,
+  currentSelectedId: string | null,
+  payload: MainSectionNavPayload,
+): boolean {
+  if (activeSection !== "chat") return false;
+  const leavingSection =
+    (payload.section && payload.section !== "chat") ||
+    (payload.pageId && payload.pageId !== "written-chat");
+  if (leavingSection) return true;
+  if (payload.secretaryId) return currentSelectedId !== secretarySelection(payload.secretaryId);
+  if (payload.workspaceId && payload.itemId) {
+    return currentSelectedId !== relaySelection(payload.workspaceId, payload.itemId);
+  }
+  if (payload.workspaceId) return currentSelectedId !== payload.workspaceId;
+  return false;
+}
 
 /**
  * Runs the currently registered workspace file dirty guard (if any) before executing `proceed`.

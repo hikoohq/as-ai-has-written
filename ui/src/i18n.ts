@@ -4540,26 +4540,6 @@ const WRITTEN_MESSAGES: MessageBundle = {
     "zh-CN": "尚未保存模板配置",
     en: "Unsaved Template Changes",
   },
-  "written.unsavedAction.continueWithoutSaving": {
-    "zh-CN": "不保存直接继续",
-    en: "Continue Without Saving",
-  },
-  "written.unsavedAction.keepEditing": {
-    "zh-CN": "继续编辑",
-    en: "Keep Editing",
-  },
-  "written.unsavedAction.saveAndContinue": {
-    "zh-CN": "保存并继续",
-    en: "Save & Continue",
-  },
-  "written.unsavedAction.text": {
-    "zh-CN": "当前有尚未保存的配置修改。是否先保存再继续？",
-    en: "There are unsaved configuration changes. Save before continuing?",
-  },
-  "written.unsavedAction.title": {
-    "zh-CN": "当前配置尚未保存",
-    en: "Unsaved Changes",
-  },
 };
 
 i18n.register(WRITTEN_MESSAGES);

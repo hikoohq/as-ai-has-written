@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import { resolve } from "node:path";
 import { describe, it } from "node:test";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 import {
@@ -38,7 +39,11 @@ import {
   validateSecretaryAttachCwd,
   validateSecretaryAttachSessionId,
 } from "./secretary-draft-sync.js";
-import { runWorkbenchFileGuard } from "./useWorkbenchUnsavedFileGuard.js";
+import {
+  runWorkbenchFileGuard,
+  shouldGuardChatFileOnSectionNav,
+} from "./useWorkbenchUnsavedFileGuard.js";
+import { mergeSavedTemplateItem } from "./template-draft-helpers.js";
 import { formatFileError, isWorkspaceFileNotFoundError } from "./workspace-file-errors.js";
 import { formatWrittenError } from "./written-errors.js";
 import type { ChannelAccountItem, ChannelConfigField, IdentityOption, SecretaryStateResponse } from "./types.js";
@@ -120,6 +125,22 @@ describe("v0.1.4 Slice 2 Wave 1 UI modules (as-ai-has-written)", () => {
       proceeded += 1;
     });
     assert.equal(proceeded, 2);
+
+    assert.equal(shouldGuardChatFileOnSectionNav("chat", "ws-1", { section: "groups" }), true);
+    assert.equal(shouldGuardChatFileOnSectionNav("chat", "ws-1", { section: "chat", workspaceId: "ws-1" }), false);
+    assert.equal(shouldGuardChatFileOnSectionNav("chat", "ws-1", { section: "chat", workspaceId: "ws-2" }), true);
+    assert.equal(shouldGuardChatFileOnSectionNav("groups", "ws-1", { section: "templates" }), false);
+
+    const savedTpl = mergeSavedTemplateItem(
+      undefined,
+      {
+        description: "desc",
+        group: { specVersion: "1", name: "Draft Name", leadMemberId: "lead", rules: "", members: [] },
+      },
+      { id: "tpl-1", template: { name: "Server Name", updatedAt: "2026-12-21T00:00:00Z" } },
+    );
+    assert.equal(savedTpl.id, "tpl-1");
+    assert.equal(savedTpl.name, "Server Name");
   });
 
   it("#113: workspace-file-errors flags WORKSPACE_FILE_NOT_FOUND with refresh guidance only on save errors", () => {
@@ -133,6 +154,7 @@ describe("v0.1.4 Slice 2 Wave 1 UI modules (as-ai-has-written)", () => {
       };
       assert.equal(isWorkspaceFileNotFoundError(err), true);
       assert.match(formatFileError(err, "save"), /移动或删除/);
+      assert.doesNotMatch(formatFileError(err, "general"), /复制保留/);
 
       const generic = {
         code: "INTERNAL",
@@ -332,7 +354,7 @@ describe("v0.1.4 Slice 2 Wave 1 UI modules (as-ai-has-written)", () => {
     assert.ok(validateSecretaryAttachSessionId(""));
     assert.ok(validateSecretaryAttachSessionId("../escape"));
     assert.equal(validateSecretaryAttachCwd(""), null);
-    assert.equal(validateSecretaryAttachCwd("/Users/nako/work"), null);
+    assert.equal(validateSecretaryAttachCwd(resolve("work")), null);
     assert.ok(validateSecretaryAttachCwd("relative/dir"));
 
     assert.equal(

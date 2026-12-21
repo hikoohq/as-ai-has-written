@@ -37,8 +37,11 @@ export function formatFileError(err: unknown, context: "general" | "save" = "gen
   if (code === "FILE_CONFLICT") {
     return t("written.files.errConflict", "文件已在外部被修改，请刷新最新内容后再保存。");
   }
-  if (code === "WORKSPACE_FILE_NOT_FOUND" || (context === "save" && isWorkspaceFileNotFoundError(err))) {
+  if (context === "save" && (code === "WORKSPACE_FILE_NOT_FOUND" || isWorkspaceFileNotFoundError(err))) {
     return t("written.files.errMissingOnSave", "原文件已被移动或删除，请先复制保留当前内容再刷新。");
+  }
+  if (code === "WORKSPACE_FILE_NOT_FOUND") {
+    return formatWrittenError({ code: "NOT_FOUND", message: (err as { message?: string } | null)?.message ?? "" });
   }
   if (code === "TRASH_UNAVAILABLE") {
     return t("written.files.errTrashUnavailable", "当前环境无法调用系统废纸篓，未删除任何文件。");

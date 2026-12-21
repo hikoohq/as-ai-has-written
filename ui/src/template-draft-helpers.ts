@@ -242,3 +242,45 @@ export function parseTemplateMembersSlice(params: {
   }
   return parsedMembers;
 }
+
+export interface SavedTemplateRpcResult {
+  readonly id: string;
+  readonly userTags?: string[];
+  readonly template?: Partial<GroupTemplateItem> & {
+    "x-hikoo-market"?: GroupTemplateItem["market"];
+    categories?: string[];
+  };
+}
+
+export function mergeSavedTemplateItem(
+  existing: GroupTemplateItem | undefined,
+  payload: TemplateSavePayload,
+  saved: SavedTemplateRpcResult,
+): GroupTemplateItem {
+  const savedRec = saved.template;
+  const market = savedRec?.["x-hikoo-market"] ?? existing?.market;
+  const marketCategories = market?.marketCategories ?? savedRec?.categories ?? existing?.marketCategories;
+  const nextUserTags = Array.isArray(saved.userTags)
+    ? [...saved.userTags]
+    : payload.userTags !== undefined
+      ? [...payload.userTags]
+      : (existing?.userTags ?? []);
+  return {
+    ...(existing ?? {}),
+    ...(savedRec ?? {}),
+    id: saved.id,
+    specVersion: "1",
+    name: savedRec?.name ?? payload.group.name,
+    avatar: savedRec ? savedRec.avatar : payload.group.avatar,
+    leadMemberId: savedRec?.leadMemberId ?? payload.group.leadMemberId,
+    rules: savedRec?.rules ?? payload.group.rules,
+    sharedTools: savedRec ? savedRec.sharedTools : payload.group.sharedTools,
+    members: (savedRec?.members ?? payload.group.members) as GroupTemplateItem["members"],
+    description: savedRec ? savedRec.description : payload.description,
+    updatedAt: savedRec?.updatedAt ?? new Date().toISOString(),
+    source: savedRec?.source ?? existing?.source ?? "local",
+    userTags: nextUserTags,
+    ...(market ? { market } : {}),
+    ...(marketCategories ? { marketCategories } : {}),
+  };
+}

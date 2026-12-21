@@ -44,6 +44,7 @@ import { resolveTemplatesTabNav } from "./identity-options.js";
 import { t } from "./i18n.js";
 import { resolveBrowseTemplatesTarget } from "./onboarding-nav.js";
 import { inspectTemplatePendingSetup } from "./pending-setup.js";
+import { mergeSavedTemplateItem, type SavedTemplateRpcResult } from "./template-draft-helpers.js";
 import { TemplateEditorPane, type TemplateDraftPreview, type TemplateSavePayload } from "./TemplateEditorPane.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
@@ -395,53 +396,28 @@ export function TemplatesPage({
     return filteredTemplates[0] ?? null;
   }, [creatingNew, selectedId, filteredTemplates, editorDirty, templates]);
 
-  const handleSaveTemplate = async (payload: TemplateSavePayload) => {
+  const handleSaveTemplate = async (payload: TemplateSavePayload): Promise<GroupTemplateItem | void> => {
     if (!bridge) throw new Error("暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。");
     const isCreate = !payload.id;
     const seq = createSeqRef.current;
     if (isCreate) setCreateSubmitting(true);
     try {
-      const saved = await bridge.invoke<{
-        id: string;
-        userTags?: string[];
-        template?: Partial<GroupTemplateItem> & { "x-hikoo-market"?: GroupTemplateItem["market"]; categories?: string[] };
-      }>("templates.save", { ...payload });
-      const savedRec = saved.template;
+      const saved = await bridge.invoke<SavedTemplateRpcResult>("templates.save", { ...payload });
+      const savedItem = mergeSavedTemplateItem(
+        templates.find((item) => item.id === saved.id),
+        payload,
+        saved,
+      );
       setTemplates((prev) => {
         const existing = prev.find((item) => item.id === saved.id);
-        const market = savedRec?.["x-hikoo-market"] ?? existing?.market;
-        const marketCategories = market?.marketCategories ?? savedRec?.categories ?? existing?.marketCategories;
-        const nextUserTags =
-          Array.isArray(saved.userTags)
-            ? [...saved.userTags]
-            : payload.userTags !== undefined
-              ? [...payload.userTags]
-              : (existing?.userTags ?? []);
-        const nextItem: GroupTemplateItem = {
-          ...(existing ?? {}),
-          ...(savedRec ?? {}),
-          id: saved.id,
-          specVersion: "1",
-          name: savedRec?.name ?? payload.group.name,
-          avatar: savedRec ? savedRec.avatar : payload.group.avatar,
-          leadMemberId: savedRec?.leadMemberId ?? payload.group.leadMemberId,
-          rules: savedRec?.rules ?? payload.group.rules,
-          sharedTools: savedRec ? savedRec.sharedTools : payload.group.sharedTools,
-          members: (savedRec?.members ?? payload.group.members) as GroupTemplateItem["members"],
-          description: savedRec ? savedRec.description : payload.description,
-          updatedAt: savedRec?.updatedAt ?? new Date().toISOString(),
-          source: savedRec?.source ?? existing?.source ?? "local",
-          userTags: nextUserTags,
-          ...(market ? { market } : {}),
-          ...(marketCategories ? { marketCategories } : {}),
-        };
+        const nextItem = mergeSavedTemplateItem(existing, payload, saved);
         return existing ? prev.map((item) => (item.id === saved.id ? nextItem : item)) : [nextItem, ...prev];
       });
       await loadTemplates();
       if (isCreate) {
         if (createSeqRef.current !== seq || !creatingNewRef.current) {
           onStatus(`模板「${payload.group.name}」已创建。`);
-          return;
+          return savedItem;
         }
         if (filter.query.trim() || Object.keys(filter.values).length > 0) {
           setFilter((prev) => ({ query: "", values: {}, sort: prev.sort }));
@@ -469,10 +445,11 @@ export function TemplatesPage({
             name: payload.group.name,
           }),
         });
-        return;
+        return savedItem;
       }
       setSelectedId(saved.id);
       onStatus(t("written.templates.savedStatus", "模板「{name}」已保存。", { name: payload.group.name }));
+      return savedItem;
     } finally {
       if (isCreate) setCreateSubmitting(false);
     }

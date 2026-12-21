@@ -146,12 +146,6 @@ export function ChatWorkbenchPage({
   const toast = usePaperToast();
   const tier = useViewportTier();
   const { activeFileGuardRef, guardWorkbenchAction } = useWorkbenchUnsavedFileGuard(fileDirtyGuardRef);
-  const guardedNavigateSection = useCallback(
-    (payload: MainSectionNavPayload) => {
-      guardWorkbenchAction(() => onNavigateSection(payload));
-    },
-    [guardWorkbenchAction, onNavigateSection],
-  );
   const { openScanHarness } = useWrittenIdentityContext();
   const hasAnyIdentity = catalog.identities.length > 0;
   const [search, setSearch] = useState("");
@@ -375,12 +369,12 @@ export function ChatWorkbenchPage({
   }, []);
 
   const openCreateSecretary = useCallback(() => {
-    guardedNavigateSection({ pageId: "written-secretary", section: "secretary", action: "new-secretary" });
-  }, [guardedNavigateSection]);
+    onNavigateSection({ pageId: "written-secretary", section: "secretary", action: "new-secretary" });
+  }, [onNavigateSection]);
 
   const openCreateGroup = useCallback(() => {
-    guardedNavigateSection({ pageId: "written-groups", section: "groups", action: "new-group" });
-  }, [guardedNavigateSection]);
+    onNavigateSection({ pageId: "written-groups", section: "groups", action: "new-group" });
+  }, [onNavigateSection]);
 
   const handleTogglePin = useCallback(
     (key: string, nextPinned: boolean) => {
@@ -745,7 +739,7 @@ export function ChatWorkbenchPage({
             <Button
               size="small"
               variant="quiet"
-              onClick={() => guardedNavigateSection({ pageId: "written-groups", section: "groups" })}
+              onClick={() => onNavigateSection({ pageId: "written-groups", section: "groups" })}
               title={t("written.sidebar.manageGroupsTip", "前往「项目组」管理与新建项目组")}
             >
               <Icon name="settings" />
@@ -771,11 +765,11 @@ export function ChatWorkbenchPage({
             onSelectGroup={openWorkspace}
             onSelectSecretary={openSecretary}
             onSelectRelay={openRelay}
-            onManageSecretaries={() => guardedNavigateSection({ pageId: "written-secretary", section: "secretary" })}
+            onManageSecretaries={() => onNavigateSection({ pageId: "written-secretary", section: "secretary" })}
             onCreateSecretary={openCreateSecretary}
             onCreateGroup={openCreateGroup}
-            onOpenSecretaryConfig={(id) => guardedNavigateSection({ pageId: "written-secretary", section: "secretary", secretaryId: id })}
-            onOpenGroupConfig={(wsId) => guardedNavigateSection({ pageId: "written-groups", section: "groups", workspaceId: wsId })}
+            onOpenSecretaryConfig={(id) => onNavigateSection({ pageId: "written-secretary", section: "secretary", secretaryId: id })}
+            onOpenGroupConfig={(wsId) => onNavigateSection({ pageId: "written-groups", section: "groups", workspaceId: wsId })}
             onCreateRelay={openCreateRelay}
             onTogglePin={handleTogglePin}
             onToggleArchive={handleToggleArchive}
@@ -787,6 +781,10 @@ export function ChatWorkbenchPage({
             onRelayStop={handleRelayStop}
             onRelayRename={(thread) => setRenameTarget(thread)}
             onRelayDelete={(thread) => {
+              if (selectedId === relaySelection(thread.workspaceId, thread.id)) {
+                guardWorkbenchAction(() => setDeleteTarget(thread));
+                return;
+              }
               setDeleteTarget(thread);
             }}
           />
@@ -807,10 +805,10 @@ export function ChatWorkbenchPage({
               fileDirtyGuardRef={activeFileGuardRef}
               onBack={mobileBack}
               onOpenWorkspace={(wsId, tab) =>
-                guardedNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, ...(tab ? { tab } : {}) })
+                onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, ...(tab ? { tab } : {}) })
               }
               onRefreshCatalog={onRefreshCatalog}
-              onDeleted={() => onSelectId(null)}
+              onDeleted={() => guardWorkbenchAction(() => onSelectId(null))}
               onStatus={onStatus}
               onAtBottomChange={onSessionAtBottomChange}
             />
@@ -866,11 +864,11 @@ export function ChatWorkbenchPage({
               fileDirtyGuardRef={activeFileGuardRef}
               onBack={mobileBack}
               onOpenSecretary={openSecretaryWithReveal}
-              onOpenGroupConfig={(wsId) => guardedNavigateSection({ section: "groups", workspaceId: wsId })}
+              onOpenGroupConfig={(wsId) => onNavigateSection({ section: "groups", workspaceId: wsId })}
               onOpenWorkspace={(wsId, tab) =>
-                guardedNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, ...(tab ? { tab } : {}) })
+                onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, ...(tab ? { tab } : {}) })
               }
-              onNavigateSection={guardedNavigateSection}
+              onNavigateSection={onNavigateSection}
               onRefreshCatalog={onRefreshCatalog}
               onGroupMembersLoaded={onGroupMembersLoaded}
               onStatus={onStatus}

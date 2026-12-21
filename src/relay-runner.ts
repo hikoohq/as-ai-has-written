@@ -202,9 +202,11 @@ export class RelayService {
     return this.askUser.ask(askScope(scope), recordId, input);
   }
 
-  private async location(workspaceId: string) {
+  private async location(workspaceId: string, options?: { requireUnarchived?: boolean }) {
     if (this.disposed) throw failedPrecondition('接力工作台已停止。');
     const location = await this.members.store.location(workspaceId);
+    if (options?.requireUnarchived && location.workspace.archived)
+      throw failedPrecondition('请先恢复已归档的工作区。');
     await this.disk.reconcileOrphans(location.root, workspaceId);
     return location;
   }
@@ -258,7 +260,7 @@ export class RelayService {
   }
 
   private async newThread(p: RelayInput<'create'>, sourceEchoKey?: string, seedText?: string) {
-    const { root } = await this.location(p.workspaceId), id = randomUUID(), ts = stamp();
+    const { root } = await this.location(p.workspaceId, { requireUnarchived: true }), id = randomUUID(), ts = stamp();
     if (await readGroup(root)) {
       throw failedPrecondition('该工作区已绑定项目组，多身份工作台仅可使用独立工作区，请改选或新建独立工作区。', {
         code: 'WORKSPACE_BOUND_TO_GROUP',

@@ -143,7 +143,7 @@ test('stopping a member after its reply preserves the confirmed group receipt', 
   t.after(() => closed.resolve());
   const { messageId } = await f.rpc<{ messageId: string }>('chat.send', { workspaceId, mentions: [memberId], text: 'Review the plan' });
   await submitted.promise;
-  await f.tool(recordId, 'send_message', { text: 'Review delivered', handledMessageId: messageId }, caller);
+  await f.tool(recordId, 'send_message', { text: 'Review delivered' }, caller);
   await f.tool('lead', 'stop_member', { memberId }, groupCaller(workspaceId));
   const page = () => f.rpc<{ events: GroupEvent[]; sending: string[] }>('chat.list', { workspaceId });
   await until(async () => !(await page()).sending.includes(memberId));

@@ -880,7 +880,20 @@ export class DeliveryQueue {
         this.settledTurns.delete(turnKey);
         if (stopped) {
           const latest = deliveries(snapshot.events);
-          if (batch.attempts.every(({ message }) => latest.get(pair(message.id, memberId))?.status === 'delivered')) {
+          const replies = new Map<string, number>();
+          for (const row of snapshot.events) {
+            if (row.type === 'message' && row.from === memberId && row.handledMessageId) replies.set(row.handledMessageId, row.seq);
+          }
+          let allConfirmed = true;
+          for (const { message, delivery } of batch.attempts) {
+            const current = latest.get(pair(message.id, memberId));
+            if (current?.status === 'delivered') continue;
+            if (current?.id === delivery.id && (replies.get(message.id) ?? 0) > delivery.seq) {
+              await this.store.append(snapshot, { type: 'delivery', messageId: message.id, to: memberId,
+                status: 'delivered', reason: 'MEMBER_CONFIRMED', auto: delivery.auto });
+            } else allConfirmed = false;
+          }
+          if (allConfirmed) {
             failure = undefined;
             return;
           }

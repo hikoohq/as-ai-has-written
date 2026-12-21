@@ -9,8 +9,6 @@ import {
   formatChannelError,
   isLarkChannelPlugin,
   resolveChannelTestSendDisabledReason,
-  validateChannelChatId,
-  validateChannelSenderId,
 } from "./channel-field-validation.js";
 import { t } from "./i18n.js";
 import {
@@ -61,17 +59,9 @@ export function ChannelAccessSections({
   }) => {
     if (!bridge || busyAction) return;
     if (payload.action === "addSender") {
-      const senderErr = validateChannelSenderId(pluginId, payload.senderId ?? "");
-      if (senderErr) {
-        setSenderValidationError(senderErr);
+      if (!(payload.senderId ?? "").trim()) {
+        setSenderValidationError(t("written.channels.err.senderIdRequired", "请填写发件人 ID。"));
         return;
-      }
-      if (payload.privateChatId) {
-        const privateChatErr = validateChannelChatId(pluginId, payload.privateChatId, { optional: true });
-        if (privateChatErr) {
-          setSenderValidationError(privateChatErr);
-          return;
-        }
       }
       setSenderValidationError(null);
     }
@@ -104,9 +94,8 @@ export function ChannelAccessSections({
 
   const handleUpsertBinding = async (binding: ChannelBinding) => {
     if (!bridge || busyAction) return;
-    const chatErr = validateChannelChatId(pluginId, binding.externalChatId);
-    if (chatErr) {
-      setChatValidationError(chatErr);
+    if (!binding.externalChatId.trim()) {
+      setChatValidationError(t("written.channels.err.chatIdRequired", "请填写外部会话 ID。"));
       return;
     }
     setChatValidationError(null);

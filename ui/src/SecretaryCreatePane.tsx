@@ -20,7 +20,7 @@ import {
   type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AdvancedConfigDisclosure } from "./AdvancedConfigDisclosure.js";
-import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
+import { AvatarPickerField } from "./AvatarPickerField.js";
 import { GroupFallbackPolicySection } from "./GroupFallbackPolicySection.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { t } from "./i18n.js";
@@ -429,7 +429,6 @@ export function SecretaryCreatePane({
         "最大等待恢复时长需为 0～720 之间的数字（0 表示遇阻断耗尽立即降级）。",
       )
     : undefined;
-  const avatarError = getAvatarUriValidationError(avatar);
 
   const draftIdentitySetup = useMemo(
     () =>
@@ -565,14 +564,6 @@ export function SecretaryCreatePane({
         tabId: "advanced",
       });
     }
-    if (avatarError) {
-      issues.push({
-        fieldId: "sec-create-avatar",
-        label: t("written.sec.field.avatar", "秘书头像"),
-        message: avatarError,
-        tabId: "advanced",
-      });
-    }
     return issues;
   }, [
     pendingOnboardingResolve,
@@ -582,7 +573,6 @@ export function SecretaryCreatePane({
     customId,
     existingSecretaryIds,
     maxWaitError,
-    avatarError,
     identityKey,
     fallbackIdentities,
     knownNamedIdentityIds,

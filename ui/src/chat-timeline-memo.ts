@@ -56,31 +56,8 @@ export interface ChatRowMemoPropsLike {
   onOpenWorkspaceSettings?: unknown;
 }
 
-export interface StableMapCache {
-  sig: string;
-  map: Map<string, string>;
-}
-
-export interface StableValueCache<T> {
-  sig: string;
-  value: T;
-}
-
 export function buildStringEntriesSignature(entries: readonly (readonly [string, string])[]): string {
   return entries.map(([id, name]) => `${id}\0${name}`).join("\u0001");
-}
-
-/**
- * Reuses the previous `Map` instance whenever ID→name pairs have the same content signature,
- * preventing background catalog refreshes from breaking `ChatMessageRow` memoization (U-6).
- */
-export function reconcileMemberNamesMap(
-  prev: StableMapCache,
-  entries: readonly (readonly [string, string])[],
-): StableMapCache {
-  const sig = buildStringEntriesSignature(entries);
-  if (prev.sig === sig) return prev;
-  return { sig, map: new Map(entries) };
 }
 
 export interface ForwardTargetsSignatureInput {
@@ -115,15 +92,6 @@ export function buildForwardTargetsSignature(targets: ForwardTargetsSignatureInp
     )
     .join("\u0001");
   return `${targets.loading ? 1 : 0}\u0002${groupsSig}\u0002${secsSig}\u0002${relaysSig}`;
-}
-
-export function reconcileStableValue<T>(
-  prev: StableValueCache<T> | null,
-  sig: string,
-  build: () => T,
-): StableValueCache<T> {
-  if (prev && prev.sig === sig) return prev;
-  return { sig, value: build() };
 }
 
 function sameQuotes(a: readonly MessageQuote[] | undefined, b: readonly MessageQuote[] | undefined): boolean {

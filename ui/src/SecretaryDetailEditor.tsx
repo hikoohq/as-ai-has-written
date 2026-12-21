@@ -40,7 +40,7 @@ import {
   inspectSecretarySetup,
   isSecretaryIdentityReady,
 } from "./pending-setup.js";
-import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
+import { AvatarPickerField } from "./AvatarPickerField.js";
 import { DirtyNavigationDialog } from "./DirtyNavigationDialog.js";
 import { BuiltinMcpCard } from "./BuiltinMcpCard.js";
 import { SecretaryFallbackBanner } from "./GroupFallbackBanner.js";
@@ -715,11 +715,6 @@ export function SecretaryDetailEditor({
 
     if (submitted.avatar !== base.avatar) {
       const trimmedAvatar = submitted.avatar.trim();
-      const avatarErr = getAvatarUriValidationError(trimmedAvatar);
-      if (avatarErr) {
-        reportSaveError(avatarErr, { tab: "basic", focusTarget: "sec-edit-avatar" });
-        return null;
-      }
       payload.avatar = trimmedAvatar || null;
       savedDraft.avatar = trimmedAvatar;
     }

@@ -3,7 +3,6 @@ import {
   Button,
   Field,
   formatVortexError,
-  isInvalidAvatarUri,
   prepareAvatarUpload,
   useUiBridge,
   useUiLocale,
@@ -26,14 +25,6 @@ export interface AvatarPickerFieldProps {
   onChange: (next: string) => void;
   onError?: (message: string) => void;
   onBusyChange?: (busy: boolean) => void;
-}
-
-export function getAvatarUriValidationError(value: string): string | undefined {
-  if (!isInvalidAvatarUri(value)) return undefined;
-  return t(
-    "written.avatar.invalidUri",
-    "头像地址须为 https:// 网络图片链接或通过本地选图导入的内置头像。",
-  );
 }
 
 export function AvatarPickerField({
@@ -102,11 +93,9 @@ export function AvatarPickerField({
   };
 
   const hasOwn = Boolean(value.trim());
-  const uriError = getAvatarUriValidationError(value);
-  const uriInvalid = Boolean(uriError);
-  const effectiveError = localError || uriError || undefined;
+  const effectiveError = localError || undefined;
   const inheritsIdentity = inheritedSrc !== undefined;
-  const previewSrc = hasOwn && !uriInvalid ? value.trim() : (inheritedSrc?.trim() || undefined);
+  const previewSrc = hasOwn ? value.trim() : (inheritedSrc?.trim() || undefined);
   const resolvedHint =
     hint ??
     t(
@@ -161,7 +150,7 @@ export function AvatarPickerField({
             <div className="written-inline-actions written-avatar-picker-meta">
               {hasOwn ? (
                 <>
-                  {inheritsIdentity && !uriInvalid && (
+                  {inheritsIdentity && (
                     <span className="written-inherit-pill is-overridden">{resolvedOverriddenLabel}</span>
                   )}
                   <Button

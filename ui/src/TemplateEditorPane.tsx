@@ -25,7 +25,7 @@ import {
   type PageSaveBarDirtySection,
   type PageSaveValidationIssue,
 } from "@hikoo-core/ai-weaver-ui/react";
-import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
+import { AvatarPickerField } from "./AvatarPickerField.js";
 import { t } from "./i18n.js";
 import { inspectTemplatePendingSetup, isIdentityItemPendingSetup } from "./pending-setup.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
@@ -305,11 +305,6 @@ export function TemplateEditorPane({
     if (!trimmedName) {
       setNameSubmitAttempted(true);
       reportSaveError("请填写模板名称。", { fieldId: "tpl-edit-name", tab: "basic" });
-      return null;
-    }
-    const avatarErr = getAvatarUriValidationError(submitted.basic.avatar);
-    if (avatarErr) {
-      reportSaveError(avatarErr, { fieldId: "tpl-avatar", tab: "basic" });
       return null;
     }
 

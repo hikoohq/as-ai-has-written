@@ -1,8 +1,3 @@
-import {
-  RESERVED_GROUP_MEMBER_IDS,
-  validateWorkspaceRelativeMemberCwd,
-} from "@hikoo-core/ai-law-contracts";
-import { t } from "./i18n.js";
 import type { MarketIdentityHint } from "./market-identity-replace.js";
 import {
   memberDisplayName,
@@ -13,9 +8,6 @@ import {
   type MemberMemoryMode,
   type ToolSelection,
 } from "./types.js";
-
-export const RESERVED_MEMBER_IDS_ALL = RESERVED_GROUP_MEMBER_IDS;
-export const RESERVED_MEMBER_IDS_LEGACY = ["user", "system", "all"] as const;
 
 export interface MemberDraft {
   key: string;
@@ -140,22 +132,4 @@ export function cloneMemberDraft(draft: MemberDraft): MemberDraft {
     ...(draft.fallbackOrigin ? { fallbackOrigin: { ...draft.fallbackOrigin } } : {}),
     tools: draft.tools.map((item) => ({ ...item })),
   };
-}
-
-/**
- * Validates optional member `cwd` input against the shared workspace-relative contract.
- * Empty/whitespace input is valid (defaults to workspace root `.`).
- */
-export function validateMemberCwdInput(rawCwd: string): string | null {
-  const trimmed = rawCwd.trim();
-  if (!trimmed) return null;
-  try {
-    validateWorkspaceRelativeMemberCwd(trimmed);
-    return null;
-  } catch {
-    return t(
-      "written.memberModal.cwdInvalid",
-      "工作目录须为工作区内的相对路径，且不能进入 .hikoo 或越出工作区。",
-    );
-  }
 }

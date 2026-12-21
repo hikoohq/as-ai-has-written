@@ -30,7 +30,7 @@ import {
   type WorkspaceSelectHandle,
 } from "./v21-widgets.js";
 import { AdvancedConfigDisclosure } from "./AdvancedConfigDisclosure.js";
-import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
+import { AvatarPickerField } from "./AvatarPickerField.js";
 import { t } from "./i18n.js";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import {
@@ -889,11 +889,6 @@ export function GroupEditorForm({
       });
       return false;
     }
-    const avatarErr = getAvatarUriValidationError(submitted.basic.avatar);
-    if (avatarErr) {
-      reportSaveError(avatarErr, { fieldId: "grp-avatar", tab: "basic" });
-      return false;
-    }
     const parsedMembers = parseMembersSlice(submitted.members);
     if (!Array.isArray(parsedMembers)) {
       reportSaveError(parsedMembers.error, { tab: "members" });
@@ -1062,11 +1057,6 @@ export function GroupEditorForm({
     const trimmedName = pageDraft.draft.basic.groupName.trim();
     if (!trimmedName) {
       reportSaveError(t("written.groups.err.nameRequired", "请填写项目组名称。"), { fieldId: "grp-name" });
-      return;
-    }
-    const avatarErr = getAvatarUriValidationError(pageDraft.draft.basic.avatar);
-    if (avatarErr) {
-      reportSaveError(avatarErr, { fieldId: "grp-avatar" });
       return;
     }
     const parsedMembers = parseMembersSlice(pageDraft.draft.members);

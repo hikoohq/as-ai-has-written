@@ -23,7 +23,7 @@ import {
   useUiLocale,
   validateHikooIdInput,
 } from "@hikoo-core/ai-weaver-ui/react";
-import { AvatarPickerField, getAvatarUriValidationError } from "./AvatarPickerField.js";
+import { AvatarPickerField } from "./AvatarPickerField.js";
 import { EffectiveToolsSection } from "./EffectiveToolsSection.js";
 import { t } from "./i18n.js";
 import {
@@ -59,10 +59,7 @@ import {
   encodeIdentityRef,
   makeMemberDraft,
   memberDraftDisplayName,
-  RESERVED_MEMBER_IDS_ALL,
-  RESERVED_MEMBER_IDS_LEGACY,
   resolveMemberNamesForSave,
-  validateMemberCwdInput,
   type MemberDraft,
 } from "./group-member-validation.js";
 export {
@@ -70,10 +67,7 @@ export {
   encodeIdentityRef,
   makeMemberDraft,
   memberDraftDisplayName,
-  RESERVED_MEMBER_IDS_ALL,
-  RESERVED_MEMBER_IDS_LEGACY,
   resolveMemberNamesForSave,
-  validateMemberCwdInput,
   type MemberDraft,
 };
 
@@ -291,33 +285,14 @@ export function GroupMemberFields({
       .filter((m) => m.key !== nextItem.key && (modal.mode === "add" || m.id.trim() !== modal.initial.id.trim()))
       .map((m) => m.id.trim())
       .filter(Boolean);
-    const reservedForModal =
-      modal.mode === "edit" && modal.initial.persistedId === "secretary"
-        ? RESERVED_MEMBER_IDS_LEGACY
-        : RESERVED_MEMBER_IDS_ALL;
     const idCheck = validateHikooIdInput(nextItem.id, {
       required: true,
       existingIds: otherMemberIds,
-      reservedIds: reservedForModal,
     });
     if (!idCheck.valid) {
       setModalErr(idCheck.message);
       focusFormField("member-modal-id");
       return;
-    }
-    const avatarErr = getAvatarUriValidationError(nextItem.overrideAvatar ?? "");
-    if (avatarErr) {
-      setModalErr(avatarErr);
-      focusFormField("member-modal-avatar");
-      return;
-    }
-    if (!portable) {
-      const cwdErr = validateMemberCwdInput(nextItem.cwd);
-      if (cwdErr) {
-        setModalErr(cwdErr);
-        focusFormField("member-modal-cwd");
-        return;
-      }
     }
     let nextMembers: MemberDraft[];
     let appliedItem = nextItem;
@@ -564,11 +539,6 @@ export function GroupMemberFields({
                     .filter((m) => m.key !== editingMember.key && (modal?.mode === "add" || m.id.trim() !== modal?.initial.id.trim()))
                     .map((m) => m.id.trim())
                     .filter(Boolean)}
-                  reservedIds={
-                    modal?.mode === "edit" && modal.initial.persistedId === "secretary"
-                      ? RESERVED_MEMBER_IDS_LEGACY
-                      : RESERVED_MEMBER_IDS_ALL
-                  }
                   required
                   showEmptyError={modalSubmitAttempted}
                   resetKey={`${modal?.mode ?? "closed"}:${editingMember.key}`}
@@ -636,12 +606,10 @@ export function GroupMemberFields({
                   <Field
                     label={t("written.memberModal.fieldCwd", "工作目录（选填）")}
                     htmlFor="member-modal-cwd"
-                    error={validateMemberCwdInput(editingMember.cwd) ?? undefined}
                   >
                     <input
                       id="member-modal-cwd"
                       className="sp-input sp-input--mono"
-                      aria-invalid={validateMemberCwdInput(editingMember.cwd) ? "true" : undefined}
                       value={editingMember.cwd}
                       placeholder={t("written.memberModal.fieldCwdPh", "默认工作区根目录 .")}
                       onChange={(e) => patchModalDraft({ cwd: e.target.value })}

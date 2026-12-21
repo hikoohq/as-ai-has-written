@@ -4,10 +4,7 @@ import { t } from "./i18n.js";
 import {
   decodeIdentityRef,
   encodeIdentityRef,
-  RESERVED_MEMBER_IDS_ALL,
-  RESERVED_MEMBER_IDS_LEGACY,
   resolveMemberNamesForSave,
-  validateMemberCwdInput,
   type MemberDraft,
 } from "./group-member-validation.js";
 import type { PortableGroupSeed } from "./GroupSourceBar.js";
@@ -314,14 +311,7 @@ export function parseGroupMembersSlice(params: {
         focusId: "member-modal-id",
       };
     }
-    const reservedForMember =
-      !isCreate && m.persistedId === "secretary" && mId === "secretary"
-        ? RESERVED_MEMBER_IDS_LEGACY
-        : RESERVED_MEMBER_IDS_ALL;
-    const idCheck = validateHikooIdInput(mId, {
-      required: true,
-      reservedIds: reservedForMember,
-    });
+    const idCheck = validateHikooIdInput(mId, { required: true });
     if (!idCheck.valid) {
       return {
         error: idCheck.message,
@@ -330,14 +320,6 @@ export function parseGroupMembersSlice(params: {
       };
     }
     seenIds.set(mId, i + 1);
-    const cwdErr = validateMemberCwdInput(m.cwd);
-    if (cwdErr) {
-      return {
-        error: cwdErr,
-        memberKey: m.key,
-        focusId: "member-modal-cwd",
-      };
-    }
     const decoded = decodeIdentityRef(m.identityRef);
     const matchedIdentity = identityByValue.get(m.identityRef);
     const resolvedNames = resolveMemberNamesForSave(m, matchedIdentity?.name);

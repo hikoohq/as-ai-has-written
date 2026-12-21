@@ -28,8 +28,6 @@ import { ChannelAccessSections } from "./ChannelAccessSections.js";
 import {
   formatChannelError,
   resolveChannelFieldPlaceholder,
-  validateChannelAppId,
-  validateChannelCustomBaseUrl,
 } from "./channel-field-validation.js";
 import {
   formatAuthActionSuccessText,
@@ -192,25 +190,10 @@ export function validateChannelSaveDraft(params: {
     }
   }
   for (const field of regularFields) {
-    if (field.readOnly || field.kind === "boolean") continue;
+    if (field.readOnly || field.kind !== "number") continue;
     const text = String(fields[field.key] ?? "").trim();
-    if (field.kind === "number") {
-      if (text !== "" && !Number.isFinite(Number(text))) {
-        return { tab: "params", fieldKey: field.key, label: field.label, kind: "number" };
-      }
-      continue;
-    }
-    if (field.key === "customBaseUrl") {
-      const urlErr = validateChannelCustomBaseUrl(text);
-      if (urlErr) {
-        return { tab: "params", fieldKey: field.key, label: field.label, kind: "format", message: urlErr };
-      }
-    }
-    if (field.key === "appId" && pluginId) {
-      const appIdErr = validateChannelAppId(pluginId, text);
-      if (appIdErr) {
-        return { tab: "params", fieldKey: field.key, label: field.label, kind: "format", message: appIdErr };
-      }
+    if (text !== "" && !Number.isFinite(Number(text))) {
+      return { tab: "params", fieldKey: field.key, label: field.label, kind: "number" };
     }
   }
   return null;
@@ -1271,12 +1254,6 @@ export function ChannelDetailPane({
                     );
                   }
                   const fieldText = String(val ?? "");
-                  const fieldInlineError =
-                    field.key === "customBaseUrl"
-                      ? validateChannelCustomBaseUrl(fieldText) ?? undefined
-                      : field.key === "appId"
-                        ? validateChannelAppId(pluginId, fieldText) ?? undefined
-                        : undefined;
                   return (
                     <Field
                       key={field.key}
@@ -1284,13 +1261,11 @@ export function ChannelDetailPane({
                       label={field.label}
                       required={field.required}
                       hint={field.description}
-                      error={fieldInlineError}
                     >
                       <input
                         id={`wch-field-${field.key}`}
                         type={field.kind === "number" ? "number" : "text"}
                         className="sp-input sp-input--mono"
-                        aria-invalid={fieldInlineError ? "true" : undefined}
                         value={fieldText}
                         placeholder={resolveChannelFieldPlaceholder(pluginId, field)}
                         onChange={(e) => {

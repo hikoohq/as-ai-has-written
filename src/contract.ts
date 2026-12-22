@@ -343,6 +343,56 @@ const boundaryRequestSchema = z.strictObject({
   seatPermission: z.strictObject({ memberId: hikooIdSchema.optional(), permissionMode: z.enum(['edits', 'full-access']) }).optional(),
 }).refine(({ reason: _reason, ...grants }) => Object.values(grants).some(value => value !== undefined), 'Request at least one boundary change.');
 
+type ManageWorktreeInput =
+  | { action: 'list'; repoId?: string; memberId?: string }
+  | { action: 'create'; repoId: string; memberId?: string; branch: string; from?: string }
+  | { action: 'remove'; repoId: string; memberId?: string };
+
+const manageWorktreeSchema = z.strictObject({
+  action: z.enum(['list', 'create', 'remove']),
+  repoId: hikooIdSchema.optional(),
+  memberId: hikooIdSchema.optional(),
+  branch: nonEmptyStringSchema.optional(),
+  from: nonEmptyStringSchema.optional(),
+}).superRefine((input, ctx) => {
+  if (input.action === 'create') {
+    if (input.repoId === undefined) ctx.addIssue({ code: 'custom', path: ['repoId'], message: 'repoId is required when action is "create".' });
+    if (input.branch === undefined) ctx.addIssue({ code: 'custom', path: ['branch'], message: 'branch is required when action is "create".' });
+    return;
+  }
+  if (input.action === 'remove' && input.repoId === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['repoId'], message: 'repoId is required when action is "remove".' });
+  }
+  if (input.branch !== undefined) {
+    ctx.addIssue({ code: 'custom', path: ['branch'], message: `branch is not allowed when action is "${input.action}".` });
+  }
+  if (input.from !== undefined) {
+    ctx.addIssue({ code: 'custom', path: ['from'], message: `from is not allowed when action is "${input.action}".` });
+  }
+}).transform((input): ManageWorktreeInput => {
+  if (input.action === 'create') {
+    return {
+      action: 'create',
+      repoId: input.repoId!,
+      ...(input.memberId !== undefined ? { memberId: input.memberId } : {}),
+      branch: input.branch!,
+      ...(input.from !== undefined ? { from: input.from } : {}),
+    };
+  }
+  if (input.action === 'remove') {
+    return {
+      action: 'remove',
+      repoId: input.repoId!,
+      ...(input.memberId !== undefined ? { memberId: input.memberId } : {}),
+    };
+  }
+  return {
+    action: 'list',
+    ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
+    ...(input.memberId !== undefined ? { memberId: input.memberId } : {}),
+  };
+});
+
 const groupTools = {
   schedule_task: mcpTool(scheduleTaskInputSchema, scheduleDescription + ' The lead can name another enabled member as the target.'),
   ...scheduleActions,
@@ -355,11 +405,8 @@ const groupTools = {
     'Acknowledge only the previously read endSeq, then read up to 50 messages. Omit ackSeq to replay unread messages.', { idempotentHint: true }),
   list_members: mcpTool(noArgs,
     'List group members, bound secretaries, live session states, queued deliveries, cwd, repositories, worktrees, and idle-monitoring settings. Secretary contact tokens are returned to the lead and to other members when allowNonLeadSecretaryContact is enabled.', { readOnlyHint: true }),
-  manage_worktree: mcpTool(z.discriminatedUnion('action', [
-    z.strictObject({ action: z.literal('list'), repoId: hikooIdSchema.optional(), memberId: hikooIdSchema.optional() }),
-    z.strictObject({ action: z.literal('create'), repoId: hikooIdSchema, memberId: hikooIdSchema.optional(), branch: nonEmptyStringSchema, from: nonEmptyStringSchema.optional() }),
-    z.strictObject({ action: z.literal('remove'), repoId: hikooIdSchema, memberId: hikooIdSchema.optional() }),
-  ]), 'List, create or remove a worktree for your seat. The lead can specify another member. Read-only seats can list worktrees.'),
+  manage_worktree: mcpTool(manageWorktreeSchema,
+    'List, create or remove a worktree for your seat. The lead can specify another member. Read-only seats can list worktrees.'),
   request_boundary_access: mcpTool(boundaryRequestSchema,
     'Request a file, local port or seat permission change from the user. The request returns immediately. Continue when the result arrives.'),
   list_services: mcpTool(noArgs,

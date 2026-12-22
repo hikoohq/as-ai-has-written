@@ -9,7 +9,6 @@ import {
   HelpTip,
   PageSaveBar,
   PermissionModeField,
-  permissionModeBadgeLabel,
   ResourceIdField,
   targetLabel,
   focusFormField,
@@ -140,7 +139,7 @@ function makeSecretaryCreateDraft(identityKey: string, enabled: boolean): Secret
     autoEscalateIdle: true,
     autoStart: false,
     approvalMode: "manual",
-    permissionMode: "inherit",
+    permissionMode: "edits",
     patrolIntervalMinutes: 0,
     fallbackIdentities: [],
     fallbackMaxWaitHours: String(DEFAULT_FALLBACK_MAX_WAIT_HOURS),
@@ -651,9 +650,6 @@ export function SecretaryCreatePane({
       : approvalMode === "auto-routine"
         ? [{ key: "approval", label: t("written.adv.sum.autoRoutine", "常规自动") }]
         : []),
-    ...(permissionMode !== "inherit"
-      ? [{ key: "perm", label: permissionModeBadgeLabel(permissionMode), tone: permissionMode === "full-access" ? ("warn" as const) : ("active" as const) }]
-      : []),
     ...(patrolIntervalMinutes > 0
       ? [{ key: "patrol", label: t("written.adv.sum.patrol", "巡检 {min}m", { min: patrolIntervalMinutes }) }]
       : []),
@@ -860,6 +856,18 @@ export function SecretaryCreatePane({
                   onChange={(e) => patchDraft({ bio: e.target.value })}
                 />
               </Field>
+
+              <PermissionModeField
+                idPrefix="sec-create-perm"
+                scope="secretary"
+                compact
+                allowInherit={false}
+                value={permissionMode === "inherit" ? "edits" : permissionMode}
+                capability={permCapability}
+                engineName={engineDisplayName}
+                disabled={saving}
+                onChange={(next) => patchDraft({ permissionMode: next })}
+              />
             </ConfigSectionCard>
           </div>
 
@@ -892,17 +900,6 @@ export function SecretaryCreatePane({
               isChief={willBeChief}
               onChange={(next) => patchDraft({ approvalMode: next })}
               idPrefix="sec-create-approval"
-            />
-
-            <PermissionModeField
-              idPrefix="sec-create-perm"
-              scope="secretary"
-              compact
-              value={permissionMode}
-              capability={permCapability}
-              engineName={engineDisplayName}
-              disabled={saving}
-              onChange={(next) => patchDraft({ permissionMode: next })}
             />
 
             <SecretaryPatrolIntervalField

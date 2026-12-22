@@ -1,3 +1,4 @@
+import type { SandboxFileScope, SandboxLocalPortMode, SandboxPolicy } from "@hikoo-core/ai-law-contracts";
 import { deepEqualSlice } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { parseGroupFallbackInput, resolveFallbackDraftValues } from "./member-fallback.js";
@@ -40,6 +41,9 @@ export interface SecretaryPageDraft {
   permissions: SecretaryPermissions;
   approvalMode: SecretaryApprovalMode;
   permissionMode?: ExecutionPermissionMode;
+  sandboxFileScope: SandboxFileScope;
+  sandboxExtraWritePaths: string[];
+  sandboxLocalPortMode: SandboxLocalPortMode;
   userTags: string[];
   soul: string;
   memory: string;
@@ -76,6 +80,43 @@ export function groupBindingsKey(primaryIds: readonly string[], coIds: readonly 
   return `${groupSetKey(primaryIds)}\u0001${groupSetKey(coIds)}`;
 }
 
+export function resolveSecretarySandboxDefaults(isChief?: boolean): {
+  fileScope: SandboxFileScope;
+  localPortMode: SandboxLocalPortMode;
+} {
+  return isChief
+    ? { fileScope: "full-machine", localPortMode: "all-local" }
+    : { fileScope: "workspace", localPortMode: "restricted" };
+}
+
+export function resolveSecretarySandboxDraft(
+  sandbox?: SandboxPolicy,
+  isChief?: boolean,
+): {
+  sandboxFileScope: SandboxFileScope;
+  sandboxExtraWritePaths: string[];
+  sandboxLocalPortMode: SandboxLocalPortMode;
+} {
+  const defaults = resolveSecretarySandboxDefaults(isChief);
+  const extraWritePaths = [...new Set((sandbox?.extraWritePaths ?? []).map((p) => p.trim()).filter(Boolean))];
+  const fileScope: SandboxFileScope =
+    sandbox?.fileScope ??
+    (sandbox?.enabled === false ? "full-machine" : extraWritePaths.length > 0 ? "workspace-plus" : defaults.fileScope);
+  return {
+    sandboxFileScope: fileScope,
+    sandboxExtraWritePaths: extraWritePaths,
+    sandboxLocalPortMode: sandbox?.localPortMode ?? defaults.localPortMode,
+  };
+}
+
+export function secretarySandboxKey(
+  fileScope: SandboxFileScope,
+  extraWritePaths: readonly string[],
+  localPortMode: SandboxLocalPortMode,
+): string {
+  return `${fileScope}\u0001${localPortMode}\u0001${extraWritePaths.join("\0")}`;
+}
+
 export function emptySecretaryDraft(): SecretaryPageDraft {
   return {
     name: "",
@@ -95,6 +136,9 @@ export function emptySecretaryDraft(): SecretaryPageDraft {
     permissions: { ...DEFAULT_SECRETARY_PERMISSIONS },
     approvalMode: "manual",
     permissionMode: undefined,
+    sandboxFileScope: "workspace",
+    sandboxExtraWritePaths: [],
+    sandboxLocalPortMode: "restricted",
     userTags: [],
     soul: "",
     memory: "",
@@ -135,6 +179,7 @@ export function buildServerSecretaryDraft(
     permissions: resolveSecretaryPermissions(cfg),
     approvalMode: resolveSecretaryApprovalMode(cfg),
     permissionMode: cfg.permissionMode,
+    ...resolveSecretarySandboxDraft(cfg.sandbox, state.isChief),
     userTags: state.userTags ? [...state.userTags] : [],
     soul: state.soul ?? "",
     memory: state.memory ?? "",
@@ -167,6 +212,8 @@ export function equalSecretaryDraft(a: SecretaryPageDraft, b: SecretaryPageDraft
     !isBasicDraftDirty(a, b) &&
     a.approvalMode === b.approvalMode &&
     a.permissionMode === b.permissionMode &&
+    secretarySandboxKey(a.sandboxFileScope, a.sandboxExtraWritePaths, a.sandboxLocalPortMode) ===
+      secretarySandboxKey(b.sandboxFileScope, b.sandboxExtraWritePaths, b.sandboxLocalPortMode) &&
     secretaryPermissionsEqual(a.permissions, b.permissions) &&
     deepEqualSlice(a.userTags, b.userTags) &&
     a.soul === b.soul &&
@@ -193,6 +240,10 @@ export function mergeSecretaryServerRefresh(
   const groupsUnchanged =
     groupBindingsKey(draft.primaryGroupIds, draft.coGroupIds) ===
     groupBindingsKey(prevBaseline.primaryGroupIds, prevBaseline.coGroupIds);
+  const sandboxFileUnchanged =
+    draft.sandboxFileScope === prevBaseline.sandboxFileScope &&
+    draft.sandboxExtraWritePaths.join("\0") === prevBaseline.sandboxExtraWritePaths.join("\0");
+  const sandboxPortUnchanged = draft.sandboxLocalPortMode === prevBaseline.sandboxLocalPortMode;
   return {
     name: draft.name === prevBaseline.name ? nextBaseline.name : draft.name,
     avatar: draft.avatar === prevBaseline.avatar ? nextBaseline.avatar : draft.avatar,
@@ -223,6 +274,9 @@ export function mergeSecretaryServerRefresh(
     approvalMode: draft.approvalMode === prevBaseline.approvalMode ? nextBaseline.approvalMode : draft.approvalMode,
     permissionMode:
       draft.permissionMode === prevBaseline.permissionMode ? nextBaseline.permissionMode : draft.permissionMode,
+    sandboxFileScope: sandboxFileUnchanged ? nextBaseline.sandboxFileScope : draft.sandboxFileScope,
+    sandboxExtraWritePaths: sandboxFileUnchanged ? nextBaseline.sandboxExtraWritePaths : draft.sandboxExtraWritePaths,
+    sandboxLocalPortMode: sandboxPortUnchanged ? nextBaseline.sandboxLocalPortMode : draft.sandboxLocalPortMode,
     userTags: deepEqualSlice(draft.userTags, prevBaseline.userTags) ? nextBaseline.userTags : draft.userTags,
     soul: draft.soul === prevBaseline.soul ? nextBaseline.soul : draft.soul,
     memory: draft.memory === prevBaseline.memory ? nextBaseline.memory : draft.memory,
@@ -273,6 +327,14 @@ export function applySavedSecretaryDraftToState(
       approvalMode: savedDraft.approvalMode,
       autonomousGroupControl: savedDraft.approvalMode === "auto-all",
       permissionMode: savedDraft.permissionMode,
+      sandbox: {
+        enabled: savedDraft.sandboxFileScope !== "full-machine",
+        fileScope: savedDraft.sandboxFileScope,
+        ...(savedDraft.sandboxExtraWritePaths.length > 0
+          ? { extraWritePaths: [...savedDraft.sandboxExtraWritePaths] }
+          : {}),
+        localPortMode: savedDraft.sandboxLocalPortMode,
+      },
     },
     userTags: [...savedDraft.userTags],
     soul: savedDraft.soul,

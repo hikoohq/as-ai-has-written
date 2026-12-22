@@ -11,6 +11,7 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { hasAnyQuoteNote, type DraftQuoteItem } from "./quote-helpers.js";
 import { QuoteQueueTray } from "./QuoteQueueTray.js";
+import { PendingQueueTray, type PendingQueueItem } from "./PendingQueueTray.js";
 import { ComposerExpandButton } from "./ComposerExpandButton.js";
 import { AttachImageButton, ChatAttachmentTray } from "./ChatAttachmentTray.js";
 import { useChatAttachments } from "./useChatAttachments.js";
@@ -116,6 +117,9 @@ export interface SecretaryComposerProps {
   nativeCommands?: PrivateNativeCommandsSnapshot;
   quotes?: readonly DraftQuoteItem[];
   focusQuoteId?: string | null;
+  pendingQueue?: readonly PendingQueueItem[];
+  queueBusyKey?: string | null;
+  focusComposerSignal?: number;
   managedOverview: readonly TaskOverviewGroup[];
   /** workspaceId → inactive reason for groups archived / paused / completed (from groups + listPrefs). */
   inactiveGroupReasons?: ReadonlyMap<string, GroupInactiveReason>;
@@ -126,6 +130,8 @@ export interface SecretaryComposerProps {
   onRemoveQuote?: (localId: string) => void;
   onClearQuotes?: () => void;
   onQuoteFocusHandled?: () => void;
+  onPromoteQueued?: (item: PendingQueueItem) => void;
+  onCancelEditQueued?: (item: PendingQueueItem) => void;
   onOpenDesktop?: () => Promise<void>;
   alternativeActions?: PrivateSlashAlternativeHandlers;
   onSend: (
@@ -149,6 +155,9 @@ export function SecretaryComposer({
   nativeCommands,
   quotes = [],
   focusQuoteId = null,
+  pendingQueue = [],
+  queueBusyKey = null,
+  focusComposerSignal = 0,
   managedOverview,
   inactiveGroupReasons,
   onRefreshOverview,
@@ -158,6 +167,8 @@ export function SecretaryComposer({
   onRemoveQuote,
   onClearQuotes,
   onQuoteFocusHandled,
+  onPromoteQueued,
+  onCancelEditQueued,
   onOpenDesktop,
   alternativeActions,
   onSend,
@@ -271,6 +282,20 @@ export function SecretaryComposer({
     }
     prevQuoteCountRef.current = quotes.length;
   }, [quotes.length, focusQuoteId, canSend]);
+
+  const prevFocusComposerSignalRef = useRef(focusComposerSignal);
+  useEffect(() => {
+    if (focusComposerSignal !== prevFocusComposerSignalRef.current) {
+      prevFocusComposerSignalRef.current = focusComposerSignal;
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+      });
+    }
+  }, [focusComposerSignal]);
 
   useEffect(() => {
     if (!refOpen) {
@@ -519,6 +544,15 @@ export function SecretaryComposer({
       )}
 
       <div className="written-composer-wrap">
+        {pendingQueue.length > 0 && onPromoteQueued && onCancelEditQueued && (
+          <PendingQueueTray
+            items={pendingQueue}
+            busyKey={queueBusyKey}
+            disabled={!canSend || sending}
+            onPromote={onPromoteQueued}
+            onCancelEdit={onCancelEditQueued}
+          />
+        )}
         <div
           ref={setComposerBoxEl}
           className={`written-composer-box${attachments.isDragging ? " is-dragging" : ""}`}

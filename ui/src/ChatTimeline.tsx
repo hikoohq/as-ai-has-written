@@ -14,6 +14,7 @@ import {
 import {
   areChatRowPropsEqual,
   buildStringEntriesSignature,
+  type DeliveryQueueState,
 } from "./chat-timeline-memo.js";
 import { extractDocRefs, findDocRefMatches } from "./doc-refs.js";
 import {
@@ -49,6 +50,7 @@ import {
   authorSnapshotEngineTag,
   bucketUnreportedTurns,
   canConfirmResendDelivery,
+  collectFullyCancelledMessageIds,
   deliveryResendButtonLabel,
   HIDDEN_DELIVERY_REASONS,
   isDeliveryRetryable,
@@ -170,8 +172,9 @@ function deliveryStatusInfo(
   memberName: string,
   sendingSet: ReadonlySet<string>,
   steeringSet: ReadonlySet<string>,
+  queueState?: DeliveryQueueState,
 ): { tone: StatusTone; label: string; canResend: boolean } {
-  return resolveDeliveryStatusInfo(delivery, memberName, sendingSet, steeringSet);
+  return resolveDeliveryStatusInfo(delivery, memberName, sendingSet, steeringSet, queueState);
 }
 
 interface ChatRowItem {
@@ -183,6 +186,8 @@ interface ChatRowItem {
   replyInWindow: boolean;
   deliveries: DeliveryEvent[];
   acks: string[];
+  queueMetaSignature?: string;
+  deliveryQueueStates?: Readonly<Record<string, DeliveryQueueState>>;
 }
 
 interface ChatMessageRowProps {
@@ -605,11 +610,12 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   const liveState = live?.status.state;
                   const isStartingQueued = del.status === "queued" && activeTarget && liveState === "starting";
                   const isStoppedQueued = del.status === "queued" && activeTarget && liveState === "stopped";
+                  const queueState = item.deliveryQueueStates?.[`${del.messageId}\0${del.to}`];
                   const info = isStartingQueued
                     ? { tone: "working" as StatusTone, label: `${name} 正在启动…`, canResend: false }
                     : isStoppedQueued
                       ? { tone: "waiting" as StatusTone, label: t("written.chat.memberStandby", "{name} 待命", { name }), canResend: false }
-                      : deliveryStatusInfo(del, name, sendingSet, steeringSet);
+                      : deliveryStatusInfo(del, name, sendingSet, steeringSet, queueState);
                   const delKey = `${del.messageId}:${del.to}`;
                   const exhausted = live?.quota?.state === "exhausted";
                   const fallbackDecision = live?.fallback?.decision;
@@ -919,6 +925,11 @@ export function ChatTimeline({
         acks.set(ev.messageId, list);
       }
     }
+    const fullyCancelledMsgIds = collectFullyCancelledMessageIds(latestDelivery.values());
+    const activeMsgs = fullyCancelledMsgIds.size > 0
+      ? msgs.filter((m) => !fullyCancelledMsgIds.has(m.id))
+      : msgs;
+
     const byMsg = new Map<string, DeliveryEvent[]>();
     for (const del of latestDelivery.values()) {
       if (del.reason && HIDDEN_DELIVERY_REASONS.has(del.reason)) continue;
@@ -927,8 +938,17 @@ export function ChatTimeline({
       byMsg.set(del.messageId, list);
     }
 
-    const visibleMsgs = hideSystemNotices ? msgs.filter((m) => !isGroupSystemNotice(m)) : msgs;
-    const hiddenSysCount = msgs.length - visibleMsgs.length;
+    const activeDeliveryKeys = new Set<string>();
+    for (const row of chat?.activeDeliveries ?? []) {
+      activeDeliveryKeys.add(`${row.messageId}\0${row.to}`);
+    }
+    const queuedPositionByKey = new Map<string, number>();
+    for (const row of chat?.queuedDeliveries ?? []) {
+      queuedPositionByKey.set(`${row.messageId}\0${row.to}`, row.position);
+    }
+
+    const visibleMsgs = hideSystemNotices ? activeMsgs.filter((m) => !isGroupSystemNotice(m)) : activeMsgs;
+    const hiddenSysCount = activeMsgs.length - visibleMsgs.length;
 
     const saved = readChatScrollAnchor(sessionKey);
     const rawAnchorId = saved && !saved.atBottom ? saved.anchorId : undefined;
@@ -936,7 +956,7 @@ export function ChatTimeline({
       ? resolveVisibleAnchorId(
           rawAnchorId,
           visibleMsgs.map((m) => m.id),
-          msgs.map((m) => m.id),
+          activeMsgs.map((m) => m.id),
         )
       : undefined;
     let nextLimit = renderLimit;
@@ -975,6 +995,22 @@ export function ChatTimeline({
       prevTs = Number.isFinite(msgMs) ? msgMs : 0;
 
       const replyTarget = msg.replyTo ? (byId.get(msg.replyTo) ?? previews[msg.replyTo]) : undefined;
+      const rowDeliveries = byMsg.get(msg.id) ?? EMPTY_DELIVERIES;
+      let deliveryQueueStates: Record<string, DeliveryQueueState> | undefined;
+      const sigParts: string[] = [];
+      for (const del of rowDeliveries) {
+        const pairKey = `${del.messageId}\0${del.to}`;
+        const isActive = activeDeliveryKeys.has(pairKey);
+        const queuePosition = !isActive ? queuedPositionByKey.get(pairKey) : undefined;
+        if (isActive || queuePosition !== undefined) {
+          if (!deliveryQueueStates) deliveryQueueStates = {};
+          deliveryQueueStates[pairKey] = {
+            ...(isActive ? { isActive: true } : {}),
+            ...(queuePosition !== undefined ? { queuePosition } : {}),
+          };
+          sigParts.push(`${del.to}:${isActive ? "A" : `Q${queuePosition}`}`);
+        }
+      }
       return {
         msg,
         day,
@@ -982,19 +1018,21 @@ export function ChatTimeline({
         continued,
         replyTarget,
         replyInWindow: Boolean(msg.replyTo && visibleIds.has(msg.replyTo)),
-        deliveries: byMsg.get(msg.id) ?? EMPTY_DELIVERIES,
+        deliveries: rowDeliveries,
         acks: acks.get(msg.id) ?? EMPTY_ACKS,
+        queueMetaSignature: sigParts.join(","),
+        deliveryQueueStates,
       };
     });
 
     return {
-      allMessages: msgs,
+      allMessages: activeMsgs,
       visibleMessages: visibleMsgs,
       hiddenSystemCount: hiddenSysCount,
       rowItems: rows,
       effectiveLimit: nextLimit,
     };
-  }, [chat?.events, chat?.replyPreviews, hideSystemNotices, locale, renderLimit, sessionKey]);
+  }, [chat?.events, chat?.replyPreviews, chat?.activeDeliveries, chat?.queuedDeliveries, hideSystemNotices, locale, renderLimit, sessionKey]);
 
   const allItemKeys = useMemo(() => allMessages.map((m) => m.id), [allMessages]);
   const itemKeys = useMemo(() => visibleMessages.map((m) => m.id), [visibleMessages]);

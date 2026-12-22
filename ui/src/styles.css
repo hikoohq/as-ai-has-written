@@ -45,6 +45,7 @@
 @import "./styles/group-services.css";
 @import "./styles/usage-page.css";
 @import "./styles/slash-menu.css";
+@import "./styles/pending-queue.css";
 @import "./ask-user.css";
 
 html,

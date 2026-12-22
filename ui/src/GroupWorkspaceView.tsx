@@ -36,9 +36,14 @@ import {
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { ChatTimeline } from "./ChatTimeline.js";
 import { buildStringEntriesSignature } from "./chat-timeline-memo.js";
-import { Composer } from "./Composer.js";
+import { Composer, type ComposerRestorePayload } from "./Composer.js";
 import { DocsPanel } from "./DocsPanel.js";
+import { GroupBoundaryBanner } from "./GroupBoundaryBanner.js";
 import { GroupFallbackBanner } from "./GroupFallbackBanner.js";
+import {
+  buildDraftQuotesFromMessage,
+  type PendingQueueItem,
+} from "./PendingQueueTray.js";
 import { primarySeatAvatarHint, type PrimarySeatAvatarHint } from "./member-fallback.js";
 import { GroupServicesDrawer } from "./GroupServicesDrawer.js";
 import { formatUsageCompactTokens, GroupUsageDrawer } from "./GroupUsageDrawer.js";
@@ -190,6 +195,8 @@ export function GroupWorkspaceView({
   const [previewNavRequest, setPreviewNavRequest] = useState<PreviewNavigationRequest | null>(null);
   const previewNavSeqRef = useRef(0);
   const attachComposerFilesRef = useRef<((files: readonly File[]) => number) | null>(null);
+  const restoreComposerDraftRef = useRef<((payload: ComposerRestorePayload) => void) | null>(null);
+  const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
   const [sidebarOverlayOpen, setSidebarOverlayOpen] = useState(false);
   const [contextMemberId, setContextMemberId] = useState<string | null>(null);
   const [pendingTuiConfirm, setPendingTuiConfirm] = useState<{ memberId: string; recordId: string; seq: number } | null>(null);
@@ -263,6 +270,7 @@ export function GroupWorkspaceView({
     setLocalFileTarget(null);
     setPreviewNavRequest(null);
     setFilesReading(false);
+    setQueueBusyKey(null);
   }, [workspaceId]);
 
   useEffect(() => {
@@ -279,7 +287,7 @@ export function GroupWorkspaceView({
   }, [sectionEpoch]);
 
   const {
-    readDoc, closeReader, sendChat, steerChat, startMember, stopMember, enterTui,
+    readDoc, closeReader, sendChat, steerChat, promoteQueuedChat, cancelQueuedChat, startMember, stopMember, enterTui,
     assignTask, reassignTask, setTaskStatus,
   } = data;
 
@@ -715,6 +723,94 @@ export function GroupWorkspaceView({
 
   const handleCancelReply = useCallback(() => setReplyTarget(null), []);
   const handleNoopExitSteer = useCallback(() => undefined, []);
+
+  const enabledMemberCount = useMemo(
+    () => (data.group ? data.group.members.filter((m) => m.disabled !== true).length : summary.members),
+    [data.group, summary.members],
+  );
+  const pendingQueueItems = useMemo<PendingQueueItem[]>(() => {
+    const queued = data.chat?.queuedDeliveries ?? [];
+    return queued.map((row) => ({
+      key: `${row.messageId}\0${row.to}`,
+      position: row.position,
+      text: row.text,
+      ...(enabledMemberCount > 1 ? { targetLabel: data.memberNames.get(row.to) ?? row.to } : {}),
+      canInterrupt: row.canInterrupt,
+    }));
+  }, [data.chat?.queuedDeliveries, data.memberNames, enabledMemberCount]);
+
+  const handlePromoteQueued = useCallback(
+    async (item: PendingQueueItem) => {
+      if (queueBusyKey) return;
+      const sep = item.key.indexOf("\0");
+      if (sep <= 0) return;
+      const messageId = item.key.slice(0, sep);
+      const to = item.key.slice(sep + 1);
+      const busyToken = `promote:${item.key}`;
+      setQueueBusyKey(busyToken);
+      try {
+        await promoteQueuedChat(messageId, to);
+      } finally {
+        setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
+      }
+    },
+    [queueBusyKey, promoteQueuedChat],
+  );
+
+  const handleCancelEditQueued = useCallback(
+    async (item: PendingQueueItem) => {
+      if (queueBusyKey) return;
+      const sep = item.key.indexOf("\0");
+      if (sep <= 0) return;
+      const messageId = item.key.slice(0, sep);
+      const to = item.key.slice(sep + 1);
+      const busyToken = `cancel:${item.key}`;
+      setQueueBusyKey(busyToken);
+      try {
+        const cancelled = await cancelQueuedChat(messageId, to);
+        if (!cancelled) return;
+        let restoredText = "";
+        let restoredMentions: string[] = [];
+        if (cancelled.parts && cancelled.parts.length > 0) {
+          if (cancelled.parts.length === 1) {
+            restoredText = [cancelled.preamble?.trim(), cancelled.parts[0].text.trim()]
+              .filter(Boolean)
+              .join("\n\n");
+            restoredMentions = cancelled.mentions ?? [];
+          } else {
+            const body = cancelled.parts
+              .map((part) => {
+                const targets = part.to.map((id) => `@${data.memberNames.get(id) ?? id}`).join(" ");
+                return `${targets}\n${part.text.trim()}`;
+              })
+              .join("\n\n");
+            restoredText = [cancelled.preamble?.trim(), body].filter(Boolean).join("\n\n");
+          }
+        } else {
+          restoredText = cancelled.xQuoteOnly || cancelled.xAttachmentOnly ? "" : cancelled.text;
+          restoredMentions = cancelled.mentions ?? [];
+        }
+        const restoredQuotes = buildDraftQuotesFromMessage(cancelled.quotes);
+        if (restoredQuotes.length > 0) {
+          setReplyTarget(null);
+          updateQuoteQueue((prev) => [...prev, ...restoredQuotes].slice(0, 20));
+        } else if (cancelled.replyTo && !replyTargetRef.current && quoteQueueRef.current.length === 0) {
+          const foundReply = data.chat?.events.find(
+            (ev): ev is ChatMessage => ev.type === "message" && ev.id === cancelled.replyTo,
+          );
+          if (foundReply) setReplyTarget(foundReply);
+        }
+        restoreComposerDraftRef.current?.({
+          text: restoredText,
+          mentions: enabledMemberCount > 1 ? restoredMentions : [],
+        });
+        onStatus(t("written.queue.cancelRestored", "已撤回排队消息并回填至输入框。"));
+      } finally {
+        setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
+      }
+    },
+    [queueBusyKey, cancelQueuedChat, data.memberNames, data.chat?.events, enabledMemberCount, updateQuoteQueue, onStatus],
+  );
 
   const lifecycle = groupLifecycle(data.group ?? summary);
 
@@ -1247,6 +1343,13 @@ export function GroupWorkspaceView({
               onEditMemberIdentity={handleEditMemberIdentity}
             />
           )}
+          {data.boundaryApprovals.length > 0 && (
+            <GroupBoundaryBanner
+              items={data.boundaryApprovals}
+              memberNames={data.memberNames}
+              onDecide={data.decideBoundaryApproval}
+            />
+          )}
           {timelineChat ? (
             <ChatTimeline
               workspaceId={workspaceId}
@@ -1323,10 +1426,14 @@ export function GroupWorkspaceView({
               replyTarget={replyTarget}
               quotes={quoteQueue}
               focusQuoteId={focusQuoteId}
+              pendingQueue={pendingQueueItems}
+              queueBusyKey={queueBusyKey}
               onUpdateQuoteNote={handleUpdateQuoteNote}
               onRemoveQuote={handleRemoveQuote}
               onClearQuotes={handleClearQuotes}
               onQuoteFocusHandled={handleQuoteFocusHandled}
+              onPromoteQueued={(item) => void handlePromoteQueued(item)}
+              onCancelEditQueued={(item) => void handleCancelEditQueued(item)}
               onExitSteer={handleNoopExitSteer}
               onCancelReply={handleCancelReply}
               onCheckSteerAlive={data.checkSteerAlive}
@@ -1335,6 +1442,7 @@ export function GroupWorkspaceView({
               onSlashCommand={handleSlashCommand}
               onStatus={onStatus}
               attachFilesRef={attachComposerFilesRef}
+              restoreDraftRef={restoreComposerDraftRef}
             />
           )}
         </div>

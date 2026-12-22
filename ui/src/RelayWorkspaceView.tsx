@@ -60,6 +60,12 @@ import {
   type DraftQuoteItem,
 } from "./quote-helpers.js";
 import { QuoteQueueTray } from "./QuoteQueueTray.js";
+import {
+  PendingQueueTray,
+  buildDraftQuotesFromMessage,
+  mergeRestoredDraftText,
+  type PendingQueueItem,
+} from "./PendingQueueTray.js";
 import { ComposerExpandButton } from "./ComposerExpandButton.js";
 import { RelayOverrideBar, type RelayOverrideBeforeSendResult } from "./RelayOverrideBar.js";
 import {
@@ -232,6 +238,8 @@ export function RelayWorkspaceView({
   const [handoffPending, setHandoffPending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [permissionBusy, setPermissionBusy] = useState(false);
+  const [isolationBusy, setIsolationBusy] = useState(false);
+  const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
   const [tuiBusy, setTuiBusy] = useState<"enter" | "exit" | null>(null);
   const [confirmInterruptTui, setConfirmInterruptTui] = useState(false);
   const [dismissedReceiptId, setDismissedReceiptId] = useState<string | null>(null);
@@ -272,15 +280,35 @@ export function RelayWorkspaceView({
 
   const subagentMap = useMemo(() => indexRelaySubagents(detail?.subagents), [detail?.subagents]);
 
+  const cancelledUserSeqs = useMemo(() => {
+    const set = new Set<number>();
+    for (const ev of detail?.events ?? []) {
+      if (ev.type === "error" && ev.code === "USER_QUEUE_CANCELLED" && typeof ev.cancelledUserSeq === "number") {
+        set.add(ev.cancelledUserSeq);
+      }
+    }
+    return set;
+  }, [detail?.events]);
+
+  const visibleEvents = useMemo(
+    () =>
+      (detail?.events ?? []).filter((ev) => {
+        if (ev.type === "error" && ev.code === "USER_QUEUE_CANCELLED") return false;
+        if (ev.type === "user" && cancelledUserSeqs.has(ev.seq)) return false;
+        return true;
+      }),
+    [detail?.events, cancelledUserSeqs],
+  );
+
   const itemKeys = useMemo(() => {
     const keys: string[] = [];
-    for (const ev of detail?.events ?? []) {
+    for (const ev of visibleEvents) {
       if (ev.type === "user" || ev.type === "assistant" || ev.type === "handoff" || ev.type === "error") {
         keys.push(`seq:${ev.seq}`);
       }
     }
     return keys;
-  }, [detail?.events]);
+  }, [visibleEvents]);
 
   const liveSignal = useMemo(() => {
     const lastEv = detail?.events[detail.events.length - 1];
@@ -346,6 +374,8 @@ export function RelayWorkspaceView({
     setConfirmDelete(false);
     setHandoffPending(false);
     setPermissionBusy(false);
+    setIsolationBusy(false);
+    setQueueBusyKey(null);
     setComposerExpanded(false);
     setSwitchedNativeCommands(null);
     nativeCommandsSeqRef.current++;
@@ -1148,6 +1178,155 @@ export function RelayWorkspaceView({
     }
   };
 
+  const handleToggleWorkspaceIsolation = async (next: boolean) => {
+    if (!bridge || !freshDetail || previewing || isolationBusy) return;
+    if (Boolean(freshDetail.meta.workspaceIsolation) === next) return;
+    const targetWs = workspaceId;
+    const targetTid = threadId;
+    setIsolationBusy(true);
+    try {
+      const nextMeta = await bridge.invoke<RelayThreadMeta>("relay.updatePolicy", {
+        workspaceId: targetWs,
+        threadId: targetTid,
+        workspaceIsolation: next,
+      });
+      if (
+        mountedRef.current &&
+        relayScopeRef.current.workspaceId === targetWs &&
+        relayScopeRef.current.threadId === targetTid
+      ) {
+        if (nextMeta) {
+          setDetail((prev) => {
+            if (!prev) return prev;
+            const updated = { ...prev, meta: nextMeta };
+            previews.saveRelay(updated);
+            return updated;
+          });
+        }
+        onStatus(
+          next
+            ? t("written.relay.isolation.enabledToast", "已开启工作区隔离，下一次发言时生效。")
+            : t("written.relay.isolation.disabledToast", "已关闭工作区隔离，下一次发言时生效。"),
+        );
+        void onRefreshCatalog();
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        relayScopeRef.current.workspaceId === targetWs &&
+        relayScopeRef.current.threadId === targetTid
+      ) {
+        onStatus(formatVortexError(err), true);
+        void refresh({ silent: true });
+      }
+    } finally {
+      if (
+        mountedRef.current &&
+        relayScopeRef.current.workspaceId === targetWs &&
+        relayScopeRef.current.threadId === targetTid
+      ) {
+        setIsolationBusy(false);
+      }
+    }
+  };
+
+  const handlePromoteQueued = useCallback(
+    async (item: PendingQueueItem) => {
+      if (!bridge || previewing || queueBusyKey) return;
+      const seq = Number.parseInt(item.key, 10);
+      if (!Number.isFinite(seq)) return;
+      const targetWs = workspaceId;
+      const targetTid = threadId;
+      const busyToken = `promote:${item.key}`;
+      setQueueBusyKey(busyToken);
+      try {
+        await bridge.invoke("relay.promoteQueued", {
+          workspaceId: targetWs,
+          threadId: targetTid,
+          seq,
+        });
+        if (
+          !mountedRef.current ||
+          relayScopeRef.current.workspaceId !== targetWs ||
+          relayScopeRef.current.threadId !== targetTid
+        ) {
+          return;
+        }
+        onStatus(t("written.queue.promoteDone", "已打断当前回合，正在优先发送该条消息。"));
+        await Promise.all([refresh({ silent: true }), onRefreshCatalog()]);
+      } catch (err) {
+        if (mountedRef.current) {
+          onStatus(formatVortexError(err), true);
+          void refresh({ silent: true });
+        }
+      } finally {
+        if (mountedRef.current) setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
+      }
+    },
+    [bridge, previewing, queueBusyKey, workspaceId, threadId, onStatus, refresh, onRefreshCatalog],
+  );
+
+  const handleCancelEditQueued = useCallback(
+    async (item: PendingQueueItem) => {
+      if (!bridge || previewing || queueBusyKey) return;
+      const seq = Number.parseInt(item.key, 10);
+      if (!Number.isFinite(seq)) return;
+      const targetWs = workspaceId;
+      const targetTid = threadId;
+      const busyToken = `cancel:${item.key}`;
+      setQueueBusyKey(busyToken);
+      try {
+        const res = await bridge.invoke<{
+          userEvent?: Extract<RelayEvent, { type: "user" }>;
+        }>("relay.cancelQueued", {
+          workspaceId: targetWs,
+          threadId: targetTid,
+          seq,
+        });
+        if (
+          !mountedRef.current ||
+          relayScopeRef.current.workspaceId !== targetWs ||
+          relayScopeRef.current.threadId !== targetTid
+        ) {
+          return;
+        }
+        const cancelled = res?.userEvent;
+        const restoredText = cancelled?.xQuoteOnly || cancelled?.xAttachmentOnly
+          ? ""
+          : (cancelled?.text ?? item.text);
+        const mergedText = mergeRestoredDraftText(draftRef.current, restoredText);
+        if (mergedText !== draftRef.current) updateDraft(mergedText);
+        const restoredQuotes = buildDraftQuotesFromMessage(cancelled?.quotes);
+        if (restoredQuotes.length > 0) {
+          updateQuoteQueue((prev) => [...prev, ...restoredQuotes].slice(0, 20));
+        }
+        const isCurrentlyRunning =
+          detailRef.current?.meta.status === "active" || Boolean(detailRef.current?.meta.activeTurnId);
+        if (!isCurrentlyRunning && cancelled?.targetIdentityRef) {
+          const nextKey = encodeSecretaryIdentityKey(cancelled.targetIdentityRef);
+          if (nextKey) handleSelectIdentity(nextKey);
+        }
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (!el) return;
+          el.focus();
+          const end = el.value.length;
+          el.setSelectionRange(end, end);
+        });
+        onStatus(t("written.queue.cancelRestored", "已撤回排队消息并回填至输入框。"));
+        await Promise.all([refresh({ silent: true }), onRefreshCatalog()]);
+      } catch (err) {
+        if (mountedRef.current) {
+          onStatus(formatVortexError(err), true);
+          void refresh({ silent: true });
+        }
+      } finally {
+        if (mountedRef.current) setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
+      }
+    },
+    [bridge, previewing, queueBusyKey, workspaceId, threadId, updateDraft, updateQuoteQueue, onStatus, refresh, onRefreshCatalog],
+  );
+
   const handleDeleteThread = async () => {
     if (!bridge || deleting) return;
     setDeleting(true);
@@ -1261,9 +1440,32 @@ export function RelayWorkspaceView({
       ? { messageId: meta.activeTurnId ?? "pending", role: "assistant", parts: [], status: "running" }
       : null);
 
+  const queuedTurns = detail.queuedTurns ?? [];
+  const queuedPosBySeq = new Map<number, number>();
+  for (const q of queuedTurns) queuedPosBySeq.set(q.seq, q.position);
+  const pendingQueueItems: PendingQueueItem[] = queuedTurns.map((q) => ({
+    key: String(q.seq),
+    position: q.position,
+    text: q.text,
+    canInterrupt: q.canInterrupt,
+  }));
+  const activeUserSeq = (() => {
+    if (!isRunning) return null;
+    const liveAnchor = (effectiveLiveTurn as { anchorSeq?: number } | null)?.anchorSeq;
+    if (typeof liveAnchor === "number" && !queuedPosBySeq.has(liveAnchor)) return liveAnchor;
+    const completedSeq = meta.lastCompletedSeq ?? 0;
+    for (let i = visibleEvents.length - 1; i >= 0; i -= 1) {
+      const ev = visibleEvents[i];
+      if (ev.type === "user" && !queuedPosBySeq.has(ev.seq) && ev.seq > completedSeq) {
+        return ev.seq;
+      }
+    }
+    return null;
+  })();
+
   const threadPermissionMode = resolveRelayPermissionMode(meta.permissionMode);
   const permissionOptions = buildRelayPermissionOptions();
-  const hasQueuedTurns = Boolean(meta.queuedUserSeqs?.length);
+  const hasQueuedTurns = Boolean(meta.queuedUserSeqs?.length || queuedTurns.length);
   const permissionDisabledReason = tuiStatus
     ? t("written.relay.permission.disabledTui", "TUI 接管中不可切换执行权限，请先退出 TUI")
     : isRunning || handoffPending || hasQueuedTurns || sending || stopping
@@ -1272,6 +1474,15 @@ export function RelayWorkspaceView({
         ? t("written.relay.permission.switching", "正在切换执行权限…")
         : "";
   const permissionDisabled = previewing || Boolean(permissionDisabledReason);
+  const isolationEnabled = Boolean(meta.workspaceIsolation);
+  const isolationDisabledReason = tuiStatus
+    ? t("written.relay.isolation.disabledTui", "TUI 接管中不可切换工作区隔离，请先退出 TUI")
+    : isRunning || handoffPending || hasQueuedTurns || sending || stopping
+      ? t("written.relay.isolation.disabledRunning", "运行或排队中不可切换工作区隔离，请先停止当前回合")
+      : isolationBusy
+        ? t("written.relay.isolation.switching", "正在更新工作区隔离…")
+        : "";
+  const isolationDisabled = previewing || Boolean(isolationDisabledReason);
   const permissionSelectTitle =
     permissionDisabledReason ||
     t("written.relay.permission.titleIdle", "执行权限：{mode}（切换后将在下一次发言时生效）", {
@@ -1309,6 +1520,17 @@ export function RelayWorkspaceView({
         }),
     },
     ...permissionMenuItems,
+    {
+      id: "workspace-isolation",
+      label: t("written.relay.isolation.menuLabel", "工作区隔离"),
+      description:
+        isolationDisabledReason ||
+        t("written.relay.isolation.menuDesc", "限制文件写入在当前工作区内，下一次发言时生效"),
+      checked: isolationEnabled,
+      disabled: isolationDisabled,
+      separatorBefore: true,
+      onSelect: () => void handleToggleWorkspaceIsolation(!isolationEnabled),
+    },
     {
       id: "refresh",
       label: t("written.relay.more.refresh", "刷新线程"),
@@ -1439,6 +1661,27 @@ export function RelayWorkspaceView({
                   }}
                 />
               </span>
+              <button
+                type="button"
+                className={`relay-isolation-meta-btn${isolationEnabled ? " is-on" : ""}`}
+                aria-pressed={isolationEnabled}
+                disabled={isolationDisabled}
+                data-action="relay-toggle-isolation"
+                title={
+                  isolationDisabledReason ||
+                  (isolationEnabled
+                    ? t("written.relay.isolation.pillTitleOn", "工作区隔离已开启：仅限当前工作区内写入，点击关闭")
+                    : t("written.relay.isolation.pillTitleOff", "默认不隔离：点击开启工作区隔离"))
+                }
+                onClick={() => void handleToggleWorkspaceIsolation(!isolationEnabled)}
+              >
+                <span className="relay-isolation-dot" aria-hidden="true" />
+                <span>
+                  {isolationEnabled
+                    ? t("written.relay.isolation.pillOn", "工作区隔离")
+                    : t("written.relay.isolation.pillOff", "未隔离")}
+                </span>
+              </button>
             </>
           )
         }
@@ -1517,7 +1760,7 @@ export function RelayWorkspaceView({
           ariaLabel={t("written.relay.streamAria", "多身份接力对话流")}
           className="written-transcript relay-transcript"
         >
-          {events.length === 0 && subagents.length === 0 && !effectiveLiveTurn ? (
+          {visibleEvents.length === 0 && subagents.length === 0 && !effectiveLiveTurn ? (
             <div className="relay-welcome">
               <EmptyState
                 center
@@ -1532,7 +1775,7 @@ export function RelayWorkspaceView({
             (() => {
               const relayRoleRank = (ev: RelayEvent) =>
                 ev.type === "assistant" ? 2 : ev.type === "handoff" ? 1 : 0;
-              const orderedEvents = sortSequencedChatByAnchor(events, relayRoleRank);
+              const orderedEvents = sortSequencedChatByAnchor(visibleEvents, relayRoleRank);
               const liveInsertIndex = resolveSequencedLiveTurnIndex(
                 orderedEvents,
                 effectiveLiveTurn,
@@ -1608,6 +1851,8 @@ export function RelayWorkspaceView({
                 if (ev.type === "user") {
                   const msgId = `seq:${ev.seq}`;
                   const meLabel = t("written.relay.me", "我");
+                  const isRowActive = activeUserSeq === ev.seq;
+                  const rowQueuePos = !isRowActive ? queuedPosBySeq.get(ev.seq) : undefined;
                   rows.push(
                     <TranscriptMessage
                       key={ev.seq}
@@ -1618,9 +1863,20 @@ export function RelayWorkspaceView({
                       actionsOpen={openActionsMsgId === msgId}
                       author={meLabel}
                       meta={
-                        <time className="spt-time" dateTime={ev.ts}>
-                          {formatTime(ev.ts)}
-                        </time>
+                        <>
+                          {isRowActive ? (
+                            <StatusBadge tone="working" plain>
+                              {t("written.queue.replyingBadge", "正在回复")}
+                            </StatusBadge>
+                          ) : rowQueuePos ? (
+                            <StatusBadge tone="waiting" plain>
+                              {t("written.queue.positionBadge", "排队中 #{n}", { n: rowQueuePos })}
+                            </StatusBadge>
+                          ) : null}
+                          <time className="spt-time" dateTime={ev.ts}>
+                            {formatTime(ev.ts)}
+                          </time>
+                        </>
                       }
                       beforeBody={
                         ev.quotes?.length ? (
@@ -2037,6 +2293,16 @@ export function RelayWorkspaceView({
             beforeSendRef={overrideBeforeSendRef}
           />
         </div>
+
+        {pendingQueueItems.length > 0 && (
+          <PendingQueueTray
+            items={pendingQueueItems}
+            busyKey={queueBusyKey}
+            disabled={previewing || sending}
+            onPromote={(item) => void handlePromoteQueued(item)}
+            onCancelEdit={(item) => void handleCancelEditQueued(item)}
+          />
+        )}
 
         <div
           ref={setComposerBoxEl}

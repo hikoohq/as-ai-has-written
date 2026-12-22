@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { SandboxFileScope } from "@hikoo-core/ai-law-contracts";
 import {
   AdvancedSection,
   ConfigSubTabPanel,
@@ -166,6 +167,7 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
   const [initialTaskNote, setInitialTaskNote] = useState("");
   const [createStartMode, setCreateStartMode] = useState<"none" | "lead" | "all">("none");
   const [createStartModeTouched, setCreateStartModeTouched] = useState(false);
+  const [createFileScope, setCreateFileScope] = useState<SandboxFileScope>("workspace");
 
   const lifecycleOptions = useMemo(
     () => [
@@ -653,6 +655,7 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
       await onSubmitCreate({
         workspaceId: resolvedWorkspaceId,
         group: built.group,
+        fileScope: createFileScope,
         ...(trimmedTitle ? { initialTask: { title: trimmedTitle, owner: built.resolvedLead, ...(trimmedNote ? { note: trimmedNote } : {}) } } : {}),
         startMode: effectiveStartMode,
       });
@@ -662,6 +665,7 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
       setInitialTaskNote("");
       setCreateStartMode("none");
       setCreateStartModeTouched(false);
+      setCreateFileScope("workspace");
       onDirtyChange?.(false);
       if (closeOnCreate) onCancel?.();
     } catch (err) {
@@ -719,6 +723,8 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
       lifecycleOptions={lifecycleOptions} secretaryOptions={secretaryOptions} secretaries={secretaries}
       identityByValue={identityByValue} hasBridge={Boolean(bridge)}
       onWorkspaceChoiceChange={(nextId) => { clearSaveError(); setWorkspaceChoice(nextId); }}
+      createFileScope={createFileScope}
+      onCreateFileScopeChange={setCreateFileScope}
       onQuickCreateWorkspace={handleQuickCreateWorkspace} onUnarchiveWorkspace={handleUnarchiveWorkspace}
       onOpenWorkspace={onOpenWorkspace} onLeadChange={handleLeadChange}
       onPatchBasic={patchBasic} onSetBasic={setBasicDraft} onAvatarBusyChange={setAvatarBusy}

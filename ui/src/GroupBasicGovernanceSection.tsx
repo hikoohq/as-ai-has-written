@@ -1,12 +1,15 @@
 import { useEffect, useState, type MutableRefObject } from "react";
+import type { SandboxFileScope } from "@hikoo-core/ai-law-contracts";
 import {
   AdvancedSection,
   Button,
   ConfigSectionCard,
   Field,
   HelpTip,
+  PaperSegmented,
   Select,
   useUiLocale,
+  type PaperSegmentedOption,
   type SelectOptionItem,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { AvatarPickerField } from "./AvatarPickerField.js";
@@ -246,6 +249,8 @@ export interface GroupBasicGovernanceSectionProps extends Omit<GroupGovernanceFi
   effectiveLeadId: string;
   hasBridge: boolean;
   onWorkspaceChoiceChange: (nextId: string) => void;
+  createFileScope?: SandboxFileScope;
+  onCreateFileScopeChange?: (scope: SandboxFileScope) => void;
   onQuickCreateWorkspace?: (input: WorkspaceQuickCreateInput) => Promise<WorkspaceOption>;
   onUnarchiveWorkspace?: (workspaceId: string) => Promise<void>;
   onOpenWorkspace?: (workspaceId: string) => void;
@@ -261,7 +266,8 @@ export function GroupBasicGovernanceSection(props: GroupBasicGovernanceSectionPr
     workspaces, relayWorkspaceIds, prefillCreateRoot, openCreateSeq, catalogLoading,
     isSingleEnabled, enabledMemberOptions, effectiveLeadId, lifecycleOptions,
     secretaryOptions, secretaries, identityByValue, hasBridge,
-    onWorkspaceChoiceChange, onQuickCreateWorkspace, onUnarchiveWorkspace,
+    onWorkspaceChoiceChange, createFileScope = "workspace", onCreateFileScopeChange,
+    onQuickCreateWorkspace, onUnarchiveWorkspace,
     onOpenWorkspace, onLeadChange, onPatchBasic, onSetBasic, onAvatarBusyChange,
   } = props;
 
@@ -353,6 +359,38 @@ export function GroupBasicGovernanceSection(props: GroupBasicGovernanceSectionPr
               )}
             </div>
           )
+        )}
+
+        {isCreate && onCreateFileScopeChange && (
+          <Field
+            label={t("written.groups.field.fileScope", "文件访问范围")}
+            htmlFor="grp-create-file-scope-workspace"
+            helpTip={
+              <HelpTip
+                fieldLabel={t("written.groups.field.fileScope", "文件访问范围")}
+                content={t(
+                  "written.groups.field.fileScopeHint",
+                  "默认仅限当前工作区及内部 worktree；如需跨目录或整机读写可在此直接放开，创建后也可在工作区页或一键审批卡调整。",
+                )}
+              />
+            }
+          >
+            <PaperSegmented<SandboxFileScope>
+              idPrefix="grp-create-file-scope"
+              fullWidth
+              overflow="wrap"
+              ariaLabel={t("written.groups.field.fileScope", "文件访问范围")}
+              options={
+                [
+                  { value: "workspace", label: t("written.groups.fileScope.workspace", "仅当前工作区（默认）") },
+                  { value: "workspace-plus", label: t("written.groups.fileScope.workspacePlus", "工作区 + 指定目录") },
+                  { value: "full-machine", label: t("written.groups.fileScope.fullMachine", "允许整机文件") },
+                ] satisfies readonly PaperSegmentedOption<SandboxFileScope>[]
+              }
+              value={createFileScope}
+              onChange={onCreateFileScopeChange}
+            />
+          </Field>
         )}
 
         <Field

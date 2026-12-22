@@ -34,8 +34,28 @@ describe("SecretarySoulPreview rendering & bilingual secretary/template labels",
     assert.doesNotMatch(listHtml, /class="market-card-soul-persona"/);
 
     const memoryOnly = summarizeSecretarySoul("", "- 始终先跑隔离测试");
-    const memoryHtml = renderToStaticMarkup(createElement(SecretarySoulPreview, { soul: memoryOnly }));
-    assert.match(memoryHtml, /class="market-card-soul-tag"[^>]*>始终先跑隔离测试</);
+    assert.equal(memoryOnly?.source, "memory");
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const memoryHtmlZh = renderToStaticMarkup(createElement(SecretarySoulPreview, { soul: memoryOnly }));
+      assert.match(memoryHtmlZh, /data-soul-source="memory"/);
+      assert.match(memoryHtmlZh, /class="wsc-card-soul-eyebrow"[^>]*>记忆</);
+      assert.match(memoryHtmlZh, /class="market-card-soul-tag"[^>]*>始终先跑隔离测试</);
+
+      i18n.set("en");
+      const memoryHtmlEn = renderToStaticMarkup(createElement(SecretarySoulPreview, { soul: memoryOnly }));
+      assert.match(memoryHtmlEn, /data-soul-source="memory"/);
+      assert.match(memoryHtmlEn, /class="wsc-card-soul-eyebrow"[^>]*>MEMORY</);
+
+      const soulPriority = summarizeSecretarySoul("- 先核对证据", "- 记住偏好");
+      assert.equal(soulPriority?.source, "soul");
+      const soulHtml = renderToStaticMarkup(createElement(SecretarySoulPreview, { soul: soulPriority }));
+      assert.match(soulHtml, /data-soul-source="soul"/);
+      assert.match(soulHtml, /class="wsc-card-soul-eyebrow"[^>]*>SOUL</);
+    } finally {
+      i18n.set(prevLocale);
+    }
 
     const empty = summarizeSecretarySoul("", "");
     assert.equal(empty, undefined);

@@ -83,6 +83,7 @@ export function RelayCreateDrawer({
   const [workspaceId, setWorkspaceId] = useState("");
   const [identityKey, setIdentityKey] = useState("");
   const [permissionMode, setPermissionMode] = useState<ExecutionPermissionMode>(RELAY_DEFAULT_PERMISSION_MODE);
+  const [workspaceIsolation, setWorkspaceIsolation] = useState(false);
   const [title, setTitle] = useState("");
   const [saving, setSaving] = useState(false);
   const [submitAttempted, setSubmitAttempted] = useState(false);
@@ -146,6 +147,7 @@ export function RelayCreateDrawer({
       setWorkspaceId(preferredWs);
       setIdentityKey(preferredIdentity);
       setPermissionMode(RELAY_DEFAULT_PERMISSION_MODE);
+      setWorkspaceIsolation(false);
       setTitle("");
       setSubmitAttempted(false);
       return;
@@ -247,6 +249,7 @@ export function RelayCreateDrawer({
       const meta = await bridge.invoke<RelayThreadMeta>("relay.create", {
         workspaceId: resolvedWorkspaceId,
         permissionMode,
+        ...(workspaceIsolation ? { workspaceIsolation: true } : {}),
         ...(title.trim() ? { title: title.trim() } : {}),
         ...(identityRef ? { identityRef } : {}),
       });
@@ -399,6 +402,22 @@ export function RelayCreateDrawer({
               }}
             />
           </Field>
+
+          <label className="sp-check" data-relay-create-isolation="">
+            <input
+              type="checkbox"
+              checked={workspaceIsolation}
+              disabled={saving}
+              onChange={(e) => setWorkspaceIsolation(e.target.checked)}
+            />
+            <span>{t("written.relay.isolation.enableLabel", "启用工作区隔离")}</span>
+            <small>
+              {t(
+                "written.relay.isolation.createHint",
+                "默认不套外层沙箱；开启后按该工作区的沙箱策略限制文件与本机端口（创建后可在空闲时切换）。",
+              )}
+            </small>
+          </label>
 
           <Field
             label={t("written.relay.create.titleLabel", "线程标题（可选）")}

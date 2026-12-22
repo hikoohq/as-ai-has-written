@@ -6,6 +6,11 @@ import type {
   ReplyPreview,
 } from "./types.js";
 
+export interface DeliveryQueueState {
+  isActive?: boolean;
+  queuePosition?: number;
+}
+
 export interface ChatRowMemoItem {
   msg: ChatMessage;
   day: string;
@@ -15,6 +20,8 @@ export interface ChatRowMemoItem {
   replyInWindow: boolean;
   deliveries: DeliveryEvent[];
   acks: string[];
+  queueMetaSignature?: string;
+  deliveryQueueStates?: Readonly<Record<string, DeliveryQueueState>>;
 }
 
 export interface ChatRowMemoPropsLike {
@@ -209,7 +216,8 @@ export function areChatRowPropsEqual(prev: ChatRowMemoPropsLike, next: ChatRowMe
       a.replyTarget?.xAuthorSnapshot?.name !== b.replyTarget?.xAuthorSnapshot?.name ||
       a.replyTarget?.xSecretary?.name !== b.replyTarget?.xSecretary?.name ||
       !sameDeliveries(a.deliveries, b.deliveries) ||
-      !sameStrings(a.acks, b.acks)
+      !sameStrings(a.acks, b.acks) ||
+      (a.queueMetaSignature ?? "") !== (b.queueMetaSignature ?? "")
     ) {
       return false;
     }

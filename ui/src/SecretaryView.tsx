@@ -46,6 +46,11 @@ import {
 } from "./SecretaryApprovalModeField.js";
 import { SecretaryApprovals } from "./SecretaryApprovals.js";
 import { SecretaryChatList } from "./SecretaryChatList.js";
+import {
+  buildDraftQuotesFromMessage,
+  mergeRestoredDraftText,
+  type PendingQueueItem,
+} from "./PendingQueueTray.js";
 import { formatUsageCompactTokens } from "./GroupUsageDrawer.js";
 import { SecretaryUsageDrawer } from "./SecretaryUsageDrawer.js";
 import { SecretaryManagedGroupsBar } from "./SecretaryManagedGroupsBar.js";
@@ -165,6 +170,8 @@ export function SecretaryView({
   });
   const [loadingMore, setLoadingMore] = useState(false);
   const [sending, setSending] = useState(false);
+  const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
+  const [focusComposerSignal, setFocusComposerSignal] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loginRequired, setLoginRequired] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -341,6 +348,7 @@ export function SecretaryView({
     setRightPreview(null);
     setUsageDrawerOpen(false);
     setUsageBadge(null);
+    setQueueBusyKey(null);
     usageBadgeSeqRef.current += 1;
     notFoundReportedRef.current = null;
     deletedRef.current = false;
@@ -1025,6 +1033,73 @@ export function SecretaryView({
     updateQuoteQueue(() => []);
     setFocusQuoteId(null);
   }, [updateQuoteQueue]);
+
+  const handlePromoteQueued = useCallback(
+    async (item: PendingQueueItem) => {
+      if (!bridge || queueBusyKey) return;
+      const targetSecId = secretaryIdRef.current;
+      const busyToken = `promote:${item.key}`;
+      setQueueBusyKey(busyToken);
+      try {
+        await bridge.invoke("secretary.chat.promoteQueued", {
+          id: targetSecId,
+          messageId: item.key,
+        });
+        if (!mountedRef.current || secretaryIdRef.current !== targetSecId) return;
+        onStatus(t("written.queue.promoteDone", "已打断当前回合，正在优先发送该条消息。"));
+        await Promise.all([refresh({ silent: true }), onRefreshList()]);
+      } catch (err) {
+        if (mountedRef.current) {
+          onStatus(formatVortexError(err), true);
+          void refresh({ silent: true });
+        }
+      } finally {
+        if (mountedRef.current) setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
+      }
+    },
+    [bridge, queueBusyKey, onStatus, refresh, onRefreshList],
+  );
+
+  const handleCancelEditQueued = useCallback(
+    async (item: PendingQueueItem) => {
+      if (!bridge || queueBusyKey) return;
+      const targetSecId = secretaryIdRef.current;
+      const busyToken = `cancel:${item.key}`;
+      setQueueBusyKey(busyToken);
+      try {
+        const res = await bridge.invoke<{ message?: SecretaryMessage }>("secretary.chat.cancelQueued", {
+          id: targetSecId,
+          messageId: item.key,
+        });
+        if (!mountedRef.current || secretaryIdRef.current !== targetSecId) return;
+        const cancelled = res?.message;
+        const restoredText = cancelled?.xQuoteOnly || cancelled?.xAttachmentOnly
+          ? ""
+          : (cancelled?.text ?? item.text);
+        const mergedText = mergeRestoredDraftText(draftRef.current, restoredText);
+        if (mergedText !== draftRef.current) {
+          draftRef.current = mergedText;
+          setDraft(mergedText);
+          saveSecretaryDraft(targetSecId, mergedText);
+        }
+        const restoredQuotes = buildDraftQuotesFromMessage(cancelled?.quotes);
+        if (restoredQuotes.length > 0) {
+          updateQuoteQueue((prev) => [...prev, ...restoredQuotes].slice(0, 20));
+        }
+        setFocusComposerSignal((n) => n + 1);
+        onStatus(t("written.queue.cancelRestored", "已撤回排队消息并回填至输入框。"));
+        await Promise.all([refresh({ silent: true }), onRefreshList()]);
+      } catch (err) {
+        if (mountedRef.current) {
+          onStatus(formatVortexError(err), true);
+          void refresh({ silent: true });
+        }
+      } finally {
+        if (mountedRef.current) setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
+      }
+    },
+    [bridge, queueBusyKey, onStatus, refresh, onRefreshList, updateQuoteQueue],
+  );
 
   const handleSend = async (
     attachments?: ChatAttachmentItem[],
@@ -2025,6 +2100,10 @@ export function SecretaryView({
                 activeRunning={Boolean(session.running ?? session.state === "running")}
                 canSteer={Boolean(session.capabilities?.steer)}
                 canInterrupt={Boolean(session.capabilities?.interrupt)}
+                activeTurn={state.activeTurn}
+                queuedTurns={state.queuedTurns}
+                queueBusyKey={queueBusyKey}
+                focusComposerSignal={focusComposerSignal}
                 liveTurn={liveTurn}
                 tuiHistory={state.tuiHistory}
                 nativeCommands={effectiveNativeCommands}
@@ -2056,6 +2135,8 @@ export function SecretaryView({
                 onRemoveQuote={handleRemoveQuote}
                 onClearQuotes={handleClearQuotes}
                 onQuoteFocusHandled={() => setFocusQuoteId(null)}
+                onPromoteQueued={handlePromoteQueued}
+                onCancelEditQueued={handleCancelEditQueued}
                 onForwarded={handleForwarded}
                 onOpenDesktop={handleOpenDesktop}
                 alternativeActions={slashAlternativeActions}

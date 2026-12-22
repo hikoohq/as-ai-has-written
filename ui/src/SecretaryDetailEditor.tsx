@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { SandboxFileScope, SandboxLocalPortMode } from "@hikoo-core/ai-law-contracts";
 import {
   ActionMenu,
   AdvancedSection,
@@ -11,11 +12,13 @@ import {
   ConfigSubTabs,
   deepEqualSlice,
   DetailBar,
+  DirectoryPickerField,
   EmptyState,
   Field,
   HelpTip,
   MarketCategoryList,
   PageSaveBar,
+  PaperSegmented,
   PermissionModeField,
   permissionModeBadgeLabel,
   StatusBadge,
@@ -32,6 +35,7 @@ import {
   type AdvancedSummaryItem,
   type PageSaveBarDirtySection,
   type PageSaveValidationIssue,
+  type PaperSegmentedOption,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
@@ -88,8 +92,10 @@ import {
   isBasicDraftDirty,
   mergeSecretaryServerRefresh,
   normalizeSortedUniqueIds,
+  resolveSecretarySandboxDefaults,
   resolveServerRotationMb,
   rotationKey,
+  secretarySandboxKey,
   type SecretaryPageDraft,
 } from "./secretary-draft-sync.js";
 import { isSecretaryNotFoundError } from "./written-errors.js";
@@ -286,6 +292,8 @@ export function SecretaryDetailEditor({
   const [avatarOpen, setAvatarOpen] = useState(false);
   const [avatarMounted, setAvatarMounted] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
+  const [pendingSandboxPath, setPendingSandboxPath] = useState("");
+  const [sandboxPathError, setSandboxPathError] = useState<string | null>(null);
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [confirmReassignSave, setConfirmReassignSave] = useState(false);
   const toast = usePaperToast();
@@ -401,13 +409,38 @@ export function SecretaryDetailEditor({
   );
 
   const basicDirty = useMemo(() => (isHydrated ? isBasicDraftDirty(d, b) : false), [isHydrated, d, b]);
+  const sandboxDirty = useMemo(
+    () =>
+      isHydrated &&
+      secretarySandboxKey(d.sandboxFileScope, d.sandboxExtraWritePaths, d.sandboxLocalPortMode) !==
+        secretarySandboxKey(b.sandboxFileScope, b.sandboxExtraWritePaths, b.sandboxLocalPortMode),
+    [
+      isHydrated,
+      d.sandboxFileScope,
+      d.sandboxExtraWritePaths,
+      d.sandboxLocalPortMode,
+      b.sandboxFileScope,
+      b.sandboxExtraWritePaths,
+      b.sandboxLocalPortMode,
+    ],
+  );
   const permissionsDirty = useMemo(
     () =>
       isHydrated &&
       (d.approvalMode !== b.approvalMode ||
         d.permissionMode !== b.permissionMode ||
+        sandboxDirty ||
         !secretaryPermissionsEqual(d.permissions, b.permissions)),
-    [isHydrated, d.approvalMode, b.approvalMode, d.permissionMode, b.permissionMode, d.permissions, b.permissions],
+    [
+      isHydrated,
+      d.approvalMode,
+      b.approvalMode,
+      d.permissionMode,
+      b.permissionMode,
+      sandboxDirty,
+      d.permissions,
+      b.permissions,
+    ],
   );
   const tagsDirty = useMemo(
     () => isHydrated && !deepEqualSlice(d.userTags, b.userTags),
@@ -875,6 +908,17 @@ export function SecretaryDetailEditor({
     } else if (submitted.permissionMode === undefined && legacyPermissionMode) {
       payload.permissionMode = legacyPermissionMode;
       savedDraft.permissionMode = legacyPermissionMode;
+    }
+
+    if (sandboxDirty) {
+      payload.sandbox = {
+        enabled: submitted.sandboxFileScope !== "full-machine",
+        fileScope: submitted.sandboxFileScope,
+        ...(submitted.sandboxFileScope === "workspace-plus"
+          ? { extraWritePaths: [...submitted.sandboxExtraWritePaths] }
+          : {}),
+        localPortMode: submitted.sandboxLocalPortMode,
+      };
     }
 
     if (tagsDirty) {
@@ -1479,6 +1523,51 @@ export function SecretaryDetailEditor({
                     ]
                   : []),
               ];
+              const secSandboxDefaults = resolveSecretarySandboxDefaults(isChief);
+              const secFileScopeOptions: readonly PaperSegmentedOption<SandboxFileScope>[] = [
+                {
+                  value: "workspace",
+                  label: t("written.sec.sandbox.scopeWorkspace", "自身目录 + 名下工作区"),
+                },
+                {
+                  value: "workspace-plus",
+                  label: t("written.sec.sandbox.scopePlus", "加指定目录"),
+                },
+                {
+                  value: "full-machine",
+                  label: t("written.sec.sandbox.scopeFull", "允许整机文件"),
+                },
+              ];
+              const secPortModeOptions: readonly PaperSegmentedOption<SandboxLocalPortMode>[] = [
+                {
+                  value: "restricted",
+                  label: t("written.sec.sandbox.portRestricted", "受控端口"),
+                },
+                {
+                  value: "all-local",
+                  label: t("written.sec.sandbox.portAllLocal", "放开本机端口"),
+                },
+              ];
+              const addSecretarySandboxPath = (raw: string) => {
+                setSandboxPathError(null);
+                const trimmed = raw.trim().replace(/\/+$/, "") || raw.trim();
+                if (!trimmed) return;
+                if (/[\0\r\n]/.test(trimmed) || !(trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed))) {
+                  setSandboxPathError(t("written.sec.sandbox.errInvalidPath", "请输入有效的绝对目录路径。"));
+                  return;
+                }
+                if (d.sandboxExtraWritePaths.includes(trimmed)) {
+                  setSandboxPathError(t("written.sec.sandbox.errDuplicatePath", "该目录已在列表中。"));
+                  return;
+                }
+                if (d.sandboxExtraWritePaths.length >= 32) {
+                  setSandboxPathError(t("written.sec.sandbox.errMaxPaths", "最多支持 32 个额外目录。"));
+                  return;
+                }
+                patchDraft({ sandboxExtraWritePaths: [...d.sandboxExtraWritePaths, trimmed] });
+                setPendingSandboxPath("");
+              };
+
               const moreAdvSummary: AdvancedSummaryItem[] = [
                 ...(displayedPermissionMode !== "inherit"
                   ? [
@@ -1489,11 +1578,37 @@ export function SecretaryDetailEditor({
                       },
                     ]
                   : []),
+                ...(d.sandboxFileScope !== secSandboxDefaults.fileScope
+                  ? [
+                      {
+                        key: "sec-file-scope",
+                        label:
+                          d.sandboxFileScope === "full-machine"
+                            ? t("written.sec.sandbox.sumFull", "整机文件")
+                            : d.sandboxFileScope === "workspace-plus"
+                              ? t("written.sec.sandbox.sumPlus", "目录 +{count}", { count: d.sandboxExtraWritePaths.length })
+                              : t("written.sec.sandbox.sumWorkspace", "受控目录"),
+                        tone: d.sandboxFileScope === "full-machine" ? ("warn" as const) : ("default" as const),
+                      },
+                    ]
+                  : []),
+                ...(d.sandboxLocalPortMode !== secSandboxDefaults.localPortMode
+                  ? [
+                      {
+                        key: "sec-port-mode",
+                        label:
+                          d.sandboxLocalPortMode === "all-local"
+                            ? t("written.sec.sandbox.sumAllLocal", "全本机端口")
+                            : t("written.sec.sandbox.sumRestricted", "受控端口"),
+                        tone: d.sandboxLocalPortMode === "all-local" ? ("warn" as const) : ("default" as const),
+                      },
+                    ]
+                  : []),
                 ...(d.userTags.length > 0
                   ? [{ key: "tags", label: t("written.adv.sum.tags", "标签 {count}", { count: d.userTags.length }) }]
                   : []),
               ];
-              const moreAdvDirty = d.permissionMode !== b.permissionMode || tagsDirty;
+              const moreAdvDirty = d.permissionMode !== b.permissionMode || sandboxDirty || tagsDirty;
               const secFallbackName = draftNamePreview || d.name.trim() || matchedIdentity?.name || t("written.sec.defaultName", "秘书");
 
               return (
@@ -1931,7 +2046,7 @@ export function SecretaryDetailEditor({
 
                   <AdvancedSection
                     id={`sec-detail-${secretaryId}-more-adv`}
-                    title={t("written.adv.secExecAndTags", "引擎执行权限、内置工具与标签")}
+                    title={t("written.adv.secExecAndTags", "引擎执行权限、安全边界、内置工具与标签")}
                     summaryItems={moreAdvSummary}
                     dirty={moreAdvDirty}
                   >
@@ -1946,6 +2061,124 @@ export function SecretaryDetailEditor({
                       disabled={savingAll}
                       onChange={(permissionMode) => patchDraft({ permissionMode })}
                     />
+
+                    <div className="wsc-sandbox-box" data-secretary-sandbox="">
+                      <Field
+                        label={t("written.sec.sandbox.fileScopeLabel", "文件访问范围")}
+                        htmlFor={`sec-detail-file-scope-${secretaryId}-workspace`}
+                        helpTip={
+                          <HelpTip
+                            fieldLabel={t("written.sec.sandbox.fileScopeLabel", "文件访问范围")}
+                            content={t(
+                              "written.sec.sandbox.fileScopeHint",
+                              "普通专员默认仅限自身目录与名下工作区；秘书长默认整机文件（保留密钥库底线），秘书无权自行修改。",
+                            )}
+                          />
+                        }
+                      >
+                        <PaperSegmented<SandboxFileScope>
+                          idPrefix={`sec-detail-file-scope-${secretaryId}`}
+                          fullWidth
+                          overflow="wrap"
+                          ariaLabel={t("written.sec.sandbox.fileScopeLabel", "文件访问范围")}
+                          options={secFileScopeOptions}
+                          value={d.sandboxFileScope}
+                          disabled={savingAll}
+                          onChange={(sandboxFileScope) => patchDraft({ sandboxFileScope })}
+                        />
+                      </Field>
+
+                      {d.sandboxFileScope === "workspace-plus" && (
+                        <Field
+                          label={t("written.sec.sandbox.extraPathsLabel", "额外允许写入目录")}
+                          htmlFor={`sec-detail-extra-dir-${secretaryId}`}
+                          error={sandboxPathError ?? undefined}
+                        >
+                          <div className="wsc-sandbox-extra-wrap">
+                            {d.sandboxExtraWritePaths.length > 0 && (
+                              <div className="wsc-sandbox-path-list" role="list">
+                                {d.sandboxExtraWritePaths.map((p) => (
+                                  <div key={p} role="listitem" className="wsc-sandbox-path-row">
+                                    <span className="wsc-sandbox-path-text sp-mono" title={p}>
+                                      {p}
+                                    </span>
+                                    <Button
+                                      size="small"
+                                      variant="quiet"
+                                      disabled={savingAll}
+                                      onClick={() =>
+                                        patchDraft({
+                                          sandboxExtraWritePaths: d.sandboxExtraWritePaths.filter((x) => x !== p),
+                                        })
+                                      }
+                                    >
+                                      {t("written.action.remove", "移除")}
+                                    </Button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            <div className="wsc-sandbox-add-row">
+                              <div
+                                className="wsc-sandbox-add-picker"
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && pendingSandboxPath.trim()) {
+                                    e.preventDefault();
+                                    addSecretarySandboxPath(pendingSandboxPath);
+                                  }
+                                }}
+                              >
+                                <DirectoryPickerField
+                                  id={`sec-detail-extra-dir-${secretaryId}`}
+                                  value={pendingSandboxPath}
+                                  invalid={Boolean(sandboxPathError)}
+                                  disabled={savingAll || d.sandboxExtraWritePaths.length >= 32}
+                                  title={t("written.sec.sandbox.pickDirTitle", "选择额外允许写入目录")}
+                                  placeholder={t("written.sec.sandbox.addDirPh", "选择或输入绝对目录路径…")}
+                                  chooseLabel={t("written.action.browse", "选择目录…")}
+                                  onChange={(val) => {
+                                    setPendingSandboxPath(val);
+                                    if (sandboxPathError) setSandboxPathError(null);
+                                  }}
+                                />
+                              </div>
+                              <Button
+                                size="small"
+                                disabled={savingAll || !pendingSandboxPath.trim() || d.sandboxExtraWritePaths.length >= 32}
+                                onClick={() => addSecretarySandboxPath(pendingSandboxPath)}
+                              >
+                                {t("written.action.add", "添加")}
+                              </Button>
+                            </div>
+                          </div>
+                        </Field>
+                      )}
+
+                      <Field
+                        label={t("written.sec.sandbox.localPortLabel", "本机端口策略")}
+                        htmlFor={`sec-detail-port-mode-${secretaryId}-restricted`}
+                        helpTip={
+                          <HelpTip
+                            fieldLabel={t("written.sec.sandbox.localPortLabel", "本机端口策略")}
+                            content={t(
+                              "written.sec.sandbox.localPortHint",
+                              "受控端口仅放行 Hikoo 与名下工作区已登记/批准端口；外网策略统一跟随全局代理页设置。",
+                            )}
+                          />
+                        }
+                      >
+                        <PaperSegmented<SandboxLocalPortMode>
+                          idPrefix={`sec-detail-port-mode-${secretaryId}`}
+                          fullWidth
+                          overflow="wrap"
+                          ariaLabel={t("written.sec.sandbox.localPortLabel", "本机端口策略")}
+                          options={secPortModeOptions}
+                          value={d.sandboxLocalPortMode}
+                          disabled={savingAll}
+                          onChange={(sandboxLocalPortMode) => patchDraft({ sandboxLocalPortMode })}
+                        />
+                      </Field>
+                    </div>
 
                     <BuiltinMcpCard scope="secretary" />
 

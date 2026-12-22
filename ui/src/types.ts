@@ -1139,12 +1139,49 @@ export interface UnreportedTurnNotice {
   text: string;
 }
 
+export interface ActiveDeliveryItem {
+  messageId: string;
+  seq: number;
+  to: string;
+}
+
+export interface QueuedDeliveryItem {
+  messageId: string;
+  seq: number;
+  to: string;
+  position: number;
+  text: string;
+  canInterrupt: boolean;
+}
+
+export interface BoundaryApprovalGrants {
+  fileScope?: "workspace-plus" | "full-machine";
+  extraWritePaths?: string[];
+  localPortMode?: "all-local";
+  allowedLocalPorts?: number[];
+  seatPermission?: { memberId: string; permissionMode: "edits" | "full-access" };
+}
+
+export interface BoundaryApprovalRecord {
+  id: string;
+  workspaceId: string;
+  requestedBy: { memberId: string; memberName: string };
+  reason: string;
+  grants: BoundaryApprovalGrants;
+  status: "pending" | "approved" | "rejected";
+  createdAt: string;
+  decidedAt?: string;
+}
+
 export interface ChatListResponse {
   group: Group;
   events: GroupEvent[];
   cursors: Record<string, number>;
   sending: string[];
   steering: string[];
+  activeDeliveries?: ActiveDeliveryItem[];
+  queuedDeliveries?: QueuedDeliveryItem[];
+  boundaryApprovals?: BoundaryApprovalRecord[];
   hasMore?: boolean;
   oldestSeq?: number;
   totalMessages?: number;
@@ -1245,6 +1282,19 @@ export interface StartConfirmRequest {
   quotaExhausted?: boolean;
 }
 
+export interface SecretaryActiveTurn {
+  messageId: string;
+  seq?: number;
+}
+
+export interface SecretaryQueuedTurn {
+  messageId: string;
+  seq: number;
+  position: number;
+  text: string;
+  canInterrupt: boolean;
+}
+
 export interface SecretaryStateResponse {
   config: SecretaryConfig;
   legacyPermissionMode?: ExplicitPermissionMode;
@@ -1252,6 +1302,8 @@ export interface SecretaryStateResponse {
   permissions?: SecretaryPermissions;
   pendingSetup?: boolean;
   session: SecretarySessionInfo;
+  activeTurn?: SecretaryActiveTurn;
+  queuedTurns?: SecretaryQueuedTurn[];
   quotaScope?: QuotaScopeRef;
   quota?: UnifiedQuotaSnapshot;
   fallbackStatus?: MemberFallbackStatus;

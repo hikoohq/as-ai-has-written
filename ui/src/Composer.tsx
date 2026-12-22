@@ -26,6 +26,11 @@ import {
   type DraftQuoteItem,
 } from "./quote-helpers.js";
 import { QuoteQueueTray } from "./QuoteQueueTray.js";
+import {
+  PendingQueueTray,
+  mergeRestoredDraftText,
+  type PendingQueueItem,
+} from "./PendingQueueTray.js";
 import { ComposerExpandButton } from "./ComposerExpandButton.js";
 import { AttachImageButton, ChatAttachmentTray } from "./ChatAttachmentTray.js";
 import { useChatAttachments } from "./useChatAttachments.js";
@@ -67,6 +72,11 @@ import {
   type ProgressStep,
 } from "./types.js";
 
+export interface ComposerRestorePayload {
+  text: string;
+  mentions?: string[];
+}
+
 export interface ComposerProps {
   workspaceId: string;
   members: GroupMember[];
@@ -79,10 +89,14 @@ export interface ComposerProps {
   replyTarget: ChatMessage | null;
   quotes?: readonly DraftQuoteItem[];
   focusQuoteId?: string | null;
+  pendingQueue?: readonly PendingQueueItem[];
+  queueBusyKey?: string | null;
   onUpdateQuoteNote?: (localId: string, note: string) => void;
   onRemoveQuote?: (localId: string) => void;
   onClearQuotes?: () => void;
   onQuoteFocusHandled?: () => void;
+  onPromoteQueued?: (item: PendingQueueItem) => void;
+  onCancelEditQueued?: (item: PendingQueueItem) => void;
   onExitSteer: () => void;
   onCancelReply: () => void;
   onCheckSteerAlive: (memberId: string) => Promise<boolean>;
@@ -99,6 +113,7 @@ export interface ComposerProps {
   onSlashCommand: (command: ParsedSlashCommand) => Promise<void>;
   onStatus: (text: string, error?: boolean) => void;
   attachFilesRef?: { current: ((files: readonly File[]) => number) | null };
+  restoreDraftRef?: { current: ((payload: ComposerRestorePayload) => void) | null };
 }
 
 export function Composer({
@@ -113,10 +128,14 @@ export function Composer({
   replyTarget,
   quotes = [],
   focusQuoteId = null,
+  pendingQueue = [],
+  queueBusyKey = null,
   onUpdateQuoteNote,
   onRemoveQuote,
   onClearQuotes,
   onQuoteFocusHandled,
+  onPromoteQueued,
+  onCancelEditQueued,
   onExitSteer,
   onCancelReply,
   onCheckSteerAlive,
@@ -125,6 +144,7 @@ export function Composer({
   onSlashCommand,
   onStatus,
   attachFilesRef,
+  restoreDraftRef,
 }: ComposerProps) {
   useUiLocale();
   const { preferences } = useUiPreferences();
@@ -173,6 +193,33 @@ export function Composer({
       }
     };
   }, [attachFilesRef, attachments.addFiles]);
+
+  useEffect(() => {
+    if (!restoreDraftRef) return;
+    restoreDraftRef.current = (payload) => {
+      if (steerTarget) return;
+      const mergedText = mergeRestoredDraftText(latestTextRef.current, payload.text);
+      const validMentions = (payload.mentions ?? []).filter((id) => validIdsRef.current.has(id));
+      const nextMentions = validMentions.length > 0
+        ? [...new Set([...latestMentionsRef.current, ...validMentions])]
+        : latestMentionsRef.current;
+      latestTextRef.current = mergedText;
+      latestMentionsRef.current = nextMentions;
+      setText(mergedText);
+      setMentions(nextMentions);
+      saveChatDraft(workspaceId, mergedText, nextMentions, latestSendAsWholeRef.current);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+      });
+    };
+    return () => {
+      if (restoreDraftRef.current) restoreDraftRef.current = null;
+    };
+  }, [restoreDraftRef, steerTarget, workspaceId]);
 
   const mountedRef = useRef(true);
   const mentionOpenedByKeyRef = useRef(false);
@@ -719,6 +766,15 @@ export function Composer({
 
   return (
     <div className="written-composer-wrap">
+      {!steerTarget && pendingQueue.length > 0 && onPromoteQueued && onCancelEditQueued && (
+        <PendingQueueTray
+          items={pendingQueue}
+          busyKey={queueBusyKey}
+          disabled={sending}
+          onPromote={onPromoteQueued}
+          onCancelEdit={onCancelEditQueued}
+        />
+      )}
       <div
         ref={setComposerBoxEl}
         className={`written-composer-box${!steerTarget && attachments.isDragging ? " is-dragging" : ""}`}

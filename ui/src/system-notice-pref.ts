@@ -1,6 +1,10 @@
 import type { UnreportedTurnNotice } from "../../src/live-turns.js";
 
-export const HIDDEN_DELIVERY_REASONS = new Set(["IDLE_REMINDER_CANCELLED", "空闲周期已结束，提醒取消。"]);
+export const HIDDEN_DELIVERY_REASONS = new Set([
+  "IDLE_REMINDER_CANCELLED",
+  "空闲周期已结束，提醒取消。",
+  "USER_QUEUE_CANCELLED",
+]);
 export const NON_RETRYABLE_DELIVERY_REASONS = new Set([...HIDDEN_DELIVERY_REASONS, "MEMBER_DISABLED", "STEER_TURN_ENDED", "STEER_UNSUPPORTED"]);
 export const isUncertainDelivery = (del: { xTurnId?: string; reason?: string }): boolean =>
   Boolean(del.xTurnId) || Boolean(del.reason?.endsWith(": 无法确认送达")) || del.reason === "Turn interrupted.";
@@ -9,27 +13,35 @@ export const deliveryResendButtonLabel = (uncertain: boolean): string => (uncert
 export type DeliveryBadgeTone = "ok" | "waiting" | "working" | "error";
 
 export function resolveDeliveryStatusInfo(
-  delivery: { status: string; reason?: string; to: string; xTurnId?: string },
+  delivery: { status: string; reason?: string; to: string; xTurnId?: string; messageId?: string },
   memberName: string,
   sendingSet: ReadonlySet<string>,
   steeringSet: ReadonlySet<string>,
+  opts?: { queuePosition?: number; isActive?: boolean },
 ): { tone: DeliveryBadgeTone; label: string; canResend: boolean } {
   if (delivery.status === "delivered") {
     if (delivery.reason === "STEER_INJECTED") return { tone: "ok", label: `${memberName} 实时引导已注入`, canResend: false };
     if (delivery.reason === "STEER_QUEUED") return { tone: "ok", label: `${memberName} 实时引导已排队`, canResend: false };
+    if (opts?.isActive) return { tone: "working", label: `${memberName} 正在回复`, canResend: false };
     return { tone: "ok", label: `${memberName} 已送达`, canResend: false };
   }
   if (delivery.status === "queued") {
+    if (opts?.queuePosition !== undefined && opts.queuePosition > 0) {
+      return { tone: "waiting", label: `${memberName} 排队中 #${opts.queuePosition}`, canResend: false };
+    }
     return { tone: "waiting", label: `${memberName} 排队中`, canResend: false };
   }
   if (delivery.status === "unverified") {
+    if (opts?.isActive) {
+      return { tone: "working", label: `${memberName} 正在回复`, canResend: false };
+    }
     const active =
       (delivery.reason === "SENDING" && sendingSet.has(delivery.to)) ||
       (delivery.reason === "STEER_SENDING" && steeringSet.has(delivery.to));
     if (active) {
       return {
         tone: "working",
-        label: delivery.reason === "STEER_SENDING" ? `${memberName} 实时引导中…` : `${memberName} 发送中…`,
+        label: delivery.reason === "STEER_SENDING" ? `${memberName} 实时引导中…` : `${memberName} 正在回复`,
         canResend: false,
       };
     }
@@ -289,6 +301,75 @@ export function sameUnreportedTurns(a?: readonly UnreportedTurnNotice[], b?: rea
     return x.id === y.id && x.afterSeq === y.afterSeq && x.ts === y.ts &&
       x.memberId === y.memberId && x.memberName === y.memberName && x.preview === y.preview && x.text === y.text;
   });
+}
+
+export function sameActiveDeliveries(
+  a?: readonly { messageId: string; seq: number; to: string }[],
+  b?: readonly { messageId: string; seq: number; to: string }[],
+): boolean {
+  const la = a ?? [], lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i += 1) {
+    if (la[i].messageId !== lb[i].messageId || la[i].seq !== lb[i].seq || la[i].to !== lb[i].to) return false;
+  }
+  return true;
+}
+
+export function sameQueuedDeliveries(
+  a?: readonly { messageId: string; seq: number; to: string; position: number; text: string; canInterrupt: boolean }[],
+  b?: readonly { messageId: string; seq: number; to: string; position: number; text: string; canInterrupt: boolean }[],
+): boolean {
+  const la = a ?? [], lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i += 1) {
+    if (
+      la[i].messageId !== lb[i].messageId ||
+      la[i].seq !== lb[i].seq ||
+      la[i].to !== lb[i].to ||
+      la[i].position !== lb[i].position ||
+      la[i].text !== lb[i].text ||
+      la[i].canInterrupt !== lb[i].canInterrupt
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sameBoundaryApprovals(
+  a?: readonly { id: string; status: string; decidedAt?: string }[],
+  b?: readonly { id: string; status: string; decidedAt?: string }[],
+): boolean {
+  const la = a ?? [], lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i += 1) {
+    if (la[i].id !== lb[i].id || la[i].status !== lb[i].status || la[i].decidedAt !== lb[i].decidedAt) return false;
+  }
+  return true;
+}
+
+/**
+ * Returns message IDs whose latest delivery entries exist and are ALL failed with
+ * `USER_QUEUE_CANCELLED`. Multi-recipient messages where at least one recipient received
+ * or is still queued are NOT included (only the cancelled recipient receipt is hidden).
+ */
+export function collectFullyCancelledMessageIds(
+  latestDeliveries: Iterable<{ messageId: string; status: string; reason?: string }>,
+): Set<string> {
+  const stats = new Map<string, { total: number; cancelled: number }>();
+  for (const del of latestDeliveries) {
+    const entry = stats.get(del.messageId) ?? { total: 0, cancelled: 0 };
+    entry.total += 1;
+    if (del.status === "failed" && del.reason === "USER_QUEUE_CANCELLED") {
+      entry.cancelled += 1;
+    }
+    stats.set(del.messageId, entry);
+  }
+  const hidden = new Set<string>();
+  for (const [msgId, entry] of stats) {
+    if (entry.total > 0 && entry.total === entry.cancelled) hidden.add(msgId);
+  }
+  return hidden;
 }
 
 export function bucketUnreportedTurns<T extends UnreportedTurnNotice>(

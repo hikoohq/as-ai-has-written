@@ -1,0 +1,262 @@
+import * as assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, it } from "node:test";
+import { i18n } from "@hikoo-core/ai-weaver-ui";
+import { t } from "./i18n.js";
+import {
+  buildDraftQuotesFromMessage,
+  mergeRestoredDraftText,
+  summarizeQueuedText,
+} from "./PendingQueueTray.js";
+import { formatBoundaryGrantTags } from "./GroupBoundaryBanner.js";
+import {
+  collectFullyCancelledMessageIds,
+  resolveDeliveryStatusInfo,
+  sameActiveDeliveries,
+  sameBoundaryApprovals,
+  sameQueuedDeliveries,
+} from "./system-notice-pref.js";
+import { areChatRowPropsEqual, type ChatRowMemoPropsLike } from "./chat-timeline-memo.js";
+import {
+  resolveSecretarySandboxDefaults,
+  resolveSecretarySandboxDraft,
+} from "./secretary-draft-sync.js";
+import type { BoundaryApprovalRecord, ChatMessage, DeliveryEvent } from "./types.js";
+
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+function makeMemoProps(queueMetaSignature: string): ChatRowMemoPropsLike {
+  const msg: ChatMessage = {
+    type: "message",
+    seq: 10,
+    id: "msg-10",
+    ts: "2026-01-01T00:00:00.000Z",
+    from: "user",
+    text: "hello",
+    mentions: ["dev"],
+    rootUserMessageId: "msg-10",
+  };
+  const del: DeliveryEvent = {
+    type: "delivery",
+    seq: 11,
+    id: "del-11",
+    ts: "2026-01-01T00:00:00.000Z",
+    messageId: "msg-10",
+    to: "dev",
+    auto: false,
+    status: "queued",
+  };
+  const noop = () => undefined;
+  return {
+    item: {
+      msg,
+      day: "2026-01-01",
+      showDay: false,
+      continued: false,
+      replyInWindow: false,
+      deliveries: [del],
+      acks: [],
+      queueMetaSignature,
+    },
+    groupName: "Team",
+    groupActive: true,
+    leadMemberId: "lead",
+    memberNames: new Map([["dev", "开发者"]]),
+    activeMemberIds: new Set(["dev"]),
+    busyDeliveryKeys: new Set(),
+    knownDocNames: new Set(),
+    sendingSet: new Set(),
+    steeringSet: new Set(),
+    highlighted: false,
+    quoteFlashed: false,
+    actionsOpen: false,
+    onOpenDoc: noop,
+    onQuote: noop,
+    onJumpToMessage: noop,
+    onJumpToQuote: noop,
+    onForwardOpenChange: noop,
+    onStatus: noop,
+    onRequestResend: noop,
+  };
+}
+
+describe("v0.1.5 three-end queue UI, boundary banner, and sandbox helpers", () => {
+  it("PendingQueueTray helpers summarize blank/multiline text and safely merge restored drafts without overwriting", () => {
+    assert.equal(summarizeQueuedText("  第一行\n  第二行  "), "第一行 第二行");
+    assert.equal(summarizeQueuedText("   "), "[引用或附件消息]");
+
+    assert.equal(mergeRestoredDraftText("", "原排队消息"), "原排队消息");
+    assert.equal(mergeRestoredDraftText("正在输入的新内容", "原排队消息"), "正在输入的新内容\n\n原排队消息");
+    assert.equal(mergeRestoredDraftText("正在输入的新内容", "   "), "正在输入的新内容");
+
+    const quotes = buildDraftQuotesFromMessage([
+      { messageId: "m1", seq: 3, author: "后端", excerpt: "摘要" },
+    ]);
+    assert.equal(quotes.length, 1);
+    assert.equal(quotes[0].messageId, "m1");
+    assert.ok(quotes[0].localId.startsWith("restored-m1-0-"));
+  });
+
+  it("formatBoundaryGrantTags maps grants to readable bilingual labels using member display names", () => {
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const pending: BoundaryApprovalRecord = {
+        id: "apr-1",
+        workspaceId: "ws-1",
+        requestedBy: { memberId: "backend", memberName: "后端" },
+        reason: "需要读取相邻仓库和访问本机预览服务",
+        grants: {
+          extraWritePaths: ["/Users/demo/sibling-repo"],
+          allowedLocalPorts: [3000],
+          seatPermission: { memberId: "qa", permissionMode: "edits" },
+        },
+        status: "pending",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+      const tags = formatBoundaryGrantTags(
+        pending,
+        new Map([
+          ["backend", "后端小猫"],
+          ["qa", "测试小猫"],
+        ]),
+      );
+      assert.equal(tags.length, 3);
+      assert.match(tags[0], /\/Users\/demo\/sibling-repo/);
+      assert.match(tags[1], /3000/);
+      assert.match(tags[2], /测试小猫/);
+      assert.doesNotMatch(tags[2], /\bqa\b/);
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("collectFullyCancelledMessageIds hides only fully cancelled messages and preserves partial multi-recipient ones", () => {
+    const hidden = collectFullyCancelledMessageIds([
+      { messageId: "single-cancelled", status: "failed", reason: "USER_QUEUE_CANCELLED" },
+      { messageId: "multi-partial", status: "delivered", reason: "READ_ACKNOWLEDGED" },
+      { messageId: "multi-partial", status: "failed", reason: "USER_QUEUE_CANCELLED" },
+      { messageId: "multi-all-cancelled", status: "failed", reason: "USER_QUEUE_CANCELLED" },
+      { messageId: "multi-all-cancelled", status: "failed", reason: "USER_QUEUE_CANCELLED" },
+    ]);
+    assert.equal(hidden.has("single-cancelled"), true);
+    assert.equal(hidden.has("multi-all-cancelled"), true);
+    assert.equal(hidden.has("multi-partial"), false);
+  });
+
+  it("chat-timeline-memo invalidates memoized rows on queue position/active transitions and polling comparators detect diffs", () => {
+    const prev = makeMemoProps("dev:Q2");
+    const same = { ...prev, item: { ...prev.item, queueMetaSignature: "dev:Q2" } };
+    const shifted = { ...prev, item: { ...prev.item, queueMetaSignature: "dev:Q1" } };
+    const active = { ...prev, item: { ...prev.item, queueMetaSignature: "dev:A" } };
+    assert.equal(areChatRowPropsEqual(prev, same), true);
+    assert.equal(areChatRowPropsEqual(prev, shifted), false);
+    assert.equal(areChatRowPropsEqual(shifted, active), false);
+
+    assert.equal(
+      sameActiveDeliveries([{ messageId: "m1", seq: 1, to: "dev" }], [{ messageId: "m2", seq: 2, to: "dev" }]),
+      false,
+    );
+    assert.equal(
+      sameQueuedDeliveries(
+        [{ messageId: "m2", seq: 2, to: "dev", position: 2, text: "a", canInterrupt: true }],
+        [{ messageId: "m2", seq: 2, to: "dev", position: 1, text: "a", canInterrupt: true }],
+      ),
+      false,
+    );
+    assert.equal(
+      sameBoundaryApprovals([{ id: "a1", status: "pending" }], [{ id: "a1", status: "approved", decidedAt: "t" }]),
+      false,
+    );
+
+    const queuedBadge = resolveDeliveryStatusInfo(
+      { status: "queued", to: "dev" },
+      "开发",
+      new Set(),
+      new Set(),
+      { queuePosition: 2 },
+    );
+    assert.equal(queuedBadge.tone, "waiting");
+    assert.equal(queuedBadge.label, "开发 排队中 #2");
+
+    const activeBadge = resolveDeliveryStatusInfo(
+      { status: "delivered", to: "dev" },
+      "开发",
+      new Set(),
+      new Set(),
+      { isActive: true },
+    );
+    assert.equal(activeBadge.tone, "working");
+    assert.equal(activeBadge.label, "开发 正在回复");
+  });
+
+  it("resolves chief vs specialist secretary sandbox defaults and preserves explicit overrides", () => {
+    assert.deepEqual(resolveSecretarySandboxDefaults(true), {
+      fileScope: "full-machine",
+      localPortMode: "all-local",
+    });
+    assert.deepEqual(resolveSecretarySandboxDefaults(false), {
+      fileScope: "workspace",
+      localPortMode: "restricted",
+    });
+    assert.deepEqual(
+      resolveSecretarySandboxDraft(
+        { fileScope: "workspace-plus", extraWritePaths: ["/data/a", "/data/a"], localPortMode: "all-local" },
+        false,
+      ),
+      {
+        sandboxFileScope: "workspace-plus",
+        sandboxExtraWritePaths: ["/data/a"],
+        sandboxLocalPortMode: "all-local",
+      },
+    );
+  });
+
+  it("keeps pending-queue.css free of hardcoded colors, bare z-index, and wildcard transitions", () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const repoRoot = resolve(here, "../../..");
+    const css = readFileSync(resolve(repoRoot, "ui/src/styles/pending-queue.css"), "utf8");
+    assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(css), false, "pending-queue.css must not hardcode hex colors");
+    assert.equal(/transition\s*:\s*all\b/i.test(css), false, "pending-queue.css must not use transition: all");
+    assert.equal(/z-index\s*:\s*\d+/i.test(css), false, "pending-queue.css must not use bare z-index");
+  });
+
+  it("exposes bilingual v0.1.5 queue, boundary, isolation, and sandbox i18n keys cleanly", () => {
+    const prev = i18n.get();
+    const cases: Array<[string, Record<string, string | number> | undefined]> = [
+      ["written.sec.memoryEyebrow", undefined],
+      ["written.sec.sandbox.fileScopeLabel", undefined],
+      ["written.sec.sandbox.localPortLabel", undefined],
+      ["written.groups.field.fileScope", undefined],
+      ["written.groups.fileScope.workspace", undefined],
+      ["written.groups.fileScope.fullMachine", undefined],
+      ["written.relay.isolation.enableLabel", undefined],
+      ["written.relay.isolation.menuLabel", undefined],
+      ["written.queue.trayTitle", { count: 2 }],
+      ["written.queue.positionBadge", { n: 1 }],
+      ["written.queue.promoteBtn", undefined],
+      ["written.queue.cancelEditBtn", undefined],
+      ["written.boundary.requestTitle", { name: "Dev" }],
+      ["written.boundary.grantSeatPerm", { member: "QA", mode: "Edits" }],
+      ["written.boundary.approveBtn", undefined],
+      ["written.boundary.rejectBtn", undefined],
+    ];
+    try {
+      for (const locale of ["zh-CN", "en"] as const) {
+        i18n.set(locale);
+        for (const [key, vars] of cases) {
+          const text = t(key, "__MISSING__", vars);
+          assert.notEqual(text, "__MISSING__", `${locale} missing key ${key}`);
+          assert.equal(/\{[a-zA-Z0-9_]+\}/.test(text), false, `${locale} unresolved placeholder in ${key}: ${text}`);
+          if (locale === "en") {
+            assert.equal(CJK_RE.test(text), false, `English locale leaked CJK in ${key}: ${text}`);
+          }
+        }
+      }
+    } finally {
+      i18n.set(prev);
+    }
+  });
+});

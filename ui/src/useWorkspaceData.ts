@@ -28,6 +28,7 @@ import {
 import {
   groupLifecycle,
   memberDisplayName,
+  type BoundaryApprovalRecord,
   type BusySendMode,
   type ChatListResponse,
   type ChatMessage,
@@ -49,7 +50,12 @@ import {
   type TaskSetStatusResult,
 } from "./types.js";
 import { applySessionEventMetrics, type HarnessSessionEventPayload } from "./live-context.js";
-import { sameUnreportedTurns } from "./system-notice-pref.js";
+import {
+  sameActiveDeliveries,
+  sameBoundaryApprovals,
+  sameQueuedDeliveries,
+  sameUnreportedTurns,
+} from "./system-notice-pref.js";
 import { useWorkspaceDocs } from "./useWorkspaceDocs.js";
 import { createChatRefreshRunner } from "./chat-refresh.js";
 
@@ -158,7 +164,10 @@ export function useWorkspaceData({
         sameGroup &&
         latest.sending.join(",") === data.sending.join(",") &&
         latest.steering.join(",") === data.steering.join(",") &&
-        sameUnreportedTurns(latest.unreportedTurns, data.unreportedTurns)
+        sameUnreportedTurns(latest.unreportedTurns, data.unreportedTurns) &&
+        sameActiveDeliveries(latest.activeDeliveries, data.activeDeliveries) &&
+        sameQueuedDeliveries(latest.queuedDeliveries, data.queuedDeliveries) &&
+        sameBoundaryApprovals(latest.boundaryApprovals, data.boundaryApprovals)
       ) {
         retryRef.current.chat = false;
         return;
@@ -598,6 +607,76 @@ export function useWorkspaceData({
       }
     },
     [bridge, workspaceId, loadChat, onStatus],
+  );
+
+  const promoteQueuedChat = useCallback(
+    async (messageId: string, to?: string) => {
+      if (!bridge) return;
+      try {
+        await bridge.invoke("chat.promoteQueued", {
+          workspaceId,
+          messageId,
+          ...(to ? { to } : {}),
+        });
+        onStatus(t("written.queue.promoteDone", "已打断当前回合，正在优先发送该条消息。"));
+        await Promise.all([
+          loadChat().catch(() => undefined),
+          loadStatuses().catch(() => undefined),
+        ]);
+      } catch (err) {
+        onStatus(formatVortexError(err), true);
+        void loadChat().catch(() => undefined);
+      }
+    },
+    [bridge, workspaceId, loadChat, loadStatuses, onStatus],
+  );
+
+  const cancelQueuedChat = useCallback(
+    async (messageId: string, to?: string): Promise<ChatMessage | null> => {
+      if (!bridge) return null;
+      try {
+        const res = await bridge.invoke<{ message?: ChatMessage }>("chat.cancelQueued", {
+          workspaceId,
+          messageId,
+          ...(to ? { to } : {}),
+        });
+        await loadChat().catch(() => undefined);
+        return res?.message ?? null;
+      } catch (err) {
+        onStatus(formatVortexError(err), true);
+        void loadChat().catch(() => undefined);
+        return null;
+      }
+    },
+    [bridge, workspaceId, loadChat, onStatus],
+  );
+
+  const decideBoundaryApproval = useCallback(
+    async (approvalId: string, decision: "approve" | "reject") => {
+      if (!bridge) return;
+      try {
+        await bridge.invoke<{ item?: BoundaryApprovalRecord }>("groups.boundaryApprovals.decide", {
+          workspaceId,
+          approvalId,
+          decision,
+        });
+        onStatus(
+          decision === "approve"
+            ? t("written.boundary.approvedToast", "已批准跨界权限申请，已更新工作区策略并通知成员继续。")
+            : t("written.boundary.rejectedToast", "已拒绝该条跨界权限申请。"),
+        );
+        await Promise.all([
+          loadGroupDetail().catch(() => undefined),
+          loadChat(true).catch(() => undefined),
+          loadStatuses().catch(() => undefined),
+          onRefreshCatalog().catch(() => undefined),
+        ]);
+      } catch (err) {
+        onStatus(formatVortexError(err), true);
+        void loadChat(true).catch(() => undefined);
+      }
+    },
+    [bridge, workspaceId, loadGroupDetail, loadChat, loadStatuses, onRefreshCatalog, onStatus],
   );
 
   const startMember = useCallback(
@@ -1136,23 +1215,28 @@ export function useWorkspaceData({
     [bridge, loadGroupDetail, loadChat, loadStatuses, onRefreshCatalog, onStatus],
   );
 
+  const boundaryApprovals = useMemo<BoundaryApprovalRecord[]>(
+    () => chat?.boundaryApprovals ?? [],
+    [chat?.boundaryApprovals],
+  );
+
   const statusesLoaded = statusesWorkspaceId === workspaceId;
 
   return useMemo(
     () => ({
-      group, memberNames, chat, chatError, statuses, statusesLoaded,
+      group, memberNames, chat, chatError, boundaryApprovals, statuses, statusesLoaded,
       ...docs,
       progress, progressError, scrollSignal, refreshing, loadingOlderChat, togglingLifecycle,
       loadOlderChat, loadProgress, refreshMemberStatuses, refreshAll, toggleLifecycle,
-      checkSteerAlive, sendChat, steerChat, directSendMember, resendMessage, startMember, stopMember, interruptMember, recoverMember, restartMember, setMemberDisabled, removeMember,
+      checkSteerAlive, sendChat, steerChat, directSendMember, resendMessage, promoteQueuedChat, cancelQueuedChat, decideBoundaryApproval, startMember, stopMember, interruptMember, recoverMember, restartMember, setMemberDisabled, removeMember,
       openDesktop, openTerminal, enterTui, exitTui, refreshQuota, applyMemberFallback, restoreMemberFallback, saveProgress, clearProgress, assignTask, reassignTask, setTaskStatus, updateGroup,
     }),
     [
-      group, memberNames, chat, chatError, statuses, statusesLoaded,
+      group, memberNames, chat, chatError, boundaryApprovals, statuses, statusesLoaded,
       docs,
       progress, progressError, scrollSignal, refreshing, loadingOlderChat, togglingLifecycle,
       loadOlderChat, loadProgress, refreshMemberStatuses, refreshAll, toggleLifecycle,
-      checkSteerAlive, sendChat, steerChat, directSendMember, resendMessage, startMember, stopMember, interruptMember, recoverMember, restartMember, setMemberDisabled, removeMember,
+      checkSteerAlive, sendChat, steerChat, directSendMember, resendMessage, promoteQueuedChat, cancelQueuedChat, decideBoundaryApproval, startMember, stopMember, interruptMember, recoverMember, restartMember, setMemberDisabled, removeMember,
       openDesktop, openTerminal, enterTui, exitTui, refreshQuota, applyMemberFallback, restoreMemberFallback, saveProgress, clearProgress, assignTask, reassignTask, setTaskStatus, updateGroup,
     ],
   );

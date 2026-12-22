@@ -3,6 +3,7 @@ import {
   Button,
   MarkdownContent,
   SessionTranscriptView,
+  StatusBadge,
   TranscriptMessage,
   TranscriptQuoteList,
   TranscriptStream,
@@ -33,6 +34,7 @@ import {
 } from "./quote-helpers.js";
 import { ScrollToBottomButton } from "./ScrollToBottomButton.js";
 import { SecretaryComposer } from "./SecretaryComposer.js";
+import type { PendingQueueItem } from "./PendingQueueTray.js";
 import {
   formatMediaFilename,
   formatMediaMeta,
@@ -52,8 +54,10 @@ import {
   type MessageQuote,
   type PrivateCommandMode,
   type PrivateNativeCommandsSnapshot,
+  type SecretaryActiveTurn,
   type SecretaryMediaAttachment,
   type SecretaryMessage,
+  type SecretaryQueuedTurn,
   type StandardIdentityItem,
   type TaskOverviewGroup,
   type TuiHistorySupplement,
@@ -82,6 +86,10 @@ export interface SecretaryChatListProps {
   activeRunning?: boolean;
   canSteer?: boolean;
   canInterrupt?: boolean;
+  activeTurn?: SecretaryActiveTurn;
+  queuedTurns?: readonly SecretaryQueuedTurn[];
+  queueBusyKey?: string | null;
+  focusComposerSignal?: number;
   liveTurn: SessionLiveTurn | null;
   tuiHistory?: TuiHistorySupplement;
   nativeCommands?: PrivateNativeCommandsSnapshot;
@@ -110,6 +118,8 @@ export interface SecretaryChatListProps {
   onRemoveQuote?: (localId: string) => void;
   onClearQuotes?: () => void;
   onQuoteFocusHandled?: () => void;
+  onPromoteQueued?: (item: PendingQueueItem) => void;
+  onCancelEditQueued?: (item: PendingQueueItem) => void;
   onForwarded?: () => void;
   onOpenDesktop?: () => Promise<void>;
   alternativeActions?: PrivateSlashAlternativeHandlers;
@@ -454,6 +464,8 @@ interface SecretaryMessageRowProps {
   day?: string;
   secretaryName: string;
   secretaryAvatar?: string;
+  queueBadgeTone?: "working" | "waiting";
+  queueBadgeLabel?: string;
   quoteFlashed: boolean;
   actionsOpen: boolean;
   canReply: boolean;
@@ -475,6 +487,8 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
   day,
   secretaryName,
   secretaryAvatar,
+  queueBadgeTone,
+  queueBadgeLabel,
   quoteFlashed,
   actionsOpen,
   canReply,
@@ -611,6 +625,11 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
       author={author}
       meta={
         <>
+          {queueBadgeTone && queueBadgeLabel && (
+            <StatusBadge tone={queueBadgeTone} plain>
+              {queueBadgeLabel}
+            </StatusBadge>
+          )}
           {channelSourceBadge && (
             <span className="wsp-channel-source-tag" title={channelSourceBadge.title}>
               {channelSourceBadge.label}
@@ -784,6 +803,10 @@ export function SecretaryChatList({
   activeRunning = false,
   canSteer = false,
   canInterrupt = false,
+  activeTurn,
+  queuedTurns = [],
+  queueBusyKey = null,
+  focusComposerSignal = 0,
   liveTurn,
   tuiHistory,
   nativeCommands,
@@ -811,6 +834,8 @@ export function SecretaryChatList({
   onRemoveQuote,
   onClearQuotes,
   onQuoteFocusHandled,
+  onPromoteQueued,
+  onCancelEditQueued,
   onForwarded,
   onOpenDesktop,
   alternativeActions,
@@ -826,6 +851,21 @@ export function SecretaryChatList({
     [messages],
   );
   const renderItems = useMemo(() => groupChatItems(orderedMessages), [orderedMessages, locale]);
+  const queuedPosByMsgId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const q of queuedTurns) map.set(q.messageId, q.position);
+    return map;
+  }, [queuedTurns]);
+  const pendingQueueItems = useMemo<PendingQueueItem[]>(
+    () =>
+      queuedTurns.map((q) => ({
+        key: q.messageId,
+        position: q.position,
+        text: q.text,
+        canInterrupt: q.canInterrupt,
+      })),
+    [queuedTurns],
+  );
   const [quoteFlashedId, setQuoteFlashedId] = useState<string | null>(null);
   const [openActionsMsgId, setOpenActionsMsgId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ images: readonly ChatAttachmentItem[]; index: number } | null>(null);
@@ -1052,6 +1092,15 @@ export function SecretaryChatList({
                       primarySeatAvatar,
                     )
                   : undefined;
+                const isUserRow = item.msg.role === "user";
+                const isRowActive = isUserRow && Boolean(activeTurn?.messageId && activeTurn.messageId === item.msg.id);
+                const rowQueuePos = isUserRow && !isRowActive ? queuedPosByMsgId.get(item.msg.id) : undefined;
+                const queueBadgeTone = isRowActive ? "working" : rowQueuePos ? "waiting" : undefined;
+                const queueBadgeLabel = isRowActive
+                  ? t("written.queue.replyingBadge", "正在回复")
+                  : rowQueuePos
+                    ? t("written.queue.positionBadge", "排队中 #{n}", { n: rowQueuePos })
+                    : undefined;
                 return (
                   <SecretaryMessageRow
                     key={item.key}
@@ -1060,6 +1109,8 @@ export function SecretaryChatList({
                     day={item.day}
                     secretaryName={rowSecretaryName}
                     secretaryAvatar={rowAvatar}
+                    queueBadgeTone={queueBadgeTone}
+                    queueBadgeLabel={queueBadgeLabel}
                     quoteFlashed={quoteFlashedId === item.msg.id}
                     actionsOpen={openActionsMsgId === item.msg.id}
                     canReply={canSend}
@@ -1151,6 +1202,9 @@ export function SecretaryChatList({
         nativeCommands={nativeCommands}
         quotes={quotes}
         focusQuoteId={focusQuoteId}
+        pendingQueue={pendingQueueItems}
+        queueBusyKey={queueBusyKey}
+        focusComposerSignal={focusComposerSignal}
         managedOverview={managedOverview}
         inactiveGroupReasons={inactiveGroupReasons}
         onRefreshOverview={onRefreshOverview}
@@ -1160,6 +1214,8 @@ export function SecretaryChatList({
         onRemoveQuote={onRemoveQuote}
         onClearQuotes={onClearQuotes}
         onQuoteFocusHandled={onQuoteFocusHandled}
+        onPromoteQueued={onPromoteQueued}
+        onCancelEditQueued={onCancelEditQueued}
         onOpenDesktop={onOpenDesktop}
         alternativeActions={alternativeActions}
         onSend={onSend}

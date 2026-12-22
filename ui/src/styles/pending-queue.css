@@ -1,0 +1,226 @@
+/* ---- Pending Queue Tray & Group Boundary Approval Banner (v0.1.5) --------
+ * Token-only, zero hardcoded colors, zero bare z-index, explicit transition properties only.
+ * Responsive down to 390px narrow mobile viewports.
+ * -------------------------------------------------------------------------- */
+
+.written-pending-queue {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper-raised);
+  min-width: 0;
+}
+
+.written-pending-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.written-pending-queue-title {
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  color: var(--sp-ink-2);
+}
+
+.written-pending-queue-list {
+  display: grid;
+  gap: 6px;
+  max-height: 132px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.written-pending-queue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-s);
+  background: var(--sp-paper);
+  min-width: 0;
+}
+
+.written-pending-queue-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.written-pending-queue-main > .sp-status-badge {
+  flex: 0 0 auto;
+}
+
+.written-pending-queue-target {
+  flex: 0 0 auto;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: var(--sp-radius-pill, 999px);
+  background: var(--sp-pane-tint);
+  border: 1px solid var(--sp-line);
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-2);
+}
+
+.written-pending-queue-text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--sp-text-data-small);
+  color: var(--sp-ink);
+}
+
+.written-pending-queue-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+/* ---- Group Boundary Approval Banner ------------------------------------- */
+
+.written-boundary-banner-stack {
+  display: grid;
+  gap: 8px;
+  padding: 8px 14px 0;
+  min-width: 0;
+}
+
+.written-boundary-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--sp-tone-waiting-border, var(--sp-line-gold));
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-tone-waiting-soft, var(--sp-paper-raised));
+  min-width: 0;
+}
+
+.written-boundary-main {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.written-boundary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.written-boundary-requester {
+  font-size: var(--sp-text-data-small);
+  color: var(--sp-ink);
+}
+
+.written-boundary-grants {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.written-boundary-grant-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 7px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-pill, 999px);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  font-size: var(--sp-text-data-tiny);
+  font-family: var(--sp-font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.written-boundary-reason {
+  margin: 0;
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-2);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.written-boundary-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+/* ---- Relay Header Workspace Isolation Pill ------------------------------ */
+
+.relay-isolation-meta-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-pill, 999px);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink-2);
+  font-family: var(--sp-font-body);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.relay-isolation-meta-btn.is-active {
+  border-color: var(--sp-accent);
+  background: var(--sp-selected);
+  color: var(--sp-ink);
+}
+
+.relay-isolation-meta-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (max-width: 640px) {
+  .relay-isolation-meta-btn {
+    display: none;
+  }
+
+  .written-pending-queue-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .written-pending-queue-main {
+    flex: 1 1 100%;
+  }
+
+  .written-pending-queue-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .written-boundary-banner-stack {
+    padding: 8px 10px 0;
+  }
+}

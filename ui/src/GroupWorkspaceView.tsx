@@ -35,6 +35,7 @@ import {
   type WorkspaceServicesSummary,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
+import { buildInlineMentionTargets, formatMentionsToDisplayNames } from "./chat-mentions.js";
 import { ChatTimeline } from "./ChatTimeline.js";
 import { buildStringEntriesSignature } from "./chat-timeline-memo.js";
 import { Composer, type ComposerRestorePayload } from "./Composer.js";
@@ -730,16 +731,6 @@ export function GroupWorkspaceView({
     () => (data.group ? data.group.members.filter((m) => m.disabled !== true).length : summary.members),
     [data.group, summary.members],
   );
-  const pendingQueueItems = useMemo<PendingQueueItem[]>(() => {
-    const queued = data.chat?.queuedDeliveries ?? [];
-    return queued.map((row) => ({
-      key: `${row.messageId}\0${row.to}`,
-      position: row.position,
-      text: row.text,
-      ...(enabledMemberCount > 1 ? { targetLabel: data.memberNames.get(row.to) ?? row.to } : {}),
-      canInterrupt: row.canInterrupt,
-    }));
-  }, [data.chat?.queuedDeliveries, data.memberNames, enabledMemberCount]);
 
   const handlePromoteQueued = useCallback(
     async (item: PendingQueueItem) => {
@@ -877,6 +868,27 @@ export function GroupWorkspaceView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [secretaryNamesSig],
   );
+  const queueMentionTargets = useMemo(
+    () =>
+      buildInlineMentionTargets({
+        memberNames: data.memberNames,
+        secretaryNames,
+        primarySecretaryId: assignedSecId,
+        coSecretaryIds,
+        secretaryFallback: t("written.chat.secretaryFallback", "秘书"),
+      }),
+    [data.memberNames, secretaryNames, assignedSecId, coSecretaryIds],
+  );
+  const pendingQueueItems = useMemo<PendingQueueItem[]>(() => {
+    const queued = data.chat?.queuedDeliveries ?? [];
+    return queued.map((row) => ({
+      key: `${row.messageId}\0${row.to}`,
+      position: row.position,
+      text: formatMentionsToDisplayNames(row.text, queueMentionTargets),
+      ...(enabledMemberCount > 1 ? { targetLabel: data.memberNames.get(row.to) ?? row.to } : {}),
+      canInterrupt: row.canInterrupt,
+    }));
+  }, [data.chat?.queuedDeliveries, data.memberNames, enabledMemberCount, queueMentionTargets]);
   const handleCapturePreviewToChat = useCallback(
     (file: File): number => attachComposerFilesRef.current?.([file]) ?? 0,
     [],

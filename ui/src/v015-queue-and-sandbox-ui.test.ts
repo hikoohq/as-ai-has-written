@@ -10,6 +10,7 @@ import {
   mergeRestoredDraftText,
   summarizeQueuedText,
 } from "./PendingQueueTray.js";
+import { buildInlineMentionTargets, formatMentionsToDisplayNames } from "./chat-mentions.js";
 import { findMessageElement } from "./quote-helpers.js";
 import {
   clearDraftAttachmentsForScope,
@@ -254,6 +255,26 @@ describe("v0.1.5 three-end queue UI, boundary banner, and sandbox helpers", () =
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(css), false, "pending-queue.css must not hardcode hex colors");
     assert.equal(/transition\s*:\s*all\b/i.test(css), false, "pending-queue.css must not use transition: all");
     assert.equal(/z-index\s*:\s*\d+/i.test(css), false, "pending-queue.css must not use bare z-index");
+  });
+
+  it("translates raw @memberId mentions in group PendingQueueTray previews into display names", () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const repoRoot = resolve(here, "../../..");
+    const src = readFileSync(resolve(repoRoot, "ui/src/GroupWorkspaceView.tsx"), "utf8");
+    assert.match(src, /formatMentionsToDisplayNames\(row\.text,\s*queueMentionTargets\)/);
+    const targets = buildInlineMentionTargets({
+      memberNames: new Map([
+        ["frontend", "前端工程"],
+        ["backend", "后端工程"],
+      ]),
+      secretaryNames: new Map([["sec-chief", "星图秘书长"]]),
+      primarySecretaryId: "sec-chief",
+      coSecretaryIds: [],
+      secretaryFallback: "秘书",
+    });
+    const rendered = formatMentionsToDisplayNames("@frontend @backend 请核对 390px 窄屏样式", targets);
+    assert.equal(rendered, "@前端工程 @后端工程 请核对 390px 窄屏样式");
+    assert.doesNotMatch(rendered, /@(frontend|backend)\b/);
   });
 
   it("exposes bilingual v0.1.5 queue, boundary, isolation, and sandbox i18n keys cleanly", () => {

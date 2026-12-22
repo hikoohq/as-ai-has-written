@@ -245,7 +245,7 @@ export class IdleWatcher {
   private readonly inFlight = new Set<string>();
   private readonly laneScans = new Map<string, LaneScan>();
   private readonly userAlerts = new Map<string, string>();
-  private readonly lastErrors = new Map<string | undefined, { message: string }>();
+  private readonly lastErrors = new Map<string | undefined, { message: string; seenDuringCheck: boolean }>();
   private readonly timer: NodeJS.Timeout;
   private closed = false;
 
@@ -285,9 +285,13 @@ export class IdleWatcher {
     if (this.closed) return;
     const message = String(error);
     const previous = this.lastErrors.get(workspaceId);
-    this.lastErrors.set(workspaceId, { message });
+    if (previous?.message === message) {
+      previous.seenDuringCheck = true;
+      return;
+    }
+    this.lastErrors.set(workspaceId, { message, seenDuringCheck: true });
     if (workspaceId && isVortexError(error) && error.details?.code === 'WORKSPACE_NOT_FOUND') this.clearScan(workspaceId);
-    if (previous?.message !== message) this.logger.error('Idle watch could not check the project group.', { workspaceId, message });
+    this.logger.error('Idle watch could not check the project group.', { workspaceId, message });
   }
 
   completedAndStopped({ workspaceId, group }: Project, progress: ProgressDocument | null, states: MemberStates) {
@@ -321,15 +325,22 @@ export class IdleWatcher {
 
   private sweep() {
     void readCatalog(this.store.home, ['workspace']).then(({ resources }) => {
+      if (this.closed) return;
       this.lastErrors.delete(undefined);
+      const workspaceIds = new Set(resources.map(({ id }) => id));
+      for (const cache of [this.laneScans, this.userAlerts, this.lastErrors]) {
+        for (const workspaceId of cache.keys()) {
+          if (workspaceId !== undefined && !workspaceIds.has(workspaceId)) this.forget(workspaceId);
+        }
+      }
       let sample: Promise<SessionSample | undefined> | undefined;
       const sessions = () => {
         if (sample) return sample;
         const { members } = this.delivery, versions = members.captureVersions();
         return sample = members.listSessions().then(sessions => ({ sessions, versions }), () => undefined);
       };
-      for (const { id: workspaceId } of resources) {
-        if (this.closed || this.inFlight.has(workspaceId)) continue;
+      for (const workspaceId of workspaceIds) {
+        if (this.inFlight.has(workspaceId)) continue;
         this.inFlight.add(workspaceId);
         void this.checkWorkspace(workspaceId, sessions);
       }
@@ -338,10 +349,11 @@ export class IdleWatcher {
 
   private async checkWorkspace(workspaceId: string, sessions: () => Promise<SessionSample | undefined>) {
     const previous = this.lastErrors.get(workspaceId);
+    if (previous) previous.seenDuringCheck = false;
     try {
       await this.check(workspaceId, sessions);
       // Some steps log errors and continue. Only clear the fingerprint after an error-free check.
-      if (this.lastErrors.get(workspaceId) === previous) this.lastErrors.delete(workspaceId);
+      if (!this.lastErrors.get(workspaceId)?.seenDuringCheck) this.lastErrors.delete(workspaceId);
     } catch (error) {
       this.log(error, workspaceId);
     } finally {

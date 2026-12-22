@@ -1,3 +1,4 @@
+import { formatIdentityDisplayName } from "./identity-jump.js";
 import type { MarketIdentityHint } from "./market-identity-replace.js";
 import {
   memberDisplayName,
@@ -89,13 +90,13 @@ export function memberDraftDisplayName(
   fallback = "成员",
 ): string {
   const custom = draft.overrideName?.trim();
-  const matched = identityByValue?.get(draft.identityRef)?.name.trim();
+  const matched = formatIdentityDisplayName(identityByValue?.get(draft.identityRef)?.name).trim();
   const decoded = decodeIdentityRef(draft.identityRef);
   if (custom) {
     return (
       memberDisplayName(
         { id: draft.id.trim() || undefined, name: draft.name, overrideName: custom, ...decoded },
-        matched ?? "",
+        matched,
       ) || fallback
     );
   }

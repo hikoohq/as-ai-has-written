@@ -9,7 +9,7 @@ import {
 } from "./group-editor-model.js";
 import { computeCollabFieldErrors, parseGroupCollabSlice, parseGroupMembersSlice } from "./group-editor-validators.js";
 import { makeMemberDraft } from "./group-member-validation.js";
-import { DEFAULT_GROUP_RULES_BY_LOCALE } from "./i18n.js";
+import { DEFAULT_GROUP_RULES_EN } from "./i18n.js";
 import type { Group } from "./types.js";
 
 test("new groups skip missing and archived workspaces", () => {
@@ -22,11 +22,11 @@ test("new groups skip missing and archived workspaces", () => {
 
 test("group rule defaults follow the locale and preserve saved rules", () => {
   const defaults = resolveLocalizedDefaultRules("en-US", "服务器默认规则");
-  assert.deepEqual([defaults, defaults.split("\n").length], [DEFAULT_GROUP_RULES_BY_LOCALE.en, 4]);
-  assert.deepEqual([resolveLocalizedDefaultRules("zh-CN", "  服务器默认规则  "), resolveLocalizedDefaultRules("zh-CN", " ")],
-    ["服务器默认规则", DEFAULT_GROUP_RULES_BY_LOCALE["zh-CN"]]);
+  assert.deepEqual([defaults, defaults.split("\n").length], [DEFAULT_GROUP_RULES_EN, 4]);
+  assert.deepEqual([resolveLocalizedDefaultRules("zh-CN", "  服务器默认规则  "), resolveLocalizedDefaultRules("zh-CN", " "),
+    resolveLocalizedDefaultRules("zh-CN")], ["服务器默认规则", "", ""]);
   const saved: Group = { specVersion: "1", name: "Existing Group", leadMemberId: "lead", members: [], rules: "Review changes" };
-  assert.equal(groupToCollabSlice(saved, defaults).rules, saved.rules);
+  assert.deepEqual([groupToCollabSlice(null, defaults).rules, groupToCollabSlice(saved).rules], [defaults, saved.rules]);
 });
 
 test("group save preserves member data and removes cleared governance fields from an existing group", () => {

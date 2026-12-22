@@ -2,7 +2,7 @@ import { deepEqualSlice } from "@hikoo-core/ai-weaver-ui/react";
 import type { MemberDraft } from "./group-member-validation.js";
 import type { PortableGroupSeed } from "./GroupSourceBar.js";
 import { makeLaneDraft, type IdleWatchLaneDraft } from "./IdleWatchSection.js";
-import { DEFAULT_GROUP_RULES_BY_LOCALE } from "./i18n.js";
+import { DEFAULT_GROUP_RULES_EN } from "./i18n.js";
 import { resolveFallbackDraftValues } from "./member-fallback.js";
 import type { OrgChartGetResult } from "./org-chart-types.js";
 import { readRecentWorkspaceIds } from "./v21-widgets.js";
@@ -84,8 +84,8 @@ export function pickDefaultAvailableWorkspace(list: readonly WorkspaceItem[]): s
 }
 
 export function resolveLocalizedDefaultRules(locale: string, serverDefaultRules?: string): string {
-  if (locale.split("-")[0] === "en") return DEFAULT_GROUP_RULES_BY_LOCALE.en;
-  return serverDefaultRules?.trim() || DEFAULT_GROUP_RULES_BY_LOCALE["zh-CN"];
+  if (locale.split("-")[0] === "en") return DEFAULT_GROUP_RULES_EN;
+  return serverDefaultRules?.trim() || "";
 }
 
 /**
@@ -200,7 +200,7 @@ export function seedToBasicSlice(seed: PortableGroupSeed, defaultSecretaryId = "
   };
 }
 
-export function groupToCollabSlice(g: Group | null, defaultRules: string): GroupCollabSlice {
+export function groupToCollabSlice(g: Group | null, defaultRules = ""): GroupCollabSlice {
   const fb = resolveFallbackDraftValues(g?.fallback);
   if (!g) {
     return {

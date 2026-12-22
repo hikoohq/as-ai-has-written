@@ -235,7 +235,7 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
       return {
         basic: groupToBasicSlice(editingGroup),
         members: editingGroup.members.map((m) => makeMemberDraft(m, defaultIdentityRef, identities, { persistedId: m.id })),
-        collab: groupToCollabSlice(editingGroup, effectiveDefaultRules),
+        collab: groupToCollabSlice(editingGroup),
       };
     }
     if (initialSeed) {
@@ -576,7 +576,7 @@ export function GroupEditorForm(props: GroupEditorFormProps) {
     const savedDraft: GroupPageDraft = {
       basic: { ...submitted.basic, groupName: built.group.name, avatar: built.resolvedAvatar ?? "", leadMemberId: built.resolvedLead, secretaryId: built.resolvedSecretaryId ?? "", coSecretaryIds: built.resolvedCoSecretaryIds },
       members: savedMembers,
-      collab: groupToCollabSlice(built.group, effectiveDefaultRules),
+      collab: groupToCollabSlice(built.group),
     };
 
     setSaving(true);

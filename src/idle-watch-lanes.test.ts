@@ -3,7 +3,7 @@ import { readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT } from '@hikoo-core/ai-law-contracts';
-import { type Document } from '@hikoo-core/ai-scroll-spec';
+import { removeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { Chat } from './chat.js';
 import type { IdleWatcher } from './idle-watch.js';
 import { IDLE_REMINDER_CANCELLED, idleWatchNotice, isValidRoot, pair } from './rules.js';
@@ -36,6 +36,24 @@ test('a missing workspace clears scan state and logs again only after recovery',
   await rename(root, missing);
   await scan();
   assert.equal(error.mock.callCount(), 2);
+});
+
+test('a sweep forgets the scan and alert for an unregistered workspace', async t => {
+  const f = await groupFixture(t, { ...group, idleWatch: { mode: 'lanes', lanes: [lane('lead')] } });
+  const { workspaceId } = f;
+  f.states.set('lead', 'idle');
+  const cleared: string[] = [];
+  const watch = f.watch({ onUserAlert: id => cleared.push(id) });
+  await scanLanes(watch, f);
+  await scanLanes(watch, f);
+  await until(() => watch['laneScans'].has(workspaceId) && !watch['inFlight'].has(workspaceId));
+  watch['userAlerts'].set(workspaceId, 'pending-alert');
+  watch['lastErrors'].set(workspaceId, { message: 'Earlier scan error', seenDuringCheck: true });
+  await removeResource(f.store.home, 'workspace', workspaceId);
+  watch['sweep']();
+  await until(() => cleared.length > 0);
+  assert.deepEqual([watch['laneScans'].has(workspaceId), watch['userAlerts'].has(workspaceId), watch['lastErrors'].has(workspaceId), cleared],
+    [false, false, false, [workspaceId]]);
 });
 
 test('lanes isolate activity, skip stopped members, batch L1 and cover the whole-team L2', async t => {

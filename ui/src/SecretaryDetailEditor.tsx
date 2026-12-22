@@ -1670,7 +1670,7 @@ export function SecretaryDetailEditor({
                                 onClick={() => patchDraft({ name: "" })}
                               >
                                 {t("written.sec.field.nameReset", "恢复默认（{name}）", {
-                                  name: matchedIdentity.name,
+                                  name: formatIdentityDisplayName(matchedIdentity.name),
                                 })}
                               </button>
                             )}

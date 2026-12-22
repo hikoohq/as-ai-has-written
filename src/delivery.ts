@@ -150,6 +150,7 @@ export class DeliveryQueue {
 
   get liveTurns() { return this.options.liveTurns; }
   isInterrupting(key: string) { return this.interruptWrites.has(key) || this.interrupts.has(key); }
+  isSettlingRuntimeTurn(key: string) { return this.runtimeSettling.has(key); }
 
   private async memberBuckets(workspaceId: string, memberId: string, session: Awaited<ReturnType<Members['find']>> | null): Promise<readonly string[] | undefined> {
     const quota = this.quota;

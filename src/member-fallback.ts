@@ -1,4 +1,4 @@
-import { failedPrecondition, isVortexError, notFound, type CoreIdentityRef } from '@hikoo-core/ai-law-contracts';
+import { busy, failedPrecondition, isVortexError, notFound, type CoreIdentityRef } from '@hikoo-core/ai-law-contracts';
 import { readCatalog } from '@hikoo-core/ai-scroll-spec';
 import type { KeyedSerialQueue } from '@hikoo-core/ai-tide-core';
 import type { DeliveryQueue } from './delivery.js';
@@ -240,6 +240,9 @@ export class MemberFallback {
       stageBindings: async (project, group) => {
         if (change!.kind === 'notice') return () => undefined;
         await (validateWake ?? validateColdStart)?.(project);
+        // The failed turn owns the old session until it can requeue its delivery batch.
+        if (action === 'auto' && !runtime && this.delivery.isSettlingRuntimeTurn(key))
+          throw busy('成员正在处理消息或切换会话，请稍后重试。', { code: 'MEMBER_TURN_BUSY', memberId });
         const { rollback } = await members.stageBindingChanges(project, group, catalog, { memberId, sessionId, requireIdle: change!.autoRestore });
         try {
           if (change!.kind === 'switch') await runtime?.requeue?.();

@@ -321,10 +321,7 @@ export function SecretaryCreatePane({
     () => (identityKey ? identities.find((item) => item.id === identityKey) ?? null : null),
     [identities, identityKey],
   );
-  const matchedIdentityDisplayName = useMemo(() => {
-    void locale;
-    return formatIdentityDisplayName(matchedIdentity?.name);
-  }, [matchedIdentity?.name, locale]);
+  const matchedIdentityDisplayName = formatIdentityDisplayName(matchedIdentity?.name);
   const matchedTargetId = matchedIdentity?.targetId;
   const matchedAdapterCap = matchedTargetId ? adapterCapabilities?.[matchedTargetId] : undefined;
   const permCapability = matchedAdapterCap ? { permissionModes: matchedAdapterCap.permissionModes } : undefined;
@@ -699,7 +696,7 @@ export function SecretaryCreatePane({
         subtitle={
           matchedIdentity
             ? t("written.sec.createSubtitleBound", "绑定身份：{name}", {
-                name: matchedIdentityDisplayName || matchedIdentity.name,
+                name: matchedIdentityDisplayName,
               })
             : t("written.sec.createSubtitleEmpty", "填写基础信息并创建")
         }

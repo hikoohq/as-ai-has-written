@@ -1,19 +1,11 @@
 import { i18n, tr, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 
-export const DEFAULT_GROUP_RULES_BY_LOCALE = {
-  "zh-CN": [
-    "群聊简短说清事项，详细方案和交付记录放在 docs/。",
-    "基于事实直说，遇到分歧说明依据。",
-    "需要接手时回复收到，只 @ 此刻需要行动的人。",
-    "阶段变化后及时更新顶栏进展。",
-  ].join("\n"),
-  en: [
-    "Keep group messages concise; put detailed plans and delivery records in docs/.",
-    "Speak directly from facts and state your reasoning when disagreeing.",
-    "Acknowledge when taking over, and only @ people who need to act right now.",
-    "Update the top-bar progress promptly when a phase changes.",
-  ].join("\n"),
-} as const;
+export const DEFAULT_GROUP_RULES_EN = [
+  "Keep group messages concise; put detailed plans and delivery records in docs/.",
+  "Speak directly from facts and state your reasoning when disagreeing.",
+  "Acknowledge when taking over, and only @ people who need to act right now.",
+  "Update the top-bar progress promptly when a phase changes.",
+].join("\n");
 
 const WRITTEN_MESSAGES: MessageBundle = {
   // Common save-boundary pills & actions
@@ -255,7 +247,6 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.groups.field.sharedTools": { "zh-CN": "全组共享工具（选填）", en: "Shared Group Tools (Optional)" },
   "written.groups.field.sharedToolsHint": { "zh-CN": "注入本组所有成员会话；若组内混用不支持普通 MCP/Skill 的底座，可改配到支持底座的成员岗位层。", en: "Injected into all member sessions; assign to individual seats if mixed harnesses lack MCP/Skill support." },
   "written.groups.field.rules": { "zh-CN": "本组规矩（原样注入成员系统提示词末尾）", en: "Group Rules (appended verbatim to member prompts)" },
-  "written.groups.defaultRules": DEFAULT_GROUP_RULES_BY_LOCALE,
   "written.groups.field.rulesPh": { "zh-CN": "填写协作流程、仓库边界、交付与验收约定…", en: "Specify workflow, repo boundaries, and delivery gates…" },
   "written.groups.field.patrolToggle": { "zh-CN": "开启持续巡检（有新消息/成员状态变化时防抖通知，无消息按间隔静默巡检）", en: "Enable continuous patrol (debounced on activity, periodic checks when idle)" },
   "written.groups.field.patrolInterval": { "zh-CN": "巡检间隔（分钟）", en: "Patrol Interval (min)" },

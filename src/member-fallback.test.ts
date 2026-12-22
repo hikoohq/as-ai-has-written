@@ -126,6 +126,48 @@ test('an accepted model error requeues the original group message and blocks res
   assert.equal((await f.status()).fallback?.originAutoRestoreReady, true);
 });
 
+test('a runtime quota failure requeues once in either scan and RPC order', async t => {
+  for (const scanFirst of [false, true]) {
+    await t.test(scanFirst ? 'quota scan enters the queue first' : 'send RPC returns first', async t => {
+      const f = await fixture(t, 'auto'), { workspaceId, memberId } = f.input();
+      const { id: original } = await f.rpc<{ id: string }>('members.start', f.input());
+      const rpcMayReturn = deferred();
+      const publishQuota = () => f.quota('original', 'exhausted', new Date(Date.now() + 135 * 3_600_000).toISOString());
+      if (scanFirst) {
+        const reconcile = MemberFallback.prototype.reconcile;
+        t.mock.method(MemberFallback.prototype, 'reconcile', function (this: MemberFallback, ...args: Parameters<typeof reconcile>) {
+          const result = reconcile.apply(this, args);
+          if (args[0] === workspaceId && args[1] === undefined) rpcMayReturn.resolve();
+          return result;
+        });
+      } else {
+        const runtimeTurn = MemberFallback.prototype.runtimeTurn;
+        t.mock.method(MemberFallback.prototype, 'runtimeTurn', function (this: MemberFallback, ...args: Parameters<typeof runtimeTurn>) {
+          const result = runtimeTurn.apply(this, args);
+          if (args[2].sessionId === original && args[2].failed) publishQuota();
+          return result;
+        });
+      }
+      const call = f.host.callCapability;
+      t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+        const [, method, params] = args;
+        if (method !== 'harness.send' || params?.sessionId !== original) return call(...args);
+        const error = 'Quota exhausted (rate_limit): ⚠ Third-party quota reached.';
+        if (scanFirst) publishQuota();
+        f.emit(original, { type: 'turn-failed', messageId: params.messageId, error });
+        if (scanFirst) await rpcMayReturn.promise;
+        return { accepted: true, complete: false, error };
+      });
+      const messageId = await f.send(), key = pair(messageId, memberId);
+      await until(async () => ['delivered', 'failed'].includes(deliveries(await f.events()).get(key)?.status ?? ''));
+      const receipts = (await readEvents(workspacePaths(f.root).events))
+        .filter(row => row.type === 'delivery' && row.messageId === messageId && row.to === memberId);
+      assert.deepEqual([f.opened.map(row => row.identity), f.sent, receipts.filter(row => row.reason === RUNTIME_FALLBACK_REQUEUE).length,
+        receipts.at(-1)?.status], [['original', 'backup'], [f.opened[1]?.id], 1, 'delivered']);
+    });
+  }
+});
+
 test('a startup failure on the first backup keeps the 400 batch queued for the next backup', async t => {
   const f = await fixture(t, 'auto');
   const { id: original } = await f.rpc<{ id: string }>('members.start', f.input());

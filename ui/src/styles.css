@@ -7394,6 +7394,9 @@ b .written-mention-inline {
   .written-role-head {
     flex-direction: column;
   }
+  .written-role-head-hit {
+    flex-basis: auto;
+  }
   .written-role-head-ops {
     align-self: flex-end;
   }

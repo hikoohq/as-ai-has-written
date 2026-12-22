@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, PopoverPortal } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, PopoverPortal, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
 import { Icon, type IdleAlertItem } from "./types.js";
 import { useFloatingPanel } from "./useFloatingPanel.js";
 
@@ -13,12 +14,33 @@ export interface IdleAlertsBarProps {
 function alertHeadline(alert: IdleAlertItem): string {
   const summary = alert.summary?.trim() ?? "";
   if (alert.source === "secretary-escalated") {
-    return `项目组「${alert.groupName}」已由秘书转交您处理${summary ? `：${summary}` : "。"}`;
+    return summary
+      ? t("written.idleAlert.escalatedWithSummary", "项目组「{group}」已由秘书转交您处理：{summary}", {
+          group: alert.groupName,
+          summary,
+        })
+      : t("written.idleAlert.escalated", "项目组「{group}」已由秘书转交您处理。", {
+          group: alert.groupName,
+        });
   }
   if (alert.source === "secretary-failed") {
-    return `项目组「${alert.groupName}」全员已空闲 ${alert.escalateMinutes} 分钟，秘书未能完成处理${summary ? `（${summary}）` : ""}，请您介入。`;
+    return summary
+      ? t(
+          "written.idleAlert.secFailedWithSummary",
+          "项目组「{group}」全员已空闲 {minutes} 分钟，秘书未能完成处理（{summary}），请您介入。",
+          { group: alert.groupName, minutes: alert.escalateMinutes, summary },
+        )
+      : t(
+          "written.idleAlert.secFailed",
+          "项目组「{group}」全员已空闲 {minutes} 分钟，秘书未能完成处理，请您介入。",
+          { group: alert.groupName, minutes: alert.escalateMinutes },
+        );
   }
-  return `项目组「${alert.groupName}」全员已空闲 ${alert.escalateMinutes} 分钟，请确认是否继续推进、暂停或标记完成。`;
+  return t(
+    "written.idleAlert.idle",
+    "项目组「{group}」全员已空闲 {minutes} 分钟，请确认是否继续推进、暂停或标记完成。",
+    { group: alert.groupName, minutes: alert.escalateMinutes },
+  );
 }
 
 export function IdleAlertsBar({
@@ -27,6 +49,7 @@ export function IdleAlertsBar({
   onOpenWorkspace,
   onDismiss,
 }: IdleAlertsBarProps) {
+  useUiLocale();
   const [dismissing, setDismissing] = useState<Record<string, boolean>>({});
   const [open, setOpen] = useState(false);
   const triggerBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -50,7 +73,14 @@ export function IdleAlertsBar({
   });
 
   if (alerts.length === 0) {
-    return <div className="written-global-alerts" id="idle-alerts" role="region" aria-label="项目组空闲提醒" />;
+    return (
+      <div
+        className="written-global-alerts"
+        id="idle-alerts"
+        role="region"
+        aria-label={t("written.idleAlert.regionAria", "项目组空闲提醒")}
+      />
+    );
   }
 
   const handleDismiss = (alert: IdleAlertItem) => {
@@ -69,12 +99,20 @@ export function IdleAlertsBar({
   const firstKey = `${first.workspaceId}:${first.escalatedId}`;
   const firstBlocked = first.blockedSummary?.trim() ?? "";
   const firstShowSecretary = first.source === "secretary-escalated" || first.source === "secretary-failed";
-  const firstSecretaryLabel = first.source === "secretary-failed" ? "配置秘书" : "前往秘书";
+  const firstSecretaryLabel =
+    first.source === "secretary-failed"
+      ? t("written.idleAlert.configSecretary", "配置秘书")
+      : t("written.idleAlert.openSecretary", "前往秘书");
   const isMulti = alerts.length > 1;
   const needsDetailPopover = isMulti || Boolean(firstBlocked);
 
   return (
-    <div className="written-global-alerts" id="idle-alerts" role="region" aria-label="项目组空闲提醒">
+    <div
+      className="written-global-alerts"
+      id="idle-alerts"
+      role="region"
+      aria-label={t("written.idleAlert.regionAria", "项目组空闲提醒")}
+    >
       <div
         ref={anchorRef}
         className="written-idle-bar"
@@ -86,7 +124,11 @@ export function IdleAlertsBar({
           <span className="written-idle-bar-headline" title={alertHeadline(first)}>
             {alertHeadline(first)}
           </span>
-          {isMulti && <span className="written-idle-count-pill">共 {alerts.length} 条</span>}
+          {isMulti && (
+            <span className="written-idle-count-pill">
+              {t("written.idleAlert.countPill", "共 {count} 条", { count: alerts.length })}
+            </span>
+          )}
         </div>
         <div className="written-idle-alert-actions">
           {needsDetailPopover && (
@@ -101,7 +143,13 @@ export function IdleAlertsBar({
                 setOpen((v) => !v);
               }}
             >
-              {isMulti ? (open ? "收起列表" : "查看全部") : open ? "收起详情" : "受阻详情"}
+              {isMulti
+                ? open
+                  ? t("written.idleAlert.collapseList", "收起列表")
+                  : t("written.idleAlert.viewAll", "查看全部")
+                : open
+                  ? t("written.idleAlert.collapseDetail", "收起详情")
+                  : t("written.idleAlert.blockedDetail", "受阻详情")}
             </button>
           )}
           {!isMulti && firstShowSecretary && (
@@ -111,7 +159,7 @@ export function IdleAlertsBar({
           )}
           {!isMulti && (
             <Button size="small" variant="primary" onClick={() => onOpenWorkspace(first.workspaceId)}>
-              前往该组
+              {t("written.idleAlert.openGroup", "前往该组")}
             </Button>
           )}
           {!isMulti && (
@@ -121,7 +169,7 @@ export function IdleAlertsBar({
               busy={Boolean(dismissing[firstKey])}
               onClick={() => handleDismiss(first)}
             >
-              知道了
+              {t("written.idleAlert.dismiss", "知道了")}
             </Button>
           )}
         </div>
@@ -134,12 +182,24 @@ export function IdleAlertsBar({
             className="written-floating-panel written-idle-popover"
             role="dialog"
             aria-modal="false"
-            aria-label={isMulti ? `项目组空闲与受阻提醒（共 ${alerts.length} 条）` : "异常与受阻队列详情"}
+            aria-label={
+              isMulti
+                ? t("written.idleAlert.popoverMultiAria", "项目组空闲与受阻提醒（共 {count} 条）", {
+                    count: alerts.length,
+                  })
+                : t("written.idleAlert.popoverDetailTitle", "异常与受阻队列详情")
+            }
           >
             <div className="written-idle-popover-head">
-              <span>{isMulti ? `项目组空闲与受阻提醒（${alerts.length}）` : "异常与受阻队列详情"}</span>
+              <span>
+                {isMulti
+                  ? t("written.idleAlert.popoverMultiTitle", "项目组空闲与受阻提醒（{count}）", {
+                      count: alerts.length,
+                    })
+                  : t("written.idleAlert.popoverDetailTitle", "异常与受阻队列详情")}
+              </span>
               <Button size="small" variant="quiet" onClick={() => closePopover(true)}>
-                收起
+                {t("written.action.collapse", "收起")}
               </Button>
             </div>
             <div className="written-idle-popover-list paper-scroll-body" data-floating-focus="">
@@ -147,7 +207,10 @@ export function IdleAlertsBar({
                 const key = `${alert.workspaceId}:${alert.escalatedId}`;
                 const blocked = alert.blockedSummary?.trim() ?? "";
                 const showSec = alert.source === "secretary-escalated" || alert.source === "secretary-failed";
-                const secLabel = alert.source === "secretary-failed" ? "配置秘书" : "前往秘书";
+                const secLabel =
+                  alert.source === "secretary-failed"
+                    ? t("written.idleAlert.configSecretary", "配置秘书")
+                    : t("written.idleAlert.openSecretary", "前往秘书");
                 return (
                   <div
                     key={key}
@@ -177,7 +240,7 @@ export function IdleAlertsBar({
                           onOpenWorkspace(alert.workspaceId);
                         }}
                       >
-                        前往该组
+                        {t("written.idleAlert.openGroup", "前往该组")}
                       </Button>
                       <Button
                         size="small"
@@ -185,7 +248,7 @@ export function IdleAlertsBar({
                         busy={Boolean(dismissing[key])}
                         onClick={() => handleDismiss(alert)}
                       >
-                        知道了
+                        {t("written.idleAlert.dismiss", "知道了")}
                       </Button>
                     </div>
                   </div>

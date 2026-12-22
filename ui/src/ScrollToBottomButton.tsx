@@ -1,4 +1,5 @@
-import { PaperTooltip } from "@hikoo-core/ai-weaver-ui/react";
+import { PaperTooltip, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { t } from "./i18n.js";
 import { isMacPlatform } from "./useChatScrollAnchor.js";
 
 export interface ScrollToBottomButtonProps {
@@ -14,10 +15,18 @@ export function ScrollToBottomButton({
   onClick,
   className = "",
 }: ScrollToBottomButtonProps) {
+  useUiLocale();
   const unreadLabel = unreadCount > 99 ? "99+" : String(unreadCount);
   const shortcutHint = isMacPlatform() ? "⌘⇧↓" : "Ctrl+Shift+End";
-  const tooltipLabel = `回到底部 · ${shortcutHint}`;
-  const ariaLabel = unreadCount > 0 ? `回到底部（${unreadLabel} 条新消息）` : "回到底部";
+  const tooltipLabel = t("written.scrollBottom.tooltip", "回到底部 · {shortcut}", {
+    shortcut: shortcutHint,
+  });
+  const ariaLabel =
+    unreadCount > 0
+      ? t("written.scrollBottom.ariaUnread", "回到底部（{count} 条新消息）", {
+          count: unreadLabel,
+        })
+      : t("written.scrollBottom.aria", "回到底部");
 
   return (
     <div
@@ -51,7 +60,11 @@ export function ScrollToBottomButton({
           {unreadCount > 0 && (
             <span className="cs-fab-label">
               <span className="cs-fab-count">{unreadLabel}</span>
-              <span>条新消息</span>
+              <span>
+                {unreadCount === 1
+                  ? t("written.scrollBottom.newMessageSingle", "条新消息")
+                  : t("written.scrollBottom.newMessagesPlural", "条新消息")}
+              </span>
             </span>
           )}
         </button>

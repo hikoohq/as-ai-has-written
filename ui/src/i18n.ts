@@ -4938,6 +4938,104 @@ const WRITTEN_MESSAGES: MessageBundle = {
     "zh-CN": "已拒绝该条跨界权限申请。",
     en: "Boundary access request rejected.",
   },
+  "written.quoteTray.regionAria": {
+    "zh-CN": "待发出引用队列（{count} 条）",
+    en: "Pending quotes ({count})",
+  },
+  "written.quoteTray.countSingle": {
+    "zh-CN": "已引用 {count} 段（批注选填）",
+    en: "{count} quoted (optional note)",
+  },
+  "written.quoteTray.countMulti": {
+    "zh-CN": "已引用 {count} 段（可逐段选填批注，或底部统一补充）",
+    en: "{count} quoted (add notes per quote or below)",
+  },
+  "written.quoteTray.distillTitle": {
+    "zh-CN": "将当前引用的聊天内容与批注提炼为一道可复现的本机评测考题",
+    en: "Distill quoted messages and notes into a local evaluation case",
+  },
+  "written.quoteTray.distillBtn": { "zh-CN": "提炼为评测题", en: "Distill Case" },
+  "written.quoteTray.clearAll": { "zh-CN": "清空全部", en: "Clear All" },
+  "written.quoteTray.kindWhole": { "zh-CN": "整条", en: "Full" },
+  "written.quoteTray.kindExcerpt": { "zh-CN": "摘录", en: "Excerpt" },
+  "written.quoteTray.removeAriaTarget": { "zh-CN": "移除引用 {target}", en: "Remove quote {target}" },
+  "written.quoteTray.removeTitle": { "zh-CN": "移除此条引用", en: "Remove quote" },
+  "written.quoteTray.noteTargetFallback": { "zh-CN": "此段", en: "this excerpt" },
+  "written.quoteTray.noteAria": {
+    "zh-CN": "针对{target}的批注（选填）",
+    en: "Optional note for {target}",
+  },
+  "written.quoteTray.notePh": {
+    "zh-CN": "针对这段的批注（选填，不填则仅作引用）…",
+    en: "Add a note for this quote (optional)…",
+  },
+  "written.idleAlert.regionAria": { "zh-CN": "项目组空闲提醒", en: "Group idle alerts" },
+  "written.idleAlert.escalatedWithSummary": {
+    "zh-CN": "项目组「{group}」已由秘书转交您处理：{summary}",
+    en: "Secretary escalated group \"{group}\" to you: {summary}",
+  },
+  "written.idleAlert.escalated": {
+    "zh-CN": "项目组「{group}」已由秘书转交您处理。",
+    en: "Secretary escalated group \"{group}\" to you.",
+  },
+  "written.idleAlert.secFailedWithSummary": {
+    "zh-CN": "项目组「{group}」全员已空闲 {minutes} 分钟，秘书未能完成处理（{summary}），请您介入。",
+    en: "Group \"{group}\" has been idle for {minutes}m and the secretary could not handle it ({summary}). Please step in.",
+  },
+  "written.idleAlert.secFailed": {
+    "zh-CN": "项目组「{group}」全员已空闲 {minutes} 分钟，秘书未能完成处理，请您介入。",
+    en: "Group \"{group}\" has been idle for {minutes}m and the secretary could not handle it. Please step in.",
+  },
+  "written.idleAlert.idle": {
+    "zh-CN": "项目组「{group}」全员已空闲 {minutes} 分钟，请确认是否继续推进、暂停或标记完成。",
+    en: "Group \"{group}\" has been idle for {minutes}m. Confirm whether to continue, pause, or mark completed.",
+  },
+  "written.idleAlert.configSecretary": { "zh-CN": "配置秘书", en: "Configure Secretary" },
+  "written.idleAlert.openSecretary": { "zh-CN": "前往秘书", en: "Open Secretary" },
+  "written.idleAlert.countPill": { "zh-CN": "共 {count} 条", en: "{count} total" },
+  "written.idleAlert.collapseList": { "zh-CN": "收起列表", en: "Hide List" },
+  "written.idleAlert.viewAll": { "zh-CN": "查看全部", en: "View All" },
+  "written.idleAlert.collapseDetail": { "zh-CN": "收起详情", en: "Hide Details" },
+  "written.idleAlert.blockedDetail": { "zh-CN": "受阻详情", en: "Blocked Details" },
+  "written.idleAlert.openGroup": { "zh-CN": "前往该组", en: "Open Group" },
+  "written.idleAlert.dismiss": { "zh-CN": "知道了", en: "Got It" },
+  "written.idleAlert.popoverMultiAria": {
+    "zh-CN": "项目组空闲与受阻提醒（共 {count} 条）",
+    en: "Group idle & blocked alerts ({count})",
+  },
+  "written.idleAlert.popoverMultiTitle": {
+    "zh-CN": "项目组空闲与受阻提醒（{count}）",
+    en: "Group Idle & Blocked Alerts ({count})",
+  },
+  "written.idleAlert.popoverDetailTitle": {
+    "zh-CN": "异常与受阻队列详情",
+    en: "Blocked & Alert Details",
+  },
+  "written.scrollBottom.tooltip": {
+    "zh-CN": "回到底部 · {shortcut}",
+    en: "Jump to bottom · {shortcut}",
+  },
+  "written.scrollBottom.aria": { "zh-CN": "回到底部", en: "Jump to bottom" },
+  "written.scrollBottom.ariaUnread": {
+    "zh-CN": "回到底部（{count} 条新消息）",
+    en: "Jump to bottom ({count} new)",
+  },
+  "written.scrollBottom.newMessageSingle": { "zh-CN": "条新消息", en: "new message" },
+  "written.scrollBottom.newMessagesPlural": { "zh-CN": "条新消息", en: "new messages" },
+  "written.composer.partsAsWhole": {
+    "zh-CN": "已改为整条发送（不拆段，原 {count} 段合并为普通消息）",
+    en: "Sending as one message ({count} segments merged)",
+  },
+  "written.composer.partsRoutedExtra": {
+    "zh-CN": "将分段定向投递给 {names}（共 {count} 段，各收对应内容）；无前言，{extras} 将收到全文",
+    en: "Routing {count} targeted segments to {names}; {extras} will receive the full text",
+  },
+  "written.composer.partsRouted": {
+    "zh-CN": "将分段定向投递给 {names}（共 {count} 段，各收对应内容）",
+    en: "Routing {count} targeted segments to {names}",
+  },
+  "written.composer.partsRestoreBtn": { "zh-CN": "恢复分段投递", en: "Restore Split Delivery" },
+  "written.composer.partsAsWholeBtn": { "zh-CN": "改为整条发送", en: "Send as Single Message" },
 };
 
 i18n.register(WRITTEN_MESSAGES);

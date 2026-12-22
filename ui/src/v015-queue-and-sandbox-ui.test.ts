@@ -10,6 +10,7 @@ import {
   mergeRestoredDraftText,
   summarizeQueuedText,
 } from "./PendingQueueTray.js";
+import { findMessageElement } from "./quote-helpers.js";
 import { formatBoundaryGrantTags } from "./GroupBoundaryBanner.js";
 import {
   collectFullyCancelledMessageIds,
@@ -242,7 +243,28 @@ describe("v0.1.5 three-end queue UI, boundary banner, and sandbox helpers", () =
       ["written.boundary.grantSeatPerm", { member: "QA", mode: "Edits" }],
       ["written.boundary.approveBtn", undefined],
       ["written.boundary.rejectBtn", undefined],
+      ["written.quoteTray.regionAria", { count: 2 }],
+      ["written.quoteTray.countSingle", { count: 1 }],
+      ["written.quoteTray.countMulti", { count: 3 }],
+      ["written.quoteTray.clearAll", undefined],
+      ["written.quoteTray.kindWhole", undefined],
+      ["written.quoteTray.kindExcerpt", undefined],
+      ["written.quoteTray.notePh", undefined],
+      ["written.idleAlert.regionAria", undefined],
+      ["written.idleAlert.idle", { group: "Alpha", minutes: 10 }],
+      ["written.idleAlert.escalatedWithSummary", { group: "Alpha", summary: "Need input" }],
+      ["written.idleAlert.openGroup", undefined],
+      ["written.idleAlert.dismiss", undefined],
+      ["written.scrollBottom.tooltip", { shortcut: "⌘⇧↓" }],
+      ["written.scrollBottom.ariaUnread", { count: 5 }],
+      ["written.scrollBottom.newMessageSingle", undefined],
+      ["written.scrollBottom.newMessagesPlural", undefined],
+      ["written.composer.partsAsWhole", { count: 2 }],
+      ["written.composer.partsRouted", { names: "Dev", count: 2 }],
+      ["written.composer.partsRestoreBtn", undefined],
+      ["written.composer.partsAsWholeBtn", undefined],
     ];
+    assert.equal(findMessageElement(null, "msg-1"), null);
     try {
       for (const locale of ["zh-CN", "en"] as const) {
         i18n.set(locale);

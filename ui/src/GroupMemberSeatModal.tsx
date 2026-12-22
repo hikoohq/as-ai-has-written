@@ -183,6 +183,40 @@ export function GroupMemberSeatModal(props: GroupMemberSeatModalProps) {
       busy={modalBusy}
       eyebrow={editingMember ? t("written.memberModal.eyebrow", "成员配置 · {id}", { id: editingMember.id.trim() || t("written.memberModal.newMember", "新成员") }) : undefined}
       title={previewName || t("written.memberModal.titleFallback", "编辑成员席位")}
+      footer={
+        editingMember ? (
+          <div className="written-member-drawer-foot">
+            <div className="written-inline-actions">
+              {!portable && (
+                <Button
+                  size="small"
+                  variant="quiet"
+                  disabled={modalBusy || Boolean(isLead && !editingMember.disabled)}
+                  title={isLead && !editingMember.disabled ? t("written.memberModal.disableLeadTip", "请先更换负责人再停用") : undefined}
+                  onClick={() => onPatchDraft({ disabled: !editingMember.disabled })}
+                >
+                  {editingMember.disabled ? t("written.memberModal.enableSeat", "重新启用") : t("written.memberModal.disableSeat", "停用该席位")}
+                </Button>
+              )}
+              {modal?.mode === "edit" && (
+                <Button size="small" variant="danger" disabled={modalBusy || members.length <= 1} onClick={() => onRequestRemove(editingMember)}>
+                  {t("written.memberModal.removeSeat", "移除成员")}
+                </Button>
+              )}
+            </div>
+            <div className="written-inline-actions">
+              <Button size="small" variant="quiet" disabled={modalBusy} onClick={onRequestClose}>
+                {t("written.action.cancel", "取消")}
+              </Button>
+              <Button size="small" variant="primary" busy={modalSaving || saveBusy} disabled={modalBusy} onClick={onApply}>
+                {modal?.mode === "add"
+                  ? directSave ? t("written.memberModal.addSaveDone", "添加并保存") : t("written.memberModal.addDone", "加入成员列表")
+                  : directSave ? t("written.memberModal.saveDone", "保存改动") : t("written.memberModal.done", "应用改动")}
+              </Button>
+            </div>
+          </div>
+        ) : undefined
+      }
       onClose={onRequestClose}
       onExited={onExited}
     >
@@ -390,29 +424,6 @@ export function GroupMemberSeatModal(props: GroupMemberSeatModalProps) {
               text={t("written.memberModal.otherSavingNotice", "另一项配置正在保存，请稍候完成后再保存当前改动（草稿已保留）。")}
             />
           )}
-
-          <div className="written-member-drawer-foot">
-            <div className="written-inline-actions">
-              {!portable && (
-                <Button size="small" variant="quiet" disabled={modalBusy || Boolean(isLead && !editingMember.disabled)} title={isLead && !editingMember.disabled ? t("written.memberModal.disableLeadTip", "请先更换负责人再停用") : undefined} onClick={() => onPatchDraft({ disabled: !editingMember.disabled })}>
-                  {editingMember.disabled ? t("written.memberModal.enableSeat", "重新启用") : t("written.memberModal.disableSeat", "停用该席位")}
-                </Button>
-              )}
-              {modal?.mode === "edit" && (
-                <Button size="small" variant="danger" disabled={modalBusy || members.length <= 1} onClick={() => onRequestRemove(editingMember)}>
-                  {t("written.memberModal.removeSeat", "移除成员")}
-                </Button>
-              )}
-            </div>
-            <div className="written-inline-actions">
-              <Button size="small" variant="quiet" disabled={modalBusy} onClick={onRequestClose}>{t("written.action.cancel", "取消")}</Button>
-              <Button size="small" variant="primary" busy={modalSaving || saveBusy} disabled={modalBusy} onClick={onApply}>
-                {modal?.mode === "add"
-                  ? directSave ? t("written.memberModal.addSaveDone", "添加并保存") : t("written.memberModal.addDone", "加入成员列表")
-                  : directSave ? t("written.memberModal.saveDone", "保存改动") : t("written.memberModal.done", "应用改动")}
-              </Button>
-            </div>
-          </div>
         </div>
       )}
 

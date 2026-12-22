@@ -946,13 +946,34 @@ export function Composer({
           <div className={`written-parts-preview${sendAsWhole ? " is-whole" : ""}`}>
             <span className="written-parts-preview-text">
               {sendAsWhole
-                ? `已改为整条发送（不拆段，原 ${parsedParts.parts.length} 段合并为普通消息）`
+                ? t(
+                    "written.composer.partsAsWhole",
+                    "已改为整条发送（不拆段，原 {count} 段合并为普通消息）",
+                    { count: parsedParts.parts.length },
+                  )
                 : extraFullTextNames
-                  ? `将分段定向投递给 ${partRecipientNames}（共 ${parsedParts.parts.length} 段，各收对应内容）；无前言，${extraFullTextNames} 将收到全文`
-                  : `将分段定向投递给 ${partRecipientNames}（共 ${parsedParts.parts.length} 段，各收对应内容）`}
+                  ? t(
+                      "written.composer.partsRoutedExtra",
+                      "将分段定向投递给 {names}（共 {count} 段，各收对应内容）；无前言，{extras} 将收到全文",
+                      {
+                        names: partRecipientNames,
+                        count: parsedParts.parts.length,
+                        extras: extraFullTextNames,
+                      },
+                    )
+                  : t(
+                      "written.composer.partsRouted",
+                      "将分段定向投递给 {names}（共 {count} 段，各收对应内容）",
+                      {
+                        names: partRecipientNames,
+                        count: parsedParts.parts.length,
+                      },
+                    )}
             </span>
             <Button size="small" variant="quiet" onClick={() => updateSendAsWhole(!sendAsWhole)}>
-              {sendAsWhole ? "恢复分段投递" : "改为整条发送"}
+              {sendAsWhole
+                ? t("written.composer.partsRestoreBtn", "恢复分段投递")
+                : t("written.composer.partsAsWholeBtn", "改为整条发送")}
             </Button>
           </div>
         )}

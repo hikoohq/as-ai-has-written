@@ -4898,6 +4898,12 @@ b .written-mention-inline {
   border-top: 1px solid var(--sp-line);
 }
 
+.paper-drawer-foot > .written-member-drawer-foot {
+  width: 100%;
+  padding-top: 0;
+  border-top: none;
+}
+
 .written-sticky-actions {
   position: sticky;
   bottom: 0;

@@ -195,8 +195,8 @@ type CssHighlightRegistry = {
 type HighlightCtor = new (...ranges: Range[]) => unknown;
 
 function cssHighlightsRegistry(): { registry: CssHighlightRegistry; HighlightClass: HighlightCtor } | null {
-  const cssObj = (globalThis as { CSS?: { highlights?: CssHighlightRegistry } }).CSS;
-  const HighlightClass = (globalThis as { Highlight?: HighlightCtor }).Highlight;
+  const cssObj = (globalThis as unknown as { CSS?: { highlights?: CssHighlightRegistry } }).CSS;
+  const HighlightClass = (globalThis as unknown as { Highlight?: HighlightCtor }).Highlight;
   if (!cssObj?.highlights || typeof HighlightClass !== "function") return null;
   return { registry: cssObj.highlights, HighlightClass };
 }
@@ -207,7 +207,7 @@ export function clearTransientQuoteHighlight(): void {
 
 export function findMessageElement(container: HTMLElement | null, messageId: string): HTMLElement | null {
   if (!container) return null;
-  for (const node of container.querySelectorAll<HTMLElement>("[data-msg-id]")) {
+  for (const node of Array.from(container.querySelectorAll<HTMLElement>("[data-msg-id]"))) {
     if (node.dataset.msgId === messageId) return node;
   }
   return null;

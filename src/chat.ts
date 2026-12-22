@@ -23,7 +23,7 @@ import { isColdSession, memberWakeCancelled, type MemberRestartOptions } from '.
 import { scopedExhausted } from './quota.js';
 import { createWorkspaceWorktree, listWorkspaceWorktrees, removeWorkspaceWorktree } from './worktree-fallback.js';
 import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
-  mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
+  mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, readWindow, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
   USER_INTERRUPT_QUEUED, USER_QUEUE_CANCELLED, USER_QUEUED,
   type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
 
@@ -1016,11 +1016,11 @@ export class Chat {
   }
 
   async promoteQueued(input: { workspaceId: string; messageId: string; to?: string }) {
-    const { workspaceId, messageId, to } = input;
+    const { workspaceId, messageId } = input;
     const { receipts, starts } = await this.store.queue.run(workspaceId, async () => {
       const { snapshot, message, latest, recipients } = await this.queuedUserMessage(input);
       if (!isActiveGroup(snapshot)) throw failedPrecondition('请先恢复项目组再发送排队消息。');
-      return this.delivery.withInterruptTargets(snapshot, recipients.map(row => row.to), to, async targets => {
+      return this.delivery.withInterruptTargets(snapshot, recipients.map(row => row.to), undefined, async targets => {
         const recipientIds = new Set(recipients.map(row => row.to));
         for (const row of latest) if (recipientIds.has(row.to) && row.status === 'queued' && row.reason === USER_INTERRUPT_QUEUED && row.messageId !== messageId)
           await this.store.append(snapshot, { type: 'delivery', messageId: row.messageId, to: row.to, auto: row.auto, status: 'queued', reason: USER_QUEUED });
@@ -1032,8 +1032,8 @@ export class Chat {
       });
     });
     await this.autoStartMembers(starts);
-    await Promise.all(receipts);
-    return { promoted: true };
+    const interrupted = (await Promise.all(receipts)).some(memberId => memberId !== undefined);
+    return { promoted: true, interrupted };
   }
 
   cancelQueued(input: { workspaceId: string; messageId: string; to?: string }) {
@@ -1044,16 +1044,17 @@ export class Chat {
       for (const row of recipients)
         await this.store.append(snapshot, { type: 'delivery', messageId: message.id, to: row.to, auto: false, status: 'failed', reason: USER_QUEUE_CANCELLED });
       this.store.changed(input.workspaceId, { chatChanged: true });
-      const parts = message.parts?.flatMap(part => {
+      const recipientParts = message.parts?.flatMap(part => {
         const to = part.to.filter(id => affected.has(id));
         return to.length ? [{ ...part, to }] : [];
       });
+      const parts = recipientParts?.length ? recipientParts : undefined;
       const reply = snapshot.events.find((event): event is Message => event.type === 'message' && event.id === message.replyTo);
       const outsideReply = reply && snapshot.group.members.some(member => member.id === reply.from) && !affected.has(reply.from);
       const excerpt = outsideReply ? reply.text.trim().slice(0, 2000) : '';
       return { message: { ...message, mentions, parts, replyTo: outsideReply ? undefined : message.replyTo,
         ...(outsideReply && excerpt && !message.quotes?.length && { quotes: [{ messageId: reply.id, seq: reply.seq, author: reply.from, excerpt }] }),
-        text: message.parts?.length ? message.preamble ?? '' : message.xAttachmentOnly || message.xQuoteOnly ? '' : message.text } };
+        text: parts ? message.preamble ?? '' : message.xAttachmentOnly || message.xQuoteOnly ? '' : projectMessageText(message, mentions[0]) } };
     });
   }
 }

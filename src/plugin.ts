@@ -616,6 +616,8 @@ export const createAsAiHasWrittenPlugin = (
       if (config?.harness) return { harness: config.harness };
     });
   const onGroupCreated = async (workspaceId: string, chart?: unknown) => {
+    const group = (await store.workspaceGroup(workspaceId))?.group;
+    await secretary.groupBindingChanged(workspaceId, undefined, [group?.secretaryId, ...(group?.coSecretaryIds ?? [])], false);
     const chartSaved = !chart || await orgChart.seedFromTemplate(workspaceId, chart);
     void patrol.onGroupChanged(workspaceId);
     return chartSaved;
@@ -1074,6 +1076,7 @@ export const createAsAiHasWrittenPlugin = (
           liveTurns.forgetGroup(workspaceId);
           members.forgetWorkspaceMetrics(workspaceId);
           await secretary.groupBindingChanged(workspaceId, group.secretaryId, group.coSecretaryIds);
+          await chat.boundaryApprovals.discardWorkspace(workspaceId);
           groupList = undefined;
         });
         scheduledTasks.disarmHost({ kind: 'group', workspaceId });

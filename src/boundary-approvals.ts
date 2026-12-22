@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { forbidden, notFound, type NotificationUpsertInput } from '@hikoo-core/ai-law-contracts';
+import { failedPrecondition, forbidden, notFound, type NotificationUpsertInput, type SandboxPolicy } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, resolveSandboxPolicy, resolveWorkspaceExtraWritePaths } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import type { GroupToolInput } from './contract.js';
@@ -51,9 +51,18 @@ export class BoundaryApprovals {
     return { items: await readJsonFile<BoundaryApprovalRecord[]>(this.file(workspaceId), []) };
   }
 
+  async discardWorkspace(workspaceId: string) {
+    const { items } = await this.list(workspaceId);
+    if (!items.length) return;
+    await this.save(workspaceId, []);
+    await Promise.all(items.filter(item => item.status === 'pending').map(item =>
+      this.notify('notifications.resolve', { dedupKey: notificationKey(item) })));
+  }
+
   async request(project: Project, memberId: string, { reason, seatPermission, extraWritePaths, allowedLocalPorts, ...scope }:
     GroupToolInput<'request_boundary_access'>) {
     const { workspaceId, group } = project;
+    this.store.requireGroupAvailable(workspaceId);
     const member = group.members.find(row => row.id === memberId)!;
     const targetId = seatPermission?.memberId ?? memberId;
     if (seatPermission && targetId !== memberId && memberId !== group.leadMemberId)
@@ -85,6 +94,7 @@ export class BoundaryApprovals {
 
   async decide({ workspaceId, approvalId, decision }: { workspaceId: string; approvalId: string; decision: 'approve' | 'reject' }) {
     const { record, wakeMember, refreshing } = await this.store.queue.run(workspaceId, async () => {
+      this.store.requireGroupAvailable(workspaceId);
       const { items } = await this.list(workspaceId);
       const record = items.find(row => row.id === approvalId);
       if (!record) throw notFound('未找到权限申请。');
@@ -133,20 +143,39 @@ export class BoundaryApprovals {
     const { workspaceId } = project;
     if (seatPermission && !project.group.members.some(member => member.id === seatPermission.memberId))
       throw notFound('未找到要调整权限的成员。');
+    const saveSandbox = (sandbox: SandboxPolicy) =>
+      this.store.host.callCapability('workspaces', 'workspaces.updateSandbox', { workspaceId, sandbox }, { pluginId: 'hikoo.library-of-ai' });
+    let previous: SandboxPolicy | undefined;
     if (extraWritePaths || allowedLocalPorts || fileScope || localPortMode) {
       const { workspace } = await this.store.location(workspaceId);
       const effective = resolveSandboxPolicy(workspace.sandbox);
-      const scope = effective.fileScope === 'full-machine' || fileScope === 'full-machine' ? 'full-machine'
+      const scope: typeof effective.fileScope = effective.fileScope === 'full-machine' || fileScope === 'full-machine' ? 'full-machine'
         : fileScope || extraWritePaths ? 'workspace-plus' : effective.fileScope;
+      const enablingExtraPaths = scope === 'workspace-plus' && effective.fileScope !== 'workspace-plus';
       const sandbox = {
-        fileScope: scope,
-        ...(extraWritePaths && { extraWritePaths: [...new Set([...(workspace.sandbox?.extraWritePaths ?? []), ...extraWritePaths])] }),
+        ...(scope !== effective.fileScope && { fileScope: scope }),
+        ...((extraWritePaths || enablingExtraPaths) && { extraWritePaths: [...new Set([...effective.extraWritePaths, ...(extraWritePaths ?? [])])] }),
         ...(allowedLocalPorts && { allowedLocalPorts: [...new Set([...effective.allowedLocalPorts, ...allowedLocalPorts])] }),
         ...(localPortMode && { localPortMode }),
       };
-      await this.store.host.callCapability('workspaces', 'workspaces.updateSandbox', { workspaceId, sandbox }, { pluginId: 'hikoo.library-of-ai' });
+      const keys = Object.keys(sandbox) as Array<keyof typeof sandbox>;
+      if (keys.length) {
+        previous = Object.fromEntries(keys.map(key => [key, effective[key]]));
+        await saveSandbox(sandbox);
+      }
     }
-    if (seatPermission) await this.applySeatPermission(project, seatPermission.memberId, { permissionMode: seatPermission.permissionMode });
+    if (!seatPermission) return;
+    try {
+      await this.applySeatPermission(project, seatPermission.memberId, { permissionMode: seatPermission.permissionMode });
+    } catch (error) {
+      if (previous) await saveSandbox(previous).catch(rollbackError => {
+        this.delivery.logger.error('Could not roll back the workspace sandbox after a failed seat permission change.', {
+          workspaceId, error: String(error), rollbackError: String(rollbackError),
+        });
+        throw failedPrecondition('席位权限保存失败，工作区沙箱回滚未完成。');
+      });
+      throw error;
+    }
   }
 
   private async notify(method: 'notifications.upsert' | 'notifications.resolve', input: NotificationUpsertInput | { dedupKey: string }) {

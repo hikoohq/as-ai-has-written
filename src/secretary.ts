@@ -955,7 +955,7 @@ export class Secretary {
       for (const notifyGroup of notify) await notifyGroup().catch(error => {
         this.logger.error('Could not notify group after secretary deletion.', { secretaryId: id, message: String(error) });
       });
-      if (nextChiefId && nextChiefId !== chiefSecretaryId) this.slot(nextChiefId).changed();
+      if (nextChiefId && nextChiefId !== chiefSecretaryId) this.slot(nextChiefId).markSandboxChanged();
       return { finishStop: () => slot.finishStop(stopped), nextChiefId, unboundChannels };
     });
     if (selfDelete) {

@@ -1,10 +1,10 @@
 import { strict as assert } from 'node:assert';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_STEER_REASONS, timeoutError, unavailable, type GatewayQuotaSnapshot, type HarnessTurnResult, type QuotaScopeKind, type QuotaSource, type QuotaState } from '@hikoo-core/ai-law-contracts';
-import { readSessionIndex, readWorkspaceFile, workspacePaths, writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { readSessionIndex, readWorkspaceFile, resolveSandboxPolicy, workspacePaths, writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent, type WorkspaceSandboxPolicy } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { groupImageScope, uploadImage } from './attachments.js';
 import type { Chat } from './chat.js';
@@ -57,6 +57,18 @@ test('withdrawing one group recipient keeps the other delivery and narrows the d
   await assert.rejects(f.chat.resend({ workspaceId: f.workspaceId, messageId, to: 'worker' }), { code: 'INVALID_ARGUMENT' });
 });
 
+test('withdrawing an extra recipient restores the full visible text without the original segment targets', async t => {
+  const f = await groupFixture(t);
+  f.open('lead');
+  f.open('worker');
+  f.states.set('worker', 'running');
+  const { messageId } = await f.send({ parts: [{ to: ['lead'], text: 'Please review' }], mentions: ['worker'], busyMode: 'queue' });
+  await f.deliveredPrompt(messageId, 'lead');
+  const { message } = await f.chat.cancelQueued({ workspaceId: f.workspaceId, messageId, to: 'worker' });
+  assert.deepEqual([message.text, message.parts, message.mentions], ['@lead Please review', undefined, ['worker']]);
+  assert.equal((await f.receipts()).get(pair(messageId, 'lead'))?.status, 'delivered');
+});
+
 test('group promotion sends exactly the selected queue entry ahead of the earlier entry', async t => {
   const f = await groupFixture(t);
   const original = f.store.host.callCapability.bind(f.store.host);
@@ -70,12 +82,30 @@ test('group promotion sends exactly the selected queue entry ahead of the earlie
   const one = await f.send({ text: 'Earlier unit', mentions: ['worker'], busyMode: 'queue' });
   const two = await f.send({ text: 'Promote this unit', mentions: ['worker'], busyMode: 'queue' });
   assert.deepEqual((await f.chat.list({ workspaceId: f.workspaceId, limit: 1 })).queuedDeliveries.map(row => row.messageId), [one.messageId, two.messageId]);
-  await f.chat.promoteQueued({ workspaceId: f.workspaceId, messageId: two.messageId, to: 'worker' });
+  assert.deepEqual(await f.chat.promoteQueued({ workspaceId: f.workspaceId, messageId: two.messageId, to: 'worker' }),
+    { promoted: true, interrupted: true });
   await until(async () => (await f.receipts()).get(pair(one.messageId, 'worker'))?.status === 'delivered');
   assert.equal(f.sent.length, 2);
   assert.match(f.sent[0].text, /Promote this unit/);
   assert.doesNotMatch(f.sent[0].text, /Earlier unit/);
   assert.match(f.sent[1].text, /Earlier unit/);
+});
+
+test('group promotion reports a rejected interruption while keeping the selected message first', async t => {
+  const f = await groupFixture(t);
+  stubCapabilities(t, f, {
+    'harness.listAdapters': () => [{ targetId: 'test-cli', capabilities: { interrupt: true } }],
+    'harness.interrupt': () => { throw failedPrecondition('Interruption refused.'); },
+  });
+  f.open('worker');
+  f.states.set('worker', 'running');
+  const first = await f.send({ text: 'First', mentions: ['worker'], busyMode: 'queue' });
+  const second = await f.send({ text: 'Second', mentions: ['worker'], busyMode: 'queue' });
+  assert.deepEqual(await f.chat.promoteQueued({ workspaceId: f.workspaceId, messageId: second.messageId, to: 'worker' }),
+    { promoted: true, interrupted: false });
+  const list = await f.chat.list({ workspaceId: f.workspaceId });
+  assert.deepEqual(list.queuedDeliveries.map(row => row.messageId), [second.messageId, first.messageId]);
+  assert.equal(f.sent.length, 0);
 });
 
 test('boundary approval retries a failed sandbox write and creates one wake-up', async t => {
@@ -109,6 +139,77 @@ test('boundary approval retries a failed sandbox write and creates one wake-up',
   const { events } = await f.snapshot();
   assert.equal(events.filter(row => row.type === 'message' && row.id === approvalId).length, 1);
   assert.equal(events.filter(row => row.type === 'delivery' && row.messageId === approvalId && row.status === 'queued').length, 1);
+});
+
+test('combined boundary approvals roll back their own grants and merge only active directories', async t => {
+  const f = await groupFixture(t);
+  const existingDir = join(f.root, 'existing-dir'), requestedDir = join(f.root, 'requested-dir');
+  await Promise.all([mkdir(existingDir), mkdir(requestedDir)]);
+  const [existing, requested] = await Promise.all([realpath(existingDir), realpath(requestedDir)]);
+  const original = { extraWritePaths: [existing], allowedLocalPorts: [41000], egressMode: 'offline', allowedDomains: ['example.org'] } satisfies WorkspaceSandboxPolicy;
+  const setSandbox = async (sandbox: WorkspaceSandboxPolicy) => {
+    const workspace = (await readWorkspaceFile(f.root))!;
+    await writeWorkspaceFile(f.root, { ...workspace, sandbox });
+  };
+  const written: WorkspaceSandboxPolicy[] = [];
+  stubCapabilities(t, f, { 'workspaces.updateSandbox': async ({ sandbox }) => {
+    written.push(sandbox as WorkspaceSandboxPolicy);
+    const workspace = (await readWorkspaceFile(f.root))!;
+    await setSandbox({ ...workspace.sandbox, ...(sandbox as WorkspaceSandboxPolicy) });
+    return {};
+  } });
+  let failSeat = true;
+  const saveSeat = f.chat.applyMemberPatch.bind(f.chat);
+  t.mock.method(f.chat, 'applyMemberPatch', async (...args: Parameters<Chat['applyMemberPatch']>) => {
+    if (failSeat) {
+      const workspace = (await readWorkspaceFile(f.root))!;
+      await setSandbox({ ...workspace.sandbox, allowedDomains: ['concurrent.example.org'] });
+      throw failedPrecondition('Seat save failed.');
+    }
+    await saveSeat(...args);
+  });
+  const request = async () => (await f.chat.tool('request_boundary_access', {
+    reason: 'Preview generated files', extraWritePaths: [requested], allowedLocalPorts: [41200], seatPermission: { permissionMode: 'edits' },
+  }, f.caller('worker')) as { approvalId: string }).approvalId;
+  const decide = (approvalId: string, decision: 'approve' | 'reject' = 'approve') =>
+    f.chat.boundaryApprovals.decide({ workspaceId: f.workspaceId, approvalId, decision });
+
+  await setSandbox({ ...original, fileScope: 'workspace' });
+  const rejected = await request();
+  await assert.rejects(decide(rejected), /Seat save failed/);
+  assert.deepEqual(written[0].extraWritePaths, [requested]);
+  assert.equal((await f.chat.boundaryApprovals.list(f.workspaceId)).items[0].status, 'pending');
+  assert.equal((await decide(rejected, 'reject')).item.status, 'rejected');
+  const restored = resolveSandboxPolicy((await readWorkspaceFile(f.root))?.sandbox);
+  assert.deepEqual([restored.fileScope, restored.extraWritePaths, restored.allowedLocalPorts, restored.egressMode, restored.allowedDomains],
+    ['workspace', [], [41000], 'offline', ['concurrent.example.org']]);
+
+  await setSandbox({ ...original, fileScope: 'workspace-plus' });
+  const retried = await request();
+  await assert.rejects(decide(retried), /Seat save failed/);
+  assert.deepEqual((await readWorkspaceFile(f.root))?.sandbox?.extraWritePaths, [existing]);
+  failSeat = false;
+  assert.equal((await decide(retried)).item.status, 'approved');
+  assert.equal((await decide(retried)).item.status, 'approved');
+  const final = (await readWorkspaceFile(f.root))?.sandbox;
+  assert.deepEqual([final?.extraWritePaths, final?.allowedLocalPorts], [[existing, requested], [41000, 41200]]);
+  const { events } = await f.snapshot();
+  assert.equal(events.filter(row => row.type === 'message' && row.id === retried).length, 1);
+  assert.equal(events.filter(row => row.type === 'delivery' && row.messageId === retried && row.status === 'queued').length, 1);
+});
+
+test('deleting and recreating a group clears the previous approval and resolves its notification', async t => {
+  const f = await secretaryFixture(t), workspaceId = 'main';
+  const { approvalId } = await f.tool<{ approvalId: string }>('lead', 'request_boundary_access', {
+    reason: 'Preview local output', allowedLocalPorts: [41200],
+  }, groupCaller(workspaceId));
+  const dedupKey = `system:BOUNDARY_APPROVAL:${workspaceId}:${approvalId}`;
+  assert.ok(f.called('notifications.upsert').some(row => row.dedupKey === dedupKey));
+  await f.rpc('groups.delete', { workspaceId });
+  assert.ok(f.called('notifications.resolve').some(row => row.dedupKey === dedupKey));
+  await f.rpc('groups.create', { workspaceId, group: secretaryGroup, startMode: 'none' });
+  assert.deepEqual(await f.rpc('groups.boundaryApprovals.list', { workspaceId }), { items: [] });
+  await assert.rejects(f.rpc('groups.boundaryApprovals.decide', { workspaceId, approvalId, decision: 'approve' }), { code: 'NOT_FOUND' });
 });
 
 test('read-only members can list their worktrees and cannot create or remove them', async t => {

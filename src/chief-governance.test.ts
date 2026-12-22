@@ -3,7 +3,7 @@ import { lstat, mkdir, readdir, readFile, readlink, symlink, unlink, writeFile }
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { unavailable, type ChannelBinding, type ChannelBridgeInboundResponse, type HarnessTurnResult } from '@hikoo-core/ai-law-contracts';
+import { unavailable, type ChannelBinding, type ChannelBridgeInboundResponse, type HarnessTurnResult, type SessionSandboxSpec } from '@hikoo-core/ai-law-contracts';
 import type { Document } from '@hikoo-core/ai-scroll-spec';
 import { deferred, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
 import { PLUGIN_ID, type RelayThreadDetailResponse, type RelayThreadMeta } from './contract.js';
@@ -515,6 +515,41 @@ test('T4 chief handoff validates before touching channels and keeps the session 
   assert.deepEqual(await request('deputy'), { deleted: true, chiefSecretaryId: 'deputy', unboundChannels: [receipt('deputy')] });
   assert.equal(account.secretaryId, 'deputy');
   assert.equal((await inbound(f)).routedTo?.secretaryId, 'deputy');
+});
+
+test('creating a group refreshes the sandbox of its online primary and co-secretary before the next turn', async t => {
+  const f = await secretaryFixture(t, { primary: {}, deputy: {} });
+  const ids = ['primary', 'deputy'];
+  const previous = await Promise.all(ids.map(id => f.start(id)));
+  const workspaceId = 'new-group';
+  await f.workspace(workspaceId, { grouped: false });
+  await f.rpc('groups.create', { workspaceId, group: { ...secretaryGroup, secretaryId: 'primary', coSecretaryIds: ['deputy'] }, startMode: 'none' });
+
+  for (const [index, id] of ids.entries()) {
+    const { session } = previous[index];
+    const { messageId } = await f.secretary<{ messageId: string }>(id, 'chat.send', { text: 'Check the new project' });
+    await until(() => f.called('harness.send').some(row => row.messageId === messageId));
+    const resumed = f.called('sessions.resume').find(row => row.secretaryId === id);
+    assert.equal(resumed?.recordId, session.recordId);
+    const sandbox = resumed?.sandbox as SessionSandboxSpec | undefined;
+    assert.ok(sandbox?.scope === 'secretary');
+    assert.deepEqual(sandbox.managedWorkspaceIds, [workspaceId]);
+    assert.notEqual(f.called('harness.send').find(row => row.messageId === messageId)?.sessionId, session.sessionId);
+  }
+});
+
+test('handing off the chief role refreshes an online successor on the next turn', async t => {
+  const f = await secretaryFixture(t, { chief: {}, deputy: {} });
+  const { session } = await f.start('deputy');
+  await f.rpc('secretary.delete', { ...chief, handoffToSecretaryId: 'deputy' });
+  const { messageId } = await f.secretary<{ messageId: string }>('deputy', 'chat.send', { text: 'Continue the conversation' });
+  await until(() => f.called('harness.send').some(row => row.messageId === messageId));
+  const resumed = f.called('sessions.resume').find(row => row.secretaryId === 'deputy');
+  assert.equal(resumed?.recordId, session.recordId);
+  const sandbox = resumed?.sandbox as SessionSandboxSpec | undefined;
+  assert.ok(sandbox?.scope === 'secretary');
+  assert.equal(sandbox.isChief, true);
+  assert.notEqual(f.called('harness.send').find(row => row.messageId === messageId)?.sessionId, session.sessionId);
 });
 
 test('Market secretary deletion restores files and bindings when a write fails', async t => {

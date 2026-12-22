@@ -63,6 +63,9 @@ import { QuoteQueueTray } from "./QuoteQueueTray.js";
 import {
   PendingQueueTray,
   buildDraftQuotesFromMessage,
+  checkQueueRestoreCapacity,
+  countNewIncomingAttachments,
+  formatQueueCapacityError,
   mergeRestoredDraftText,
   type PendingQueueItem,
 } from "./PendingQueueTray.js";
@@ -254,12 +257,13 @@ export function RelayWorkspaceView({
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [deriveCatalog, setDeriveCatalog] = useState<DeriveCatalogResponse | null>(null);
   const [overrideRollbackSeq, setOverrideRollbackSeq] = useState(0);
-  const [restoredSendOverride, setRestoredSendOverride] = useState<{
+  const [restoredSendDraft, setRestoredSendDraft] = useState<{
+    identityRef: RelayIdentityRef;
     identityKey: string;
-    override: RelayIdentityOverride;
+    override?: RelayIdentityOverride;
   } | null>(null);
-  const restoredSendOverrideRef = useRef(restoredSendOverride);
-  restoredSendOverrideRef.current = restoredSendOverride;
+  const restoredSendDraftRef = useRef(restoredSendDraft);
+  restoredSendDraftRef.current = restoredSendDraft;
   const [switchedNativeCommands, setSwitchedNativeCommands] = useState<{
     key: string;
     snapshot: PrivateNativeCommandsSnapshot;
@@ -384,8 +388,8 @@ export function RelayWorkspaceView({
     setPermissionBusy(false);
     setIsolationBusy(false);
     setQueueBusyKey(null);
-    setRestoredSendOverride(null);
-    restoredSendOverrideRef.current = null;
+    setRestoredSendDraft(null);
+    restoredSendDraftRef.current = null;
     setComposerExpanded(false);
     setSwitchedNativeCommands(null);
     nativeCommandsSeqRef.current++;
@@ -639,6 +643,8 @@ export function RelayWorkspaceView({
 
   const handleSelectIdentity = (nextKey: string) => {
     userSelectedIdentityRef.current = true;
+    restoredSendDraftRef.current = null;
+    setRestoredSendDraft(null);
     setSelectedIdentityKey(nextKey);
   };
 
@@ -753,13 +759,27 @@ export function RelayWorkspaceView({
     const canSendQuoteOnly = Boolean(activeQuotes && hasAnyQuoteNote(activeQuotes));
     const activeAttachments = !isDetachedOverride && attachments.readyAttachments.length > 0 ? attachments.readyAttachments : undefined;
     if (!text && !canSendQuoteOnly && !activeAttachments) return;
-    const identityRef = refFromKey(selectedIdentityKey) ?? freshDetail.meta.currentIdentityRef;
+    const boundDraft = !isDetachedOverride ? restoredSendDraftRef.current : null;
+    if (boundDraft) {
+      const boundOption = richIdentityOptions.find((opt) => opt.id === boundDraft.identityKey);
+      if (!boundOption || boundOption.disabled) {
+        onStatus(
+          t(
+            "written.relay.queue.restoreTargetUnavailable",
+            "原目标身份当前不可用，已阻止发送以防错发；请清除定向或等待空闲后切换身份再重试。",
+          ),
+          true,
+        );
+        return;
+      }
+    }
+    const identityRef = boundDraft?.identityRef ?? refFromKey(selectedIdentityKey) ?? freshDetail.meta.currentIdentityRef;
     if (!identityRef) {
       onStatus(t("written.relay.composer.pickIdentityFirst", "请先在底部选择一个执笔身份。"), true);
       return;
     }
     const targetIdentityKey = encodeSecretaryIdentityKey(identityRef);
-    if (overrideBeforeSendRef.current && targetIdentityKey === selectedIdentityKey) {
+    if (overrideBeforeSendRef.current && targetIdentityKey === selectedIdentityKey && !boundDraft?.override) {
       const check = overrideBeforeSendRef.current();
       if (!check.ok) {
         onStatus(check.error, true);
@@ -801,9 +821,7 @@ export function RelayWorkspaceView({
     }
 
     const activeRestoredOverride =
-      !isDetachedOverride && restoredSendOverrideRef.current?.identityKey === targetIdentityKey
-        ? restoredSendOverrideRef.current.override
-        : undefined;
+      boundDraft?.identityKey === targetIdentityKey ? boundDraft.override : undefined;
 
     if (isHandoffCommand) setHandoffPending(true);
     try {
@@ -830,9 +848,9 @@ export function RelayWorkspaceView({
         identityRef,
       });
       if (detached) attachments.commitSubmit(detached);
-      if (activeRestoredOverride) {
-        restoredSendOverrideRef.current = null;
-        setRestoredSendOverride(null);
+      if (boundDraft) {
+        restoredSendDraftRef.current = null;
+        setRestoredSendDraft(null);
       }
       if (
         (res?.userEvent || res?.meta) &&
@@ -992,15 +1010,13 @@ export function RelayWorkspaceView({
   );
 
   const persistIdentityOverride = useCallback(
-    (patch: RelayIdentityOverridePatch, explicitRef?: { identity?: string; harness?: string }): Promise<boolean> => {
-      const identityRef = explicitRef ?? (selectedIdentityKey ? refFromKey(selectedIdentityKey) : undefined);
+    (patch: RelayIdentityOverridePatch): Promise<boolean> => {
+      const identityRef = selectedIdentityKey ? refFromKey(selectedIdentityKey) : undefined;
       if (!bridge || !identityRef) return Promise.resolve(false);
       const targetWs = workspaceId;
       const targetTid = threadId;
-      if (!explicitRef) {
-        restoredSendOverrideRef.current = null;
-        setRestoredSendOverride(null);
-      }
+      restoredSendDraftRef.current = null;
+      setRestoredSendDraft(null);
 
       return overrideSaveQueueRef.current.enqueue(
         async () => {
@@ -1300,6 +1316,25 @@ export function RelayWorkspaceView({
       if (!bridge || previewing || queueBusyKey) return;
       const seq = Number.parseInt(item.key, 10);
       if (!Number.isFinite(seq)) return;
+      const queuedEv = detailRef.current?.events.find(
+        (ev): ev is Extract<RelayEvent, { type: "user" }> => ev.type === "user" && ev.seq === seq,
+      );
+      const existingAttIds = new Set(
+        attachments.items
+          .map((entry) => entry.attachment?.id)
+          .filter((id): id is string => Boolean(id)),
+      );
+      const cap = checkQueueRestoreCapacity({
+        currentAttachments: attachments.items.length,
+        incomingAttachments: countNewIncomingAttachments(existingAttIds, queuedEv?.attachments),
+        maxAttachments: attachments.maxCount,
+        currentQuotes: quoteQueueRef.current.length,
+        incomingQuotes: queuedEv?.quotes?.length ?? 0,
+      });
+      if (!cap.ok) {
+        onStatus(formatQueueCapacityError(cap), true);
+        return;
+      }
       const targetWs = workspaceId;
       const targetTid = threadId;
       const busyToken = `cancel:${item.key}`;
@@ -1325,49 +1360,59 @@ export function RelayWorkspaceView({
           : (cancelled?.text ?? item.text);
         const mergedText = mergeRestoredDraftText(draftRef.current, restoredText);
         if (mergedText !== draftRef.current) updateDraft(mergedText);
+        let partialWarn = "";
         const restoredQuotes = buildDraftQuotesFromMessage(cancelled?.quotes);
         if (restoredQuotes.length > 0) {
+          if (quoteQueueRef.current.length + restoredQuotes.length > 20) {
+            partialWarn = formatQueueCapacityError({
+              ok: false,
+              reason: "quotes",
+              remaining: Math.max(0, 20 - quoteQueueRef.current.length),
+              needed: restoredQuotes.length,
+              max: 20,
+            });
+          }
           updateQuoteQueue((prev) => [...prev, ...restoredQuotes].slice(0, 20));
         }
         if (cancelled?.attachments?.length) {
-          attachments.restoreAttachments(cancelled.attachments);
+          const neededAtts = countNewIncomingAttachments(
+            new Set(attachments.items.map((e) => e.attachment?.id).filter((id): id is string => Boolean(id))),
+            cancelled.attachments,
+          );
+          const addedAtts = attachments.restoreAttachments(cancelled.attachments);
+          if (addedAtts < neededAtts) {
+            partialWarn = formatQueueCapacityError({
+              ok: false,
+              reason: "attachments",
+              remaining: Math.max(0, attachments.maxCount - attachments.items.length),
+              needed: neededAtts,
+              max: attachments.maxCount,
+            });
+          }
         }
         const curMeta = detailRef.current?.meta;
         const isCurrentlyRunning =
           curMeta?.status === "active" || Boolean(curMeta?.activeTurnId);
         const targetRef = cancelled?.targetIdentityRef ?? curMeta?.currentIdentityRef;
         const targetIdentityKey = encodeSecretaryIdentityKey(targetRef);
+        const restoredOverride = normalizeRelayOverride(cancelled?.queued?.override);
         if (!isCurrentlyRunning && targetIdentityKey) {
           handleSelectIdentity(targetIdentityKey);
-        }
-        const restoredOverride = normalizeRelayOverride(cancelled?.queued?.override);
-        if (restoredOverride && targetRef && targetIdentityKey) {
-          const activeIdentityKey = encodeSecretaryIdentityKey(curMeta?.currentIdentityRef);
-          const hasRemainingQueued = (curMeta?.queuedUserSeqs ?? []).some((qSeq) => qSeq !== seq);
-          const canPersistDirectly =
-            !isCurrentlyRunning && !hasRemainingQueued
-              ? true
-              : Boolean(activeIdentityKey && activeIdentityKey !== targetIdentityKey);
-          if (canPersistDirectly) {
-            const persisted = await persistIdentityOverride(
-              {
-                model: restoredOverride.model ?? null,
-                reasoningEffort: restoredOverride.reasoningEffort ?? null,
-                contextWindowTokens: restoredOverride.contextWindowTokens ?? null,
-              },
-              targetRef,
-            );
-            if (persisted && mountedRef.current) {
-              restoredSendOverrideRef.current = null;
-              setRestoredSendOverride(null);
-              setOverrideRollbackSeq((n) => n + 1);
-            }
-          } else {
-            const held = { identityKey: targetIdentityKey, override: restoredOverride };
-            restoredSendOverrideRef.current = held;
-            setRestoredSendOverride(held);
+          if (restoredOverride && targetRef) {
+            const held = { identityRef: targetRef, identityKey: targetIdentityKey, override: restoredOverride };
+            restoredSendDraftRef.current = held;
+            setRestoredSendDraft(held);
             setOverrideRollbackSeq((n) => n + 1);
           }
+        } else if (isCurrentlyRunning && targetRef && targetIdentityKey) {
+          const held = {
+            identityRef: targetRef,
+            identityKey: targetIdentityKey,
+            ...(restoredOverride ? { override: restoredOverride } : {}),
+          };
+          restoredSendDraftRef.current = held;
+          setRestoredSendDraft(held);
+          setOverrideRollbackSeq((n) => n + 1);
         }
         requestAnimationFrame(() => {
           const el = textareaRef.current;
@@ -1376,7 +1421,10 @@ export function RelayWorkspaceView({
           const end = el.value.length;
           el.setSelectionRange(end, end);
         });
-        onStatus(t("written.queue.cancelRestored", "已撤回排队消息并回填至输入框。"));
+        onStatus(
+          partialWarn || t("written.queue.cancelRestored", "已撤回排队消息并回填至输入框。"),
+          Boolean(partialWarn),
+        );
         await Promise.all([refresh({ silent: true }), onRefreshCatalog()]);
       } catch (err) {
         if (mountedRef.current) {
@@ -1387,7 +1435,7 @@ export function RelayWorkspaceView({
         if (mountedRef.current) setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
       }
     },
-    [bridge, previewing, queueBusyKey, workspaceId, threadId, updateDraft, updateQuoteQueue, attachments, persistIdentityOverride, onStatus, refresh, onRefreshCatalog],
+    [bridge, previewing, queueBusyKey, workspaceId, threadId, updateDraft, updateQuoteQueue, attachments, onStatus, refresh, onRefreshCatalog],
   );
 
   const handleDeleteThread = async () => {
@@ -1471,8 +1519,8 @@ export function RelayWorkspaceView({
   const persistedIdentity = persistedIdentityKey ? identityByKey.get(persistedIdentityKey) : undefined;
   const activeIdentityName = selectedIdentity?.name || "AI";
   const selectedIdentityOverride =
-    restoredSendOverride && restoredSendOverride.identityKey === selectedIdentityKey
-      ? restoredSendOverride.override
+    restoredSendDraft && restoredSendDraft.identityKey === selectedIdentityKey && restoredSendDraft.override
+      ? restoredSendDraft.override
       : selectedIdentityKey
         ? meta.identityOverrides?.[selectedIdentityKey]
         : undefined;
@@ -1591,7 +1639,7 @@ export function RelayWorkspaceView({
       label: t("written.relay.isolation.menuLabel", "工作区隔离"),
       description:
         isolationDisabledReason ||
-        t("written.relay.isolation.menuDesc", "限制文件写入在当前工作区内，下一次发言时生效"),
+        t("written.relay.isolation.menuDesc", "套用当前工作区的安全策略，下一次发言时生效"),
       checked: isolationEnabled,
       disabled: isolationDisabled,
       separatorBefore: true,
@@ -1736,7 +1784,7 @@ export function RelayWorkspaceView({
                 title={
                   isolationDisabledReason ||
                   (isolationEnabled
-                    ? t("written.relay.isolation.pillTitleOn", "工作区隔离已开启：仅限当前工作区内写入，点击关闭")
+                    ? t("written.relay.isolation.pillTitleOn", "工作区隔离已开启：已套用工作区策略，点击关闭")
                     : t("written.relay.isolation.pillTitleOff", "默认不隔离：点击开启工作区隔离"))
                 }
                 onClick={() => void handleToggleWorkspaceIsolation(!isolationEnabled)}
@@ -2368,6 +2416,31 @@ export function RelayWorkspaceView({
             onPromote={(item) => void handlePromoteQueued(item)}
             onCancelEdit={(item) => void handleCancelEditQueued(item)}
           />
+        )}
+
+        {restoredSendDraft && restoredSendDraft.identityKey !== selectedIdentityKey && (
+          <div className="relay-restored-target-banner" role="status">
+            <span>
+              {t("written.relay.queue.restoredTargetBanner", "撤回草稿将发往：{name}", {
+                name:
+                  identityByKey.get(restoredSendDraft.identityKey)?.name ||
+                  restoredSendDraft.identityRef.identity ||
+                  restoredSendDraft.identityRef.harness ||
+                  restoredSendDraft.identityKey,
+              })}
+              {restoredSendDraft.override?.model ? ` · ${restoredSendDraft.override.model}` : ""}
+            </span>
+            <Button
+              size="small"
+              variant="quiet"
+              onClick={() => {
+                restoredSendDraftRef.current = null;
+                setRestoredSendDraft(null);
+              }}
+            >
+              {t("written.relay.queue.restoredTargetClear", "清除定向")}
+            </Button>
+          </div>
         )}
 
         <div

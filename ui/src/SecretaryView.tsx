@@ -48,10 +48,13 @@ import { SecretaryApprovals } from "./SecretaryApprovals.js";
 import { SecretaryChatList } from "./SecretaryChatList.js";
 import {
   buildDraftQuotesFromMessage,
+  checkQueueRestoreCapacity,
+  countNewIncomingAttachments,
+  formatQueueCapacityError,
   mergeRestoredDraftText,
   type PendingQueueItem,
 } from "./PendingQueueTray.js";
-import { restoreUploadedDraftAttachments } from "./useChatAttachments.js";
+import { readDraftAttachmentsForScope, restoreUploadedDraftAttachments } from "./useChatAttachments.js";
 import { formatUsageCompactTokens } from "./GroupUsageDrawer.js";
 import { SecretaryUsageDrawer } from "./SecretaryUsageDrawer.js";
 import { SecretaryManagedGroupsBar } from "./SecretaryManagedGroupsBar.js";
@@ -1065,6 +1068,23 @@ export function SecretaryView({
     async (item: PendingQueueItem) => {
       if (!bridge || queueBusyKey) return;
       const targetSecId = secretaryIdRef.current;
+      const queuedMsg = chatMessagesRef.current.find((m) => m.id === item.key);
+      const maxAtt = clampChatImageLimit(preferences.chatImageLimit);
+      const currentAtts = readDraftAttachmentsForScope({ scope: "secretary", secretaryId: targetSecId });
+      const existingAttIds = new Set(
+        currentAtts.map((entry) => entry.attachment?.id).filter((id): id is string => Boolean(id)),
+      );
+      const cap = checkQueueRestoreCapacity({
+        currentAttachments: currentAtts.length,
+        incomingAttachments: countNewIncomingAttachments(existingAttIds, queuedMsg?.attachments),
+        maxAttachments: maxAtt,
+        currentQuotes: quoteQueueRef.current.length,
+        incomingQuotes: queuedMsg?.quotes?.length ?? 0,
+      });
+      if (!cap.ok) {
+        onStatus(formatQueueCapacityError(cap), true);
+        return;
+      }
       const busyToken = `cancel:${item.key}`;
       setQueueBusyKey(busyToken);
       try {
@@ -1083,19 +1103,46 @@ export function SecretaryView({
           setDraft(mergedText);
           saveSecretaryDraft(targetSecId, mergedText);
         }
+        let partialWarn = "";
         const restoredQuotes = buildDraftQuotesFromMessage(cancelled?.quotes);
         if (restoredQuotes.length > 0) {
+          if (quoteQueueRef.current.length + restoredQuotes.length > 20) {
+            partialWarn = formatQueueCapacityError({
+              ok: false,
+              reason: "quotes",
+              remaining: Math.max(0, 20 - quoteQueueRef.current.length),
+              needed: restoredQuotes.length,
+              max: 20,
+            });
+          }
           updateQuoteQueue((prev) => [...prev, ...restoredQuotes].slice(0, 20));
         }
         if (cancelled?.attachments?.length) {
-          restoreUploadedDraftAttachments(
+          const beforeAtts = readDraftAttachmentsForScope({ scope: "secretary", secretaryId: targetSecId });
+          const neededAtts = countNewIncomingAttachments(
+            new Set(beforeAtts.map((e) => e.attachment?.id).filter((id): id is string => Boolean(id))),
+            cancelled.attachments,
+          );
+          const addedAtts = restoreUploadedDraftAttachments(
             { scope: "secretary", secretaryId: targetSecId },
             cancelled.attachments,
-            { bridge, maxCount: clampChatImageLimit(preferences.chatImageLimit) },
+            { bridge, maxCount: maxAtt },
           );
+          if (addedAtts < neededAtts) {
+            partialWarn = formatQueueCapacityError({
+              ok: false,
+              reason: "attachments",
+              remaining: Math.max(0, maxAtt - beforeAtts.length),
+              needed: neededAtts,
+              max: maxAtt,
+            });
+          }
         }
         setFocusComposerSignal((n) => n + 1);
-        onStatus(t("written.queue.cancelRestored", "已撤回排队消息并回填至输入框。"));
+        onStatus(
+          partialWarn || t("written.queue.cancelRestored", "已撤回排队消息并回填至输入框。"),
+          Boolean(partialWarn),
+        );
         await Promise.all([refresh({ silent: true }), onRefreshList()]);
       } catch (err) {
         if (mountedRef.current) {

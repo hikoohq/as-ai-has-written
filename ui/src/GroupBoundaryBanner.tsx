@@ -93,7 +93,7 @@ export const GroupBoundaryBanner = memo(function GroupBoundaryBanner({
                 </strong>
                 <div className="written-boundary-grants">
                   {grantTags.map((tag, idx) => (
-                    <span key={`${tag}-${idx}`} className="written-boundary-grant-pill">
+                    <span key={`${tag}-${idx}`} className="written-boundary-grant-pill" title={tag}>
                       {tag}
                     </span>
                   ))}

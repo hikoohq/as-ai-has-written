@@ -57,21 +57,11 @@
 }
 
 .written-pending-queue-main > .sp-status-badge {
-  flex: 0 0 auto;
-}
-
-.written-pending-queue-target {
-  flex: 0 0 auto;
-  max-width: 110px;
+  flex: 0 1 auto;
+  max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 1px 6px;
-  border-radius: var(--sp-radius-pill, 999px);
-  background: var(--sp-pane-tint);
-  border: 1px solid var(--sp-line);
-  font-size: var(--sp-text-data-tiny);
-  color: var(--sp-ink-2);
 }
 
 .written-pending-queue-text {
@@ -141,8 +131,7 @@
 }
 
 .written-boundary-grant-pill {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   max-width: 100%;
   padding: 1px 7px;
   border: 1px solid var(--sp-line-strong);
@@ -154,6 +143,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  vertical-align: middle;
 }
 
 .written-boundary-reason {
@@ -171,41 +161,7 @@
   flex: 0 0 auto;
 }
 
-/* ---- Relay Header Workspace Isolation Pill ------------------------------ */
-
-.relay-isolation-meta-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border: 1px solid var(--sp-line-strong);
-  border-radius: var(--sp-radius-pill, 999px);
-  background: var(--sp-paper-raised);
-  color: var(--sp-ink-2);
-  font-family: var(--sp-font-body);
-  font-size: var(--sp-text-data-tiny);
-  line-height: 1.4;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-}
-
-.relay-isolation-meta-btn.is-active {
-  border-color: var(--sp-accent);
-  background: var(--sp-selected);
-  color: var(--sp-ink);
-}
-
-.relay-isolation-meta-btn:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
 @media (max-width: 640px) {
-  .relay-isolation-meta-btn {
-    display: none;
-  }
-
   .written-pending-queue-row {
     flex-wrap: wrap;
     align-items: flex-start;
@@ -222,5 +178,11 @@
 
   .written-boundary-banner-stack {
     padding: 8px 10px 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .written-pending-queue-list {
+    max-height: 76px;
   }
 }

@@ -267,6 +267,7 @@ export function RelayCreateDrawer({
     <LightDialog
       open={open}
       size="md"
+      className="written-relay-create-dialog"
       busy={saving}
       onClose={onClose}
       eyebrow={t("written.relay.create.eyebrow", "多身份接力工作台 · <workspace>/.hikoo/relay/")}

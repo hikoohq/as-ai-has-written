@@ -4870,8 +4870,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.relay.isolation.pillOn": { "zh-CN": "工作区隔离", en: "Isolated" },
   "written.relay.isolation.pillOff": { "zh-CN": "未隔离", en: "Unisolated" },
   "written.relay.isolation.pillTitleOn": {
-    "zh-CN": "工作区隔离已开启：仅限当前工作区内写入，点击关闭",
-    en: "Workspace isolation is ON: writes restricted to this workspace. Click to turn off.",
+    "zh-CN": "工作区隔离已开启：已套用工作区策略，点击关闭",
+    en: "Workspace isolation is ON: workspace policy applied. Click to turn off.",
   },
   "written.relay.isolation.pillTitleOff": {
     "zh-CN": "默认不隔离：点击开启工作区隔离",
@@ -4879,8 +4879,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
   },
   "written.relay.isolation.menuLabel": { "zh-CN": "工作区隔离", en: "Workspace Isolation" },
   "written.relay.isolation.menuDesc": {
-    "zh-CN": "限制文件写入在当前工作区内，下一次发言时生效",
-    en: "Restrict file writes to this workspace (applies on next turn)",
+    "zh-CN": "套用当前工作区的安全策略，下一次发言时生效",
+    en: "Apply this workspace's sandbox policy (takes effect on next turn)",
   },
   "written.relay.isolation.enabledToast": {
     "zh-CN": "已开启工作区隔离，下一次发言时生效。",
@@ -4901,7 +4901,9 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.relay.isolation.switching": { "zh-CN": "正在更新工作区隔离…", en: "Updating workspace isolation…" },
   "written.queue.trayAria": { "zh-CN": "待发送队列", en: "Pending Queue" },
   "written.queue.trayTitle": { "zh-CN": "待发送队列 ({count})", en: "Pending Queue ({count})" },
+  "written.chat.startingMember": { "zh-CN": "{name} 正在启动…", en: "{name} starting…" },
   "written.queue.positionBadge": { "zh-CN": "排队中 #{n}", en: "Queued #{n}" },
+  "written.queue.positionBadgeFor": { "zh-CN": "排队中 #{n} · {target}", en: "Queued #{n} · {target}" },
   "written.queue.replyingBadge": { "zh-CN": "正在回复", en: "Replying" },
   "written.queue.mediaOrQuoteSummary": { "zh-CN": "[引用或附件消息]", en: "[Quoted or attachment message]" },
   "written.queue.promoteBtn": { "zh-CN": "打断并立即发送", en: "Interrupt & Send Now" },
@@ -4916,9 +4918,41 @@ const WRITTEN_MESSAGES: MessageBundle = {
     "zh-CN": "已打断当前回合，正在优先发送该条消息。",
     en: "Interrupted current turn and prioritized this message.",
   },
+  "written.queue.promoteQueuedHead": {
+    "zh-CN": "已将该条消息提至队首，当前回合结束后将优先发送。",
+    en: "Moved this message to the front of the queue; it will send as soon as the current turn finishes.",
+  },
   "written.queue.cancelRestored": {
     "zh-CN": "已撤回排队消息并回填至输入框。",
     en: "Removed from queue and restored to the composer.",
+  },
+  "written.queue.cancelAttachLimit": {
+    "zh-CN": "当前草稿剩余图片位不足（需 {needed} 张，剩余 {remaining}/{max}），已保留原排队消息；请先发送或清理草稿图片后再撤回。",
+    en: "Not enough image slots in the composer (need {needed}, {remaining}/{max} free). Original queued message kept; send or clear draft images first.",
+  },
+  "written.queue.cancelQuoteLimit": {
+    "zh-CN": "当前草稿剩余引用位不足（需 {needed} 段，剩余 {remaining}/{max}），已保留原排队消息；请先发送或清理草稿引用后再撤回。",
+    en: "Not enough quote slots in the composer (need {needed}, {remaining}/{max} free). Original queued message kept; send or clear draft quotes first.",
+  },
+  "written.queue.cancelTargetConflict": {
+    "zh-CN": "输入框已有面向其他成员的草稿，已保留原草稿与排队消息；请先发送或清空当前草稿后再撤回此条。",
+    en: "The composer already has a draft for a different recipient. Kept both intact; send or clear the current draft first.",
+  },
+  "written.queue.cancelReplyConflict": {
+    "zh-CN": "输入框正在回复另一条消息，已保留原草稿与排队消息；请先发送或取消当前回复后再撤回此条。",
+    en: "The composer is already replying to a different message. Kept both intact; send or cancel the current reply first.",
+  },
+  "written.relay.queue.restoredTargetBanner": {
+    "zh-CN": "撤回草稿将发往：{name}",
+    en: "Restored draft will send to: {name}",
+  },
+  "written.relay.queue.restoredTargetClear": {
+    "zh-CN": "清除定向",
+    en: "Clear target",
+  },
+  "written.relay.queue.restoreTargetUnavailable": {
+    "zh-CN": "原目标身份当前不可用，已阻止发送以防错发；请清除定向或等待空闲后切换身份再重试。",
+    en: "Original target identity is unavailable; send blocked to prevent misdelivery. Clear target or switch identity when idle.",
   },
   "written.boundary.regionAria": { "zh-CN": "跨界权限审批", en: "Boundary Access Approvals" },
   "written.boundary.requestTitle": { "zh-CN": "{name} 申请放宽边界", en: "{name} requested wider boundary access" },

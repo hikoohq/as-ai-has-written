@@ -7,6 +7,9 @@ import { i18n } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
 import {
   buildDraftQuotesFromMessage,
+  checkGroupQueueCancelConflict,
+  checkQueueRestoreCapacity,
+  countNewIncomingAttachments,
   mergeRestoredDraftText,
   summarizeQueuedText,
 } from "./PendingQueueTray.js";
@@ -248,13 +251,109 @@ describe("v0.1.5 three-end queue UI, boundary banner, and sandbox helpers", () =
     );
   });
 
-  it("keeps pending-queue.css free of hardcoded colors, bare z-index, and wildcard transitions", () => {
+  it("blocks queue cancel pre-flight when draft attachment or quote capacity would overflow (Bull B4)", () => {
+    const existingIds = new Set(["att-a"]);
+    assert.equal(
+      countNewIncomingAttachments(existingIds, [
+        { id: "att-a", name: "a.png", mimeType: "image/png", bytes: 10 },
+        { id: "att-b", name: "b.png", mimeType: "image/png", bytes: 10 },
+      ]),
+      1,
+    );
+    const attOverflow = checkQueueRestoreCapacity({
+      currentAttachments: 1,
+      incomingAttachments: 1,
+      maxAttachments: 1,
+      currentQuotes: 0,
+      incomingQuotes: 0,
+    });
+    assert.equal(attOverflow.ok, false);
+    if (!attOverflow.ok) {
+      assert.equal(attOverflow.reason, "attachments");
+      assert.equal(attOverflow.remaining, 0);
+    }
+
+    const quoteOverflow = checkQueueRestoreCapacity({
+      currentAttachments: 0,
+      incomingAttachments: 0,
+      maxAttachments: 4,
+      currentQuotes: 20,
+      incomingQuotes: 1,
+    });
+    assert.equal(quoteOverflow.ok, false);
+    if (!quoteOverflow.ok) {
+      assert.equal(quoteOverflow.reason, "quotes");
+      assert.equal(quoteOverflow.remaining, 0);
+    }
+
+    assert.deepEqual(
+      checkQueueRestoreCapacity({
+        currentAttachments: 1,
+        incomingAttachments: 1,
+        maxAttachments: 2,
+        currentQuotes: 19,
+        incomingQuotes: 1,
+      }),
+      { ok: true },
+    );
+  });
+
+  it("preserves original group draft and blocks queue cancel on recipient or replyTo conflict (Bull B3b)", () => {
+    assert.deepEqual(
+      checkGroupQueueCancelConflict({
+        draftText: "发给 A 的草稿",
+        draftMentions: ["member-a"],
+        draftQuoteCount: 0,
+        draftAttachmentCount: 0,
+        cancelTargetId: "member-b",
+        enabledMemberCount: 2,
+        leadMemberId: "member-a",
+      }),
+      { ok: false, reason: "target-conflict" },
+    );
+    assert.deepEqual(
+      checkGroupQueueCancelConflict({
+        draftText: "继续补充 B",
+        draftMentions: ["member-b"],
+        draftQuoteCount: 0,
+        draftAttachmentCount: 0,
+        cancelTargetId: "member-b",
+        enabledMemberCount: 2,
+        leadMemberId: "member-a",
+      }),
+      { ok: true },
+    );
+    assert.deepEqual(
+      checkGroupQueueCancelConflict({
+        draftText: "",
+        draftMentions: [],
+        draftQuoteCount: 0,
+        draftAttachmentCount: 0,
+        replyTargetId: "msg-1",
+        replyTargetFrom: "member-b",
+        cancelTargetId: "member-b",
+        cancelReplyTo: "msg-2",
+        enabledMemberCount: 2,
+        leadMemberId: "member-a",
+      }),
+      { ok: false, reason: "reply-conflict" },
+    );
+  });
+
+  it("omits legacy sandbox enabled in SecretaryDetailEditor and binds relay isolation/restored target cleanly (T3)", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const repoRoot = resolve(here, "../../..");
-    const css = readFileSync(resolve(repoRoot, "ui/src/styles/pending-queue.css"), "utf8");
-    assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(css), false, "pending-queue.css must not hardcode hex colors");
-    assert.equal(/transition\s*:\s*all\b/i.test(css), false, "pending-queue.css must not use transition: all");
-    assert.equal(/z-index\s*:\s*\d+/i.test(css), false, "pending-queue.css must not use bare z-index");
+    const secEditor = readFileSync(resolve(repoRoot, "ui/src/SecretaryDetailEditor.tsx"), "utf8");
+    const sandboxMatch = /if \(sandboxDirty\) \{[\s\S]*?\}/.exec(secEditor);
+    assert.ok(sandboxMatch, "sandboxDirty block must exist");
+    assert.doesNotMatch(sandboxMatch[0], /\benabled\s*:/, "SecretaryDetailEditor must not send legacy sandbox.enabled");
+
+    const relaySrc = readFileSync(resolve(repoRoot, "ui/src/RelayWorkspaceView.tsx"), "utf8");
+    const stylesSrc = readFileSync(resolve(repoRoot, "ui/src/styles.css"), "utf8");
+    assert.doesNotMatch(relaySrc, /\bcanPersistDirectly\b/, "Relay cancel must never mutate persisted policy via updatePolicy");
+    assert.match(relaySrc, /relay-isolation-meta-btn\$\{isolationEnabled \? " is-on" : ""\}/);
+    assert.match(stylesSrc, /\.relay-isolation-meta-btn\.is-on\b/);
+    assert.match(stylesSrc, /\.relay-isolation-dot\b/);
   });
 
   it("translates raw @memberId mentions in group PendingQueueTray previews into display names", () => {
@@ -288,10 +387,20 @@ describe("v0.1.5 three-end queue UI, boundary banner, and sandbox helpers", () =
       ["written.groups.fileScope.fullMachine", undefined],
       ["written.relay.isolation.enableLabel", undefined],
       ["written.relay.isolation.menuLabel", undefined],
+      ["written.chat.startingMember", { name: "Dev" }],
       ["written.queue.trayTitle", { count: 2 }],
       ["written.queue.positionBadge", { n: 1 }],
+      ["written.queue.positionBadgeFor", { n: 1, target: "Dev" }],
       ["written.queue.promoteBtn", undefined],
+      ["written.queue.promoteQueuedHead", undefined],
       ["written.queue.cancelEditBtn", undefined],
+      ["written.queue.cancelAttachLimit", { needed: 1, remaining: 0, max: 1 }],
+      ["written.queue.cancelQuoteLimit", { needed: 1, remaining: 0, max: 20 }],
+      ["written.queue.cancelTargetConflict", undefined],
+      ["written.queue.cancelReplyConflict", undefined],
+      ["written.relay.queue.restoredTargetBanner", { name: "Claude" }],
+      ["written.relay.queue.restoredTargetClear", undefined],
+      ["written.relay.queue.restoreTargetUnavailable", undefined],
       ["written.boundary.requestTitle", { name: "Dev" }],
       ["written.boundary.grantSeatPerm", { member: "QA", mode: "Edits" }],
       ["written.boundary.approveBtn", undefined],

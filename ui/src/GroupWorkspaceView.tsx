@@ -38,15 +38,19 @@ import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { buildInlineMentionTargets, formatMentionsToDisplayNames } from "./chat-mentions.js";
 import { ChatTimeline } from "./ChatTimeline.js";
 import { buildStringEntriesSignature } from "./chat-timeline-memo.js";
-import { Composer, type ComposerRestorePayload } from "./Composer.js";
+import { Composer, type ComposerDraftSnapshot, type ComposerRestorePayload } from "./Composer.js";
 import { DocsPanel } from "./DocsPanel.js";
 import { GroupBoundaryBanner } from "./GroupBoundaryBanner.js";
 import { GroupFallbackBanner } from "./GroupFallbackBanner.js";
 import {
   buildDraftQuotesFromMessage,
+  checkGroupQueueCancelConflict,
+  checkQueueRestoreCapacity,
+  countNewIncomingAttachments,
+  formatQueueCapacityError,
   type PendingQueueItem,
 } from "./PendingQueueTray.js";
-import { restoreUploadedDraftAttachments } from "./useChatAttachments.js";
+import { readDraftAttachmentsForScope, restoreUploadedDraftAttachments } from "./useChatAttachments.js";
 import { primarySeatAvatarHint, type PrimarySeatAvatarHint } from "./member-fallback.js";
 import { GroupServicesDrawer } from "./GroupServicesDrawer.js";
 import { formatUsageCompactTokens, GroupUsageDrawer } from "./GroupUsageDrawer.js";
@@ -199,6 +203,7 @@ export function GroupWorkspaceView({
   const previewNavSeqRef = useRef(0);
   const attachComposerFilesRef = useRef<((files: readonly File[]) => number) | null>(null);
   const restoreComposerDraftRef = useRef<((payload: ComposerRestorePayload) => void) | null>(null);
+  const inspectComposerDraftRef = useRef<(() => ComposerDraftSnapshot) | null>(null);
   const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
   const [sidebarOverlayOpen, setSidebarOverlayOpen] = useState(false);
   const [contextMemberId, setContextMemberId] = useState<string | null>(null);
@@ -757,6 +762,54 @@ export function GroupWorkspaceView({
       if (sep <= 0) return;
       const messageId = item.key.slice(0, sep);
       const to = item.key.slice(sep + 1);
+      const queuedMsg = data.chat?.events.find(
+        (ev): ev is ChatMessage => ev.type === "message" && ev.id === messageId,
+      );
+      const currentDraft = inspectComposerDraftRef.current?.() ?? { text: "", mentions: [], sendAsWhole: false };
+      const currentDraftAttachments = readDraftAttachmentsForScope({ scope: "group", workspaceId });
+      const conflict = checkGroupQueueCancelConflict({
+        draftText: currentDraft.text,
+        draftMentions: currentDraft.mentions,
+        draftQuoteCount: quoteQueueRef.current.length,
+        draftAttachmentCount: currentDraftAttachments.length,
+        replyTargetId: replyTargetRef.current?.id ?? null,
+        replyTargetFrom: replyTargetRef.current?.from ?? null,
+        cancelTargetId: to,
+        cancelReplyTo: queuedMsg?.replyTo ?? null,
+        enabledMemberCount,
+        leadMemberId: data.group?.leadMemberId ?? "",
+      });
+      if (!conflict.ok) {
+        onStatus(
+          conflict.reason === "reply-conflict"
+            ? t(
+                "written.queue.cancelReplyConflict",
+                "输入框正在回复另一条消息，已保留原草稿与排队消息；请先发送或取消当前回复后再撤回此条。",
+              )
+            : t(
+                "written.queue.cancelTargetConflict",
+                "输入框已有面向其他成员的草稿，已保留原草稿与排队消息；请先发送或清空当前草稿后再撤回此条。",
+              ),
+          true,
+        );
+        return;
+      }
+      const existingAttachIds = new Set(
+        currentDraftAttachments
+          .map((entry) => entry.attachment?.id)
+          .filter((id): id is string => Boolean(id)),
+      );
+      const cap = checkQueueRestoreCapacity({
+        currentAttachments: currentDraftAttachments.length,
+        incomingAttachments: countNewIncomingAttachments(existingAttachIds, queuedMsg?.attachments),
+        maxAttachments: clampChatImageLimit(preferences.chatImageLimit),
+        currentQuotes: quoteQueueRef.current.length,
+        incomingQuotes: queuedMsg?.quotes?.length ?? 0,
+      });
+      if (!cap.ok) {
+        onStatus(formatQueueCapacityError(cap), true);
+        return;
+      }
       const busyToken = `cancel:${item.key}`;
       setQueueBusyKey(busyToken);
       try {
@@ -764,6 +817,7 @@ export function GroupWorkspaceView({
         if (!cancelled) return;
         let restoredText = "";
         let restoredMentions: string[] = [];
+        let forceSendAsWhole = false;
         if (cancelled.parts && cancelled.parts.length > 0) {
           if (cancelled.parts.length === 1) {
             restoredText = [cancelled.preamble?.trim(), cancelled.parts[0].text.trim()]
@@ -782,9 +836,22 @@ export function GroupWorkspaceView({
         } else {
           restoredText = cancelled.xQuoteOnly || cancelled.xAttachmentOnly ? "" : cancelled.text;
           restoredMentions = cancelled.mentions ?? [];
+          if (enabledMemberCount > 1 && restoredText.includes("@") && restoredMentions.length > 0) {
+            forceSendAsWhole = true;
+          }
         }
+        let partialWarn = "";
         const restoredQuotes = buildDraftQuotesFromMessage(cancelled.quotes);
         if (restoredQuotes.length > 0) {
+          if (quoteQueueRef.current.length + restoredQuotes.length > 20) {
+            partialWarn = formatQueueCapacityError({
+              ok: false,
+              reason: "quotes",
+              remaining: Math.max(0, 20 - quoteQueueRef.current.length),
+              needed: restoredQuotes.length,
+              max: 20,
+            });
+          }
           setReplyTarget(null);
           updateQuoteQueue((prev) => [...prev, ...restoredQuotes].slice(0, 20));
         } else if (cancelled.replyTo && !replyTargetRef.current && quoteQueueRef.current.length === 0) {
@@ -794,22 +861,41 @@ export function GroupWorkspaceView({
           if (foundReply) setReplyTarget(foundReply);
         }
         if (cancelled.attachments?.length) {
-          restoreUploadedDraftAttachments(
+          const maxAtt = clampChatImageLimit(preferences.chatImageLimit);
+          const beforeAtts = readDraftAttachmentsForScope({ scope: "group", workspaceId });
+          const neededAtts = countNewIncomingAttachments(
+            new Set(beforeAtts.map((e) => e.attachment?.id).filter((id): id is string => Boolean(id))),
+            cancelled.attachments,
+          );
+          const addedAtts = restoreUploadedDraftAttachments(
             { scope: "group", workspaceId },
             cancelled.attachments,
-            { bridge, maxCount: clampChatImageLimit(preferences.chatImageLimit) },
+            { bridge, maxCount: maxAtt },
           );
+          if (addedAtts < neededAtts) {
+            partialWarn = formatQueueCapacityError({
+              ok: false,
+              reason: "attachments",
+              remaining: Math.max(0, maxAtt - beforeAtts.length),
+              needed: neededAtts,
+              max: maxAtt,
+            });
+          }
         }
         restoreComposerDraftRef.current?.({
           text: restoredText,
           mentions: enabledMemberCount > 1 ? restoredMentions : [],
+          ...(forceSendAsWhole ? { sendAsWhole: true } : {}),
         });
-        onStatus(t("written.queue.cancelRestored", "已撤回排队消息并回填至输入框。"));
+        onStatus(
+          partialWarn || t("written.queue.cancelRestored", "已撤回排队消息并回填至输入框。"),
+          Boolean(partialWarn),
+        );
       } finally {
         setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
       }
     },
-    [bridge, workspaceId, preferences.chatImageLimit, queueBusyKey, cancelQueuedChat, data.memberNames, data.chat?.events, enabledMemberCount, updateQuoteQueue, onStatus],
+    [bridge, workspaceId, preferences.chatImageLimit, queueBusyKey, cancelQueuedChat, data.group?.leadMemberId, data.memberNames, data.chat?.events, enabledMemberCount, updateQuoteQueue, onStatus],
   );
 
   const lifecycle = groupLifecycle(data.group ?? summary);
@@ -1464,6 +1550,7 @@ export function GroupWorkspaceView({
               onStatus={onStatus}
               attachFilesRef={attachComposerFilesRef}
               restoreDraftRef={restoreComposerDraftRef}
+              inspectDraftRef={inspectComposerDraftRef}
             />
           )}
         </div>

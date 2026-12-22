@@ -75,6 +75,13 @@ import {
 export interface ComposerRestorePayload {
   text: string;
   mentions?: string[];
+  sendAsWhole?: boolean;
+}
+
+export interface ComposerDraftSnapshot {
+  text: string;
+  mentions: string[];
+  sendAsWhole: boolean;
 }
 
 export interface ComposerProps {
@@ -114,6 +121,7 @@ export interface ComposerProps {
   onStatus: (text: string, error?: boolean) => void;
   attachFilesRef?: { current: ((files: readonly File[]) => number) | null };
   restoreDraftRef?: { current: ((payload: ComposerRestorePayload) => void) | null };
+  inspectDraftRef?: { current: (() => ComposerDraftSnapshot) | null };
 }
 
 export function Composer({
@@ -145,6 +153,7 @@ export function Composer({
   onStatus,
   attachFilesRef,
   restoreDraftRef,
+  inspectDraftRef,
 }: ComposerProps) {
   useUiLocale();
   const { preferences } = useUiPreferences();
@@ -195,6 +204,18 @@ export function Composer({
   }, [attachFilesRef, attachments.addFiles]);
 
   useEffect(() => {
+    if (!inspectDraftRef) return;
+    inspectDraftRef.current = () => ({
+      text: latestTextRef.current,
+      mentions: latestMentionsRef.current,
+      sendAsWhole: latestSendAsWholeRef.current,
+    });
+    return () => {
+      if (inspectDraftRef.current) inspectDraftRef.current = null;
+    };
+  }, [inspectDraftRef]);
+
+  useEffect(() => {
     if (!restoreDraftRef) return;
     restoreDraftRef.current = (payload) => {
       if (steerTarget) return;
@@ -203,11 +224,14 @@ export function Composer({
       const nextMentions = validMentions.length > 0
         ? [...new Set([...latestMentionsRef.current, ...validMentions])]
         : latestMentionsRef.current;
+      const nextSendAsWhole = payload.sendAsWhole === true ? true : latestSendAsWholeRef.current;
       latestTextRef.current = mergedText;
       latestMentionsRef.current = nextMentions;
+      latestSendAsWholeRef.current = nextSendAsWhole;
       setText(mergedText);
       setMentions(nextMentions);
-      saveChatDraft(workspaceId, mergedText, nextMentions, latestSendAsWholeRef.current);
+      if (nextSendAsWhole !== sendAsWhole) setSendAsWhole(nextSendAsWhole);
+      saveChatDraft(workspaceId, mergedText, nextMentions, nextSendAsWhole);
       requestAnimationFrame(() => {
         const el = textareaRef.current;
         if (!el) return;
@@ -219,7 +243,7 @@ export function Composer({
     return () => {
       if (restoreDraftRef.current) restoreDraftRef.current = null;
     };
-  }, [restoreDraftRef, steerTarget, workspaceId]);
+  }, [restoreDraftRef, sendAsWhole, steerTarget, workspaceId]);
 
   const mountedRef = useRef(true);
   const mentionOpenedByKeyRef = useRef(false);

@@ -912,7 +912,6 @@ export function SecretaryDetailEditor({
 
     if (sandboxDirty) {
       payload.sandbox = {
-        enabled: submitted.sandboxFileScope !== "full-machine",
         fileScope: submitted.sandboxFileScope,
         ...(submitted.sandboxFileScope === "workspace-plus"
           ? { extraWritePaths: [...submitted.sandboxExtraWritePaths] }

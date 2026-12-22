@@ -612,7 +612,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   const isStoppedQueued = del.status === "queued" && activeTarget && liveState === "stopped";
                   const queueState = item.deliveryQueueStates?.[`${del.messageId}\0${del.to}`];
                   const info = isStartingQueued
-                    ? { tone: "working" as StatusTone, label: `${name} 正在启动…`, canResend: false }
+                    ? { tone: "working" as StatusTone, label: t("written.chat.startingMember", "{name} 正在启动…", { name }), canResend: false }
                     : isStoppedQueued
                       ? { tone: "waiting" as StatusTone, label: t("written.chat.memberStandby", "{name} 待命", { name }), canResend: false }
                       : deliveryStatusInfo(del, name, sendingSet, steeringSet, queueState);
@@ -632,7 +632,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   return (
                     <span key={delKey} className="written-delivery-item">
                       <StatusBadge tone={info.tone} plain>{info.label}</StatusBadge>
-                      {isStoppedQueued && onStartMember && <Button size="small" variant="quiet" busy={startBusy} disabled={startBusy} onClick={() => onStartMember(del.to)}>启动</Button>}
+                      {isStoppedQueued && onStartMember && <Button size="small" variant="quiet" busy={startBusy} disabled={startBusy} onClick={() => onStartMember(del.to)}>{t("written.action.start", "启动")}</Button>}
                       {activeTarget && !exhausted && retryable && !uncertain && onRetryDelivery && <Button size="small" variant="quiet" busy={retryBusy} disabled={retryBusy} onClick={() => onRetryDelivery(del)}>重试</Button>}
                       {activeTarget && !exhausted && canConfirmResend && (
                         <Button size="small" variant="quiet" onClick={() => onRequestResend({ messageId: del.messageId, to: del.to, name, uncertain })}>{deliveryResendButtonLabel(uncertain)}</Button>

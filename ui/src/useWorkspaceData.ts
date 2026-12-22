@@ -613,12 +613,16 @@ export function useWorkspaceData({
     async (messageId: string, to?: string) => {
       if (!bridge) return;
       try {
-        await bridge.invoke("chat.promoteQueued", {
+        const res = await bridge.invoke<{ promoted?: boolean; interrupted?: boolean }>("chat.promoteQueued", {
           workspaceId,
           messageId,
           ...(to ? { to } : {}),
         });
-        onStatus(t("written.queue.promoteDone", "已打断当前回合，正在优先发送该条消息。"));
+        onStatus(
+          res?.interrupted === true
+            ? t("written.queue.promoteDone", "已打断当前回合，正在优先发送该条消息。")
+            : t("written.queue.promoteQueuedHead", "已将该条消息提至队首，当前回合结束后将优先发送。"),
+        );
         await Promise.all([
           loadChat().catch(() => undefined),
           loadStatuses().catch(() => undefined),

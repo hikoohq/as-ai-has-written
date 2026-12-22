@@ -253,7 +253,8 @@ body {
   }
   .written-sec-detail-bar .written-sec-approval-select,
   .written-detail-bar .relay-permission-select-wrap,
-  .written-detail-bar .relay-permission-select {
+  .written-detail-bar .relay-permission-select,
+  .written-detail-bar .relay-isolation-meta-btn {
     display: none;
   }
 }
@@ -5493,6 +5494,75 @@ b .written-mention-inline {
   min-width: 0;
   max-width: min(196px, 100%);
   flex: 0 1 auto;
+}
+
+.relay-isolation-meta-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-pill, 999px);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink-2);
+  font-family: var(--sp-font-body);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.relay-isolation-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: var(--sp-ink-3);
+  transition: background-color 140ms ease;
+}
+
+.relay-isolation-meta-btn.is-on {
+  border-color: var(--sp-tone-ok-border);
+  background: var(--sp-tone-ok-soft);
+  color: var(--sp-tone-ok-ink);
+  font-weight: 600;
+}
+
+.relay-isolation-meta-btn.is-on .relay-isolation-dot {
+  background: var(--sp-tone-ok);
+}
+
+.relay-isolation-meta-btn:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+
+.relay-isolation-meta-btn.is-on:disabled {
+  opacity: 0.88;
+}
+
+.written-relay-create-dialog .paper-drawer-body {
+  max-height: min(68vh, calc(100vh - 168px));
+  overflow-y: auto;
+}
+
+.written-relay-create-dialog .sp-form {
+  gap: 10px;
+}
+
+.relay-restored-target-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--sp-tone-waiting-border, var(--sp-line-gold));
+  border-radius: var(--sp-radius-s);
+  background: var(--sp-tone-waiting-soft, var(--sp-paper-raised));
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink);
 }
 
 .paper-select-popover:has(.paper-select-option-desc) {

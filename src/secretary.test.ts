@@ -30,6 +30,40 @@ import { deferred, fixtureContext, fixtureHost, fixturePlugin, groupCaller, logg
 
 const forbidden = { code: 'FORBIDDEN' };
 
+test('secretary promotes only the named message and preserves interrupted streaming text', async t => {
+  const f = await fixture(t, { writer: {} }), call = Members.prototype.call;
+  const started = deferred<Document>(), completed = deferred<Document>();
+  const sent: string[] = [];
+  t.after(() => completed.resolve({ accepted: true, complete: false }));
+  t.mock.method(Members.prototype, 'call', async function(this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.interrupt') {
+      completed.resolve({ accepted: true, complete: false, error: 'Turn interrupted.' });
+      return;
+    }
+    if (method !== 'harness.send') return call.call(this, method, params);
+    sent.push(String(params.text));
+    if (sent.length === 1) { started.resolve(params); return completed.promise; }
+    if (params.text === 'Interrupt without text') return { accepted: true, complete: false, error: 'Turn interrupted.' };
+    return { accepted: true, complete: true, text: 'reply' };
+  });
+  const send = (text: string) => f.secretary<{ messageId: string }>('writer', 'chat.send', { text, busyMode: 'queue' });
+  const first = await send('In progress');
+  const { sessionId } = await started.promise;
+  f.emit(String(sessionId), { type: 'text-delta', messageId: first.messageId, delta: '已读正文。' });
+  const one = await send('First queued'), two = await send('Second queued'), removed = await send('Discarded');
+  await assert.rejects(f.rpc('secretary.chat.cancelQueued', { id: 'writer', messageId: first.messageId }), { code: 'CONFLICT' });
+  const { message } = await f.rpc<{ message: SecretaryMessage }>('secretary.chat.cancelQueued', { id: 'writer', messageId: removed.messageId });
+  assert.equal(message.text, 'Discarded');
+  await f.rpc('secretary.chat.promoteQueued', { id: 'writer', messageId: two.messageId });
+  await until(async () => (await f.state('writer')).chat.some(row => row.replyToMessageId === one.messageId));
+  assert.deepEqual(sent, ['In progress', 'Second queued', 'First queued']);
+  const { chat } = await f.state('writer');
+  assert.ok(chat.some(row => row.role === 'secretary' && row.replyToMessageId === first.messageId && row.text === '已读正文。\n\n（已中断）'));
+  assert.ok(!chat.some(row => row.id === removed.messageId));
+  await send('Interrupt without text');
+  await until(async () => (await f.state('writer')).chat.some(row => row.role === 'system' && row.text === '已中断本轮回复'));
+});
+
 test('secretary approvals claim the planned workspace and apply template governance and initial task authorship', async t => {
   const f = await fixture(t, { chief: { name: 'Planner', permissions: { workspaceAndRepos: true } } });
   const secretaryId = 'chief';
@@ -2141,6 +2175,7 @@ test('host identity migration pins only seats and secretaries currently using th
   ] });
   const registry = new SecretaryStore(home);
   await registry.saveConfig({ ...await registry.requireConfig('old'), identity: 'replacement', fallbackOrigin: { identity: 'worker' }, permissionMode: undefined });
+  await registry.saveConfig({ ...await registry.requireConfig('explicit'), permissionMode: 'inherit' });
   const input = { identityId: 'worker' };
   await assert.rejects(f.rpc('groups.pinLegacyIdentityPermission', input), forbidden);
   const core = { callerKind: 'host', callerId: 'vortex.core' } as const;

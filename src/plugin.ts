@@ -3,7 +3,7 @@ import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { NotificationUpsertInput } from '@hikoo-core/ai-law-contracts';
-import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, hasIdentityNamePlaceholder, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, MARKET_CAPABILITY, notFound, registerErrorRefs, resolveIdentityNameTemplate, TERMINAL_TUI_EXITED_EVENT, type ChannelAccountBindSecretaryInput, type ChannelAccountBindSecretaryResponse, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
+import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, hasIdentityNamePlaceholder, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, MARKET_CAPABILITY, notFound, registerErrorRefs, resolveIdentityNameTemplate, SANDBOX_FILE_SCOPES, TERMINAL_TUI_EXITED_EVENT, type ChannelAccountBindSecretaryInput, type ChannelAccountBindSecretaryResponse, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { configDigest, object, readCatalog, resolveHikooHome, resolveWorkspaceArchived, workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
@@ -39,7 +39,8 @@ import { IdleWatcher } from './idle-watch.js';
 import { SessionAutoRotator } from './session-rotation.js';
 import { PatrolCoordinator } from './patrol.js';
 import { Secretary, secretaryMarketLocalOptions } from './secretary.js';
-import { assertActionWorkspace, assertIdleScope, assertManagedGroup, requireGroupActionMember, secretaryActionDenied, type SecretaryActionContext } from './secretary-actions.js';
+import { assertActionWorkspace, assertIdleScope, assertManagedGroup, isSecretaryDirectoryMethod, requireGroupActionMember, secretaryActionDenied, type SecretaryActionContext } from './secretary-actions.js';
+import { listSecretaryGroups } from './secretary-tools.js';
 import { chiefSecretaryRequired } from './secretary-permissions.js';
 import { callEchoes, memberContextInputSchema, readMemberContextView } from './context.js';
 import { LiveTurnTracker } from './live-turns.js';
@@ -95,6 +96,7 @@ const groupsCreateInput = z.object({
   orgChart: z.unknown().optional(),
   initialTask: initialTaskSchema.optional(),
   startMode: startModeSchema.optional(),
+  fileScope: z.enum(SANDBOX_FILE_SCOPES).optional(),
 });
 const groupsUpdateInput = workspaceInput.extend({ group: z.unknown(), orgChart: orgChartChangeInput.optional() });
 const labelValues = z.array(z.string());
@@ -166,6 +168,7 @@ const chatResendInput = z.object({
   messageId: nonEmptyStringSchema,
   confirmUncertain: z.boolean().optional(),
 });
+const queuedChatInput = workspaceInput.extend({ messageId: nonEmptyStringSchema, to: hikooIdSchema.optional() }).strict();
 const docReadInput = z.object({ workspaceId: hikooIdSchema, name: nonEmptyStringSchema });
 const progressSetInput = z.strictObject({ workspaceId: hikooIdSchema, progress: progressPatchSchema });
 const taskOverviewInput = z.strictObject({ workspaceIds: z.array(hikooIdSchema).optional() });
@@ -742,8 +745,9 @@ export const createAsAiHasWrittenPlugin = (
         return { ...group, ...locked, secretaryId };
       },
       async ({ snapshot, previous, group, newlyDisabled: disabledIds }) => {
-        if (previous.secretaryId !== group.secretaryId) {
-          await secretary.groupBindingChanged(snapshot.workspaceId, previous.secretaryId);
+        if (previous.secretaryId !== group.secretaryId || !isDeepStrictEqual(previous.coSecretaryIds ?? [], group.coSecretaryIds ?? [])) {
+          await secretary.groupBindingChanged(snapshot.workspaceId, previous.secretaryId,
+            [group.secretaryId, ...(previous.coSecretaryIds ?? []), ...(group.coSecretaryIds ?? [])], previous.secretaryId !== group.secretaryId);
         }
         for (const memberId of disabledIds) {
           await delivery.failQueuedForMember(snapshot, memberId, 'MEMBER_DISABLED');
@@ -1053,6 +1057,11 @@ export const createAsAiHasWrittenPlugin = (
       },
     }),
     'groups.update': ownUi({ input: groupsUpdateInput, handler: p => updateGroupSettings(p) }),
+    'groups.boundaryApprovals.list': ownUi({ input: workspaceInput, handler: p => chat.boundaryApprovals.list(p.workspaceId) }),
+    'groups.boundaryApprovals.decide': ownUi({
+      input: workspaceInput.extend({ approvalId: nonEmptyStringSchema, decision: z.enum(['approve', 'reject']) }).strict(),
+      handler: p => chat.boundaryApprovals.decide(p),
+    }),
     'groups.delete': ownUi({
       input: workspaceInput,
       handler: async ({ workspaceId }) => {
@@ -1064,7 +1073,7 @@ export const createAsAiHasWrittenPlugin = (
           patrol.forget(workspaceId);
           liveTurns.forgetGroup(workspaceId);
           members.forgetWorkspaceMetrics(workspaceId);
-          await secretary.groupBindingChanged(workspaceId, group.secretaryId);
+          await secretary.groupBindingChanged(workspaceId, group.secretaryId, group.coSecretaryIds);
           groupList = undefined;
         });
         scheduledTasks.disarmHost({ kind: 'group', workspaceId });
@@ -1169,7 +1178,7 @@ export const createAsAiHasWrittenPlugin = (
         return result;
       },
     }),
-    'chat.list': ownUi({ input: chatListInput, handler: p => chat.list(p) }),
+    'chat.list': ownUi({ input: chatListInput, handler: (p, caller) => chat.list(p, caller?.callerKind !== 'host') }),
     'chat.send': ownUi({ handler: p => chat.send(p) }),
     'attachments.upload': ownUi({ input: attachmentUploadInput, handler: p => {
       const { mimeType, dataBase64, width, height, name } = p;
@@ -1178,6 +1187,8 @@ export const createAsAiHasWrittenPlugin = (
     'attachments.read': ownUi({ input: attachmentReadInput, handler: p => withImageScope(p, scope => readImage(scope, p.id)) }),
     'chat.steer': ownUi({ input: chatSteerInput, handler: p => chat.steer(p) }),
     'chat.resend': ownUi({ input: chatResendInput, handler: p => chat.resend(p) }),
+    'chat.promoteQueued': ownUi({ input: queuedChatInput, handler: p => chat.promoteQueued(p) }),
+    'chat.cancelQueued': ownUi({ input: queuedChatInput, handler: p => chat.cancelQueued(p) }),
     'members.start': ownUi({
       input: memberInput,
       handler: async ({ workspaceId, memberId }) => {
@@ -1300,6 +1311,14 @@ export const createAsAiHasWrittenPlugin = (
     }, 'secretary-config'),
     'secretary.chat.send': ownUi({ input: secretarySendInputSchema,
       handler: p => secretary.send(p.secretaryId, p.text ?? '', p.quotes, p.attachments, undefined, p.commandMode, p.busyMode) }),
+    'secretary.chat.promoteQueued': ownUi({
+      input: z.strictObject({ id: hikooIdSchema, messageId: nonEmptyStringSchema }),
+      handler: p => secretary.promoteQueued(p.id, p.messageId),
+    }),
+    'secretary.chat.cancelQueued': ownUi({
+      input: z.strictObject({ id: hikooIdSchema, messageId: nonEmptyStringSchema }),
+      handler: p => secretary.cancelQueued(p.id, p.messageId),
+    }),
     'secretary.openDesktop': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.openDesktop(p.secretaryId) }),
     'secretary.session.start': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.start(p.secretaryId) }),
     'secretary.session.stop': ownUi({ input: secretaryTargetInputSchema, handler: p => secretary.stop(p.secretaryId) }),
@@ -1337,6 +1356,8 @@ export const createAsAiHasWrittenPlugin = (
     'relay.exitTui': ownUi({ input: relayInputs.exitTui, handler: p => relay.exitTui(p) }),
     'relay.openDesktop': ownUi({ input: relayInputs.openDesktop, handler: p => relay.openDesktop(p) }),
     'relay.stop': ownUi({ input: relayInputs.stop, handler: p => relay.stop(p) }),
+    'relay.promoteQueued': ownUi({ input: relayInputs.promoteQueued, handler: p => relay.promoteQueued(p) }),
+    'relay.cancelQueued': ownUi({ input: relayInputs.cancelQueued, handler: p => relay.cancelQueued(p) }),
     'relay.importHandoff': rpcMethod({
       capability: 'groups',
       access: echoesOrOwnUi,
@@ -1424,7 +1445,8 @@ export const createAsAiHasWrittenPlugin = (
     const { domain, method } = action, { secretaryId, author } = actor;
     if (alwaysBlockedSecretaryMethods.has(method) || method.startsWith('secretary.approvals.') || method.startsWith('hostMcp.') || method.startsWith('askUser.') ||
         !Object.hasOwn(methods, method)) throw secretaryActionDenied(method);
-    if (!actor.isChief && (action.scope === 'chief' || method.startsWith('secretary.'))) throw chiefSecretaryRequired(action.action);
+    if (!actor.isChief && (action.scope === 'chief' || method.startsWith('secretary.') && !isSecretaryDirectoryMethod(method)))
+      throw chiefSecretaryRequired(action.action);
     if (method === 'secretary.configure' || method === 'secretary.delete' || method === 'secretary.setChief' ||
         method === 'secretary.create' || method === 'secretary.setUserTags' || method === 'secretary.setGroups') {
       let deletedSecretaryId: string | undefined;
@@ -1456,6 +1478,11 @@ export const createAsAiHasWrittenPlugin = (
       return result;
     }
     if (method.startsWith('secretary.') && !(await secretary.activeGroupActor(secretaryId)).isChief) {
+      if (method === 'secretary.list') return { secretaries: await secretary.directory() };
+      if (method === 'secretary.get') {
+        const { secretaryId: target } = parseWithSchema(secretaryGetInputSchema, params, method);
+        return (await secretary.directory(target))[0];
+      }
       throw chiefSecretaryRequired(action.action);
     }
     if (params.secretaryId === secretaryId) {
@@ -1544,8 +1571,7 @@ export const createAsAiHasWrittenPlugin = (
     }
     if (domain === 'groupOperations') {
       if (method === 'groups.list') {
-        const groups = await managedActionGroups(actor);
-        return { groups, idleAlerts: await idleWatch.alerts(groups) };
+        return listSecretaryGroups(store, idleWatch, actor);
       }
       if (method === 'tasks.overview') {
         const { workspaceIds } = parseWithSchema(taskOverviewInput, params, method);

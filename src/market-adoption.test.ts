@@ -36,7 +36,7 @@ test('Market secretary persists setup recommendations while activation requires 
   assert.equal(summary.enabled, false);
   assert.deepEqual(summary.identityHint, identityHint);
   assert.deepEqual(summary.recommendedGovernance, recommendedGovernance);
-  assert.deepEqual(summary.soulSummary, { title: '守望', persona: '负责核对交付。', guidelines: ['先核对证据', '留下决策依据'] });
+  assert.deepEqual(summary.soulSummary, { source: 'soul', title: '守望', persona: '负责核对交付。', guidelines: ['先核对证据', '留下决策依据'] });
   assert.equal(summary.approvalMode, 'manual');
   assert.equal(summary.permissions.workspaceAndRepos, false);
   assert.equal((await f.state(id)).pendingSetup, true);

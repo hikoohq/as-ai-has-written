@@ -4,7 +4,7 @@ import { mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_STEER_REASONS, timeoutError, unavailable, type GatewayQuotaSnapshot, type HarnessTurnResult, type QuotaScopeKind, type QuotaSource, type QuotaState } from '@hikoo-core/ai-law-contracts';
-import { readSessionIndex, workspacePaths, writeResource, writeSessionIndex, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { readSessionIndex, readWorkspaceFile, workspacePaths, writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { groupImageScope, uploadImage } from './attachments.js';
 import type { Chat } from './chat.js';
@@ -13,7 +13,7 @@ import { PLUGIN_ID } from './contract.js';
 import { LiveTurnTracker, type UnreportedTurnNotice } from './live-turns.js';
 import { Members } from './members.js';
 import { writeProgressPatch } from './progress.js';
-import { deliveries, pair, route, teamPrompt, type Message } from './rules.js';
+import { deliveries, pair, route, teamPrompt, USER_QUEUE_CANCELLED, type Message } from './rules.js';
 import { DEFAULT_HANDOFF_TIMEOUT_MS, SessionAutoRotator } from './session-rotation.js';
 import { patrolSettings } from './store.js';
 import { Secretary } from './secretary.js';
@@ -36,6 +36,91 @@ function quotaAlertContext(t: TestContext) {
   });
   return { context, warning };
 }
+
+test('withdrawing one group recipient keeps the other delivery and narrows the draft', async t => {
+  const f = await groupFixture(t);
+  f.open('lead');
+  f.open('worker');
+  f.states.set('worker', 'running');
+  const workerPart = { to: ['worker'], text: 'Worker draft' };
+  const { messageId } = await f.send({ text: 'Shared request',
+    parts: [{ to: ['lead'], text: 'Lead draft' }, workerPart], busyMode: 'queue' });
+  await f.deliveredPrompt(messageId, 'lead');
+  const { message } = await f.chat.cancelQueued({ workspaceId: f.workspaceId, messageId, to: 'worker' });
+  assert.deepEqual(message.mentions, ['worker']);
+  assert.deepEqual([message.text, message.parts], ['Shared request', [workerPart]]);
+  const receipt = await f.receipts();
+  assert.equal(receipt.get(pair(messageId, 'worker'))?.reason, USER_QUEUE_CANCELLED);
+  assert.equal(receipt.get(pair(messageId, 'lead'))?.status, 'delivered');
+  const unread = await f.chat.tool('read_unread', {}, f.caller('worker')) as { messages: Message[] };
+  assert.ok(!unread.messages.some(row => row.id === messageId));
+  await assert.rejects(f.chat.resend({ workspaceId: f.workspaceId, messageId, to: 'worker' }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('group promotion sends exactly the selected queue entry ahead of the earlier entry', async t => {
+  const f = await groupFixture(t);
+  const original = f.store.host.callCapability.bind(f.store.host);
+  t.mock.method(f.store.host, 'callCapability', capabilityStub((method, params, capability, pluginId) => {
+    if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { interrupt: true } }];
+    if (method === 'harness.interrupt') { f.states.set('worker', 'idle'); return {}; }
+    return original(capability, method, params, { pluginId });
+  }));
+  f.open('worker');
+  f.states.set('worker', 'running');
+  const one = await f.send({ text: 'Earlier unit', mentions: ['worker'], busyMode: 'queue' });
+  const two = await f.send({ text: 'Promote this unit', mentions: ['worker'], busyMode: 'queue' });
+  assert.deepEqual((await f.chat.list({ workspaceId: f.workspaceId, limit: 1 })).queuedDeliveries.map(row => row.messageId), [one.messageId, two.messageId]);
+  await f.chat.promoteQueued({ workspaceId: f.workspaceId, messageId: two.messageId, to: 'worker' });
+  await until(async () => (await f.receipts()).get(pair(one.messageId, 'worker'))?.status === 'delivered');
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[0].text, /Promote this unit/);
+  assert.doesNotMatch(f.sent[0].text, /Earlier unit/);
+  assert.match(f.sent[1].text, /Earlier unit/);
+});
+
+test('boundary approval retries a failed sandbox write and creates one wake-up', async t => {
+  const f = await groupFixture(t), updates: Document[] = [], notices: Document[] = [];
+  let reject = true;
+  const original = f.store.host.callCapability.bind(f.store.host);
+  t.mock.method(f.store.host, 'callCapability', capabilityStub(async (method, params, capability, pluginId) => {
+    if (method === 'notifications.upsert') { notices.push(params); return {}; }
+    if (method === 'workspaces.updateSandbox') {
+      updates.push(params);
+      assert.equal(pluginId, 'hikoo.library-of-ai');
+      if (reject) throw failedPrecondition('Fixture save failed.');
+      const workspace = (await readWorkspaceFile(f.root))!;
+      await writeWorkspaceFile(f.root, { ...workspace, sandbox: { ...workspace.sandbox, ...(params.sandbox as object) } });
+      return {};
+    }
+    return original(capability, method, params, { pluginId });
+  }));
+  const request = () => f.chat.tool('request_boundary_access', { reason: 'Preview local output', allowedLocalPorts: [41200] }, f.caller('worker'));
+  const { approvalId } = await request() as { approvalId: string };
+  assert.deepEqual(await request(), { approvalId, status: 'pending' });
+  assert.equal(notices.length, 1);
+  const decide = () => f.chat.boundaryApprovals.decide({ workspaceId: f.workspaceId, approvalId, decision: 'approve' });
+  await assert.rejects(decide(), /Fixture save failed/);
+  assert.equal((await f.chat.boundaryApprovals.list(f.workspaceId)).items[0].status, 'pending');
+  reject = false;
+  assert.equal((await decide()).item.status, 'approved');
+  assert.equal((await decide()).item.status, 'approved');
+  assert.equal(updates.length, 2);
+  assert.deepEqual((await readWorkspaceFile(f.root))?.sandbox?.allowedLocalPorts, [41200]);
+  const { events } = await f.snapshot();
+  assert.equal(events.filter(row => row.type === 'message' && row.id === approvalId).length, 1);
+  assert.equal(events.filter(row => row.type === 'delivery' && row.messageId === approvalId && row.status === 'queued').length, 1);
+});
+
+test('read-only members can list their worktrees and cannot create or remove them', async t => {
+  const f = await groupFixture(t, { ...group, members: group.members.map(member => member.id === 'worker'
+    ? { ...member, permissionMode: 'read-only' } : member) });
+  stubCapabilities(t, f, { 'worktrees.list': () => [] });
+  const tool = (args: Document) => f.chat.tool('manage_worktree', args, f.caller('worker'));
+  assert.deepEqual(await tool({ action: 'list' }), { action: 'list', worktrees: [] });
+  await assert.rejects(tool({ action: 'list', memberId: 'lead' }), { code: 'FORBIDDEN' });
+  await assert.rejects(tool({ action: 'create', repoId: 'app', branch: 'work' }), { code: 'FORBIDDEN' });
+  await assert.rejects(tool({ action: 'remove', repoId: 'app' }), { code: 'FORBIDDEN' });
+});
 
 test('stateless members debounce reclaim after group and direct turns and reopen without history', { timeout: 5000 }, async t => {
   const f = await secretaryFixture(t), workspaceId = 'main', memberId = 'reviewer', seat = { workspaceId, memberId };

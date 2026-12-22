@@ -18,6 +18,7 @@ import { nonEmptyStringSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core
 import { HistorianJobRunner } from '@hikoo-core/ai-tide-core/knowledge-jobs';
 import { callEchoes } from './context.js';
 import { RelayStore } from './relay-store.js';
+import { cancelledQueueMessages, USER_QUEUE_CANCELLED } from './rules.js';
 import { chiefSecretaryRequired } from './secretary-permissions.js';
 import type { GroupStore } from './store.js';
 
@@ -160,7 +161,8 @@ async function collectSources({ root, workspace }: Location, relays: RelayStore,
     return readEvents(events);
   }).catch(error => { if (absent(error)) return []; throw error; }) : [];
   const group = await readGroup(root);
-  const chat: HistorianSource[] = messages.flatMap(event => event.type === 'message' && event.text.trim() ? [{
+  const cancelledMessages = cancelledQueueMessages(messages);
+  const chat: HistorianSource[] = messages.flatMap(event => event.type === 'message' && !cancelledMessages.has(event.id) && event.text.trim() ? [{
     id: event.id, kind: 'group', workspaceId: workspace.id, createdAt: event.ts, title: workspace.name + ' · ' + event.from,
     content: event.text,
   }] : []);
@@ -169,7 +171,11 @@ async function collectSources({ root, workspace }: Location, relays: RelayStore,
     const { events: file } = relayThreadPaths(root, threadId);
     const actual = await realpath(file).catch(error => { if (!absent(error)) throw error; });
     if (actual !== file) continue;
-    for (const event of await relays.events(relayThreadPaths(root, threadId), maxMessages)) {
+    const events = await relays.events(relayThreadPaths(root, threadId), maxMessages);
+    const cancelled = new Set(events.flatMap(event =>
+      event.type === 'error' && event.code === USER_QUEUE_CANCELLED && event.cancelledUserSeq !== undefined ? [event.cancelledUserSeq] : []));
+    for (const event of events) {
+      if (event.type === 'user' && cancelled.has(event.seq)) continue;
       const content = event.type === 'subagent-done' ? event.summary : event.type === 'user' || event.type === 'assistant' ? event.text : undefined;
       if (content?.trim()) sessions.push({
         id: threadId + ':' + event.seq, kind: 'session', workspaceId: workspace.id, createdAt: event.ts,

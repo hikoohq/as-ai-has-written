@@ -189,6 +189,7 @@ export class Members {
   private readonly autoRecoveries = new Map<string, AutoRecovery>();
   private readonly autoRecoveryRuns = new Map<string, Promise<void>>();
   private readonly lifecycle = new Map<string, { queue: SerialQueue; pending: number }>();
+  private readonly sandboxInvalidated = new Set<string>();
   private readonly starting = new Map<string, number>();
   private readonly bindingChanges = new Map<string, 'changing' | 'retry'>();
   private readonly worktrees = new Map<string, { root: string; result: Promise<MemberWorktrees | null>; expiresAt: number }>();
@@ -281,6 +282,10 @@ export class Members {
   }
   async scheduleIdleReclaim(workspaceId: string, memberId: string, sessionId: string) {
     if (this.disposed || !this.isCurrentSession(workspaceId, memberId, sessionId)) return;
+    if (this.sandboxNeedsRefresh(workspaceId, memberId)) {
+      await this.refreshInvalidatedSandbox(workspaceId, memberId);
+      return;
+    }
     const key = this.key(workspaceId, memberId);
     this.clearIdleReclaim(key);
     const reclaim: { timer?: NodeJS.Timeout } = {};
@@ -737,6 +742,45 @@ export class Members {
     else this.worktrees.delete(workspaceId);
   }
 
+  sandboxNeedsRefresh(workspaceId: string, memberId: string) {
+    return this.sandboxInvalidated.has(this.key(workspaceId, memberId));
+  }
+
+  async invalidateWorkspaceSandbox(workspaceId: string, memberIds?: readonly string[]) {
+    const ids = memberIds ?? (await this.store.project(workspaceId)).group.members.map(row => row.id);
+    for (const memberId of ids) this.sandboxInvalidated.add(this.key(workspaceId, memberId));
+    await Promise.all(ids.map(memberId => this.refreshInvalidatedSandbox(workspaceId, memberId)));
+  }
+
+  private async closeInvalidatedSandbox(key: string, session: Opened | undefined) {
+    if (!this.sandboxInvalidated.has(key)) return false;
+    if (session && (session.status.state !== 'idle' || this.directTurns.has(key) ||
+        this.takeoverDelivery?.busy(key) || this.tui.isInTui(key))) return false;
+    if (session) {
+      await this.closeSession(session.id);
+      this.forgetSession(key);
+    }
+    this.sandboxInvalidated.delete(key);
+    return Boolean(session);
+  }
+
+  async refreshInvalidatedSandbox(workspaceId: string, memberId: string) {
+    const key = this.key(workspaceId, memberId);
+    if (!this.sandboxInvalidated.has(key) || this.disposed) return;
+    try {
+      const closed = await this.change(key, async () => this.closeInvalidatedSandbox(key, await this.find(workspaceId, memberId)));
+      if (!closed) return;
+      const project = await this.store.workspaceGroup(workspaceId);
+      if (!project || !isActiveGroup(project)) return;
+      const queued = await this.store.inspectEvents(project, log => [...log.queuedDeliveries.values()].some(row => row.to === memberId));
+      if (queued) await this.start({ workspaceId, memberId });
+      this.store.changed(workspaceId);
+      this.takeoverDelivery?.kick(workspaceId, memberId);
+    } catch (error) {
+      this.logger.warn('Could not refresh a member sandbox.', { workspaceId, memberId, reason: problemReason(error) });
+    }
+  }
+
   loadMemberWorktrees(workspaceId: string, root: string) {
     const cached = this.worktrees.get(workspaceId);
     if (cached?.root === root && cached.expiresAt > performance.now()) return cached.result;
@@ -975,7 +1019,8 @@ export class Members {
     if (validateWake) await validateWake(project);
     if (project.workspaceArchived) throw failedPrecondition('请先恢复已归档的工作区。');
     if (recovery) this.requireAutoRecoveryTarget(workspaceId, memberId, project, recovery);
-    const existing = await this.find(workspaceId, memberId, undefined, project.root);
+    let existing = await this.find(workspaceId, memberId, undefined, project.root);
+    if (await this.closeInvalidatedSandbox(key, existing)) existing = undefined;
     const cold = isColdSession(existing);
     if (cold && !recovery) {
       this.cancelAutoRecovery(key);

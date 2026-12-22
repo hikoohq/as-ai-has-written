@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { failedPrecondition, hasIdentityNamePlaceholder, invalidArgument, isValidQuotaBucket, MARKET_MARKER, notFound, resolveIdentityNameTemplate, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
+import { failedPrecondition, hasIdentityNamePlaceholder, invalidArgument, isValidQuotaBucket, MARKET_MARKER, notFound, resolveIdentityNameTemplate, SANDBOX_FILE_SCOPES, SANDBOX_LOCAL_PORT_MODES, type SandboxPolicy, type ChannelAttachmentKind, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessSessionMetrics, type HarnessSessionStatus, type MarketProvenance, type PluginLogger,
   type QuotaAlertLevel, type QuotaScopeKind, type QuotaScopeRef, type QuotaUnit, type SecretarySoulSummary, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, readResource, resolveIdentity, validateAvatarUri, type GroupEvent, type Harness, type Identity, type Resource } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, readJsonFile, readJsonValidated, hikooIdSchema, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
@@ -126,6 +126,7 @@ export interface SecretaryConfig {
   fallbackRun?: FallbackRun;
   approvalMode?: SecretaryApprovalMode;
   permissionMode?: ExecutionPermissionMode;
+  sandbox?: SandboxPolicy;
   autonomousGroupControl?: boolean;
   permissions?: Partial<SecretaryPermissions>;
   sessionId?: string;
@@ -258,6 +259,7 @@ export interface AuthorSnapshot {
 }
 
 export interface SecretaryMessage {
+  xCancelled?: true;
   seq: number;
   id: string;
   ts: string;
@@ -379,6 +381,11 @@ const secretaryFallbackSettings = {
   fallbackIdentities: fallbackIdentitiesSchema.optional(),
   fallbackIdentityHints: z.unknown().transform(raw => parseFallbackIdentityHints(raw)).optional(),
 };
+const secretarySandboxSchema = z.strictObject({
+  fileScope: z.enum(SANDBOX_FILE_SCOPES).optional(),
+  extraWritePaths: z.array(z.string()).max(32).optional(),
+  localPortMode: z.enum(SANDBOX_LOCAL_PORT_MODES).optional(),
+});
 const storedSettings = {
   enabled: z.boolean().default(false),
   identity: z.string().optional(),
@@ -401,6 +408,7 @@ const storedSettings = {
   fallbackRun: fallbackRunSchema.optional(),
   approvalMode: secretaryApprovalModeSchema.optional(),
   permissionMode: executionPermissionModeSchema.optional(),
+  sandbox: secretarySandboxSchema.optional(),
   autonomousGroupControl: z.boolean().optional(),
   permissions: secretaryPermissionsPatchSchema.optional(),
   sessionId: z.string().optional(),
@@ -518,6 +526,7 @@ export const secretarySettingsSchema = z.object({
   ...secretaryFallbackSettings,
   approvalMode: secretaryApprovalModeSchema.optional(),
   permissionMode: executionPermissionModeSchema.nullable().optional(),
+  sandbox: secretarySandboxSchema.optional(),
   autonomousGroupControl: z.boolean().optional(),
   permissions: secretaryPermissionsPatchSchema.optional(),
   groupBindings: groupBindingsSchema.optional(),
@@ -854,12 +863,29 @@ export class SecretaryItemStore {
     );
   }
 
-  async readChat(): Promise<SecretaryMessage[]> {
+  private async readChatFile(): Promise<SecretaryMessage[]> {
     const content = await readFile(join(this.dir, 'chat.jsonl'), 'utf8').catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return '';
       throw error;
     });
     return content.split('\n').filter(Boolean).map(row => JSON.parse(row) as SecretaryMessage);
+  }
+
+  async readChat() { return (await this.readChatFile()).filter(row => !row.xCancelled); }
+
+  async markChatCancelled(messageId: string) {
+    const rows = await this.readChatFile();
+    const row = rows.find(row => row.id === messageId);
+    if (!row || row.xCancelled) return;
+    row.xCancelled = true;
+    const path = join(this.dir, 'chat.jsonl'), temporary = join(this.dir, '.chat-' + randomUUID() + '.tmp');
+    try {
+      await writeFile(temporary, rows.map(row => JSON.stringify(row) + '\n').join(''), { mode: 0o600, flag: 'wx' });
+      await rename(temporary, path);
+      this.chatTail = undefined;
+    } finally {
+      await unlink(temporary).catch(missing);
+    }
   }
 
   findChatMessage(messageId: string) {
@@ -937,7 +963,7 @@ export class SecretaryItemStore {
           if (!text || !terminated) continue;
           const row = JSON.parse(text) as SecretaryMessage;
           if (row.seq <= range.afterSeq) return;
-          if (row.seq <= range.throughSeq) yield row;
+          if (!row.xCancelled && row.seq <= range.throughSeq) yield row;
         }
       }
       return read(rows());
@@ -997,8 +1023,12 @@ export class SecretaryItemStore {
       for await (const { text, terminated } of jsonlRows(file, size)) {
         if (!text || !terminated) continue;
         if (before !== Infinity && Number(jsonlFields(text, seqField).seq) >= before) continue;
-        if (chat.length === pageSize) return { chat: chat.reverse(), hasMore: true };
-        chat.push(JSON.parse(text) as SecretaryMessage);
+        if (chat.length === pageSize) {
+          if (text.includes('"xCancelled"') && (JSON.parse(text) as SecretaryMessage).xCancelled) continue;
+          return { chat: chat.reverse(), hasMore: true };
+        }
+        const row = JSON.parse(text) as SecretaryMessage;
+        if (!row.xCancelled) chat.push(row);
       }
       return { chat: chat.reverse(), hasMore: false };
     }) ?? { chat: [], hasMore: false };

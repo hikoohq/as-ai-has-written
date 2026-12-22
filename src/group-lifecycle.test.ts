@@ -1,14 +1,64 @@
 import { strict as assert } from 'node:assert';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, realpath } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { readGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { readGroup, readSessionIndex, writeSessionIndex, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { deferred, groupCaller, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
 import { Members } from './members.js';
+import { PLUGIN_ID } from './contract.js';
 import { deliveries, pair } from './rules.js';
 
 const member = { workspaceId: 'main', memberId: 'lead' };
 type ChatPage = { events: GroupEvent[]; sending: string[] };
+
+for (const replaceIdentity of [false, true]) {
+  test(replaceIdentity ? 'changing identity then disabling and enabling resumes the empty member on an individual mention'
+    : 'stopping and starting a zero-turn member resumes its existing record', async t => {
+    const f = await secretaryFixture(t), workspaceId = 'main', memberId = 'helper', seat = { workspaceId, memberId };
+    const root = await realpath(f.root);
+    const caller = Members.prototype.call;
+    t.mock.method(Members.prototype, 'call', async function(this: Members, method: string, params: Document = {}) {
+      if (method === 'sessions.activeInWorkspace')
+        return [...f.live.values()].map(({ recordId }) => ({ memberId, recordId, cwd: root }));
+      const result = await caller.call(this, method, params);
+      if (method === 'sessions.openMember' && params.memberId === memberId) {
+        const binding = (await readGroup(f.root))!.members.find(row => row.id === memberId)!;
+        const { recordId, id } = result as { id: string; recordId: string };
+        const live = f.live.get(id)!;
+        const nativeSessionId = 'native-' + recordId;
+        live.status = { state: 'idle', nativeSessionId };
+        const previous = await readSessionIndex(f.root, memberId);
+        await writeSessionIndex(f.root, memberId, { specVersion: '1', current: recordId, records: [...previous?.records ?? [], {
+          id: recordId, identity: binding.identity, harnessId: 'test-cli', targetId: 'test-cli', harnessDir: root,
+          nativeSessionId, createdAt: new Date().toISOString(),
+          'x-vortex': { ownerPluginId: PLUGIN_ID, cwd: root, extra: params.extra },
+        }] });
+      }
+      return result;
+    });
+    const setIdentity = (identity: string) => f.rpc('groups.update', {
+      workspaceId, group: { ...secretaryGroup, members: [...secretaryGroup.members, { ...secretaryGroup.members[0], id: memberId, identity }] },
+    });
+    await setIdentity('worker');
+    const start = () => f.rpc<{ id: string }>('members.start', seat);
+    await start();
+    if (replaceIdentity) await setIdentity('replacement');
+    const index = await readSessionIndex(f.root, memberId);
+    assert.equal(index?.records.find(record => record.id === index.current)?.identity, replaceIdentity ? 'replacement' : 'worker');
+    assert.equal(f.called('harness.send').length, 0);
+    if (replaceIdentity) {
+      await f.rpc('members.setDisabled', { ...seat, disabled: true });
+      await f.rpc('members.setDisabled', { ...seat, disabled: false });
+    } else {
+      await f.rpc('members.stop', seat);
+      await start();
+    }
+    const { messageId } = await f.rpc<{ messageId: string }>('chat.send', { workspaceId, text: 'Can you continue?', mentions: [memberId] });
+    await until(async () => deliveries((await f.rpc<ChatPage>('chat.list', { workspaceId })).events).get(pair(messageId, memberId))?.status === 'delivered');
+    assert.deepEqual(f.called('sessions.resume').map(row => row.recordId), [index?.current]);
+    assert.equal(f.called('harness.send').length, 1);
+  });
+}
 
 test('groups.update and configure_member close an active seat and reopen it using the saved permission', async t => {
   const f = await secretaryFixture(t), { workspaceId } = member, memberId = 'helper';

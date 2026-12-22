@@ -12,7 +12,7 @@ import { Members, type SessionSummary } from './members.js';
 import { effectiveModelBuckets, isBlockingExhaustion, liveQuotaScope, quotaBucketLabel, quotaWarning, type GatewayQuota } from './quota.js';
 import type { FallbackTrigger } from './member-fallback.js';
 import { composePromptWithQuotes } from './quotes.js';
-import { AUTO_ROTATE_HANDOFF, canDispatch, ccContext, deliveries, deliveryResult, displayLine, IDLE_WATCH_LEAD, isIdleReminderCancelled, memberDisplayName, memberRef, mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, RUNTIME_FALLBACK_REQUEUE, SCHEDULED_TASK, secretaryAuthor, USER_INTERRUPT_QUEUED, USER_QUEUED, type Delivery, type DeliveryIntent, type Message } from './rules.js';
+import { AUTO_ROTATE_HANDOFF, canDispatch, ccContext, deliveries, deliveryResult, displayLine, groupDeliveryPriority, IDLE_WATCH_LEAD, isIdleReminderCancelled, memberDisplayName, memberRef, mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, RUNTIME_FALLBACK_REQUEUE, SCHEDULED_TASK, secretaryAuthor, USER_INTERRUPT_QUEUED, USER_QUEUED, type Delivery, type DeliveryIntent, type Message } from './rules.js';
 import type { SessionAutoRotator } from './session-rotation.js';
 import type { LiveTurnTracker } from './live-turns.js';
 
@@ -542,6 +542,11 @@ export class DeliveryQueue {
     if (this.closed || this.isInterrupting(key) || this.store.isArchiving(workspaceId) || this.isRotating(workspaceId, memberId) || this.members.isInTui(workspaceId, memberId) ||
       this.runtimeSettling.has(key) || this.steering.has(key) || (this.sending.has(key) && !steerable)) return;
     if (this.members.isChanging(workspaceId, memberId)) { this.scheduleRecheck(workspaceId, memberId); return; }
+    if (this.members.sandboxNeedsRefresh(workspaceId, memberId)) {
+      await this.members.refreshInvalidatedSandbox(workspaceId, memberId);
+      if (this.members.sandboxNeedsRefresh(workspaceId, memberId)) this.scheduleRecheck(workspaceId, memberId);
+      return;
+    }
     const previous = this.checks.get(key);
     if (previous) { previous.again = true; return; }
     const check = { again: false };
@@ -659,8 +664,7 @@ export class DeliveryQueue {
       const attempts: Attempt[] = [];
       let quoteTargets: Map<string, Message> | undefined;
       const idleWatchActive = idleSettings(snapshot.group).active;
-      const priority = (row: Delivery) => row.reason === AUTO_ROTATE_HANDOFF ? 0 : 1;
-      const pending = batch.pending.sort((a, b) => priority(a) - priority(b) ||
+      const pending = batch.pending.sort((a, b) => groupDeliveryPriority(a.reason) - groupDeliveryPriority(b.reason) ||
         (messages.get(a.messageId)?.seq ?? 0) - (messages.get(b.messageId)?.seq ?? 0));
       const interrupt = mode === 'send' && pending.find(row => row.reason === USER_INTERRUPT_QUEUED);
       for (const previous of interrupt ? [interrupt] : pending) {
@@ -823,7 +827,7 @@ export class DeliveryQueue {
         }
       }
       const send = await this.submitWhileActive(workspaceId, memberId, () => {
-        if (!this.members.canDispatchTo(workspaceId, memberId, sessionId)) return;
+        if (!this.members.canDispatchTo(workspaceId, memberId, sessionId) || this.members.sandboxNeedsRefresh(workspaceId, memberId)) return;
         this.pendingTurns.add(turnKey);
         const member = batch.group.members.find(row => row.id === memberId), anchor = batch.attempts[0].message;
         endTurn = this.options.liveTurns?.groupTurn(sessionId, { workspaceId, memberId, recordId, messageId,

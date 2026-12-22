@@ -334,6 +334,15 @@ export function parseSecretaryTool(tool: unknown, input: unknown): SecretaryTool
   return { name, input: parseWithSchema<unknown>(secretaryTools[name].schema, input, name) } as SecretaryToolCall;
 }
 
+const boundaryRequestSchema = z.strictObject({
+  reason: nonEmptyStringSchema.max(2000),
+  fileScope: z.enum(['workspace-plus', 'full-machine']).optional(),
+  extraWritePaths: z.array(nonEmptyStringSchema).min(1).max(32).optional(),
+  localPortMode: z.literal('all-local').optional(),
+  allowedLocalPorts: z.array(z.number().int().min(1).max(65535)).min(1).max(64).optional(),
+  seatPermission: z.strictObject({ memberId: hikooIdSchema.optional(), permissionMode: z.enum(['edits', 'full-access']) }).optional(),
+}).refine(({ reason: _reason, ...grants }) => Object.values(grants).some(value => value !== undefined), 'Request at least one boundary change.');
+
 const groupTools = {
   schedule_task: mcpTool(scheduleTaskInputSchema, scheduleDescription + ' The lead can name another enabled member as the target.'),
   ...scheduleActions,
@@ -346,6 +355,13 @@ const groupTools = {
     'Acknowledge only the previously read endSeq, then read up to 50 messages. Omit ackSeq to replay unread messages.', { idempotentHint: true }),
   list_members: mcpTool(noArgs,
     'List group members, bound secretaries, live session states, queued deliveries, cwd, repositories, worktrees, and idle-monitoring settings. Secretary contact tokens are returned to the lead and to other members when allowNonLeadSecretaryContact is enabled.', { readOnlyHint: true }),
+  manage_worktree: mcpTool(z.discriminatedUnion('action', [
+    z.strictObject({ action: z.literal('list'), repoId: hikooIdSchema.optional(), memberId: hikooIdSchema.optional() }),
+    z.strictObject({ action: z.literal('create'), repoId: hikooIdSchema, memberId: hikooIdSchema.optional(), branch: nonEmptyStringSchema, from: nonEmptyStringSchema.optional() }),
+    z.strictObject({ action: z.literal('remove'), repoId: hikooIdSchema, memberId: hikooIdSchema.optional() }),
+  ]), 'List, create or remove a worktree for your seat. The lead can specify another member. Read-only seats can list worktrees.'),
+  request_boundary_access: mcpTool(boundaryRequestSchema,
+    'Request a file, local port or seat permission change from the user. The request returns immediately. Continue when the result arrives.'),
   list_services: mcpTool(noArgs,
     'List services, preview URLs and port leases in your current workspace.', { readOnlyHint: true }),
   manage_service: mcpTool(z.strictObject({

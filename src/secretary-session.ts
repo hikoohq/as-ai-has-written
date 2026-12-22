@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   busy, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, invalidArgument, isVortexError, notSupported, timeoutError,
   type ChannelAttachment, type ChatImageAttachment, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessNativeCommand, type HarnessSessionMetrics, type HarnessSessionStatus, type HarnessSteerResult, type HarnessTurnEvent, type PluginLogger,
-  type HistorianFeatureMode, type QuotaScopeRef, type TerminalMode, type TerminalTuiExitedEvent,
+  type HistorianFeatureMode, type QuotaScopeRef, type SessionSandboxSpec, type TerminalMode, type TerminalTuiExitedEvent,
 } from '@hikoo-core/ai-law-contracts';
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
 import { readCatalog, resolveEffectivePermissionMode, resolveIdentity, resolveSessionRoute, type Catalog, type Document,
@@ -111,6 +111,8 @@ export class SecretarySlot {
   private sessionProblemReported = false;
   private disposed = false;
   private bootRecoveryPending = false;
+  private sandboxRevision = 0;
+  private appliedSandboxRevision = 0;
 
   constructor(readonly id: string, private readonly registry: SecretaryStore, private readonly chat: Chat,
     private readonly idleWatch: IdleWatcher, private readonly logger: PluginLogger, private readonly liveTurns: LiveTurnTracker,
@@ -430,11 +432,38 @@ export class SecretarySlot {
       return legacyBindingPermissionMode(config, (await readCatalog(this.store.home, ['identity'])).resources);
   }
 
+  private async sandboxSpec(config: SecretaryConfig): Promise<SessionSandboxSpec> {
+    const ownWorkspaceDir = join(this.item.dir, 'workspace');
+    const [{ isChief }, { managedGroupIds, coManagedGroupIds }] = await Promise.all([
+      this.registry.requireProfile(this.id), this.store.secretaryGroupBindings(this.id), mkdir(ownWorkspaceDir, { recursive: true, mode: 0o700 }),
+    ]);
+    return { scope: 'secretary', ownWorkspaceDir, isChief, managedWorkspaceIds: [...managedGroupIds, ...coManagedGroupIds],
+      ...(config.sandbox && { policy: config.sandbox }) };
+  }
+
+  markSandboxChanged() {
+    this.sandboxRevision++;
+    this.changed();
+  }
+
+  queueState() { return this.turns.queueState(!this.turns.hasRunning || this.active?.interrupt === true); }
+
+  async promoteQueued(messageId: string) {
+    const release = this.turns.holdDispatch();
+    try {
+      const result = await this.turns.promoteQueued(messageId, this.sessionEpoch, this.active?.interrupt === true);
+      if (this.turns.hasRunning) await this.interrupt();
+      return result;
+    } finally { release(); }
+  }
+
+  cancelQueued(messageId: string) { return this.turns.cancelQueued(messageId, this.sessionEpoch); }
+
   private async resume(config: SecretaryConfig, fingerprint: string, permissionMode: ExecutionPermissionMode | undefined, legacyFingerprint?: string) {
     if (!config.sessionRecordId || !config.identityFingerprint ||
         (config.identityFingerprint !== fingerprint && config.identityFingerprint !== legacyFingerprint)) return;
     try { return await this.members.call<Opened>('sessions.resume', {
-      recordId: config.sessionRecordId, secretaryId: this.id, permissionMode: permissionMode ?? 'inherit',
+      recordId: config.sessionRecordId, secretaryId: this.id, permissionMode: permissionMode ?? 'inherit', sandbox: await this.sandboxSpec(config),
     }); }
     catch (error) {
       const code = errorCode(error);
@@ -484,6 +513,8 @@ export class SecretarySlot {
       let opened: Opened | undefined, newChatAfterSeq: number | undefined;
       try {
         await closing;
+        const sandboxRevision = this.sandboxRevision;
+        const sandboxChanged = this.appliedSandboxRevision !== sandboxRevision;
         const stored = await this.config(), fallback = handoff?.fallback;
         if (fallback && !this.fallbackCurrent(fallback.expected, stored, epoch)) return;
         if (!adoptOnly && !handoff && !attachment && stored.fallbackRun?.stopped) throw failedPrecondition('秘书因额度耗尽已暂停。');
@@ -508,12 +539,13 @@ export class SecretarySlot {
         const quotaScope = harnessId ? quotaScopeForRoute(route, harnessId) : undefined;
         if (handoff && !fallback && (active !== (handoff.temporary ? undefined : handoff.previous) || handoff.previous?.fingerprint !== fingerprint))
           throw failedPrecondition(sessionChangedMessage);
-        if (!attachment && !handoff && active?.fingerprint === fingerprint) return active;
+        if (!attachment && !handoff && active?.fingerprint === fingerprint &&
+            (!sandboxChanged || this.turns.hasRunning || this.turnRunning || this.tui.isInTui(this.id))) return active;
         const live = !attachment && !handoff && !active && config.sessionId
           ? liveSessions?.find(row => row.id === config.sessionId) ??
             (await this.members.call<SessionSummary[]>('harness.listSessions').catch(() => [])).find(row => row.id === config.sessionId)
           : undefined;
-        if (live && config.sessionRecordId && config.identityFingerprint === fingerprint
+        if (live && !sandboxChanged && config.sessionRecordId && config.identityFingerprint === fingerprint
           && live.status.state !== 'exited' && live.status.state !== 'error') {
           this.adoptingSessionId = live.id;
           const adopted = await this.activeSession(
@@ -579,6 +611,7 @@ export class SecretarySlot {
           opened = await this.members.call<Opened>('sessions.open', {
             ...(identity.kind === 'identity' ? { identity: identity.id } : { harness: identity.id }),
             cwd, extra, secretaryId: this.id, hostMcp: [{ name: HOST_MCP_BY_SCOPE.secretary }], permissionMode: permissionMode ?? 'inherit',
+            sandbox: await this.sandboxSpec(config),
             ...(nativeSessionId ? { nativeSessionId } : {}),
             ...(predecessorRecordId && { predecessorRecordId }),
             ...(handoff && { handoff: { prompt: handoff.prompt, ...(predecessorRecordId && { previousRecordId: predecessorRecordId }) } }),
@@ -613,6 +646,7 @@ export class SecretarySlot {
             return true;
           });
           if (!committed) return false;
+          this.appliedSandboxRevision = sandboxRevision;
           this.setActive(session);
           this.problem = undefined;
           this.bindMetrics(session.recordId, session.status?.metrics);

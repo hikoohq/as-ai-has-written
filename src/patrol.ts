@@ -1,7 +1,7 @@
 import type { HarnessTurnEvent, PluginLogger } from '@hikoo-core/ai-law-contracts';
 import { readCatalog } from '@hikoo-core/ai-scroll-spec';
 import type { DeliveryQueue } from './delivery.js';
-import { deliveries, displayLine, idleWatchNotice, isIdleReminderCancelled, lastValidRoot, memberDisplayName, pair, secretaryAuthor,
+import { deliveries, displayLine, idleWatchNotice, isIdleReminderCancelled, lastValidRoot, memberDisplayName, pair, secretaryAuthor, USER_QUEUE_CANCELLED,
   type Delivery, type Message } from './rules.js';
 import { enabledMembers, patrolSettings, type GroupStore, type Project, type Snapshot } from './store.js';
 
@@ -49,7 +49,7 @@ export function patrolDeliveryIssues(snapshot: Project & Pick<Snapshot, 'events'
   const enabled = new Set(enabledMembers(snapshot.group).map(member => member.id));
   const failures = [...latest.values()].filter(row => {
     if (row.seq <= sinceSeq || !enabled.has(row.to) || isIdleReminderCancelled(row.reason)
-      || row.reason === 'TASK_SUPERSEDED' || row.reason === 'MEMBER_DISABLED') return false;
+      || row.reason === 'TASK_SUPERSEDED' || row.reason === 'MEMBER_DISABLED' || row.reason === USER_QUEUE_CANCELLED) return false;
     if (row.status === 'failed') return true;
     if (row.status !== 'unverified') return false;
     const key = delivery.members.key(snapshot.workspaceId, row.to);

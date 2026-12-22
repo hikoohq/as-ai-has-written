@@ -31,25 +31,26 @@ function contextChars(events: readonly RelayEvent[]) {
 type SyncPlan = { syncMode: 'reuse' } | { syncMode: 'delta'; events: RelayEvent[] } |
   { syncMode: 'full' | 'rebuild' | 'fallback-full'; summarizeThroughSeq?: number };
 
-function contextHistory(events: readonly RelayEvent[], previousSeq: number, beforeUserSeq: number) {
+export function relayContextHistory(events: readonly RelayEvent[], previousSeq: number, pendingUserSeqs?: ReadonlySet<number>) {
   const cancelled = new Set(events.flatMap(event =>
     event.type === 'error' && event.seq <= previousSeq && event.cancelledUserSeq !== undefined ? [event.cancelledUserSeq] : []));
   const anchor = (event: RelayEvent) => event.type === 'assistant' ? event.anchorSeq ?? event.seq : event.seq;
   return events.filter(event => event.seq <= previousSeq && contextEvent(event) &&
-    (event.type !== 'user' || event.seq < beforeUserSeq && !cancelled.has(event.seq)))
+    (event.type !== 'user' || !pendingUserSeqs?.has(event.seq) && !cancelled.has(event.seq)))
     .sort((a, b) => anchor(a) - anchor(b) || a.seq - b.seq);
 }
 
-export function planRelaySync({ events, previousSeq, beforeUserSeq = Infinity, participant, checkpoint, resumeFailed, coveredSeq, overrideChanged }: {
+export function planRelaySync({ events, previousSeq, pendingUserSeqs, participant, checkpoint, resumeFailed, coveredSeq, overrideChanged }: {
   events: readonly RelayEvent[]; previousSeq: number; participant?: RelayParticipantSession; checkpoint?: RelayCheckpoint;
-  beforeUserSeq?: number; resumeFailed?: boolean; coveredSeq?: number; overrideChanged?: boolean;
+  pendingUserSeqs?: ReadonlySet<number>; resumeFailed?: boolean; coveredSeq?: number; overrideChanged?: boolean;
 }): SyncPlan {
-  const history = contextHistory(events, previousSeq, beforeUserSeq);
+  const history = relayContextHistory(events, previousSeq, pendingUserSeqs);
   const throughSeq = checkpoint?.throughSeq ?? 0;
   const forceRebuild = participant?.resumeBlocked === true || overrideChanged === true;
   if (!forceRebuild && !resumeFailed && participant && throughSeq <= participant.lastSyncedSeq) {
-    const delta = history.filter(event => event.seq > (event.type === 'user'
-      ? participant.lastSyncedUserSeq ?? participant.lastSyncedSeq : participant.lastSyncedSeq) &&
+    const holes = new Set(participant.unsyncedUserSeqs);
+    const delta = history.filter(event => (event.type === 'user'
+      ? event.seq > (participant.lastSyncedUserSeq ?? participant.lastSyncedSeq) || holes.has(event.seq) : event.seq > participant.lastSyncedSeq) &&
       !(event.type === 'assistant' && identityKey(event.identityRef) === identityKey(participant.identityRef)));
     if (!delta.length) return { syncMode: 'reuse' };
     if (delta.length <= DELTA_STOP_LOSS_MAX_EVENTS && contextChars(delta) <= DELTA_STOP_LOSS_MAX_CHARS &&
@@ -92,9 +93,9 @@ function transcript(event: RelayEvent, imageBlock: string, maxPartChars?: number
 }
 
 export async function buildRelayContext(scope: AttachmentScope, events: readonly RelayEvent[], {
-  previousSeq = Infinity, beforeUserSeq = Infinity, checkpoint, delta, maxChars,
-}: { previousSeq?: number; beforeUserSeq?: number; checkpoint?: RelayCheckpoint; delta?: boolean; maxChars?: number } = {}) {
-  const history = contextHistory(events, previousSeq, beforeUserSeq);
+  previousSeq = Infinity, pendingUserSeqs, checkpoint, delta, maxChars,
+}: { previousSeq?: number; pendingUserSeqs?: ReadonlySet<number>; checkpoint?: RelayCheckpoint; delta?: boolean; maxChars?: number } = {}) {
+  const history = relayContextHistory(events, previousSeq, pendingUserSeqs);
   const throughSeq = checkpoint?.throughSeq ?? 0;
   const suffix = history.filter(event => event.seq > throughSeq);
   const recent = checkpoint && !suffix.length

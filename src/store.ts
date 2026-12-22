@@ -4,10 +4,10 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge,
+  alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, SANDBOX_FILE_SCOPES, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge,
 } from '@hikoo-core/ai-law-contracts';
 import { isPathWithin, KeyedSerialQueue, hikooIdSchema, z, parseWithSchema, runProcess } from '@hikoo-core/ai-tide-core';
-import { appendEvent, canonicalSandboxPath, checkId, createWorkspace, createWorkspaceInDefaultDir, inspectRelayCleanupGuard, normalizeUserTags, object, otherWorkspaceLocations, readCatalog, readCursors, readEvents, readGroup, readResource, readUserTagsFile, readWorkspaceFile, RESERVED_GROUP_MEMBER_IDS, resolveIdentity, resolveResourceUserTags, resolveTools, resolveWorkspaceArchived, validateGroup, validateWorkspaceFile, workspacePaths, writeGroup, writeWorkspaceFile, type Catalog, type Cursors, type Document, type Group, type GroupEvent, type GroupMember, type WorkspaceEntry, type WorkspaceRepo } from '@hikoo-core/ai-scroll-spec';
+import { appendEvent, canonicalSandboxPath, checkId, createWorkspace, createWorkspaceInDefaultDir, inspectRelayCleanupGuard, normalizeUserTags, object, otherWorkspaceLocations, readCatalog, readCursors, readEvents, readGroup, readResource, readUserTagsFile, readWorkspaceFile, RESERVED_GROUP_MEMBER_IDS, resolveIdentity, resolveResourceUserTags, resolveTools, resolveWorkspaceArchived, validateGroup, validateWorkspaceFile, workspacePaths, writeGroup, writeWorkspaceFile, type Catalog, type Cursors, type Document, type Group, type GroupEvent, type GroupMember, type WorkspaceEntry, type WorkspaceRepo, type WorkspaceSandboxPolicy } from '@hikoo-core/ai-scroll-spec';
 import { DEFAULT_GROUP_RULES, memberDisplayName, memberRef, memberTools, type DeliveryIntent, type IdleWatchNotice, type Message, type MessagePart, type SecretaryAuthor } from './rules.js';
 import { ChatEventLog, ChatEventReader, type ChatWindowInput, type InspectChatEvents } from './chat-events.js';
 import { fallbackConfigSchema, fallbackIdentitiesSchema, idleWatchConfigSchema, initialTaskSchema, memberMemoryModeSchema, sessionRotationConfigSchema,
@@ -18,7 +18,7 @@ import { prepareOrgChartChange, removeOrgChartFile, type OrgChartChange, type Or
 import { readProgress, writeProgressPatch } from './progress.js';
 import { RelayStore } from './relay-store.js';
 export { canContactSecretary } from './rules.js';
-type WorkspaceRegistrationInput = { id?: string; name: string; repos: WorkspaceRepo[]; rootPath?: string; tags?: string[] } &
+type WorkspaceRegistrationInput = { id?: string; name: string; repos: WorkspaceRepo[]; rootPath?: string; tags?: string[]; sandbox?: WorkspaceSandboxPolicy } &
   z.infer<typeof workspaceTargetFields>;
 export type QueueLike = {
   run<T>(task: () => Promise<T>): Promise<T>;
@@ -429,10 +429,11 @@ export class GroupStore {
   }
   async chatPage(workspaceId: unknown, input: ChatWindowInput) {
     const project = await this.project(workspaceId);
-    const [{ deliveredCursors, ...page }, cursors] = await Promise.all([
-      this.chatReader(project).page(input), readCursors(project.root),
+    const reader = this.chatReader(project);
+    const [{ deliveredCursors, ...page }, cursors, queue] = await Promise.all([
+      reader.page(input), readCursors(project.root), reader.inspect((log, read) => log.queueState(read)),
     ]);
-    return { group: project.group, cursors: mergeDeliveredCursors(project.group, cursors, deliveredCursors), ...page };
+    return { group: project.group, cursors: mergeDeliveredCursors(project.group, cursors, deliveredCursors), ...page, ...queue };
   }
   private async workspacesSignature(): Promise<string | undefined> {
     try {
@@ -614,7 +615,7 @@ export class GroupStore {
     };
     return { groups, projects, workspaces, identities, tools, defaultRules: DEFAULT_GROUP_RULES, issues };
   }
-  private async provisionWorkspace(rawWorkspace: unknown): Promise<{ id: string; name: string; rootPath: string; userTags: string[] }> {
+  private async provisionWorkspace(rawWorkspace: unknown, sandbox?: WorkspaceSandboxPolicy): Promise<{ id: string; name: string; rootPath: string; userTags: string[] }> {
     const value = object(rawWorkspace, 'workspace');
     const name = text(value.name, 'name');
     if (value.rootPath !== undefined && typeof value.rootPath !== 'string') throw invalidArgument('rootPath must be a string.');
@@ -629,6 +630,7 @@ export class GroupStore {
       ...(rootPath !== undefined ? { rootPath } : {}),
       repos: (value.repos ?? []) as WorkspaceRepo[],
       ...(tags?.length ? { tags } : {}),
+      ...(sandbox && { sandbox }),
     };
     let created: { id: string; rootPath?: string };
     for (let attempt = 1; ; attempt++) {
@@ -659,6 +661,8 @@ export class GroupStore {
   }
   async create(p: Document, validateSecretary?: (id: string) => Promise<void>) {
     const group = groupDocument(p.group);
+    const fileScope = parseWithSchema(z.enum(SANDBOX_FILE_SCOPES).optional(), p.fileScope, 'fileScope');
+    const sandbox: WorkspaceSandboxPolicy = { fileScope: fileScope ?? 'workspace', enabled: fileScope !== 'full-machine' };
     const initialTask = parseWithSchema(initialTaskSchema.optional(), p.initialTask, 'initialTask');
     if (initialTask?.owner && !enabledMembers(group).some(member => member.id === initialTask.owner))
       throw invalidArgument('The initial task owner must be an enabled member of the new group.');
@@ -673,9 +677,9 @@ export class GroupStore {
       if (p.workspaceId !== undefined) {
         if (p.workspace !== undefined) throw invalidArgument('Choose an existing workspace or create one.'); workspaceId = id(p.workspaceId);
       } else {
-        ({ id: workspaceId } = await this.provisionWorkspace(p.workspace));
+        ({ id: workspaceId } = await this.provisionWorkspace(p.workspace, fileScope === undefined ? undefined : sandbox));
       }
-      const { root } = await this.location(workspaceId);
+      const { root, workspace } = await this.location(workspaceId);
       if (await readGroup(root)) throw alreadyExists('Workspace already contains a project group.');
       if ((await this.relayStore.threadIds(root)).length > 0) {
         throw failedPrecondition('该工作区已用于多身份接力工作台，新建项目组请改选或新建独立工作区。', {
@@ -683,6 +687,8 @@ export class GroupStore {
           workspaceId,
         });
       }
+      if (workspace.sandbox === undefined || p.workspaceId !== undefined && fileScope !== undefined)
+        await writeWorkspaceFile(root, { ...workspace, sandbox: { ...workspace.sandbox, ...sandbox } });
       await writeGroup(root, group);
       this.eventLogs.delete(workspaceId);
       this.changed(workspaceId, { groupChanged: true, secretaryId: group.secretaryId });

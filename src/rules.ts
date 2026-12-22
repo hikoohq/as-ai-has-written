@@ -99,7 +99,7 @@ export function composeMessage(p: { text?: string; parts?: MessagePart[]; quotes
   return { content, preamble, parts, partTargets: [...new Set(parts.flatMap(part => part.to))] };
 }
 export const pair = (messageId: string, to: string) => JSON.stringify([messageId, to]);
-export function deliveries(events: GroupEvent[]): Map<string, Delivery> {
+export function deliveries(events: readonly GroupEvent[]): Map<string, Delivery> {
   const latest = new Map<string, Delivery>();
   for (const event of events) if (event.type === 'delivery') latest.set(pair(event.messageId, event.to), event);
   return latest;
@@ -163,12 +163,29 @@ export function projectMessageText(message: Message, memberId: string, fallback 
   }
   return message.preamble || fallback;
 }
-export function readWindow(events: GroupEvent[], cursor: number, ackSeq?: number): { cursor: number; messages: Message[]; endSeq: number } {
+export function cancelledQueueMessages(events: readonly GroupEvent[], readerMemberId?: string) {
+  const cancelled = new Set<string>(), stillVisible = new Set<string>(), cancelledForReader = new Set<string>();
+  for (const receipt of deliveries(events).values()) {
+    if (receipt.reason === USER_QUEUE_CANCELLED) {
+      cancelled.add(receipt.messageId);
+      if (receipt.to === readerMemberId) cancelledForReader.add(receipt.messageId);
+    } else {
+      stillVisible.add(receipt.messageId);
+    }
+  }
+  for (const id of stillVisible) cancelled.delete(id);
+  for (const id of cancelledForReader) cancelled.add(id);
+  return cancelled;
+}
+
+export function readWindow(events: GroupEvent[], cursor: number, ackSeq?: number, readerMemberId?: string): { cursor: number; messages: Message[]; endSeq: number } {
   const max = events.at(-1)?.seq ?? 0;
   if (ackSeq !== undefined && ackSeq > max)
     throw invalidArgument('ackSeq must be an existing sequence number.');
   const nextCursor = Math.max(cursor, ackSeq ?? 0);
-  const messages = events.filter((e): e is Message => e.type === 'message' && e.seq > nextCursor).slice(0, 50);
+  const cancelled = cancelledQueueMessages(events, readerMemberId);
+  const messages = events.filter((e): e is Message =>
+    e.type === 'message' && e.seq > nextCursor && !cancelled.has(e.id)).slice(0, 50);
   return { cursor: nextCursor, messages, endSeq: messages.at(-1)?.seq ?? nextCursor };
 }
 export function mustDeliverBehindCursor(reason?: string): boolean {
@@ -181,6 +198,8 @@ export const RUNTIME_FALLBACK_REQUEUE = 'RUNTIME_FALLBACK_REQUEUE';
 export const SCHEDULED_TASK = 'SCHEDULED_TASK';
 export const USER_QUEUED = 'USER_QUEUED';
 export const USER_INTERRUPT_QUEUED = 'USER_INTERRUPT_QUEUED';
+export const USER_QUEUE_CANCELLED = 'USER_QUEUE_CANCELLED';
+export const groupDeliveryPriority = (reason?: string) => reason === USER_INTERRUPT_QUEUED ? -1 : reason === AUTO_ROTATE_HANDOFF ? 0 : 1;
 export function pendingBatch(events: GroupEvent[], memberId: string, cursor: number): { pending: Delivery[]; messages: Message[]; endSeq: number } {
   const pending = [...deliveries(events).values()].filter(d => d.to === memberId && d.status === 'queued');
   const byMessage = new Map(pending.map(d => [d.messageId, d]));
@@ -219,18 +238,21 @@ export function ccContext(
   }
   if (upToSeq <= floor) return { messages: [], total: 0 };
   const attemptIds = new Set(attempts.map(a => a.message.id));
+  const cancelled = cancelledQueueMessages(events, memberId);
   const matched = events.filter((e): e is Message =>
     e.type === 'message'
     && e.seq > floor && e.seq < upToSeq
-    && !attemptIds.has(e.id)
+    && !attemptIds.has(e.id) && !cancelled.has(e.id)
     && e.from !== memberId
     && Array.isArray((e as Message).cc) && (e as Message).cc!.includes(memberId),
   );
   return { messages: matched.slice(-CC_CONTEXT_LIMIT), total: matched.length };
 }
 export function secretaryCcContext(events: readonly GroupEvent[], secretaryId: string, floor: number, upToSeq?: number) {
+  const cancelled = cancelledQueueMessages(events);
   return events.filter((event): event is Message => event.type === 'message'
     && event.seq > floor && (upToSeq === undefined || event.seq < upToSeq)
+    && !cancelled.has(event.id)
     && Array.isArray(event.xSecretaryCc) && event.xSecretaryCc.includes(secretaryId))
     .slice(-CC_CONTEXT_LIMIT)
     .map(message => ({

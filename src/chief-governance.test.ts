@@ -618,7 +618,7 @@ test('T5 ordinary boundaries, permanent denials and live chief checks are enforc
   const f = await secretaryFixture(t, { chief: { approvalMode: 'auto-routine' }, deputy: { approvalMode: 'auto-all' } });
   await f.bind('deputy', 'main');
   const [asChief, asDeputy] = await Promise.all(['chief', 'deputy'].map(async id => invokeFrom(f, (await f.start(id)).session.recordId!)));
-  for (const action of ['secretary.list', 'secretary.get', 'secretary.configure', 'secretary.delete', 'secretary.setGroups',
+  for (const action of ['secretary.configure', 'secretary.delete', 'secretary.setGroups',
     'templates.setUserTags', 'listPrefs.setMany', 'listPrefs.archiveCompleted']) {
     await assert.rejects(asDeputy(action, chief), forbidden('CHIEF_SECRETARY_REQUIRED', action));
   }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { resolveMediaAttachmentPath } from './attachments.js';
 import {
   alreadyExists, conflict, failedPrecondition, forbidden, invalidArgument, isQuotaWindowShortLabel, isVortexError, MARKET_MARKER, notFound, summarizeSecretarySoul,
@@ -9,7 +10,8 @@ import {
   type TerminalMode, type TerminalTuiExitedEvent, type UnifiedQuotaSnapshot, type UserTagsStoreFile,
 } from '@hikoo-core/ai-law-contracts';
 import { configDigest, issueCodes, legacyPermissionIdentity, normalizeUserTags, readCatalog, readGroup, readMarketAdoptedIds, readUserTagsFile,
-  resolveEffectivePermissionMode, resolveIdentity, resolveResourceUserTags, resolveSessionRoute, writeGroup, type Catalog, type Document } from '@hikoo-core/ai-scroll-spec';
+  resolveEffectivePermissionMode, resolveIdentity, resolveResourceUserTags, resolveSessionRoute, resolveWorkspaceExtraWritePaths,
+  validateWorkspaceSandboxPolicy, writeGroup, type Catalog, type Document } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema, SerialQueue, type KeyedSerialQueue, type z } from '@hikoo-core/ai-tide-core';
 import type { Chat } from './chat.js';
 import { askUserUnavailable, type AskUserCoordinator } from './ask-user.js';
@@ -226,6 +228,22 @@ export class Secretary {
       this.summary(config, config.id === chiefSecretaryId, counts.get(config.id) ?? 0, channelCounts?.get(config.id) ?? 0, tags, catalog, fallback, adopted.secretary))) };
   }
 
+  async directory(target?: string) {
+    const [{ items, chiefSecretaryId }, { groups }, { resources }] = await Promise.all([
+      this.registry.readRegistry(), this.store.listGroupRows(), readCatalog(this.store.home, ['identity', 'harness']),
+    ]);
+    if (target && !items.some(config => config.id === target))
+      throw notFound('秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
+    return items.filter(config => !target || config.id === target).map(config => ({
+      id: config.id, name: secretaryDisplayName(config, resolveMemberIdentityName(config, resources)),
+      bio: config.bio ?? '', isChief: config.id === chiefSecretaryId,
+      managedProjects: groups.filter(group => hasGroupSecretary(group, config.id)).map(group => ({
+        workspaceId: group.workspaceId, name: group.name, lifecycle: group.lifecycle ?? 'active',
+        role: group.secretaryId === config.id ? 'primary' as const : 'co' as const,
+      })),
+    }));
+  }
+
   private async summary(config: SecretaryConfig, isChief: boolean, groupCount: number, channelCount: number, tags: UserTagsStoreFile,
     catalog: Catalog, fallback: Awaited<ReturnType<Secretary['fallbackContext']>>, adoptedSecretaries: ReadonlySet<string>,
   ): Promise<SecretarySummary & { fallbackIdentities?: string[] }> {
@@ -280,11 +298,12 @@ export class Secretary {
     const { info: session, rawStatus } = slot.sessionInfoSnapshot();
     slot.scheduleStatusRefresh();
     const [{ chat: rows, hasMore, approvals: storedApprovals }, soul, memory, { managedGroupIds, coManagedGroupIds },
-      tags, catalog, adopted, adapters] = await Promise.all([
+      tags, catalog, adopted, adapters, queue] = await Promise.all([
       slot.item.readPage(Math.min(limit, 200), Infinity),
       slot.item.readMarkdown('SOUL.md'), slot.item.readMarkdown('MEMORY.md'), this.store.secretaryGroupBindings(id),
       readUserTagsFile(this.store.home), this.bindingCatalog(), readMarketAdoptedIds(this.store.home),
       this.chat.delivery.members.adapters().catch(() => undefined),
+      slot.queueState(),
     ]);
     const approvals = storedApprovals.filter(row => isSecretaryApprovalVisible(row, this.historianMode));
     const [chat, nativeCommands, fallback] = await Promise.all([
@@ -304,7 +323,7 @@ export class Secretary {
       patrolIntervalMinutes: config.patrolIntervalMinutes ?? 0, approvalMode, autonomousGroupControl, permissions },
       isChief, approvalMode, autonomousGroupControl, permissions, pendingSetup: secretaryPendingSetup(config, catalog, fallback),
       ...(legacyPermissionMode !== undefined && { legacyPermissionMode }),
-      session, soul, memory, chat, hasMore, oldestSeq: chat[0]?.seq ?? null, approvals, pendingApprovals: pendingApprovalCount(approvals),
+      session, soul, memory, chat, hasMore, oldestSeq: chat[0]?.seq ?? null, approvals, pendingApprovals: pendingApprovalCount(approvals), ...queue,
       ...(nativeCommands && { nativeCommands }), ...(tuiHistory && { tuiHistory }),
       managedGroupIds, coManagedGroupIds, fromMarket: Boolean(config[MARKET_MARKER] || adopted.secretary.has(id)), ...profileLabels(config, tags), nodeId: 'local' as const,
       ...(liveTurn ? { liveTurn } : {}), ...(quotaScope && { quotaScope }), ...(quota && { quota }),
@@ -317,6 +336,9 @@ export class Secretary {
     const chat = await this.chatWithMediaPaths(slot, rows);
     return { chat, hasMore, oldestSeq: chat[0]?.seq ?? null };
   }
+
+  async promoteQueued(id: string, messageId: string) { return (await this.requireSlot(id)).promoteQueued(messageId); }
+  async cancelQueued(id: string, messageId: string) { return (await this.requireSlot(id)).cancelQueued(messageId); }
 
   private chatWithMediaPaths(slot: SecretarySlot, rows: SecretaryMessage[]): Promise<SecretaryMessage[]> {
     const scope = { root: this.store.home, parent: slot.item.dir };
@@ -469,6 +491,12 @@ export class Secretary {
       permissions: settings.permissions ? { ...resolveSecretaryPermissions(old), ...settings.permissions } : old.permissions,
       updatedAt: new Date().toISOString(),
     };
+    if (settings.sandbox !== undefined) {
+      const sandbox = validateWorkspaceSandboxPolicy(settings.sandbox);
+      if (sandbox.extraWritePaths !== undefined)
+        sandbox.extraWritePaths = await resolveWorkspaceExtraWritePaths(sandbox.extraWritePaths, this.store.home);
+      config.sandbox = { ...old.sandbox, ...sandbox };
+    }
     const configured = config.identity || config.harness;
     if (config.enabled && !configured) throw invalidArgument('启用秘书前请先选择身份。');
     const enabling = !old.enabled && config.enabled;
@@ -544,7 +572,7 @@ export class Secretary {
       const { items, chiefSecretaryId } = await this.registry.readRegistry();
       const secretaryId = id ?? 'secretary-' + randomUUID();
       if (items.some(item => item.id === secretaryId)) throw alreadyExists('秘书 ID 已存在。');
-      const { config, fallbackNotice } = await this.applySettings({ id: secretaryId, enabled: false, permissionMode: 'inherit' }, settings);
+      const { config, fallbackNotice } = await this.applySettings({ id: secretaryId, enabled: false, permissionMode: fromMarket ? 'inherit' : 'edits' }, settings);
       const saveBindings = groupBindings && await this.prepareBindings(secretaryId, groupBindings, idleScopeWorkspaceId);
       const { item } = this.slot(secretaryId);
       if (fromMarket) {
@@ -576,6 +604,8 @@ export class Secretary {
   }
 
   async create(settings: SecretarySettings & { id?: string }, idleScopeWorkspaceId?: string) {
+    if (settings.permissionMode === 'inherit' || settings.permissionMode === null)
+      throw invalidArgument('请选择秘书的明确执行权限。');
     const { config, revision: _revision, ...saved } = await this.createConfig(settings, false, idleScopeWorkspaceId);
     const slot = this.slot(config.id);
     slot.changed();
@@ -745,6 +775,7 @@ export class Secretary {
       if (settings.memory !== undefined) await slot.item.writeMarkdown('MEMORY.md', settings.memory);
       if (soulChanged) await slot.item.writeMarkdown('SOUL.md', settings.soul!);
       await this.registry.saveConfig(config);
+      if (!isDeepStrictEqual(old.sandbox, config.sandbox)) slot.markSandboxChanged();
       const schedules = this.chat.scheduledTasks, host = { kind: 'secretary', secretaryId: id } as const;
       if (disabled) schedules?.disarmHost(host);
       if (!old.enabled && config.enabled && schedules) {
@@ -783,7 +814,9 @@ export class Secretary {
   }
 
   // Called from the workspace store queue after either side changes a binding.
-  async groupBindingChanged(workspaceId: string, previousSecretaryId?: string) {
+  async groupBindingChanged(workspaceId: string, previousSecretaryId?: string, affected: readonly (string | undefined)[] = [], primaryChanged = true) {
+    for (const id of new Set([previousSecretaryId, ...affected])) if (id) this.slots.get(id)?.markSandboxChanged();
+    if (!primaryChanged) return;
     const previous = previousSecretaryId ? this.slots.get(previousSecretaryId) : undefined;
     if (previous && !previous.isDisposed) await previous.cancelEscalationTurns(workspaceId);
     await this.idleWatch.handoffSecretaryCycles([workspaceId], '项目组负责秘书已调整，原空闲提醒已转交您处理。');
@@ -800,7 +833,7 @@ export class Secretary {
     const projects = await Promise.all([...affected].map(id => this.store.project(id)));
     return async (deletion?: { registerRollback: RegisterDeleteRollback; notify: (() => Promise<void>)[] }) => {
       const reassigned: string[] = [];
-      const primaryChanges: Array<{ id: string; previous?: string }> = [];
+      const changes: Array<{ id: string; previous?: string; next?: string; coChanged: boolean }> = [];
       for (const project of projects) {
         const id = project.workspaceId, previous = project.group.secretaryId;
         const next = desired.has(id) ? secretaryId : previous === secretaryId ? undefined : previous;
@@ -813,14 +846,15 @@ export class Secretary {
           secretaryId: previous, coSecretaryIds: project.group.coSecretaryIds,
         }));
         await this.store.setSecretaryBindings(project, { secretaryId: next, coSecretaryIds });
+        changes.push({ id, previous, next, coChanged });
         if (previous !== next) {
-          primaryChanges.push({ id, previous });
           if (previous && next) reassigned.push(id);
         }
       }
-      for (const { id, previous } of primaryChanges) {
-        if (deletion) deletion.notify.push(() => this.groupBindingChanged(id, previous));
-        else await this.groupBindingChanged(id, previous);
+      for (const { id, previous, next, coChanged } of changes) {
+        const notify = () => this.groupBindingChanged(id, previous, [next, ...(coChanged ? [secretaryId] : [])], previous !== next);
+        if (deletion) deletion.notify.push(notify);
+        else await notify();
       }
       return { secretaryId, workspaceIds: [...desired], unbound, reassigned, ...(coDesired && { coWorkspaceIds: [...coDesired] }) };
     };
@@ -840,8 +874,10 @@ export class Secretary {
       const { items, chiefSecretaryId } = await this.registry.readRegistry();
       if (!items.some(item => item.id === id)) throw notFound('秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
       await this.registry.saveConfigs(items, id);
-      if (chiefSecretaryId && chiefSecretaryId !== id) this.slot(chiefSecretaryId).changed();
-      this.slot(id).changed();
+      if (chiefSecretaryId !== id) {
+        if (chiefSecretaryId) this.slot(chiefSecretaryId).markSandboxChanged();
+        this.slot(id).markSandboxChanged();
+      }
       return { chiefSecretaryId: id };
     });
   }

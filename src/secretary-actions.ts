@@ -27,10 +27,13 @@ const chiefActions = new Set([
   'listPrefs.archiveCompleted',
 ]);
 
+export const isSecretaryDirectoryMethod = (method: string) => method === 'secretary.list' || method === 'secretary.get';
+
 function entries(domain: SecretaryPermissionDomain, target: Target, actions: Partial<Record<Level, readonly ActionSpec[]>>) {
   return levels.flatMap(level => (actions[level] ?? []).map(([action, title, method = action, fixedParams]): [string, SecretaryAction] =>
     [action, { domain, action, title, level, target, method, fixedParams,
-      ...(isChiefOnlyDomain(domain) || chiefActions.has(action) || method.startsWith('secretary.') || target === 'hikoo.echoes-of-ai' ? { scope: 'chief' } : {}) }]));
+      ...(isChiefOnlyDomain(domain) || chiefActions.has(action) ||
+        method.startsWith('secretary.') && !isSecretaryDirectoryMethod(method) || target === 'hikoo.echoes-of-ai' ? { scope: 'chief' } : {}) }]));
 }
 
 export const ACTION_REGISTRY: ReadonlyMap<string, SecretaryAction> = new Map([

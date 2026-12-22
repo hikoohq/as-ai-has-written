@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { alreadyExists, busy, failedPrecondition, forbidden, fromJsonRpcError, invalidArgument, isVortexError, notFound,
+import { relative } from 'node:path';
+import { alreadyExists, busy, conflict, failedPrecondition, forbidden, fromJsonRpcError, invalidArgument, isVortexError, notFound,
   toJsonRpcError, VortexError, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
-import { readCatalog, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { readCatalog, resolveEffectivePermissionMode, writeGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
 import { bindChatImages, groupImageScope } from './attachments.js';
+import { BoundaryApprovals } from './boundary-approvals.js';
 import { chatSendSchema, isElevatedExecutionPermission, memberIdsSchema, parseGroupTool, type GroupToolInput, type IdleWatchLane, type MemberRestartInput, type TeamPlanMemberSpec } from './contract.js';
 import { callEchoesReadMemberContext, callEchoesSearchWorkspace } from './context.js';
 import { deliveryKey, type ChatWindowInput } from './chat-events.js';
@@ -19,13 +21,17 @@ import type { MemberFallback } from './member-fallback.js';
 import type { ScheduledTaskRecord, ScheduledTasksService } from './scheduled-tasks.js';
 import { isColdSession, memberWakeCancelled, type MemberRestartOptions } from './members.js';
 import { scopedExhausted } from './quota.js';
-import { createWorkspaceWorktree, listWorkspaceWorktrees } from './worktree-fallback.js';
+import { createWorkspaceWorktree, listWorkspaceWorktrees, removeWorkspaceWorktree } from './worktree-fallback.js';
 import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
   mustDeliverBehindCursor, pair, pendingBatch, readWindow, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
-  USER_INTERRUPT_QUEUED, USER_QUEUED,
+  USER_INTERRUPT_QUEUED, USER_QUEUE_CANCELLED, USER_QUEUED,
   type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
 
 type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities' | 'permissionMode' | 'memoryMode'>>;
+function patchGroupMember(group: ProjectGroup, memberId: string, patch: MemberPatch): ProjectGroup {
+  if (!group.members.some(row => row.id === memberId)) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
+  return { ...group, members: group.members.map(row => row.id === memberId ? { ...row, ...patch } : row) };
+}
 type AutoStart = { workspaceId: string; memberId: string; messageId: string; retryErrors: boolean;
   checking?: boolean; deferred?: boolean; retryRequested?: boolean };
 export type AfterGroupReceipt = (cleanup: () => Promise<void>) => void;
@@ -63,6 +69,7 @@ function parseGroupTargets(tokens: string[] | undefined, group: ProjectGroup, fi
 
 export class Chat {
   private readonly automaticStarts = new Map<string, AutoStart>();
+  readonly boundaryApprovals: BoundaryApprovals;
 
   constructor(
     readonly store: GroupStore, readonly delivery: DeliveryQueue, readonly pluginId: string, readonly idleWatch?: IdleWatcher,
@@ -77,7 +84,9 @@ export class Chat {
     private readonly fallback?: MemberFallback,
     private readonly applyGroupUpdate?: ApplyGroupUpdate,
     readonly scheduledTasks?: ScheduledTasksService,
-  ) {}
+  ) {
+    this.boundaryApprovals = new BoundaryApprovals(store, delivery, (project, memberId, patch) => this.applyMemberPatch(project, memberId, patch));
+  }
 
   async syncScheduledTasks(workspaceId: string, completed = false) {
     const schedules = this.scheduledTasks;
@@ -126,10 +135,12 @@ export class Chat {
       .catch(error => this.delivery.logger.error('Could not wake a scheduled group member.', { workspaceId, message: String(error) }));
     return 'delivered';
   }
-  async list({ workspaceId, ...input }: ChatWindowInput & { workspaceId: string }) {
+  async list({ workspaceId, ...input }: ChatWindowInput & { workspaceId: string }, includeApprovals = true) {
     const page = await this.store.chatPage(workspaceId, input);
     const unreportedTurns = this.liveTurns?.noticesFor(workspaceId);
-    return { ...page, ...(unreportedTurns && { unreportedTurns }),
+    const boundaryApprovals = includeApprovals ? (await this.boundaryApprovals.list(workspaceId)).items : undefined;
+    return { ...page, ...(unreportedTurns && { unreportedTurns }), ...(boundaryApprovals && { boundaryApprovals }),
+      queuedDeliveries: page.queuedDeliveries.map(row => ({ ...row, canInterrupt: !this.delivery.members.isInTui(workspaceId, row.to) })),
       sending: page.group.members.filter(m => this.delivery.sending.has(this.delivery.members.key(workspaceId, m.id))).map(m => m.id),
       steering: page.group.members.filter(m => this.delivery.steering.has(this.delivery.members.key(workspaceId, m.id))).map(m => m.id) };
   }
@@ -449,6 +460,11 @@ export class Chat {
       return tool === 'list_docs' ? listDocs(root, group) : readDoc(root, group, input.name);
     }
     const caller = this.memberCaller(c), { workspaceId } = caller;
+    if (tool === 'manage_worktree') return this.manageWorktree(input, c);
+    if (tool === 'request_boundary_access') return this.store.queue.run(workspaceId, async () => {
+      const { snapshot, memberId } = await this.member(c);
+      return this.boundaryApprovals.request(snapshot, memberId, input);
+    });
     if (tool === 'write_doc') {
       const { doc, memberId } = await this.store.queue.run(workspaceId, async () => {
         const { snapshot, memberId } = await this.member(c);
@@ -523,7 +539,7 @@ export class Chat {
         return { ok: true };
       }
       const beforeCursor = snapshot.cursors[memberId] ?? 0;
-      const window = readWindow(snapshot.events, beforeCursor, input.ackSeq);
+      const window = readWindow(snapshot.events, beforeCursor, input.ackSeq, memberId);
       const result = { messages: window.messages, endSeq: window.endSeq };
       if (input.ackSeq === undefined) return result;
       const sessionId = this.delivery.members.currentSessionId(workspaceId, memberId, caller.recordId);
@@ -783,10 +799,7 @@ export class Chat {
         if (patch.disabled && memberId === current.leadMemberId) {
           throw invalidArgument('The group lead cannot be disabled.');
         }
-        return {
-          ...current,
-          members: current.members.map(m => m.id === memberId ? { ...m, ...patch } : m),
-        };
+        return patchGroupMember(current, memberId, patch);
       },
       patch.disabled !== true ? undefined : async ({ snapshot, newlyDisabled }) => {
         if (newlyDisabled.includes(memberId)) {
@@ -817,6 +830,47 @@ export class Chat {
   async setMemberDisabled(workspaceId: string, memberId: string, disabled: boolean) {
     const { stopped } = await this.updateMember(workspaceId, memberId, { disabled });
     return { memberId, disabled, stopped };
+  }
+  async applyMemberPatch(project: Project, memberId: string, patch: Pick<MemberPatch, 'permissionMode'>) {
+    const group = patchGroupMember(project.group, memberId, patch);
+    await writeGroup(project.root, group);
+    this.store.invalidateGroupBindings();
+    this.store.changed(project.workspaceId, { groupChanged: true });
+  }
+
+  private async manageWorktree(input: GroupToolInput<'manage_worktree'>, caller: RpcCallContext | undefined) {
+    const { snapshot, memberId } = await this.member(caller);
+    const { workspaceId, root } = snapshot;
+    const location = { workspaceId, root };
+    const targetId = input.memberId ?? memberId;
+    if (targetId !== memberId && memberId !== snapshot.group.leadMemberId)
+      throw forbidden('只有项目组负责人可以操作其他成员的工作树。');
+    if (!snapshot.group.members.some(member => member.id === targetId))
+      throw notFound('未找到指定成员。', { code: 'MEMBER_NOT_FOUND' });
+    if (input.action === 'list') {
+      const worktrees = (await listWorkspaceWorktrees(this.store.host, location))
+        .filter(row => targetId === row.memberId && (!input.repoId || input.repoId === row.repoId))
+        .map(row => ({ memberId: row.memberId, repoId: row.repoId, branch: row.branch, path: row.path,
+          relativePath: relative(root, row.path), changes: row.changes.length }));
+      return { action: 'list', worktrees };
+    }
+    const actor = snapshot.group.members.find(member => member.id === memberId)!;
+    const { resources } = await readCatalog(this.store.home, ['identity', 'harness']);
+    if (resolveEffectivePermissionMode(actor.permissionMode, legacyBindingPermissionMode(actor, resources)) === 'read-only')
+      throw forbidden('只读席位仅可查看工作树。');
+    const { workspace } = await this.store.location(workspaceId);
+    const repo = workspace.repos.find(repo => repo.id === input.repoId);
+    if (!repo) throw notFound('未找到指定工作区仓库。');
+    this.store.requireGroupAvailable(workspaceId);
+    const result = await (input.action === 'create'
+      ? createWorkspaceWorktree(this.store.host, { ...location, repo, memberId: targetId, branch: input.branch,
+        from: input.from, clonePaths: workspace.defaultClonePaths })
+      : removeWorkspaceWorktree(this.store.host, location, targetId, repo.id));
+    this.delivery.members.invalidateWorktrees(workspaceId);
+    this.store.changed(workspaceId, { groupChanged: true });
+    return 'path' in result ? { action: 'create', worktree: { path: result.path, memberId: targetId, repoId: repo.id,
+      branch: input.action === 'create' ? input.branch : undefined, relativePath: relative(root, result.path) } }
+      : { action: 'remove', removed: true, memberId: targetId, repoId: repo.id };
   }
   private async startMember(input: GroupToolInput<'start_member'>, c: RpcCallContext | undefined) {
     const { snapshot, memberId: leadId } = await this.lead(c);
@@ -925,7 +979,7 @@ export class Chat {
       const snapshot = await this.store.snapshot(workspaceId), previous = deliveries(snapshot.events).get(pair(messageId, to));
       const message = snapshot.events.find(row => row.type === 'message' && row.id === messageId);
       const retryable = previous?.status === 'failed' && message?.kind !== 'steer' && !isIdleReminderCancelled(previous.reason)
-        && !['MEMBER_DISABLED', 'STEER_TURN_ENDED', 'STEER_UNSUPPORTED'].includes(previous.reason ?? '');
+        && ![USER_QUEUE_CANCELLED, 'MEMBER_DISABLED', 'STEER_TURN_ENDED', 'STEER_UNSUPPORTED'].includes(previous.reason ?? '');
       if (!message || !previous || (previous.status !== 'unverified' && !retryable))
         throw invalidArgument('This delivery cannot be resent.');
       const target = snapshot.group.members.find(m => m.id === to);
@@ -949,5 +1003,57 @@ export class Chat {
     });
     await this.idleWatch?.notifyActivity(workspaceId, undefined, [to]);
     this.delivery.kick(workspaceId); return result;
+  }
+
+  private async queuedUserMessage({ workspaceId, messageId, to }: { workspaceId: string; messageId: string; to?: string }) {
+    const snapshot = await this.store.snapshot(workspaceId);
+    const message = snapshot.events.find((event): event is Message => event.type === 'message' && event.id === messageId);
+    if (message?.from !== 'user') throw conflict('这条消息无法从用户队列操作。');
+    const latest = [...deliveries(snapshot.events).values()];
+    const recipients = latest.filter(row => row.messageId === messageId && (to === undefined || row.to === to) && row.status === 'queued');
+    if (!recipients.length) throw conflict('这条消息已发送或已撤回，请刷新排队状态。');
+    return { snapshot, message, latest, recipients };
+  }
+
+  async promoteQueued(input: { workspaceId: string; messageId: string; to?: string }) {
+    const { workspaceId, messageId, to } = input;
+    const { receipts, starts } = await this.store.queue.run(workspaceId, async () => {
+      const { snapshot, message, latest, recipients } = await this.queuedUserMessage(input);
+      if (!isActiveGroup(snapshot)) throw failedPrecondition('请先恢复项目组再发送排队消息。');
+      return this.delivery.withInterruptTargets(snapshot, recipients.map(row => row.to), to, async targets => {
+        const recipientIds = new Set(recipients.map(row => row.to));
+        for (const row of latest) if (recipientIds.has(row.to) && row.status === 'queued' && row.reason === USER_INTERRUPT_QUEUED && row.messageId !== messageId)
+          await this.store.append(snapshot, { type: 'delivery', messageId: row.messageId, to: row.to, auto: row.auto, status: 'queued', reason: USER_QUEUED });
+        for (const row of recipients)
+          await this.store.append(snapshot, { type: 'delivery', messageId, to: row.to, auto: row.auto, status: 'queued', reason: USER_INTERRUPT_QUEUED });
+        this.store.changed(workspaceId, { chatChanged: true });
+        return { starts: this.queueAutoStarts(snapshot, message, recipients, true),
+          receipts: targets.map(({ memberId, sessionId }) => this.delivery.interruptQueuedTurn(workspaceId, memberId, sessionId)) };
+      });
+    });
+    await this.autoStartMembers(starts);
+    await Promise.all(receipts);
+    return { promoted: true };
+  }
+
+  cancelQueued(input: { workspaceId: string; messageId: string; to?: string }) {
+    return this.store.queue.run(input.workspaceId, async () => {
+      const { snapshot, message, recipients } = await this.queuedUserMessage(input);
+      const mentions = recipients.map(row => row.to);
+      const affected = new Set(mentions);
+      for (const row of recipients)
+        await this.store.append(snapshot, { type: 'delivery', messageId: message.id, to: row.to, auto: false, status: 'failed', reason: USER_QUEUE_CANCELLED });
+      this.store.changed(input.workspaceId, { chatChanged: true });
+      const parts = message.parts?.flatMap(part => {
+        const to = part.to.filter(id => affected.has(id));
+        return to.length ? [{ ...part, to }] : [];
+      });
+      const reply = snapshot.events.find((event): event is Message => event.type === 'message' && event.id === message.replyTo);
+      const outsideReply = reply && snapshot.group.members.some(member => member.id === reply.from) && !affected.has(reply.from);
+      const excerpt = outsideReply ? reply.text.trim().slice(0, 2000) : '';
+      return { message: { ...message, mentions, parts, replyTo: outsideReply ? undefined : message.replyTo,
+        ...(outsideReply && excerpt && !message.quotes?.length && { quotes: [{ messageId: reply.id, seq: reply.seq, author: reply.from, excerpt }] }),
+        text: message.parts?.length ? message.preamble ?? '' : message.xAttachmentOnly || message.xQuoteOnly ? '' : message.text } };
+    });
   }
 }

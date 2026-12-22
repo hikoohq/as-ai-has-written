@@ -22,7 +22,7 @@ import { appendTeamSummary, applySetupApproval, approvedWorkspaceLocation, listS
   plannedWorkspaceUnavailable, planNewWorkspace, prepareCreateGroup, setupResultText } from './secretary-h5.js';
 import { chiefSecretaryRequired, requireSecretaryPermission, resolveSecretaryPermissions } from './secretary-permissions.js';
 import {
-  escalationChannelNotice, resolveApprovalMode, resolveSecretaryAuthor, type ApprovalDraft, type SecretaryApproval, type SecretaryChatEntry, type SecretaryConfig,
+  escalationChannelNotice, resolveApprovalMode, resolveSecretaryAuthor, secretaryDisplayName, SecretaryStore, type ApprovalDraft, type SecretaryApproval, type SecretaryChatEntry, type SecretaryConfig,
   type SecretaryItemStore, type SecretaryMessage, type SecretaryProfile,
 } from './secretary-store.js';
 import { hasGroupSecretary, id, text as requiredText, type Project } from './store.js';
@@ -55,17 +55,26 @@ export interface SecretaryToolsDeps {
   readonly notifyChannel?: (text: string) => void;
 }
 
-async function listGroups(deps: SecretaryToolsDeps, isChief: boolean) {
-  const { groups } = await deps.chat.store.list();
-  const scoped = deps.runningEscalation()?.workspaceId;
-  const managed = groups.filter(group => (!scoped || scoped === group.workspaceId) &&
-    (deps.runningPatrol() ? group.secretaryId === deps.item.id : isChief || hasGroupSecretary(group, deps.item.id)));
-  const alerts = await deps.idleWatch.alerts(managed);
-  return {
-    groups: await Promise.all(managed.map(async ({ rootPath, ...group }) => ({
-      ...group, progress: (await readProgress(rootPath)).progress, idleAlert: alerts.find(alert => alert.workspaceId === group.workspaceId),
-    }))),
-  };
+export async function listSecretaryGroups(store: Chat['store'], idleWatch: IdleWatcher,
+  { secretaryId, isChief, idleScopeWorkspaceId, patrol }: Pick<SecretaryActionContext, 'secretaryId' | 'isChief' | 'idleScopeWorkspaceId' | 'patrol'>) {
+  const { groups } = await store.listGroupRows();
+  const managed = groups.filter(group => (!idleScopeWorkspaceId || idleScopeWorkspaceId === group.workspaceId) &&
+    (patrol ? group.secretaryId === secretaryId : isChief || hasGroupSecretary(group, secretaryId)));
+  const idleAlerts = await idleWatch.alerts(managed);
+  const configured = await Promise.all(managed.map(async ({ rootPath, ...group }) => ({
+    ...group, managed: true as const, memberCount: group.members,
+    progress: (await readProgress(rootPath)).progress, idleAlert: idleAlerts.find(alert => alert.workspaceId === group.workspaceId),
+  })));
+  if (patrol || idleScopeWorkspaceId || isChief) return { groups: configured, idleAlerts };
+  const [contacts, catalog] = await Promise.all([
+    new SecretaryStore(store.home).readConfigs(), readCatalog(store.home, ['identity', 'harness']),
+  ]);
+  const names = new Map(contacts.map(config => [config.id, secretaryDisplayName(config, resolveMemberIdentityName(config, catalog.resources))]));
+  const managedIds = new Set(managed.map(group => group.workspaceId));
+  const others = groups.filter(group => !managedIds.has(group.workspaceId))
+    .map(({ workspaceId, name, lifecycle = 'active', secretaryId, coSecretaryIds = [] }) =>
+      ({ workspaceId, name, lifecycle, managed: false as const, secretaryId, secretaryName: secretaryId && names.get(secretaryId), coSecretaryIds }));
+  return { groups: [...configured, ...others], idleAlerts };
 }
 
 async function groupContext(deps: SecretaryToolsDeps, workspaceId: string, limit: number, isChief: boolean) {
@@ -601,7 +610,9 @@ async function runGroupTool(deps: SecretaryToolsDeps, tool: GroupTool, recordId:
   if (name === 'manage_group_member') return manageGroupMember(deps, input, recordId);
   if (name === 'list_groups' || name === 'list_setup_resources') {
     const { isChief } = await deps.requireToolSession(recordId);
-    return name === 'list_groups' ? listGroups(deps, isChief) : listSetupResources(deps);
+    return name === 'list_groups' ? listSecretaryGroups(deps.chat.store, deps.idleWatch, {
+      secretaryId: deps.item.id, isChief, patrol: deps.runningPatrol(), idleScopeWorkspaceId: deps.runningEscalation()?.workspaceId,
+    }) : listSetupResources(deps);
   }
   if (name === 'propose_create_group') return proposeCreateGroup(deps, input, recordId);
   if (name === 'decide_team_proposal') {

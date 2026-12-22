@@ -375,6 +375,35 @@ test('relay resumes a waiting interjection from the ledger after reloading', asy
   assert.equal(f.called('harness.send').filter(call => call.messageId === queued.messageId).length, 1);
 });
 
+test('relay promotes the selected queued turn and later syncs the skipped lower sequence', async t => {
+  const f = await relayFixture(t), started = deferred(), interrupted = deferred<Document>();
+  const seed = 'Opening question', running = 'In progress', older = 'Older queued question', promoted = 'Promoted question';
+  t.after(() => interrupted.resolve({ accepted: false, complete: false }));
+  f.intercept((method, input) => {
+    if (method === 'harness.interrupt') { interrupted.resolve({ accepted: false, complete: false }); return {}; }
+    if (method !== 'harness.send') return;
+    if (String(input.text).endsWith(running)) { started.resolve(); return interrupted.promise; }
+    return { accepted: true, complete: true, text: 'Answer to ' + String(input.text).split('\n').at(-1), nativeSessionId: 'native' };
+  });
+  await f.turn(seed, c);
+  await f.send(running, a);
+  await started.promise;
+  const one = await f.send(older, b), two = await f.send(promoted, c);
+  const discarded = await f.send('Withdraw this prompt', a);
+  assert.deepEqual((await f.get()).queuedTurns?.map(row => row.seq), [one.userEvent?.seq, two.userEvent?.seq, discarded.userEvent?.seq]);
+  assert.equal((await f.rpc<{ userEvent: RelayEvent }>('relay.cancelQueued', { ...f.key, seq: discarded.userEvent?.seq })).userEvent.seq, discarded.userEvent?.seq);
+  await f.rpc('relay.promoteQueued', { ...f.key, seq: two.userEvent?.seq });
+  const settled = await f.idle();
+  const prompts = f.called('harness.send').map(row => String(row.text));
+  assert.ok(prompts[2].endsWith(promoted));
+  assert.ok(!prompts[2].includes(older));
+  assert.ok(prompts[3].endsWith(older) && prompts[3].includes(promoted));
+  assert.ok(settled.meta.participantSessions['identity:third'].unsyncedUserSeqs?.includes(one.userEvent!.seq));
+  await f.turn('Verify the handoff', c);
+  assert.match(String(f.called('harness.send').at(-1)?.text), /Older queued question/);
+  assert.equal((await f.get()).meta.participantSessions['identity:third'].unsyncedUserSeqs, undefined);
+});
+
 test('confirmed archive closes the active relay before stopping services and keeps the ledger readable', async t => {
   const f = await relayFixture(t), started = deferred<Document>(), finish = deferred<Document>();
   t.after(() => finish.resolve({ accepted: false, complete: true }));

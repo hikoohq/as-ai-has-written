@@ -26,6 +26,7 @@ export interface RelayParticipantSession {
   sessionId?: string;
   lastSyncedSeq: number;
   lastSyncedUserSeq?: number;
+  unsyncedUserSeqs?: number[];
   lastContextPercent?: number;
   appliedOverride?: RelayIdentityOverride;
   resumeBlocked?: true;
@@ -51,6 +52,7 @@ export interface RelayThreadMeta {
   title: string;
   status: 'idle' | 'active' | 'archived';
   permissionMode?: ExecutionPermissionMode;
+  workspaceIsolation?: boolean;
   activeTurnId?: string;
   queuedUserSeqs?: number[];
   lastSeq: number;
@@ -66,7 +68,7 @@ export interface RelayThreadMeta {
   updatedAt: string;
 }
 export interface RelayThreadSummary extends Pick<RelayThreadMeta,
-  'id' | 'workspaceId' | 'title' | 'status' | 'permissionMode' | 'activeTurnId' | 'lastSeq' | 'lastCompletedSeq' | 'lastCompletedAt' |
+  'id' | 'workspaceId' | 'title' | 'status' | 'permissionMode' | 'workspaceIsolation' | 'activeTurnId' | 'lastSeq' | 'lastCompletedSeq' | 'lastCompletedAt' |
   'currentIdentityRef' | 'createdAt' | 'updatedAt'> {
   workspaceName?: string;
   activeSince?: string;
@@ -122,6 +124,7 @@ export interface RelayThreadDetailResponse {
   workspaceName?: string;
   workspaceRootPath: string;
   events: RelayEvent[];
+  queuedTurns?: { messageId: string; seq: number; position: number; text: string; canInterrupt: boolean }[];
   subagents: RelaySubagentRun[];
   activeSessionId?: string;
   tui?: TuiTakeoverStatus;
@@ -157,12 +160,14 @@ const relayOverrideFields = {
 const permissionModeSchema = z.enum(EXECUTION_PERMISSION_MODES);
 export const relayInputs = {
   list: z.strictObject({ workspaceId: workspaceId.optional() }),
-  create: z.strictObject({ workspaceId, title, identityRef: coreIdentityRefSchema.optional(), permissionMode: permissionModeSchema.optional() }),
+  create: z.strictObject({ workspaceId, title, identityRef: coreIdentityRefSchema.optional(), permissionMode: permissionModeSchema.optional(),
+    workspaceIsolation: z.boolean().optional() }),
   get: threadInput.extend({ limit: z.number().int().min(1).max(500).optional() }),
   nativeCommands: threadInput.extend({ identityRef: coreIdentityRefSchema.optional() }),
   updatePolicy: threadInput.extend({
     title, currentIdentityRef: coreIdentityRefSchema.optional(),
     permissionMode: permissionModeSchema.optional(),
+    workspaceIsolation: z.boolean().optional(),
     identityOverride: z.strictObject({ identityRef: coreIdentityRefSchema.optional(), ...relayOverrideFields }).optional(),
   }),
   delete: threadInput,
@@ -173,6 +178,8 @@ export const relayInputs = {
     ...relayOverrideFields,
   }).refine(({ text, quotes, attachments }) => Boolean(text?.trim() || hasQuoteNotes(quotes) || attachments?.length), 'text, a quote note or an image is required.'),
   stop: threadInput,
+  promoteQueued: threadInput.extend({ seq: z.number().int().positive() }),
+  cancelQueued: threadInput.extend({ seq: z.number().int().positive() }),
   enterTui: threadInput.extend({ identityRef: coreIdentityRefSchema.optional(), interruptIfRunning: z.boolean().optional() }),
   exitTui: threadInput,
   openDesktop: threadInput.extend({ identityRef: coreIdentityRefSchema.optional() }),

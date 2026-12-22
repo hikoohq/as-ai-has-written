@@ -4,7 +4,7 @@ import { failedPrecondition, invalidArgument } from '@hikoo-core/ai-law-contract
 import { checkId, validateEvent, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { SerialQueue } from '@hikoo-core/ai-tide-core';
 import { jsonlFields, jsonlRows, readJsonlRange, withJsonlFile, type JsonlRange } from './jsonl.js';
-import { secretaryAuthor, type Message, type SecretaryAuthor } from './rules.js';
+import { groupDeliveryPriority, secretaryAuthor, type Message, type SecretaryAuthor } from './rules.js';
 
 export interface ChatWindowInput { afterSeq?: number; beforeSeq?: number; limit?: number }
 type EventHeader = { id: string; seq: number } & (
@@ -98,6 +98,30 @@ export class ChatEventLog<Event extends EventHeader = GroupEvent> {
 
   messageHeader(id: string) {
     return this.messagesById.get(id);
+  }
+
+  async queueState(read: (event: Event) => Promise<GroupEvent>) {
+    const activeDeliveries = [...this.latestDeliveries.values()].flatMap(({ messageId, to, status, reason }) => {
+      const message = this.messageHeader(messageId);
+      return message?.from === 'user' && status === 'unverified' && (reason === 'SENDING' || reason === 'STEER_SENDING')
+        ? [{ messageId, to, seq: message.seq }] : [];
+    });
+    const pending = [...this.queuedDeliveries.values()].flatMap(row => {
+      const message = this.messageHeader(row.messageId);
+      return message?.from === 'user' ? [{ row, message }] : [];
+    }).sort((a, b) => groupDeliveryPriority(a.row.reason) - groupDeliveryPriority(b.row.reason) || a.message.seq - b.message.seq);
+    const messages = new Map<string, Promise<GroupEvent>>();
+    const positions = new Map<string, number>();
+    const queuedDeliveries = await Promise.all(pending.map(async ({ row, message }) => {
+      const { to } = row;
+      const position = (positions.get(to) ?? 0) + 1;
+      positions.set(to, position);
+      let event = messages.get(message.id);
+      if (!event) messages.set(message.id, event = read(message));
+      const body = await event as Message;
+      return { messageId: message.id, seq: message.seq, to, position, text: body.text };
+    }));
+    return { activeDeliveries, queuedDeliveries };
   }
 
   earlierMessage(id: string, maxSeq: number) {

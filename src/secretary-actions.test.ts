@@ -16,6 +16,28 @@ import { deferred, fixtureHost, groupCaller, secretaryFixture, secretaryGroup, s
 
 const enabledPlugin = createAsAiHasWrittenPlugin({ historianMode: 'enabled' });
 
+test('ordinary secretary directory and project roster expose only their allowed fields', async t => {
+  const f = await secretaryFixture(t, { chief: { bio: 'Lead secretary', memory: 'Private notes' }, peer: {} });
+  await f.bind('peer', 'main');
+  await f.workspace('unmanaged', { secretaryId: 'chief' });
+  const { session } = await f.start('peer');
+  const own = (action: string, params: Document = {}) => f.tool<{ result: Document }>(session.recordId!, 'invoke_hikoo_action', { action, params });
+  const result = (await own('secretary.get', { secretaryId: 'chief', beforeSeq: 50, limit: 10 })).result;
+  assert.deepEqual(result, { id: 'chief', name: 'chief', bio: 'Lead secretary', isChief: true,
+    managedProjects: [{ workspaceId: 'unmanaged', name: 'Project', lifecycle: 'active', role: 'primary' }] });
+  const contacts = (await own('secretary.list')).result.secretaries as { id: string }[];
+  assert.deepEqual(contacts.map(card => card.id), ['chief', 'peer']);
+  await assert.rejects(own('secretary.delete', { secretaryId: 'chief' }), { code: 'FORBIDDEN' });
+  const list = (await own('groups.list')).result.groups as Document[];
+  assert.deepEqual(list.map(({ workspaceId, managed }) => ({ workspaceId, managed })), [
+    { workspaceId: 'main', managed: true }, { workspaceId: 'unmanaged', managed: false },
+  ]);
+  assert.deepEqual(list[1], { workspaceId: 'unmanaged', name: 'Project', lifecycle: 'active', managed: false,
+    secretaryId: 'chief', secretaryName: 'chief', coSecretaryIds: [] });
+  const direct = await f.tool<{ groups: Document[] }>(session.recordId!, 'list_groups');
+  assert.deepEqual(direct.groups, list);
+});
+
 test('secretary actions enforce grants, protect credentials and reuse approval execution', { timeout: 5000 }, async t => {
   const marketParams = { refresh: true };
   const marketHost = fixtureHost((method, params, capability, pluginId) => [capability, method, params, pluginId]);
@@ -118,7 +140,7 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   assert.deepEqual(limited.enabledDomains, [...catalog.enabledDomains, 'workspaceAndRepos', 'aiInfraAndTooling']);
   assert.ok(limited.actions.some(({ action }) => action === 'workspaces.list'));
   assert.ok(!limited.actions.some(({ action }) => action === 'preferences.get' || action.startsWith('echoes.')));
-  assert.deepEqual(await groupIds(), [ws.workspaceId]);
+  assert.deepEqual(await groupIds(), [ws.workspaceId, outside.workspaceId]);
   assert.deepEqual(Object.keys((await invoke<{ workspaceNames: Document }>('historian.knowledge.list')).result.workspaceNames), [ws.workspaceId]);
 });
 
@@ -528,7 +550,10 @@ test('high-impact secretary tools use the configured approval mode in every turn
   const reassigned = await propose('reassigned', 'read-only', 'other');
   await f.bind('beryl', 'other');
   setTurn('patrol');
-  await assert.rejects(decide(reassigned.approval.id, 'other'), primaryOnly);
+  const { session } = await f.start('aster');
+  await assert.rejects(f.tool(session.recordId!, 'decide_team_proposal', {
+    workspaceId: 'other', proposalId: reassigned.approval.id, approve: true,
+  }), primaryOnly);
 });
 
 test('idle binding edits check actual primary and co-secretary changes through to the write', async t => {

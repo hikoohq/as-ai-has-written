@@ -61,7 +61,7 @@ function historicalSubagent(item: unknown, meta: RelayThreadMeta): RelaySubagent
 }
 
 function isCompletedRelayTurn(event: RelayEventInput) {
-  return event.type === 'assistant' || event.type === 'error' ||
+  return event.type === 'assistant' || event.type === 'error' && event.cancelledUserSeq === undefined ||
     (event.type === 'subagent-done' && (event.status === 'completed' || event.status === 'failed'));
 }
 
@@ -187,6 +187,18 @@ export class RelayStore {
         if (row.seq < seq) break;
       }
     });
+  }
+
+  async queuedEvents({ events }: Paths, seqs: readonly number[] = []) {
+    const pending = new Set(seqs);
+    const rows = new Map<number, Extract<RelayEvent, { type: 'user' }>>();
+    if (pending.size) await withJsonlFile(events, async (handle, info) => {
+      for await (const row of newestRelayEvents(handle, info.size)) {
+        if (pending.delete(row.seq) && row.type === 'user') rows.set(row.seq, row);
+        if (!pending.size) break;
+      }
+    });
+    return seqs.flatMap(seq => rows.get(seq) ?? []);
   }
 
   saveMeta({ paths, meta }: RelayThreadState) {

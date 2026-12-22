@@ -70,7 +70,9 @@ import { ComposerExpandButton } from "./ComposerExpandButton.js";
 import { RelayOverrideBar, type RelayOverrideBeforeSendResult } from "./RelayOverrideBar.js";
 import {
   createRelayOverrideSaveQueue,
+  normalizeRelayOverride,
   resolveMergedRelayCapabilities,
+  type RelayIdentityOverride,
   type RelayIdentityOverridePatch,
 } from "./relay-override-model.js";
 import { AttachImageButton, ChatAttachmentTray, ScopedAttachmentGallery, ScopedImageLightbox } from "./ChatAttachmentTray.js";
@@ -252,6 +254,12 @@ export function RelayWorkspaceView({
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [deriveCatalog, setDeriveCatalog] = useState<DeriveCatalogResponse | null>(null);
   const [overrideRollbackSeq, setOverrideRollbackSeq] = useState(0);
+  const [restoredSendOverride, setRestoredSendOverride] = useState<{
+    identityKey: string;
+    override: RelayIdentityOverride;
+  } | null>(null);
+  const restoredSendOverrideRef = useRef(restoredSendOverride);
+  restoredSendOverrideRef.current = restoredSendOverride;
   const [switchedNativeCommands, setSwitchedNativeCommands] = useState<{
     key: string;
     snapshot: PrivateNativeCommandsSnapshot;
@@ -376,6 +384,8 @@ export function RelayWorkspaceView({
     setPermissionBusy(false);
     setIsolationBusy(false);
     setQueueBusyKey(null);
+    setRestoredSendOverride(null);
+    restoredSendOverrideRef.current = null;
     setComposerExpanded(false);
     setSwitchedNativeCommands(null);
     nativeCommandsSeqRef.current++;
@@ -790,6 +800,11 @@ export function RelayWorkspaceView({
       setFocusQuoteId(null);
     }
 
+    const activeRestoredOverride =
+      !isDetachedOverride && restoredSendOverrideRef.current?.identityKey === targetIdentityKey
+        ? restoredSendOverrideRef.current.override
+        : undefined;
+
     if (isHandoffCommand) setHandoffPending(true);
     try {
       const res = await bridge.invoke<{
@@ -805,9 +820,20 @@ export function RelayWorkspaceView({
         ...(activeQuotes ? { quotes: activeQuotes } : {}),
         ...(activeAttachments ? { attachments: activeAttachments } : {}),
         ...(commandMode ? { commandMode } : {}),
+        ...(activeRestoredOverride?.model ? { model: activeRestoredOverride.model } : {}),
+        ...(activeRestoredOverride?.reasoningEffort
+          ? { reasoningEffort: activeRestoredOverride.reasoningEffort }
+          : {}),
+        ...(activeRestoredOverride?.contextWindowTokens !== undefined
+          ? { contextWindowTokens: activeRestoredOverride.contextWindowTokens }
+          : {}),
         identityRef,
       });
       if (detached) attachments.commitSubmit(detached);
+      if (activeRestoredOverride) {
+        restoredSendOverrideRef.current = null;
+        setRestoredSendOverride(null);
+      }
       if (
         (res?.userEvent || res?.meta) &&
         mountedRef.current &&
@@ -966,12 +992,15 @@ export function RelayWorkspaceView({
   );
 
   const persistIdentityOverride = useCallback(
-    (patch: RelayIdentityOverridePatch): Promise<boolean> => {
-      if (!bridge || !selectedIdentityKey) return Promise.resolve(false);
-      const identityRef = refFromKey(selectedIdentityKey);
-      if (!identityRef) return Promise.resolve(false);
+    (patch: RelayIdentityOverridePatch, explicitRef?: { identity?: string; harness?: string }): Promise<boolean> => {
+      const identityRef = explicitRef ?? (selectedIdentityKey ? refFromKey(selectedIdentityKey) : undefined);
+      if (!bridge || !identityRef) return Promise.resolve(false);
       const targetWs = workspaceId;
       const targetTid = threadId;
+      if (!explicitRef) {
+        restoredSendOverrideRef.current = null;
+        setRestoredSendOverride(null);
+      }
 
       return overrideSaveQueueRef.current.enqueue(
         async () => {
@@ -1300,11 +1329,45 @@ export function RelayWorkspaceView({
         if (restoredQuotes.length > 0) {
           updateQuoteQueue((prev) => [...prev, ...restoredQuotes].slice(0, 20));
         }
+        if (cancelled?.attachments?.length) {
+          attachments.restoreAttachments(cancelled.attachments);
+        }
+        const curMeta = detailRef.current?.meta;
         const isCurrentlyRunning =
-          detailRef.current?.meta.status === "active" || Boolean(detailRef.current?.meta.activeTurnId);
-        if (!isCurrentlyRunning && cancelled?.targetIdentityRef) {
-          const nextKey = encodeSecretaryIdentityKey(cancelled.targetIdentityRef);
-          if (nextKey) handleSelectIdentity(nextKey);
+          curMeta?.status === "active" || Boolean(curMeta?.activeTurnId);
+        const targetRef = cancelled?.targetIdentityRef ?? curMeta?.currentIdentityRef;
+        const targetIdentityKey = encodeSecretaryIdentityKey(targetRef);
+        if (!isCurrentlyRunning && targetIdentityKey) {
+          handleSelectIdentity(targetIdentityKey);
+        }
+        const restoredOverride = normalizeRelayOverride(cancelled?.queued?.override);
+        if (restoredOverride && targetRef && targetIdentityKey) {
+          const activeIdentityKey = encodeSecretaryIdentityKey(curMeta?.currentIdentityRef);
+          const hasRemainingQueued = (curMeta?.queuedUserSeqs ?? []).some((qSeq) => qSeq !== seq);
+          const canPersistDirectly =
+            !isCurrentlyRunning && !hasRemainingQueued
+              ? true
+              : Boolean(activeIdentityKey && activeIdentityKey !== targetIdentityKey);
+          if (canPersistDirectly) {
+            const persisted = await persistIdentityOverride(
+              {
+                model: restoredOverride.model ?? null,
+                reasoningEffort: restoredOverride.reasoningEffort ?? null,
+                contextWindowTokens: restoredOverride.contextWindowTokens ?? null,
+              },
+              targetRef,
+            );
+            if (persisted && mountedRef.current) {
+              restoredSendOverrideRef.current = null;
+              setRestoredSendOverride(null);
+              setOverrideRollbackSeq((n) => n + 1);
+            }
+          } else {
+            const held = { identityKey: targetIdentityKey, override: restoredOverride };
+            restoredSendOverrideRef.current = held;
+            setRestoredSendOverride(held);
+            setOverrideRollbackSeq((n) => n + 1);
+          }
         }
         requestAnimationFrame(() => {
           const el = textareaRef.current;
@@ -1324,7 +1387,7 @@ export function RelayWorkspaceView({
         if (mountedRef.current) setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
       }
     },
-    [bridge, previewing, queueBusyKey, workspaceId, threadId, updateDraft, updateQuoteQueue, onStatus, refresh, onRefreshCatalog],
+    [bridge, previewing, queueBusyKey, workspaceId, threadId, updateDraft, updateQuoteQueue, attachments, persistIdentityOverride, onStatus, refresh, onRefreshCatalog],
   );
 
   const handleDeleteThread = async () => {
@@ -1407,9 +1470,12 @@ export function RelayWorkspaceView({
   const selectedIdentity = selectedIdentityKey ? identityByKey.get(selectedIdentityKey) : undefined;
   const persistedIdentity = persistedIdentityKey ? identityByKey.get(persistedIdentityKey) : undefined;
   const activeIdentityName = selectedIdentity?.name || "AI";
-  const selectedIdentityOverride = selectedIdentityKey
-    ? meta.identityOverrides?.[selectedIdentityKey]
-    : undefined;
+  const selectedIdentityOverride =
+    restoredSendOverride && restoredSendOverride.identityKey === selectedIdentityKey
+      ? restoredSendOverride.override
+      : selectedIdentityKey
+        ? meta.identityOverrides?.[selectedIdentityKey]
+        : undefined;
   const persistedIdentityOverride = persistedIdentityKey
     ? meta.identityOverrides?.[persistedIdentityKey]
     : undefined;

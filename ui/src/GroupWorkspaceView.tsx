@@ -10,6 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
+  clampChatImageLimit,
   WORKSPACE_SERVICES_CHANGED_EVENT,
   type WorkspaceServicesChangedEvent,
   type WorkspaceServicesRpc,
@@ -44,6 +45,7 @@ import {
   buildDraftQuotesFromMessage,
   type PendingQueueItem,
 } from "./PendingQueueTray.js";
+import { restoreUploadedDraftAttachments } from "./useChatAttachments.js";
 import { primarySeatAvatarHint, type PrimarySeatAvatarHint } from "./member-fallback.js";
 import { GroupServicesDrawer } from "./GroupServicesDrawer.js";
 import { formatUsageCompactTokens, GroupUsageDrawer } from "./GroupUsageDrawer.js";
@@ -800,6 +802,13 @@ export function GroupWorkspaceView({
           );
           if (foundReply) setReplyTarget(foundReply);
         }
+        if (cancelled.attachments?.length) {
+          restoreUploadedDraftAttachments(
+            { scope: "group", workspaceId },
+            cancelled.attachments,
+            { bridge, maxCount: clampChatImageLimit(preferences.chatImageLimit) },
+          );
+        }
         restoreComposerDraftRef.current?.({
           text: restoredText,
           mentions: enabledMemberCount > 1 ? restoredMentions : [],
@@ -809,7 +818,7 @@ export function GroupWorkspaceView({
         setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
       }
     },
-    [queueBusyKey, cancelQueuedChat, data.memberNames, data.chat?.events, enabledMemberCount, updateQuoteQueue, onStatus],
+    [bridge, workspaceId, preferences.chatImageLimit, queueBusyKey, cancelQueuedChat, data.memberNames, data.chat?.events, enabledMemberCount, updateQuoteQueue, onStatus],
   );
 
   const lifecycle = groupLifecycle(data.group ?? summary);

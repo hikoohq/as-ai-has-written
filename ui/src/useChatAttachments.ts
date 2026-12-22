@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { clampChatImageLimit } from "@hikoo-core/ai-law-contracts";
+import { clampChatImageLimit, DEFAULT_CHAT_IMAGE_LIMIT } from "@hikoo-core/ai-law-contracts";
 import {
   formatVortexError,
   prepareChatImageUpload,
@@ -25,7 +25,7 @@ export interface DraftChatAttachment {
   readonly status: "preparing" | "uploading" | "ready" | "error";
   readonly error?: string;
   readonly attachment?: ChatAttachmentItem;
-  readonly file: File;
+  readonly file?: File;
 }
 
 export interface UseChatAttachmentsOptions {
@@ -90,6 +90,113 @@ function buildRpcScope(scope: AttachmentScope): Record<string, string> {
   return { scope: "relay", workspaceId: scope.workspaceId, threadId: scope.threadId };
 }
 
+function updateDraftScopeItems(
+  targetScopeKey: string,
+  updater: (prev: DraftChatAttachment[]) => DraftChatAttachment[],
+): DraftChatAttachment[] {
+  const prev = draftAttachmentsByScope.get(targetScopeKey) ?? [];
+  const next = updater(prev);
+  if (next.length > 0) draftAttachmentsByScope.set(targetScopeKey, next);
+  else draftAttachmentsByScope.delete(targetScopeKey);
+  const listeners = listenersByScope.get(targetScopeKey);
+  if (listeners) {
+    for (const listener of listeners) listener();
+  }
+  return next;
+}
+
+export interface RestoreUploadedAttachmentsOptions {
+  maxCount?: number;
+  bridge?: { invoke: <T>(method: string, params: Record<string, unknown>) => Promise<T> } | null;
+}
+
+/**
+ * Restores already-uploaded `ChatAttachmentItem` entries (e.g. returned from `cancelQueued`)
+ * back into the composer's draft attachment store for the given scope, preserving any
+ * in-progress draft images, deduplicating by attachment ID, and hydrating thumbnails asynchronously.
+ */
+export function restoreUploadedDraftAttachments(
+  scope: AttachmentScope,
+  incoming: readonly ChatAttachmentItem[] | undefined,
+  options?: RestoreUploadedAttachmentsOptions,
+): number {
+  if (!incoming || incoming.length === 0) return 0;
+  const targetScopeKey = attachmentScopeKey(scope);
+  const limit = clampChatImageLimit(options?.maxCount ?? DEFAULT_CHAT_IMAGE_LIMIT);
+  const current = draftAttachmentsByScope.get(targetScopeKey) ?? [];
+  const existingIds = new Set(
+    current.map((item) => item.attachment?.id).filter((id): id is string => Boolean(id)),
+  );
+  const uniqueIncoming: ChatAttachmentItem[] = [];
+  for (const att of incoming) {
+    if (!att?.id || existingIds.has(att.id)) continue;
+    existingIds.add(att.id);
+    uniqueIncoming.push(att);
+  }
+  const remaining = Math.max(0, limit - current.length);
+  if (remaining <= 0 || uniqueIncoming.length === 0) return 0;
+  const accepted = uniqueIncoming.slice(0, remaining);
+  const restored: DraftChatAttachment[] = accepted.map((att) => ({
+    localId: `att-${globalAttachmentSeq++}`,
+    previewUrl: "",
+    name: att.name?.trim() || att.id,
+    mimeType: att.mimeType,
+    status: "ready",
+    attachment: att,
+  }));
+
+  updateDraftScopeItems(targetScopeKey, (prev) => [...prev, ...restored]);
+
+  const bridge = options?.bridge;
+  if (bridge && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+    const rpcScope = buildRpcScope(scope);
+    for (const entry of restored) {
+      const attId = entry.attachment!.id;
+      void bridge
+        .invoke<{ dataBase64?: string; mimeType?: string }>("attachments.read", {
+          ...rpcScope,
+          id: attId,
+        })
+        .then((res) => {
+          if (!res?.dataBase64) return;
+          if (getRemovedSet(targetScopeKey).has(entry.localId)) return;
+          const liveItems = draftAttachmentsByScope.get(targetScopeKey) ?? [];
+          if (!liveItems.some((item) => item.localId === entry.localId)) return;
+          const blob = base64ToBlob(res.dataBase64, res.mimeType || entry.mimeType);
+          const url = URL.createObjectURL(blob);
+          let attached = false;
+          updateDraftScopeItems(targetScopeKey, (prev) =>
+            prev.map((item) => {
+              if (item.localId !== entry.localId) return item;
+              attached = true;
+              if (item.previewUrl) revokeUrlSafe(item.previewUrl);
+              return { ...item, previewUrl: url };
+            }),
+          );
+          if (!attached) revokeUrlSafe(url);
+        })
+        .catch(() => {
+          // Keep the ready attachment item intact even if thumbnail hydration fails.
+        });
+    }
+  }
+  return restored.length;
+}
+
+/** Read-only snapshot helper for unit tests. */
+export function readDraftAttachmentsForScope(scope: AttachmentScope): readonly DraftChatAttachment[] {
+  return draftAttachmentsByScope.get(attachmentScopeKey(scope)) ?? [];
+}
+
+/** Clears draft attachment state for a scope (useful for tests). */
+export function clearDraftAttachmentsForScope(scope: AttachmentScope): void {
+  const targetScopeKey = attachmentScopeKey(scope);
+  const existing = draftAttachmentsByScope.get(targetScopeKey) ?? [];
+  for (const item of existing) revokeUrlSafe(item.previewUrl);
+  removedIdsByScope.delete(targetScopeKey);
+  updateDraftScopeItems(targetScopeKey, () => []);
+}
+
 function extractImageFiles(list: FileList | readonly File[] | null | undefined): File[] {
   if (!list) return [];
   const out: File[] = [];
@@ -127,17 +234,8 @@ export function useChatAttachments({ scope, disabled = false, onStatus }: UseCha
   const dragDepthRef = useRef(0);
 
   const updateScopeItems = useCallback(
-    (targetScopeKey: string, updater: (prev: DraftChatAttachment[]) => DraftChatAttachment[]) => {
-      const prev = draftAttachmentsByScope.get(targetScopeKey) ?? [];
-      const next = updater(prev);
-      if (next.length > 0) draftAttachmentsByScope.set(targetScopeKey, next);
-      else draftAttachmentsByScope.delete(targetScopeKey);
-      const listeners = listenersByScope.get(targetScopeKey);
-      if (listeners) {
-        for (const listener of listeners) listener();
-      }
-      return next;
-    },
+    (targetScopeKey: string, updater: (prev: DraftChatAttachment[]) => DraftChatAttachment[]) =>
+      updateDraftScopeItems(targetScopeKey, updater),
     [],
   );
 
@@ -311,11 +409,20 @@ export function useChatAttachments({ scope, disabled = false, onStatus }: UseCha
 
       updateScopeItems(targetScopeKey, (prev) => [...prev, ...created]);
       for (const entry of created) {
-        void processUpload(entry.localId, entry.file, targetScope, targetScopeKey);
+        if (entry.file) void processUpload(entry.localId, entry.file, targetScope, targetScopeKey);
       }
       return accepted.length;
     },
     [processUpload, updateScopeItems],
+  );
+
+  const restoreAttachments = useCallback(
+    (incoming: readonly ChatAttachmentItem[] | undefined): number =>
+      restoreUploadedDraftAttachments(scopeRef.current, incoming, {
+        bridge: bridgeRef.current,
+        maxCount: maxCountRef.current,
+      }),
+    [],
   );
 
   const retryItem = useCallback(
@@ -324,7 +431,7 @@ export function useChatAttachments({ scope, disabled = false, onStatus }: UseCha
       const targetScope = scopeRef.current;
       const targetScopeKey = scopeKeyRef.current;
       const target = (draftAttachmentsByScope.get(targetScopeKey) ?? []).find((item) => item.localId === localId);
-      if (!target || target.status !== "error") return;
+      if (!target || target.status !== "error" || !target.file) return;
       getRemovedSet(targetScopeKey).delete(localId);
       updateScopeItems(targetScopeKey, (prev) =>
         prev.map((item) => (item.localId === localId ? { ...item, status: "preparing", error: undefined } : item)),
@@ -484,6 +591,7 @@ export function useChatAttachments({ scope, disabled = false, onStatus }: UseCha
     handlePaste,
     dragProps,
     addFiles,
+    restoreAttachments,
     openPicker,
     retryItem,
     removeItem,

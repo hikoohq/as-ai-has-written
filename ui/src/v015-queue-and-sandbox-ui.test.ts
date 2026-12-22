@@ -11,6 +11,11 @@ import {
   summarizeQueuedText,
 } from "./PendingQueueTray.js";
 import { findMessageElement } from "./quote-helpers.js";
+import {
+  clearDraftAttachmentsForScope,
+  readDraftAttachmentsForScope,
+  restoreUploadedDraftAttachments,
+} from "./useChatAttachments.js";
 import { formatBoundaryGrantTags } from "./GroupBoundaryBanner.js";
 import {
   collectFullyCancelledMessageIds,
@@ -98,6 +103,33 @@ describe("v0.1.5 three-end queue UI, boundary banner, and sandbox helpers", () =
     assert.equal(quotes.length, 1);
     assert.equal(quotes[0].messageId, "m1");
     assert.ok(quotes[0].localId.startsWith("restored-m1-0-"));
+  });
+
+  it("restoreUploadedDraftAttachments restores ready attachments across group/secretary/relay scopes without duplicating or overflowing", () => {
+    const scopes = [
+      { scope: "group" as const, workspaceId: "ws-att-test" },
+      { scope: "secretary" as const, secretaryId: "sec-att-test" },
+      { scope: "relay" as const, workspaceId: "ws-att-test", threadId: "thr-att-test" },
+    ];
+    const att1 = { id: "aaaaaaaaaaaaaaaaaaaaaaaa.png", mimeType: "image/png" as const, bytes: 1234, name: "shot1.png" };
+    const att2 = { id: "bbbbbbbbbbbbbbbbbbbbbbbb.webp", mimeType: "image/webp" as const, bytes: 2345, name: "shot2.webp" };
+    const att3 = { id: "cccccccccccccccccccccccc.jpg", mimeType: "image/jpeg" as const, bytes: 3456, name: "shot3.jpg" };
+
+    for (const scope of scopes) {
+      clearDraftAttachmentsForScope(scope);
+      try {
+        assert.equal(restoreUploadedDraftAttachments(scope, [att1, att1], { maxCount: 2 }), 1);
+        assert.equal(restoreUploadedDraftAttachments(scope, [att1, att2, att3], { maxCount: 2 }), 1);
+        const list = readDraftAttachmentsForScope(scope);
+        assert.equal(list.length, 2);
+        assert.equal(list[0].status, "ready");
+        assert.equal(list[0].attachment?.id, att1.id);
+        assert.equal(list[1].status, "ready");
+        assert.equal(list[1].attachment?.id, att2.id);
+      } finally {
+        clearDraftAttachmentsForScope(scope);
+      }
+    }
   });
 
   it("formatBoundaryGrantTags maps grants to readable bilingual labels using member display names", () => {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { quotaScopeKey, type QuotaGetResult } from "@hikoo-core/ai-law-contracts";
+import { clampChatImageLimit, quotaScopeKey, type QuotaGetResult } from "@hikoo-core/ai-law-contracts";
 import { i18n, stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import {
   ActionMenu, Button, ConfirmDialog, DetailBar, EmptyState, Notice, Select, StatusBadge,
@@ -51,6 +51,7 @@ import {
   mergeRestoredDraftText,
   type PendingQueueItem,
 } from "./PendingQueueTray.js";
+import { restoreUploadedDraftAttachments } from "./useChatAttachments.js";
 import { formatUsageCompactTokens } from "./GroupUsageDrawer.js";
 import { SecretaryUsageDrawer } from "./SecretaryUsageDrawer.js";
 import { SecretaryManagedGroupsBar } from "./SecretaryManagedGroupsBar.js";
@@ -1086,6 +1087,13 @@ export function SecretaryView({
         if (restoredQuotes.length > 0) {
           updateQuoteQueue((prev) => [...prev, ...restoredQuotes].slice(0, 20));
         }
+        if (cancelled?.attachments?.length) {
+          restoreUploadedDraftAttachments(
+            { scope: "secretary", secretaryId: targetSecId },
+            cancelled.attachments,
+            { bridge, maxCount: clampChatImageLimit(preferences.chatImageLimit) },
+          );
+        }
         setFocusComposerSignal((n) => n + 1);
         onStatus(t("written.queue.cancelRestored", "已撤回排队消息并回填至输入框。"));
         await Promise.all([refresh({ silent: true }), onRefreshList()]);
@@ -1098,7 +1106,7 @@ export function SecretaryView({
         if (mountedRef.current) setQueueBusyKey((cur) => (cur === busyToken ? null : cur));
       }
     },
-    [bridge, queueBusyKey, onStatus, refresh, onRefreshList, updateQuoteQueue],
+    [bridge, queueBusyKey, preferences.chatImageLimit, onStatus, refresh, onRefreshList, updateQuoteQueue],
   );
 
   const handleSend = async (

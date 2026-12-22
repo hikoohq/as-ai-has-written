@@ -29,7 +29,7 @@ export async function getSecretaryUsage(store: Pick<SecretaryStore, 'home' | 're
   const updatedAt = [cumulativeReport.updatedAt, currentReport?.updatedAt].flatMap(ts => ts ?? []).sort().at(-1);
   return {
     secretaryId, secretaryName: await resolveSecretaryDisplayName(store.home, config, resources),
-    range, fromDate, toDate, ...(recordId && { currentSessionRecordId: recordId }),
+    range, fromDate, toDate, ...(includeCurrentSession && recordId && { currentSessionRecordId: recordId }),
     gatewayAvailable, dataMode: gatewayAvailable ? 'full' : 'local-only',
     currentSession, cumulative, updatedAt,
     coverageNotes: usageCoverageNotes(gatewayAvailable, currentSession.totals.requests + cumulative.totals.requests,

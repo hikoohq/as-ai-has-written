@@ -105,6 +105,7 @@ import { RightPreviewPane, type RightPreviewTarget } from "./RightPreviewPane.js
 import { ScrollToBottomButton } from "./ScrollToBottomButton.js";
 import { SelectionQuoteBar } from "./SelectionQuoteBar.js";
 import { RelayRenameDialog } from "./SidebarMenu.js";
+import { formatRunningCommandLabel, resolveRunningSlashCommand } from "./running-command.js";
 import { SlashCommandMenu } from "./SlashCommandMenu.js";
 import { TuiHistoryCard } from "./TuiHistoryCard.js";
 import {
@@ -174,7 +175,7 @@ export interface RelayWorkspaceViewProps {
   fileDirtyGuardRef?: MutableRefObject<WorkbenchFileDirtyGuard | null>;
   onBack?: () => void;
   onOpenWorkspace: (workspaceId: string, tab?: string) => void;
-  onRefreshCatalog: () => Promise<void>;
+  onRefreshCatalog: (options?: { throwOnError?: boolean; includeQuota?: boolean }) => Promise<void>;
   onDeleted: () => void;
   onStatus: (text: string, error?: boolean) => void;
   onAtBottomChange?: (sessionKey: string, atBottom: boolean) => void;
@@ -240,7 +241,9 @@ export function RelayWorkspaceView({
   const [openActionsMsgId, setOpenActionsMsgId] = useState<string | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const [sending, setSending] = useState(false);
-  const [handoffPending, setHandoffPending] = useState(false);
+  const [runningCommand, setRunningCommand] = useState<string | null>(null);
+  const runningCommandRef = useRef<string | null>(null);
+  const handoffPending = runningCommand === "handoff";
   const [stopping, setStopping] = useState(false);
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [isolationBusy, setIsolationBusy] = useState(false);
@@ -328,8 +331,8 @@ export function RelayWorkspaceView({
     const liveLen = liveTurn
       ? liveTurn.parts.reduce((sum, p) => sum + ("text" in p && typeof p.text === "string" ? p.text.length : 1), 0)
       : 0;
-    return `${lastEv?.seq ?? 0}:${lastLen}:${liveTurn?.status ?? ""}:${liveLen}:${detail?.summarizingFrom ?? ""}:${handoffPending ? 1 : 0}:${detail?.meta.status === "active" || Boolean(detail?.meta.activeTurnId)}`;
-  }, [detail?.events, liveTurn, detail?.summarizingFrom, handoffPending, detail?.meta.status, detail?.meta.activeTurnId]);
+    return `${lastEv?.seq ?? 0}:${lastLen}:${liveTurn?.status ?? ""}:${liveLen}:${detail?.summarizingFrom ?? ""}:${runningCommand ?? ""}:${detail?.meta.status === "active" || Boolean(detail?.meta.activeTurnId)}`;
+  }, [detail?.events, liveTurn, detail?.summarizingFrom, runningCommand, detail?.meta.status, detail?.meta.activeTurnId]);
 
   const scrollSessionKey = `relay:${workspaceId}:${threadId}`;
   const handleAtBottomChange = useCallback(
@@ -384,7 +387,8 @@ export function RelayWorkspaceView({
     setRightPreview(null);
     setRenameOpen(false);
     setConfirmDelete(false);
-    setHandoffPending(false);
+    runningCommandRef.current = null;
+    setRunningCommand(null);
     setPermissionBusy(false);
     setIsolationBusy(false);
     setQueueBusyKey(null);
@@ -737,7 +741,7 @@ export function RelayWorkspaceView({
   );
 
   const handleSend = async (commandMode?: PrivateCommandMode, overrideText?: string) => {
-    if (!bridge || !freshDetail || previewing || sending) return;
+    if (!bridge || !freshDetail || previewing || sending || runningCommandRef.current) return;
     if (!commandMode && overrideText === undefined) {
       if (await slash.interceptSubmit()) return;
     }
@@ -786,7 +790,8 @@ export function RelayWorkspaceView({
         return;
       }
     }
-    const isHandoffCommand = commandMode !== "text" && /^\/handoff(?:\s|$)/i.test(text);
+    const nextRunningCommand = resolveRunningSlashCommand(text, commandMode);
+    const isHandoffCommand = nextRunningCommand === "handoff";
     const sentWsId = workspaceId;
     const sentThreadId = threadId;
     const sentQuoteKey = `relay:${sentWsId}:${sentThreadId}`;
@@ -823,7 +828,10 @@ export function RelayWorkspaceView({
     const activeRestoredOverride =
       boundDraft?.identityKey === targetIdentityKey ? boundDraft.override : undefined;
 
-    if (isHandoffCommand) setHandoffPending(true);
+    if (nextRunningCommand) {
+      runningCommandRef.current = nextRunningCommand;
+      setRunningCommand(nextRunningCommand);
+    }
     try {
       const res = await bridge.invoke<{
         accepted?: boolean;
@@ -929,9 +937,10 @@ export function RelayWorkspaceView({
       if (isPrivateCommandError(err)) throw err;
       onStatus(formatVortexError(err), true);
     } finally {
+      runningCommandRef.current = null;
       if (mountedRef.current) {
         setSending(false);
-        setHandoffPending(false);
+        setRunningCommand(null);
       }
     }
   };
@@ -1127,7 +1136,7 @@ export function RelayWorkspaceView({
     scopeKey: `${workspaceId}:${threadId}:${selectedIdentityKey}`,
     draft,
     snapshot: effectiveNativeCommands,
-    busy: previewing || relayRunning || sending || Boolean(detail?.tui),
+    busy: previewing || relayRunning || sending || Boolean(runningCommand) || Boolean(detail?.tui),
     hasQuotesOrAttachments: quoteQueue.length > 0 || attachments.items.length > 0,
     onDraftChange: updateDraft,
     textareaRef,
@@ -1513,7 +1522,7 @@ export function RelayWorkspaceView({
     : null;
   const isRunning = meta.status === "active" || Boolean(meta.activeTurnId);
   const summarizingFrom = detail.summarizingFrom?.trim() || "";
-  const activity = resolveRelayActivityState({ isRunning, summarizingFrom, handoffPending });
+  const activity = resolveRelayActivityState({ isRunning, summarizingFrom, handoffPending, runningCommand });
   const isStoppable = activity.isStoppable;
   const selectedIdentity = selectedIdentityKey ? identityByKey.get(selectedIdentityKey) : undefined;
   const persistedIdentity = persistedIdentityKey ? identityByKey.get(persistedIdentityKey) : undefined;
@@ -1545,8 +1554,8 @@ export function RelayWorkspaceView({
   let lastDay = "";
   const summarizingBarText = summarizingFrom
     ? formatSummarizingHint(summarizingFrom)
-    : handoffPending
-      ? t("written.relay.handoffPending", "正在生成交接检查点并切换至新会话…")
+    : runningCommand
+      ? formatRunningCommandLabel(runningCommand)
       : "";
   const effectiveLiveTurn: SessionLiveTurn | null =
     liveTurn ??
@@ -1582,7 +1591,7 @@ export function RelayWorkspaceView({
   const hasQueuedTurns = Boolean(meta.queuedUserSeqs?.length || queuedTurns.length);
   const permissionDisabledReason = tuiStatus
     ? t("written.relay.permission.disabledTui", "TUI 接管中不可切换执行权限，请先退出 TUI")
-    : isRunning || handoffPending || hasQueuedTurns || sending || stopping
+    : isRunning || Boolean(runningCommand) || hasQueuedTurns || sending || stopping
       ? t("written.relay.permission.disabledRunning", "运行中不可切换执行权限，请先停止当前回合")
       : permissionBusy
         ? t("written.relay.permission.switching", "正在切换执行权限…")
@@ -1591,7 +1600,7 @@ export function RelayWorkspaceView({
   const isolationEnabled = Boolean(meta.workspaceIsolation);
   const isolationDisabledReason = tuiStatus
     ? t("written.relay.isolation.disabledTui", "TUI 接管中不可切换工作区隔离，请先退出 TUI")
-    : isRunning || handoffPending || hasQueuedTurns || sending || stopping
+    : isRunning || Boolean(runningCommand) || hasQueuedTurns || sending || stopping
       ? t("written.relay.isolation.disabledRunning", "运行或排队中不可切换工作区隔离，请先停止当前回合")
       : isolationBusy
         ? t("written.relay.isolation.switching", "正在更新工作区隔离…")
@@ -1650,7 +1659,7 @@ export function RelayWorkspaceView({
       label: t("written.relay.more.refresh", "刷新线程"),
       icon: <Icon name="refresh" />,
       separatorBefore: true,
-      onSelect: () => void Promise.all([refresh({ silent: false }), onRefreshCatalog()]),
+      onSelect: () => void Promise.all([refresh({ silent: false }), onRefreshCatalog({ includeQuota: true })]),
     },
     {
       id: "delete",
@@ -2338,9 +2347,18 @@ export function RelayWorkspaceView({
           <TuiHistoryCard history={detail.tuiHistory} assistantLabel={activeIdentityName} />
         )}
 
-        {summarizingBarText && !liveTurn && (
-          <div className="relay-summarizing-bar" role="status" aria-live="polite">
-            <span className="relay-summarizing-dot" aria-hidden="true" />
+        {summarizingBarText && (Boolean(runningCommand) || !liveTurn) && (
+          <div
+            className="relay-summarizing-bar"
+            role="status"
+            aria-live="polite"
+            data-running-command={runningCommand ?? undefined}
+          >
+            {runningCommand ? (
+              <span className="written-slash-spinner" aria-hidden="true" />
+            ) : (
+              <span className="relay-summarizing-dot" aria-hidden="true" />
+            )}
             <span className="relay-summarizing-text">{summarizingBarText}</span>
           </div>
         )}
@@ -2366,7 +2384,7 @@ export function RelayWorkspaceView({
                   options={richIdentityOptions}
                   value={selectedIdentityKey}
                   placeholder={t("written.relay.composer.pickerPlaceholder", "选择下一轮执笔身份…")}
-                  disabled={previewing || isRunning || handoffPending}
+                  disabled={previewing || isRunning || Boolean(runningCommand)}
                   emptyAction={makeEmptyScanAction(
                     makeInteractiveScanHandler(
                       openScanHarness,
@@ -2401,7 +2419,7 @@ export function RelayWorkspaceView({
             capabilities={selectedCapabilities}
             override={selectedIdentityOverride}
             participant={selectedParticipant}
-            disabled={previewing || isRunning || handoffPending}
+            disabled={previewing || isRunning || Boolean(runningCommand)}
             onPatch={persistIdentityOverride}
             onReset={handleResetIdentityOverride}
             beforeSendRef={overrideBeforeSendRef}
@@ -2564,6 +2582,7 @@ export function RelayWorkspaceView({
                 busy={sending}
                 disabled={
                   previewing
+                  || Boolean(runningCommand)
                   || (!draft.trim() && !hasAnyQuoteNote(quoteQueue) && attachments.readyAttachments.length === 0)
                   || attachments.hasPending
                   || attachments.hasErrors

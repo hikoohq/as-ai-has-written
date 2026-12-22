@@ -212,16 +212,16 @@ const HIDEABLE_SECRETARY_SYSTEM_KINDS = new Set<string>([
   "patrol",
   "quota-alert",
   "channel-delivery-failed",
-  "action-result",
 ]);
 
 /**
  * Strict noise whitelist for secretary private chat:
  * ONLY `role === "system"` notices whose `kind` is an explicit low-signal system event
- * (`patrol`, `quota-alert`, `channel-delivery-failed`, `action-result`, or legacy patrol JSON)
+ * (`patrol`, `quota-alert`, `channel-delivery-failed`, or legacy patrol JSON)
  * may be hidden.
- * Real `group-reply` messages, `escalation`, `team-plan`, unknown kinds, user messages,
- * real secretary replies, approvals, live turns, and TUI history are NEVER hidden.
+ * Real `group-reply` messages, `action-result` receipts, `escalation`, `team-plan`,
+ * unknown kinds, user messages, real secretary replies, approvals, live turns, and
+ * TUI history are NEVER hidden.
  */
 export function isSecretarySystemNotice(msg: { role: string; kind?: string; text?: string }): boolean {
   if (msg.role !== "system") return false;

@@ -1315,6 +1315,7 @@ export interface SecretaryStateResponse {
   hasMore: boolean;
   oldestSeq: number | null;
   approvals: SecretaryApproval[];
+  recentApprovals?: SecretaryApproval[];
   pendingApprovals: number;
   managedGroupIds: string[];
   coManagedGroupIds?: string[];

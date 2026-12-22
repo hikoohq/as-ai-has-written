@@ -83,7 +83,11 @@ test('secretary approvals claim the planned workspace and apply template governa
   const propose = (name: string, overrides?: Document) => f.tool<{ approval: SecretaryApproval }>(recordId, 'propose_create_group', {
     workspace: { name }, templateId, startMode: 'none', initialTask: { title: 'Review', owner: reviewer.id }, ...(overrides && { group: overrides }),
   }).then(({ approval }) => approval);
-  const approve = (id: string) => f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id });
+  const approve = async (id: string) => {
+    const result = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id });
+    await until(async () => !(await f.state(secretaryId)).session.busy);
+    return result;
+  };
 
   const inherited = await propose('New workspace');
   const root = join(base, 'new-workspace');

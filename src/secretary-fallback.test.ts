@@ -411,10 +411,13 @@ test('a pending approval keeps the runtime-failed turn queued until the approved
   const result = await f.rpc<{ approval: SecretaryApproval }>('secretary.approvals.approve', { ...f.target, id: approval.id });
   assert.equal(result.approval.status, 'approved', result.approval.result?.error);
   await until(async () => (await f.state()).chat.some(row => row.replyToMessageId === messageId && row.text === 'Completed reply'));
+  await until(() => f.sent.length >= 2);
   const state = await f.state();
   assert.equal(state.config.identity, 'backup');
   assert.equal(state.chat.some(row => row.kind === 'turn-failed'), false);
-  assert.deepEqual(f.sent.map(row => row.messageId), [messageId]);
+  const receipt = state.chat.find(row => row.actionResult?.status === 'approved');
+  assert.ok(receipt);
+  assert.deepEqual(f.sent.map(row => row.messageId), [messageId, receipt.id]);
 });
 
 test('auto mode pauses queued delivery while exhausted and sends it once after recovery', async t => {

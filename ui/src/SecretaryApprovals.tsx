@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
+  MarkdownContent,
   Notice,
   PopoverPortal,
   formatTargetDisplayLabel,
@@ -17,9 +18,11 @@ import {
 } from "./chat-mentions.js";
 import { t } from "./i18n.js";
 import { secretaryActionTitle } from "./secretary-action-titles.js";
+import { linkifyActionResultText } from "./secretary-system-tone.js";
 import { secretaryDomainLabel } from "./SecretaryPermissionsField.js";
 import {
   Icon,
+  formatTime,
   hasIdentityNamePlaceholder,
   isExplicitPermissionMode,
   memberDisplayName,
@@ -430,9 +433,70 @@ export function isSecretaryHandledApproval(
   return item.kind === "team-plan" && item.userOnly === false && approvalMode === "auto-all";
 }
 
+export interface RecentApprovalDisplayItem {
+  id: string;
+  status: "approved" | "rejected" | "failed";
+  statusLabel: string;
+  kindBadge: string;
+  title: string;
+  summary: string;
+  ts: string;
+  workspaceId?: string;
+}
+
+export function selectRecentDecidedApprovals(
+  approvals: readonly SecretaryApproval[] | undefined,
+  recentApprovals: readonly SecretaryApproval[] | undefined,
+  limit = 8,
+): SecretaryApproval[] {
+  const seen = new Set<string>();
+  const out: SecretaryApproval[] = [];
+  for (const source of [recentApprovals, approvals]) {
+    if (!source?.length) continue;
+    for (const item of source) {
+      if (!item || item.status === "pending" || seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+      if (out.length >= limit) return out;
+    }
+  }
+  return out;
+}
+
+export function formatApprovalDecisionRecord(item: SecretaryApproval): RecentApprovalDisplayItem {
+  const status: "approved" | "rejected" | "failed" =
+    item.status === "failed" ? "failed" : item.status === "rejected" ? "rejected" : "approved";
+  const statusLabel =
+    status === "failed"
+      ? t("written.sec.approval.statusFailed", "执行失败")
+      : status === "rejected"
+        ? t("written.sec.approval.statusRejected", "已拒绝")
+        : t("written.sec.approval.statusApproved", "已批准");
+  const meta = approvalMetaOf(item.kind);
+  const title =
+    item.kind === "governed-action" && item.governedAction
+      ? secretaryActionTitle(item.governedAction.action, item.summaryText) || item.groupName || meta.badge
+      : item.groupName || item.summaryText?.trim() || meta.badge;
+  const rawSummary =
+    status === "failed"
+      ? item.result?.error?.trim() || item.result?.summary?.trim() || t("written.sec.approval.failedFallback", "审批执行失败。")
+      : item.result?.summary?.trim() || item.summaryText?.trim() || "";
+  return {
+    id: item.id,
+    status,
+    statusLabel,
+    kindBadge: meta.badge,
+    title,
+    summary: rawSummary,
+    ts: item.decidedAt || item.createdAt,
+    ...(item.workspaceId ? { workspaceId: item.workspaceId } : {}),
+  };
+}
+
 export interface SecretaryApprovalsProps {
   secretaryId: string;
   approvals: SecretaryApproval[];
+  recentApprovals?: SecretaryApproval[];
   identities?: readonly StandardIdentityItem[];
   managedOverview?: readonly TaskOverviewGroup[];
   approvalMode?: SecretaryApprovalMode;
@@ -442,11 +506,13 @@ export interface SecretaryApprovalsProps {
   onApprove: (item: SecretaryApproval, editedText?: string) => Promise<void>;
   onReject: (item: SecretaryApproval) => Promise<void>;
   onOpenWorkspace: (workspaceId: string) => void;
+  onExternalLink?: (url: string) => void;
 }
 
 export function SecretaryApprovals({
   secretaryId,
   approvals,
+  recentApprovals,
   identities,
   managedOverview,
   approvalMode = "manual",
@@ -456,9 +522,15 @@ export function SecretaryApprovals({
   onApprove,
   onReject,
   onOpenWorkspace,
+  onExternalLink,
 }: SecretaryApprovalsProps) {
   useUiLocale();
   const pending = approvals.filter((a) => a.status === "pending");
+  const recentDecided = useMemo(
+    () => selectRecentDecidedApprovals(approvals, recentApprovals, 8),
+    [approvals, recentApprovals],
+  );
+  const hasAnyItem = pending.length > 0 || recentDecided.length > 0;
   const pendingKey = pending.map((a) => a.id).join(",");
   const prefix = `${secretaryId}:`;
   const draftKey = (id: string) => prefix + id;
@@ -480,8 +552,8 @@ export function SecretaryApprovals({
   const seenRef = useRef<{ secretaryId: string; ids: Set<string> } | null>(null);
 
   useEffect(() => {
-    if (pending.length === 0) setOpen(false);
-  }, [pending.length]);
+    if (!hasAnyItem) setOpen(false);
+  }, [hasAnyItem]);
 
   useEffect(() => {
     setOpen(false);
@@ -493,7 +565,7 @@ export function SecretaryApprovals({
   };
 
   const { anchorRef, popoverRef } = useFloatingPanel<HTMLDivElement, HTMLDivElement>({
-    open: open && pending.length > 0,
+    open: open && hasAnyItem,
     onClose: closePanel,
     align: "start",
     offset: 6,
@@ -585,7 +657,7 @@ export function SecretaryApprovals({
     return map;
   };
 
-  if (pending.length === 0) return null;
+  if (!hasAnyItem) return null;
 
   const runDecision = (item: SecretaryApproval, action: "approve" | "reject") => {
     setBusy((prev) => ({ ...prev, [item.id]: true }));
@@ -675,15 +747,29 @@ export function SecretaryApprovals({
                 "当前「全部自动通过（高权限）」，队列中历史草稿仍需您手动确认。",
               );
 
+  const recentRecords = recentDecided.map(formatApprovalDecisionRecord);
+  const isRecentOnly = pending.length === 0;
   const firstPending = pending[0];
-  const firstMeta = approvalMetaOf(firstPending.kind);
-  const firstPreview =
-    firstPending.kind === "governed-action" && firstPending.governedAction
+  const firstRecent = recentRecords[0];
+  const firstMeta = firstPending ? approvalMetaOf(firstPending.kind) : null;
+  const firstPreview = firstPending
+    ? firstPending.kind === "governed-action" && firstPending.governedAction
       ? `${secretaryDomainLabel(firstPending.governedAction.domain)} · ${secretaryActionTitle(firstPending.governedAction.action, firstPending.summaryText)}`
-      : firstPending.groupName;
+      : firstPending.groupName
+    : firstRecent
+      ? `${firstRecent.title}${firstRecent.summary ? ` · ${firstRecent.summary}` : ""}`
+      : "";
+  const barTitle = isRecentOnly
+    ? t("written.sec.approval.recentHead", "最近已处理审批（{count}）", { count: recentRecords.length })
+    : headTitle;
 
   return (
-    <div ref={anchorRef} className="written-sec-approvals-bar" id="secretary-approvals">
+    <div
+      ref={anchorRef}
+      className={`written-sec-approvals-bar${isRecentOnly ? " is-recent-only" : ""}`}
+      id="secretary-approvals"
+      data-approvals-mode={isRecentOnly ? "recent" : "pending"}
+    >
       <button
         ref={toggleBtnRef}
         type="button"
@@ -708,8 +794,12 @@ export function SecretaryApprovals({
         >
           <path d="M6 3.5 10.5 8 6 12.5" />
         </svg>
-        <span className="written-sec-approvals-count">{headTitle}</span>
-        <span className={`written-lifecycle-pill ${firstMeta.pillClass}`}>{firstMeta.badge}</span>
+        <span className="written-sec-approvals-count">{barTitle}</span>
+        {firstMeta ? (
+          <span className={`written-lifecycle-pill ${firstMeta.pillClass}`}>{firstMeta.badge}</span>
+        ) : firstRecent ? (
+          <span className={`written-sec-recent-status is-${firstRecent.status}`}>{firstRecent.statusLabel}</span>
+        ) : null}
         <span className="written-sec-approvals-preview" title={firstPreview}>
           {firstPreview}
           {pending.length > 1
@@ -719,28 +809,32 @@ export function SecretaryApprovals({
         <span className="written-sec-approvals-cue">
           {open
             ? t("written.sec.approval.collapse", "收起")
-            : userPendingCount === 0 && secretaryPendingCount > 0
-              ? t("written.sec.approval.viewTakeover", "查看或接管")
-              : t("written.sec.approval.viewApprove", "查看并审批")}
+            : isRecentOnly
+              ? t("written.sec.approval.recentView", "查看记录")
+              : userPendingCount === 0 && secretaryPendingCount > 0
+                ? t("written.sec.approval.viewTakeover", "查看或接管")
+                : t("written.sec.approval.viewApprove", "查看并审批")}
         </span>
       </button>
 
-      <div className="written-sec-approvals-head-actions">
-        {approvalMode === "manual" && onQuickChangeApprovalMode ? (
-          <Button
-            size="small"
-            variant="quiet"
-            busy={approvalBusy}
-            onClick={() => onQuickChangeApprovalMode("auto-routine")}
-          >
-            {t("written.sec.approval.quickAutoRoutine", "常规群务改自动通过")}
-          </Button>
-        ) : onOpenConfig ? (
-          <Button size="small" variant="quiet" onClick={onOpenConfig}>
-            {t("written.sec.approval.adjustMode", "调整审批模式")}
-          </Button>
-        ) : null}
-      </div>
+      {!isRecentOnly && (
+        <div className="written-sec-approvals-head-actions">
+          {approvalMode === "manual" && onQuickChangeApprovalMode ? (
+            <Button
+              size="small"
+              variant="quiet"
+              busy={approvalBusy}
+              onClick={() => onQuickChangeApprovalMode("auto-routine")}
+            >
+              {t("written.sec.approval.quickAutoRoutine", "常规群务改自动通过")}
+            </Button>
+          ) : onOpenConfig ? (
+            <Button size="small" variant="quiet" onClick={onOpenConfig}>
+              {t("written.sec.approval.adjustMode", "调整审批模式")}
+            </Button>
+          ) : null}
+        </div>
+      )}
 
       {open && (
         <PopoverPortal>
@@ -749,12 +843,12 @@ export function SecretaryApprovals({
             className="written-floating-panel written-sec-approvals-popover"
             role="dialog"
             aria-modal="false"
-            aria-label={headTitle}
+            aria-label={barTitle}
           >
             <div className="written-sec-approvals-popover-head">
               <div className="written-sec-approvals-head-main">
-                <strong>{headTitle}</strong>
-                <span className="written-sec-approvals-hint">{headHint}</span>
+                <strong>{barTitle}</strong>
+                {!isRecentOnly && <span className="written-sec-approvals-hint">{headHint}</span>}
               </div>
               <Button size="small" variant="quiet" onClick={() => closePanel(true)}>
                 {t("written.sec.approval.collapse", "收起")}
@@ -902,6 +996,49 @@ export function SecretaryApprovals({
                   </article>
                 );
               })}
+
+              {recentRecords.length > 0 && (
+                <section
+                  className="written-sec-recent-section"
+                  aria-label={t("written.sec.approval.recentTitle", "最近已处理记录")}
+                  data-recent-approvals-section=""
+                >
+                  {pending.length > 0 && (
+                    <div className="written-sec-recent-head">
+                      <span>{t("written.sec.approval.recentTitle", "最近已处理记录")}</span>
+                      <span className="wsp-num">{recentRecords.length}</span>
+                    </div>
+                  )}
+                  <div className="written-sec-recent-list">
+                    {recentRecords.map((rec) => (
+                      <article
+                        key={rec.id}
+                        className={`written-sec-recent-item is-${rec.status}`}
+                        data-recent-approval-id={rec.id}
+                        data-recent-approval-status={rec.status}
+                      >
+                        <div className="written-sec-recent-meta">
+                          <span className={`written-sec-recent-status is-${rec.status}`}>{rec.statusLabel}</span>
+                          <span className="written-sec-recent-kind">{rec.kindBadge}</span>
+                          <strong className="written-sec-recent-title">{rec.title}</strong>
+                          <time className="written-sec-recent-time wsp-num" dateTime={rec.ts}>
+                            {formatTime(rec.ts)}
+                          </time>
+                        </div>
+                        {rec.summary && (
+                          <div className="written-sec-recent-summary">
+                            <MarkdownContent
+                              text={linkifyActionResultText(rec.summary)}
+                              variant="chat"
+                              onExternalLink={onExternalLink}
+                            />
+                          </div>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                </section>
+              )}
             </div>
           </div>
         </PopoverPortal>

@@ -297,7 +297,7 @@ export class Secretary {
     const { config, isChief } = await this.registry.requireProfile(id), slot = this.slot(id);
     const { info: session, rawStatus } = slot.sessionInfoSnapshot();
     slot.scheduleStatusRefresh();
-    const [{ chat: rows, hasMore, approvals: storedApprovals }, soul, memory, { managedGroupIds, coManagedGroupIds },
+    const [{ chat: rows, hasMore, approvals: storedApprovals, recentApprovals }, soul, memory, { managedGroupIds, coManagedGroupIds },
       tags, catalog, adopted, adapters, queue] = await Promise.all([
       slot.item.readPage(Math.min(limit, 200), Infinity),
       slot.item.readMarkdown('SOUL.md'), slot.item.readMarkdown('MEMORY.md'), this.store.secretaryGroupBindings(id),
@@ -323,7 +323,7 @@ export class Secretary {
       patrolIntervalMinutes: config.patrolIntervalMinutes ?? 0, approvalMode, autonomousGroupControl, permissions },
       isChief, approvalMode, autonomousGroupControl, permissions, pendingSetup: secretaryPendingSetup(config, catalog, fallback),
       ...(legacyPermissionMode !== undefined && { legacyPermissionMode }),
-      session, soul, memory, chat, hasMore, oldestSeq: chat[0]?.seq ?? null, approvals, pendingApprovals: pendingApprovalCount(approvals), ...queue,
+      session, soul, memory, chat, hasMore, oldestSeq: chat[0]?.seq ?? null, approvals, recentApprovals, pendingApprovals: pendingApprovalCount(approvals), ...queue,
       ...(nativeCommands && { nativeCommands }), ...(tuiHistory && { tuiHistory }),
       managedGroupIds, coManagedGroupIds, fromMarket: Boolean(config[MARKET_MARKER] || adopted.secretary.has(id)), ...profileLabels(config, tags), nodeId: 'local' as const,
       ...(liveTurn ? { liveTurn } : {}), ...(quotaScope && { quotaScope }), ...(quota && { quota }),
@@ -1281,8 +1281,10 @@ export class Secretary {
 
   async decide(id: string, approvalId: string, approve: boolean, text?: string) {
     const slot = await this.requireSlot(id);
-    return this.withActionReceipt(afterReceipt =>
-      decideSecretaryApproval(this.toolDeps(slot, afterReceipt), () => this.registry.requireProfile(id), approvalId, approve, text));
+    return this.withActionReceipt(afterReceipt => decideSecretaryApproval({
+      ...this.toolDeps(slot, afterReceipt),
+      enqueueApprovalFollowUp: (receipt, prompt) => slot.enqueueApprovalFollowUp(receipt, prompt),
+    }, () => this.registry.requireProfile(id), approvalId, approve, text));
   }
 
   onSessionEvent(payload: { sessionId?: string; event?: HarnessTurnEvent }) {

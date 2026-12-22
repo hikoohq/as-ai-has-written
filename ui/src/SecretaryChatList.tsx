@@ -43,6 +43,11 @@ import {
 } from "./secretary-media.js";
 import type { PrivateSlashAlternativeHandlers } from "./usePrivateSlash.js";
 import { SelectionQuoteBar } from "./SelectionQuoteBar.js";
+import {
+  linkifyActionResultText,
+  resolveSecretarySystemPresentation,
+  type SecretaryAudienceBadgeTone,
+} from "./secretary-system-tone.js";
 import { LEGACY_PATROL_JSON_RE } from "./system-notice-pref.js";
 import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
 import { TuiHistoryCard } from "./TuiHistoryCard.js";
@@ -95,6 +100,7 @@ export interface SecretaryChatListProps {
   nativeCommands?: PrivateNativeCommandsSnapshot;
   canSend: boolean;
   sending: boolean;
+  runningCommand?: string | null;
   draft: string;
   quotes?: readonly DraftQuoteItem[];
   focusQuoteId?: string | null;
@@ -511,8 +517,9 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
   let gotoWs: { id: string; name: string } | null = null;
   let audienceBadge: {
     label: string;
-    tone: "to-secretary" | "user-action" | "quota-low" | "quota-exhausted" | "delivery-failed";
+    tone: SecretaryAudienceBadgeTone;
   } | null = null;
+  const systemPresentation = isSystem ? resolveSecretarySystemPresentation(msg) : null;
   const channelSourceBadge = (() => {
     if (!isUser || !msg.channelSource) return null;
     const src = msg.channelSource;
@@ -572,8 +579,14 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
       if (msg.actionResult?.workspaceId) {
         gotoWs = { id: msg.actionResult.workspaceId, name: msg.actionResult.groupName };
       }
+      if (systemPresentation?.badge) {
+        audienceBadge = systemPresentation.badge;
+      }
     } else if (msg.kind === "recovery") {
       author = t("written.sec.chat.recovery", "重启恢复交接");
+      if (systemPresentation?.badge) {
+        audienceBadge = systemPresentation.badge;
+      }
     } else if (msg.kind === "quota-alert") {
       author = t("written.quota.alertAuthor", "额度预警");
       const exhausted = msg.quotaAlert?.level === "exhausted";
@@ -607,13 +620,7 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
       role={role}
       day={day}
       showByline
-      className={
-        isSystem
-          ? msg.kind === "channel-delivery-failed"
-            ? "wsp-system-msg wsp-delivery-failed-msg"
-            : "wsp-system-msg"
-          : undefined
-      }
+      className={systemPresentation ? systemPresentation.className : undefined}
       dataMsgId={msg.id}
       quoteFlashed={quoteFlashed}
       actionsOpen={actionsOpen}
@@ -707,7 +714,13 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
         !(msg.xAttachmentOnly && hasVisibleAttachments(msg)) &&
         (msg.text.trim().length > 0 || !hasVisibleAttachments(msg)) && (
         <MarkdownContent
-          text={msg.kind === "quota-alert" && msg.quotaAlert ? formatLocalizedQuotaAlertBody(msg.quotaAlert) : msg.text}
+          text={
+            msg.kind === "quota-alert" && msg.quotaAlert
+              ? formatLocalizedQuotaAlertBody(msg.quotaAlert)
+              : msg.kind === "action-result"
+                ? linkifyActionResultText(msg.text)
+                : msg.text
+          }
           variant="chat"
           className="spt-text"
           onFileLink={onFileLink}
@@ -812,6 +825,7 @@ export function SecretaryChatList({
   nativeCommands,
   canSend,
   sending,
+  runningCommand,
   draft,
   quotes = [],
   focusQuoteId = null,
@@ -1198,6 +1212,7 @@ export function SecretaryChatList({
         canSteer={canSteer}
         canInterrupt={canInterrupt}
         sending={sending}
+        runningCommand={runningCommand}
         draft={draft}
         nativeCommands={nativeCommands}
         quotes={quotes}

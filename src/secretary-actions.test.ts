@@ -51,7 +51,12 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   const invoke = <Result = unknown>(action: string, params?: Document, reason?: string) =>
     f.tool<{ approval: SecretaryApproval; result: Result }>(id, 'invoke_hikoo_action', { action, params, reason });
   const groupIds = async () => (await invoke<{ groups: { workspaceId: string }[] }>('groups.list')).result.groups.map(group => group.workspaceId).sort();
-  const approve = (id: string) => f.secretary<{ approval: SecretaryApproval }>('aster', 'approvals.approve', { id });
+  const decide = async (decision: 'approve' | 'reject', id: string) => {
+    const result = await f.secretary<{ approval: SecretaryApproval }>('aster', `approvals.${decision}`, { id });
+    await until(async () => !(await f.state('aster')).session.busy);
+    return result;
+  };
+  const approve = (id: string) => decide('approve', id);
   const denied = (code: string, details: Document = {}) => ({ code: 'FORBIDDEN', details: { code, ...details } });
   const catalog = await f.tool<{ enabledDomains: string[]; disabledDomains: string[] }>(id, 'list_hikoo_actions');
   assert.deepEqual(catalog.enabledDomains, ['selfAndPreferences', 'groupOperations', 'knowledgeAndArchive']);
@@ -65,7 +70,7 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   const groupReads = t.mock.method(GroupStore.prototype, 'workspaceGroup');
   assert.deepEqual([await service.runPatrolCheck('aster'), groupReads.mock.callCount()], [false, 0]);
   assert.equal((await approve(legacy.approval.id)).approval.status, 'failed');
-  assert.equal((await f.secretary<{ approval: SecretaryApproval }>('aster', 'approvals.reject', { id: rejectable.approval.id })).approval.status, 'rejected');
+  assert.equal((await decide('reject', rejectable.approval.id)).approval.status, 'rejected');
   for (const settings of [{ permissions: { groupOperations: true } }, { approvalMode: 'auto-all' }, { enabled: false }, { permissionMode: 'full-access' }] as const) {
     await assert.rejects(invoke('self.configure', settings), denied('SECRETARY_META_LOCKED'));
     await assert.rejects(service.configure('aster', settings, { actor: 'secretary' }), denied('SECRETARY_META_LOCKED'));
@@ -126,7 +131,7 @@ test('secretary actions enforce grants, protect credentials and reuse approval e
   assert.deepEqual([(await f.state('aster')).isChief, (await f.state('beryl')).isChief], [false, true]);
   assert.equal((await approve(infra.id)).approval.status, 'approved');
   await assert.rejects(approve(chiefOnly.id), denied('CHIEF_SECRETARY_REQUIRED', { action: 'echoes.sources.save' }));
-  await f.secretary('aster', 'approvals.reject', { id: chiefOnly.id });
+  await decide('reject', chiefOnly.id);
   await f.bind('beryl', outside.workspaceId);
   for (const [action, params] of [['preferences.get', {}], ['echoes.list', {}],
     ['self.configure', { secretaryId: 'beryl' }], ['groups.get', outside], ['groups.historian.get', outside],

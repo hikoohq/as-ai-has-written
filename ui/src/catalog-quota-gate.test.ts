@@ -26,91 +26,126 @@ describe("P6a: catalog refresh quota decoupling and visibility-gated invalidatio
     }
   });
 
-  it("refreshes quota on first load, manual refresh, and dirty invalidation while skipping ordinary catalog refreshes", () => {
+  it("refreshes quota on first load, explicit manual refresh, and dirty invalidation while skipping ordinary/post-send callbacks (T3-2)", async () => {
     const gate = createCatalogQuotaGate();
     const rpcLog: string[] = [];
     let visible = true;
+    let failAccountsOnce = false;
 
-    const refreshQuotaState = () => {
-      gate.onQuotaRefreshDispatched();
-      rpcLog.push("quota.list", "usage.quotaAccounts");
-    };
-    const refreshCatalog = (opts: { includeQuota?: boolean } = {}) => {
-      rpcLog.push("groups.list");
-      if (gate.shouldRefreshQuota(opts.includeQuota)) {
-        refreshQuotaState();
-      }
-    };
-    const onOpenDataChanged = (kind?: string) => {
-      if (isQuotaRelevantOpenDataKind(kind)) gate.markDirty();
-      if (visible) refreshCatalog();
-    };
-    const onHarnessAccountsChanged = () => {
+    const refreshQuotaState = async () => {
       if (!visible) {
         gate.markDirty();
         return;
       }
-      refreshQuotaState();
+      rpcLog.push("quota.list", "usage.quotaAccounts");
+      const [q, a] = await Promise.allSettled([
+        Promise.resolve("ok"),
+        failAccountsOnce ? Promise.reject(new Error("transient")) : Promise.resolve("ok"),
+      ]);
+      failAccountsOnce = false;
+      if (!visible) {
+        gate.markDirty();
+        return;
+      }
+      if (q.status === "fulfilled" && a.status === "fulfilled") {
+        gate.onQuotaRefreshDispatched();
+      } else {
+        gate.markDirty();
+      }
     };
-    const setVisible = (next: boolean) => {
+    const refreshCatalog = async (opts: { includeQuota?: boolean } = {}) => {
+      rpcLog.push("groups.list");
+      if (gate.shouldRefreshQuota(opts.includeQuota)) {
+        if (visible) {
+          await refreshQuotaState();
+        } else {
+          gate.markDirty();
+        }
+      }
+    };
+    const refreshCatalogVoid = (opts?: { includeQuota?: boolean }) =>
+      refreshCatalog({ includeQuota: Boolean(opts?.includeQuota) });
+
+    const onOpenDataChanged = async (kind?: string) => {
+      if (isQuotaRelevantOpenDataKind(kind)) gate.markDirty();
+      if (visible) await refreshCatalog();
+    };
+    const onHarnessAccountsChanged = async () => {
+      if (!visible) {
+        gate.markDirty();
+        return;
+      }
+      await refreshQuotaState();
+    };
+    const setVisible = async (next: boolean) => {
       const wasHidden = !visible;
       visible = next;
-      if (next && wasHidden) refreshCatalog();
+      if (next && wasHidden) await refreshCatalog();
     };
 
     // 1. Initial load refreshes catalog + quota once.
-    refreshCatalog();
+    await refreshCatalog();
     assert.deepEqual(rpcLog, ["groups.list", "quota.list", "usage.quotaAccounts"]);
     rpcLog.length = 0;
 
-    // 2. Ordinary hikoo.as-ai-has-written.changed / non-quota opendata refreshes ONLY call groups.list (0 quota RPCs).
-    refreshCatalog();
-    onOpenDataChanged("workspace");
-    onOpenDataChanged("skill");
-    assert.deepEqual(rpcLog, ["groups.list", "groups.list", "groups.list"]);
+    // 2. Ordinary secretary/relay send callback (refreshCatalogVoid()) & non-quota opendata ONLY call groups.list (0 quota RPCs).
+    await refreshCatalogVoid();
+    await refreshCatalogVoid();
+    await onOpenDataChanged("workspace");
+    await onOpenDataChanged("skill");
+    assert.deepEqual(rpcLog, ["groups.list", "groups.list", "groups.list", "groups.list"]);
     rpcLog.length = 0;
 
-    // 3. Explicit manual catalog refresh (includeQuota: true) triggers quota refresh.
-    refreshCatalog({ includeQuota: true });
+    // 3. Explicit manual refresh button (includeQuota: true) refreshes catalog + both quota RPCs.
+    await refreshCatalogVoid({ includeQuota: true });
     assert.deepEqual(rpcLog, ["groups.list", "quota.list", "usage.quotaAccounts"]);
     rpcLog.length = 0;
 
-    // 4. Visible HARNESS_ACCOUNTS_CHANGED refreshes quota directly.
-    onHarnessAccountsChanged();
+    // 4. T3-3: Failed quota RPC keeps gate dirty so next refresh retries instead of locking stale cache.
+    failAccountsOnce = true;
+    await onHarnessAccountsChanged();
     assert.deepEqual(rpcLog, ["quota.list", "usage.quotaAccounts"]);
     rpcLog.length = 0;
+    assert.equal(gate.shouldRefreshQuota(false), true);
+    await refreshCatalog();
+    assert.deepEqual(rpcLog, ["groups.list", "quota.list", "usage.quotaAccounts"]);
+    rpcLog.length = 0;
 
-    // 5. Hidden state: multiple account / identity / harness / reconnect invalidations fire 0 RPCs while hidden,
-    //    then coalesce into exactly 1 quota refresh on returning visible.
-    setVisible(false);
-    onHarnessAccountsChanged();
-    onOpenDataChanged("identity");
-    onOpenDataChanged("gateway");
-    assert.deepEqual(rpcLog, []);
+    // 5. T3-3: Hidden mid-flight catalog completion fires 0 quota RPCs and preserves dirty for next visible entry.
+    gate.markDirty();
+    visible = false;
+    await refreshCatalog();
+    assert.deepEqual(rpcLog, ["groups.list"]);
+    rpcLog.length = 0;
+    assert.equal(gate.shouldRefreshQuota(false), true);
 
-    setVisible(true);
+    await setVisible(true);
     assert.deepEqual(rpcLog, ["groups.list", "quota.list", "usage.quotaAccounts"]);
     rpcLog.length = 0;
 
     // 6. Returning visible with no quota invalidation fires 0 quota RPCs.
-    setVisible(false);
-    setVisible(true);
+    await setVisible(false);
+    await setVisible(true);
     assert.deepEqual(rpcLog, ["groups.list"]);
   });
 
-  it("wires App.tsx catalog refresh, manual refresh, opendata, reconnect, and accounts events through quotaGateRef", () => {
+  it("wires App.tsx and explicit manual refresh buttons cleanly without forcing quota on ordinary callbacks (T3-2/T3-3)", () => {
     const appSrc = readFileSync(join(UI_SRC_DIR, "App.tsx"), "utf8");
     assert.ok(appSrc.includes("const quotaGateRef = useRef(createCatalogQuotaGate());"));
     assert.ok(appSrc.includes("if (quotaGateRef.current.shouldRefreshQuota(includeQuota))"));
-    assert.ok(appSrc.includes("const next = await refreshCatalog({ includeQuota: true });"));
-    assert.ok(appSrc.includes("const quotaAffected = isQuotaRelevantOpenDataKind(payload?.kind);"));
-    assert.ok(appSrc.includes("if (quotaAffected) quotaGateRef.current.markDirty();"));
-    assert.ok(appSrc.includes("void refreshCatalog({ includeQuota: true });"));
-    const accountsIdx = appSrc.indexOf("useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT");
-    assert.ok(accountsIdx >= 0);
-    const accountsSlice = appSrc.slice(accountsIdx, accountsIdx + 260);
-    assert.ok(accountsSlice.includes("if (!viewVisibleRef.current)"));
-    assert.ok(accountsSlice.includes("quotaGateRef.current.markDirty()"));
-    assert.ok(accountsSlice.includes("refreshQuotaState()"));
+    assert.ok(appSrc.includes("if (viewVisibleRef.current) {\n                refreshQuotaState();\n              } else {\n                quotaGateRef.current.markDirty();\n              }"));
+    assert.ok(appSrc.includes("const next = await refreshCatalog({ includeQuota: Boolean(options?.includeQuota) });"));
+    assert.ok(appSrc.includes("Promise.allSettled(["));
+    assert.ok(appSrc.includes('if (quotaRes.status === "fulfilled" && accountsRes.status === "fulfilled")'));
+    assert.ok(appSrc.includes("quotaGateRef.current.onQuotaRefreshDispatched();"));
+
+    const groupsPageSrc = readFileSync(join(UI_SRC_DIR, "GroupsConfigPage.tsx"), "utf8");
+    const secViewSrc = readFileSync(join(UI_SRC_DIR, "SecretaryView.tsx"), "utf8");
+    const relayViewSrc = readFileSync(join(UI_SRC_DIR, "RelayWorkspaceView.tsx"), "utf8");
+    const wsDataSrc = readFileSync(join(UI_SRC_DIR, "useWorkspaceData.ts"), "utf8");
+    assert.ok(groupsPageSrc.includes("onRefreshCatalog({ includeQuota: true })"));
+    assert.ok(secViewSrc.includes("onRefreshList({ includeQuota: true })"));
+    assert.ok(relayViewSrc.includes("onRefreshCatalog({ includeQuota: true })"));
+    assert.ok(wsDataSrc.includes("onRefreshCatalog({ includeQuota: true })"));
   });
 });

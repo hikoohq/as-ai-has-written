@@ -93,7 +93,7 @@ export interface ChatWorkbenchPageProps {
   onSessionDeleted?: (sessionKey: string) => void;
   fileDirtyGuardRef?: MutableRefObject<WorkbenchFileDirtyGuard | null>;
   onNavigateSection: (payload: MainSectionNavPayload) => void;
-  onRefreshCatalog: () => Promise<void>;
+  onRefreshCatalog: (options?: { throwOnError?: boolean; includeQuota?: boolean }) => Promise<void>;
   onGroupMembersLoaded?: (workspaceId: string, names: ReadonlyMap<string, string>) => void;
   onStatus: (text: string, error?: boolean) => void;
 }
@@ -883,7 +883,7 @@ export function ChatWorkbenchPage({
               <ActionableErrorNotice
                 error={catalogError}
                 overrides={WRITTEN_ERROR_OVERRIDES}
-                onRetry={() => void onRefreshCatalog()}
+                onRetry={() => void onRefreshCatalog({ includeQuota: true })}
               />
             </div>
           ) : (

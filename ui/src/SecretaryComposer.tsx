@@ -23,6 +23,7 @@ import {
 } from "./mention-trigger.js";
 import { isModifiedCommandKey } from "./slash-commands.js";
 import { SlashCommandMenu } from "./SlashCommandMenu.js";
+import { RunningCommandBar } from "./RunningCommandBar.js";
 import {
   PrivateSlashFeedback,
   usePrivateSlash,
@@ -113,6 +114,7 @@ export interface SecretaryComposerProps {
   canSteer?: boolean;
   canInterrupt?: boolean;
   sending: boolean;
+  runningCommand?: string | null;
   draft: string;
   nativeCommands?: PrivateNativeCommandsSnapshot;
   quotes?: readonly DraftQuoteItem[];
@@ -151,6 +153,7 @@ export function SecretaryComposer({
   canSteer = false,
   canInterrupt = false,
   sending,
+  runningCommand,
   draft,
   nativeCommands,
   quotes = [],
@@ -190,7 +193,7 @@ export function SecretaryComposer({
   const attachScope = useMemo(() => ({ scope: "secretary" as const, secretaryId }), [secretaryId]);
   const attachments = useChatAttachments({
     scope: attachScope,
-    disabled: !canSend || sending,
+    disabled: !canSend || sending || Boolean(runningCommand),
     onStatus,
   });
 
@@ -232,7 +235,7 @@ export function SecretaryComposer({
     scopeKey: identityScopeKey ? `${secretaryId}:${identityScopeKey}` : secretaryId,
     draft,
     snapshot: nativeCommands,
-    busy: busy || sending,
+    busy: busy || sending || Boolean(runningCommand),
     hasQuotesOrAttachments: quotes.length > 0 || attachments.items.length > 0,
     onDraftChange,
     textareaRef,
@@ -544,6 +547,7 @@ export function SecretaryComposer({
       )}
 
       <div className="written-composer-wrap">
+        <RunningCommandBar command={runningCommand} />
         {pendingQueue.length > 0 && onPromoteQueued && onCancelEditQueued && (
           <PendingQueueTray
             items={pendingQueue}
@@ -775,6 +779,7 @@ export function SecretaryComposer({
                 const sendDisabled =
                   !canSend ||
                   sending ||
+                  Boolean(runningCommand) ||
                   !hasSendableContent ||
                   attachments.hasPending ||
                   attachments.hasErrors;

@@ -101,6 +101,7 @@ test('T1 chief governance uses live RPCs, configured grants and approvals', { ti
     assert.equal((await rotate()).status, 'failed');
     assert.equal((await f.state('chief')).session.recordId, session.recordId);
     await f.secretary('chief', 'approvals.reject', { id: other });
+    await until(async () => !(await f.state('chief')).session.busy);
     assert.equal((await rotate()).status, 'approved');
     assert.notEqual((await f.state('chief')).session.recordId, session.recordId);
   });
@@ -458,6 +459,7 @@ test('a persisted secretary setup proposal inherits the template contact setting
     });
     assert.equal((await approve(f, 'chief', approval.id)).status, 'approved');
     assert.equal((await groupAt(f, workspaceId)).allowNonLeadSecretaryContact, override === false ? undefined : true);
+    await until(async () => !(await f.state('chief')).session.busy);
   }
 });
 
@@ -482,6 +484,7 @@ test('a secretary setup proposal inherits fallback and clears only an explicitly
     assert.deepEqual(group.fallback, { mode: 'auto', maxWaitHours: clear ? 1 : 2 });
     assert.deepEqual(group.members[0].fallbackIdentities, clear ? undefined : ['replacement']);
     assert.deepEqual(group.members[0].fallbackIdentityHints, clear ? undefined : { replacement: { name: 'Reserve' } });
+    await until(async () => !(await f.state('chief')).session.busy);
   }
 });
 

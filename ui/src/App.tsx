@@ -785,22 +785,36 @@ export function App() {
 
   const refreshQuotaState = useCallback(() => {
     if (!bridge) return;
-    quotaGateRef.current.onQuotaRefreshDispatched();
-    bridge.invoke<QuotaListResult>("quota.list", {}).then((res) => {
-      if (!res?.items?.length) return;
-      setQuotaMap((prev) => res.items.reduce((acc, s) => mergeQuotaSnapshot(acc, s.scope, s.scopeId, s), prev));
-    }).catch(() => {});
-    bridge
-      .invoke<{ accounts?: import("./v21-widgets.js").QuotaPoolAccountSummary[] }>("usage.quotaAccounts", {})
-      .then((res) => {
-        const rows = Array.isArray(res?.accounts) ? res.accounts : [];
+    if (!viewVisibleRef.current) {
+      quotaGateRef.current.markDirty();
+      return;
+    }
+    void Promise.allSettled([
+      bridge.invoke<QuotaListResult>("quota.list", {}),
+      bridge.invoke<{ accounts?: import("./v21-widgets.js").QuotaPoolAccountSummary[] }>("usage.quotaAccounts", {}),
+    ]).then(([quotaRes, accountsRes]) => {
+      if (!viewVisibleRef.current) {
+        quotaGateRef.current.markDirty();
+        return;
+      }
+      if (quotaRes.status === "fulfilled" && quotaRes.value?.items?.length) {
+        const items = quotaRes.value.items;
+        setQuotaMap((prev) => items.reduce((acc, s) => mergeQuotaSnapshot(acc, s.scope, s.scopeId, s), prev));
+      }
+      if (accountsRes.status === "fulfilled") {
+        const rows = Array.isArray(accountsRes.value?.accounts) ? accountsRes.value.accounts : [];
         setQuotaAccounts(rows);
         const accSnaps = rows.map((r) => r.quota).filter((q): q is UnifiedQuotaSnapshot => Boolean(q));
         if (accSnaps.length > 0) {
           setQuotaMap((prev) => mergeQuotaSnapshots(prev, accSnaps));
         }
-      })
-      .catch(() => {});
+      }
+      if (quotaRes.status === "fulfilled" && accountsRes.status === "fulfilled") {
+        quotaGateRef.current.onQuotaRefreshDispatched();
+      } else {
+        quotaGateRef.current.markDirty();
+      }
+    });
   }, [bridge]);
 
   const refreshCatalog = useCallback(
@@ -828,7 +842,11 @@ export function App() {
             pendingSecMetricsRef.current.clear();
             const next = await bridge.invoke<CatalogResponse>("groups.list", {});
             if (quotaGateRef.current.shouldRefreshQuota(includeQuota)) {
-              refreshQuotaState();
+              if (viewVisibleRef.current) {
+                refreshQuotaState();
+              } else {
+                quotaGateRef.current.markDirty();
+              }
             }
             includeQuota = false;
             catalogFailedRef.current = false;
@@ -980,8 +998,8 @@ export function App() {
     [bridge, refreshQuotaState, toast],
   );
   refreshCatalogRef.current = (opts) => refreshCatalog(opts);
-  const refreshCatalogVoid = useCallback(async (options?: { throwOnError?: boolean }) => {
-    const next = await refreshCatalog({ includeQuota: true });
+  const refreshCatalogVoid = useCallback(async (options?: { throwOnError?: boolean; includeQuota?: boolean }) => {
+    const next = await refreshCatalog({ includeQuota: Boolean(options?.includeQuota) });
     if (!next && options?.throwOnError) throw new Error("catalog_refresh_failed");
   }, [refreshCatalog]);
 

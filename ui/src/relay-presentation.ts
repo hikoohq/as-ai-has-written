@@ -2,6 +2,7 @@ import { EXECUTION_PERMISSION_MODES, isExecutionPermissionMode, type ExecutionPe
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import { permissionModeLabel, type SelectOptionItem, type StatusTone } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import { formatRunningCommandBadgeLabel } from "./running-command.js";
 import type { CoreIdentityRef, RelaySubagentRun, RelaySubagentStatus } from "./types.js";
 
 export const RELAY_DEFAULT_PERMISSION_MODE: ExecutionPermissionMode = "full-access";
@@ -198,19 +199,27 @@ export function resolveRelayActivityState(input: {
   isRunning: boolean;
   summarizingFrom?: string;
   handoffPending: boolean;
+  runningCommand?: string | null;
 }): {
   isStoppable: boolean;
   badgeTone: StatusTone;
   badgeLabel: string;
 } {
   const summarizing = Boolean(input.summarizingFrom?.trim());
-  const hasSummaryWait = summarizing || input.handoffPending;
+  const activeCommand = input.runningCommand?.trim() || (input.handoffPending ? "handoff" : "");
   const isStoppable = input.isRunning || summarizing;
-  if (hasSummaryWait) {
+  if (summarizing) {
     return {
       isStoppable,
       badgeTone: "working",
       badgeLabel: t("written.relay.header.summarizing", "交接摘要中"),
+    };
+  }
+  if (activeCommand) {
+    return {
+      isStoppable,
+      badgeTone: "working",
+      badgeLabel: formatRunningCommandBadgeLabel(activeCommand),
     };
   }
   if (input.isRunning) {

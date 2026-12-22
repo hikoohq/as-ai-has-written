@@ -37,6 +37,8 @@ import {
 } from "./member-context-format.js";
 import { fallbackOriginDisplayLabel, getFallbackActionGuard } from "./member-fallback.js";
 import { ScrollToBottomButton } from "./ScrollToBottomButton.js";
+import { resolveRunningSlashCommand } from "./running-command.js";
+import { RunningCommandBar } from "./RunningCommandBar.js";
 import { SlashCommandMenu } from "./SlashCommandMenu.js";
 import {
   isPrivateCommandError,
@@ -237,7 +239,14 @@ export function MemberContextPanel({
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const [sendingDirect, setSendingDirect] = useState(false);
+  const [runningCommand, setRunningCommand] = useState<string | null>(null);
+  const runningCommandRef = useRef<string | null>(null);
   const directTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    runningCommandRef.current = null;
+    setRunningCommand(null);
+  }, [memberKey]);
 
   const updateDraft = useCallback((next: string) => {
     const { workspaceId: ws, memberId: mid } = directScopeRef.current;
@@ -684,7 +693,8 @@ export function MemberContextPanel({
 
   const executeDirectCommand = async (rawText: string, commandMode?: PrivateCommandMode) => {
     const text = rawText.trim();
-    if (!text || sendingDirect || member.disabled === true) return;
+    if (!text || sendingDirect || runningCommandRef.current || member.disabled === true) return;
+    const nextRunningCommand = resolveRunningSlashCommand(text, commandMode);
     const sentWsId = workspaceId;
     const sentMemberId = member.id;
     const preserveDifferentDraft = draftRef.current.trim() !== text;
@@ -695,6 +705,10 @@ export function MemberContextPanel({
       saveDirectDraft(sentWsId, sentMemberId, "");
     }
     setSendingDirect(true);
+    if (nextRunningCommand) {
+      runningCommandRef.current = nextRunningCommand;
+      setRunningCommand(nextRunningCommand);
+    }
     try {
       const res = await onDirectSend(sentMemberId, text, commandMode);
       if (!mountedRef.current) return;
@@ -737,14 +751,19 @@ export function MemberContextPanel({
       if (isPrivateCommandError(err)) throw err;
       onStatus(formatVortexError(err), true);
     } finally {
-      if (mountedRef.current) setSendingDirect(false);
+      runningCommandRef.current = null;
+      if (mountedRef.current) {
+        setSendingDirect(false);
+        setRunningCommand(null);
+      }
     }
   };
 
   const handleDirectSubmit = async (overrideText?: string) => {
+    if (runningCommandRef.current) return;
     if (overrideText === undefined && (await slash.interceptSubmit())) return;
     const text = (overrideText ?? draftRef.current).trim();
-    if (!text || sendingDirect || member.disabled === true) return;
+    if (!text || sendingDirect || runningCommandRef.current || member.disabled === true) return;
     const sentWsId = workspaceId;
     const sentMemberId = member.id;
     const prevDraft = overrideText === undefined ? draftRef.current : "";
@@ -988,7 +1007,7 @@ export function MemberContextPanel({
     scopeKey: `${memberKey}:${member.identity ?? member.harness ?? ""}:${memberTargetId ?? ""}`,
     draft,
     snapshot: effectiveNativeCommands,
-    busy: state === "running" || sendingDirect || Boolean(tuiStatus),
+    busy: state === "running" || sendingDirect || Boolean(runningCommand) || Boolean(tuiStatus),
     hasQuotesOrAttachments: false,
     onDraftChange: updateDraft,
     textareaRef: directTextareaRef,
@@ -1755,6 +1774,7 @@ export function MemberContextPanel({
 
             {!isViewingPredecessor && member.disabled !== true && (
               <div ref={setDirectComposerEl} className="written-ctx-composer">
+                <RunningCommandBar command={runningCommand} />
                 {slash.hasMenu && (
                   <SlashCommandMenu
                     anchorEl={directComposerEl}
@@ -1795,7 +1815,7 @@ export function MemberContextPanel({
                     size="small"
                     variant="primary"
                     busy={sendingDirect}
-                    disabled={!draft.trim()}
+                    disabled={!draft.trim() || sendingDirect || Boolean(runningCommand)}
                     onClick={() => void handleDirectSubmit()}
                   >
                     <Icon name="send" />

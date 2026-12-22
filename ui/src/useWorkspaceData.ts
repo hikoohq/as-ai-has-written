@@ -67,7 +67,7 @@ export interface UseWorkspaceDataOptions {
   docsSignal: number;
   progressSignal: number;
   statusSignal: number;
-  onRefreshCatalog: () => Promise<void>;
+  onRefreshCatalog: (options?: { throwOnError?: boolean; includeQuota?: boolean }) => Promise<void>;
   onStatus: (text: string, error?: boolean) => void;
   onNotice: (notice: { tone: "info" | "warn" | "error"; text: string } | null) => void;
 }
@@ -436,7 +436,7 @@ export function useWorkspaceData({
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
     try {
-      await Promise.all([loadGroupDetail(), loadChat(true), loadStatuses(), loadDocs(), loadProgress(), onRefreshCatalog()]);
+      await Promise.all([loadGroupDetail(), loadChat(true), loadStatuses(), loadDocs(), loadProgress(), onRefreshCatalog({ includeQuota: true })]);
       onStatus("已刷新项目组状态。");
     } catch (err) {
       onStatus(formatVortexError(err), true);

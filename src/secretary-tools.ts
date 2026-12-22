@@ -49,6 +49,7 @@ export interface SecretaryToolsDeps {
   readonly append: (entry: SecretaryChatEntry) => Promise<SecretaryMessage>;
   readonly changed: () => void;
   readonly onApprovalSettled: () => void;
+  readonly enqueueApprovalFollowUp?: (receipt: SecretaryMessage, prompt: string) => Promise<void>;
   readonly askQuestion: (recordId: string, input: SecretaryToolInput<'ask_user'>) => Promise<unknown>;
   readonly onGroupCreated?: (workspaceId: string, orgChart?: unknown) => Promise<boolean>;
   readonly sendAttachment?: (recordId: string, input: SecretaryToolInput<'send_attachment'>) => Promise<unknown>;
@@ -244,13 +245,17 @@ async function publishAction(deps: SecretaryToolsDeps, workspaceId: string, { me
   if (progressChanged) deps.chat.store.changed(workspaceId, { progressChanged: true, secretaryId: deps.item.id });
 }
 
-function actionResult(draft: ApprovalDraft, result: string, message?: Message): SecretaryChatEntry {
+function approvalTitle(draft: ApprovalDraft) {
+  return draft.kind === 'governed-action' ? draft.summaryText ?? approvalLabels[draft.kind] : approvalLabels[draft.kind];
+}
+
+function actionResult(draft: ApprovalDraft & { status?: SecretaryApproval['status'] }, result: string, message?: Message): SecretaryChatEntry {
   const { groupName } = draft;
   const workspaceId = draft.kind === 'create-group' ? draft.result?.workspaceId ?? '' : draft.workspaceId;
-  const item = draft.kind === 'governed-action' ? draft.summaryText ?? approvalLabels[draft.kind] : approvalLabels[draft.kind];
+  const status = draft.status === 'pending' ? undefined : draft.status;
   return {
-    role: 'system', kind: 'action-result', actionResult: { workspaceId, groupName, ...(message ? { seq: message.seq } : {}) },
-    text: `「${groupName}」${item} ${result}`,
+    role: 'system', kind: 'action-result', actionResult: { workspaceId, groupName, ...(message && { seq: message.seq }), ...(status && { status }) },
+    text: `「${groupName}」${approvalTitle(draft)} ${result}`,
   };
 }
 
@@ -279,9 +284,14 @@ export function notifyPendingApproval(deps: SecretaryToolsDeps, { groupName, kin
   deps.notifyChannel?.(`[需您处理 · 待您审批] 「${groupName}」${action}${reason ? ` 理由：${reason}` : ''}。请在 Hikoo 中确认处理。`);
 }
 
-async function recordDecision(deps: SecretaryToolsDeps, approvals: SecretaryApproval[], approval: SecretaryApproval, status: string, message?: Message) {
+async function recordDecision(deps: SecretaryToolsDeps, approvals: SecretaryApproval[], approval: SecretaryApproval, result: string, message?: Message) {
+  if (approval.status !== 'failed' && !approval.result?.summary) approval.result = { ...approval.result, summary: result };
   await deps.item.saveApprovals([...approvals.filter(item => item.id !== approval.id), approval]);
-  await deps.item.withWriteLock(() => deps.item.appendChat(actionResult(approval, status, message)));
+  const receipt = await deps.item.withWriteLock(() => deps.item.appendChat(actionResult(approval, result, message)));
+  if (deps.enqueueApprovalFollowUp && approval.governedAction?.action !== 'app.restart') {
+    const outcome = { approvalId: approval.id, kind: approval.kind, title: approvalTitle(approval), status: approval.status, result };
+    await deps.enqueueApprovalFollowUp(receipt, `【Hikoo 用户审批回执】\n${JSON.stringify(outcome)}`);
+  }
 }
 
 type GovernedExecution = { action: SecretaryAction; params: Record<string, unknown>; context: SecretaryActionContext };
@@ -305,25 +315,36 @@ function withWorkspaceParams(action: string, params: Record<string, unknown>, pa
     : { ...params, ...patch };
 }
 
+function firstResultText(...values: unknown[]) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+}
+
 function governedResult(value: unknown): NonNullable<SecretaryApproval['result']> {
   const { sanitized } = redactSecretaryAction(value);
   const data = sanitized && typeof sanitized === 'object' ? sanitized as Record<string, unknown> : {};
   if (data.ok === false) {
     const issue = data.error && typeof data.error === 'object' ? data.error as Record<string, unknown> : undefined;
-    const code = issue?.code ?? data.errorCode;
+    const code = issue?.code ?? data.errorCode ?? data.code;
     const message = issue?.message ?? (typeof data.error === 'string' ? data.error : data.message);
     const error = [code, message].filter(item => typeof item === 'string' && item.trim()).join('：');
     return { error: error || '操作未完成。', data: sanitized };
   }
-  let summary = '操作完成。';
-  if (Array.isArray(data.models)) {
+  let summary = firstResultText(data.summary, data.message);
+  if (!summary && Array.isArray(data.models)) {
     const names = data.models.slice(0, 3).map(model => model?.name ?? model?.id)
       .filter(name => typeof name === 'string' && name.trim());
     summary = data.models.length + ' 个模型' + (names.length ? '（' + names.join('、') + '）' : '') + '。';
-  } else if (data.ok === true && typeof data.latencyMs === 'number') {
+  } else if (!summary && data.ok === true && typeof data.latencyMs === 'number') {
     summary = '网关已连通，耗时 ' + data.latencyMs + ' ms。';
   }
-  return { summary, data: sanitized };
+  const issueNumber = firstResultText(data.issueNumber, data.publicIssueNumber);
+  const reference = issueNumber ? `Issue #${issueNumber}` : firstResultText(data.feedbackId, data.ticket_no, data.id);
+  const url = [data.issueUrl, data.publicIssueUrl, data.url]
+    .find((value): value is string => typeof value === 'string' && /^https?:\/\/\S+$/i.test(value.trim()))?.trim();
+  return { summary: [summary, reference, url].filter(Boolean).join(' ') || '操作完成。', data: sanitized };
 }
 
 const PERMISSION_DOMAIN_LABELS: Readonly<Record<string, string>> = {

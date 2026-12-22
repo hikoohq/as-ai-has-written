@@ -281,7 +281,7 @@ export interface SecretaryMessage {
   escalation?: { workspaceId: string; groupName: string; escalatedId: string; escalateMinutes: number };
   groupReply?: { workspaceId: string; groupName: string; fromId: string; fromName: string; messageId: string; seq: number; via?: GroupReplyVia };
   teamProposal?: { workspaceId: string; groupName: string; proposalId: string; proposedByName?: string; memberCount?: number; userOnly?: boolean };
-  actionResult?: { workspaceId: string; groupName: string; seq?: number };
+  actionResult?: { workspaceId: string; groupName: string; seq?: number; status?: Exclude<SecretaryApproval['status'], 'pending'> };
 }
 
 export interface CreateGroupDraft {
@@ -334,6 +334,9 @@ export interface SecretaryApproval {
     addedMembers?: string[]; failedMembers?: { memberId: string; error: string }[];
   };
 }
+
+const compareDecidedApprovals = (a: SecretaryApproval, b: SecretaryApproval) =>
+  (b.decidedAt ?? b.createdAt).localeCompare(a.decidedAt ?? a.createdAt);
 
 function compactDecidedApproval({ id, kind, createdAt, status, workspaceId, groupName, decidedAt, summaryText, reason, escalationId, userOnly,
   clearProgress, mentions, mentionNames, text, governedAction, result }: SecretaryApproval): SecretaryApproval {
@@ -853,7 +856,7 @@ export class SecretaryItemStore {
 
   saveApprovals(approvals: SecretaryApproval[]) {
     const decided = approvals.filter(row => row.status !== 'pending')
-      .reverse().sort((a, b) => (b.decidedAt ?? b.createdAt).localeCompare(a.decidedAt ?? a.createdAt)).slice(0, 200);
+      .reverse().sort(compareDecidedApprovals).slice(0, 200);
     const retained = new Set(decided.map(row => row.id));
     return writeJsonAtomic(
       join(this.dir, 'approvals.json'),
@@ -1039,6 +1042,8 @@ export class SecretaryItemStore {
     return {
       ...page,
       approvals: approvals.filter(row => row.status === 'pending'),
+      recentApprovals: approvals.filter(row => row.status !== 'pending').reverse().sort(compareDecidedApprovals)
+        .slice(0, 20).map(compactDecidedApproval),
     };
   }
 }

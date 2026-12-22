@@ -224,6 +224,15 @@ export class SecretarySlot {
       else this.onIdle();
     } catch (error) { this.log(error); }
   }
+
+  async enqueueApprovalFollowUp(receipt: SecretaryMessage, prompt: string) {
+    if (this.disposed) return;
+    try {
+      const config = await this.config();
+      if (!config.enabled || !await readSecretaryIdentity(this.store.home, config).catch(() => undefined)) return;
+      await this.turns.enqueue(receipt, prompt, this.sessionEpoch);
+    } catch (error) { this.log(error); }
+  }
   get runningEscalation() { return this.turns.escalation; }
   get runningPatrol() { return this.turns.isPatrol; }
   get activeSince() { return this.activityStartedAt; }

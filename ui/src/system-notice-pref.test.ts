@@ -169,11 +169,11 @@ test("hide-system-notices shared menu item exposes checked state, hidden count, 
   }
 });
 
-test("secretary hide predicate uses noise whitelist and preserves group replies, escalations, and approvals", () => {
+test("secretary hide predicate uses noise whitelist and preserves action receipts, group replies, escalations, and approvals", () => {
   assert.equal(isSecretarySystemNotice({ role: "system", kind: "patrol", text: "巡检正常" }), true);
   assert.equal(isSecretarySystemNotice({ role: "system", kind: "quota-alert", text: "低额度" }), true);
   assert.equal(isSecretarySystemNotice({ role: "system", kind: "channel-delivery-failed", text: "回推失败" }), true);
-  assert.equal(isSecretarySystemNotice({ role: "system", kind: "action-result", text: "执行回执" }), true);
+  assert.equal(isSecretarySystemNotice({ role: "system", kind: "action-result", text: "执行回执" }), false);
   assert.equal(isSecretarySystemNotice({ role: "system", text: "定时巡检：[{\"id\":\"ws\"}]" }), true);
 
   assert.equal(isSecretarySystemNotice({ role: "system", kind: "group-reply", text: "成员真实回复" }), false);

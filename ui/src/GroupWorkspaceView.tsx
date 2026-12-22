@@ -142,7 +142,7 @@ export interface GroupWorkspaceViewProps {
   onOpenGroupConfig: (workspaceId: string) => void;
   onOpenWorkspace: (workspaceId: string, tab?: string) => void;
   onNavigateSection?: (payload: import("./types.js").MainSectionNavPayload) => void;
-  onRefreshCatalog: () => Promise<void>;
+  onRefreshCatalog: (options?: { throwOnError?: boolean; includeQuota?: boolean }) => Promise<void>;
   onGroupMembersLoaded?: (workspaceId: string, names: ReadonlyMap<string, string>) => void;
   onStatus: (text: string, error?: boolean) => void;
 }

@@ -57,6 +57,7 @@ test('secretary usage reads the current record and separately scopes cumulative 
   assert.deepEqual(core.mock.calls.slice(3).map(call => call.arguments[1]), [
     { secretaryId: 'helper', groupBy: 'identity', source: 'all', range: 'today' },
   ]);
+  assert.equal(badge.currentSessionRecordId, undefined);
   assert.deepEqual(badge.currentSession, idle.currentSession);
   assert.deepEqual(badge.cumulative.totals, report.cumulative.totals);
 

@@ -86,6 +86,7 @@ import {
   writeSecretarySnapshot,
   type SecretaryViewSnapshot,
 } from "./secretary-snapshot.js";
+import { resolveRunningSlashCommand } from "./running-command.js";
 import { isSecretarySystemNotice } from "./system-notice-pref.js";
 import { buildHideSystemNoticesMenuItem, useHideSystemNotices } from "./SystemNoticeToggle.js";
 import {
@@ -131,7 +132,7 @@ export interface SecretaryViewProps {
   handoffRequest?: SecretaryHandoffRequest | null;
   onHandoffHandled?: (seq: number) => void;
   onBack?: () => void;
-  onRefreshList: () => Promise<void>;
+  onRefreshList: (options?: { throwOnError?: boolean; includeQuota?: boolean }) => Promise<void>;
   onOpenWorkspace: (workspaceId: string) => void;
   onOpenSecretaryConfig: (
     secretaryId: string,
@@ -174,6 +175,8 @@ export function SecretaryView({
   });
   const [loadingMore, setLoadingMore] = useState(false);
   const [sending, setSending] = useState(false);
+  const [runningCommand, setRunningCommand] = useState<string | null>(null);
+  const runningCommandRef = useRef<string | null>(null);
   const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
   const [focusComposerSignal, setFocusComposerSignal] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -1163,9 +1166,10 @@ export function SecretaryView({
     overrideText?: string,
     busyMode?: BusySendMode,
   ): Promise<boolean> => {
-    if (!bridge || !state || sending || isSecretaryRotating(secretaryId)) return false;
+    if (!bridge || !state || sending || runningCommandRef.current || isSecretaryRotating(secretaryId)) return false;
     const text = overrideText ?? draftRef.current;
     const isSlashExec = overrideText !== undefined && commandMode !== "text";
+    const nextRunningCommand = resolveRunningSlashCommand(text, commandMode);
     const activeItems = isSlashExec ? [] : quoteQueueRef.current;
     const activeQuotes = activeItems.length > 0 ? toPayloadQuotes(activeItems) : undefined;
     const canSendQuoteOnly = Boolean(activeQuotes && hasAnyQuoteNote(activeQuotes));
@@ -1197,6 +1201,10 @@ export function SecretaryView({
     }
 
     setSending(true);
+    if (nextRunningCommand) {
+      runningCommandRef.current = nextRunningCommand;
+      setRunningCommand(nextRunningCommand);
+    }
     try {
       const res = await bridge.invoke<{
         messageId?: string;
@@ -1274,7 +1282,11 @@ export function SecretaryView({
       onStatus(msg, true);
       return false;
     } finally {
-      if (mountedRef.current) setSending(false);
+      runningCommandRef.current = null;
+      if (mountedRef.current) {
+        setSending(false);
+        setRunningCommand(null);
+      }
     }
   };
 
@@ -1430,7 +1442,7 @@ export function SecretaryView({
     setBusyAction(action);
     try {
       if (action === "refresh") {
-        await Promise.all([refresh({ silent: false }), onRefreshList()]); onStatus("已刷新秘书状态。");
+        await Promise.all([refresh({ silent: false }), onRefreshList({ includeQuota: true })]); onStatus("已刷新秘书状态。");
       } else if (action === "enable") {
         await bridge.invoke("secretary.configure", { secretaryId, enabled: true }); await syncBoth(); onStatus(`${secretaryName}已启用。`);
       } else if (action === "start") {
@@ -2127,6 +2139,7 @@ export function SecretaryView({
               <SecretaryApprovals
                 secretaryId={secretaryId}
                 approvals={state.approvals}
+                recentApprovals={state.recentApprovals}
                 identities={identities}
                 managedOverview={managedTaskOverview}
                 approvalMode={approvalMode}
@@ -2136,6 +2149,7 @@ export function SecretaryView({
                 onApprove={handleApprove}
                 onReject={handleReject}
                 onOpenWorkspace={onOpenWorkspace}
+                onExternalLink={handleOpenExternalLink}
               />
               <SecretaryChatList
                 scrollRef={scrollRef}
@@ -2165,6 +2179,7 @@ export function SecretaryView({
                 nativeCommands={effectiveNativeCommands}
                 canSend={!isRotating && Boolean(config.enabled && (config.identity || config.harness))}
                 sending={sending}
+                runningCommand={runningCommand}
                 draft={draft}
                 quotes={quoteQueue}
                 focusQuoteId={focusQuoteId}

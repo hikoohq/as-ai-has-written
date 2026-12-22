@@ -96,7 +96,7 @@ export interface GroupsConfigPageProps {
   sectionEpoch: number;
   onNavigateSection: (payload: MainSectionNavPayload) => void;
   onHandoffToGroup?: (workspaceId: string, task: string, onCommitted?: () => void) => void;
-  onRefreshCatalog: () => Promise<void>;
+  onRefreshCatalog: (options?: { throwOnError?: boolean; includeQuota?: boolean }) => Promise<void>;
   onStatus: (text: string, error?: boolean) => void;
 }
 
@@ -876,7 +876,7 @@ export function GroupsConfigPage({
               title={t("written.groups.refreshCatalog", "刷新目录")}
               onClick={() => {
                 setCatalogRefreshing(true);
-                void onRefreshCatalog().finally(() => setCatalogRefreshing(false));
+                void onRefreshCatalog({ includeQuota: true }).finally(() => setCatalogRefreshing(false));
               }}
             >
               <Icon name="refresh" />

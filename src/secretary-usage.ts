@@ -5,14 +5,16 @@ import { readUsageReport, sumUsageMetrics, usageCoverageNotes, usageIdentityName
 import { resolveSecretaryDisplayName, type SecretaryStore } from './secretary-store.js';
 
 export async function getSecretaryUsage(store: Pick<SecretaryStore, 'home' | 'requireConfig'>,
-  host: Pick<PluginHostBridge, 'callCapability'>, secretaryId: string, range: SecretaryUsageRange = 'all'): Promise<SecretaryUsageResponse> {
+  host: Pick<PluginHostBridge, 'callCapability'>, secretaryId: string, range: SecretaryUsageRange = 'all',
+  includeCurrentSession = true): Promise<SecretaryUsageResponse> {
   const config = await store.requireConfig(secretaryId), recordId = config.sessionRecordId;
-  const [cumulativeReport, currentReport, { resources }] = await Promise.all([
+  const [cumulativeReport, currentReport, catalog] = await Promise.all([
     readUsageReport(host, { secretaryId, range: range === 'all' ? '90d' : range, groupBy: 'identity' }),
-    recordId === undefined ? undefined : readUsageReport(host, { recordId, range: '90d', groupBy: 'identity' }),
-    readCatalog(store.home, ['identity', 'harness']),
+    includeCurrentSession && recordId !== undefined ? readUsageReport(host, { recordId, range: '90d', groupBy: 'identity' }) : undefined,
+    includeCurrentSession ? readCatalog(store.home, ['identity', 'harness']) : undefined,
   ]);
-  const identityNames = usageIdentityNames(resources);
+  const resources = catalog?.resources;
+  const identityNames = usageIdentityNames(resources ?? []);
   const primary = config.fallbackOrigin ? config.fallbackOrigin.identity : config.identity;
   const fallbacks = new Set(config.fallbackIdentities);
   if (config.fallbackOrigin && config.identity) fallbacks.add(config.identity);

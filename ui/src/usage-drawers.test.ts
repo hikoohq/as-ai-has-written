@@ -73,11 +73,16 @@ describe("Group & Secretary usage drawer helpers and guardrails", () => {
     const secViewSrc = readFileSync(join(UI_SRC_DIR, "SecretaryView.tsx"), "utf8");
     assert.ok(secViewSrc.includes("onSummaryLoaded={handleSecretaryUsageSummaryLoaded}"));
     assert.ok(
+      secViewSrc.includes("includeCurrentSession: false"),
+      "SecretaryView header badge must pass includeCurrentSession: false to skip current-session report",
+    );
+    assert.ok(
       !secViewSrc.includes("chatMessages.length, fetchSecretaryUsageBadge"),
       "SecretaryView badge effect must not re-fetch on every chat message",
     );
 
     const secDrawerSrc = readFileSync(join(UI_SRC_DIR, "SecretaryUsageDrawer.tsx"), "utf8");
+    assert.ok(!secDrawerSrc.includes("includeCurrentSession: false"), "SecretaryUsageDrawer must keep full default report");
     assert.ok(secDrawerSrc.includes("onSummaryLoadedRef.current?.(res)"));
     assert.ok(
       secDrawerSrc.includes("[bridge, secretaryId, toast]"),

@@ -52,6 +52,14 @@ test('secretary usage reads the current record and separately scopes cumulative 
   const idle = await rpc<SecretaryUsageResponse>('secretary.usage.get', { secretaryId: 'idle' });
   assert.deepEqual([idle.range, idle.currentSessionRecordId, idle.currentSession.totals.requests, idle.currentSession.identities], ['all', undefined, 0, []]);
   assert.equal(core.mock.callCount(), 3);
+
+  const badge = await rpc<SecretaryUsageResponse>('secretary.usage.get', { secretaryId: 'helper', range: 'today', includeCurrentSession: false });
+  assert.deepEqual(core.mock.calls.slice(3).map(call => call.arguments[1]), [
+    { secretaryId: 'helper', groupBy: 'identity', source: 'all', range: 'today' },
+  ]);
+  assert.deepEqual(badge.currentSession, idle.currentSession);
+  assert.deepEqual(badge.cumulative.totals, report.cumulative.totals);
+
   await assert.rejects(rpc('secretary.usage.get', { secretaryId: 'missing' }), { code: 'NOT_FOUND' });
   await assert.rejects(rpc('secretary.usage.get', { secretaryId: 'helper' }, { callerKind: 'plugin', callerId: PLUGIN_ID }),
     { code: 'FORBIDDEN' });

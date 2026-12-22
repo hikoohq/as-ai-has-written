@@ -1288,8 +1288,8 @@ export const createAsAiHasWrittenPlugin = (
       handler: p => p.beforeSeq === undefined ? secretary.get(p.secretaryId, p.limit) : secretary.getPage(p.secretaryId, p.limit, p.beforeSeq),
     }),
     'secretary.usage.get': ownUi({
-      input: secretaryTargetInputSchema.extend({ range: groupUsageRangeSchema.default('all') }),
-      handler: ({ secretaryId, range }) => getSecretaryUsage(secretaryUsageStore, context.host, secretaryId, range),
+      input: secretaryTargetInputSchema.extend({ range: groupUsageRangeSchema.default('all'), includeCurrentSession: z.boolean().default(true) }),
+      handler: ({ secretaryId, range, includeCurrentSession }) => getSecretaryUsage(secretaryUsageStore, context.host, secretaryId, range, includeCurrentSession),
     }),
     'secretary.create': ownUi({ input: secretaryCreateInputSchema, handler: p => secretary.create(p) }, 'secretary-config'),
     'secretary.configure': ownUi({ input: secretaryConfigureInputSchema, handler: ({ secretaryId, ...settings }) => secretary.configure(secretaryId, settings) }, 'secretary-config'),

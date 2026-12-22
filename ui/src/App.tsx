@@ -108,6 +108,7 @@ import {
   type ScanHarnessTrustedHandler,
 } from "./v21-widgets.js";
 import { formatDirectFailureToast } from "./written-errors.js";
+import { createCatalogQuotaGate, isQuotaRelevantOpenDataKind } from "./catalog-quota-gate.js";
 
 const CATALOG_OPENDATA_KINDS = new Set([
   "workspace",
@@ -400,9 +401,10 @@ export function App() {
   catalogRef.current = catalog;
   const loadedRef = useRef(loaded);
   loadedRef.current = loaded;
-  const refreshCatalogRef = useRef<(() => Promise<CatalogResponse | null>) | null>(null);
+  const refreshCatalogRef = useRef<((opts?: { selectFirst?: boolean; includeQuota?: boolean }) => Promise<CatalogResponse | null>) | null>(null);
   const catalogInFlightRef = useRef<Promise<CatalogResponse | null> | null>(null);
-  const catalogTrailingRef = useRef({ pending: false, selectFirst: false });
+  const catalogTrailingRef = useRef({ pending: false, selectFirst: false, includeQuota: false });
+  const quotaGateRef = useRef(createCatalogQuotaGate());
   const statusTimerRef = useRef<number | null>(null);
   const catalogTimerRef = useRef<number | null>(null);
   const latestActivityRef = useRef(new Map<string, { at: string; ts: number }>());
@@ -781,8 +783,28 @@ export function App() {
     [bridge, applySectionNav],
   );
 
+  const refreshQuotaState = useCallback(() => {
+    if (!bridge) return;
+    quotaGateRef.current.onQuotaRefreshDispatched();
+    bridge.invoke<QuotaListResult>("quota.list", {}).then((res) => {
+      if (!res?.items?.length) return;
+      setQuotaMap((prev) => res.items.reduce((acc, s) => mergeQuotaSnapshot(acc, s.scope, s.scopeId, s), prev));
+    }).catch(() => {});
+    bridge
+      .invoke<{ accounts?: import("./v21-widgets.js").QuotaPoolAccountSummary[] }>("usage.quotaAccounts", {})
+      .then((res) => {
+        const rows = Array.isArray(res?.accounts) ? res.accounts : [];
+        setQuotaAccounts(rows);
+        const accSnaps = rows.map((r) => r.quota).filter((q): q is UnifiedQuotaSnapshot => Boolean(q));
+        if (accSnaps.length > 0) {
+          setQuotaMap((prev) => mergeQuotaSnapshots(prev, accSnaps));
+        }
+      })
+      .catch(() => {});
+  }, [bridge]);
+
   const refreshCatalog = useCallback(
-    async (opts: { selectFirst?: boolean } = {}): Promise<CatalogResponse | null> => {
+    async (opts: { selectFirst?: boolean; includeQuota?: boolean } = {}): Promise<CatalogResponse | null> => {
       if (!bridge) return null;
       if (catalogTimerRef.current !== null) {
         window.clearTimeout(catalogTimerRef.current);
@@ -791,11 +813,13 @@ export function App() {
       if (catalogInFlightRef.current) {
         catalogTrailingRef.current.pending = true;
         if (opts.selectFirst) catalogTrailingRef.current.selectFirst = true;
+        if (opts.includeQuota) catalogTrailingRef.current.includeQuota = true;
         let latest = await catalogInFlightRef.current;
         if (catalogInFlightRef.current) latest = await catalogInFlightRef.current;
         return latest;
       }
       let selectFirst = Boolean(opts.selectFirst);
+      let includeQuota = Boolean(opts.includeQuota);
       const task = (async (): Promise<CatalogResponse | null> => {
         let latestResult: CatalogResponse | null = null;
         for (;;) {
@@ -803,21 +827,10 @@ export function App() {
             const secMetricsVerBefore = new Map(secMetricsPatchVerRef.current);
             pendingSecMetricsRef.current.clear();
             const next = await bridge.invoke<CatalogResponse>("groups.list", {});
-            bridge.invoke<QuotaListResult>("quota.list", {}).then((res) => {
-              if (!res?.items?.length) return;
-              setQuotaMap((prev) => res.items.reduce((acc, s) => mergeQuotaSnapshot(acc, s.scope, s.scopeId, s), prev));
-            }).catch(() => {});
-            bridge
-              .invoke<{ accounts?: import("./v21-widgets.js").QuotaPoolAccountSummary[] }>("usage.quotaAccounts", {})
-              .then((res) => {
-                const rows = Array.isArray(res?.accounts) ? res.accounts : [];
-                setQuotaAccounts(rows);
-                const accSnaps = rows.map((r) => r.quota).filter((q): q is UnifiedQuotaSnapshot => Boolean(q));
-                if (accSnaps.length > 0) {
-                  setQuotaMap((prev) => mergeQuotaSnapshots(prev, accSnaps));
-                }
-              })
-              .catch(() => {});
+            if (quotaGateRef.current.shouldRefreshQuota(includeQuota)) {
+              refreshQuotaState();
+            }
+            includeQuota = false;
             catalogFailedRef.current = false;
             const secs = next.secretaries ?? [];
             const relays = next.relayThreads ?? [];
@@ -930,6 +943,9 @@ export function App() {
             latestResult = null;
             catalogFailedRef.current = true;
             hiddenDirtyRef.current.catalog = true;
+            if (includeQuota || catalogTrailingRef.current.includeQuota) {
+              quotaGateRef.current.markDirty();
+            }
             setCatalogError(err);
             setLoaded(true);
             if (loadedRef.current) {
@@ -937,14 +953,18 @@ export function App() {
             }
             catalogTrailingRef.current.pending = false;
             catalogTrailingRef.current.selectFirst = false;
+            catalogTrailingRef.current.includeQuota = false;
             break;
           }
           if (!catalogTrailingRef.current.pending) break;
           selectFirst = catalogTrailingRef.current.selectFirst;
+          includeQuota = catalogTrailingRef.current.includeQuota;
           catalogTrailingRef.current.pending = false;
           catalogTrailingRef.current.selectFirst = false;
+          catalogTrailingRef.current.includeQuota = false;
           if (!viewVisibleRef.current) {
             hiddenDirtyRef.current.catalog = true;
+            if (includeQuota) quotaGateRef.current.markDirty();
             break;
           }
         }
@@ -957,11 +977,11 @@ export function App() {
         if (catalogInFlightRef.current === task) catalogInFlightRef.current = null;
       }
     },
-    [bridge, toast],
+    [bridge, refreshQuotaState, toast],
   );
-  refreshCatalogRef.current = () => refreshCatalog();
+  refreshCatalogRef.current = (opts) => refreshCatalog(opts);
   const refreshCatalogVoid = useCallback(async (options?: { throwOnError?: boolean }) => {
-    const next = await refreshCatalog();
+    const next = await refreshCatalog({ includeQuota: true });
     if (!next && options?.throwOnError) throw new Error("catalog_refresh_failed");
   }, [refreshCatalog]);
 
@@ -1304,8 +1324,10 @@ export function App() {
 
   useUiEvent<{ kind?: string }>("opendata.changed", (payload) => {
     if (payload?.kind && !CATALOG_OPENDATA_KINDS.has(payload.kind)) return;
+    const quotaAffected = isQuotaRelevantOpenDataKind(payload?.kind);
     const updateRelay = parseRelaySelection(chatSelectedIdRef.current) &&
       (!payload?.kind || ["identity", "harness", "gateway", "workspace"].includes(payload.kind));
+    if (quotaAffected) quotaGateRef.current.markDirty();
     if (viewVisibleRef.current) {
       if (updateRelay) setRelaySignal((n) => n + 1);
       scheduleCatalogRefresh();
@@ -1322,6 +1344,7 @@ export function App() {
     if (!viewVisibleRef.current) {
       const dirty = hiddenDirtyRef.current;
       dirty.catalog = true;
+      quotaGateRef.current.markDirty();
       dirty.secretary = true;
       dirty.relay = true;
       if (historianEnabled) {
@@ -1338,7 +1361,7 @@ export function App() {
       }
       return;
     }
-    void refreshCatalog();
+    void refreshCatalog({ includeQuota: true });
     signalSecretaryChange();
     setRelaySignal((n) => n + 1);
     if (historianEnabled) {
@@ -1374,18 +1397,11 @@ export function App() {
   });
 
   useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, () => {
-    if (!bridge) return;
-    bridge
-      .invoke<{ accounts?: import("./v21-widgets.js").QuotaPoolAccountSummary[] }>("usage.quotaAccounts", {})
-      .then((res) => {
-        const rows = Array.isArray(res?.accounts) ? res.accounts : [];
-        setQuotaAccounts(rows);
-        const accSnaps = rows.map((r) => r.quota).filter((q): q is UnifiedQuotaSnapshot => Boolean(q));
-        if (accSnaps.length > 0) {
-          setQuotaMap((prev) => mergeQuotaSnapshots(prev, accSnaps));
-        }
-      })
-      .catch(() => {});
+    if (!viewVisibleRef.current) {
+      quotaGateRef.current.markDirty();
+      return;
+    }
+    refreshQuotaState();
   });
 
   useUiEvent<{ gatewayId?: string; snapshot?: GatewayQuotaSnapshot }>("hikoo.gate-of-ai.quota.changed", (payload) => {

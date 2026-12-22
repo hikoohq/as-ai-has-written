@@ -370,6 +370,7 @@ export function SecretaryView({
         const res = await bridge.invoke<SecretaryUsageResponse>("secretary.usage.get", {
           secretaryId: targetSecretaryId,
           range: "all",
+          includeCurrentSession: false,
         });
         if (!mountedRef.current || seq !== usageBadgeSeqRef.current) return;
         setUsageBadge({

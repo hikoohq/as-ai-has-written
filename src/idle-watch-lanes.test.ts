@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT } from '@hikoo-core/ai-law-contracts';
 import { removeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { Chat } from './chat.js';
-import type { IdleWatcher } from './idle-watch.js';
+import type { Escalation, IdleWatcher } from './idle-watch.js';
 import { IDLE_REMINDER_CANCELLED, idleWatchNotice, isValidRoot, pair } from './rules.js';
 import { appendTeamSummary } from './secretary-h5.js';
 import { group, groupFixture, logger, stamp, until } from '../testing/groups.js';
@@ -135,6 +135,37 @@ test('a queued message to a stopped lead does not enqueue a reminder to that lea
     assert.equal(dispatched.length, secretaryId ? 1 : 0);
     assert.equal(events.filter(row => row.type === 'delivery' && row.status === 'queued' && row.to === 'lead').length, 1);
   }
+});
+
+test('an exited member with queued work reminds the lead and then escalates once', async t => {
+  const f = await groupFixture(t, { ...group, secretaryId: 'chief', idleWatch: { enabled: false, leadMinutes: 1, escalateMinutes: 2 } });
+  f.states.set('lead', 'idle');
+  f.states.set('worker', 'exited');
+  t.mock.method(f.delivery, 'kick', () => {});
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const escalations: Escalation[] = [];
+  const watch = f.watch({ stalledMinutes: 3, onEscalateToSecretary: async escalation =>
+    ({ accepted: true, start: () => { escalations.push(escalation); } }) });
+  const project = await f.store.project(f.workspaceId);
+  await f.store.appendEvent(project, { type: 'message', from: 'user', text: 'Pending', mentions: ['worker'], rootUserMessageId: 'pending' }, 'pending');
+  await f.store.appendEvent(project, { type: 'delivery', messageId: 'pending', to: 'worker', auto: false, status: 'queued' });
+  const reminders = async () => (await f.snapshot()).events.filter(row => row.type === 'message' && row.id.startsWith('stalled-'));
+  await scanLanes(watch, f);
+  assert.deepEqual(await reminders(), []);
+  t.mock.timers.tick(180_000);
+  await scanLanes(watch, f);
+  const [reminder, ...duplicates] = await reminders();
+  assert.ok(reminder?.type === 'message');
+  assert.deepEqual(duplicates, []);
+  assert.match(reminder.text, /成员投递滞留 · worker（已退出，1 条待投递）/u);
+  assert.deepEqual(reminder.mentions, ['lead']);
+  assert.equal((await f.receipts()).get(pair(reminder.id, 'lead'))?.status, 'queued');
+  assert.deepEqual(escalations, []);
+  t.mock.timers.tick(120_000);
+  await scanLanes(watch, f);
+  await scanLanes(watch, f);
+  assert.deepEqual(escalations.map(({ secretaryId, escalatedId, stalled, blockedSummary }) => [secretaryId, escalatedId, stalled, blockedSummary]),
+    [['chief', reminder.id + '-escalation', true, 'worker（已退出，1 条待投递）']]);
 });
 
 test('a quota-blocked lane remains quiet while a healthy lane can remind', async t => {

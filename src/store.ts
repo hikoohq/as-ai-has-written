@@ -431,11 +431,10 @@ export class GroupStore {
   }
   async chatPage(workspaceId: unknown, input: ChatWindowInput) {
     const project = await this.project(workspaceId);
-    const reader = this.chatReader(project);
-    const [{ deliveredCursors, ...page }, cursors, queue] = await Promise.all([
-      reader.page(input), readCursors(project.root), reader.inspect((log, read) => log.queueState(read)),
+    const [{ deliveredCursors, ...page }, cursors] = await Promise.all([
+      this.chatReader(project).pageWithQueue(input), readCursors(project.root),
     ]);
-    return { group: project.group, cursors: mergeDeliveredCursors(project.group, cursors, deliveredCursors), ...page, ...queue };
+    return { group: project.group, cursors: mergeDeliveredCursors(project.group, cursors, deliveredCursors), ...page };
   }
   private async workspacesSignature(): Promise<string | undefined> {
     try {
@@ -495,6 +494,15 @@ export class GroupStore {
       else if (group.coSecretaryIds?.includes(secretaryId)) coManagedGroupIds.push(group.workspaceId);
     }
     return { managedGroupIds, coManagedGroupIds };
+  }
+
+  async secretaryOutboundProjectRoots(secretaryId: string) {
+    const { groups } = await this.listGroupRows();
+    const projects: string[] = [], excludedProjects: string[] = [];
+    for (const group of groups) {
+      (hasGroupSecretary(group, secretaryId) ? projects : excludedProjects).push(group.rootPath);
+    }
+    return { projects, excludedProjects };
   }
 
   async listGroupRows(workspaces?: readonly WorkspaceEntry[]) {

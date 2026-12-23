@@ -590,12 +590,12 @@ export class SecretaryTurns {
       this.warn('Local reply images require the selfAndPreferences permission.');
       return reply;
     }
-    const groups = await store.listGroupRows().then(result => result.groups).catch(() => undefined);
-    if (!groups) {
+    const roots = await store.secretaryOutboundProjectRoots(this.item.id).catch(() => undefined);
+    if (!roots) {
       this.warn('Could not resolve the secretary’s allowed workspaces.');
       return reply;
     }
-    const scope = { root: store.home, parent: this.item.dir, cwd: config.cwd, projects: groups.map(group => group.rootPath) };
+    const scope = { root: store.home, parent: this.item.dir, cwd: config.cwd, ...roots };
     const sent = turn ? (turn.sentAttachmentPaths ??= new Set<string>()) : new Set<string>();
     const attachments: ChannelAttachment[] = [];
     let total = 0;

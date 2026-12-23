@@ -13,7 +13,7 @@ import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRo
 import { readProgress } from './progress.js';
 import { fallbackSetupRequired, memberFallbackStatus, unavailableFallbackBindings, withCaughtRuntimeError, type RuntimeTurnObservation } from './fallback.js';
 import type { FallbackStartGuards, ValidateColdStart } from './member-fallback.js';
-import type { AuthorSnapshot, MemberRestartInput } from './contract.js';
+import type { AuthorSnapshot, GroupActiveMemberSummary, MemberRestartInput } from './contract.js';
 import { deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, sandboxWriteDenial,
   sandboxWriteDeniedMessage, type DeliveryOutcome, type SandboxWriteDenial } from './delivery-errors.js';
 import type { LiveTurnTracker } from './live-turns.js';
@@ -63,7 +63,9 @@ interface MemberLiveStatus {
   status: { state: HarnessSessionStatus['state'] | 'stopped'; nativeSessionId?: string | null; reason?: string };
 }
 type MemberState = MemberLiveStatus['status']['state'];
-type GroupSessionSummary = { runningCount: number; onlineCount: number; errorCount: number; activeSince?: string };
+type GroupSessionSummary = {
+  runningCount: number; onlineCount: number; errorCount: number; activeSince?: string; activeMembers?: GroupActiveMemberSummary[];
+};
 type MemberSessionEvent = HarnessTurnEvent | { type: 'turn-cancelled'; messageId?: string };
 const isRunning = (state?: MemberState) => state === 'starting' || state === 'running';
 export const isOnline = (state?: MemberState) => isRunning(state) || state === 'idle';
@@ -665,20 +667,28 @@ export class Members {
     const summaries = new Map<string, GroupSessionSummary>();
     for (const { workspaceId, group } of groups) {
       let runningCount = 0, onlineCount = 0, errorCount = 0;
-      for (const { id, disabled } of group.members) {
+      const activeMembers: GroupActiveMemberSummary[] = [];
+      for (const { id, disabled, name, overrideName, role, identity, harness } of group.members) {
         if (disabled === true) continue;
         const key = this.key(workspaceId, id), session = this.sessions.get(key);
         const sampled = session && (liveById === undefined || this.versionChanged(key, versionSnapshot)
           ? session.status : liveById.get(session.id));
         const live = session && sampled && this.deliveryStatus(key, session.id, sampled);
-        const state = live?.state ?? (this.starting.has(key) ? 'starting' : this.problems.get(key)?.state ?? (session ? 'exited' : undefined));
+        const state = this.isInTui(workspaceId, id) ? 'running'
+          : live?.state ?? (this.starting.has(key) ? 'starting' : this.problems.get(key)?.state ?? (session ? 'exited' : undefined));
         if (session && sampled) session.status = sampled;
         if (isRunning(state)) runningCount++;
         if (isOnline(state)) onlineCount++;
-        if (state === 'error' || state === 'exited' || state === 'unknown') errorCount++;
+        const abnormal = state === 'error' || state === 'exited' || state === 'unknown';
+        if (abnormal) errorCount++;
+        if (state === 'running' || state === 'starting' || abnormal) {
+          activeMembers.push({ memberId: id, name: overrideName?.trim() || name, state,
+            ...(role && { role }), ...(identity && { identity }), ...(harness && { harness }) });
+        }
       }
       const activeSince = this.setGroupActivity(workspaceId, runningCount > 0);
-      summaries.set(workspaceId, { runningCount, onlineCount, errorCount, ...(activeSince && { activeSince }) });
+      summaries.set(workspaceId, { runningCount, onlineCount, errorCount, ...(activeSince && { activeSince }),
+        ...(activeMembers.length > 0 && { activeMembers }) });
     }
     return summaries;
   }

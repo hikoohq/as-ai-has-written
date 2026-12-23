@@ -254,25 +254,27 @@ export class ChatEventReader {
     });
   }
 
-  page(input: ChatWindowInput): Promise<ChatPage<GroupEvent> & {
-    deliveredCursors: Map<string, number>;
-    replyPreviews?: Record<string, ReplyPreview>;
-  }> {
+  pageWithQueue(input: ChatWindowInput) {
     return this.inspect(async (log, read) => {
       const { events: rows, previewBefore, ...page } = log.page(input);
       const events = await Promise.all(rows.map(read));
+      const messages = new Map<string, GroupEvent>();
       const referenced = new Map<string, IndexedEvent>();
       for (const event of events) {
-        if (event.type !== 'message' || typeof event.replyTo !== 'string') continue;
+        if (event.type !== 'message') continue;
+        messages.set(event.id, event);
+        if (typeof event.replyTo !== 'string') continue;
         const earlier = log.earlierMessage(event.replyTo, previewBefore);
         if (earlier) referenced.set(earlier.id, earlier);
       }
       const previews = await Promise.all([...referenced.values()].map(async row => {
         const message = await read(row);
+        messages.set(row.id, message);
         return [row.id, preview(message as Message)] as const;
       }));
+      const queue = await log.queueState(async row => messages.get(row.id) ?? read(row));
       return { events, ...page, deliveredCursors: log.deliveredCursors,
-        ...(previews.length ? { replyPreviews: Object.fromEntries(previews) } : {}) };
+        ...(previews.length ? { replyPreviews: Object.fromEntries(previews) } : {}), ...queue };
     });
   }
 }

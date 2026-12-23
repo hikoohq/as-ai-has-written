@@ -1,5 +1,124 @@
 import type { StatusTone } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import type { GroupActiveMemberState, GroupActiveMemberSummary } from "./types.js";
+
+export const CLI_ROW_COLLAPSED_KEY = "written.cli-row-collapsed";
+export const GROUP_ROW_COLLAPSED_KEY = "written.group-row-collapsed";
+export const SIDEBAR_ROW_COLLAPSED_MAX = 200;
+
+const ALLOWED_ACTIVE_MEMBER_STATES: ReadonlySet<string> = new Set<GroupActiveMemberState>([
+  "running",
+  "starting",
+  "error",
+  "exited",
+  "unknown",
+]);
+
+/**
+ * Frontend secondary defense for Option 1:
+ * Strictly permits ONLY `running` / `starting` / abnormal (`error` / `exited` / `unknown`) members.
+ * `stopped` and `idle` members MUST NEVER pass through.
+ */
+export function filterVisibleActiveMembers(
+  members?: readonly GroupActiveMemberSummary[] | null,
+): GroupActiveMemberSummary[] {
+  if (!Array.isArray(members) || members.length === 0) return [];
+  const out: GroupActiveMemberSummary[] = [];
+  for (const member of members) {
+    if (!member || typeof member.memberId !== "string" || !member.memberId.trim()) continue;
+    if (!ALLOWED_ACTIVE_MEMBER_STATES.has(member.state)) continue;
+    out.push(member);
+  }
+  return out;
+}
+
+type StorageReader = Pick<Storage, "getItem">;
+type StorageWriter = Pick<Storage, "setItem" | "removeItem">;
+
+function defaultRowCollapseStorage(): Storage | null {
+  try {
+    return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readCollapsedRowIds(
+  storageKey: string,
+  storage: StorageReader | null = defaultRowCollapseStorage(),
+): Set<string> {
+  if (!storage) return new Set();
+  try {
+    const raw = storage.getItem(storageKey);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    const ids = new Set<string>();
+    for (const item of parsed) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      ids.add(trimmed);
+      if (ids.size >= SIDEBAR_ROW_COLLAPSED_MAX) break;
+    }
+    return ids;
+  } catch {
+    return new Set();
+  }
+}
+
+export function writeCollapsedRowIds(
+  storageKey: string,
+  collapsedIds: ReadonlySet<string>,
+  storage: StorageWriter | null = defaultRowCollapseStorage(),
+): void {
+  if (!storage) return;
+  try {
+    const normalized: string[] = [];
+    const seen = new Set<string>();
+    for (const id of collapsedIds) {
+      const trimmed = id.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+    const bounded = normalized.slice(-SIDEBAR_ROW_COLLAPSED_MAX);
+    if (bounded.length === 0) {
+      storage.removeItem(storageKey);
+      return;
+    }
+    storage.setItem(storageKey, JSON.stringify(bounded));
+  } catch {
+    // Ignore storage quota or security errors.
+  }
+}
+
+export function toggleCollapsedRowId(rowId: string, collapsedIds: ReadonlySet<string>): Set<string> {
+  const next = new Set(collapsedIds);
+  if (next.has(rowId)) {
+    next.delete(rowId);
+  } else {
+    next.delete(rowId);
+    next.add(rowId);
+    while (next.size > SIDEBAR_ROW_COLLAPSED_MAX) {
+      const oldest = next.values().next().value;
+      if (oldest === undefined) break;
+      next.delete(oldest);
+    }
+  }
+  return next;
+}
+
+export function isRowChildrenExpanded(input: {
+  rowId: string;
+  collapsedIds: ReadonlySet<string>;
+  hasQuery: boolean;
+  childCount: number;
+}): boolean {
+  if (input.childCount <= 0) return false;
+  if (input.hasQuery) return true;
+  return !input.collapsedIds.has(input.rowId);
+}
 
 export type GroupLifecycle = "active" | "paused" | "completed";
 

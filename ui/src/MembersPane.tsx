@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   ActionMenu,
   Button,
@@ -49,6 +49,7 @@ export interface MembersPaneProps {
   statuses: ReadonlyMap<string, MemberStatusItem>;
   statusesLoaded?: boolean;
   memberAvatars?: ReadonlyMap<string, string>;
+  focusMemberRequest?: { workspaceId: string; memberId: string; seq: number } | null;
   onStartMember: (memberId: string) => Promise<void>;
   onStopMember: (memberId: string, opts?: { reason?: "clear_error" }) => Promise<void>;
   onRefreshQuota?: (memberId?: string) => Promise<void>;
@@ -67,6 +68,7 @@ interface MemberCompactRowProps {
   statusesLoaded: boolean;
   busy: boolean;
   restoreBusy?: boolean;
+  highlighted?: boolean;
   onStart: () => void;
   onStop: () => void;
   onClearError: () => void;
@@ -83,6 +85,7 @@ const MemberCompactRow = memo(function MemberCompactRow({
   statusesLoaded,
   busy,
   restoreBusy = false,
+  highlighted = false,
   onStart,
   onStop,
   onClearError,
@@ -190,7 +193,11 @@ const MemberCompactRow = memo(function MemberCompactRow({
   ];
 
   return (
-    <div className={`written-mcompact-row${isWorking ? " is-working" : ""}`}>
+    <div
+      className={`written-mcompact-row${isWorking ? " is-working" : ""}`}
+      data-member-id={member.id}
+      data-highlighted={highlighted ? "true" : undefined}
+    >
       <button
         type="button"
         className="written-mcompact-main"
@@ -309,6 +316,7 @@ export function MembersPane({
   statuses,
   statusesLoaded = true,
   memberAvatars,
+  focusMemberRequest,
   onStartMember,
   onStopMember,
   onRefreshQuota,
@@ -323,7 +331,61 @@ export function MembersPane({
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [showDisabled, setShowDisabled] = useState(false);
   const [viewMode, setViewMode] = useState<MembersViewMode>(readInitialViewMode);
+  const [highlightedMemberId, setHighlightedMemberId] = useState<string | null>(null);
+  const lastFocusSeqRef = useRef(0);
+  const highlightTimerRef = useRef<number | null>(null);
+  const listBodyRef = useRef<HTMLDivElement | null>(null);
   const refreshingQuota = refreshingWorkspaceId === workspaceId;
+
+  useEffect(() => {
+    setHighlightedMemberId(null);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, [workspaceId]);
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!focusMemberRequest || focusMemberRequest.workspaceId !== workspaceId) return;
+    if (focusMemberRequest.seq <= lastFocusSeqRef.current) return;
+    lastFocusSeqRef.current = focusMemberRequest.seq;
+    const target = group.members.find((m) => m.id === focusMemberRequest.memberId);
+    if (!target) return;
+    if (viewMode !== "list") setViewMode("list");
+    if (target.disabled === true) setShowDisabled(true);
+    setHighlightedMemberId(target.id);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedMemberId((cur) => (cur === target.id ? null : cur));
+    }, 2400);
+  }, [focusMemberRequest, workspaceId, group.members, viewMode]);
+
+  useEffect(() => {
+    if (!highlightedMemberId || viewMode !== "list") return;
+    const raf = window.requestAnimationFrame(() => {
+      const container = listBodyRef.current;
+      if (!container) return;
+      const rows = container.querySelectorAll<HTMLElement>("[data-member-id]");
+      for (const row of rows) {
+        if (row.dataset.memberId === highlightedMemberId) {
+          row.scrollIntoView({ block: "nearest", inline: "nearest" });
+          break;
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [highlightedMemberId, viewMode, showDisabled]);
 
   const switchViewMode = (next: MembersViewMode) => {
     setViewMode(next);
@@ -433,7 +495,7 @@ export function MembersPane({
           onOpenGroupConfig={onOpenGroupConfig}
         />
       ) : (
-      <div className="written-members-body written-mcompact-body paper-scroll-body">
+      <div ref={listBodyRef} className="written-members-body written-mcompact-body paper-scroll-body">
         <div className="woc-list-summary">
           {!statusesLoaded
             ? t("written.members.statusLoading", "正在同步成员状态…")
@@ -461,6 +523,7 @@ export function MembersPane({
             statusesLoaded={statusesLoaded}
             busy={busyId === member.id}
             restoreBusy={restoringId === member.id}
+            highlighted={highlightedMemberId === member.id}
             onStart={() => runMemberOp(member.id, onStartMember)}
             onStop={() => runMemberOp(member.id, onStopMember)}
             onClearError={() => runMemberOp(member.id, (id) => onStopMember(id, { reason: "clear_error" }))}
@@ -487,6 +550,8 @@ export function MembersPane({
                     key={member.id}
                     type="button"
                     className="written-mcompact-row is-disabled"
+                    data-member-id={member.id}
+                    data-highlighted={highlightedMemberId === member.id ? "true" : undefined}
                     onClick={() => onOpenMemberContext(member.id)}
                   >
                     <FallbackAvatarBadge

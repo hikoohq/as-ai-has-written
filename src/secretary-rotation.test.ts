@@ -6,6 +6,7 @@ import type { BuiltinMcpListResult } from '@hikoo-core/ai-law-contracts';
 import { writeSessionIndex, type Document } from '@hikoo-core/ai-scroll-spec';
 import { Members } from './members.js';
 import { updateProgress } from './progress.js';
+import { SecretarySlot } from './secretary-session.js';
 import type { SecretaryApproval, SecretaryConfig, SecretarySessionInfo } from './secretary-store.js';
 import { deferred, groupCaller, secretaryFixture, until } from '../testing/groups.js';
 
@@ -392,9 +393,10 @@ test('pending approvals defer rotation and a failed summary uses recent private 
   assert.equal((await f.state('assistant')).pendingApprovals, 0);
 });
 
-test('an unsuccessful replacement leaves the old record usable and the next idle event retries', async t => {
+test('an automatic rotation failure leaves the record usable until manual rotation', async t => {
   const f = await secretaryFixture(t, { assistant: { sessionRotation: { maxFileSizeMb: 1 } } });
   const { session } = await f.start('assistant'), old = session.sessionId!;
+  const idleChecks = t.mock.method(SecretarySlot.prototype, 'maybeRotate').mock;
   let opens = 0;
   const call = Members.prototype.call;
   t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
@@ -405,20 +407,26 @@ test('an unsuccessful replacement leaves the old record usable and the next idle
     return call.call(this, method, params);
   });
   const send = (text: string) => f.secretary('assistant', 'chat.send', { text });
+  const settled = () => (idleChecks.calls.at(-1)?.this as SecretarySlot | undefined)?.['checkingRotation'] === false;
   await send('First user turn');
-  await until(async () => opens === 1 && (await f.state('assistant')).session.state === 'idle');
+  await until(() => opens >= 1 && settled());
   const afterFailure = await f.state('assistant');
   assert.equal(afterFailure.session.recordId, session.recordId);
   assert.equal(afterFailure.chat.some(row => row.text.startsWith(noticePrefix)), false);
   assert.equal(f.called('harness.closeSession').length, 0);
 
+  const checksAfterFailure = idleChecks.callCount();
   await send('Next independent turn');
-  await until(async () => (await f.state('assistant')).chat.some(row => row.text.startsWith(noticePrefix)));
-  const afterRetry = await f.state('assistant');
-  assert.equal(opens, 2);
+  await until(() => idleChecks.callCount() > checksAfterFailure && settled());
   assert.equal(f.called('harness.send').find(row => row.text === 'Next independent turn')?.sessionId, old);
-  assert.notEqual(afterRetry.session.recordId, session.recordId);
-  assert.equal(afterRetry.chat.filter(row => row.text.startsWith(noticePrefix)).length, 1);
+  assert.equal(opens, 1);
+  assert.equal((await f.state('assistant')).session.recordId, session.recordId);
+
+  const rotated = await f.secretary<Rotated>('assistant', 'session.rotate');
+  assert.equal(opens, 2);
+  assert.equal(rotated.previousRecordId, session.recordId);
+  assert.notEqual(rotated.recordId, session.recordId);
+  assert.equal(rotated.session.recordId, rotated.recordId);
 });
 
 test('a failed automatic summary prefers native history over the local transcript', async t => {

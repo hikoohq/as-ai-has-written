@@ -60,7 +60,16 @@ import {
   resolveDeliveryStatusInfo,
 } from "./system-notice-pref.js";
 import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
-import { readChatScrollAnchor, resolveVisibleAnchorId, useChatScrollAnchor } from "./useChatScrollAnchor.js";
+import {
+  readChatScrollAnchor,
+  resolveVisibleAnchorId,
+  useChatScrollAnchor,
+  type UseChatScrollAnchorResult,
+} from "./useChatScrollAnchor.js";
+import {
+  DEFAULT_CHAT_FIRST_PAINT_COUNT,
+  useProgressiveChatWindow,
+} from "./useProgressiveChatWindow.js";
 import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
 import { formatWrittenError } from "./written-errors.js";
 import {
@@ -819,9 +828,13 @@ export function ChatTimeline({
   const [resendTarget, setResendTarget] = useState<{ messageId: string; to: string; name: string; uncertain?: boolean } | null>(null);
   const [resending, setResending] = useState(false);
   const [busyDeliveryKeys, setBusyDeliveryKeys] = useState<ReadonlySet<string>>(() => EMPTY_STRING_SET);
-  const [renderLimit, setRenderLimit] = useState(INITIAL_RENDER_WINDOW);
+  const [limitState, setLimitState] = useState<{ key: string; limit: number }>(() => ({
+    key: `group:${workspaceId}`,
+    limit: INITIAL_RENDER_WINDOW,
+  }));
   const [expandedTurns, setExpandedTurns] = useState<ReadonlySet<string>>(() => new Set());
   const [lightbox, setLightbox] = useState<{ images: readonly ChatAttachmentItem[]; index: number } | null>(null);
+  const anchorRef = useRef<UseChatScrollAnchorResult | null>(null);
   const toggleUnreportedTurn = useCallback((id: string) => {
     setExpandedTurns((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   }, []);
@@ -908,7 +921,9 @@ export function ChatTimeline({
     [steeringKey],
   );
 
-  const { allMessages, visibleMessages, hiddenSystemCount, rowItems, effectiveLimit } = useMemo(() => {
+  const steadyRenderLimit = limitState.key === sessionKey ? limitState.limit : INITIAL_RENDER_WINDOW;
+
+  const baseTimeline = useMemo(() => {
     const msgs: ChatMessage[] = [];
     const byId = new Map<string, ReplyPreview>();
     const latestDelivery = new Map<string, DeliveryEvent>();
@@ -959,23 +974,53 @@ export function ChatTimeline({
           activeMsgs.map((m) => m.id),
         )
       : undefined;
-    let nextLimit = renderLimit;
-    if (activeAnchorId && visibleMsgs.length > nextLimit) {
+    let minAnchorRequired = 0;
+    if (activeAnchorId) {
       const anchorIdx = visibleMsgs.findIndex((m) => m.id === activeAnchorId);
       if (anchorIdx >= 0) {
-        const needed = visibleMsgs.length - anchorIdx + 10;
-        if (needed > nextLimit) nextLimit = needed;
+        minAnchorRequired = visibleMsgs.length - anchorIdx + 10;
       }
     }
-    const startIndex = Math.max(0, visibleMsgs.length - nextLimit);
-    const slice = visibleMsgs.slice(startIndex);
+
+    return {
+      allMessages: activeMsgs,
+      visibleMessages: visibleMsgs,
+      hiddenSystemCount: hiddenSysCount,
+      byId,
+      byMsg,
+      acks,
+      activeDeliveryKeys,
+      queuedPositionByKey,
+      minAnchorRequired,
+    };
+  }, [chat?.events, chat?.activeDeliveries, chat?.queuedDeliveries, hideSystemNotices, sessionKey]);
+
+  const progressive = useProgressiveChatWindow({
+    sessionKey,
+    totalCount: baseTimeline.visibleMessages.length,
+    firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
+    steadyCount: Math.max(steadyRenderLimit, baseTimeline.minAnchorRequired),
+    minRequiredCount: baseTimeline.minAnchorRequired,
+    onBeforeExpand: () => {
+      if (anchorRef.current && !anchorRef.current.atBottomRef.current) {
+        anchorRef.current.beforePrepend();
+      }
+    },
+  });
+
+  const { allMessages, visibleMessages, hiddenSystemCount } = baseTimeline;
+  const effectiveLimit = Math.max(steadyRenderLimit, baseTimeline.minAnchorRequired);
+
+  const rowItems = useMemo(() => {
+    const startIndex = Math.max(0, visibleMessages.length - progressive.visibleCount);
+    const slice = visibleMessages.slice(startIndex);
     const visibleIds = new Set(slice.map((m) => m.id));
     const previews = chat?.replyPreviews ?? {};
 
     let lastDay = "";
     let prevSender = "";
     let prevTs = 0;
-    const rows: ChatRowItem[] = slice.map((msg) => {
+    return slice.map((msg) => {
       const day = formatDay(msg.ts);
       const showDay = Boolean(day && day !== lastDay);
       if (day) lastDay = day;
@@ -994,14 +1039,14 @@ export function ChatTimeline({
       prevSender = isSystem ? "" : senderKey;
       prevTs = Number.isFinite(msgMs) ? msgMs : 0;
 
-      const replyTarget = msg.replyTo ? (byId.get(msg.replyTo) ?? previews[msg.replyTo]) : undefined;
-      const rowDeliveries = byMsg.get(msg.id) ?? EMPTY_DELIVERIES;
+      const replyTarget = msg.replyTo ? (baseTimeline.byId.get(msg.replyTo) ?? previews[msg.replyTo]) : undefined;
+      const rowDeliveries = baseTimeline.byMsg.get(msg.id) ?? EMPTY_DELIVERIES;
       let deliveryQueueStates: Record<string, DeliveryQueueState> | undefined;
       const sigParts: string[] = [];
       for (const del of rowDeliveries) {
         const pairKey = `${del.messageId}\0${del.to}`;
-        const isActive = activeDeliveryKeys.has(pairKey);
-        const queuePosition = !isActive ? queuedPositionByKey.get(pairKey) : undefined;
+        const isActive = baseTimeline.activeDeliveryKeys.has(pairKey);
+        const queuePosition = !isActive ? baseTimeline.queuedPositionByKey.get(pairKey) : undefined;
         if (isActive || queuePosition !== undefined) {
           if (!deliveryQueueStates) deliveryQueueStates = {};
           deliveryQueueStates[pairKey] = {
@@ -1019,34 +1064,30 @@ export function ChatTimeline({
         replyTarget,
         replyInWindow: Boolean(msg.replyTo && visibleIds.has(msg.replyTo)),
         deliveries: rowDeliveries,
-        acks: acks.get(msg.id) ?? EMPTY_ACKS,
+        acks: baseTimeline.acks.get(msg.id) ?? EMPTY_ACKS,
         queueMetaSignature: sigParts.join(","),
         deliveryQueueStates,
       };
     });
-
-    return {
-      allMessages: activeMsgs,
-      visibleMessages: visibleMsgs,
-      hiddenSystemCount: hiddenSysCount,
-      rowItems: rows,
-      effectiveLimit: nextLimit,
-    };
-  }, [chat?.events, chat?.replyPreviews, chat?.activeDeliveries, chat?.queuedDeliveries, hideSystemNotices, locale, renderLimit, sessionKey]);
+  }, [visibleMessages, progressive.visibleCount, chat?.replyPreviews, baseTimeline, locale]);
 
   const allItemKeys = useMemo(() => allMessages.map((m) => m.id), [allMessages]);
   const itemKeys = useMemo(() => visibleMessages.map((m) => m.id), [visibleMessages]);
   const lastMsg = visibleMessages[visibleMessages.length - 1];
   const unreportedTurns = chat?.unreportedTurns ?? EMPTY_UNREPORTED;
-  const hiddenLocalCount = Math.max(0, visibleMessages.length - rowItems.length);
+  const hiddenLocalCount = Math.max(
+    0,
+    visibleMessages.length - Math.max(rowItems.length, Math.min(visibleMessages.length, effectiveLimit)),
+  );
   const canLoadOlder = hiddenLocalCount > 0 || Boolean(chat?.hasMore && onLoadOlder);
   const turnBuckets = useMemo(() => {
-    const prevHiddenSeq = hiddenLocalCount > 0 ? visibleMessages[hiddenLocalCount - 1]?.seq : undefined;
+    const sliceOffset = Math.max(0, visibleMessages.length - rowItems.length);
+    const prevHiddenSeq = sliceOffset > 0 ? visibleMessages[sliceOffset - 1]?.seq : undefined;
     const windowFloorSeq = prevHiddenSeq !== undefined
       ? (allMessages.find((m) => m.seq > prevHiddenSeq)?.seq ?? rowItems[0]?.msg.seq)
       : allMessages[0]?.seq;
-    return bucketUnreportedTurns(rowItems.map((r) => r.msg.seq), unreportedTurns, canLoadOlder, windowFloorSeq);
-  }, [allMessages, visibleMessages, hiddenLocalCount, rowItems, unreportedTurns, canLoadOlder]);
+    return bucketUnreportedTurns(rowItems.map((r) => r.msg.seq), unreportedTurns, canLoadOlder || sliceOffset > 0, windowFloorSeq);
+  }, [allMessages, visibleMessages, rowItems, unreportedTurns, canLoadOlder]);
   const anchor = useChatScrollAnchor({
     sessionKey,
     scrollRef,
@@ -1059,11 +1100,12 @@ export function ChatTimeline({
     active: !previewing && shortcutsActive && !resendTarget,
     modalScope: "background",
   });
+  anchorRef.current = anchor;
 
   useEffect(() => {
     setQuoteFlashedId(null);
     setOpenActionsMsgId(null);
-    setRenderLimit(INITIAL_RENDER_WINDOW);
+    setLimitState({ key: `group:${workspaceId}`, limit: INITIAL_RENDER_WINDOW });
     setExpandedTurns(new Set());
     pendingJumpRef.current = null;
     clearTransientQuoteHighlight();
@@ -1121,7 +1163,8 @@ export function ChatTimeline({
       }
       if (visibleMessageById.has(quote.messageId)) {
         pendingJumpRef.current = { quote, stepsLeft: 1 };
-        setRenderLimit(visibleMessages.length);
+        setLimitState({ key: sessionKey, limit: Math.max(steadyRenderLimit, visibleMessages.length) });
+        progressive.expandToCount(visibleMessages.length);
         return;
       }
       if (messageById.has(quote.messageId)) {
@@ -1130,13 +1173,15 @@ export function ChatTimeline({
       }
       if (chat?.hasMore && onLoadOlder && !loadingOlder) {
         pendingJumpRef.current = { quote, stepsLeft: MAX_JUMP_LOAD_STEPS };
-        setRenderLimit((n) => n + 100);
+        const nextLimit = Math.max(steadyRenderLimit, visibleMessages.length) + 100;
+        setLimitState({ key: sessionKey, limit: nextLimit });
+        progressive.expandToCount(nextLimit);
         void onLoadOlder();
         return;
       }
       onStatus("原消息已不在当前记录中。");
     },
-    [visibleMessages.length, visibleMessageById, chat?.hasMore, loadingOlder, messageById, onLoadOlder, onStatus],
+    [sessionKey, steadyRenderLimit, visibleMessages.length, visibleMessageById, chat?.hasMore, loadingOlder, messageById, onLoadOlder, onStatus, progressive],
   );
 
   useEffect(() => {
@@ -1149,8 +1194,9 @@ export function ChatTimeline({
       return;
     }
     if (visibleMessageById.has(pending.quote.messageId)) {
-      if (renderLimit < visibleMessages.length) {
-        setRenderLimit(visibleMessages.length);
+      if (rowItems.length < visibleMessages.length) {
+        setLimitState({ key: sessionKey, limit: Math.max(steadyRenderLimit, visibleMessages.length) });
+        progressive.expandToCount(visibleMessages.length);
         return;
       }
     } else if (messageById.has(pending.quote.messageId)) {
@@ -1160,25 +1206,31 @@ export function ChatTimeline({
     }
     if (pending.stepsLeft > 1 && chat?.hasMore && onLoadOlder) {
       pendingJumpRef.current = { quote: pending.quote, stepsLeft: pending.stepsLeft - 1 };
-      setRenderLimit((n) => n + 100);
+      const nextLimit = Math.max(steadyRenderLimit, visibleMessages.length) + 100;
+      setLimitState({ key: sessionKey, limit: nextLimit });
+      progressive.expandToCount(nextLimit);
       void onLoadOlder();
       return;
     }
     pendingJumpRef.current = null;
     onStatus("未找到对应原消息（可能已被清理或超出历史加载范围）。");
-  }, [rowItems.length, visibleMessages.length, visibleMessageById, renderLimit, loadingOlder, chat?.hasMore, messageById, onLoadOlder, onStatus]);
+  }, [rowItems.length, visibleMessages.length, visibleMessageById, sessionKey, steadyRenderLimit, loadingOlder, chat?.hasMore, messageById, onLoadOlder, onStatus, progressive]);
 
   const revealOlder = useCallback(() => {
     anchor.beforePrepend();
     if (hiddenLocalCount > 0) {
-      setRenderLimit((n) => Math.max(n, effectiveLimit) + RENDER_STEP);
+      const nextLimit = Math.max(steadyRenderLimit, effectiveLimit) + RENDER_STEP;
+      setLimitState({ key: sessionKey, limit: nextLimit });
+      progressive.expandToCount(nextLimit);
     } else if (chat?.hasMore && onLoadOlder && !loadingOlder) {
-      setRenderLimit((n) => Math.max(n, effectiveLimit) + 100);
+      const nextLimit = Math.max(steadyRenderLimit, effectiveLimit) + 100;
+      setLimitState({ key: sessionKey, limit: nextLimit });
+      progressive.expandToCount(nextLimit);
       void onLoadOlder().catch(() => anchor.cancelPrepend());
     } else {
       anchor.cancelPrepend();
     }
-  }, [anchor, effectiveLimit, hiddenLocalCount, chat?.hasMore, onLoadOlder, loadingOlder]);
+  }, [anchor, effectiveLimit, hiddenLocalCount, sessionKey, steadyRenderLimit, chat?.hasMore, onLoadOlder, loadingOlder, progressive]);
 
   useEffect(() => {
     if (prevSignalRef.current !== scrollSignal) {

@@ -542,7 +542,7 @@ export class IdleWatcher {
             if (old) stalled[member.id] = old;
             continue;
           }
-          if (live !== 'stopped' && live !== 'error') continue;
+          if (live !== 'stopped' && live !== 'error' && live !== 'exited') continue;
           const { highest, sinceMs, count } = work;
           const item = stalled[member.id] = { ...old,
             sinceMs: old?.highestQueuedSeq === highest ? Math.min(old.sinceMs, sinceMs) : sinceMs, highestQueuedSeq: highest };

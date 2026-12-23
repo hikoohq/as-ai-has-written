@@ -324,9 +324,12 @@ export function ChatWorkbenchPage({
     [onStatus, toast],
   );
 
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+
   const openWorkspace = useCallback(
     (workspaceId: string) => {
-      if (selectedId === workspaceId) {
+      if (selectedIdRef.current === workspaceId) {
         setMobileView("detail");
         onSelectId(workspaceId, { openDetail: true });
         return;
@@ -336,12 +339,12 @@ export function ChatWorkbenchPage({
         onSelectId(workspaceId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId, selectedId],
+    [guardWorkbenchAction, onSelectId],
   );
 
   const openWorkspaceWithReveal = useCallback(
     (workspaceId: string) => {
-      if (selectedId === workspaceId) {
+      if (selectedIdRef.current === workspaceId) {
         setLocalRevealSeq((n) => n + 1);
         setMobileView("detail");
         onSelectId(workspaceId, { openDetail: true });
@@ -353,13 +356,13 @@ export function ChatWorkbenchPage({
         onSelectId(workspaceId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId, selectedId],
+    [guardWorkbenchAction, onSelectId],
   );
 
   const openSecretary = useCallback(
     (secId: string) => {
       const nextId = secretarySelection(secId);
-      if (selectedId === nextId) {
+      if (selectedIdRef.current === nextId) {
         setMobileView("detail");
         onSelectId(nextId, { openDetail: true });
         return;
@@ -369,13 +372,13 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId, selectedId],
+    [guardWorkbenchAction, onSelectId],
   );
 
   const openSecretaryWithReveal = useCallback(
     (secId: string) => {
       const nextId = secretarySelection(secId);
-      if (selectedId === nextId) {
+      if (selectedIdRef.current === nextId) {
         setLocalRevealSeq((n) => n + 1);
         setMobileView("detail");
         onSelectId(nextId, { openDetail: true });
@@ -387,13 +390,13 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId, selectedId],
+    [guardWorkbenchAction, onSelectId],
   );
 
   const openRelay = useCallback(
     (workspaceId: string, threadId: string) => {
       const nextId = relaySelection(workspaceId, threadId);
-      if (selectedId === nextId) {
+      if (selectedIdRef.current === nextId) {
         setMobileView("detail");
         onSelectId(nextId, { openDetail: true });
         return;
@@ -403,13 +406,13 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId, selectedId],
+    [guardWorkbenchAction, onSelectId],
   );
 
   const openRelayWithReveal = useCallback(
     (workspaceId: string, threadId: string) => {
       const nextId = relaySelection(workspaceId, threadId);
-      if (selectedId === nextId) {
+      if (selectedIdRef.current === nextId) {
         setLocalRevealSeq((n) => n + 1);
         setMobileView("detail");
         onSelectId(nextId, { openDetail: true });
@@ -421,7 +424,7 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId, selectedId],
+    [guardWorkbenchAction, onSelectId],
   );
 
   const openCreateRelay = useCallback((workspaceId?: string) => {
@@ -437,10 +440,55 @@ export function ChatWorkbenchPage({
     onNavigateSection({ pageId: "written-groups", section: "groups", action: "new-group" });
   }, [onNavigateSection]);
 
+  const openManageSecretaries = useCallback(() => {
+    onNavigateSection({ pageId: "written-secretary", section: "secretary" });
+  }, [onNavigateSection]);
+
+  const openCreateCliGroup = useCallback(() => {
+    setCreateCliGroupOpen(true);
+  }, []);
+
+  const openSecretaryConfig = useCallback(
+    (id: string) => {
+      onNavigateSection({ pageId: "written-secretary", section: "secretary", secretaryId: id });
+    },
+    [onNavigateSection],
+  );
+
+  const openGroupConfig = useCallback(
+    (wsId: string) => {
+      onNavigateSection({ pageId: "written-groups", section: "groups", workspaceId: wsId });
+    },
+    [onNavigateSection],
+  );
+
+  const requestRelayRename = useCallback((thread: RelayThreadSummary) => {
+    setRenameTarget(thread);
+  }, []);
+
+  const requestRelayDelete = useCallback(
+    (thread: RelayThreadSummary) => {
+      if (selectedIdRef.current === relaySelection(thread.workspaceId, thread.id)) {
+        guardWorkbenchAction(() => setDeleteTarget(thread));
+        return;
+      }
+      setDeleteTarget(thread);
+    },
+    [guardWorkbenchAction],
+  );
+
+  const requestCliGroupRename = useCallback((grp: CliGroup) => {
+    setRenameCliTarget(grp);
+  }, []);
+
+  const requestCliGroupDelete = useCallback((grp: CliGroup) => {
+    setDeleteCliTarget(grp);
+  }, []);
+
   const openCliGroup = useCallback(
     (groupId: string) => {
       const nextId = cliGroupSelection(groupId);
-      if (selectedId === nextId) {
+      if (selectedIdRef.current === nextId) {
         setMobileView("detail");
         onSelectId(nextId, { openDetail: true });
         return;
@@ -450,13 +498,13 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId, selectedId],
+    [guardWorkbenchAction, onSelectId],
   );
 
   const openCliGroupWithReveal = useCallback(
     (groupId: string) => {
       const nextId = cliGroupSelection(groupId);
-      if (selectedId === nextId) {
+      if (selectedIdRef.current === nextId) {
         setLocalRevealSeq((n) => n + 1);
         setMobileView("detail");
         onSelectId(nextId, { openDetail: true });
@@ -468,7 +516,7 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId, selectedId],
+    [guardWorkbenchAction, onSelectId],
   );
 
   const cliGroupsRef = useRef<CliGroup[]>(cliGroups);
@@ -478,6 +526,49 @@ export function ChatWorkbenchPage({
   const cliCoordinatorRef = useRef(createCliGroupOperationCoordinator());
   const [cliFocusRequest, setCliFocusRequest] = useState<{ groupId: string; paneId: string; seq: number } | null>(null);
   const cliFocusSeqRef = useRef(0);
+  const [groupMemberFocusRequest, setGroupMemberFocusRequest] = useState<{
+    workspaceId: string;
+    memberId: string;
+    seq: number;
+  } | null>(null);
+  const groupMemberFocusSeqRef = useRef(0);
+
+  const openCliPane = useCallback(
+    (groupId: string, paneId: string) => {
+      const nextId = cliGroupSelection(groupId);
+      const apply = () => {
+        setCliFocusRequest({ groupId, paneId, seq: ++cliFocusSeqRef.current });
+        setMobileView("detail");
+        onSelectId(nextId, { openDetail: true });
+      };
+      if (selectedIdRef.current === nextId) {
+        apply();
+        return;
+      }
+      guardWorkbenchAction(apply);
+    },
+    [guardWorkbenchAction, onSelectId],
+  );
+
+  const openGroupMember = useCallback(
+    (workspaceId: string, memberId: string) => {
+      const apply = () => {
+        setGroupMemberFocusRequest({
+          workspaceId,
+          memberId,
+          seq: ++groupMemberFocusSeqRef.current,
+        });
+        setMobileView("detail");
+        onSelectId(workspaceId, { openDetail: true });
+      };
+      if (selectedIdRef.current === workspaceId) {
+        apply();
+        return;
+      }
+      guardWorkbenchAction(apply);
+    },
+    [guardWorkbenchAction, onSelectId],
+  );
 
   const isTerminalMissingError = useCallback((err: unknown): boolean => {
     if (!err || typeof err !== "object") return false;
@@ -1285,15 +1376,17 @@ export function ChatWorkbenchPage({
             busyKeys={busyKeys}
             unreadKeys={unreadKeys}
             onSelectGroup={openWorkspace}
+            onSelectGroupMember={openGroupMember}
             onSelectSecretary={openSecretary}
             onSelectRelay={openRelay}
             onSelectCliGroup={openCliGroup}
-            onManageSecretaries={() => onNavigateSection({ pageId: "written-secretary", section: "secretary" })}
+            onSelectCliPane={openCliPane}
+            onManageSecretaries={openManageSecretaries}
             onCreateSecretary={openCreateSecretary}
             onCreateGroup={openCreateGroup}
-            onCreateCliGroup={() => setCreateCliGroupOpen(true)}
-            onOpenSecretaryConfig={(id) => onNavigateSection({ pageId: "written-secretary", section: "secretary", secretaryId: id })}
-            onOpenGroupConfig={(wsId) => onNavigateSection({ pageId: "written-groups", section: "groups", workspaceId: wsId })}
+            onCreateCliGroup={openCreateCliGroup}
+            onOpenSecretaryConfig={openSecretaryConfig}
+            onOpenGroupConfig={openGroupConfig}
             onCreateRelay={openCreateRelay}
             onTogglePin={handleTogglePin}
             onToggleArchive={handleToggleArchive}
@@ -1304,16 +1397,10 @@ export function ChatWorkbenchPage({
             onGroupAssignTask={handleGroupAssignTask}
             onSecretaryQuickAction={handleSecretaryQuickAction}
             onRelayStop={handleRelayStop}
-            onRelayRename={(thread) => setRenameTarget(thread)}
-            onRelayDelete={(thread) => {
-              if (selectedId === relaySelection(thread.workspaceId, thread.id)) {
-                guardWorkbenchAction(() => setDeleteTarget(thread));
-                return;
-              }
-              setDeleteTarget(thread);
-            }}
-            onCliGroupRename={(grp) => setRenameCliTarget(grp)}
-            onCliGroupDelete={(grp) => setDeleteCliTarget(grp)}
+            onRelayRename={requestRelayRename}
+            onRelayDelete={requestRelayDelete}
+            onCliGroupRename={requestCliGroupRename}
+            onCliGroupDelete={requestCliGroupDelete}
           />
         }
         detail={
@@ -1323,6 +1410,7 @@ export function ChatWorkbenchPage({
               group={selectedCliGroup}
               sessions={cliSessions}
               identities={standardIdentities}
+              toolsCatalog={catalog.tools}
               adapterCapabilities={catalog.adapterCapabilities}
               visible={visible && detailVisible}
               coordinator={cliCoordinatorRef.current}
@@ -1331,8 +1419,8 @@ export function ChatWorkbenchPage({
               }
               onBack={mobileBack}
               onMutateGroup={handleMutateCliGroup}
-              onRenameGroup={(grp) => setRenameCliTarget(grp)}
-              onDeleteGroup={(grp) => setDeleteCliTarget(grp)}
+              onRenameGroup={requestCliGroupRename}
+              onDeleteGroup={requestCliGroupDelete}
               onSessionStarted={(session) => onCliSessionStarted?.(session)}
               onSessionKilled={(tid) => onCliSessionKilled?.(tid)}
               onStatus={onStatus}
@@ -1409,6 +1497,11 @@ export function ChatWorkbenchPage({
               statusSignal={statusSignal}
               seatResumeRequest={seatResumeRequest}
               onSeatResumeHandled={onSeatResumeHandled}
+              focusMemberRequest={
+                groupMemberFocusRequest?.workspaceId === selectedGroup.workspaceId
+                  ? groupMemberFocusRequest
+                  : null
+              }
               sectionEpoch={sectionEpoch}
               visible={visible}
               fileDirtyGuardRef={activeFileGuardRef}

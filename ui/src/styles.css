@@ -4124,11 +4124,18 @@ b .written-mention-inline {
   padding: 5px 10px;
   border-bottom: 1px solid var(--sp-line);
   min-height: 40px;
-  transition: background var(--sp-dur-micro) var(--sp-ease-out-fast);
+  transition:
+    background-color var(--sp-dur-micro) var(--sp-ease-out-fast),
+    box-shadow var(--sp-dur-micro) var(--sp-ease-out-fast);
 }
 
 .written-mcompact-row:hover {
   background: var(--sp-hover);
+}
+
+.written-mcompact-row[data-highlighted="true"] {
+  background: color-mix(in srgb, var(--sp-accent) 13%, var(--sp-surface));
+  box-shadow: inset 3px 0 0 var(--sp-accent);
 }
 
 .written-mcompact-row.is-disabled {

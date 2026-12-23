@@ -1,18 +1,27 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  CLI_ROW_COLLAPSED_KEY,
+  GROUP_ROW_COLLAPSED_KEY,
+  SIDEBAR_ROW_COLLAPSED_MAX,
   buildArchiveCompletedPlan,
   buildUndoArchivedCompletedItems,
   compareGroupsByRuntime,
   compareGroupsBySortKey,
   DEFAULT_GROUP_CONFIG_SORT,
   deriveGroupRuntimeStatus,
+  filterVisibleActiveMembers,
   getGroupActivityTs,
+  isRowChildrenExpanded,
+  readCollapsedRowIds,
   reconcileLatchedWorkspaceId,
   RUNTIME_SORT_RANK,
+  toggleCollapsedRowId,
+  writeCollapsedRowIds,
   type GroupRuntimeInput,
   type GroupRuntimeSortInput,
 } from "./group-runtime-status.js";
+import type { GroupActiveMemberSummary } from "./types.js";
 
 function makeGroup(patch: Partial<GroupRuntimeInput> = {}): GroupRuntimeInput {
   return {
@@ -263,4 +272,86 @@ test("reconcileLatchedWorkspaceId locks displayed group when clean and protects 
   assert.equal(reconcileLatchedWorkspaceId("ws-alpha", "ws-beta", true), "ws-alpha");
   // Empty list / loading preserves existing selectedWsId until a concrete item is displayed.
   assert.equal(reconcileLatchedWorkspaceId("ws-alpha", null, false), "ws-alpha");
+});
+
+test("Option 1 hard guard: filterVisibleActiveMembers keeps ONLY running/starting/error/exited/unknown and strictly drops stopped & idle", () => {
+  const mixed = [
+    { memberId: "m-run", name: "Runner", state: "running", harness: "codex-cli" },
+    { memberId: "m-start", name: "Starter", state: "starting", harness: "claude-code" },
+    { memberId: "m-err", name: "Broken", state: "error", identity: "neko" },
+    { memberId: "m-exit", name: "Crashed", state: "exited", harness: "codex-cli" },
+    { memberId: "m-unk", name: "Unknown", state: "unknown", harness: "codex-cli" },
+    // Adversarial/leaked entries that Option 1 MUST NEVER allow through:
+    { memberId: "m-idle", name: "IdleSeat", state: "idle" },
+    { memberId: "m-stop", name: "StoppedSeat", state: "stopped" },
+    { memberId: "   ", name: "BlankId", state: "running" },
+  ] as unknown as GroupActiveMemberSummary[];
+
+  const filtered = filterVisibleActiveMembers(mixed);
+  assert.deepEqual(
+    filtered.map((m) => [m.memberId, m.state]),
+    [
+      ["m-run", "running"],
+      ["m-start", "starting"],
+      ["m-err", "error"],
+      ["m-exit", "exited"],
+      ["m-unk", "unknown"],
+    ],
+  );
+  assert.equal(
+    filtered.filter((m) => (m.state as string) === "stopped" || (m.state as string) === "idle").length,
+    0,
+  );
+  assert.deepEqual(filterVisibleActiveMembers(undefined), []);
+  assert.deepEqual(filterVisibleActiveMembers([]), []);
+});
+
+test("Sidebar row collapse state: 0 children never expands (even under search), toggle persists with LRU 200 cap, search auto-expands non-empty rows", () => {
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v); },
+    removeItem: (k: string) => { store.delete(k); },
+  };
+
+  // 0 active children -> NEVER expanded (neither default nor under search).
+  assert.equal(
+    isRowChildrenExpanded({ rowId: "ws-empty", collapsedIds: new Set(), hasQuery: false, childCount: 0 }),
+    false,
+  );
+  assert.equal(
+    isRowChildrenExpanded({ rowId: "ws-empty", collapsedIds: new Set(), hasQuery: true, childCount: 0 }),
+    false,
+  );
+
+  // >= 1 children -> defaults expanded; toggle collapses & persists; search auto-expands without mutating storage.
+  let collapsed = readCollapsedRowIds(GROUP_ROW_COLLAPSED_KEY, storage);
+  assert.equal(collapsed.size, 0);
+  assert.equal(
+    isRowChildrenExpanded({ rowId: "ws-1", collapsedIds: collapsed, hasQuery: false, childCount: 2 }),
+    true,
+  );
+
+  collapsed = toggleCollapsedRowId("ws-1", collapsed);
+  writeCollapsedRowIds(GROUP_ROW_COLLAPSED_KEY, collapsed, storage);
+  assert.equal(
+    isRowChildrenExpanded({ rowId: "ws-1", collapsedIds: collapsed, hasQuery: false, childCount: 2 }),
+    false,
+  );
+  assert.equal(
+    isRowChildrenExpanded({ rowId: "ws-1", collapsedIds: collapsed, hasQuery: true, childCount: 2 }),
+    true,
+  );
+  assert.deepEqual([...readCollapsedRowIds(GROUP_ROW_COLLAPSED_KEY, storage)], ["ws-1"]);
+
+  // LRU 200 cap on CLI row persistence.
+  const many = new Set<string>();
+  for (let i = 0; i < SIDEBAR_ROW_COLLAPSED_MAX + 25; i += 1) {
+    many.add(`cli-${i}`);
+  }
+  writeCollapsedRowIds(CLI_ROW_COLLAPSED_KEY, many, storage);
+  const reloaded = readCollapsedRowIds(CLI_ROW_COLLAPSED_KEY, storage);
+  assert.equal(reloaded.size, SIDEBAR_ROW_COLLAPSED_MAX);
+  assert.equal(reloaded.has("cli-0"), false);
+  assert.equal(reloaded.has(`cli-${SIDEBAR_ROW_COLLAPSED_MAX + 24}`), true);
 });

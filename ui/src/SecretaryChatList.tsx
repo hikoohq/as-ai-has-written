@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   Button,
   MarkdownContent,
@@ -51,6 +51,11 @@ import {
 import { LEGACY_PATROL_JSON_RE } from "./system-notice-pref.js";
 import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
 import { TuiHistoryCard } from "./TuiHistoryCard.js";
+import { readChatScrollAnchor, resolveVisibleAnchorId } from "./useChatScrollAnchor.js";
+import {
+  DEFAULT_CHAT_FIRST_PAINT_COUNT,
+  useProgressiveChatWindow,
+} from "./useProgressiveChatWindow.js";
 import {
   formatDay,
   formatTime,
@@ -864,7 +869,74 @@ export function SecretaryChatList({
     () => sortSequencedChatByAnchor(messages, (m) => m.role === "secretary"),
     [messages],
   );
-  const renderItems = useMemo(() => groupChatItems(orderedMessages), [orderedMessages, locale]);
+  const sessionKey = `secretary:${secretaryId}`;
+  const effectiveLiveTurn: SessionLiveTurn | null =
+    liveTurn ?? (activeRunning && !sending ? { messageId: "pending", role: "assistant", parts: [], status: "running" } : null);
+
+  const minRequiredCount = useMemo(() => {
+    if (orderedMessages.length === 0) return 0;
+    let needed = 0;
+    const saved = readChatScrollAnchor(sessionKey);
+    if (saved && !saved.atBottom && saved.anchorId) {
+      const visibleIds = orderedMessages.map((m) => m.id);
+      const allIds = (allMessages ?? messages).map((m) => m.id);
+      const activeAnchorId = resolveVisibleAnchorId(saved.anchorId, visibleIds, allIds);
+      if (activeAnchorId) {
+        const idx = orderedMessages.findIndex((m) => m.id === activeAnchorId);
+        if (idx >= 0) needed = Math.max(needed, orderedMessages.length - idx + 6);
+      }
+    }
+    if (typeof effectiveLiveTurn?.anchorSeq === "number" && Number.isFinite(effectiveLiveTurn.anchorSeq)) {
+      const idx = orderedMessages.findIndex((m) => m.seq >= effectiveLiveTurn.anchorSeq!);
+      if (idx >= 0) needed = Math.max(needed, orderedMessages.length - idx + 2);
+    }
+    return needed;
+  }, [orderedMessages, allMessages, messages, sessionKey, effectiveLiveTurn?.anchorSeq]);
+
+  const expandScrollSnapRef = useRef<{
+    scrollHeight: number;
+    scrollTop: number;
+    wasAtBottom: boolean;
+  } | null>(null);
+
+  const progressive = useProgressiveChatWindow({
+    sessionKey,
+    totalCount: orderedMessages.length,
+    firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
+    steadyCount: Infinity,
+    minRequiredCount,
+    onBeforeExpand: () => {
+      const el = scrollRef.current;
+      if (!el || el.clientHeight <= 0) return;
+      const dist = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
+      expandScrollSnapRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        wasAtBottom: dist <= 24,
+      };
+    },
+  });
+
+  const renderedMessages = useMemo(() => {
+    const start = Math.max(0, orderedMessages.length - progressive.visibleCount);
+    return start === 0 ? orderedMessages : orderedMessages.slice(start);
+  }, [orderedMessages, progressive.visibleCount]);
+
+  useLayoutEffect(() => {
+    const snap = expandScrollSnapRef.current;
+    if (!snap) return;
+    expandScrollSnapRef.current = null;
+    const el = scrollRef.current;
+    if (!el || el.clientHeight <= 0) return;
+    if (snap.wasAtBottom) {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      const delta = el.scrollHeight - snap.scrollHeight;
+      if (delta > 0) el.scrollTop = snap.scrollTop + delta;
+    }
+  }, [renderedMessages.length, sessionKey, scrollRef]);
+
+  const renderItems = useMemo(() => groupChatItems(renderedMessages), [renderedMessages, locale]);
   const queuedPosByMsgId = useMemo(() => {
     const map = new Map<string, number>();
     for (const q of queuedTurns) map.set(q.messageId, q.position);
@@ -921,6 +993,11 @@ export function SecretaryChatList({
         highlightQuotedTarget(existing, quote, flashTimerRef, setQuoteFlashedId);
         return;
       }
+      if (msgById.has(quote.messageId)) {
+        pendingJumpRef.current = { quote, stepsLeft: 1 };
+        progressive.expandToCount(orderedMessages.length);
+        return;
+      }
       if (hasMore && !loadingMore) {
         pendingJumpRef.current = { quote, stepsLeft: MAX_JUMP_LOAD_STEPS };
         onLoadOlder();
@@ -928,7 +1005,7 @@ export function SecretaryChatList({
       }
       onStatus("原消息已不在当前记录中。");
     },
-    [scrollRef, hasMore, loadingMore, onLoadOlder, onStatus],
+    [scrollRef, msgById, orderedMessages.length, progressive, hasMore, loadingMore, onLoadOlder, onStatus],
   );
 
   useEffect(() => {
@@ -940,6 +1017,10 @@ export function SecretaryChatList({
       highlightQuotedTarget(found, pending.quote, flashTimerRef, setQuoteFlashedId);
       return;
     }
+    if (msgById.has(pending.quote.messageId) && renderedMessages.length < orderedMessages.length) {
+      progressive.expandToCount(orderedMessages.length);
+      return;
+    }
     if (pending.stepsLeft > 1 && hasMore) {
       pendingJumpRef.current = { quote: pending.quote, stepsLeft: pending.stepsLeft - 1 };
       onLoadOlder();
@@ -947,19 +1028,17 @@ export function SecretaryChatList({
     }
     pendingJumpRef.current = null;
     onStatus("未找到对应原消息（可能超出历史加载范围）。");
-  }, [messages.length, loadingMore, hasMore, scrollRef, onLoadOlder, onStatus]);
-  const effectiveLiveTurn: SessionLiveTurn | null =
-    liveTurn ?? (activeRunning && !sending ? { messageId: "pending", role: "assistant", parts: [], status: "running" } : null);
+  }, [messages.length, renderedMessages.length, orderedMessages.length, msgById, progressive, loadingMore, hasMore, scrollRef, onLoadOlder, onStatus]);
 
   const causalGuardOptions = useMemo(() => {
     const source = allMessages ?? messages;
     return {
       allPersistedEntries: source.map((m) => ({ seq: m.seq, id: m.id })),
-      hasMore,
+      hasMore: hasMore || progressive.visibleCount < orderedMessages.length,
       submitting: sending,
       hasActiveRun: activeRunning,
     };
-  }, [allMessages, messages, hasMore, sending, activeRunning]);
+  }, [allMessages, messages, hasMore, progressive.visibleCount, orderedMessages.length, sending, activeRunning]);
 
   const liveInsertIndex = useMemo(
     () =>

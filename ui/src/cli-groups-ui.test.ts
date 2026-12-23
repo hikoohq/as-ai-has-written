@@ -8,6 +8,7 @@ import {
   MAX_CLI_GROUP_PANES,
   QUICK_CLI_GROUP_ID,
   appendPaneToGroup,
+  applyCliPaneConfigureEdit,
   applyCliPaneLaunchResult,
   buildPresetLayout,
   canLaunchCliPaneExternally,
@@ -17,10 +18,13 @@ import {
   createCliGroupOperationCoordinator,
   cycleLayoutPaneId,
   deriveCliPaneRuntime,
+  didCliPaneRuntimeConfigChange,
   launchCliPaneSession,
   layoutContainsPane,
   reconcileCliPaneEdit,
   removePaneFromGroup,
+  resolveCliFocusTransition,
+  resolveCliPaneHarnessSummary,
   resolveOnboardingCliLaunchRef,
   resolveTargetCliGroupForExternalLaunch,
   splitLayoutPane,
@@ -28,6 +32,7 @@ import {
   summarizeCliGroupRuntime,
   summarizeCliSectionRuntime,
   updateLayoutSplitRatio,
+  willCliPaneEditChangeRuntime,
 } from "./cli-group-layout.js";
 import {
   DEFAULT_SORTABLE_SIDEBAR_SECTIONS,
@@ -501,5 +506,272 @@ describe("v0.1.6 Wave 1 rework regressions (B04/B07/B08/B11/B12/B15)", () => {
       },
     ]);
     assert.deepEqual(resolved, { harness: "codex" });
+  });
+});
+
+describe("v0.1.6 CLI group Harness experience, running reconfig safety & Zoom focus transition", () => {
+  test("Counterexample 1: running pane title-only edit never kills; runtime change kills old terminal BEFORE commit/launch; kill failure aborts cleanly", async () => {
+    const existingShell = makePane("p1", {
+      kind: "shell",
+      title: "Build Shell",
+      cwd: "/repo/app",
+      workspaceIsolation: false,
+      lastTerminalId: "term-old-1",
+    });
+    const runningSession = makeSession("term-old-1", {
+      status: "running",
+      activity: "active",
+      meta: { workbench: true, cliGroupId: "g1", cliPaneId: "p1" },
+    });
+
+    // 1. Title-only edit: runtime config unchanged -> 0 kill calls, 0 launch calls, keeps lastTerminalId.
+    const titleOnlyNext = reconcileCliPaneEdit(existingShell, {
+      id: "p1",
+      kind: "shell",
+      title: "Renamed Shell",
+      cwd: "/repo/app/",
+      workspaceIsolation: false,
+    });
+    assert.equal(didCliPaneRuntimeConfigChange(existingShell, titleOnlyNext), false);
+    assert.equal(
+      willCliPaneEditChangeRuntime(existingShell, {
+        kind: "shell",
+        cwd: "/repo/app/",
+        workspaceIsolation: false,
+        willCreateNewWorktree: false,
+        willClearWorktree: false,
+      }),
+      false,
+    );
+
+    const titleEvents: string[] = [];
+    let savedPane: CliGroupPane | null = null;
+    const titleRes = await applyCliPaneConfigureEdit({
+      existing: existingShell,
+      liveSession: runningSession,
+      nextPane: titleOnlyNext,
+      launchNow: true,
+      killTerminal: async (tid) => { titleEvents.push(`kill:${tid}`); },
+      onSessionKilled: (tid) => { titleEvents.push(`killed:${tid}`); },
+      commitPane: async (pane) => {
+        titleEvents.push(`commit:${pane.title}`);
+        savedPane = pane;
+        return pane;
+      },
+      launchPane: async (pane) => { titleEvents.push(`launch:${pane.id}`); },
+    });
+    assert.equal(titleRes.committed, true);
+    assert.equal(titleRes.runtimeChanged, false);
+    assert.equal(titleRes.launched, false);
+    assert.deepEqual(titleEvents, ["commit:Renamed Shell"]);
+    assert.equal(savedPane!.lastTerminalId, "term-old-1");
+
+    // 2. Running Shell -> AI CLI ("Save & Restart"): strictly kills old terminalId BEFORE commit and sessions.openTui launch.
+    const toTuiNext = reconcileCliPaneEdit(existingShell, {
+      id: "p1",
+      kind: "tui",
+      title: "Codex Pane",
+      cwd: "/repo/app",
+      identityRef: { harness: "codex-cli" },
+      workspaceIsolation: false,
+    });
+    assert.equal(didCliPaneRuntimeConfigChange(existingShell, toTuiNext), true);
+
+    const restartOrder: string[] = [];
+    let committedRestartPane: CliGroupPane | null = null;
+    const restartRes = await applyCliPaneConfigureEdit({
+      existing: existingShell,
+      liveSession: runningSession,
+      nextPane: toTuiNext,
+      launchNow: true,
+      killTerminal: async (tid) => { restartOrder.push(`kill:${tid}`); },
+      onSessionKilled: (tid) => { restartOrder.push(`killed:${tid}`); },
+      commitPane: async (pane) => {
+        restartOrder.push(`commit:${pane.kind}:${pane.lastTerminalId ?? "none"}`);
+        committedRestartPane = pane;
+        return pane;
+      },
+      launchPane: async (pane) => { restartOrder.push(`launch:${pane.kind}:${pane.identityRef?.harness}`); },
+    });
+    assert.equal(restartRes.committed, true);
+    assert.equal(restartRes.runtimeChanged, true);
+    assert.equal(restartRes.killedTerminalId, "term-old-1");
+    assert.equal(restartRes.launched, true);
+    assert.deepEqual(restartOrder, [
+      "kill:term-old-1",
+      "killed:term-old-1",
+      "commit:tui:none",
+      "launch:tui:codex-cli",
+    ]);
+    assert.equal(committedRestartPane!.lastTerminalId, undefined);
+
+    // 3. Injected terminal.kill failure: aborts modification, does NOT commit or launch new session.
+    const failOrder: string[] = [];
+    await assert.rejects(
+      applyCliPaneConfigureEdit({
+        existing: existingShell,
+        liveSession: runningSession,
+        nextPane: toTuiNext,
+        launchNow: true,
+        killTerminal: async () => {
+          failOrder.push("kill-failed");
+          throw new Error("PTY kill permission denied");
+        },
+        onSessionKilled: () => { failOrder.push("killed"); },
+        commitPane: async (pane) => {
+          failOrder.push("commit");
+          return pane;
+        },
+        launchPane: async () => { failOrder.push("launch"); },
+      }),
+      /PTY kill permission denied/,
+    );
+    assert.deepEqual(failOrder, ["kill-failed"]);
+
+    // 4. NOT_FOUND terminal error (already exited concurrently): proceeds safely to commit & launch.
+    const notFoundOrder: string[] = [];
+    const notFoundRes = await applyCliPaneConfigureEdit({
+      existing: existingShell,
+      liveSession: runningSession,
+      nextPane: toTuiNext,
+      launchNow: false,
+      killTerminal: async () => {
+        notFoundOrder.push("kill-not-found");
+        throw { code: "NOT_FOUND", message: "Terminal not found" };
+      },
+      onSessionKilled: (tid) => { notFoundOrder.push(`killed:${tid}`); },
+      commitPane: async (pane) => {
+        notFoundOrder.push(`commit:${pane.kind}`);
+        return pane;
+      },
+      launchPane: async () => { notFoundOrder.push("launch"); },
+    });
+    assert.equal(notFoundRes.committed, true);
+    assert.equal(notFoundRes.launched, false);
+    assert.deepEqual(notFoundOrder, ["kill-not-found", "killed:term-old-1", "commit:tui"]);
+  });
+
+  test("Counterexample 2: unstarted 0-tool native Harness and live multi-tool Harness resolve clean quick-look summaries", () => {
+    const unstartedNativePane = makePane("p-native", {
+      kind: "tui",
+      cwd: "/repo/app",
+      identityRef: { harness: "codex-cli" },
+    });
+    const nativeSummary = resolveCliPaneHarnessSummary({
+      pane: unstartedNativePane,
+      identities: [
+        {
+          id: "harness:codex-cli",
+          ref: { harness: "codex-cli" },
+          name: "Codex",
+          default: true,
+          targetId: "codex-cli",
+          harnessId: "codex-cli",
+          resolvedTools: [],
+          issues: [],
+        },
+      ],
+      formatEngineLabel: (id) => (id === "codex-cli" ? "Codex" : id),
+    });
+    assert.equal(nativeSummary.engineLabel, "Codex");
+    assert.equal(nativeSummary.supplySummary, "本机原生");
+    assert.deepEqual(nativeSummary.tools, []);
+    assert.equal(nativeSummary.toolCount, 0);
+    assert.equal(nativeSummary.effectiveCwd, "/repo/app");
+    assert.equal(nativeSummary.needsIdentityDetails, false);
+
+    // Running pane with session supplySummary + mounted Skill & MCP tools + worktree branch
+    const livePane = makePane("p-live", {
+      kind: "tui",
+      cwd: "/repo/app",
+      worktreePath: "/repo/app/.hikoo/wt/p-live",
+      worktreeBranch: "feat/cli-ux",
+      identityRef: { identity: "coder-pro" },
+    });
+    const liveSession = makeSession("term-ai-1", {
+      kind: "tui",
+      meta: {
+        workbench: true,
+        targetId: "claude-code",
+        supplySummary: "Anthropic Gateway · Primary",
+        toolCount: 2,
+      },
+    });
+    const liveSummary = resolveCliPaneHarnessSummary({
+      pane: livePane,
+      session: liveSession,
+      identities: [
+        {
+          id: "identity:coder-pro",
+          ref: { identity: "coder-pro" },
+          name: "Coder Pro",
+          targetId: "claude-code",
+          harnessId: "claude-code",
+          model: "claude-opus-4-6",
+          resolvedTools: [
+            { kind: "skill", id: "sk-review", name: "Code Review", targetId: "sk-review", digest: "d1", sources: ["direct"] },
+            { kind: "mcp", id: "mcp-gh", name: "GitHub MCP", targetId: "mcp-gh", digest: "d2", sources: ["direct"] },
+          ],
+          issues: [],
+        },
+      ],
+      formatEngineLabel: (id) => (id === "claude-code" ? "Claude Code" : id),
+    });
+    assert.equal(liveSummary.engineLabel, "Claude Code");
+    assert.equal(liveSummary.model, "claude-opus-4-6");
+    assert.equal(liveSummary.supplySummary, "Anthropic Gateway · Primary");
+    assert.equal(liveSummary.toolCount, 2);
+    assert.equal(liveSummary.tools.length, 2);
+    assert.equal(liveSummary.effectiveCwd, "/repo/app/.hikoo/wt/p-live");
+    assert.equal(liveSummary.worktreeBranch, "feat/cli-ux");
+  });
+
+  test("Counterexample 3 (Zoom occlusion): focusing pane 2 from sidebar while pane 1 is zoomed switches Zoom focus to pane 2 and ignores foreign groupId", () => {
+    const paneIds = new Set(["p1", "p2", "p3"]);
+
+    // Foreign groupId is ignored cleanly.
+    const ignored = resolveCliFocusTransition({
+      groupId: "g1",
+      paneIds,
+      currentActivePaneId: "p1",
+      currentZoomedPaneId: "p1",
+      request: { groupId: "g-other", paneId: "p2", seq: 1 },
+      lastSeq: 0,
+    });
+    assert.equal(ignored.handled, false);
+    assert.equal(ignored.activePaneId, "p1");
+    assert.equal(ignored.zoomedPaneId, "p1");
+
+    // Matching groupId while p1 is zoomed: immediately moves BOTH activePaneId and zoomedPaneId to p2 (zero occlusion).
+    const switched = resolveCliFocusTransition({
+      groupId: "g1",
+      paneIds,
+      currentActivePaneId: "p1",
+      currentZoomedPaneId: "p1",
+      request: { groupId: "g1", paneId: "p2", seq: 2 },
+      lastSeq: 0,
+    });
+    assert.deepEqual(switched, {
+      handled: true,
+      nextSeq: 2,
+      activePaneId: "p2",
+      zoomedPaneId: "p2",
+    });
+
+    // When not zoomed, zoomedPaneId stays undefined while focusing p3.
+    const unzoomed = resolveCliFocusTransition({
+      groupId: "g1",
+      paneIds,
+      currentActivePaneId: "p2",
+      currentZoomedPaneId: undefined,
+      request: { groupId: "g1", paneId: "p3", seq: 3 },
+      lastSeq: 2,
+    });
+    assert.deepEqual(unzoomed, {
+      handled: true,
+      nextSeq: 3,
+      activePaneId: "p3",
+      zoomedPaneId: undefined,
+    });
   });
 });

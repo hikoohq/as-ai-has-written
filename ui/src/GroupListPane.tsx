@@ -1,13 +1,27 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type ReactNode } from "react";
 import type { TerminalSessionInfo } from "@hikoo-core/ai-law-contracts";
-import { Button, EmptyState, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, EmptyState, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
+  collectLayoutPaneIds,
+  deriveCliPaneRuntime,
+  matchSessionForPane,
   shortCwdLabel,
   summarizeCliGroupRuntime,
   summarizeCliSectionRuntime,
 } from "./cli-group-layout.js";
-import { buildArchiveCompletedPlan, deriveGroupRuntimeStatus, getGroupActivityTs } from "./group-runtime-status.js";
+import {
+  CLI_ROW_COLLAPSED_KEY,
+  GROUP_ROW_COLLAPSED_KEY,
+  buildArchiveCompletedPlan,
+  deriveGroupRuntimeStatus,
+  filterVisibleActiveMembers,
+  getGroupActivityTs,
+  isRowChildrenExpanded,
+  readCollapsedRowIds,
+  toggleCollapsedRowId,
+  writeCollapsedRowIds,
+} from "./group-runtime-status.js";
 import { MemberTelemetryChip } from "./MemberTelemetryChip.js";
 import {
   compareSidebarEntries,
@@ -54,8 +68,10 @@ import {
   isErrorSessionState,
   isGroupArchived,
   labelForSecretaryState,
+  memberDisplayName,
   relayListKey,
   relaySelection,
+  resolveMemberIdentity,
   resolveSecretaryAvatar,
   resolveSecretaryIdentity,
   secretaryDisplayName,
@@ -90,6 +106,16 @@ function visualStateLabel(state: SessionVisualState): string {
   }
 }
 
+interface SidebarSubItem {
+  id: string;
+  label: string;
+  tag?: string;
+  tone: "working" | "ok" | "warn" | "error" | "idle";
+  stateTitle: string;
+  subKind: "cli-pane" | "group-member";
+  onSelect: () => void;
+}
+
 interface SidebarEntry {
   key: string;
   kind: "group" | "secretary" | "relay" | "cli";
@@ -121,6 +147,10 @@ interface SidebarEntry {
   quickAction?: { icon: string; label: string; onClick: () => void };
   menuActions: SidebarMenuAction[];
   onSelect: () => void;
+  subItems?: SidebarSubItem[];
+  collapseRowId?: string;
+  toggleAriaLabel?: string;
+  subListAriaLabel?: string;
   dataWsId?: string;
   dataSecId?: string;
   dataRelayId?: string;
@@ -151,9 +181,11 @@ export interface SessionListPaneProps {
   busyKeys: ReadonlySet<string>;
   unreadKeys?: ReadonlySet<string>;
   onSelectGroup: (workspaceId: string) => void;
+  onSelectGroupMember?: (workspaceId: string, memberId: string) => void;
   onSelectSecretary: (secretaryId: string) => void;
   onSelectRelay: (workspaceId: string, threadId: string) => void;
   onSelectCliGroup?: (groupId: string) => void;
+  onSelectCliPane?: (groupId: string, paneId: string) => void;
   onManageSecretaries: () => void;
   onCreateSecretary: () => void;
   onCreateGroup: () => void;
@@ -344,6 +376,9 @@ const SessionRow = memo(function SessionRow({
   menuOpen,
   showKindGlyph,
   nested = false,
+  expanded = false,
+  panelId,
+  onToggleExpand,
   nowMs,
   onOpenMenu,
 }: {
@@ -355,6 +390,9 @@ const SessionRow = memo(function SessionRow({
   menuOpen: boolean;
   showKindGlyph: boolean;
   nested?: boolean;
+  expanded?: boolean;
+  panelId?: string;
+  onToggleExpand?: (rowId: string) => void;
   nowMs: number;
   onOpenMenu: (entry: SidebarEntry, anchor: HTMLElement) => void;
 }) {
@@ -378,11 +416,14 @@ const SessionRow = memo(function SessionRow({
       {entry.alertBadge}
     </span>
   );
+  const hasSubItems = Boolean(
+    entry.subItems && entry.subItems.length > 0 && entry.collapseRowId && onToggleExpand,
+  );
 
-  return (
+  const rowNode = (
     <div
-      className={nested ? "wsl-row wsl-row--nested" : "wsl-row"}
-      role="listitem"
+      className={`${nested ? "wsl-row wsl-row--nested" : "wsl-row"}${hasSubItems ? " wsl-row--expandable" : ""}`}
+      role={hasSubItems ? undefined : "listitem"}
       data-state={entry.state}
       data-alert-kind={entry.alertKind}
       data-selected={selected ? "true" : undefined}
@@ -395,6 +436,23 @@ const SessionRow = memo(function SessionRow({
       data-relay-id={entry.dataRelayId}
       data-cli-id={entry.dataCliId}
     >
+      {hasSubItems && (
+        <button
+          type="button"
+          className="wsl-row-chevron-btn"
+          data-open={expanded ? "true" : "false"}
+          aria-expanded={expanded}
+          aria-controls={panelId}
+          title={entry.toggleAriaLabel}
+          aria-label={entry.toggleAriaLabel}
+          onClick={(event) => {
+            event.stopPropagation();
+            onToggleExpand!(entry.collapseRowId!);
+          }}
+        >
+          <WorkspaceTreeChevron />
+        </button>
+      )}
       <button
         type="button"
         className="wsl-row-main"
@@ -583,6 +641,43 @@ const SessionRow = memo(function SessionRow({
       </div>
     </div>
   );
+
+  if (!hasSubItems) return rowNode;
+
+  return (
+    <div
+      className="wsl-expandable-item"
+      role="listitem"
+      data-open={expanded ? "true" : "false"}
+      data-kind={entry.kind}
+      data-has-selected={selected ? "true" : undefined}
+    >
+      {rowNode}
+      <div id={panelId} className="wsl-ws-body wsl-row-subbody" inert={!expanded}>
+        <div className="wsl-ws-inner">
+          <div className="wsl-ws-children wsl-sublist" role="list" aria-label={entry.subListAriaLabel}>
+            {entry.subItems!.map((sub) => (
+              <div key={sub.id} role="listitem" className="wsl-subrow-item">
+                <button
+                  type="button"
+                  className="wsl-subrow"
+                  data-subkind={sub.subKind}
+                  data-sub-id={sub.id}
+                  data-tone={sub.tone}
+                  title={[sub.label, sub.stateTitle, sub.tag].filter(Boolean).join(" · ")}
+                  onClick={sub.onSelect}
+                >
+                  <span className="wsl-subrow-dot" data-tone={sub.tone} aria-hidden="true" />
+                  <span className="wsl-subrow-name">{sub.label}</span>
+                  {sub.tag && <span className="wsl-subrow-tag">{sub.tag}</span>}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 });
 
 export function SessionListPane({
@@ -602,9 +697,11 @@ export function SessionListPane({
   busyKeys,
   unreadKeys,
   onSelectGroup,
+  onSelectGroupMember,
   onSelectSecretary,
   onSelectRelay,
   onSelectCliGroup,
+  onSelectCliPane,
   onManageSecretaries,
   onCreateSecretary,
   onCreateGroup,
@@ -639,6 +736,12 @@ export function SessionListPane({
   const [dropTargetSection, setDropTargetSection] = useState<SidebarSortableSectionId | null>(null);
   const [collapsedRelayWorkspaces, setCollapsedRelayWorkspaces] = useState<ReadonlySet<string>>(() =>
     readCollapsedRelayWorkspaces(),
+  );
+  const [collapsedCliRows, setCollapsedCliRows] = useState<ReadonlySet<string>>(() =>
+    readCollapsedRowIds(CLI_ROW_COLLAPSED_KEY),
+  );
+  const [collapsedGroupRows, setCollapsedGroupRows] = useState<ReadonlySet<string>>(() =>
+    readCollapsedRowIds(GROUP_ROW_COLLAPSED_KEY),
   );
   const [manualRelayCollapse, setManualRelayCollapse] =
     useState<RelayWorkspaceCollapseOverride | null>(null);
@@ -988,6 +1091,42 @@ export function SessionListPane({
       }
 
       const title = group.name?.trim() || "未命名项目组";
+      const visibleActiveMembers = filterVisibleActiveMembers(group.activeMembers);
+      const groupSubItems: SidebarSubItem[] | undefined =
+        visibleActiveMembers.length > 0
+          ? visibleActiveMembers.map((m) => {
+              const displayName = memberDisplayName(
+                { id: m.memberId, name: m.name, identity: m.identity, harness: m.harness },
+                identities,
+              );
+              const matched = resolveMemberIdentity(
+                { identity: m.identity, harness: m.harness },
+                identities,
+              );
+              const rawEngine = matched?.targetId || matched?.harnessId || m.harness;
+              const tag = rawEngine ? targetLabel(rawEngine) : undefined;
+              const tone: SidebarSubItem["tone"] =
+                m.state === "running" || m.state === "starting" ? "working" : "error";
+              const stateTitle =
+                m.state === "running"
+                  ? t("written.sidebar.memberStateRunning", "工作中")
+                  : m.state === "starting"
+                    ? t("written.sidebar.memberStateStarting", "启动中")
+                    : t("written.sidebar.memberStateError", "异常");
+              return {
+                id: m.memberId,
+                label: displayName,
+                tag,
+                tone,
+                stateTitle,
+                subKind: "group-member",
+                onSelect: () =>
+                  onSelectGroupMember
+                    ? onSelectGroupMember(group.workspaceId, m.memberId)
+                    : onSelectGroup(group.workspaceId),
+              };
+            })
+          : undefined;
 
       if (hasQuery) {
         const hay = [
@@ -999,6 +1138,7 @@ export function SessionListPane({
           summary,
           group.progress?.activeStepTitle ?? "",
           group.progress?.blockedTitle ?? "",
+          ...(groupSubItems ?? []).map((s) => `${s.label} ${s.tag ?? ""}`),
         ]
           .join(" ")
           .toLowerCase();
@@ -1114,6 +1254,16 @@ export function SessionListPane({
         quickAction,
         menuActions,
         onSelect: () => onSelectGroup(group.workspaceId),
+        ...(groupSubItems
+          ? {
+              subItems: groupSubItems,
+              collapseRowId: group.workspaceId,
+              toggleAriaLabel: t("written.sidebar.toggleGroupActiveMembers", "展开或收起运行中与异常席位"),
+              subListAriaLabel: t("written.sidebar.groupActiveMembersAria", "{name} 运行中与异常席位", {
+                name: title,
+              }),
+            }
+          : {}),
         dataWsId: group.workspaceId,
       });
     }
@@ -1125,6 +1275,67 @@ export function SessionListPane({
       const rt = summarizeCliGroupRuntime(cliGroup, cliSessions);
       const cwdShort = shortCwdLabel(cliGroup.defaultCwd || cliGroup.panes[0]?.cwd);
       const title = cliGroup.name?.trim() || t("written.cli.quickGroupName", "快速终端组");
+      const paneById = new Map(cliGroup.panes.map((p) => [p.id, p]));
+      const orderedIds = collectLayoutPaneIds(cliGroup.layout);
+      const orderedPanes = [
+        ...orderedIds.map((id) => paneById.get(id)).filter((p): p is NonNullable<typeof p> => Boolean(p)),
+        ...cliGroup.panes.filter((p) => !orderedIds.includes(p.id)),
+      ];
+      const cliSubItems: SidebarSubItem[] | undefined =
+        orderedPanes.length > 0
+          ? orderedPanes.map((pane) => {
+              const sess = matchSessionForPane(cliGroup.id, pane, cliSessions);
+              const badge = deriveCliPaneRuntime(sess);
+              const matched =
+                pane.kind === "tui" && pane.identityRef
+                  ? resolveMemberIdentity(pane.identityRef, identities)
+                  : undefined;
+              const paneLabel =
+                pane.title?.trim() ||
+                (pane.kind === "tui"
+                  ? matched?.name?.trim() ||
+                    pane.identityRef?.identity ||
+                    pane.identityRef?.harness ||
+                    t("written.cli.kindTuiShort", "AI CLI")
+                  : shortCwdLabel(pane.cwd || pane.worktreePath) || t("written.cli.kindShellShort", "终端"));
+              const rawEngine =
+                pane.kind === "tui"
+                  ? sess?.meta?.targetId ||
+                    sess?.meta?.harnessId ||
+                    matched?.targetId ||
+                    matched?.harnessId ||
+                    pane.identityRef?.harness
+                  : undefined;
+              const tag =
+                pane.kind === "tui"
+                  ? rawEngine
+                    ? targetLabel(rawEngine)
+                    : t("written.cli.kindTuiShort", "AI CLI")
+                  : t("written.cli.kindShellShort", "终端");
+              const stateTitle =
+                badge.activity === "starting"
+                  ? t("written.cli.stateStarting", "启动中")
+                  : badge.activity === "active"
+                    ? t("written.cli.stateActive", "活跃输出中")
+                    : badge.activity === "idle"
+                      ? t("written.cli.stateIdle", "静默待命")
+                      : badge.activity === "awaiting-input"
+                        ? t("written.cli.stateAwaiting", "疑似等待输入")
+                        : badge.activity === "exited"
+                          ? t("written.cli.stateExited", "已退出")
+                          : t("written.cli.stateStopped", "未启动");
+              return {
+                id: pane.id,
+                label: paneLabel,
+                tag,
+                tone: badge.tone,
+                stateTitle,
+                subKind: "cli-pane",
+                onSelect: () =>
+                  onSelectCliPane ? onSelectCliPane(cliGroup.id, pane.id) : onSelectCliGroup?.(cliGroup.id),
+              };
+            })
+          : undefined;
 
       let alertBadge: string | undefined;
       let summaryTone: "error" | "warn" | undefined;
@@ -1170,6 +1381,7 @@ export function SessionListPane({
           cliGroup.id,
           cliGroup.defaultCwd ?? "",
           ...cliGroup.panes.map((p) => `${p.title ?? ""} ${p.cwd} ${p.worktreeBranch ?? ""}`),
+          ...(cliSubItems ?? []).map((s) => `${s.label} ${s.tag ?? ""}`),
           summary,
         ]
           .join(" ")
@@ -1237,6 +1449,16 @@ export function SessionListPane({
           : undefined,
         menuActions,
         onSelect: () => onSelectCliGroup?.(cliGroup.id),
+        ...(cliSubItems
+          ? {
+              subItems: cliSubItems,
+              collapseRowId: cliGroup.id,
+              toggleAriaLabel: t("written.sidebar.toggleCliPanes", "展开或收起 CLI 组窗格"),
+              subListAriaLabel: t("written.sidebar.cliPanesListAria", "{name} 窗格列表", {
+                name: title,
+              }),
+            }
+          : {}),
         dataCliId: cliGroup.id,
       });
     }
@@ -1260,9 +1482,11 @@ export function SessionListPane({
     hasQuery,
     query,
     onSelectGroup,
+    onSelectGroupMember,
     onSelectSecretary,
     onSelectRelay,
     onSelectCliGroup,
+    onSelectCliPane,
     onOpenSecretaryConfig,
     onOpenGroupConfig,
     onTogglePin,
@@ -1628,27 +1852,63 @@ export function SessionListPane({
     [hasQuery, collapsedRelayWorkspaces, selectedId, revealSeq],
   );
 
+  const handleToggleCliRow = useCallback((cliGroupId: string) => {
+    setCollapsedCliRows((prev) => {
+      const next = toggleCollapsedRowId(cliGroupId, prev);
+      writeCollapsedRowIds(CLI_ROW_COLLAPSED_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleGroupRow = useCallback((workspaceId: string) => {
+    setCollapsedGroupRows((prev) => {
+      const next = toggleCollapsedRowId(workspaceId, prev);
+      writeCollapsedRowIds(GROUP_ROW_COLLAPSED_KEY, next);
+      return next;
+    });
+  }, []);
+
   const handleOpenMenu = useCallback((entry: SidebarEntry, anchorEl: HTMLElement) => {
     setMenuState((prev) => (prev?.key === entry.key ? null : { key: entry.key, anchorEl }));
   }, []);
 
   const activeMenuEntry = menuState ? (entryByKey.get(menuState.key) ?? null) : null;
 
-  const renderRow = (entry: SidebarEntry, showKindGlyph = false, nested = false) => (
-    <SessionRow
-      key={entry.key}
-      entry={entry}
-      identities={identities}
-      selected={selectedId === entry.selectionId}
-      busy={busyKeys.has(entry.key)}
-      unread={entry.kind !== "group" && Boolean(unreadKeys?.has(entry.key))}
-      menuOpen={menuState?.key === entry.key}
-      showKindGlyph={showKindGlyph}
-      nested={nested}
-      nowMs={nowMs}
-      onOpenMenu={handleOpenMenu}
-    />
-  );
+  const renderRow = (entry: SidebarEntry, showKindGlyph = false, nested = false) => {
+    const hasSubItems = Boolean(entry.subItems && entry.subItems.length > 0 && entry.collapseRowId);
+    const expanded = hasSubItems
+      ? isRowChildrenExpanded({
+          rowId: entry.collapseRowId!,
+          collapsedIds: entry.kind === "cli" ? collapsedCliRows : collapsedGroupRows,
+          hasQuery,
+          childCount: entry.subItems!.length,
+        })
+      : false;
+    const onToggleExpand = hasSubItems
+      ? entry.kind === "cli"
+        ? handleToggleCliRow
+        : handleToggleGroupRow
+      : undefined;
+    const panelId = hasSubItems ? `${wsPanelIdPrefix}-row-${entry.key}` : undefined;
+    return (
+      <SessionRow
+        key={entry.key}
+        entry={entry}
+        identities={identities}
+        selected={selectedId === entry.selectionId}
+        busy={busyKeys.has(entry.key)}
+        unread={entry.kind !== "group" && Boolean(unreadKeys?.has(entry.key))}
+        menuOpen={menuState?.key === entry.key}
+        showKindGlyph={showKindGlyph}
+        nested={nested}
+        expanded={expanded}
+        panelId={panelId}
+        onToggleExpand={onToggleExpand}
+        nowMs={nowMs}
+        onOpenMenu={handleOpenMenu}
+      />
+    );
+  };
 
   if (hasQuery && allEntries.length === 0) {
     return (

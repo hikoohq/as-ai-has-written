@@ -134,6 +134,7 @@ export interface GroupWorkspaceViewProps {
   statusSignal: number;
   seatResumeRequest?: SeatResumeRequest | null;
   onSeatResumeHandled?: (seq: number) => void;
+  focusMemberRequest?: { workspaceId: string; memberId: string; seq: number } | null;
   sectionEpoch: number;
   visible?: boolean;
   fileDirtyGuardRef?: MutableRefObject<WorkbenchFileDirtyGuard | null>;
@@ -167,6 +168,7 @@ export function GroupWorkspaceView({
   statusSignal,
   seatResumeRequest,
   onSeatResumeHandled,
+  focusMemberRequest,
   sectionEpoch,
   visible = true,
   fileDirtyGuardRef,
@@ -230,6 +232,7 @@ export function GroupWorkspaceView({
   const data = useWorkspaceData({
     summary,
     visible,
+    docsImmediate: activeTab === "docs",
     chatSignal,
     groupChangedSignal,
     docsSignal,
@@ -377,11 +380,31 @@ export function GroupWorkspaceView({
 
   useEffect(() => {
     if (!visible || !workspaceId) return;
-    void fetchServicesSummary(workspaceId);
+    if (servicesDrawerOpen) {
+      void fetchServicesSummary(workspaceId);
+      return () => {
+        servicesSummarySeqRef.current += 1;
+      };
+    }
+    if (!chatReady) return;
+    const seq = servicesSummarySeqRef.current;
+    const timer = window.setTimeout(() => {
+      if (seq === servicesSummarySeqRef.current) void fetchServicesSummary(workspaceId);
+    }, 200);
     return () => {
+      window.clearTimeout(timer);
       servicesSummarySeqRef.current += 1;
     };
-  }, [workspaceId, visible, fetchServicesSummary]);
+  }, [workspaceId, visible, chatReady, servicesDrawerOpen, fetchServicesSummary]);
+
+  const lastFocusMemberSeqRef = useRef(0);
+  useEffect(() => {
+    if (!focusMemberRequest || focusMemberRequest.workspaceId !== workspaceId) return;
+    if (focusMemberRequest.seq <= lastFocusMemberSeqRef.current) return;
+    lastFocusMemberSeqRef.current = focusMemberRequest.seq;
+    setActiveTab("members");
+    if (tierRef.current !== "desktop") setSidebarOverlayOpen(true);
+  }, [focusMemberRequest, workspaceId]);
 
   useUiEvent<WorkspaceServicesChangedEvent>(WORKSPACE_SERVICES_CHANGED_EVENT, (ev) => {
     if (!visible || !workspaceId || servicesDrawerOpen) return;
@@ -1685,6 +1708,7 @@ export function GroupWorkspaceView({
                 statuses={data.statuses}
                 statusesLoaded={data.statusesLoaded}
                 memberAvatars={memberAvatars}
+                focusMemberRequest={focusMemberRequest}
                 onStartMember={async (id) => { await data.startMember(id); }}
                 onStopMember={stopMember}
                 onRefreshQuota={data.refreshQuota}

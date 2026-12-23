@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile, stat, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { ChannelAttachment } from '@hikoo-core/ai-law-contracts';
 import type { Document } from '@hikoo-core/ai-scroll-spec';
@@ -73,6 +73,7 @@ test('send_attachment releases the store queue, shares turn deduplication, and r
       return { delivered: true, externalMessageIds: ['confirmed'] };
     },
   });
+  await f.bind('writer', 'main');
   const call = Members.prototype.call;
   let reply = harness.promise;
   t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
@@ -114,6 +115,54 @@ test('send_attachment releases the store queue, shares turn deduplication, and r
   await f.secretary('writer', 'chat.send', { text: 'Please send it again' });
   await until(() => outbound.length === 3);
   assert.equal((outbound[2].attachments as ChannelAttachment[])[0].filename, 'first.png');
+});
+
+test('a chief cannot send unbound project files via the tool or a Markdown reply', async t => {
+  const outbound: Document[] = [];
+  const f = await secretaryFixture(t, { writer: {}, owner: {} }, {
+    id: pluginId, call(method, params) {
+      if (method !== 'channel.deliver') return status;
+      outbound.push(params);
+      return { delivered: true, externalMessageIds: ['reply'] };
+    },
+  });
+  await f.secretary('writer', 'setChief');
+  const co = await f.workspace('co', { secretaryId: 'owner' }), other = await f.workspace('other', { secretaryId: 'owner' });
+  const primaryImage = join(f.root, 'primary.png'), coImage = join(co, 'co.png'), otherImage = join(other, 'other.png');
+  for (const file of [primaryImage, coImage, otherImage]) await writeFile(file, png);
+  const { session } = await f.secretary('writer', 'session.attach', { nativeSessionId: 'attached', cwd: dirname(f.root) });
+  const send = (path: string) => f.tool<{ sent: boolean }>(session.recordId!, 'send_attachment', { path });
+  await assert.rejects(send(primaryImage), { code: 'FORBIDDEN' });
+  await assert.rejects(send(otherImage), { code: 'FORBIDDEN' });
+  assert.equal(outbound.length, 0);
+
+  await f.secretary('writer', 'setGroups', { workspaceIds: ['main'], coWorkspaceIds: ['co'] });
+  const ownTmp = join(f.dir, 'items', 'writer', 'tmp'), ownImage = join(ownTmp, 'own.png');
+  const info = await stat(ownTmp);
+  assert.ok(info.isDirectory());
+  if (process.platform !== 'win32') assert.equal(info.mode & 0o777, 0o700);
+  await writeFile(ownImage, png);
+  for (const file of [primaryImage, coImage, ownImage]) assert.equal((await send(file)).sent, true);
+  assert.equal(outbound.length, 3);
+
+  const entered = deferred(), response = deferred<Document>(), call = Members.prototype.call;
+  const text = '![primary](' + primaryImage + ') ![co](' + coImage + ') ![other](' + otherImage + ')';
+  t.after(() => response.resolve({ accepted: true, complete: true }));
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method !== 'harness.send') return call.call(this, method, params);
+    entered.resolve();
+    return response.promise;
+  });
+  await f.secretary('writer', 'chat.send', { text: 'Show the previews' });
+  await entered.promise;
+  await f.secretary('writer', 'setGroups', { workspaceIds: [], coWorkspaceIds: ['co'] });
+  response.resolve({ accepted: true, complete: true, text });
+  await until(() => outbound.length === 4);
+  const reply = (await f.state('writer')).chat.at(-1);
+  assert.equal(reply?.text, text);
+  assert.equal(reply?.attachments?.length, 1);
+  assert.deepEqual((outbound[3].attachments as ChannelAttachment[]).map(item => item.filename), ['co.png']);
+  await assert.rejects(send(primaryImage), { code: 'FORBIDDEN' });
 });
 
 test('Markdown reply images stay text when the secretary cannot send local attachments', async t => {

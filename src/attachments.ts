@@ -302,12 +302,27 @@ export async function resolveSecretaryMediaForPrompt(scope: AttachmentScope, med
   return { images, prompt: notes.length ? '\n\n[随附本地媒体]\n' + notes.join('\n') : '' };
 }
 
-type OutboundScope = AttachmentScope & { cwd?: string; projects: readonly string[] };
+type OutboundScope = AttachmentScope & {
+  cwd?: string;
+  projects: readonly string[];
+  excludedProjects?: readonly string[];
+  tempDirs?: readonly string[];
+};
 type OutboundOptions = { kind?: ChannelAttachmentKind; filename?: string };
 const unsafePath = /[\p{Cc}\u2028\u2029]/u;
 const forbiddenPath = () => forbidden('文件不在可发送的工作区内，或属于敏感路径。');
 const blockedHome = ['.ssh', '.aws', '.gnupg', '.kube', '.docker', '.config/gcloud', '.npmrc', '.netrc', '.git-credentials', 'Library/Keychains'];
 const blockedHikoo = ['vault', 'secrets', 'channels', 'gateways', 'identities', 'runtime', 'secretary/secretaries.json'];
+const sensitiveOutboundNames = new Set([
+  'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'id_ecdsa_sk', 'id_ed25519_sk',
+  '.npmrc', '.pypirc', '.netrc', '.git-credentials',
+]);
+
+function isSensitiveOutboundFilename(name: string) {
+  const lower = name.trim().toLowerCase();
+  if (/^\.env(?:\..+)?$/.test(lower)) return !/^\.env\.(?:example|sample|template|defaults|dist)$/.test(lower);
+  return sensitiveOutboundNames.has(lower) || /\.(?:pem|key|p12|pfx|p8|ppk|jks|keystore)$/.test(lower);
+}
 
 function platformPrivateRoot(home: string) {
   if (process.platform === 'darwin') return join(home, 'Library', 'Application Support', 'Hikoo', 'private');
@@ -323,31 +338,45 @@ const mediaMimeByExtension: Record<string, string> = {
 
 export async function validateOutboundLocalFile(scope: OutboundScope, input: string, options: OutboundOptions = {}) {
   if (!isAbsolute(input) || unsafePath.test(input)) throw invalidArgument('仅支持有效的本机绝对文件路径。');
+  if (isSensitiveOutboundFilename(basename(input)) ||
+      (options.filename !== undefined && isSensitiveOutboundFilename(options.filename))) throw forbiddenPath();
   const path = await realpath(input).catch(error => {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw notFound('文件不存在或已被移动。');
     throw error;
   });
+  // Project bindings take precedence over the working directory of an attached session.
+  if (isSensitiveOutboundFilename(basename(path)) || scope.excludedProjects?.some(root => isPathWithin(root, path)))
+    throw forbiddenPath();
+  const home = homedir();
+  const privateHome = hikooEnv.privateHome;
+  const blocked = [...blockedHome.map(root => join(home, root)), ...blockedHikoo.map(root => join(scope.root, root)),
+    ...blockedSystem, platformPrivateRoot(home), ...(privateHome ? [privateHome] : [])];
+  for (const root of blocked) {
+    if (isPathWithin(root, input) || isPathWithin(root, path) || isPathWithin(await realpath(root).catch(() => root), path)) throw forbiddenPath();
+  }
+  const root = await realpath(scope.root), parent = resolve(root, relative(scope.root, scope.parent));
+  const defaultRoots = isPathWithin(root, parent) && await realpath(scope.parent).catch(() => undefined) === parent
+    ? ['workspace', 'attachments', 'tmp'].map(dir => join(parent, dir)) : [];
+  const [publicTmp, cwd, ...allowed] = await Promise.all([tmpdir(), scope.cwd, ...scope.projects]
+    .map(dir => dir === undefined ? undefined : realpath(dir).catch(() => undefined)));
+  if (cwd && !(publicTmp && isPathWithin(cwd, publicTmp) && isPathWithin(publicTmp, path))) allowed.push(cwd);
+  for (const dir of defaultRoots) {
+    if (await realpath(dir).catch(() => undefined) === dir) allowed.push(dir);
+  }
+  for (const dir of scope.tempDirs ?? []) {
+    const candidate = resolve(dir);
+    const entry = await lstat(candidate).catch(() => undefined);
+    if (!entry?.isDirectory()) continue;
+    const actual = await realpath(candidate).catch(() => undefined);
+    if (actual && publicTmp && !isPathWithin(actual, publicTmp)) allowed.push(actual);
+  }
+  if (!allowed.some(dir => dir && isPathWithin(dir, path))) throw forbiddenPath();
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await file.stat();
     if (!info.isFile()) throw invalidArgument('仅支持发送常规文件。');
     if (!info.size || info.size > maxMediaBytes) throw invalidArgument('文件大小须在 1 字节至 10 MiB 之间。');
-    const home = homedir();
-    const privateHome = hikooEnv.privateHome;
-    const blocked = [...blockedHome.map(root => join(home, root)), ...blockedHikoo.map(root => join(scope.root, root)),
-      ...blockedSystem, platformPrivateRoot(home), ...(privateHome ? [privateHome] : [])];
-    for (const root of blocked) {
-      if (isPathWithin(root, input) || isPathWithin(root, path) || isPathWithin(await realpath(root).catch(() => root), path)) throw forbiddenPath();
-    }
-    const root = await realpath(scope.root), parent = resolve(root, relative(scope.root, scope.parent));
-    const defaultRoots = isPathWithin(root, parent) && await realpath(scope.parent).catch(() => undefined) === parent
-      ? ['workspace', 'attachments'].map(dir => join(parent, dir)) : [];
-    const allowed = await Promise.all([scope.cwd, ...scope.projects, tmpdir()].filter(root => root !== undefined)
-      .map(root => realpath(root).catch(() => undefined)));
-    for (const root of defaultRoots) {
-      if (await realpath(root).catch(() => undefined) === root) allowed.push(root);
-    }
-    if (!allowed.some(root => root && isPathWithin(root, path)) || await realpath(path) !== path) throw forbiddenPath();
+    if (await realpath(path) !== path) throw forbiddenPath();
     const data = Buffer.allocUnsafe(info.size + 1);
     let length = 0;
     while (length < data.length) {

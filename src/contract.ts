@@ -20,6 +20,16 @@ export const PLUGIN_ID = 'hikoo.as-ai-has-written';
 export const LIST_PREFS_SECTION_IDS = ['secretary', 'group', 'relay', 'cli'] as const;
 export type SidebarSortableSectionId = (typeof LIST_PREFS_SECTION_IDS)[number];
 export type ListPrefs = { pinned: string[]; archived: string[]; sectionOrder: SidebarSortableSectionId[] };
+export type GroupActiveMemberState = 'running' | 'starting' | 'error' | 'exited' | 'unknown';
+export interface GroupActiveMemberSummary {
+  memberId: string;
+  name: string;
+  role?: string;
+  state: GroupActiveMemberState;
+  identity?: string;
+  harness?: string;
+}
+
 export const ECHOES_PLUGIN_ID = 'hikoo.echoes-of-ai';
 export const PLUGIN_NAME = '如AI所书 · As AI Has Written';
 export const PLUGIN_MANIFEST: PluginManifest = {

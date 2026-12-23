@@ -1,6 +1,7 @@
 import {
   supportsTuiLaunch,
   type CoreIdentityRef,
+  type CoreIdentityResolvedTool,
   type OpenTuiResult,
   type TerminalActivityState,
   type TerminalSessionInfo,
@@ -8,6 +9,7 @@ import {
 import type { SessionVisualState } from "./relay-workspace-tree.js";
 import {
   encodeSecretaryIdentityKey,
+  resolveMemberIdentity,
   type AdapterCapabilitiesMap,
   type CliGroup,
   type CliGroupLayoutNode,
@@ -15,6 +17,7 @@ import {
   type CliGroupPaneKind,
   type MainSectionNavPayload,
   type StandardIdentityItem,
+  type ToolCatalog,
 } from "./types.js";
 
 export const MAX_CLI_GROUP_PANES = 8;
@@ -843,5 +846,275 @@ export function createCliGroupOperationCoordinator(): CliGroupOperationCoordinat
     isPaneLaunching(groupId: string, paneId: string): boolean {
       return activeLaunches.has(paneKey(groupId, paneId));
     },
+  };
+}
+
+/**
+ * Pure check for whether a CLI pane configuration edit changes substantive runtime parameters
+ * (kind, AI identity, effective cwd/worktree, or workspaceIsolation).
+ * Title-only edits return `false` so running processes are never killed or restarted.
+ */
+export function didCliPaneRuntimeConfigChange(
+  existing: Pick<CliGroupPane, "kind" | "identityRef" | "cwd" | "worktreePath" | "workspaceIsolation"> | undefined,
+  next: Pick<CliGroupPane, "kind" | "identityRef" | "cwd" | "worktreePath" | "workspaceIsolation">,
+): boolean {
+  if (!existing) return false;
+  if (existing.kind !== next.kind) return true;
+  const prevIdentity = existing.kind === "tui" ? encodeSecretaryIdentityKey(existing.identityRef) : "";
+  const nextIdentity = next.kind === "tui" ? encodeSecretaryIdentityKey(next.identityRef) : "";
+  if (prevIdentity !== nextIdentity) return true;
+  const prevEffectiveCwd = normalizeCwdKey(existing.worktreePath || existing.cwd);
+  const nextEffectiveCwd = normalizeCwdKey(next.worktreePath || next.cwd);
+  if (prevEffectiveCwd !== nextEffectiveCwd) return true;
+  return Boolean(existing.workspaceIsolation) !== Boolean(next.workspaceIsolation);
+}
+
+/**
+ * Predicts inside `CliPaneConfigDialog` whether confirming the current draft will require
+ * terminating a running pane process before applying changes.
+ */
+export function willCliPaneEditChangeRuntime(
+  existing: Pick<CliGroupPane, "kind" | "identityRef" | "cwd" | "worktreePath" | "workspaceIsolation"> | undefined,
+  draft: {
+    kind: CliGroupPaneKind;
+    identityRef?: CoreIdentityRef;
+    cwd: string;
+    workspaceIsolation: boolean;
+    willCreateNewWorktree: boolean;
+    willClearWorktree: boolean;
+  },
+): boolean {
+  if (!existing) return false;
+  if (draft.willCreateNewWorktree) return true;
+  const cwdChanged = normalizeCwdKey(draft.cwd) !== normalizeCwdKey(existing.cwd);
+  const nextWorktreePath =
+    !cwdChanged && !draft.willClearWorktree ? existing.worktreePath?.trim() || undefined : undefined;
+  return didCliPaneRuntimeConfigChange(existing, {
+    kind: draft.kind,
+    identityRef: draft.kind === "tui" ? draft.identityRef : undefined,
+    cwd: draft.cwd,
+    worktreePath: nextWorktreePath,
+    workspaceIsolation: draft.workspaceIsolation,
+  });
+}
+
+export function isCliTerminalMissingError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; details?: { code?: unknown }; message?: unknown };
+  if (rec.code === "NOT_FOUND" || rec.details?.code === "TERMINAL_NOT_FOUND") return true;
+  return typeof rec.message === "string" && /not found/i.test(rec.message);
+}
+
+/**
+ * Safely applies a `configure` edit to a CLI pane, enforcing running process lifecycle consistency:
+ * - If runtime config is unchanged (e.g. title-only edit), NEVER kills or restarts the live session.
+ * - If a running session exists and runtime config changed, kills the old terminal first; if kill fails
+ *   with a non-NOT_FOUND error, aborts without mutating the pane or launching a new session.
+ * - On success, clears stale `lastTerminalId`, commits the new pane config, and launches if `launchNow`.
+ */
+export async function applyCliPaneConfigureEdit(options: {
+  existing: CliGroupPane;
+  liveSession?: TerminalSessionInfo;
+  nextPane: CliGroupPane;
+  launchNow: boolean;
+  killTerminal: (terminalId: string) => Promise<void>;
+  onSessionKilled: (terminalId: string) => void;
+  commitPane: (pane: CliGroupPane) => Promise<CliGroupPane | null>;
+  launchPane: (pane: CliGroupPane) => Promise<void>;
+}): Promise<{
+  committed: boolean;
+  runtimeChanged: boolean;
+  killedTerminalId?: string;
+  launched: boolean;
+  pane?: CliGroupPane;
+}> {
+  const { existing, liveSession, nextPane, launchNow, killTerminal, onSessionKilled, commitPane, launchPane } = options;
+  const runtimeChanged = didCliPaneRuntimeConfigChange(existing, nextPane);
+  const isRunning = liveSession?.status === "running";
+
+  let killedTerminalId: string | undefined;
+  let paneToSave: CliGroupPane = nextPane;
+
+  if (isRunning && runtimeChanged && liveSession) {
+    try {
+      await killTerminal(liveSession.terminalId);
+    } catch (err) {
+      if (!isCliTerminalMissingError(err)) {
+        throw err;
+      }
+    }
+    killedTerminalId = liveSession.terminalId;
+    onSessionKilled(liveSession.terminalId);
+    paneToSave = { ...nextPane };
+    delete paneToSave.lastTerminalId;
+  } else if (isRunning && !runtimeChanged && existing.lastTerminalId) {
+    paneToSave = { ...nextPane, lastTerminalId: existing.lastTerminalId };
+  }
+
+  const saved = await commitPane(paneToSave);
+  if (!saved) {
+    return { committed: false, runtimeChanged, killedTerminalId, launched: false };
+  }
+
+  const shouldLaunch = launchNow && (!isRunning || runtimeChanged);
+  if (shouldLaunch) {
+    await launchPane(saved);
+  }
+  return {
+    committed: true,
+    runtimeChanged,
+    killedTerminalId,
+    launched: shouldLaunch,
+    pane: saved,
+  };
+}
+
+export interface CliPaneHarnessSummary {
+  engineId?: string;
+  engineLabel: string;
+  identityName?: string;
+  model?: string;
+  supplySummary: string;
+  effectiveCwd: string;
+  worktreeBranch?: string;
+  tools: ReadonlyArray<{ kind: "skill" | "mcp"; id: string; name: string }>;
+  toolCount: number | null;
+  needsIdentityDetails: boolean;
+}
+
+function resolveFallbackToolsFromCatalog(
+  identity: StandardIdentityItem | undefined,
+  toolsCatalog?: ToolCatalog,
+): Array<{ kind: "skill" | "mcp"; id: string; name: string }> {
+  if (!identity?.tools?.length) return [];
+  const skillMap = new Map((toolsCatalog?.skills ?? []).map((s) => [s.id, s.name]));
+  const mcpMap = new Map((toolsCatalog?.mcps ?? []).map((m) => [m.id, m.name]));
+  const comboMap = new Map((toolsCatalog?.combinations ?? []).map((c) => [c.id, c]));
+  const seen = new Set<string>();
+  const out: Array<{ kind: "skill" | "mcp"; id: string; name: string }> = [];
+  const push = (kind: "skill" | "mcp", id: string) => {
+    const key = `${kind}:${id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const name = kind === "mcp" ? (mcpMap.get(id) ?? id) : (skillMap.get(id) ?? id);
+    out.push({ kind, id, name });
+  };
+  for (const sel of identity.tools) {
+    if (sel.kind === "combination") {
+      const combo = comboMap.get(sel.id);
+      if (combo) {
+        for (const item of combo.items) push(item.kind, item.id);
+      }
+    } else if (sel.kind === "skill" || sel.kind === "mcp") {
+      push(sel.kind, sel.id);
+    }
+  }
+  return out;
+}
+
+export function resolveCliPaneHarnessSummary(options: {
+  pane: CliGroupPane;
+  session?: TerminalSessionInfo;
+  identities: readonly StandardIdentityItem[];
+  toolsCatalog?: ToolCatalog;
+  formatEngineLabel?: (engineId: string) => string;
+  nativeSupplyLabel?: string;
+  accountPoolSupplyLabel?: string;
+  fallbackEngineLabel?: string;
+}): CliPaneHarnessSummary {
+  const {
+    pane,
+    session,
+    identities,
+    toolsCatalog,
+    formatEngineLabel = (id) => id,
+    nativeSupplyLabel = "本机原生",
+    accountPoolSupplyLabel = "账号池",
+    fallbackEngineLabel = "AI CLI",
+  } = options;
+  const matched = pane.identityRef ? resolveMemberIdentity(pane.identityRef, identities) : undefined;
+  const engineId =
+    session?.meta?.targetId?.trim() ||
+    session?.meta?.harnessId?.trim() ||
+    matched?.targetId?.trim() ||
+    matched?.harnessId?.trim() ||
+    pane.identityRef?.harness?.trim() ||
+    undefined;
+  const engineLabel = engineId ? formatEngineLabel(engineId) : fallbackEngineLabel;
+  const identityName = matched?.name?.trim() || session?.meta?.identityName?.trim() || pane.identityRef?.identity?.trim() || undefined;
+  const model = matched?.model?.trim()
+    ? matched.reasoningEffort?.trim()
+      ? `${matched.model.trim()} (${matched.reasoningEffort.trim()})`
+      : matched.model.trim()
+    : undefined;
+  const supplySummary =
+    session?.meta?.supplySummary?.trim() ||
+    matched?.gatewayName?.trim() ||
+    matched?.gateway?.trim() ||
+    (matched?.accountPool ? accountPoolSupplyLabel : nativeSupplyLabel);
+  const effectiveCwd = pane.worktreePath?.trim() || session?.cwd?.trim() || pane.cwd?.trim() || "";
+  const resolvedTools: readonly CoreIdentityResolvedTool[] | undefined = matched?.resolvedTools;
+  const tools =
+    resolvedTools !== undefined
+      ? resolvedTools.map((tool) => ({ kind: tool.kind, id: tool.id, name: tool.name }))
+      : resolveFallbackToolsFromCatalog(matched, toolsCatalog);
+  const needsIdentityDetails = Boolean(matched && resolvedTools === undefined);
+  const toolCount =
+    typeof session?.meta?.toolCount === "number"
+      ? session.meta.toolCount
+      : resolvedTools !== undefined
+        ? resolvedTools.length
+        : tools.length > 0
+          ? tools.length
+          : matched && Array.isArray(matched.tools) && matched.tools.length === 0
+            ? 0
+            : null;
+  return {
+    engineId,
+    engineLabel,
+    identityName,
+    model,
+    supplySummary,
+    effectiveCwd,
+    worktreeBranch: pane.worktreeBranch?.trim() || undefined,
+    tools,
+    toolCount,
+    needsIdentityDetails,
+  };
+}
+
+/**
+ * Resolves activePaneId + zoomedPaneId transitions when an external focus request arrives
+ * (e.g. clicking a pane sub-item in the left sidebar).
+ * Guarantees that if another pane is currently zoomed, zoom focus switches immediately to the
+ * requested pane so the previously zoomed pane never occludes it.
+ */
+export function resolveCliFocusTransition(options: {
+  groupId: string;
+  paneIds: ReadonlySet<string>;
+  currentActivePaneId: string;
+  currentZoomedPaneId?: string;
+  request: { groupId: string; paneId: string; seq: number } | null | undefined;
+  lastSeq: number;
+}): {
+  handled: boolean;
+  nextSeq: number;
+  activePaneId: string;
+  zoomedPaneId?: string;
+} {
+  const { groupId, paneIds, currentActivePaneId, currentZoomedPaneId, request, lastSeq } = options;
+  if (!request || request.seq <= lastSeq || request.groupId !== groupId || !paneIds.has(request.paneId)) {
+    return {
+      handled: false,
+      nextSeq: lastSeq,
+      activePaneId: currentActivePaneId,
+      zoomedPaneId: currentZoomedPaneId,
+    };
+  }
+  return {
+    handled: true,
+    nextSeq: request.seq,
+    activePaneId: request.paneId,
+    zoomedPaneId: currentZoomedPaneId ? request.paneId : undefined,
   };
 }

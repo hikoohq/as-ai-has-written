@@ -2,6 +2,12 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { ChatPreviews } from "./chat-previews.js";
 import { createChatRefreshRunner } from "./chat-refresh.js";
+import {
+  DEFAULT_CHAT_EXPAND_STEP,
+  DEFAULT_CHAT_FIRST_PAINT_COUNT,
+  computeInitialProgressiveCount,
+  computeNextProgressiveStep,
+} from "./useProgressiveChatWindow.js";
 import type { CatalogResponse, ChatListResponse, RelayThreadDetailResponse } from "./types.js";
 
 test("changes during the first read do not starve it or downgrade a pending full refresh", async () => {
@@ -98,4 +104,26 @@ test("relay previews are scoped to workspace, thread and creation, and never res
   cache.clear();
   assert.equal(cache.relay("r", "shared"), null);
   assert.equal(cache.group(group), null);
+});
+
+test("progressive chat window defaults to 18 items on frame 1 (within [15, 20]) and steps cleanly to steady target", () => {
+  assert.equal(DEFAULT_CHAT_FIRST_PAINT_COUNT, 18);
+  assert.ok(DEFAULT_CHAT_FIRST_PAINT_COUNT >= 15 && DEFAULT_CHAT_FIRST_PAINT_COUNT <= 20);
+  assert.equal(DEFAULT_CHAT_EXPAND_STEP, 45);
+
+  // 80 loaded messages -> frame 1 renders strictly 18.
+  assert.equal(computeInitialProgressiveCount({ totalCount: 80 }), 18);
+  // Small conversation (10 messages) -> renders all 10 on frame 1.
+  assert.equal(computeInitialProgressiveCount({ totalCount: 10 }), 10);
+  // Empty conversation -> 0.
+  assert.equal(computeInitialProgressiveCount({ totalCount: 0 }), 0);
+  // Non-bottom saved anchor requiring 34 tail items -> frame 1 honors minRequiredCount = 34.
+  assert.equal(computeInitialProgressiveCount({ totalCount: 80, minRequiredCount: 34 }), 34);
+
+  // Group chat steady target = 60: 18 -> 60 in 1 rAF step.
+  assert.equal(computeNextProgressiveStep(18, 60), 60);
+  // Secretary/Relay steady target = 80: 18 -> 63 -> 80 in 2 rAF steps.
+  const step1 = computeNextProgressiveStep(18, 80);
+  assert.equal(step1, 63);
+  assert.equal(computeNextProgressiveStep(step1, 80), 80);
 });

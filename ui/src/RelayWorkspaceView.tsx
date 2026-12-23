@@ -120,7 +120,11 @@ import {
   useRegisterWorkbenchFileGuard,
   type WorkbenchFileDirtyGuard,
 } from "./useWorkbenchUnsavedFileGuard.js";
-import { useChatScrollAnchor } from "./useChatScrollAnchor.js";
+import { readChatScrollAnchor, useChatScrollAnchor } from "./useChatScrollAnchor.js";
+import {
+  DEFAULT_CHAT_FIRST_PAINT_COUNT,
+  useProgressiveChatWindow,
+} from "./useProgressiveChatWindow.js";
 import {
   AvatarBadge,
   IdentitySelect,
@@ -317,6 +321,48 @@ export function RelayWorkspaceView({
     [detail?.events, cancelledUserSeqs],
   );
 
+  const orderedEvents = useMemo(
+    () =>
+      sortSequencedChatByAnchor(visibleEvents, (ev) =>
+        ev.type === "assistant" ? 2 : ev.type === "handoff" ? 1 : 0,
+      ),
+    [visibleEvents],
+  );
+
+  const scrollSessionKey = `relay:${workspaceId}:${threadId}`;
+  const minRequiredEventCount = useMemo(() => {
+    if (orderedEvents.length === 0) return 0;
+    let needed = 0;
+    const saved = readChatScrollAnchor(scrollSessionKey);
+    if (saved && !saved.atBottom && saved.anchorId) {
+      const idx = orderedEvents.findIndex((ev) => `seq:${ev.seq}` === saved.anchorId);
+      if (idx >= 0) needed = Math.max(needed, orderedEvents.length - idx + 6);
+    }
+    if (typeof liveTurn?.anchorSeq === "number" && Number.isFinite(liveTurn.anchorSeq)) {
+      const idx = orderedEvents.findIndex((ev) => ev.seq >= liveTurn.anchorSeq!);
+      if (idx >= 0) needed = Math.max(needed, orderedEvents.length - idx + 2);
+    }
+    return needed;
+  }, [orderedEvents, scrollSessionKey, liveTurn?.anchorSeq]);
+
+  const progressive = useProgressiveChatWindow({
+    sessionKey: scrollSessionKey,
+    totalCount: orderedEvents.length,
+    firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
+    steadyCount: Infinity,
+    minRequiredCount: minRequiredEventCount,
+    onBeforeExpand: () => {
+      if (!scrollAnchorRef.current.atBottomRef.current) {
+        scrollAnchorRef.current.beforePrepend();
+      }
+    },
+  });
+
+  const renderedEvents = useMemo(() => {
+    const start = Math.max(0, orderedEvents.length - progressive.visibleCount);
+    return start === 0 ? orderedEvents : orderedEvents.slice(start);
+  }, [orderedEvents, progressive.visibleCount]);
+
   const itemKeys = useMemo(() => {
     const keys: string[] = [];
     for (const ev of visibleEvents) {
@@ -333,10 +379,9 @@ export function RelayWorkspaceView({
     const liveLen = liveTurn
       ? liveTurn.parts.reduce((sum, p) => sum + ("text" in p && typeof p.text === "string" ? p.text.length : 1), 0)
       : 0;
-    return `${lastEv?.seq ?? 0}:${lastLen}:${liveTurn?.status ?? ""}:${liveLen}:${detail?.summarizingFrom ?? ""}:${runningCommand ?? ""}:${detail?.meta.status === "active" || Boolean(detail?.meta.activeTurnId)}`;
-  }, [detail?.events, liveTurn, detail?.summarizingFrom, runningCommand, detail?.meta.status, detail?.meta.activeTurnId]);
+    return `${renderedEvents.length}:${lastEv?.seq ?? 0}:${lastLen}:${liveTurn?.status ?? ""}:${liveLen}:${detail?.summarizingFrom ?? ""}:${runningCommand ?? ""}:${detail?.meta.status === "active" || Boolean(detail?.meta.activeTurnId)}`;
+  }, [renderedEvents.length, detail?.events, liveTurn, detail?.summarizingFrom, runningCommand, detail?.meta.status, detail?.meta.activeTurnId]);
 
-  const scrollSessionKey = `relay:${workspaceId}:${threadId}`;
   const handleAtBottomChange = useCallback(
     (atBottom: boolean) => onAtBottomChange?.(scrollSessionKey, atBottom),
     [onAtBottomChange, scrollSessionKey],
@@ -715,11 +760,16 @@ export function RelayWorkspaceView({
       highlightQuotedTarget(targetEl, pending, flashTimerRef, setQuoteFlashedId);
       return;
     }
+    const inLoaded = orderedEvents.some((ev) => `seq:${ev.seq}` === pending.messageId);
+    if (inLoaded && renderedEvents.length < orderedEvents.length) {
+      progressive.expandToCount(orderedEvents.length);
+      return;
+    }
     if (eventLimitRef.current >= RELAY_MAX_EVENT_LIMIT) {
       pendingJumpRef.current = null;
       onStatus(t("written.relay.quote.notFound", "原消息已不在当前接力记录中。"));
     }
-  }, [detail, onStatus]);
+  }, [detail, orderedEvents, renderedEvents.length, progressive, onStatus]);
 
   const jumpToQuote = useCallback(
     (quote: MessageQuote) => {
@@ -727,6 +777,11 @@ export function RelayWorkspaceView({
       if (targetEl) {
         pendingJumpRef.current = null;
         highlightQuotedTarget(targetEl, quote, flashTimerRef, setQuoteFlashedId);
+        return;
+      }
+      if (orderedEvents.some((ev) => `seq:${ev.seq}` === quote.messageId)) {
+        pendingJumpRef.current = quote;
+        progressive.expandToCount(orderedEvents.length);
         return;
       }
       if (expandingJumpRef.current) {
@@ -748,7 +803,7 @@ export function RelayWorkspaceView({
       pendingJumpRef.current = null;
       onStatus(t("written.relay.quote.notFound", "原消息已不在当前接力记录中。"));
     },
-    [onStatus, refresh],
+    [orderedEvents, progressive, onStatus, refresh],
   );
 
   const handleSend = async (commandMode?: PrivateCommandMode, overrideText?: string) => {
@@ -1907,11 +1962,12 @@ export function RelayWorkspaceView({
             </div>
           ) : (
             (() => {
-              const relayRoleRank = (ev: RelayEvent) =>
-                ev.type === "assistant" ? 2 : ev.type === "handoff" ? 1 : 0;
-              const orderedEvents = sortSequencedChatByAnchor(visibleEvents, relayRoleRank);
+              const allPersistedEntries = visibleEvents.map((ev) => ({
+                seq: ev.seq,
+                id: ev.type === "user" && ev.messageId ? ev.messageId : undefined,
+              }));
               const liveInsertIndex = resolveSequencedLiveTurnIndex(
-                orderedEvents,
+                renderedEvents,
                 effectiveLiveTurn,
                 (ev) => ({
                   maxSeq: ev.seq,
@@ -1922,7 +1978,11 @@ export function RelayWorkspaceView({
                   ids: ev.type === "user" && ev.messageId ? [ev.messageId] : undefined,
                 }),
                 {
-                  hasMore: Boolean(events.length > 0 && events[0]!.seq > 1),
+                  allPersistedEntries,
+                  hasMore: Boolean(
+                    (events.length > 0 && events[0]!.seq > 1) ||
+                      renderedEvents.length < orderedEvents.length,
+                  ),
                   submitting: sending,
                   hasActiveRun: isRunning,
                 },
@@ -1972,12 +2032,12 @@ export function RelayWorkspaceView({
               ) : null;
               const rows: ReactNode[] = [];
               let liveInserted = false;
-              for (let idx = 0; idx < orderedEvents.length; idx += 1) {
+              for (let idx = 0; idx < renderedEvents.length; idx += 1) {
                 if (liveHost && !liveInserted && idx === liveInsertIndex) {
                   rows.push(liveHost);
                   liveInserted = true;
                 }
-                const ev = orderedEvents[idx];
+                const ev = renderedEvents[idx];
                 const day = formatDay(ev.ts);
                 const showDay = Boolean(day && day !== lastDay);
                 if (day) lastDay = day;
@@ -2216,7 +2276,7 @@ export function RelayWorkspaceView({
                 const msgId = `seq:${ev.seq}`;
                 const key = encodeSecretaryIdentityKey(ev.identityRef);
                 const info = identityByKey.get(key);
-                const suppressSyncChip = shouldSuppressAssistantSyncChip(orderedEvents, idx);
+                const suppressSyncChip = shouldSuppressAssistantSyncChip(renderedEvents, idx);
                 const syncChip = suppressSyncChip ? "" : formatSyncModeBrief(ev.syncMode, ev.syncedDeltaCount);
                 rows.push(
                   <TranscriptMessage

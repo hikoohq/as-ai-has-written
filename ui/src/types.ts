@@ -77,6 +77,8 @@ import type {
   DocSummary as DocItem,
   DocThreadGroup as DocThread,
   GovernedActionDraft,
+  GroupActiveMemberState,
+  GroupActiveMemberSummary,
   GroupHistorianGetResponse,
   GroupIdleWatchConfig,
   GroupMemberIdentityUsage,
@@ -224,6 +226,8 @@ export {
   type DocItem,
   type DocThread,
   type GatewayQuotaSnapshot,
+  type GroupActiveMemberState,
+  type GroupActiveMemberSummary,
   type GroupHistorianGetResponse,
   type GroupIdleWatchConfig,
   type GroupMemberIdentityUsage,
@@ -1057,6 +1061,7 @@ export interface GroupSummary {
   runningCount?: number;
   onlineCount?: number;
   errorCount?: number;
+  activeMembers?: GroupActiveMemberSummary[];
   activeSince?: string;
   lastActivityAt?: string;
   progress?: GroupProgressSummary;

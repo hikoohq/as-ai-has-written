@@ -62,6 +62,7 @@ import { createChatRefreshRunner } from "./chat-refresh.js";
 export interface UseWorkspaceDataOptions {
   summary: GroupSummary;
   visible?: boolean;
+  docsImmediate?: boolean;
   chatSignal: number;
   groupChangedSignal: number;
   docsSignal: number;
@@ -75,6 +76,7 @@ export interface UseWorkspaceDataOptions {
 export function useWorkspaceData({
   summary,
   visible = true,
+  docsImmediate = true,
   chatSignal,
   groupChangedSignal,
   docsSignal,
@@ -310,8 +312,10 @@ export function useWorkspaceData({
       loadChat().catch((err) => {
         retryRef.current.chat = true;
         onStatus(formatVortexError(err), true);
+        return loadGroupDetail()
+          .then(() => { retryRef.current.group = false; })
+          .catch(() => { retryRef.current.group = true; });
       }),
-      loadGroupDetail().then(() => { retryRef.current.group = false; }).catch(() => { retryRef.current.group = true; }),
       loadStatuses().then(() => { retryRef.current.statuses = false; }).catch(() => { retryRef.current.statuses = true; }),
       loadProgress(),
     ]);
@@ -321,7 +325,11 @@ export function useWorkspaceData({
     };
   }, [workspaceId, loadGroupDetail, loadChat, loadStatuses, loadProgress, onStatus, onNotice, chatRunner]);
 
-  const docs = useWorkspaceDocs(workspaceId, docsSignal);
+  const docs = useWorkspaceDocs(workspaceId, docsSignal, {
+    immediate: docsImmediate,
+    ready: Boolean(chat),
+    delayMs: 120,
+  });
   const { loadDocs } = docs;
 
   useUiEvent("throne.disconnected", () => {

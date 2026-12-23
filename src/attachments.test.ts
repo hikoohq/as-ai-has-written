@@ -3,8 +3,9 @@ import { promises as fs } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import os = require('node:os');
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
+import { workspacePaths } from '@hikoo-core/ai-scroll-spec';
 import { extractMarkdownLocalImages, uploadImage, validateOutboundLocalFile } from './attachments.js';
 
 test('image upload distinguishes denied access from a full disk', async t => {
@@ -47,6 +48,66 @@ test('outbound files use the configured workspace and deny sensitive real paths 
   await assert.rejects(validateOutboundLocalFile({ ...scope, cwd }, link), { code: 'FORBIDDEN' });
   await assert.rejects(validateOutboundLocalFile({ ...scope, cwd: root }, secret), { code: 'FORBIDDEN' });
   await assert.rejects(validateOutboundLocalFile({ ...scope, cwd }, file, { kind: 'image' }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('outbound filename checks cover the requested name, real name and displayed name', async t => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'written-outbound-names-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const scope = { root, parent: join(root, 'writer'), projects: [root] };
+  const credentials = [
+    '.env', '.ENV.local', '.env.production', '.env.test', '.env.example.local',
+    'server.key', 'cert.PEM', 'cert.p12', 'cert.pfx', 'cert.p8', 'ssh.ppk', 'store.jks', 'store.keystore',
+    'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'id_ecdsa_sk', 'id_ed25519_sk',
+    '.npmrc', '.pypirc', '.netrc', '.git-credentials',
+  ];
+  const allowed = ['.env.example', '.env.sample', '.env.template', '.env.defaults', '.env.dist', 'readme.txt', 'id_rsa.pub'];
+  for (const name of [...credentials, ...allowed]) await fs.writeFile(join(root, name), 'test fixture');
+  await fs.symlink('readme.txt', join(root, '.env.alias'));
+  await fs.symlink('.env', join(root, 'preview.txt'));
+  for (const name of [...credentials, '.env.alias', 'preview.txt']) {
+    await assert.rejects(validateOutboundLocalFile(scope, join(root, name)), { code: 'FORBIDDEN' }, name);
+  }
+  const doc = join(root, 'readme.txt');
+  await assert.rejects(validateOutboundLocalFile(scope, doc, { filename: ' .ENV.local ' }), { code: 'FORBIDDEN' });
+  await assert.rejects(validateOutboundLocalFile(scope, doc, { filename: 'renamed.KEY' }), { code: 'FORBIDDEN' });
+  for (const name of allowed) {
+    assert.equal((await validateOutboundLocalFile(scope, join(root, name))).content.toString(), 'test fixture', name);
+  }
+  assert.equal((await validateOutboundLocalFile(scope, doc, { filename: '.env.sample' })).filename, '.env.sample');
+});
+
+test('outbound temporary files need a scoped directory and follow a bound workspace short link', async t => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'written-outbound-temp-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const parent = join(root, 'secretary', 'items', 'writer'), project = join(root, 'project');
+  const projectTmp = workspacePaths(project).tmp, memberTmp = join(projectTmp, 'worker');
+  const [secretaryTmp, workspaceTmp, dedicatedTmp] = [join(parent, 'tmp'), join(parent, 'workspace', 'tmp'), join(root, 'dedicated')];
+  for (const dir of [secretaryTmp, workspaceTmp, dedicatedTmp]) {
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(join(dir, 'preview.txt'), 'test fixture');
+  }
+  await fs.mkdir(memberTmp, { recursive: true });
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  await fs.writeFile(join(memberTmp, 'capture.png'), png);
+  const unrelated = join(root, 'unrelated.txt');
+  await fs.writeFile(unrelated, 'test fixture');
+  const short = join(root, 'short'), link = join(root, 'temp-link');
+  await fs.symlink(projectTmp, short, 'dir');
+  await fs.symlink(dedicatedTmp, link, 'dir');
+  const scope = { root, parent, projects: [project] };
+  for (const path of [join(secretaryTmp, 'preview.txt'), join(workspaceTmp, 'preview.txt')]) {
+    assert.equal((await validateOutboundLocalFile(scope, path)).content.toString(), 'test fixture');
+  }
+  const capture = await validateOutboundLocalFile(scope, join(short, 'worker', 'capture.png'), { kind: 'image' });
+  assert.deepEqual([capture.content, capture.mimeType], [png, 'image/png']);
+  const dedicatedFile = join(dedicatedTmp, 'preview.txt');
+  const withTemp = (dir: string) => ({ ...scope, tempDirs: [dir] });
+  assert.equal((await validateOutboundLocalFile(withTemp(dedicatedTmp), dedicatedFile)).content.toString(), 'test fixture');
+  await assert.rejects(validateOutboundLocalFile(withTemp(tmpdir()), unrelated), { code: 'FORBIDDEN' });
+  await assert.rejects(validateOutboundLocalFile(withTemp(link), dedicatedFile), { code: 'FORBIDDEN' });
+  await assert.rejects(validateOutboundLocalFile(withTemp(link + sep), dedicatedFile), { code: 'FORBIDDEN' });
+  await assert.rejects(validateOutboundLocalFile(scope, unrelated), { code: 'FORBIDDEN' });
+  await assert.rejects(validateOutboundLocalFile(scope, tmpdir()), { code: 'FORBIDDEN' });
 });
 
 test('Markdown media extraction leaves code examples, regular links and remote images alone', () => {

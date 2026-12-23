@@ -444,7 +444,9 @@ export class SecretarySlot {
   private async sandboxSpec(config: SecretaryConfig): Promise<SessionSandboxSpec> {
     const ownWorkspaceDir = join(this.item.dir, 'workspace');
     const [{ isChief }, { managedGroupIds, coManagedGroupIds }] = await Promise.all([
-      this.registry.requireProfile(this.id), this.store.secretaryGroupBindings(this.id), mkdir(ownWorkspaceDir, { recursive: true, mode: 0o700 }),
+      this.registry.requireProfile(this.id), this.store.secretaryGroupBindings(this.id),
+      mkdir(join(ownWorkspaceDir, 'tmp'), { recursive: true, mode: 0o700 }),
+      mkdir(join(this.item.dir, 'tmp'), { recursive: true, mode: 0o700 }),
     ]);
     return { scope: 'secretary', ownWorkspaceDir, isChief, managedWorkspaceIds: [...managedGroupIds, ...coManagedGroupIds],
       ...(config.sandbox && { policy: config.sandbox }) };
@@ -979,8 +981,8 @@ export class SecretarySlot {
       const { config } = await this.requireToolSession(recordId);
       requireSecretaryPermission(config, 'selfAndPreferences');
       const turn = this.turns.activeAttachmentTurn;
-      const { groups } = await this.store.list();
-      const scope = { root: this.store.home, parent: this.item.dir, cwd: config.cwd, projects: groups.map(group => group.rootPath) };
+      const scope = { root: this.store.home, parent: this.item.dir, cwd: config.cwd,
+        ...await this.store.secretaryOutboundProjectRoots(this.id) };
       const file = await validateOutboundLocalFile(scope, path, options);
       if (turn?.sentAttachmentPaths.has(file.path)) return;
       const { entry, channelAttachment, attachment } = await storeSecretaryOutboundMedia(scope, file);
@@ -1313,15 +1315,17 @@ export class SecretarySlot {
     const rotation = await this.store.queue.run(async () => {
       if (!this.rotationIdle(epoch, session)) return;
       const latest = await this.config();
-      if (!await this.rotationAllowed(latest, epoch, session, bytes) || !this.rotationIdle(epoch, session)) return;
+      if (!await this.rotationAllowed(latest, epoch, session, bytes)) return;
       const throughSeq = await this.item.chatSequence();
+      if (!this.rotationIdle(epoch, session)) return;
       this.privateCommand = 'rotation';
+      this.attemptedRecords.add(session.recordId);
+      if (this.attemptedRecords.size > 1024) this.attemptedRecords.delete(this.attemptedRecords.values().next().value!);
       return { latest, throughSeq };
     });
     if (!rotation) return;
     try {
       await this.replaceSession(epoch, rotation.latest, session, rotation.throughSeq, { automaticBytes: bytes });
-      this.attemptedRecords.add(session.recordId);
       await this.append({ role: 'system', text: `秘书会话已换代。原会话文件 ${(bytes / 1024 ** 2).toFixed(1)} MB。` });
     } finally {
       this.privateCommand = undefined;

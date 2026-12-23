@@ -1,21 +1,23 @@
 import { strict as assert } from 'node:assert';
 import { realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, stat, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, realpath, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { notSupported, type CoreIdentityItem, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
-import { appendEvent, createWorkspace, memberPaths, readEvents, readGroup, readResource, readSessionIndex, readWorkspaceFile, userTagsPath, workspacePaths, writeGroup,
+import { appendEvent, createWorkspace, memberPaths, readEvents, readGroup, readResource, readSessionIndex, readWorkspaceFile, userTagsPath, workspacePaths, writeCursors, writeGroup,
   writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent, type Mcp, type Skill } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { ListPrefsStore } from './list-prefs.js';
 import { readDoc, writeDoc } from './docs.js';
 import { clearProgress, MAX_STEPS, readProgress, updateProgress } from './progress.js';
 import { PLUGIN_ID } from './contract.js';
+import { ChatEventReader } from './chat-events.js';
 import { Members } from './members.js';
 import { composeMessage, deliveries, GROUP_CHAT_CHANNEL_RULE, LEAD_DISPATCH_ONLY_RULE, memberDisplayName, NO_BLOCKING_QUESTION_TOOL_RULE, NO_BLOCKING_SCHEDULE_RULE, normalizePromptForResume, pair,
-  ROTATION_CONTEXT_HEADER, TEAM_TOOL_REQUEST_RULE, teamPrompt, WORKSPACE_SANDBOX_PREVIEW_RULE, WORKSPACE_SERVICES_MCP_RULE, type Message } from './rules.js';
+  ROTATION_CONTEXT_HEADER, TEAM_TOOL_REQUEST_RULE, teamPrompt, USER_INTERRUPT_QUEUED, WORKSPACE_SANDBOX_PREVIEW_RULE, WORKSPACE_SERVICES_MCP_RULE,
+  type Message } from './rules.js';
 import { buildRotationContext } from './session-rotation.js';
 import { GroupStore, type EventInput, type ProjectGroup } from './store.js';
 import { extractPortableGroupTemplate, GroupTemplates } from './templates.js';
@@ -76,6 +78,52 @@ test('a cached log reloads after external and other instance appends', async t =
   await appendEvent(file, { ...note('delta'), id: 'delta', seq: 5, ts: stamp });
   const { events: delta, totalMessages } = await reader.chatPage(f.workspaceId, { afterSeq: 4 });
   assert.deepEqual([delta.map(event => event.id), totalMessages, parsed()], [['delta'], 5, 2]);
+});
+
+test('chat pages read one log snapshot for their window, previews, queue and cursors', async t => {
+  const { store, root, workspaceId } = await groupFixture(t);
+  const { group } = await store.project(workspaceId);
+  const message = (id: string, seq: number): GroupEvent =>
+    ({ type: 'message', id, seq, ts: stamp, from: 'user', text: id, mentions: [], rootUserMessageId: id });
+  const original = message('original', 1), priority = message('priority', 3), delivered = message('delivered', 5);
+  const events: GroupEvent[] = [
+    original,
+    { type: 'delivery', id: 'queued', seq: 2, ts: stamp, messageId: original.id, to: 'worker', status: 'queued', auto: false },
+    priority,
+    { type: 'delivery', id: 'interrupt', seq: 4, ts: stamp, messageId: priority.id, to: 'worker', status: 'queued', auto: false, reason: USER_INTERRUPT_QUEUED },
+    delivered,
+    { type: 'delivery', id: 'promoted', seq: 6, ts: stamp, messageId: delivered.id, to: 'worker', status: 'queued', auto: false, reason: USER_INTERRUPT_QUEUED },
+    { type: 'delivery', id: 'sent', seq: 7, ts: stamp, messageId: delivered.id, to: 'worker', status: 'delivered', auto: false },
+    { type: 'message', id: 'reply', seq: 8, ts: stamp, from: 'lead', text: 'Reply', mentions: [], rootUserMessageId: original.id, replyTo: original.id },
+    { type: 'delivery', id: 'sending', seq: 9, ts: stamp, messageId: priority.id, to: 'lead', status: 'unverified', auto: false, reason: 'SENDING' },
+  ];
+  const file = workspacePaths(root).events, next = message('next', 10), line = JSON.stringify(next);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, [...events.map(row => JSON.stringify(row)), line.slice(0, -1)].join('\n'));
+  await writeCursors(root, { lead: 2 });
+  const inspect = t.mock.method(ChatEventReader.prototype, 'inspect').mock;
+  const queue = {
+    activeDeliveries: [{ messageId: 'priority', to: 'lead', seq: 3 }],
+    queuedDeliveries: [
+      { messageId: 'priority', seq: 3, to: 'worker', position: 1, text: 'priority' },
+      { messageId: 'original', seq: 1, to: 'worker', position: 2, text: 'original' },
+    ],
+  };
+  const common = { group, cursors: { lead: 2, worker: 0, reader: 0 }, ...queue };
+  const replyPreviews = { original: { id: 'original', seq: 1, from: 'user', text: 'original' } };
+  assert.deepEqual(await store.chatPage(workspaceId, { limit: 3 }), {
+    ...common, events: events.slice(2), totalMessages: 4, hasMore: true, oldestSeq: 3, replyPreviews,
+  });
+  const first = inspect.callCount();
+  assert.deepEqual(await store.chatPage(workspaceId, { beforeSeq: 3, limit: 1 }), {
+    ...common, events: events.slice(0, 2), totalMessages: 4, hasMore: false, oldestSeq: 1,
+  });
+  const second = inspect.callCount();
+  await appendFile(file, '}\n');
+  assert.deepEqual(await store.chatPage(workspaceId, { afterSeq: 7 }), {
+    ...common, events: [...events.slice(7), next], totalMessages: 5, replyPreviews,
+  });
+  assert.deepEqual([first, second - first, inspect.callCount() - second], [1, 1, 1]);
 });
 
 test('dispatch-only policy follows the lead and persists for multi-member groups', async t => {
@@ -194,6 +242,49 @@ test('an unreadable member index does not cause another summary to backfill an e
   await writeSessionIndex(root, 'worker', index);
   assert.equal((await summarize()).get(workspaceId)?.onlineCount, 1);
   assert.equal(members.ownerOf(external), undefined);
+});
+
+test('group summaries include only enabled active seats and count TUI takeover as running', async t => {
+  const lead = { ...group.members[0], overrideName: '  Shift lead  ', role: 'Review' };
+  const starting = { id: 'booting', name: 'Booting', identity: 'worker', role: '' };
+  const f = await groupFixture(t, { ...group, members: [lead, starting,
+    ...['failed', 'exited', 'unknown', 'idle', 'stopped', 'disabled', 'tui', 'tui-attached']
+      .map(id => ({ id, name: id, role: '', harness: 'test-cli' })),
+  ] });
+  const { members, store, workspaceId, states, listSessions } = f;
+  states.set('disabled', 'running');
+  await members.summarizeGroups([await store.project(workspaceId)], await members.listSessions());
+  assert.equal(members.currentSessionId(workspaceId, 'disabled'), 'disabled');
+  await store.updateGroup(workspaceId, current => ({ ...current, members: current.members.map(member =>
+    member.id === 'disabled' ? { ...member, disabled: true } : member) }));
+  const project = await store.project(workspaceId);
+  states.set('lead', 'running');
+  states.set('booting', 'starting');
+  states.set('failed', 'error');
+  states.set('exited', 'exited');
+  states.set('unknown', 'unknown');
+  states.set('idle', 'idle');
+  states.set('tui-attached', 'idle');
+  t.mock.method(members, 'isInTui', (id: string, memberId: string) =>
+    id === workspaceId && (memberId === 'tui' || memberId === 'tui-attached'));
+  const live = await members.listSessions(), calls = listSessions.mock.callCount();
+  const { activeSince, ...summary } = (await members.summarizeGroups([project], live)).get(workspaceId)!;
+  assert.ok(activeSince);
+  assert.deepEqual(summary, {
+    runningCount: 4, onlineCount: 5, errorCount: 3,
+    activeMembers: [
+      { memberId: 'lead', name: 'Shift lead', role: 'Review', harness: 'test-cli', state: 'running' },
+      { memberId: 'booting', name: 'Booting', identity: 'worker', state: 'starting' },
+      { memberId: 'failed', name: 'failed', harness: 'test-cli', state: 'error' },
+      { memberId: 'exited', name: 'exited', harness: 'test-cli', state: 'exited' },
+      { memberId: 'unknown', name: 'unknown', harness: 'test-cli', state: 'unknown' },
+      { memberId: 'tui', name: 'tui', harness: 'test-cli', state: 'running' },
+      { memberId: 'tui-attached', name: 'tui-attached', harness: 'test-cli', state: 'running' },
+    ],
+  });
+  const quiet = { ...project, group: { ...project.group, members: project.group.members.filter(({ id }) => id === 'idle' || id === 'stopped') } };
+  assert.deepEqual((await members.summarizeGroups([quiet], live)).get(workspaceId), { runningCount: 0, onlineCount: 1, errorCount: 0 });
+  assert.equal(listSessions.mock.callCount(), calls);
 });
 
 test('member sessions compare configuration and write handoffs outside the prompt', async t => {

@@ -32,6 +32,7 @@ import { MemberFallback } from './member-fallback.js';
 import { DeliveryQueue } from './delivery.js';
 import { safeFailureReason } from './delivery-errors.js';
 import { Chat, type AfterGroupReceipt, type GroupStopResult } from './chat.js';
+import { CliGroupsStore, cliGroupDeleteInput, cliGroupInspectInput, cliGroupSaveInput, cliGroupWorktreeInput } from './cli-groups.js';
 import { listDocs, readDoc } from './docs.js';
 import { localFileReadInput, readLocalFile } from './local-file.js';
 import { clearProgress, progressPatchSchema, readProgress, writeProgressPatch } from './progress.js';
@@ -50,7 +51,7 @@ import { ChannelBridge, channelBindingInputSchema, channelBridgeAccess, channelB
 import { GatewayQuota } from './quota.js';
 import { Tasks, taskAssignSchema, taskReassignSchema, taskSetStatusSchema, type TaskActor } from './tasks.js';
 import { memberDisplayName, memberRef, resolveMemberIdentityName } from './rules.js';
-import { ListPrefsStore, listPrefsSetInput, listPrefsSetManyInput } from './list-prefs.js';
+import { LIST_PREFS_SECTION_IDS, ListPrefsStore, listPrefsSetInput, listPrefsSetManyInput, listPrefsSetSectionOrderInput } from './list-prefs.js';
 import {
   SecretaryStore,
   secretaryAttachInputSchema, secretaryConfigureInputSchema, secretaryCreateInputSchema, secretaryDecideInputSchema, secretaryDeleteInputSchema,
@@ -403,6 +404,7 @@ export const createAsAiHasWrittenPlugin = (
       await members.workspaceServices.reclaim(workspaceId, true);
     }
   });
+  const cliGroups = new CliGroupsStore(store, context.dataDir, listPrefs);
   store.setArchiveSyncHandler(async (workspaceId, archived) => {
     await listPrefs.syncGroupArchived(workspaceId, archived, false);
   });
@@ -902,13 +904,14 @@ export const createAsAiHasWrittenPlugin = (
         const { projects, groups: rows, workspaces: rawWorkspaces, ...result } = await listGroups();
         const relayIds = rawWorkspaces.filter(ws => ws.hasRelay).map(ws => ws.id);
         const versions = members.captureVersions();
-        const [idleAlerts, summaries, adapters, relayThreads, prefs, memberSummaries, activities] = await Promise.all([
+        const [idleAlerts, summaries, adapters, relayThreads, prefs, memberSummaries, activities, terminalGroups] = await Promise.all([
           idleWatch.alerts(rows), secretary.list(rows, result.identities), members.adapters().catch(() => []),
           relayIds.length ? relay.list({}, relayIds).catch(() => []) : Promise.resolve([]),
-          listPrefs.read().catch(() => ({ pinned: [], archived: [] })),
+          listPrefs.read().catch(() => ({ pinned: [], archived: [], sectionOrder: [...LIST_PREFS_SECTION_IDS] })),
           members.call<SessionSummary[]>('harness.listSessions').catch(() => undefined)
             .then(sessions => members.summarizeGroups(projects, sessions, versions)),
           Promise.all(rows.map(({ rootPath }) => groupActivity(rootPath))),
+          cliGroups.list().catch(() => []),
         ]);
         const archivedKeys = new Set(prefs.archived);
         const workspaces = rawWorkspaces.map(ws => ({
@@ -931,9 +934,14 @@ export const createAsAiHasWrittenPlugin = (
             supportedModelProtocols: capabilities?.supportedModelProtocols, quotaMode: capabilities?.quotaMode,
             supportsOfflineQuota: 'supportsOfflineQuota' in adapter && adapter.supportsOfflineQuota === true }];
         }));
-        return { ...result, workspaces, groups, idleAlerts, ...summaries, adapterCapabilities, relayThreads, listPrefs: prefs };
+        return { ...result, workspaces, groups, idleAlerts, ...summaries, adapterCapabilities, relayThreads, listPrefs: prefs, cliGroups: terminalGroups };
       },
     }),
+    'cliGroups.list': ownUi({ handler: async () => ({ cliGroups: await cliGroups.list() }) }),
+    'cliGroups.save': ownUi({ input: cliGroupSaveInput, handler: ({ group }) => cliGroups.save(group) }),
+    'cliGroups.delete': ownUi({ input: cliGroupDeleteInput, handler: ({ groupId }) => cliGroups.delete(groupId) }),
+    'cliGroups.inspectGitCwd': ownUi({ input: cliGroupInspectInput, handler: ({ cwd }) => cliGroups.inspectGitCwd(cwd) }),
+    'cliGroups.createPaneWorktree': ownUi({ input: cliGroupWorktreeInput, handler: input => cliGroups.createPaneWorktree(input) }),
     'workspaces.inspectTargets': rpcMethod({
       access: echoesOrOwnUi, capability: 'groups', forbiddenMessage: GROUP_FORBIDDEN,
       input: workspaceInspectTargetsSchema,
@@ -1385,8 +1393,8 @@ export const createAsAiHasWrittenPlugin = (
         const binding = requireHostMcpScope(name, c);
         if (binding.scope === 'secretary') return secretary.tools(binding.recordId);
         if (binding.scope === 'relay') return { tools: RELAY_TOOLS };
-        await chat.member(c);
-        return { tools: GROUP_TOOLS };
+        const { snapshot: { group }, memberId } = await chat.member(c);
+        return { tools: memberId === group.leadMemberId ? GROUP_TOOLS : GROUP_TOOLS.filter(tool => tool.name !== 'list_identities') };
       },
     }),
     'hostMcp.call': rpcMethod({
@@ -1408,6 +1416,7 @@ export const createAsAiHasWrittenPlugin = (
     }),
     'listPrefs.set': ownUi({ input: listPrefsSetInput, handler: p => setListPrefs([p]) }),
     'listPrefs.setMany': ownUi({ input: listPrefsSetManyInput, handler: ({ items }) => setListPrefs(items) }),
+    'listPrefs.setSectionOrder': ownUi({ input: listPrefsSetSectionOrderInput, handler: ({ sectionOrder }) => listPrefs.setSectionOrder(sectionOrder) }),
     'listPrefs.archiveCompleted': ownUi({
       input: z.strictObject({}),
       handler: () => listPrefs.archiveCompleted(),

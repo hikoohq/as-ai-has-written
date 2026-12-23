@@ -90,7 +90,7 @@ import type {
   IdleWatchLane,
   IdleWatchMode,
   ListedTemplate,
-  ListPrefs,
+  ListPrefs as RawListPrefs,
   LocalFileReadResult,
   Message,
   MessagePart,
@@ -239,7 +239,6 @@ export {
   type HarnessSessionMetrics,
   type IdleWatchLane,
   type IdleWatchMode,
-  type ListPrefs,
   type LocalFileReadResult,
   type MarketProvenance,
   type MessagePart,
@@ -299,6 +298,75 @@ export {
   type ToolSelection,
   type VendorRouteRule,
 };
+
+export type SidebarSortableSectionId = "secretary" | "group" | "relay" | "cli";
+export type ListPrefs = RawListPrefs & {
+  sectionOrder?: SidebarSortableSectionId[];
+};
+
+export type CliGroupPaneKind = "shell" | "tui";
+export interface CliGroupPane {
+  id: string;
+  kind: CliGroupPaneKind;
+  title?: string;
+  cwd: string;
+  identityRef?: CoreIdentityRef;
+  workspaceIsolation?: boolean;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  lastNativeSessionId?: string;
+  lastRecordId?: string;
+  lastTerminalId?: string;
+}
+
+export type CliGroupLayoutNode =
+  | { type: "leaf"; paneId: string }
+  | {
+      type: "split";
+      id: string;
+      direction: "horizontal" | "vertical";
+      ratio: number;
+      first: CliGroupLayoutNode;
+      second: CliGroupLayoutNode;
+    };
+
+export interface CliGroup {
+  id: string;
+  name: string;
+  defaultCwd?: string;
+  workspaceId?: string;
+  layout: CliGroupLayoutNode;
+  panes: CliGroupPane[];
+  activePaneId?: string;
+  zoomedPaneId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CliGroupGitInspectResult {
+  isGitRepo: boolean;
+  gitRoot?: string;
+  currentBranch?: string;
+  workspaceId?: string;
+  repoId?: string;
+  repoName?: string;
+}
+
+export interface CliGroupCreateWorktreeResult {
+  path: string;
+  branch: string;
+  gitRoot: string;
+  workspaceId?: string;
+  repoId?: string;
+}
+
+export interface CliGroupsNavRequest {
+  seq: number;
+  terminalId?: string;
+  cwd?: string;
+  selectedHarnessId?: string;
+  action?: string;
+}
 
 export interface SecretaryRotateResponse {
   config: SecretaryConfig;
@@ -784,6 +852,11 @@ export function parseRelaySelection(
   return { workspaceId: rest.slice(0, sep), threadId: rest.slice(sep + 1) };
 }
 
+export const CLI_GROUP_PREFIX = "__cli__:";
+export const cliGroupSelection = (groupId: string) => `${CLI_GROUP_PREFIX}${groupId}`;
+export const selectedCliGroupId = (selection: string | null): string | null =>
+  selection?.startsWith(CLI_GROUP_PREFIX) ? selection.slice(CLI_GROUP_PREFIX.length) : null;
+
 export const INTERNAL_DELIVERY_REASONS = new Set([
   "SENDING",
   "STEER_SENDING",
@@ -1110,6 +1183,7 @@ export interface CatalogResponse {
   secretaries?: SecretarySummary[];
   chiefSecretaryId?: string;
   relayThreads?: RelayThreadSummary[];
+  cliGroups?: CliGroup[];
   listPrefs?: ListPrefs;
 }
 
@@ -1344,6 +1418,7 @@ export interface WrittenChangedPayload {
   relayChanged?: boolean;
   threadId?: string;
   listPrefsChanged?: boolean;
+  cliGroupsChanged?: boolean;
   orgChartChanged?: boolean;
   historianChanged?: boolean;
   knowledgeChanged?: boolean;
@@ -1608,6 +1683,7 @@ const STALE_SECTION_HASH_PARAMS = [
   "intentId",
   "action",
   "selectedHarnessId",
+  "cwd",
 ] as const;
 
 /** Synchronize `section` into the URL hash while preserving `#embedded` and avoiding stale cross-section params. */
@@ -1664,6 +1740,7 @@ export function parseNavFromHash(hash: string): MainSectionNavPayload {
   const intentId = params.get("intentId") || undefined;
   const action = params.get("action") || undefined;
   const selectedHarnessId = params.get("selectedHarnessId");
+  const cwd = params.get("cwd") || undefined;
   return {
     ...(section ? { section } : {}),
     ...(workspaceId ? { workspaceId } : {}),
@@ -1674,12 +1751,14 @@ export function parseNavFromHash(hash: string): MainSectionNavPayload {
     ...(intentId ? { intentId } : {}),
     ...(action ? { action } : {}),
     ...(isValidHikooId(selectedHarnessId) ? { selectedHarnessId } : {}),
+    ...(cwd ? { cwd } : {}),
   };
 }
 
 export const groupListKey = (workspaceId: string) => `group:${workspaceId}`;
 export const secretaryListKey = (secretaryId: string) => `secretary:${secretaryId}`;
 export const relayListKey = (workspaceId: string, threadId: string) => `relay:${workspaceId}:${threadId}`;
+export const cliGroupListKey = (groupId: string) => `cli:${groupId}`;
 
 export function formatRunDuration(sinceIso?: string, nowMs = Date.now()): string {
   if (!sinceIso) return "";

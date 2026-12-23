@@ -27,6 +27,7 @@
 @import "@hikoo-core/ai-weaver-ui/styles/workspace-services.css";
 @import "@hikoo-core/ai-weaver-ui/styles/responsive.css";
 @import "./styles/sidebar-list.css";
+@import "./styles/cli-groups.css";
 @import "./styles/member-ctx.css";
 @import "./styles/idle-watch.css";
 @import "./styles/floating-panels.css";

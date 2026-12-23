@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { relative } from 'node:path';
 import { alreadyExists, busy, conflict, failedPrecondition, forbidden, fromJsonRpcError, invalidArgument, isVortexError, notFound,
-  toJsonRpcError, VortexError, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
-import { readCatalog, resolveEffectivePermissionMode, writeGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
+  toJsonRpcError, VortexError, type CoreIdentityItem, type HarnessCapabilities, type IdentitiesListResult, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
+import { readCatalog, resolveEffectivePermissionMode, resolveIdentity, writeGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
 import { bindChatImages, groupImageScope } from './attachments.js';
 import { BoundaryApprovals } from './boundary-approvals.js';
@@ -12,7 +12,7 @@ import { deliveryKey, type ChatWindowInput } from './chat-events.js';
 import { canContactSecretary, enabledMembers, GroupStore, hasGroupSecretary, id, idleSettings, isActiveGroup, patrolSettings, requireLeadFullControl, text, validateMemberResources,
   validateWorktreeRepos, type GroupHistory, type InactiveGroupSaved, type Project, type ProjectGroup, type ProjectGroupMember, type Snapshot } from './store.js';
 import { DeliveryQueue } from './delivery.js';
-import { legacyBindingPermissionMode } from './fallback.js';
+import { legacyBindingPermissionMode, resolveChainUsability, unavailableFallbackBindings, type FallbackHarness } from './fallback.js';
 import { listDocs, readDoc, writeDoc } from './docs.js';
 import { clearProgress, readProgress, writeProgressPatch } from './progress.js';
 import type { IdleWatcher } from './idle-watch.js';
@@ -22,12 +22,16 @@ import type { ScheduledTaskRecord, ScheduledTasksService } from './scheduled-tas
 import { isColdSession, memberWakeCancelled, type MemberRestartOptions } from './members.js';
 import { scopedExhausted } from './quota.js';
 import { createWorkspaceWorktree, listWorkspaceWorktrees, removeWorkspaceWorktree } from './worktree-fallback.js';
-import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, messageMemberIds,
-  mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, readWindow, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
+import { composeMessage, deliveries, isIdleReminderCancelled, isValidRoot, lastHandled, lastValidRoot, memberDisplayName, memberRef, memberTools, messageMemberIds,
+  mustDeliverBehindCursor, pair, pendingBatch, projectMessageText, readWindow, resolveFallbackRef, resolveMemberIdentityName, route, SCHEDULED_TASK, SECRETARY_ID, SECRETARY_MENTION_PREFIX, secretaryAuthor,
   USER_INTERRUPT_QUEUED, USER_QUEUE_CANCELLED, USER_QUEUED,
   type Delivery, type GroupReplyVia, type Message, type SecretaryAuthor } from './rules.js';
 
-type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities' | 'permissionMode' | 'memoryMode'>>;
+type MemberPatch = Partial<Pick<ProjectGroupMember, 'name' | 'role' | 'instructions' | 'tools' | 'disabled' | 'fallbackIdentities' | 'permissionMode' | 'memoryMode' | 'identity' | 'harness'>>;
+type ListedHarness = FallbackHarness & {
+  name: string; targetId: string; defaultModel?: string; defaultReasoningEffort?: string; capabilities?: HarnessCapabilities;
+};
+type ListedIdentity = Pick<CoreIdentityItem, 'ref' | 'id' | 'name' | 'default' | 'harnessId' | 'targetId' | 'model' | 'reasoningEffort' | 'pendingSetup' | 'issues'>;
 function patchGroupMember(group: ProjectGroup, memberId: string, patch: MemberPatch): ProjectGroup {
   if (!group.members.some(row => row.id === memberId)) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
   return { ...group, members: group.members.map(row => row.id === memberId ? { ...row, ...patch } : row) };
@@ -418,6 +422,7 @@ export class Chat {
       return schedules.schedule(host, input, actor);
     }
     if (tool === 'list_members') return this.listMembers(c);
+    if (tool === 'list_identities') return this.listIdentities(c);
     if (tool === 'list_services' || tool === 'manage_service' || tool === 'manage_port') {
       const { snapshot: { workspaceId } } = await this.member(c);
       const services = this.delivery.members.workspaceServices;
@@ -601,6 +606,47 @@ export class Chat {
     requireLeadFullControl(group);
   }
 
+  private async identityBindings() {
+    const [{ identities }, { harnesses }, adapters] = await Promise.all([
+      this.store.host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list', { includeDefault: true }),
+      this.store.host.callCapability<{ harnesses: ListedHarness[] }>('hikoo.core', 'harnesses.list', {}),
+      this.delivery.members.adapters(),
+    ]);
+    return { identities, harnesses, adapters };
+  }
+
+  private async listIdentities(c: RpcCallContext | undefined) {
+    await this.lead(c);
+    const { identities, harnesses, adapters } = await this.identityBindings();
+    const knownHarnesses = new Map(harnesses.map(harness => [harness.id, harness]));
+    const knownAdapters = new Map(adapters.map(adapter => [adapter.targetId, adapter]));
+    const savedIds = new Set(identities.flatMap(({ ref }) => ref.identity ? [ref.identity] : []));
+    const defaultIds = new Set(identities.flatMap(({ ref }) => ref.harness ? [ref.harness] : []));
+    const defaults: ListedIdentity[] = harnesses.filter(({ id }) => !defaultIds.has(id)).map(harness => ({
+      id: harness.id, ref: { harness: harness.id }, name: harness.name, default: true, harnessId: harness.id,
+      targetId: harness.targetId, model: harness.defaultModel, reasoningEffort: harness.defaultReasoningEffort, issues: [],
+    }));
+    return { identities: [...identities, ...defaults].map(item => {
+      const { id, name, model, reasoningEffort, harnessId } = item;
+      const kind = item.ref.harness ? 'harness' : 'identity';
+      const harness = harnessId ? knownHarnesses.get(harnessId) : undefined;
+      const targetId = harness?.targetId ?? item.targetId;
+      const adapter = targetId ? knownAdapters.get(targetId) : undefined;
+      const capabilities = adapter && (harness?.capabilities ?? adapter.capabilities);
+      const unavailableReason = kind === 'harness' && savedIds.has(id) ? 'A saved identity already uses this ID.'
+        : item.pendingSetup || !harnessId ? 'This identity needs a configured harness.'
+        : item.issues.some(issue => issue.severity === 'error') ? 'This identity has a configuration error.'
+        : !harness?.available || harness.granted === false ? 'The harness is unavailable or unapproved.'
+        : !adapter ? 'The harness adapter is inactive.' : undefined;
+      return {
+        id, kind, default: kind === 'harness', name, harnessId, targetId, model, reasoningEffort,
+        available: unavailableReason === undefined, ...(unavailableReason && { unavailableReason }),
+        capabilities: { streaming: capabilities?.launch === true && capabilities.dispatchOnly !== true,
+          steering: capabilities?.steer === true, openTui: capabilities?.openTui === true, mcp: capabilities?.mcp === true },
+      };
+    }) };
+  }
+
   private async configureGroup({ patrol, idleWatch, sessionRotation, ...patch }: GroupToolInput<'configure_group'>, c: RpcCallContext | undefined,
     afterReceipt?: AfterGroupReceipt) {
     const { snapshot: { workspaceId }, memberId } = await this.lead(c);
@@ -639,14 +685,17 @@ export class Chat {
     return { workspaceId, group, ...(stopped && { stopped, failed }), ...(pendingStop && { pendingStop }) };
   }
 
-  private async configureMember({ memberId, remove, instructions, permissionMode, ...patch }: GroupToolInput<'configure_member'>, c: RpcCallContext | undefined) {
+  private async configureMember({ memberId, remove, instructions, permissionMode, identity, ...patch }: GroupToolInput<'configure_member'>, c: RpcCallContext | undefined) {
     const { snapshot: { workspaceId, group }, memberId: leadId } = await this.lead(c);
     requireLeadFullControl(group);
+    if (identity !== undefined && memberId === leadId) throw forbidden('组长不能换绑自身席位。');
     if (remove && patch.disabled) throw invalidArgument('remove and disabled are mutually exclusive.');
+    if (remove && identity !== undefined) throw invalidArgument('remove and identity are mutually exclusive.');
     if (!remove) {
       return this.updateMember(workspaceId, memberId, { ...patch,
         ...(instructions !== undefined && { instructions: instructions ?? undefined }),
         ...(permissionMode !== undefined && { permissionMode: permissionMode ?? 'inherit' }),
+        ...(identity !== undefined && { identity }),
       }, leadId);
     }
     if (memberId === leadId) throw invalidArgument('The group lead cannot remove itself.');
@@ -784,11 +833,12 @@ export class Chat {
     }
     return { member: group.members.find(m => m.id === newId)!, worktrees: createdWorktrees, started: Boolean(started), ...(started ? { session: started } : {}) };
   }
-  private async updateMember(workspaceId: string, memberId: string, patch: MemberPatch, leadId?: string) {
+  private async updateMember(workspaceId: string, memberId: string, { identity, ...patch }: Omit<MemberPatch, 'harness'>, leadId?: string) {
     let bindingChanges: string[] = [];
+    const reassign = identity !== undefined;
     const result = await this.store.updateGroup(
       workspaceId,
-      current => {
+      async current => {
         if (leadId !== undefined) this.requireLeadConfiguration(current, leadId);
         const target = current.members.find(m => m.id === memberId);
         if (!target) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
@@ -799,7 +849,17 @@ export class Chat {
         if (patch.disabled && memberId === current.leadMemberId) {
           throw invalidArgument('The group lead cannot be disabled.');
         }
-        return patchGroupMember(current, memberId, patch);
+        if (identity === undefined) return patchGroupMember(current, memberId, patch);
+        if (memberId === current.leadMemberId) throw forbidden('组长不能换绑自身席位。');
+        if (patch.fallbackIdentities?.includes(identity)) {
+          throw invalidArgument('备选身份不能包含席位的原身份。', { code: 'FALLBACK_SELF_IDENTITY', memberId, identity });
+        }
+        const { resources } = await readCatalog(this.store.home, ['identity', 'harness']);
+        const ref = resolveFallbackRef(resources, identity);
+        return patchGroupMember(current, memberId, { ...patch, identity: ref.identity, harness: ref.harness,
+          permissionMode: patch.permissionMode ?? target.permissionMode ?? legacyBindingPermissionMode(target, resources) ?? 'inherit',
+          fallbackIdentities: patch.fallbackIdentities ?? target.fallbackIdentities?.filter(id => id !== identity),
+        });
       },
       patch.disabled !== true ? undefined : async ({ snapshot, newlyDisabled }) => {
         if (newlyDisabled.includes(memberId)) {
@@ -807,10 +867,30 @@ export class Chat {
         }
       },
       {
-        beforeWrite: leadId !== undefined && (patch.disabled === false || patch.tools !== undefined)
-          ? async (catalog, group) => validateMemberResources(catalog, group.members.find(m => m.id === memberId)!) : undefined,
-        stageBindings: patch.permissionMode === undefined ? undefined : async (project, group, catalog) => {
-          const { memberIds, rollback } = await this.delivery.members.stageBindingChanges(project, group, catalog);
+        clearFallbackMemberIds: reassign ? new Set([memberId]) : undefined,
+        beforeWrite: reassign || (leadId !== undefined && (patch.disabled === false || patch.tools !== undefined))
+          ? async (catalog, group) => {
+            const member = group.members.find(m => m.id === memberId)!;
+            validateMemberResources(catalog, member);
+            if (identity === undefined) return;
+            const ref = resolveFallbackRef(catalog.resources, identity);
+            if (ref.identity !== member.identity || ref.harness !== member.harness)
+              throw conflict('身份目录已变更，请重新选择身份。');
+            const { identities, harnesses, adapters } = await this.identityBindings();
+            const unavailable = await unavailableFallbackBindings(this.store.host, identities, harnesses);
+            const adapterTargets = new Set(adapters.map(adapter => adapter.targetId));
+            const { harness } = resolveIdentity(catalog.resources, ref, {}, true);
+            const listedIdentity = ref.harness !== undefined || identities.some(row => row.ref.identity === identity && row.harnessId === harness?.id);
+            if (!listedIdentity || !harness || !harnesses.some(row => row.id === harness.id && row.targetId === harness.targetId) ||
+                !resolveChainUsability(member, catalog, adapterTargets, unavailable, memberTools(group, member)).currentAvailable) {
+              throw failedPrecondition('所选身份或引擎不可用。');
+            }
+          } : undefined,
+        stageBindings: !reassign && patch.permissionMode === undefined ? undefined : async (project, group, catalog) => {
+          const members = this.delivery.members;
+          const session = reassign ? await members.find(workspaceId, memberId, undefined, project.root) : undefined;
+          const target = reassign ? { memberId, sessionId: session?.id, requireIdle: true } : undefined;
+          const { memberIds, rollback } = await members.stageBindingChanges(project, group, catalog, target);
           bindingChanges = memberIds;
           return rollback;
         },

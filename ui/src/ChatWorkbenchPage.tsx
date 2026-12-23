@@ -1,4 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState, type MutableRefObject, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import {
+  supportsTuiLaunch,
+  type OpenTuiResult,
+  type TerminalSessionInfo,
+} from "@hikoo-core/ai-law-contracts";
 import {
   ActionableErrorNotice,
   Button,
@@ -16,6 +21,20 @@ import {
 import { t } from "./i18n.js";
 import { ChatPreviews } from "./chat-previews.js";
 import { buildForwardTargetsSignature } from "./chat-timeline-memo.js";
+import {
+  QUICK_CLI_GROUP_ID,
+  appendPaneToGroup,
+  buildCliPaneIdentityRef,
+  makeCliId,
+  matchSessionForPane,
+  resolveTargetCliGroupForExternalLaunch,
+  summarizeCliGroupRuntime,
+} from "./cli-group-layout.js";
+import {
+  CliGroupCreateDialog,
+  CliGroupWorkspaceView,
+  sanitizeCliGroupForSave,
+} from "./CliGroupWorkspaceView.js";
 import {
   buildArchiveCompletedPlan,
   buildUndoArchivedCompletedItems,
@@ -37,6 +56,8 @@ import {
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { formatWrittenError, WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
 import {
+  cliGroupListKey,
+  cliGroupSelection,
   groupListKey,
   Icon,
   isGroupArchived,
@@ -45,9 +66,13 @@ import {
   relaySelection,
   secretaryListKey,
   secretarySelection,
+  selectedCliGroupId,
   selectedSecretaryId as parseSecretaryId,
   type ArchiveCompletedResponse,
   type CatalogResponse,
+  type CliGroup,
+  type CliGroupPane,
+  type CliGroupsNavRequest,
   type GroupDetailResponse,
   type GroupMember,
   type GroupSummary,
@@ -57,6 +82,7 @@ import {
   type SeatResumeRequest,
   type SecretaryHandoffRequest,
   type SecretarySummary,
+  type SidebarSortableSectionId,
   type StandardIdentityItem,
   type TaskAssignResult,
   type WorkspaceCleanupSummary,
@@ -79,6 +105,11 @@ export interface ChatWorkbenchPageProps {
   statusSignal: number;
   secretarySignal: number;
   relaySignal: number;
+  cliSessions?: readonly TerminalSessionInfo[];
+  cliGroupsNavRequest?: CliGroupsNavRequest | null;
+  onCliGroupsNavHandled?: (seq: number) => void;
+  onCliSessionStarted?: (session: TerminalSessionInfo) => void;
+  onCliSessionKilled?: (terminalId: string) => void;
   relayCreateRequest?: { workspaceId?: string; seq: number } | null;
   seatResumeRequest?: SeatResumeRequest | null;
   onSeatResumeHandled?: (seq: number) => void;
@@ -122,6 +153,11 @@ export function ChatWorkbenchPage({
   statusSignal,
   secretarySignal,
   relaySignal,
+  cliSessions = [],
+  cliGroupsNavRequest,
+  onCliGroupsNavHandled,
+  onCliSessionStarted,
+  onCliSessionKilled,
   relayCreateRequest,
   seatResumeRequest,
   onSeatResumeHandled,
@@ -162,6 +198,11 @@ export function ChatWorkbenchPage({
   const [deletingRelay, setDeletingRelay] = useState(false);
   const [archiveStopTarget, setArchiveStopTarget] = useState<{ key: string; name: string } | null>(null);
   const [archivingStopActive, setArchivingStopActive] = useState(false);
+  const [createCliGroupOpen, setCreateCliGroupOpen] = useState(false);
+  const [renameCliTarget, setRenameCliTarget] = useState<CliGroup | null>(null);
+  const [deleteCliTarget, setDeleteCliTarget] = useState<CliGroup | null>(null);
+  const [deletingCliGroup, setDeletingCliGroup] = useState(false);
+  const handledCliNavSeqRef = useRef(0);
 
   useEffect(() => {
     if (!relayCreateRequest?.seq) return;
@@ -196,6 +237,7 @@ export function ChatWorkbenchPage({
 
   const secretaries = catalog.secretaries ?? [];
   const relayThreads = catalog.relayThreads ?? [];
+  const cliGroups = catalog.cliGroups ?? [];
   const forwardTargetsSig = buildForwardTargetsSignature({
     groups: catalog.groups,
     secretaries,
@@ -209,17 +251,22 @@ export function ChatWorkbenchPage({
   );
   const activeSecretaryId = parseSecretaryId(selectedId);
   const activeRelay = parseRelaySelection(selectedId);
+  const activeCliGroupId = selectedCliGroupId(selectedId);
   const selectedSecretary = useMemo<SecretarySummary | null>(
     () => (activeSecretaryId ? (secretaries.find((s) => s.id === activeSecretaryId) ?? null) : null),
     [secretaries, activeSecretaryId],
   );
+  const selectedCliGroup = useMemo<CliGroup | null>(
+    () => (activeCliGroupId ? (cliGroups.find((g) => g.id === activeCliGroupId) ?? null) : null),
+    [cliGroups, activeCliGroupId],
+  );
 
   const selectedGroup = useMemo<GroupSummary | null>(
     () =>
-      selectedId && !activeSecretaryId && !activeRelay
+      selectedId && !activeSecretaryId && !activeRelay && !activeCliGroupId
         ? (catalog.groups.find((g) => g.workspaceId === selectedId) ?? null)
         : null,
-    [catalog.groups, selectedId, activeSecretaryId, activeRelay],
+    [catalog.groups, selectedId, activeSecretaryId, activeRelay, activeCliGroupId],
   );
 
   const activeListCount = useMemo(() => {
@@ -234,8 +281,11 @@ export function ChatWorkbenchPage({
     for (const t of relayThreads) {
       if (!archived.has(relayListKey(t.workspaceId, t.id))) count++;
     }
+    for (const c of cliGroups) {
+      if (!archived.has(cliGroupListKey(c.id))) count++;
+    }
     return count;
-  }, [catalog.groups, secretaries, relayThreads, catalog.listPrefs?.archived]);
+  }, [catalog.groups, secretaries, relayThreads, cliGroups, catalog.listPrefs?.archived]);
 
   const runKeyAction = useCallback(
     async (key: string, work: () => Promise<void>) => {
@@ -375,6 +425,370 @@ export function ChatWorkbenchPage({
   const openCreateGroup = useCallback(() => {
     onNavigateSection({ pageId: "written-groups", section: "groups", action: "new-group" });
   }, [onNavigateSection]);
+
+  const openCliGroup = useCallback(
+    (groupId: string) => {
+      const nextId = cliGroupSelection(groupId);
+      if (selectedId === nextId) {
+        setMobileView("detail");
+        onSelectId(nextId, { openDetail: true });
+        return;
+      }
+      guardWorkbenchAction(() => {
+        setMobileView("detail");
+        onSelectId(nextId, { openDetail: true });
+      });
+    },
+    [guardWorkbenchAction, onSelectId, selectedId],
+  );
+
+  const openCliGroupWithReveal = useCallback(
+    (groupId: string) => {
+      const nextId = cliGroupSelection(groupId);
+      if (selectedId === nextId) {
+        setLocalRevealSeq((n) => n + 1);
+        setMobileView("detail");
+        onSelectId(nextId, { openDetail: true });
+        return;
+      }
+      guardWorkbenchAction(() => {
+        setLocalRevealSeq((n) => n + 1);
+        setMobileView("detail");
+        onSelectId(nextId, { openDetail: true });
+      });
+    },
+    [guardWorkbenchAction, onSelectId, selectedId],
+  );
+
+  const handleSaveCliGroup = useCallback(
+    async (next: CliGroup): Promise<CliGroup | null> => {
+      if (!bridge) return null;
+      try {
+        const res = await bridge.invoke<{ group: CliGroup }>("cliGroups.save", {
+          group: sanitizeCliGroupForSave(next),
+        });
+        await onRefreshCatalog();
+        return res?.group ?? next;
+      } catch (err) {
+        const msg = formatVortexError(err);
+        onStatus(msg, true);
+        toast.push({ tone: "error", text: msg });
+        return null;
+      }
+    },
+    [bridge, onRefreshCatalog, onStatus, toast],
+  );
+
+  const handleCreateCliGroup = useCallback(
+    async (group: CliGroup, autoLaunch: boolean) => {
+      const saved = await handleSaveCliGroup(group);
+      if (!saved) return;
+      openCliGroupWithReveal(saved.id);
+      if (!autoLaunch || !bridge) return;
+      let latest = saved;
+      for (const pane of saved.panes) {
+        try {
+          if (pane.kind === "tui" && pane.identityRef) {
+            const ref = pane.identityRef.identity
+              ? { identity: pane.identityRef.identity }
+              : { harness: pane.identityRef.harness! };
+            const res = await bridge.invoke<OpenTuiResult>("sessions.openTui", {
+              surface: "workbench",
+              ...ref,
+              cwd: pane.worktreePath || pane.cwd,
+              workspaceIsolation: Boolean(pane.workspaceIsolation),
+              cliGroupId: latest.id,
+              cliPaneId: pane.id,
+            });
+            onCliSessionStarted?.(res.session);
+            latest = {
+              ...latest,
+              panes: latest.panes.map((p) =>
+                p.id === pane.id
+                  ? {
+                      ...p,
+                      lastTerminalId: res.session.terminalId,
+                      ...(res.nativeSessionId ? { lastNativeSessionId: res.nativeSessionId } : {}),
+                      ...(res.session.meta?.recordId ? { lastRecordId: res.session.meta.recordId } : {}),
+                    }
+                  : p,
+              ),
+            };
+          } else {
+            const res = await bridge.invoke<{ session: TerminalSessionInfo }>("terminal.open", {
+              surface: "workbench",
+              cwd: pane.worktreePath || pane.cwd,
+              ...(pane.title?.trim() ? { title: pane.title.trim() } : {}),
+              workspaceIsolation: Boolean(pane.workspaceIsolation),
+              cliGroupId: latest.id,
+              cliPaneId: pane.id,
+            });
+            onCliSessionStarted?.(res.session);
+            latest = {
+              ...latest,
+              panes: latest.panes.map((p) =>
+                p.id === pane.id ? { ...p, lastTerminalId: res.session.terminalId } : p,
+              ),
+            };
+          }
+        } catch (err) {
+          toast.push({ tone: "error", text: formatVortexError(err) });
+        }
+      }
+      await handleSaveCliGroup(latest);
+    },
+    [bridge, handleSaveCliGroup, onCliSessionStarted, openCliGroupWithReveal, toast],
+  );
+
+  const handleRenameCliGroupSubmit = useCallback(
+    async (nextTitle: string) => {
+      if (!renameCliTarget) return;
+      await handleSaveCliGroup({ ...renameCliTarget, name: nextTitle.trim() });
+    },
+    [handleSaveCliGroup, renameCliTarget],
+  );
+
+  const handleDeleteCliGroupConfirm = useCallback(async () => {
+    if (!bridge || !deleteCliTarget || deletingCliGroup) return;
+    setDeletingCliGroup(true);
+    try {
+      for (const pane of deleteCliTarget.panes) {
+        const live = matchSessionForPane(deleteCliTarget.id, pane, cliSessions);
+        if (live && live.status === "running") {
+          await bridge.invoke("terminal.kill", { terminalId: live.terminalId }).catch(() => undefined);
+          onCliSessionKilled?.(live.terminalId);
+        }
+      }
+      await bridge.invoke("cliGroups.delete", { groupId: deleteCliTarget.id });
+      if (selectedId === cliGroupSelection(deleteCliTarget.id)) {
+        onSelectId(null);
+      }
+      setDeleteCliTarget(null);
+      await onRefreshCatalog();
+    } catch (err) {
+      const msg = formatVortexError(err);
+      onStatus(msg, true);
+      toast.push({ tone: "error", text: msg });
+    } finally {
+      setDeletingCliGroup(false);
+    }
+  }, [bridge, cliSessions, deleteCliTarget, deletingCliGroup, onCliSessionKilled, onRefreshCatalog, onSelectId, onStatus, selectedId, toast]);
+
+  const handleReorderSections = useCallback(
+    (nextOrder: SidebarSortableSectionId[]) => {
+      if (!bridge) return;
+      void bridge
+        .invoke("listPrefs.setSectionOrder", { sectionOrder: nextOrder })
+        .then(() => onRefreshCatalog())
+        .catch((err) => {
+          const msg = formatVortexError(err);
+          onStatus(msg, true);
+          toast.push({ tone: "error", text: msg });
+        });
+    },
+    [bridge, onRefreshCatalog, onStatus, toast],
+  );
+
+  // Consume external entry navigation into 主工作台「CLI 组」(idempotent per seq)
+  useEffect(() => {
+    if (!loaded || !bridge || !cliGroupsNavRequest) return;
+    if (cliGroupsNavRequest.seq <= handledCliNavSeqRef.current) return;
+    handledCliNavSeqRef.current = cliGroupsNavRequest.seq;
+    const req = cliGroupsNavRequest;
+    onCliGroupsNavHandled?.(req.seq);
+
+    void (async () => {
+      const archivedKeys = new Set(catalog.listPrefs?.archived ?? []);
+      let liveSessions: readonly TerminalSessionInfo[] = cliSessions;
+      let matchedSession = req.terminalId
+        ? liveSessions.find((s) => s.terminalId === req.terminalId)
+        : undefined;
+      if (req.terminalId && !matchedSession) {
+        const listed = await bridge
+          .invoke<{ sessions?: TerminalSessionInfo[] }>("terminal.list", { scope: "workbench" })
+          .catch(() => undefined);
+        if (Array.isArray(listed?.sessions)) {
+          liveSessions = listed.sessions;
+          matchedSession = listed.sessions.find((s) => s.terminalId === req.terminalId);
+          if (matchedSession) onCliSessionStarted?.(matchedSession);
+        }
+      }
+
+      // Bare `tab=cli-groups` navigation without a specific terminal or write-code launch:
+      if (!req.terminalId && req.action !== "write-code") {
+        const preferred =
+          cliGroups.find((g) => !archivedKeys.has(cliGroupListKey(g.id))) ?? cliGroups[0];
+        if (preferred) {
+          openCliGroupWithReveal(preferred.id);
+          return;
+        }
+        const fallbackCwd =
+          req.cwd?.trim() ||
+          catalog.workspaces.find((w) => !w.archived && !w.rootMissing && w.rootPath?.trim())?.rootPath?.trim() ||
+          "/";
+        const paneId = makeCliId("pane");
+        const now = new Date().toISOString();
+        const created = await handleSaveCliGroup({
+          id: QUICK_CLI_GROUP_ID,
+          name: t("written.cli.quickGroupName", "快速终端组"),
+          defaultCwd: fallbackCwd,
+          layout: { type: "leaf", paneId },
+          panes: [{ id: paneId, kind: "shell", cwd: fallbackCwd, workspaceIsolation: false }],
+          activePaneId: paneId,
+          createdAt: now,
+          updatedAt: now,
+        });
+        if (created) openCliGroupWithReveal(created.id);
+        return;
+      }
+
+      const effectiveCwd =
+        req.cwd?.trim() ||
+        matchedSession?.cwd?.trim() ||
+        catalog.workspaces.find((w) => !w.archived && !w.rootMissing && w.rootPath?.trim())?.rootPath?.trim() ||
+        "/";
+      const resolution = resolveTargetCliGroupForExternalLaunch(cliGroups, archivedKeys, {
+        terminalId: req.terminalId,
+        cwd: effectiveCwd,
+        sessionMeta: matchedSession?.meta,
+      });
+
+      if (resolution.kind === "existing-pane") {
+        const existingGroup = cliGroups.find((g) => g.id === resolution.groupId);
+        if (existingGroup && existingGroup.activePaneId !== resolution.paneId) {
+          await handleSaveCliGroup({
+            ...existingGroup,
+            activePaneId: resolution.paneId,
+            zoomedPaneId: existingGroup.zoomedPaneId ? resolution.paneId : undefined,
+          });
+        }
+        openCliGroupWithReveal(resolution.groupId);
+        return;
+      }
+
+      const paneId = makeCliId("pane");
+      const targetGroupId = resolution.groupId;
+      let newPane: CliGroupPane;
+
+      if (matchedSession) {
+        const ref = buildCliPaneIdentityRef(matchedSession.meta);
+        const isTui = matchedSession.kind === "tui" && Boolean(ref);
+        newPane = {
+          id: paneId,
+          kind: isTui ? "tui" : "shell",
+          title: matchedSession.meta?.identityName || matchedSession.title || undefined,
+          cwd: matchedSession.cwd || effectiveCwd,
+          ...(isTui && ref ? { identityRef: ref } : {}),
+          workspaceIsolation: Boolean(matchedSession.meta?.workspaceIsolation),
+          ...(matchedSession.meta?.nativeSessionId ? { lastNativeSessionId: matchedSession.meta.nativeSessionId } : {}),
+          ...(matchedSession.meta?.recordId ? { lastRecordId: matchedSession.meta.recordId } : {}),
+          lastTerminalId: matchedSession.terminalId,
+        };
+      } else {
+        // Onboarding "直接写代码": zero-friction direct launch into target group
+        const preferredHarness = req.selectedHarnessId
+          ? standardIdentities.find(
+              (item) =>
+                item.harnessId === req.selectedHarnessId &&
+                (!item.targetId ||
+                  !catalog.adapterCapabilities?.[item.targetId] ||
+                  supportsTuiLaunch(catalog.adapterCapabilities[item.targetId])),
+            )
+          : undefined;
+        let launchedSession: TerminalSessionInfo | undefined;
+        let nativeSessionId: string | undefined;
+        let recordId: string | undefined;
+        const launchRef =
+          preferredHarness?.ref?.identity
+            ? { identity: preferredHarness.ref.identity }
+            : preferredHarness?.ref?.harness
+              ? { harness: preferredHarness.ref.harness }
+              : req.selectedHarnessId
+                ? { harness: req.selectedHarnessId }
+                : undefined;
+        try {
+          if (launchRef) {
+            const res = await bridge.invoke<OpenTuiResult>("sessions.openTui", {
+              surface: "workbench",
+              ...launchRef,
+              cwd: effectiveCwd,
+              workspaceIsolation: false,
+              cliGroupId: targetGroupId,
+              cliPaneId: paneId,
+            });
+            launchedSession = res.session;
+            nativeSessionId = res.nativeSessionId ?? undefined;
+            recordId = res.session.meta?.recordId;
+          } else {
+            const res = await bridge.invoke<{ session: TerminalSessionInfo }>("terminal.open", {
+              surface: "workbench",
+              cwd: effectiveCwd,
+              workspaceIsolation: false,
+              cliGroupId: targetGroupId,
+              cliPaneId: paneId,
+            });
+            launchedSession = res.session;
+          }
+          if (launchedSession) onCliSessionStarted?.(launchedSession);
+        } catch (err) {
+          toast.push({ tone: "error", text: formatVortexError(err) });
+        }
+        newPane = {
+          id: paneId,
+          kind: launchRef ? "tui" : "shell",
+          cwd: effectiveCwd,
+          ...(launchRef ? { identityRef: launchRef } : {}),
+          workspaceIsolation: false,
+          ...(nativeSessionId ? { lastNativeSessionId: nativeSessionId } : {}),
+          ...(recordId ? { lastRecordId: recordId } : {}),
+          ...(launchedSession ? { lastTerminalId: launchedSession.terminalId } : {}),
+        };
+      }
+
+      if (resolution.kind === "append-group") {
+        const target = cliGroups.find((g) => g.id === resolution.groupId);
+        if (target) {
+          const updated = appendPaneToGroup(target, newPane);
+          if (updated) {
+            const saved = await handleSaveCliGroup(updated);
+            if (saved) openCliGroupWithReveal(saved.id);
+            return;
+          }
+        }
+      }
+
+      const now = new Date().toISOString();
+      const created = await handleSaveCliGroup({
+        id: targetGroupId,
+        name:
+          targetGroupId === QUICK_CLI_GROUP_ID
+            ? t("written.cli.quickGroupName", "快速终端组")
+            : `${t("written.cli.quickGroupName", "快速终端组")} · ${cliGroups.length + 1}`,
+        defaultCwd: effectiveCwd,
+        layout: { type: "leaf", paneId },
+        panes: [newPane],
+        activePaneId: paneId,
+        createdAt: now,
+        updatedAt: now,
+      });
+      if (created) openCliGroupWithReveal(created.id);
+    })();
+  }, [
+    bridge,
+    catalog.adapterCapabilities,
+    catalog.listPrefs?.archived,
+    catalog.workspaces,
+    cliGroups,
+    cliGroupsNavRequest,
+    cliSessions,
+    handleSaveCliGroup,
+    loaded,
+    onCliGroupsNavHandled,
+    onCliSessionStarted,
+    openCliGroupWithReveal,
+    standardIdentities,
+    toast,
+  ]);
 
   const handleTogglePin = useCallback(
     (key: string, nextPinned: boolean) => {
@@ -729,7 +1143,7 @@ export function ChatWorkbenchPage({
         listLoading={!loaded}
         searchValue={search}
         onSearchChange={setSearch}
-        searchPlaceholder={t("written.sidebar.searchPh", "搜索项目组、秘书、接力线程…")}
+        searchPlaceholder={t("written.sidebar.searchPhAll", "搜索项目组、秘书、接力线程、CLI 组…")}
         mode={effectiveDesktopMode}
         onModeChange={(next) => setDesktopMode(next === "list" ? "split" : next)}
         snapDistance={0}
@@ -753,6 +1167,8 @@ export function ChatWorkbenchPage({
             groups={catalog.groups}
             secretaries={secretaries}
             relayThreads={relayThreads}
+            cliGroups={cliGroups}
+            cliSessions={cliSessions}
             identities={standardIdentities}
             idleAlerts={catalog.idleAlerts ?? []}
             listPrefs={catalog.listPrefs}
@@ -766,14 +1182,17 @@ export function ChatWorkbenchPage({
             onSelectGroup={openWorkspace}
             onSelectSecretary={openSecretary}
             onSelectRelay={openRelay}
+            onSelectCliGroup={openCliGroup}
             onManageSecretaries={() => onNavigateSection({ pageId: "written-secretary", section: "secretary" })}
             onCreateSecretary={openCreateSecretary}
             onCreateGroup={openCreateGroup}
+            onCreateCliGroup={() => setCreateCliGroupOpen(true)}
             onOpenSecretaryConfig={(id) => onNavigateSection({ pageId: "written-secretary", section: "secretary", secretaryId: id })}
             onOpenGroupConfig={(wsId) => onNavigateSection({ pageId: "written-groups", section: "groups", workspaceId: wsId })}
             onCreateRelay={openCreateRelay}
             onTogglePin={handleTogglePin}
             onToggleArchive={handleToggleArchive}
+            onReorderSections={handleReorderSections}
             archivingCompleted={archivingCompleted}
             onArchiveCompleted={handleArchiveCompleted}
             onGroupLifecycle={handleGroupLifecycle}
@@ -788,10 +1207,28 @@ export function ChatWorkbenchPage({
               }
               setDeleteTarget(thread);
             }}
+            onCliGroupRename={(grp) => setRenameCliTarget(grp)}
+            onCliGroupDelete={(grp) => setDeleteCliTarget(grp)}
           />
         }
         detail={
-          activeRelay ? (
+          selectedCliGroup ? (
+            <CliGroupWorkspaceView
+              key={selectedCliGroup.id}
+              group={selectedCliGroup}
+              sessions={cliSessions}
+              identities={standardIdentities}
+              adapterCapabilities={catalog.adapterCapabilities}
+              visible={visible && detailVisible}
+              onBack={mobileBack}
+              onSaveGroup={handleSaveCliGroup}
+              onRenameGroup={(grp) => setRenameCliTarget(grp)}
+              onDeleteGroup={(grp) => setDeleteCliTarget(grp)}
+              onSessionStarted={(session) => onCliSessionStarted?.(session)}
+              onSessionKilled={(tid) => onCliSessionKilled?.(tid)}
+              onStatus={onStatus}
+            />
+          ) : activeRelay ? (
             <RelayWorkspaceView
               key={`${activeRelay.workspaceId}:${activeRelay.threadId}`}
               previews={previews}
@@ -878,7 +1315,8 @@ export function ChatWorkbenchPage({
           ) : catalogError != null &&
             catalog.groups.length === 0 &&
             (catalog.secretaries?.length ?? 0) === 0 &&
-            (catalog.relayThreads?.length ?? 0) === 0 ? (
+            (catalog.relayThreads?.length ?? 0) === 0 &&
+            cliGroups.length === 0 ? (
             <div className="written-empty-center">
               <ActionableErrorNotice
                 error={catalogError}
@@ -923,6 +1361,10 @@ export function ChatWorkbenchPage({
                         <Button onClick={openCreateSecretary}>
                           <Icon name="plus" />
                           <span>{t("written.sec.new", "新建秘书")}</span>
+                        </Button>
+                        <Button onClick={() => setCreateCliGroupOpen(true)}>
+                          <Icon name="terminal" />
+                          <span>{t("written.cli.emptyCta", "新建 CLI 组")}</span>
                         </Button>
                         <Button onClick={() => onNavigateSection({ pageId: "written-templates", section: "templates", tab: "market" })}>
                           <Icon name="globe" />
@@ -1027,6 +1469,55 @@ export function ChatWorkbenchPage({
           if (!archivingStopActive) setArchiveStopTarget(null);
         }}
         onConfirm={() => void handleConfirmArchiveStopActive()}
+      />
+
+      <CliGroupCreateDialog
+        open={createCliGroupOpen}
+        workspaces={catalog.workspaces}
+        identities={standardIdentities}
+        adapterCapabilities={catalog.adapterCapabilities}
+        onClose={() => setCreateCliGroupOpen(false)}
+        onCreate={handleCreateCliGroup}
+      />
+
+      <RelayRenameDialog
+        open={Boolean(renameCliTarget)}
+        initialTitle={renameCliTarget?.name ?? ""}
+        onClose={() => setRenameCliTarget(null)}
+        onSubmit={handleRenameCliGroupSubmit}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteCliTarget)}
+        title={
+          deleteCliTarget
+            ? t("written.cli.confirmDeleteGroupTitle", "删除 CLI 组「{name}」？", {
+                name: deleteCliTarget.name,
+              })
+            : ""
+        }
+        text={(() => {
+          if (!deleteCliTarget) return "";
+          const runningCount = summarizeCliGroupRuntime(deleteCliTarget, cliSessions).runningCount;
+          return runningCount > 0
+            ? t(
+                "written.cli.confirmDeleteGroupRunning",
+                "组内仍有 {count} 个运行中的终端窗格。删除将先终止这些进程并移除组布局配置（不会删除本地代码文件）。",
+                { count: runningCount },
+              )
+            : t(
+                "written.cli.confirmDeleteGroupIdle",
+                "将移除该 CLI 组的分屏布局与元数据（不会删除本地代码文件）。",
+              );
+        })()}
+        confirmLabel={t("written.action.delete", "删除")}
+        cancelLabel={t("written.action.cancel", "取消")}
+        danger
+        busy={deletingCliGroup}
+        onCancel={() => {
+          if (!deletingCliGroup) setDeleteCliTarget(null);
+        }}
+        onConfirm={() => void handleDeleteCliGroupConfirm()}
       />
     </div>
   );

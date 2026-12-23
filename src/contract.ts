@@ -11,11 +11,15 @@ import { parseFallbackIdentityHints } from './market-identity-match.js';
 import { SECRETARY_MENTION_PREFIX } from './rules.js';
 import { SECRETARY_PERMISSION_DOMAINS } from './secretary-permissions.js';
 import { scheduleTaskInputSchema } from './scheduled-tasks.js';
+export type { CliGroup, CliGroupInput, CliGroupLayoutNode, CliGroupPane, CliGroupPaneKind } from './cli-groups.js';
 export type { SecretaryMediaAttachment } from './secretary-store.js';
 export type { AskUserAnswerEntry, AskUserPendingItem, AskUserQuestion, AskUserScope } from './ask-user.js';
 export type { WorkspaceCleanupSummary, WorkspaceInspectTargetsResult, WorkspaceOwnership, WorkspaceTargetMode } from '@hikoo-core/ai-law-contracts';
 
 export const PLUGIN_ID = 'hikoo.as-ai-has-written';
+export const LIST_PREFS_SECTION_IDS = ['secretary', 'group', 'relay', 'cli'] as const;
+export type SidebarSortableSectionId = (typeof LIST_PREFS_SECTION_IDS)[number];
+export type ListPrefs = { pinned: string[]; archived: string[]; sectionOrder: SidebarSortableSectionId[] };
 export const ECHOES_PLUGIN_ID = 'hikoo.echoes-of-ai';
 export const PLUGIN_NAME = '如AI所书 · As AI Has Written';
 export const PLUGIN_MANIFEST: PluginManifest = {
@@ -405,6 +409,8 @@ const groupTools = {
     'Acknowledge only the previously read endSeq, then read up to 50 messages. Omit ackSeq to replay unread messages.', { idempotentHint: true }),
   list_members: mcpTool(noArgs,
     'List group members, bound secretaries, live session states, queued deliveries, cwd, repositories, worktrees, and idle-monitoring settings. Secretary contact tokens are returned to the lead and to other members when allowNonLeadSecretaryContact is enabled.', { readOnlyHint: true }),
+  list_identities: mcpTool(noArgs,
+    'Lead only: list saved identities and default harness bindings with their availability and capabilities.', { readOnlyHint: true }),
   manage_worktree: mcpTool(manageWorktreeSchema,
     'List, create or remove a worktree for your seat. The lead can specify another member. Read-only seats can list worktrees.'),
   request_boundary_access: mcpTool(boundaryRequestSchema,
@@ -446,12 +452,13 @@ const groupTools = {
   }), 'Lead full control only: update group name, rules, shared tools, lifecycle, patrol, idle watch or session rotation. Omitted fields are preserved.'),
   configure_member: mcpTool(z.strictObject({
     memberId: hikooIdSchema, name: nonEmptyStringSchema.optional(), role: z.string().optional(),
+    identity: hikooIdSchema.optional(),
     instructions: z.string().nullable().optional(), tools: z.array(selectionSchema).optional(),
     permissionMode: executionPermissionModeSchema.nullable().optional(),
     memoryMode: memberMemoryModeSchema.optional(),
     fallbackIdentities: fallbackIdentitiesSchema.optional(),
     disabled: z.boolean().optional(), remove: z.boolean().optional(),
-  }), 'Lead full control only: update a member in this group. Use null to clear instructions. The Lead cannot disable or remove itself. Set fallbackIdentities to up to 8 distinct saved identity IDs in preference order, or pass [] to clear it.'),
+  }), 'Lead full control only: update a member in this group. Set identity to an available ID from list_identities to rebind an idle non-lead member. Use null to clear instructions. The Lead cannot disable or remove itself. Set fallbackIdentities to up to 8 distinct saved identity IDs in preference order, or pass [] to clear it.'),
   start_member: mcpTool(memberTarget.extend({ enable: z.boolean().optional() }),
     'Lead only: start or resume an existing group member session. Pass enable: true to re-enable a disabled member before starting.', { idempotentHint: true }),
   stop_member: mcpTool(memberTarget.extend({ disable: z.boolean().optional(), remove: z.boolean().optional() }),
@@ -507,7 +514,6 @@ export type { MessagePart, Message, Delivery, SecretaryAuthor } from './rules.js
 export type { ProgressStatus, ProgressStepStatus, ProgressStep, ProgressDocument, ProgressReadResult } from './progress.js';
 export type { DocSummary, DocThreadGroup } from './docs.js';
 export type { LocalFileReadInput, LocalFileReadResult } from './local-file.js';
-export type { ListPrefs } from './list-prefs.js';
 export type { TuiHistorySupplement, TuiTakeoverInfo, TuiTakeoverState, TuiTakeoverStatus } from './tui-takeover.js';
 export type { LiveTurnSnapshot, ContextNotice } from './live-turns.js';
 export type { DirectFailure } from './members.js';

@@ -242,7 +242,9 @@ test('workspace and list archives check pending sessions and keep their state on
       await assert.rejects(archive(), /Core stop failed/);
       assert.notEqual((await readWorkspaceFile(f.root))?.archived, true);
       assert.deepEqual(await readGroup(f.root), initial);
-      assert.deepEqual((await f.rpc<{ listPrefs: unknown }>('groups.list')).listPrefs, { pinned: [], archived: [] });
+      assert.deepEqual((await f.rpc<{ listPrefs: unknown }>('groups.list')).listPrefs, {
+        pinned: [], archived: [], sectionOrder: ['secretary', 'group', 'relay', 'cli'],
+      });
       failStop = false;
       await archive();
       assert.equal((await readWorkspaceFile(f.root))?.archived, true);

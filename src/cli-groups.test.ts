@@ -1,0 +1,168 @@
+import { strict as assert } from 'node:assert';
+import { mkdir, readFile, realpath, stat, symlink, writeFile } from 'node:fs/promises';
+import { join, sep } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { notFound } from '@hikoo-core/ai-law-contracts';
+import { createWorkspace } from '@hikoo-core/ai-scroll-spec';
+import { runSafeGit } from '@hikoo-core/ai-tide-core';
+import { capabilityStub, fixtureContext, fixturePlugin, groupFixture } from '../testing/groups.js';
+
+const sections = ['secretary', 'group', 'relay', 'cli'];
+const quickGroup = {
+  id: 'quick-terminals', name: 'Quick terminals',
+  layout: { type: 'leaf', paneId: 'shell' }, panes: [{ id: 'shell', kind: 'shell', cwd: '/' }],
+};
+
+async function setup(t: TestContext) {
+  const f = await groupFixture(t, null);
+  const data = join(f.home, 'plugin-data');
+  await mkdir(data, { recursive: true });
+  const app = await fixturePlugin(t, fixtureContext(f.home, f.store.host, data));
+  return { ...f, ...app, data };
+}
+
+test('a legacy list-prefs file retains its keys and gets a complete section order', async t => {
+  const { data, rpc, reload } = await setup(t);
+  const file = join(data, 'list-prefs.json');
+  const legacy = { specVersion: '1', pinned: ['group:team', 'group:team'], archived: ['group:team', 'secretary:old'] };
+  await writeFile(file, JSON.stringify(legacy));
+  const read = async () => (await rpc<{ listPrefs: unknown }>('groups.list')).listPrefs;
+  assert.deepEqual(await read(), { pinned: ['group:team'], archived: ['secretary:old'], sectionOrder: sections });
+
+  await writeFile(file, JSON.stringify({ ...legacy, sectionOrder: ['cli', 'unknown', 'cli', 'relay'] }));
+  assert.deepEqual(await read(), { pinned: ['group:team'], archived: ['secretary:old'], sectionOrder: ['cli', 'relay', 'secretary', 'group'] });
+  const reordered = ['relay', 'cli', 'group', 'secretary'];
+  await rpc('listPrefs.setSectionOrder', { sectionOrder: reordered });
+  await assert.rejects(rpc('listPrefs.setSectionOrder', { sectionOrder: ['cli', 'cli', 'group', 'secretary'] }), { code: 'INVALID_ARGUMENT' });
+  await rpc('listPrefs.set', { key: 'cli:quick-terminals', pinned: true });
+  await reload();
+  assert.deepEqual(await read(), { pinned: ['group:team', 'cli:quick-terminals'], archived: ['secretary:old'], sectionOrder: reordered });
+});
+
+test('CLI groups save concurrently, reject invalid layouts, and delete their sidebar preference', async t => {
+  const { data, rpc, reload } = await setup(t);
+  const save = (group: Record<string, unknown>) => rpc('cliGroups.save', { group });
+  const list = async () => (await rpc<{ cliGroups: { id: string; name: string; createdAt: string; updatedAt: string }[] }>('cliGroups.list')).cliGroups;
+  await assert.rejects(rpc('cliGroups.save', { group: quickGroup }, { callerKind: 'ui', callerId: 'another.plugin' }), { code: 'FORBIDDEN' });
+  await Promise.all([save(quickGroup), save({ ...quickGroup, id: 'second' })]);
+  const before = await list();
+  assert.deepEqual(before.map(({ id }) => id), ['quick-terminals', 'second']);
+
+  const secondPane = { id: 'agent', kind: 'tui', cwd: '/', identityRef: { identity: 'dev' } };
+  const split = { type: 'split', id: 'split', direction: 'horizontal', ratio: 0.5, first: quickGroup.layout,
+    second: { type: 'leaf', paneId: 'agent' } };
+  const panes = [...quickGroup.panes, secondPane];
+  let deep: Record<string, unknown> = quickGroup.layout;
+  for (let n = 0; n < 40; n++) deep = { ...split, first: deep };
+  for (const invalid of [
+    { ...quickGroup, panes: [] },
+    { ...quickGroup, panes: Array.from({ length: 9 }, (_, i) => ({ ...quickGroup.panes[0], id: `pane-${i}` })) },
+    { ...quickGroup, layout: { ...split, ratio: 0.1 }, panes },
+    { ...quickGroup, layout: { ...split, second: quickGroup.layout }, panes },
+    { ...quickGroup, layout: split, panes: [quickGroup.panes[0], quickGroup.panes[0]] },
+    { ...quickGroup, layout: deep, panes },
+    { ...quickGroup, layout: split, panes: [quickGroup.panes[0], { ...secondPane, identityRef: { identity: 'dev', harness: 'test-cli' } }] },
+    { ...quickGroup, panes: [{ ...quickGroup.panes[0], identityRef: { harness: 'test-cli' } }] },
+  ]) await assert.rejects(save(invalid), { code: 'INVALID_ARGUMENT' });
+  assert.deepEqual(await list(), before);
+  const file = join(data, 'cli-groups.json');
+  if (process.platform !== 'win32') assert.equal((await stat(file)).mode & 0o777, 0o600);
+  await save({ ...quickGroup, name: 'Renamed', layout: split, panes, activePaneId: 'agent' });
+  await reload();
+  const after = await list();
+  assert.equal(after[0].name, 'Renamed');
+  assert.equal(after[0].createdAt, before[0].createdAt);
+  assert.deepEqual((await rpc<{ cliGroups: unknown }>('groups.list')).cliGroups, after);
+
+  await rpc('listPrefs.set', { key: 'cli:quick-terminals', archived: true });
+  assert.deepEqual(await rpc('cliGroups.delete', { groupId: 'quick-terminals' }), { deleted: true, cliGroups: [after[1]] });
+  const prefs = JSON.parse(await readFile(join(data, 'list-prefs.json'), 'utf8'));
+  assert.deepEqual([prefs.pinned, prefs.archived], [[], []]);
+  assert.deepEqual(await rpc('cliGroups.delete', { groupId: 'quick-terminals' }), { deleted: false, cliGroups: [after[1]] });
+});
+
+test('groups.list still shows the workbench when the CLI groups file cannot be read', async t => {
+  const { data, rpc } = await setup(t);
+  await writeFile(join(data, 'cli-groups.json'), 'invalid JSON');
+  assert.deepEqual((await rpc<{ cliGroups: unknown }>('groups.list')).cliGroups, []);
+  await assert.rejects(rpc('cliGroups.list'));
+});
+
+test('retrying a CLI group delete clears the sidebar preference after a storage failure', async t => {
+  const { data, rpc } = await setup(t);
+  await rpc('cliGroups.save', { group: quickGroup });
+  await rpc('listPrefs.set', { key: 'cli:quick-terminals', pinned: true });
+  const prefsFile = join(data, 'list-prefs.json'), original = await readFile(prefsFile, 'utf8');
+  await writeFile(prefsFile, '{');
+  await assert.rejects(rpc('cliGroups.delete', { groupId: quickGroup.id }));
+  assert.deepEqual(await rpc('cliGroups.list'), { cliGroups: [] });
+  await writeFile(prefsFile, original);
+  assert.deepEqual(await rpc('cliGroups.delete', { groupId: quickGroup.id }), { deleted: false, cliGroups: [] });
+  assert.deepEqual(JSON.parse(await readFile(prefsFile, 'utf8')).pinned, []);
+});
+
+async function gitFixture(base: string) {
+  const repo = join(base, 'local Git project');
+  const cwd = join(repo, 'nested directory');
+  await mkdir(cwd, { recursive: true });
+  await runSafeGit(repo, ['init', '-b', 'main']);
+  await writeFile(join(cwd, 'file.txt'), 'workspace data');
+  await runSafeGit(repo, ['add', '.']);
+  await runSafeGit(repo, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Initial']);
+  return { repo: await realpath(repo), cwd };
+}
+
+test('standalone CLI worktrees keep their group and pane paths, reject aliases, and support safe retry', async t => {
+  const { base, home, rpc } = await setup(t);
+  const { repo, cwd } = await gitFixture(base);
+  const path = join(await realpath(home), 'cli-worktrees', 'quick-terminals', 'shell');
+  const args = { cwd, groupId: 'quick-terminals', paneId: 'shell', branch: 'feature/cli-pane', from: 'main' };
+  const create = (input = args) => rpc('cliGroups.createPaneWorktree', input);
+  assert.deepEqual(await rpc('cliGroups.inspectGitCwd', { cwd: base }), { isGitRepo: false });
+  assert.deepEqual(await rpc('cliGroups.inspectGitCwd', { cwd }), { isGitRepo: true, gitRoot: repo, currentBranch: 'main' });
+  await assert.rejects(create({ ...args, groupId: '../escape' }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(create({ ...args, branch: 'broken branch' }), { code: 'FAILED_PRECONDITION' });
+
+  const expected = { path, branch: 'feature/cli-pane', gitRoot: repo };
+  assert.deepEqual(await Promise.all([create(), create()]), [expected, expected]);
+  assert.equal(await readFile(join(path, 'nested directory', 'file.txt'), 'utf8'), 'workspace data');
+  assert.equal((await runSafeGit(path, ['branch', '--show-current'])).trim(), args.branch);
+  assert.equal((await runSafeGit(repo, ['branch', '--show-current'])).trim(), 'main');
+  await assert.rejects(create({ ...args, branch: 'another' }), { code: 'FAILED_PRECONDITION', details: { code: 'WORKTREE_DIR_EXISTS', path } });
+
+  const outside = join(base, 'outside');
+  await mkdir(outside);
+  await symlink(outside, join(await realpath(home), 'cli-worktrees', 'alias'), 'junction');
+  await assert.rejects(create({ ...args, groupId: 'alias', branch: 'outside-branch' }), { code: 'FAILED_PRECONDITION' });
+  assert.equal(await runSafeGit(repo, ['branch', '--list', 'outside-branch']), '');
+  await assert.rejects(stat(join(outside, 'shell')), { code: 'ENOENT' });
+});
+
+test('a registered repository routes CLI pane worktrees through Library with local Git fallback', async t => {
+  const { base, home, store, rpc } = await setup(t);
+  const { repo, cwd } = await gitFixture(base), root = join(base, 'registered');
+  await mkdir(root);
+  await createWorkspace(home, { id: 'registered', name: 'Registered', rootPath: root, repos: [{ id: 'app', path: repo }] });
+  const calls: string[] = [], host = store.host, original = host.callCapability.bind(host);
+  host.callCapability = capabilityStub((method, params, capability, pluginId) => {
+    if (capability === 'workspaces') {
+      assert.equal(pluginId, 'hikoo.library-of-ai');
+      assert.equal(params.workspaceId, 'registered');
+      calls.push(method);
+      throw notFound('Missing Library in this fixture.', { capability, pluginId });
+    }
+    return original(capability, method, params, pluginId ? { pluginId } : undefined);
+  });
+  assert.deepEqual(await rpc('cliGroups.inspectGitCwd', { cwd }),
+    { isGitRepo: true, gitRoot: repo, currentBranch: 'main', workspaceId: 'registered', repoId: 'app', repoName: 'app' });
+  const args = { cwd, groupId: 'quick-terminals', paneId: 'shell' };
+  const result = await rpc<{ path: string; gitRoot: string; branch: string; workspaceId: string; repoId: string }>('cliGroups.createPaneWorktree', args);
+  assert.deepEqual(calls, ['branches.create', 'worktrees.create']);
+  assert.deepEqual([result.gitRoot, result.workspaceId, result.repoId], [repo, 'registered', 'app']);
+  assert.ok(result.path.startsWith(join(await realpath(root), 'worktrees') + sep));
+  assert.equal(await readFile(join(result.path, 'nested directory', 'file.txt'), 'utf8'), 'workspace data');
+  assert.deepEqual(await rpc('cliGroups.createPaneWorktree', args), result);
+  assert.deepEqual(calls, ['branches.create', 'worktrees.create']);
+  const linked = await rpc<{ workspaceId: string; repoId: string }>('cliGroups.inspectGitCwd', { cwd: result.path });
+  assert.deepEqual([linked.workspaceId, linked.repoId], ['registered', 'app']);
+});

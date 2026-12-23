@@ -214,7 +214,8 @@ const groupExtrasSchema = z.object({
 });
 const storedGroupExtrasSchema = groupExtrasSchema.extend({ fallback: storedFallbackConfigSchema.optional() });
 
-export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored', transitionMemberId?: string): ProjectGroup {
+export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored', transitionMemberId?: string,
+  clearFallbackMemberIds?: ReadonlySet<string>): ProjectGroup {
   if (previous !== 'stored' && value && typeof value === 'object' && !Array.isArray(value)) {
     const document = { ...value } as Document;
     if (document.avatar === '' || document.avatar === null) delete document.avatar;
@@ -250,10 +251,11 @@ export function groupDocument(value: unknown, previous?: ProjectGroup | 'stored'
     const old = previous === 'stored' ? undefined : previous?.members.find(row => row.id === member.id);
     const sameBinding = old && old.identity === member.identity && old.harness === member.harness;
     const readRuntime = previous === 'stored' || transitionMemberId === member.id;
-    const fallbackRun = readRuntime
+    const clearFallback = clearFallbackMemberIds?.has(member.id);
+    const fallbackRun = clearFallback ? undefined : readRuntime
       ? parseWithSchema(fallbackRunSchema.optional(), run, 'member.fallbackRun')
       : sameBinding ? old.fallbackRun : undefined;
-    const fallbackOrigin: CoreIdentityRef | undefined = readRuntime
+    const fallbackOrigin: CoreIdentityRef | undefined = clearFallback ? undefined : readRuntime
       ? parseWithSchema(fallbackOriginSchema.optional(), origin, 'member.fallbackOrigin')
       : sameBinding ? old.fallbackOrigin : undefined;
     const identities = parseWithSchema(fallbackIdentitiesSchema.optional(),
@@ -849,7 +851,8 @@ export class GroupStore {
       authorize?: (previous: ProjectGroup, next: ProjectGroup) => void | Promise<void>;
       onInactiveSaved?: InactiveGroupSaved;
       orgChart?: OrgChartChange;
-      when?: (project: Project) => Promise<boolean>; resumeProgressBy?: string; fallbackTransitionMemberId?: string },
+      when?: (project: Project) => Promise<boolean>; resumeProgressBy?: string; fallbackTransitionMemberId?: string;
+      clearFallbackMemberIds?: ReadonlySet<string> },
   ) {
     const key = id(workspaceId);
     return this.queue.run(key, async () => {
@@ -859,12 +862,12 @@ export class GroupStore {
       if (options?.when && !await options.when(project)) {
         return { workspaceId: registeredId, group: previous, removed: [], newlyDisabled: [], idleActivity: false, idleActivityMembers: [] };
       }
-      const next = groupDocument(change(previous), previous, options?.fallbackTransitionMemberId);
+      const next = groupDocument(await change(previous), previous, options?.fallbackTransitionMemberId, options?.clearFallbackMemberIds);
       const coSecretaryIds = coSecretaries(next.coSecretaryIds ?? previous.coSecretaryIds, next.secretaryId);
       if (coSecretaryIds !== undefined) next.coSecretaryIds = coSecretaryIds;
       await options?.authorize?.(previous, next);
       await validateSecretaryBindings(next, options?.validateSecretary);
-      let toolSourcesChanged = !isDeepStrictEqual(previous.sharedTools, next.sharedTools);
+      let toolSourcesChanged = Boolean(options?.clearFallbackMemberIds?.size) || !isDeepStrictEqual(previous.sharedTools, next.sharedTools);
       const members = next.members.map(m => {
         const old = previous.members.find(old => old.id === m.id);
         if (!old) requireNewMemberId(m.id);
@@ -1028,6 +1031,7 @@ export class GroupStore {
     return event;
   }
   changed(workspaceId: string, details?: { idleAlert?: boolean; docsChanged?: boolean; progressChanged?: boolean; secretaryChanged?: boolean; groupChanged?: boolean; secretaryId?: string; listPrefsChanged?: boolean; orgChartChanged?: boolean;
+    cliGroupsChanged?: boolean;
     chatChanged?: boolean; filesChanged?: boolean; eventType?: GroupEvent['type']; lastActivityAt?: string }) {
     if (details?.groupChanged === true) this.invalidateGroupBindings();
     const payload = { workspaceId, ...details };

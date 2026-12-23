@@ -10,8 +10,8 @@ import {
 } from "./sidebar-section-state.js";
 
 describe("sidebar section auto-expand & manual collapse override", () => {
-  test("orders sidebar sections as pinned -> secretary -> group -> relay -> archived", () => {
-    assert.deepEqual(SIDEBAR_SECTION_ORDER, ["pinned", "secretary", "group", "relay", "archived"]);
+  test("orders sidebar sections as pinned -> secretary -> group -> relay -> cli -> archived", () => {
+    assert.deepEqual(SIDEBAR_SECTION_ORDER, ["pinned", "secretary", "group", "relay", "cli", "archived"]);
   });
 
   test("resolves the mutually exclusive section containing selectedId", () => {

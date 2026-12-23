@@ -1,29 +1,47 @@
 import { join } from 'node:path';
 import { invalidArgument, isValidHikooId, isVortexError } from '@hikoo-core/ai-law-contracts';
 import { readJsonValidated, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
-import { PLUGIN_ID } from './contract.js';
+import { LIST_PREFS_SECTION_IDS, PLUGIN_ID, type ListPrefs, type SidebarSortableSectionId } from './contract.js';
 import type { GroupStore } from './store.js';
+
+export { LIST_PREFS_SECTION_IDS, type ListPrefs, type SidebarSortableSectionId } from './contract.js';
 
 const listKey = z.string().refine(key => {
   const [kind, ...ids] = key.split(':');
   return ids.length === (kind === 'relay' ? 2 : 1)
-    && (kind === 'group' || kind === 'secretary' || kind === 'relay')
+    && LIST_PREFS_SECTION_IDS.some(section => section === kind)
     && ids.every(isValidHikooId);
 }, 'Invalid list preference key.');
 
+const sectionId = z.enum(LIST_PREFS_SECTION_IDS);
 const storedPrefs = z.object({
   specVersion: z.string().regex(/^1(?:\.\d+){0,2}$/),
   pinned: z.array(listKey).default([]),
   archived: z.array(listKey).default([]),
+  sectionOrder: z.unknown().optional(),
 });
 
-export type ListPrefs = { pinned: string[]; archived: string[] };
+function normalizeSectionOrder(value: unknown): SidebarSortableSectionId[] {
+  const order = new Set<SidebarSortableSectionId>();
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const parsed = sectionId.safeParse(item);
+      if (parsed.success) order.add(parsed.data);
+    }
+  }
+  for (const id of LIST_PREFS_SECTION_IDS) order.add(id);
+  return [...order];
+}
 
 export const listPrefsSetInput = z.strictObject({
   key: listKey, pinned: z.boolean().optional(), archived: z.boolean().optional(), stopActive: z.boolean().optional(),
 }).refine(({ pinned, archived }) => pinned !== undefined || archived !== undefined, 'Set pinned or archived.');
 export const listPrefsSetManyInput = z.strictObject({ items: z.array(listPrefsSetInput).min(1) })
   .refine(({ items }) => new Set(items.map(({ key }) => key)).size === items.length, 'List preference keys must be unique.');
+export const listPrefsSetSectionOrderInput = z.strictObject({
+  sectionOrder: z.array(sectionId).length(LIST_PREFS_SECTION_IDS.length)
+    .refine(order => new Set(order).size === order.length, 'Section IDs must be unique.'),
+});
 
 export class ListPrefsStore {
   private readonly file: string;
@@ -43,7 +61,7 @@ export class ListPrefsStore {
     const saved = await readJsonValidated(this.file, storedPrefs);
     const pinned = new Set(saved?.pinned);
     const archived = new Set(saved?.archived.filter(key => !pinned.has(key)));
-    return { pinned: [...pinned], archived: [...archived] };
+    return { pinned: [...pinned], archived: [...archived], sectionOrder: normalizeSectionOrder(saved?.sectionOrder) };
   }
 
   read(): Promise<ListPrefs> {
@@ -54,6 +72,10 @@ export class ListPrefsStore {
     await writeJsonAtomic(this.file, { specVersion: '1', ...prefs }, { mode: 0o600 });
     if (emit) this.store.changed('', { listPrefsChanged: true });
     return prefs;
+  }
+
+  setSectionOrder(sectionOrder: SidebarSortableSectionId[]): Promise<ListPrefs> {
+    return this.fileQueue.run(async () => this.saveUnlocked({ ...await this.readUnlocked(), sectionOrder }));
   }
 
   /**
@@ -73,7 +95,7 @@ export class ListPrefsStore {
         if (archivedKeys.delete(key)) changed = true;
       }
       if (!changed) return current;
-      return this.saveUnlocked({ pinned: [...pinned], archived: [...archivedKeys] }, emit);
+      return this.saveUnlocked({ ...current, pinned: [...pinned], archived: [...archivedKeys] }, emit);
     });
   }
 
@@ -113,7 +135,7 @@ export class ListPrefsStore {
             archivedKeys.add(key);
             return [{ workspaceId, key, wasPinned: pinned.delete(key) }];
           });
-          const saved = archived.length ? await this.saveUnlocked({ pinned: [...pinned], archived: [...archivedKeys] }, true) : prefs;
+          const saved = archived.length ? await this.saveUnlocked({ ...prefs, pinned: [...pinned], archived: [...archivedKeys] }) : prefs;
           return { prefs: saved, archived };
         });
         for (const { workspaceId } of result.archived) await this.store.syncGroupArchivedFromListPrefs(workspaceId, true);
@@ -147,7 +169,7 @@ export class ListPrefsStore {
           if (archived === true) archivedKeys.add(key);
           else if (archived === false || pinned === true) archivedKeys.delete(key);
         }
-        return this.saveUnlocked({ pinned: [...pinnedKeys], archived: [...archivedKeys] }, true);
+        return this.saveUnlocked({ ...current, pinned: [...pinnedKeys], archived: [...archivedKeys] });
       });
       for (const { key, archived } of items) {
         if (typeof archived !== 'boolean' || !key.startsWith('group:')) continue;
@@ -166,9 +188,9 @@ export class ListPrefsStore {
   remove(key: string) {
     return this.store.queue.run(() =>
       this.fileQueue.run(async () => {
-        const { pinned, archived } = await this.readUnlocked();
+        const current = await this.readUnlocked(), { pinned, archived } = current;
         if (pinned.includes(key) || archived.includes(key)) {
-          await this.saveUnlocked({ pinned: pinned.filter(item => item !== key), archived: archived.filter(item => item !== key) }, true);
+          await this.saveUnlocked({ ...current, pinned: pinned.filter(item => item !== key), archived: archived.filter(item => item !== key) });
         }
       }),
     );

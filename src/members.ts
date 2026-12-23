@@ -784,7 +784,7 @@ export class Members {
       const project = await this.store.workspaceGroup(workspaceId);
       if (!project || !isActiveGroup(project)) return;
       const queued = await this.store.inspectEvents(project, log => [...log.queuedDeliveries.values()].some(row => row.to === memberId));
-      if (queued) await this.start({ workspaceId, memberId });
+      if (queued) await this.start({ workspaceId, memberId }, { allowRuntimeUnlock: false });
       this.store.changed(workspaceId);
       this.takeoverDelivery?.kick(workspaceId, memberId);
     } catch (error) {
@@ -836,7 +836,8 @@ export class Members {
     }
   }
 
-  private async changeWithColdFallback<T>(workspaceId: string, memberId: string, work: (beforeColdStart?: BeforeColdStart) => Promise<T>,
+  private async changeWithColdFallback<T>(workspaceId: string, memberId: string,
+    work: (beforeColdStart?: BeforeColdStart, commitOriginRestore?: () => Promise<void>) => Promise<T>,
     validateColdStart: ValidateColdStart = () => {}, allowRuntimeUnlock = false) {
     const key = this.key(workspaceId, memberId);
     const beforeColdStart: BeforeColdStart | undefined = this.takeoverDelivery?.fallbackBeforeStart && (member => {
@@ -845,8 +846,12 @@ export class Members {
     try { return await this.change(key, () => work(beforeColdStart)); }
     catch (error) { if (error !== prepareColdFallback) throw error; }
     // The fallback transition acquires the member queue before the original operation continues.
-    await this.requireFallbackBeforeStart(workspaceId, memberId, { validateColdStart, allowRuntimeUnlock });
-    return this.change(key, () => work());
+    const run = (commitOriginRestore?: () => Promise<void>) => this.change(key, () => work(undefined, commitOriginRestore));
+    let restored: { result: T } | undefined;
+    await this.requireFallbackBeforeStart(workspaceId, memberId, { validateColdStart, allowRuntimeUnlock,
+      openRestoredOrigin: allowRuntimeUnlock ? async commit => { restored = { result: await run(commit) }; } : undefined,
+    });
+    return restored ? restored.result : run();
   }
 
   private cancelAutoRecovery(key: string) {
@@ -1016,23 +1021,30 @@ export class Members {
     const opened = { ...matches[0], recordId: record.id, ...recordQuotaBinding(record), warnings: [] };
     this.trackSession(key, opened); return opened;
   }
-  async start(p: Document, { announceColdStart = false, validateWake }: { announceColdStart?: boolean; validateWake?: ValidateColdStart } = {}): Promise<Opened> {
+  async start(p: Document, { announceColdStart = false, validateWake, allowRuntimeUnlock = !validateWake }: {
+    announceColdStart?: boolean; validateWake?: ValidateColdStart; allowRuntimeUnlock?: boolean;
+  } = {}): Promise<Opened> {
     const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.key(workspaceId, memberId);
     this.cancelAutoRecovery(key);
     const finish = announceColdStart ? this.beginStarting(workspaceId, memberId) : undefined;
     try {
       if (!validateWake && this.bindingChanges.get(key) === 'retry') await this.rebind(workspaceId, memberId, { startIfStopped: true });
-      const allowRuntimeUnlock = !validateWake;
-      await this.requireFallbackBeforeStart(workspaceId, memberId, { validateColdStart: validateWake, validateWake, allowRuntimeUnlock });
-      return await this.change(key, () => this.ensureStarted(workspaceId, memberId, key, { validateWake, allowRuntimeUnlock }));
+      const run = (commitOriginRestore?: () => Promise<void>) =>
+        this.change(key, () => this.ensureStarted(workspaceId, memberId, key, { validateWake, allowRuntimeUnlock, commitOriginRestore }));
+      let restored: Opened | undefined;
+      await this.requireFallbackBeforeStart(workspaceId, memberId, { validateColdStart: validateWake, validateWake, allowRuntimeUnlock,
+        openRestoredOrigin: allowRuntimeUnlock ? async commit => { restored = await run(commit); } : undefined,
+      });
+      return restored ?? await run();
     } finally {
       finish?.();
     }
   }
 
   private async ensureStarted(workspaceId: string, memberId: string, key: string,
-    { recovery, beforeColdStart, validateWake, allowRuntimeUnlock = false }: {
+    { recovery, beforeColdStart, validateWake, allowRuntimeUnlock = false, commitOriginRestore }: {
       recovery?: AutoRecovery; beforeColdStart?: BeforeColdStart; validateWake?: ValidateColdStart; allowRuntimeUnlock?: boolean;
+      commitOriginRestore?: () => Promise<void>;
     } = {}) {
     if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
     if (this.tui.isInTui(key)) throw busy('Member is in TUI takeover.');
@@ -1063,8 +1075,10 @@ export class Members {
       try { opened = await this.open(current.project, current.member, current.member.memoryMode === 'stateless', undefined, { recovery, beforeOpen: validateWake }); }
       finally { finish(); }
     }
-    if (member.fallbackRun?.stopped || (allowRuntimeUnlock && member.fallbackRun?.originRuntimeFault))
-      await this.clearQuotaStop(workspaceId, memberId, allowRuntimeUnlock);
+    const clearOriginFault = allowRuntimeUnlock && (member.fallbackRun?.stopped || !member.fallbackOrigin);
+    if (commitOriginRestore) await this.completeOriginOpen(key, opened, commitOriginRestore);
+    else if (member.fallbackRun?.stopped || (clearOriginFault && member.fallbackRun?.originRuntimeFault))
+      await this.clearQuotaStop(workspaceId, memberId, clearOriginFault);
     return opened;
   }
 
@@ -1719,6 +1733,19 @@ export class Members {
     }
   }
 
+  private async completeOriginOpen(key: string, opened: Opened, commit: () => Promise<void>) {
+    try { await commit(); }
+    catch (error) {
+      try {
+        await this.closeSession(opened.id);
+        if (this.sessions.get(key)?.id === opened.id) this.forgetSession(key);
+      } catch (closeError) {
+        this.logger.warn('Could not close the member session after an origin restore failed.', { sessionId: opened.id, reason: problemReason(closeError) });
+      }
+      throw error;
+    }
+  }
+
   private async clearQuotaStop(workspaceId: string, memberId: string, clearOriginFault = false) {
     await this.store.updateGroup(workspaceId, current => ({
       ...current,
@@ -1766,7 +1793,7 @@ export class Members {
       await requireRestartTarget(await this.store.project(workspaceId));
       this.cancelMemberHandoff(key);
     }
-    return this.changeWithColdFallback(workspaceId, memberId, async beforeColdStart => {
+    return this.changeWithColdFallback(workspaceId, memberId, async (beforeColdStart, commitOriginRestore) => {
       const project = await this.store.project(workspaceId);
       const member = await requireRestartTarget(project);
       let handled: Message | undefined;
@@ -1812,8 +1839,11 @@ export class Members {
       const resumed = Boolean(opened);
       if (resumed) await this.cancelDirectQueue(workspaceId, memberId);
       opened ??= await this.open(project, member, true, catalog, { includeRecentContext: !automatic, predecessorRecordId });
-      if (member.fallbackRun?.stopped || (!automatic && member.fallbackRun?.originRuntimeFault)) {
-        await this.clearQuotaStop(workspaceId, memberId, !automatic);
+      const clearOriginFault = !automatic && (member.fallbackRun?.stopped || !member.fallbackOrigin);
+      if (commitOriginRestore) {
+        await this.completeOriginOpen(key, opened, commitOriginRestore);
+      } else if (member.fallbackRun?.stopped || (clearOriginFault && member.fallbackRun?.originRuntimeFault)) {
+        await this.clearQuotaStop(workspaceId, memberId, clearOriginFault);
       } else if (!automatic) {
         this.takeoverDelivery?.resetRuntimeFailures?.(workspaceId, memberId);
       }

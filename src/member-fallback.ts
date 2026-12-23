@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { busy, failedPrecondition, isVortexError, notFound, type CoreIdentityRef } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, readWorkspaceFile } from '@hikoo-core/ai-scroll-spec';
 import type { KeyedSerialQueue } from '@hikoo-core/ai-tide-core';
@@ -13,18 +14,23 @@ import { isActiveGroup, type Project, type ProjectGroup, type ProjectGroupMember
 type Target = { workspaceId: string; memberId: string; identityId?: string };
 export type FallbackTrigger = 'start' | 'queued';
 export type ValidateColdStart = (project: Project) => void | Promise<void>;
-export type FallbackStartGuards = { validateColdStart?: ValidateColdStart; validateWake?: ValidateColdStart; allowRuntimeUnlock?: boolean };
+export type FallbackStartGuards = {
+  validateColdStart?: ValidateColdStart; validateWake?: ValidateColdStart; allowRuntimeUnlock?: boolean;
+  openRestoredOrigin?: (commit: () => Promise<void>) => Promise<void>;
+};
 type Change = { kind: 'switch' | 'stop' | 'notice'; member: ProjectGroupMember; message: string;
-  startIfStopped?: boolean; pausedRestore?: boolean; autoRestore?: boolean; switchedToBackup?: boolean };
+  startIfStopped?: boolean; pausedRestore?: boolean; autoRestore?: boolean; switchedToBackup?: boolean;
+  openRestoredOrigin?: FallbackStartGuards['openRestoredOrigin'] };
 type RuntimeChange = { sessionId: string; fault: RuntimeFallbackFault; requeue?: () => Promise<void> };
 const fallbackMemberInactive = (memberId: string) =>
   failedPrecondition('请先启用成员并恢复项目组。', { code: 'FALLBACK_MEMBER_INACTIVE', memberId });
 
 function isMissingWorkspaceError(error: unknown) {
-  if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return true;
-  if (!isVortexError(error)) return false;
-  const detail = error.details?.code;
-  return detail === 'WORKSPACE_NOT_FOUND' || (error.code === 'NOT_FOUND' && detail === undefined);
+  return isVortexError(error) && error.details?.code === 'WORKSPACE_NOT_FOUND';
+}
+
+class OriginRestoreFailed extends Error {
+  constructor(cause: unknown) { super('Could not open the paused member on its original identity.', { cause }); }
 }
 
 export class MemberFallback {
@@ -66,9 +72,15 @@ export class MemberFallback {
         if (this.closed) return;
         const { id } = entry;
         if (entry.kind !== 'workspace' || store.isDeleting(id) || store.isArchiving(id) ||
-            ('archived' in entry && entry.archived === true) || entry.document.archived === true) continue;
-        const manifest = await readWorkspaceFile(entry.rootPath).catch(() => undefined);
-        if (manifest?.archived === true) continue;
+            entry.document.archived === true) continue;
+        try {
+          if ((await readWorkspaceFile(entry.rootPath))?.archived === true) continue;
+        } catch (error) {
+          if (error instanceof SyntaxError || (isVortexError(error) && error.code === 'INVALID_ARGUMENT')) {
+            this.log(error, id);
+            continue;
+          }
+        }
         await this.reconcile(id);
       }
     }
@@ -97,7 +109,7 @@ export class MemberFallback {
       for (const member of targets) {
         if (this.closed) return;
         const result = await this.change({ workspaceId, memberId: member.id }, 'auto', context, { trigger, ...guards }).catch(error => {
-          if (guards.validateColdStart || guards.validateWake) throw error;
+          if (error instanceof OriginRestoreFailed || guards.validateColdStart || guards.validateWake) throw error;
           if (!isMissingWorkspaceError(error) && (!isVortexError(error) || error.code !== 'BUSY')) this.log(error, workspaceId);
         });
         if (trigger === 'start' && result?.kind === 'unconfigured') throw fallbackSetupRequired({ memberId: member.id });
@@ -105,6 +117,7 @@ export class MemberFallback {
       }
       return stopped;
     }).catch(error => {
+      if (error instanceof OriginRestoreFailed) throw error.cause;
       if (guards.validateColdStart || guards.validateWake || (isVortexError(error) && error.details?.code === 'HARNESS_UNCONFIGURED')) throw error;
       if (!isMissingWorkspaceError(error)) this.log(error, workspaceId);
     });
@@ -141,7 +154,7 @@ export class MemberFallback {
 
   private async change({ workspaceId, memberId, identityId }: Target, action: 'apply' | 'restore' | 'auto',
     { catalog, adapterTargets, unavailable, bucketedTargets }: Awaited<ReturnType<MemberFallback['context']>>,
-    { authorize, trigger, validateColdStart, validateWake, allowRuntimeUnlock, runtime }: FallbackStartGuards & {
+    { authorize, trigger, validateColdStart, validateWake, allowRuntimeUnlock, openRestoredOrigin, runtime }: FallbackStartGuards & {
       authorize?: (group: ProjectGroup) => void | Promise<void>; trigger?: FallbackTrigger; runtime?: RuntimeChange }) {
     const { store, members } = this.delivery;
     const key = members.key(workspaceId, memberId);
@@ -186,6 +199,11 @@ export class MemberFallback {
           return true;
         }
         const mode = group.fallback?.mode ?? defaultFallbackConfig.mode;
+        const decision = status?.decision;
+        if (action === 'auto' && !runtime && allowRuntimeUnlock && member.fallbackRun?.stopped && decision?.decision === 'wait') {
+          alreadyStopped = true;
+          return false;
+        }
         if (action === 'auto' && mode === 'auto' && status?.origin && status.originAutoRestoreReady &&
             (state.status.state === 'idle' || state.status.state === 'stopped') &&
             !members.isChanging(workspaceId, memberId) && !members.isStarting(workspaceId, memberId) &&
@@ -198,7 +216,6 @@ export class MemberFallback {
             message: `${name} 的原身份 ${status.originLabel} 额度已恢复健康，已自动切回原身份。` };
           return true;
         }
-        const decision = status?.decision;
         const bucket = status?.currentBucket;
         const startStopped = trigger === 'start' || (trigger === 'queued' && member.fallbackRun?.stopped === true);
         if (action === 'auto' && !runtime && runtimeFallbackPaused(member, memberRef(member), catalog)) {
@@ -206,8 +223,8 @@ export class MemberFallback {
             alreadyStopped = true;
             return false;
           }
-          if (status?.origin && status.originRecovered) {
-            change = { kind: 'switch', member: withBinding(member, status.origin), startIfStopped: !validateColdStart,
+          if (status?.origin && status.originRecovered && openRestoredOrigin) {
+            change = { kind: 'switch', member: { ...withBinding(member, status.origin), fallbackRun: member.fallbackRun }, openRestoredOrigin,
               message: `${name} 已清除运行时暂停状态并切回原身份 ${status.originLabel}。` };
             return true;
           }
@@ -261,10 +278,11 @@ export class MemberFallback {
           change = { kind: 'notice', member,
             message: `${name} 运行时出错（${runtime.fault.summary}），建议切换至备选身份 ${status?.recommendedLabel ?? recommendation.recommendedFallback} 续跑。` };
           return false;
-        } else if (startStopped && member.fallbackRun?.stopped && !member.fallbackRun.originRuntimeFault && !decision && group.fallback?.mode === 'auto') {
+        } else if (startStopped && member.fallbackRun?.stopped && !decision && group.fallback?.mode === 'auto') {
           change = { kind: 'switch', startIfStopped: true, member: {
             ...member, fallbackRun: { ...member.fallbackRun, stopped: undefined },
-          }, message: `${name} 当前身份额度已恢复，继续处理排队消息。` };
+          }, message: member.fallbackRun.originRuntimeFault ? `${name} 的运行时配置已更新，继续处理排队消息。`
+            : `${name} 当前身份额度已恢复，继续处理排队消息。` };
         } else if (mode === 'prompt' && status?.originRecovered && !member.fallbackRun?.recoveryNotified) {
           change = { kind: 'notice', member: { ...member, fallbackRun: { tried: [], ...member.fallbackRun, recoveryNotified: true } },
             message: `${name} 的原身份 ${status.originLabel} 已恢复，可切回原身份。` };
@@ -292,7 +310,9 @@ export class MemberFallback {
       return alreadyStopped ? { kind: 'stop' as const } : undefined;
     }
     let savedMember = saved.group.members.find(row => row.id === memberId);
-    if (change.kind === 'switch') {
+    if (change.kind === 'switch' && change.openRestoredOrigin) {
+      savedMember = await this.restoreRuntimeOrigin(workspaceId, memberId, previous!, savedMember!, change.openRestoredOrigin);
+    } else if (change.kind === 'switch') {
       this.runtime.reset(key);
       const original = previous!;
       const rollbackBeforeClose = change.autoRestore || validateWake ? async () => {
@@ -350,12 +370,12 @@ export class MemberFallback {
           ...row, fallbackRun: { ...row.fallbackRun!, switchedAt: new Date().toISOString() },
         }));
       } else this.cooldown.clear(key);
-      if (!validateColdStart && !change.pausedRestore) {
-        const latest = await store.workspaceGroup(workspaceId);
-        if (latest && isActiveGroup(latest)) this.delivery.kick(workspaceId, memberId);
-      }
     } else if (change.kind === 'stop') {
       await this.delivery.stop({ workspaceId, memberId }, { quotaFallback: true });
+    }
+    if (change.kind === 'switch' && !validateColdStart && !change.pausedRestore) {
+      const latest = await store.workspaceGroup(workspaceId);
+      if (latest && isActiveGroup(latest)) this.delivery.kick(workspaceId, memberId);
     }
     if (!this.closed && !store.isDeleting(workspaceId)) {
       await store.queue.run(workspaceId, async () => {
@@ -367,11 +387,44 @@ export class MemberFallback {
     return { kind: change.kind, member: savedMember };
   }
 
-  private async updateBinding(workspaceId: string, memberId: string, update: (member: ProjectGroupMember) => ProjectGroupMember) {
+  private async restoreRuntimeOrigin(workspaceId: string, memberId: string, previous: ProjectGroupMember, staged: ProjectGroupMember,
+    open: NonNullable<FallbackStartGuards['openRestoredOrigin']>) {
+    const isStaged = (row: ProjectGroupMember) => row.identity === staged.identity && row.harness === staged.harness &&
+      !row.fallbackOrigin && isDeepStrictEqual(row.fallbackRun, staged.fallbackRun);
+    const rollback = async () => {
+      await this.updateBinding(workspaceId, memberId, row => ({ ...row, identity: previous.identity, harness: previous.harness,
+        fallbackOrigin: previous.fallbackOrigin, fallbackRun: previous.fallbackRun }), isStaged);
+    };
+    let restored: ProjectGroupMember | undefined;
+    try {
+      await this.delivery.members.rebind(workspaceId, memberId, { deferOpen: true, rollbackBeforeClose: rollback });
+      await open(async () => {
+        const member = await this.updateBinding(workspaceId, memberId, row => ({ ...row, fallbackRun: undefined }), isStaged);
+        if (!member) throw busy('成员身份已变化，请刷新后重试。', { code: 'MEMBER_TURN_BUSY', memberId });
+        restored = member;
+        this.resetRuntime(workspaceId, memberId);
+        this.cooldown.clear(this.delivery.members.key(workspaceId, memberId));
+      });
+      return restored;
+    } catch (error) {
+      if (!restored) await rollback().catch(rollbackError => this.log(rollbackError, workspaceId));
+      throw new OriginRestoreFailed(error);
+    }
+  }
+
+  private async updateBinding(workspaceId: string, memberId: string, update: (member: ProjectGroupMember) => ProjectGroupMember,
+    matches?: (member: ProjectGroupMember) => boolean) {
+    let updated = false;
     const { group } = await this.delivery.store.updateGroup(workspaceId, current => ({
-      ...current, members: current.members.map(member => member.id === memberId ? update(member) : member),
-    }), undefined, { fallbackTransitionMemberId: memberId });
-    return group.members.find(row => row.id === memberId);
+      ...current, members: current.members.map(member => {
+        if (member.id !== memberId) return member;
+        updated = true;
+        return update(member);
+      }),
+    }), undefined, { fallbackTransitionMemberId: memberId,
+      when: matches && (async ({ group }) => group.members.some(member => member.id === memberId && matches(member))),
+    });
+    return updated ? group.members.find(row => row.id === memberId) : undefined;
   }
 }
 

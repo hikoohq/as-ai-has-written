@@ -32,7 +32,7 @@ import {
   type SecretaryDeliveryMode, type SecretaryMessage, type SecretarySessionInfo, type SecretaryStore,
   type SecretaryChannelSource,
 } from './secretary-store.js';
-import { idleTimeoutMessage, SecretaryTurns } from './secretary-turns.js';
+import { idleTimeoutMessage, isOpenTimeout, SecretaryTurns } from './secretary-turns.js';
 import { sessionRotationSettings, type Project } from './store.js';
 import type { LiveTurnTracker } from './live-turns.js';
 import { remoteTui, TuiHistory, TuiTakeover, waitForHeadlessIdle } from './tui-takeover.js';
@@ -128,7 +128,7 @@ export class SecretarySlot {
     this.turns = new SecretaryTurns(this.item, askUser, chat, idleWatch, epoch => this.open(epoch), () => this.changed(),
       error => this.log(error), reason => this.logger.warn('Secretary reply image was skipped.', { secretaryId: this.id, reason }),
       onReply, onFailure, () => !this.disposed && !this.tui.isInTui(id) && !this.privateCommand && !this.fallbackPaused,
-      () => this.onIdle(), checkFallback && (() => checkFallback('queued')), () => this.disposed, checkRuntime);
+      () => this.onIdle(), checkFallback && (() => checkFallback('queued')), () => this.disposed, checkRuntime, () => Boolean(this.active));
     const remote = remoteTui(this.store.host);
     this.tui = new TuiTakeover<Document>({
       isRunning: async () => {
@@ -671,7 +671,7 @@ export class SecretarySlot {
           if (this.active?.id === opened.id) this.setActive();
           await this.close(opened.id).catch(closeError => this.log(closeError));
         }
-        if (!handoff && this.current(epoch)) {
+        if (!handoff && this.current(epoch) && !(this.active && isOpenTimeout(error))) {
           const code = errorCode(error);
           this.problem = { state: 'error', reason: safeFailureReason(error, '秘书会话未能启动，请检查对应 AI 引擎状态。'),
             warnings: typeof code === 'string' ? [{ code }] : [] };

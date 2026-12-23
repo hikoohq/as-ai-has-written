@@ -36,7 +36,7 @@ const queueConflict = () => conflict('这条消息已发送或已撤回，请刷
 const interruptedMessage = '已中断本轮回复';
 const maxStreamedBytes = 256 * 1024;
 
-function isColdStartTimeout(error: unknown) {
+export function isOpenTimeout(error: unknown) {
   const fault = error as Partial<SerializedVortexError> | null | undefined;
   if (runtimeTurnInterrupted(typeof fault?.message === 'string' ? fault.message : String(error ?? ''))) return false;
   return [fault?.code, fault?.details?.code, fault?.details?.sysCode].some(code => code === 'TIMEOUT' || code === 'DEADLINE_EXCEEDED');
@@ -102,7 +102,8 @@ export class SecretaryTurns {
     private readonly onFailure?: (messageId: string, outcome: DeliveryOutcome) => void, private readonly canDispatch = () => true,
     private readonly onIdle?: () => void, private readonly beforeDispatch?: () => Promise<boolean | void>,
     private readonly isDisposed = () => false,
-    private readonly checkRuntime?: (turn: RuntimeTurnObservation, requeue: () => Promise<boolean>) => Promise<RuntimeFallbackOutcome>) {}
+    private readonly checkRuntime?: (turn: RuntimeTurnObservation, requeue: () => Promise<boolean>) => Promise<RuntimeFallbackOutcome>,
+    private readonly hasActiveSession = () => false) {}
 
   private get queue() { return this.chat.store.queue; }
   get busy() { return this.pending.size > 0 || !!this.unknownSessionId; }
@@ -496,9 +497,8 @@ export class SecretaryTurns {
       try {
         session = await this.open(turn.epoch);
       } catch (error) {
-        if (!isColdStartTimeout(error)) throw error;
-        const canRetryOpen = () => !this.isDisposed() && this.canDispatch() &&
-          this.pending.get(turn.messageId) === turn && !turn.sent && !turn.restartIntent;
+        if (!isOpenTimeout(error) || turn.sent || this.hasActiveSession()) throw error;
+        const canRetryOpen = () => !this.isDisposed() && this.canDispatch() && this.pending.get(turn.messageId) === turn;
         if (!canRetryOpen()) return;
         await delay(COLD_START_OPEN_RETRY_DELAY_MS, undefined, { ref: false });
         if (!canRetryOpen()) return;
@@ -543,7 +543,7 @@ export class SecretaryTurns {
       return { ...reply, runtime };
     } catch (error) {
       if (!attempted && this.pending.get(turn.messageId) !== turn) return;
-      const { outcome, reason } = deliveryIssue(error, attempted);
+      const { outcome, reason } = deliveryIssue(error, attempted || turn.sent === true);
       const reported = sessionId ? this.runtimeFromEvent(turn, sessionId) : undefined;
       const runtime = attempted && sessionId ? withCaughtRuntimeError(sessionId, turn.messageId, error, reported) : reported;
       if (runtimeTurnInterrupted(reported?.error) || runtimeTurnInterrupted(error instanceof Error ? error.message : String(error)))

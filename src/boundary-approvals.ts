@@ -132,7 +132,7 @@ export class BoundaryApprovals {
     await this.notify('notifications.resolve', { dedupKey: notificationKey(record) });
     await refreshing;
     if (wakeMember) {
-      await this.delivery.members.start({ workspaceId, memberId: wakeMember }).catch(error =>
+      await this.delivery.members.start({ workspaceId, memberId: wakeMember }, { allowRuntimeUnlock: false }).catch(error =>
         this.delivery.logger.warn('Could not start the boundary approval recipient.', { workspaceId, memberId: wakeMember, message: String(error) }));
       this.delivery.kick(workspaceId, wakeMember);
     }

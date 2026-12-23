@@ -11,6 +11,7 @@ import { appendEvent, createWorkspace, readGroup, readResource, workspacePaths, 
 import { writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { ChannelBridge } from './channel-bridge.js';
 import { PLUGIN_ID, type TeamPlanMemberSpec } from './contract.js';
+import { deliveryUnverifiedMessage } from './delivery-errors.js';
 import { Members } from './members.js';
 import { createAsAiHasWrittenPlugin } from './plugin.js';
 import { OrgChartService, orgChartPath } from './org-chart.js';
@@ -1321,6 +1322,64 @@ test('T-164-4 secretary cancellation and stop during backoff prevent a second co
       if (action === 'stop') assert.equal(session.state, 'stopped');
     });
   }
+});
+
+test('M7 an adapter probe timeout on a live secretary leaves a healthy session and fails the turn once', async t => {
+  const f = await fixture(t, { writer: {} });
+  const { session: active } = await f.start('writer');
+  assert.equal(active.state, 'idle');
+  const slots = SecretarySlot.prototype as unknown as { open: SecretarySlot['open'] };
+  const originalOpen = slots.open;
+  let opening = false;
+  const open = t.mock.method(slots, 'open', async function(this: SecretarySlot, ...args: Parameters<typeof originalOpen>) {
+    opening = true;
+    try { return await originalOpen.apply(this, args); }
+    finally { opening = false; }
+  });
+  const call = Members.prototype.call, interactive = Members.prototype.requireInteractiveHarness;
+  let checkingInteractive = false, timedOut = false;
+  t.mock.method(Members.prototype, 'requireInteractiveHarness', async function(this: Members, ...args: Parameters<typeof interactive>) {
+    checkingInteractive = true;
+    try { return await interactive.apply(this, args); }
+    finally { checkingInteractive = false; }
+  });
+  t.mock.method(Members.prototype, 'call', async function(this: Members, method: string, params?: Document) {
+    if (method === 'harness.listAdapters' && opening && checkingInteractive && !timedOut) {
+      timedOut = true;
+      throw timeoutError('Adapter probe timed out');
+    }
+    return call.call(this, method, params);
+  });
+
+  await f.secretary('writer', 'chat.send', { text: 'Send on the existing session', busyMode: 'queue' });
+  await until(async () => !(await f.state('writer')).session.busy);
+  const { session, chat } = await f.state('writer');
+  const slot = open.mock.calls[0].this as SecretarySlot;
+  assert.equal(timedOut, true);
+  assert.deepEqual({ openCalls: open.mock.callCount(), startupCalls: f.called('sessions.open').length, sends: f.called('harness.send').length,
+    state: session.state, sessionId: session.sessionId, staleProblem: slot['problem']?.state, reported: slot['sessionProblemReported'],
+    failures: chat.filter(row => row.kind === 'turn-failed').length },
+  { openCalls: 1, startupCalls: 1, sends: 0, state: 'idle', sessionId: active.sessionId, staleProblem: undefined, reported: false, failures: 1 });
+  assert.equal(f.called('notifications.upsert').some(row => row.dedupKey === 'system:written:session:secretary:writer'), false);
+});
+
+test('B-1 a restored sent turn settles an open timeout without reopening or sending again', async t => {
+  const sessionInfo = t.mock.method(SecretarySlot.prototype, 'sessionInfoSnapshot');
+  // The second rejection keeps the regression finite if the restored head is dispatched again.
+  const f = await secretaryColdStartFixture(t, timeoutError('Cold open timed out'), unavailable('Unexpected second open'));
+  const { config } = await f.view();
+  const slot = sessionInfo.mock.calls.at(-1)?.this as SecretarySlot;
+  await mkdir(slot.item.dir, { recursive: true });
+  const row = await slot.item.appendChat({ role: 'user', kind: 'chat', text: 'Already dispatched' });
+  await slot.item.savePendingTurns([{ messageId: row.id, chatSeq: row.seq, prompt: row.text, sent: true }]);
+  slot.syncFallbackPause({ ...config, fallbackRun: { stopped: true, tried: [] } });
+  await slot['turns'].restoreQueued(slot['sessionEpoch']);
+  assert.equal(f.open.mock.callCount(), 0);
+  await slot.approvalSettled();
+  const { chat } = await f.settled();
+  assert.deepEqual({ opens: f.open.mock.callCount(), sends: f.send.mock.callCount(), pending: await slot.item.readPendingTurns(),
+    failures: chat.filter(entry => entry.kind === 'turn-failed').map(entry => entry.text) },
+  { opens: 1, sends: 0, pending: [], failures: [deliveryUnverifiedMessage] });
 });
 
 test('a secretary declining idle takeover leaves one visible notice and can take over later', async t => {

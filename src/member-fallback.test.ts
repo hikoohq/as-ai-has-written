@@ -1,9 +1,9 @@
 import { strict as assert } from 'node:assert';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, quotaScopeKey, timeoutError, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
+import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, notFound, quotaScopeKey, timeoutError, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
 import { createWorkspace, readEvents, readGroup, readResource, readWorkspaceFile, workspacePaths, writeGroup, writeResource,
   writeWorkspaceFile } from '@hikoo-core/ai-scroll-spec';
 import type { MemberFallbackStatus } from './fallback.js';
@@ -156,6 +156,47 @@ test('T-165-2 a quota scan logs a malformed project group', async t => {
   assert.match(String(rows[0]?.message), /SyntaxError/);
 });
 
+test('M6 a quota scan reports missing capabilities and executables in active groups', async t => {
+  for (const method of ['identities.list', 'sessions.openMember']) {
+    await t.test(method, async t => {
+      const f = await fixture(t, 'auto'), { workspaceId } = f.input();
+      await f.rpc('members.start', f.input());
+      const call = f.host.callCapability;
+      t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+        if (args[1] !== method) return call(...args);
+        if (method === 'identities.list') throw notFound('Fixture provider is unavailable.', { capability: 'hikoo.core' });
+        await readFile(join(f.root, 'fixture CLI executable'));
+        return call(...args);
+      });
+      const scans = t.mock.method(MemberFallback.prototype, 'quotaChanged');
+      f.quota('original', 'exhausted');
+      const scanning = (scans.mock.calls.at(-1)?.this as MemberFallback | undefined)?.['scanning'];
+      assert.ok(scanning);
+      await scanning;
+      const errors = f.logError.mock.calls.map(call => call.arguments[1]).filter(details => details?.workspaceId === workspaceId);
+      assert.equal(errors.length, 1);
+      assert.match(String(errors[0]?.message), method === 'identities.list' ? /Fixture provider is unavailable/ : /ENOENT.*fixture CLI executable/);
+    });
+  }
+});
+
+test('M6 a quota scan logs malformed workspace manifests and skips missing workspace directories', async t => {
+  const f = await fixture(t, 'auto');
+  const badJson = await registerScanWorkspace(f, 'bad-json');
+  await writeFile(workspacePaths(badJson).workspace, '{');
+  const badManifest = await registerScanWorkspace(f, 'bad-manifest');
+  await writeFile(workspacePaths(badManifest).workspace, '{}');
+  await rm(await registerScanWorkspace(f, 'missing-directory'), { recursive: true });
+  const scans = t.mock.method(MemberFallback.prototype, 'quotaChanged');
+  f.quota('original', 'exhausted');
+  const scanning = (scans.mock.calls.at(-1)?.this as MemberFallback | undefined)?.['scanning'];
+  assert.ok(scanning);
+  await scanning;
+  const errors = f.logError.mock.calls.map(call => call.arguments[1]);
+  assert.deepEqual(errors.map(details => details?.workspaceId), ['bad-json', 'bad-manifest']);
+  assert.match(String(errors[0]?.message), /SyntaxError/);
+});
+
 const authFailure = 'HTTP 401 Unauthorized';
 const unsupportedModel = "API Error: 400 Model 'fixture' isn't included in subscribed plan";
 
@@ -180,6 +221,167 @@ async function runtimePausedFixture(t: TestContext, error = authFailure) {
   assert.equal(paused?.originRuntimeFault?.kind, error === authFailure ? 'auth_failed' : 'model_unsupported');
   return { ...f, setFailure };
 }
+
+test('M1 real quota exhaustion within the wait threshold still blocks an explicit unlock', async t => {
+  for (const method of ['members.start', 'members.restart']) {
+    await t.test(method, async t => {
+      const f = await runtimePausedFixture(t);
+      const paused = (await f.worker()).fallbackRun;
+      const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+      for (const identity of ['original', 'backup', 'other']) {
+        f.errors.delete(identity);
+        f.quota(identity, 'exhausted', resetsAt);
+      }
+      assert.equal((await f.status()).fallback?.decision?.decision, 'wait');
+      await assert.rejects(f.rpc(method, f.input()), {
+        code: 'FAILED_PRECONDITION', details: { code: 'QUOTA_EXHAUSTED', memberId: 'worker' },
+      });
+      assert.equal(f.opened.length, 1);
+      assert.deepEqual((await f.worker()).fallbackRun, paused);
+    });
+  }
+});
+
+test('M2 a failed attempt to open the origin keeps the backup paused and requires another explicit unlock', async t => {
+  for (const method of ['members.start', 'members.restart']) {
+    await t.test(method, { timeout: 10_000 }, async t => {
+      const f = await fixture(t, 'auto');
+      await f.rpc('members.start', f.input());
+      f.errors.set('other', 'ACCOUNT_NOT_FOUND');
+      const setFailure = runtimeFailure(t, f, authFailure);
+      const failed = await f.send();
+      await until(async () => await f.deliveryStatus(failed) === 'failed' && f.live.size === 0);
+      const paused = await f.worker();
+      assert.deepEqual([paused.identity, paused.fallbackOrigin, paused.fallbackRun?.stopped, paused.fallbackRun?.originRuntimeFault?.kind],
+        ['backup', { identity: 'original' }, true, 'auth_failed']);
+      const pending = await f.send();
+      setFailure();
+
+      const opened = deferred(), release = deferred();
+      let failing = true, tries = 0;
+      const call = f.host.callCapability;
+      t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+        if (args[1] !== 'sessions.openMember' || !failing) return call(...args);
+        tries++;
+        opened.resolve();
+        await release.promise;
+        throw Error('Origin adapter could not open a session');
+      });
+      t.after(() => release.resolve());
+      const attempt = assert.rejects(f.rpc(method, f.input()), /Origin adapter could not open a session/);
+      const during = await Promise.race([opened.promise.then(() => f.worker()), attempt.then(() => undefined)]).finally(() => release.resolve());
+      await attempt;
+      const after = await f.worker();
+      assert.deepEqual({ tries, during: during?.fallbackRun,
+        after: [after.identity, after.fallbackOrigin, after.fallbackRun] },
+      { tries: 1, during: paused.fallbackRun, after: [paused.identity, paused.fallbackOrigin, paused.fallbackRun] });
+      failing = false;
+      await assert.rejects(f.rpc('members.directSend', { ...f.input(), text: 'Still paused after the failed open' }),
+        { code: 'FAILED_PRECONDITION', details: { code: 'MEMBER_RUNTIME_AUTH_FAILED', memberId: 'worker', localized: true } });
+      assert.equal(await f.deliveryStatus(pending), 'queued');
+      await f.rpc(method, f.input());
+      await until(async () => await f.deliveryStatus(pending) === 'delivered');
+      assert.deepEqual(f.opened.map(row => row.identity), ['original', 'backup', 'original']);
+    });
+  }
+});
+
+test('M3 queued work resumes automatically after the paused model binding changes', async t => {
+  const reconciles = t.mock.method(MemberFallback.prototype, 'reconcile');
+  const f = await runtimePausedFixture(t, unsupportedModel), { workspaceId, memberId } = f.input();
+  const fallback = reconciles.mock.calls[0].this as MemberFallback;
+  const pending = await f.send();
+  await fallback.reconcile(workspaceId, memberId, 'queued');
+  assert.equal((await f.worker()).fallbackRun?.stopped, true);
+  assert.equal(await f.deliveryStatus(pending), 'queued');
+  assert.equal(f.opened.length, 1);
+
+  f.setFailure();
+  await writeResource(f.home, 'identity', 'original', { model: 'fixed-model' });
+  await fallback.reconcile(workspaceId, memberId, 'queued');
+  assert.deepEqual([f.opened.map(row => row.identity), (await f.worker()).fallbackRun?.stopped],
+    [['original', 'original'], undefined]);
+  await until(async () => await f.deliveryStatus(pending) === 'delivered');
+  assert.equal((await f.events()).some(row => row.from === 'system' && row.text?.includes('当前身份额度已恢复')), false);
+});
+
+test('M4 healthy backup lifecycle operations retain the unresolved origin fault after cooldown', async t => {
+  for (const method of ['members.start', 'members.restart']) {
+    await t.test(method, async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const f = await fixture(t, 'auto');
+      const { id: originSession } = await f.rpc<{ id: string }>('members.start', f.input());
+      const call = f.host.callCapability;
+      t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) =>
+        args[1] === 'harness.send' && args[2]?.sessionId === originSession
+          ? { accepted: true, complete: false, error: unsupportedModel } : call(...args));
+      const delivered = await f.send();
+      await until(async () => await f.deliveryStatus(delivered) === 'delivered');
+      const originFault = (await f.worker()).fallbackRun?.originRuntimeFault;
+      assert.equal(originFault?.kind, 'model_unsupported');
+      assert.equal((await f.worker()).identity, 'backup');
+      assert.equal((await f.worker()).fallbackRun?.stopped, undefined);
+
+      await f.rpc(method, f.input());
+      const faultAfterStart = (await f.worker()).fallbackRun?.originRuntimeFault;
+      t.mock.timers.tick(60_001);
+      const scans = t.mock.method(MemberFallback.prototype, 'quotaChanged');
+      f.quota('original', 'ok');
+      const scanning = (scans.mock.calls.at(-1)?.this as MemberFallback | undefined)?.['scanning'];
+      assert.ok(scanning);
+      await scanning;
+      assert.deepEqual({ faultAfterStart, identity: (await f.worker()).identity, newest: f.opened.at(-1)?.identity },
+        { faultAfterStart: originFault, identity: 'backup', newest: 'backup' });
+    });
+  }
+});
+
+const requestSeatPermission = (f: FallbackFixture) => fixtureMcp<{ approvalId: string }>(
+  f.rpc, groupCaller(f.input().workspaceId, f.input().memberId), 'hikoo-group-chat', 'request_boundary_access',
+  { reason: 'Fixture seat permission request', seatPermission: { permissionMode: 'edits' } },
+);
+
+test('M5 rejecting a boundary approval leaves an auth-paused notification queued', async t => {
+  const f = await fixture(t, 'auto');
+  await f.rpc('members.start', f.input());
+  const { approvalId } = await requestSeatPermission(f);
+  f.errors.set('backup', 'ACCOUNT_NOT_FOUND');
+  f.errors.set('other', 'ACCOUNT_NOT_FOUND');
+  const setFailure = runtimeFailure(t, f, authFailure);
+  const failed = await f.send();
+  await until(async () => await f.deliveryStatus(failed) === 'failed' && f.live.size === 0);
+  const paused = (await f.worker()).fallbackRun;
+  assert.equal(paused?.originRuntimeFault?.kind, 'auth_failed');
+  setFailure();
+
+  const { item } = await f.rpc<{ item: { status: string } }>('groups.boundaryApprovals.decide',
+    { workspaceId: f.input().workspaceId, approvalId, decision: 'reject' });
+  assert.equal(item.status, 'rejected');
+  assert.deepEqual({ run: (await f.worker()).fallbackRun, opens: f.opened.length, sends: f.sent },
+    { run: paused, opens: 1, sends: [] });
+  assert.equal(await f.deliveryStatus(approvalId), 'queued');
+});
+
+test('M5 approving a healthy member still retries a pending rebind to deliver the notification', async t => {
+  const f = await fixture(t, 'prompt');
+  const { id: original } = await f.rpc<{ id: string }>('members.start', f.input());
+  const { approvalId } = await requestSeatPermission(f);
+  f.quota('original', 'exhausted');
+  f.failClose();
+  await assert.rejects(f.rpc('members.fallback.apply', f.input()), /Temporary close failure/);
+  f.quota('original', 'ok');
+  f.failClose();
+  const rebind = t.mock.method(Members.prototype, 'rebind');
+  const { item } = await f.rpc<{ item: { status: string } }>('groups.boundaryApprovals.decide',
+    { workspaceId: f.input().workspaceId, approvalId, decision: 'approve' });
+  assert.equal(item.status, 'approved');
+  assert.equal((await f.worker()).permissionMode, 'edits');
+  await until(async () => await f.deliveryStatus(approvalId) === 'delivered');
+  assert.deepEqual(rebind.mock.calls.map(call => call.arguments.slice(0, 2)), [[f.input().workspaceId, f.input().memberId]]);
+  assert.ok(f.closed.includes(original));
+  assert.equal(f.opened.at(-1)?.identity, 'backup');
+  assert.deepEqual(f.sent, [f.opened.at(-1)!.id]);
+});
 
 test('T-166-1 runtime pause reports its cause and accepts an explicit start after recovery', async t => {
   for (const [error, code, message] of [

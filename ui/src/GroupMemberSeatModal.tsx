@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import {
   AdvancedSection,
   AiContextIndicator,
@@ -39,7 +40,7 @@ import {
   type ToolCatalog,
   type ToolSelection,
 } from "./types.js";
-import { EmptyEngineScanBar, IdentitySelect, makeEmptyScanAction } from "./v21-widgets.js";
+import { EmptyEngineScanBar, IdentitySelect, makeEmptyScanAction, useWrittenIdentityContext } from "./v21-widgets.js";
 
 export interface MemberSeatModalState {
   mode: "edit" | "add";
@@ -119,6 +120,7 @@ export function buildMemberAdvancedSummary(
 
 export function GroupMemberSeatModal(props: GroupMemberSeatModalProps) {
   useUiLocale();
+  const { identityDetailsLoading, ensureIdentityDetails } = useWrittenIdentityContext();
   const {
     modal, members, leadMemberId, showLeadDispatchOnly, portable, workspaceRoot,
     identities, identityByValue, richIdentityOptions, sharedTools, toolsCatalog, toolsLoading,
@@ -127,6 +129,10 @@ export function GroupMemberSeatModal(props: GroupMemberSeatModalProps) {
     onAvatarBusyChange, onRequestClose, onCloseImmediate, onCancelDiscard, onExited, onApply,
     onRequestRemove, onOpenIdentityInPath, onScanForModal, onQuickDeriveForModal,
   } = props;
+
+  useEffect(() => {
+    if (modal) void ensureIdentityDetails?.();
+  }, [modal, ensureIdentityDetails]);
 
   const editingMember = modal?.draft ?? null;
   const seatSetup = editingMember ? inspectMemberSeatSetup(editingMember, identities) : { pending: false };
@@ -392,7 +398,7 @@ export function GroupMemberSeatModal(props: GroupMemberSeatModalProps) {
               sharedTools={sharedTools}
               memberTools={editingMember.tools}
               toolsCatalog={toolsCatalog}
-              loading={toolsLoading}
+              loading={toolsLoading || Boolean(identityDetailsLoading && matchedIdentity && matchedIdentity.resolvedTools === undefined)}
               targetId={matchedIdentity?.targetId}
               adapterCapabilities={adapterCapabilities}
               onChangeMemberTools={(tools) => onPatchDraft({ tools })}

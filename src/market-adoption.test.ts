@@ -20,6 +20,19 @@ const applySecretary = (f: Awaited<ReturnType<typeof fixture>>, id: string, befo
   f.rpc<{ revision: string; warning?: string }>('market.secretaries.apply', { id, expectedRevision: before.revision,
     document: { ...before.document, ...patch } }, marketCaller);
 
+test('market group and secretary existence uses saved metadata and requires a privileged plugin', async t => {
+  const f = await fixture(t, { registered: { identity: 'worker', enabled: false } });
+  const directory = join(dirname(f.dir), 'templates', 'groups');
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'registered.json'), '{');
+  for (const method of ['market.templates.exists', 'market.secretaries.exists']) {
+    assert.deepEqual(await f.rpc(method, { ids: ['registered', 'absent'] }, marketCaller),
+      { exists: { registered: true, absent: false } });
+    await assert.rejects(f.rpc(method, { ids: ['registered'] }), forbidden);
+    await assert.rejects(f.rpc(method, { ids: Array(501).fill('registered') }, marketCaller), { code: 'INVALID_ARGUMENT' });
+  }
+});
+
 test('Market secretary persists setup recommendations while activation requires a bound Harness', async t => {
   const f = await fixture(t), id = 'downloaded', home = dirname(f.dir);
   await writeResource(home, 'identity', 'pending', { name: 'Pending' });

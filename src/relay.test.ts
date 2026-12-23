@@ -53,6 +53,26 @@ test('relay catalog advances on assistant, error and completed or failed subagen
   assert.deepEqual([meta.lastCompletedSeq, meta.lastCompletedAt], [summary.lastCompletedSeq, summary.lastCompletedAt]);
 });
 
+test('relay summaries load up to four locked threads at a time with metadata repair enabled', async t => {
+  const f = await completionFixture(t);
+  for (let i = 1; i < 8; i++) await f.createThread();
+  const load = RelayStore.prototype.load;
+  let active = 0, peak = 0, reads = 0;
+  t.mock.method(RelayStore.prototype, 'load', async function (this: RelayStore, scope: Parameters<typeof load>[0], options?: Parameters<typeof load>[1]) {
+    if (!options?.repairMeta) return load.call(this, scope, options);
+    reads++;
+    peak = Math.max(peak, ++active);
+    try { await delay(5); return await load.call(this, scope, options); }
+    finally { active--; }
+  });
+  const { relayThreads } = await f.catalog();
+  assert.equal(reads, 8);
+  t.diagnostic(`relay metadata read peak for 8 threads: ${peak}`);
+  assert.equal(peak, 4);
+  assert.equal(new Set(relayThreads.map(row => row.id)).size, 8);
+  assert.deepEqual(relayThreads, [...relayThreads].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)));
+});
+
 test('relay catalog omits uncompleted cursors and ignores handoff, starts and stopped subagents', async t => {
   const f = await completionFixture(t);
   await f.append({ type: 'user', text: 'A question' });

@@ -560,7 +560,7 @@ export class GroupStore {
       this.workspacesSignature().then(signature => this.scanGroupRows(generation, signature)),
       readCatalog(this.home, ['skill', 'mcp', 'combination']),
       this.host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list',
-        { includeDefault: true, includeResolvedTools: true, includeSystemPrompt: true }),
+        { includeDefault: true, includeResolvedTools: false, includeSystemPrompt: false }),
       readUserTagsFile(this.home).catch(() => ({ specVersion: '1' as const, items: {} })),
     ]);
     const { groups, projects, issues: groupIssues, workspaceMetaById } = rows;
@@ -596,14 +596,14 @@ export class GroupStore {
     const catalogIssues = new Map([...workspaceIssues, ...catalog.errors, ...core.issues].map(issue => [`${issue.kind}:${issue.file}`, issue]));
     const issues = [...catalogIssues.values(), ...groupIssues];
     const identities = core.identities.map(({ ref, name, targetId, harnessId, gateway, gatewayName, issues, userTags, pendingSetup,
-      avatar, tags, description, accountId, accountPool, permissionMode, model, quotaBuckets, quotaScopeBucket, reasoningEffort, contextWindowTokens, systemPrompt, tools, resolvedTools,
+      avatar, tags, description, accountId, accountPool, permissionMode, model, quotaBuckets, quotaScopeBucket, reasoningEffort, contextWindowTokens, tools,
       default: isDefault, fromMarket, marketCategories }) => ({
       ref, name, targetId, harnessId, gateway, gatewayName, issues, userTags, avatar, tags, description, accountId, model, reasoningEffort,
       ...(pendingSetup !== undefined && { pendingSetup }),
       ...(quotaBuckets?.length && { quotaBuckets }),
       ...(quotaScopeBucket && { quotaScopeBucket }), ...(accountPool === true && { accountPool }),
       ...(permissionMode && permissionMode !== 'inherit' && { legacyPermissionMode: permissionMode }),
-      contextWindowTokens, systemPrompt, tools, resolvedTools, default: isDefault, fromMarket, marketCategories,
+      contextWindowTokens, tools, default: isDefault, fromMarket, marketCategories,
     }));
     const toolSummary = ({ id, name, targetId, digest }: { id: string; name: string; targetId: string; digest: string }) =>
       ({ id, name, targetId, digest });
@@ -613,7 +613,15 @@ export class GroupStore {
       combinations: catalog.resources.filter(r => r.kind === 'combination').map(({ id, name, items }) =>
         ({ id, name, items: items.map(({ kind, id }) => ({ kind, id })) })),
     };
-    return { groups, projects, workspaces, identities, tools, defaultRules: DEFAULT_GROUP_RULES, issues };
+    return { groups, projects, workspaces, identities, tools, defaultRules: DEFAULT_GROUP_RULES, issues, tagStore };
+  }
+
+  async identityDetails() {
+    const { identities } = await this.host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list',
+      { includeDefault: true, includeResolvedTools: true, includeSystemPrompt: true });
+    return { identities: identities.map(({ ref, systemPrompt, resolvedTools }) => ({
+      ref, ...(systemPrompt !== undefined && { systemPrompt }), ...(resolvedTools !== undefined && { resolvedTools }),
+    })) };
   }
   private async provisionWorkspace(rawWorkspace: unknown, sandbox?: WorkspaceSandboxPolicy): Promise<{ id: string; name: string; rootPath: string; userTags: string[] }> {
     const value = object(rawWorkspace, 'workspace');

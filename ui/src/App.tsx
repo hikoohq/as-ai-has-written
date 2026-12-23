@@ -109,6 +109,17 @@ import {
 } from "./v21-widgets.js";
 import { formatDirectFailureToast } from "./written-errors.js";
 import { createCatalogQuotaGate, isQuotaRelevantOpenDataKind } from "./catalog-quota-gate.js";
+import {
+  indexIdentityHeavyDetails,
+  isIdentityDetailOpenDataKind,
+  mergeIdentityDetails,
+  replaceSessionOwnersForScope,
+  shouldRefreshCatalogOnDocumentVisible,
+  shouldRefreshCurrentGroupStatusForSessionEvent,
+  shouldReuseInFlightCatalogOnVisible,
+  type IdentityHeavyDetail,
+  type IdentityHeavyDetailResponse,
+} from "./written-perf-model.js";
 
 const CATALOG_OPENDATA_KINDS = new Set([
   "workspace",
@@ -325,6 +336,11 @@ export function App() {
     secretaries: [],
     relayThreads: [],
   });
+  const [identityDetailMap, setIdentityDetailMap] = useState<ReadonlyMap<string, IdentityHeavyDetail>>(() => new Map());
+  const [identityDetailsLoading, setIdentityDetailsLoading] = useState(false);
+  const identityDetailLoadedRef = useRef(false);
+  const identityDetailSeqRef = useRef(0);
+  const identityDetailInFlightRef = useRef<Promise<void> | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [catalogError, setCatalogError] = useState<unknown>(null);
   const [catalogSuccessSeq, setCatalogSuccessSeq] = useState(0);
@@ -1054,7 +1070,15 @@ export function App() {
       dirty.historian = false;
       dirty.historianJobs = false;
       dirty.knowledge = false;
-      void refreshCatalog();
+      if (
+        !shouldReuseInFlightCatalogOnVisible({
+          inFlight: catalogInFlightRef.current !== null,
+          hiddenCatalogDirty: snapshot.catalog,
+          catalogFailed: catalogFailedRef.current,
+        })
+      ) {
+        void refreshCatalog();
+      }
       if (snapshot.secretary) signalSecretaryChange();
       if (snapshot.relay) setRelaySignal((n) => n + 1);
       if (historianEnabled) {
@@ -1110,7 +1134,15 @@ export function App() {
     const onVisibility = () => {
       const hidden = Boolean(document.hidden);
       setDocumentHidden(hidden);
-      if (!hidden && catalogInFlightRef.current !== null) {
+      if (
+        shouldRefreshCatalogOnDocumentVisible({
+          documentHidden: hidden,
+          viewVisible: viewVisibleRef.current,
+          hiddenCatalogDirty: hiddenDirtyRef.current.catalog,
+          catalogFailed: catalogFailedRef.current,
+        })
+      ) {
+        hiddenDirtyRef.current.catalog = false;
         void refreshCatalogRef.current?.();
       }
     };
@@ -1119,6 +1151,67 @@ export function App() {
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
+
+  const ensureIdentityDetails = useCallback(
+    async (opts?: { force?: boolean }): Promise<void> => {
+      if (!bridge) return;
+      if (!opts?.force) {
+        if (identityDetailLoadedRef.current) return;
+        if (identityDetailInFlightRef.current) {
+          await identityDetailInFlightRef.current;
+          return;
+        }
+      }
+      const seq = ++identityDetailSeqRef.current;
+      setIdentityDetailsLoading(true);
+      const task = (async () => {
+        try {
+          const res = await bridge.invoke<IdentityHeavyDetailResponse>("groups.identities.detail", {});
+          if (seq !== identityDetailSeqRef.current) return;
+          identityDetailLoadedRef.current = true;
+          setIdentityDetailMap(indexIdentityHeavyDetails(res?.identities));
+        } catch {
+          if (seq === identityDetailSeqRef.current) {
+            identityDetailLoadedRef.current = false;
+          }
+        } finally {
+          if (identityDetailSeqRef.current === seq) {
+            identityDetailInFlightRef.current = null;
+            setIdentityDetailsLoading(false);
+          }
+        }
+      })();
+      identityDetailInFlightRef.current = task;
+      await task;
+    },
+    [bridge],
+  );
+
+  const invalidateIdentityDetails = useCallback(
+    (refetchIfNeeded: boolean) => {
+      identityDetailSeqRef.current += 1;
+      identityDetailLoadedRef.current = false;
+      identityDetailInFlightRef.current = null;
+      setIdentityDetailsLoading(false);
+      if (
+        refetchIfNeeded &&
+        viewVisibleRef.current &&
+        (activeSectionRef.current === "groups" ||
+          activeSectionRef.current === "secretary" ||
+          activeSectionRef.current === "templates")
+      ) {
+        void ensureIdentityDetails({ force: true });
+      }
+    },
+    [ensureIdentityDetails],
+  );
+
+  useEffect(() => {
+    if (!viewVisible) return;
+    if (activeSection === "groups" || activeSection === "secretary" || activeSection === "templates") {
+      void ensureIdentityDetails();
+    }
+  }, [activeSection, viewVisible, ensureIdentityDetails]);
 
   useEffect(() => {
     unreadTrackerRef.current?.setViewContext({
@@ -1323,7 +1416,18 @@ export function App() {
       hiddenDirtyRef.current.catalog = true;
     }
     const current = chatSelectedIdRef.current;
-    if (activeSectionRef.current === "chat" && current && !parseSecretaryId(current) && !parseRelaySelection(current)) {
+    if (
+      activeSectionRef.current === "chat" &&
+      current &&
+      !parseSecretaryId(current) &&
+      !parseRelaySelection(current) &&
+      shouldRefreshCurrentGroupStatusForSessionEvent({
+        sessionId: sid,
+        currentWorkspaceId: current,
+        secretaries: catalogRef.current.secretaries,
+        sessionOwnerById: sessionOwnerByIdRef.current,
+      })
+    ) {
       if (!viewVisibleRef.current) {
         hiddenDirtyRef.current.status = true;
         return;
@@ -1342,6 +1446,9 @@ export function App() {
 
   useUiEvent<{ kind?: string }>("opendata.changed", (payload) => {
     if (payload?.kind && !CATALOG_OPENDATA_KINDS.has(payload.kind)) return;
+    if (isIdentityDetailOpenDataKind(payload?.kind)) {
+      invalidateIdentityDetails(true);
+    }
     const quotaAffected = isQuotaRelevantOpenDataKind(payload?.kind);
     const updateRelay = parseRelaySelection(chatSelectedIdRef.current) &&
       (!payload?.kind || ["identity", "harness", "gateway", "workspace"].includes(payload.kind));
@@ -1356,6 +1463,7 @@ export function App() {
   });
 
   useUiEvent("throne.reconnected", () => {
+    invalidateIdentityDetails(true);
     const hasActiveWorkspace = Boolean(
       chatSelectedIdRef.current && !parseSecretaryId(chatSelectedIdRef.current) && !parseRelaySelection(chatSelectedIdRef.current),
     );
@@ -1427,9 +1535,19 @@ export function App() {
   });
 
   const memberNamesByWorkspaceRef = useRef<Map<string, ReadonlyMap<string, string>>>(new Map());
+  const sessionOwnerByIdRef = useRef<Map<string, string>>(new Map());
   const handleGroupMembersLoaded = useCallback((workspaceId: string, names: ReadonlyMap<string, string>) => {
     memberNamesByWorkspaceRef.current.set(workspaceId, new Map(names));
   }, []);
+  const handleGroupSessionsLoaded = useCallback((workspaceId: string, sessionIds: readonly string[]) => {
+    replaceSessionOwnersForScope(sessionOwnerByIdRef.current, workspaceId, sessionIds);
+  }, []);
+  const handleRelaySessionsLoaded = useCallback(
+    (workspaceId: string, threadId: string, sessionIds: readonly string[]) => {
+      replaceSessionOwnersForScope(sessionOwnerByIdRef.current, relaySelection(workspaceId, threadId), sessionIds);
+    },
+    [],
+  );
 
   useUiEvent<DirectFailedEventPayload>("hikoo.as-ai-has-written.direct.failed", (payload) => {
     const msg = formatDirectFailureToast(payload, (wsId, memberId) => {
@@ -1443,12 +1561,20 @@ export function App() {
     if (msg) toast.push({ tone: "error", text: msg });
   });
 
-  const secretaries = catalog.secretaries ?? [];
-  const relayThreads = catalog.relayThreads ?? [];
+  const enrichedCatalog = useMemo<CatalogResponse>(
+    () =>
+      identityDetailMap.size === 0
+        ? catalog
+        : { ...catalog, identities: mergeIdentityDetails(catalog.identities, identityDetailMap) },
+    [catalog, identityDetailMap],
+  );
+
+  const secretaries = enrichedCatalog.secretaries ?? [];
+  const relayThreads = enrichedCatalog.relayThreads ?? [];
 
   const standardIdentities = useMemo(
     () =>
-      catalog.identities
+      enrichedCatalog.identities
         .filter((i) => typeof i.ref.identity === "string" || typeof i.ref.harness === "string")
         .map((i) => ({
           id: i.ref.identity ? `identity:${i.ref.identity}` : `harness:${i.ref.harness!}`,
@@ -1478,7 +1604,7 @@ export function App() {
           pendingSetup: i.pendingSetup,
           issues: i.issues,
         })),
-    [catalog.identities],
+    [enrichedCatalog.identities],
   );
 
   const handleDismissAlert = useCallback(
@@ -1607,8 +1733,9 @@ export function App() {
         ? prev
         : { ...prev, identities: [...prev.identities, { ...created, ref: { identity: created.id }, issues: [] }] },
     );
+    invalidateIdentityDetails(true);
     deriveModal.onPicked?.(created);
-  }, [deriveModal]);
+  }, [deriveModal, invalidateIdentityDetails]);
   const applyQuotaSnapshots = useCallback(
     (snapshots: readonly (import("@hikoo-core/ai-law-contracts").UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[]) => {
       setQuotaMap((prev) => mergeQuotaSnapshots(prev, snapshots));
@@ -1619,13 +1746,25 @@ export function App() {
     () => ({
       quotaMap,
       quotaAccounts,
-      adapterCapabilities: catalog.adapterCapabilities,
-      identities: catalog.identities,
+      adapterCapabilities: enrichedCatalog.adapterCapabilities,
+      identities: enrichedCatalog.identities,
+      identityDetailsLoading,
+      ensureIdentityDetails,
       openQuickDerive,
       openScanHarness,
       mergeQuotaSnapshots: applyQuotaSnapshots,
     }),
-    [quotaMap, quotaAccounts, catalog.adapterCapabilities, catalog.identities, openQuickDerive, openScanHarness, applyQuotaSnapshots],
+    [
+      quotaMap,
+      quotaAccounts,
+      enrichedCatalog.adapterCapabilities,
+      enrichedCatalog.identities,
+      identityDetailsLoading,
+      ensureIdentityDetails,
+      openQuickDerive,
+      openScanHarness,
+      applyQuotaSnapshots,
+    ],
   );
 
   const guideTrigger = (
@@ -1692,7 +1831,7 @@ export function App() {
                     onDismiss={handleDismissAlert}
                   />
                   <ChatWorkbenchPage
-                    catalog={catalog}
+                    catalog={enrichedCatalog}
                     loaded={loaded}
                     catalogError={catalogError}
                     guideTrigger={guideTrigger}
@@ -1727,6 +1866,8 @@ export function App() {
                     onNavigateSection={navigateSection}
                     onRefreshCatalog={refreshCatalogVoid}
                     onGroupMembersLoaded={handleGroupMembersLoaded}
+                    onGroupSessionsLoaded={handleGroupSessionsLoaded}
+                    onRelaySessionsLoaded={handleRelaySessionsLoaded}
                     onStatus={setStatus}
                   />
                 </SurfaceScopeProvider>
@@ -1740,7 +1881,7 @@ export function App() {
                 >
                   <SurfaceScopeProvider active={activeSection === "secretary" && viewVisible}>
                     <SecretaryPage
-                      catalog={catalog}
+                      catalog={enrichedCatalog}
                       loaded={loaded}
                       guideTrigger={guideTrigger}
                       catalogSuccessSeq={catalogSuccessSeq}
@@ -1775,7 +1916,7 @@ export function App() {
                 >
                   <SurfaceScopeProvider active={activeSection === "groups" && viewVisible}>
                     <GroupsConfigPage
-                      catalog={catalog}
+                      catalog={enrichedCatalog}
                       loaded={loaded}
                       guideTrigger={guideTrigger}
                       initialWorkspaceId={focusWorkspace?.id ?? null}
@@ -1806,7 +1947,7 @@ export function App() {
                 >
                   <SurfaceScopeProvider active={activeSection === "templates" && viewVisible}>
                     <TemplatesPage
-                      catalog={catalog}
+                      catalog={enrichedCatalog}
                       loaded={loaded}
                       guideTrigger={guideTrigger}
                       initialTab={focusTemplatesTab?.tab}

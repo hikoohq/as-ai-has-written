@@ -119,6 +119,7 @@ const templateInput = templateMetadataSchema.pick({ description: true }).extend(
 const templateSaveInput = templateInput.extend({ group: z.unknown(), create: z.boolean().optional() });
 const marketAccess = { kind: 'plugin', allowPrivileges: ['market', 'evaluation'] } as const;
 const marketIdSchema = z.strictObject({ id: hikooIdSchema });
+const marketIds = z.strictObject({ ids: z.array(hikooIdSchema).max(500) });
 const marketWriteAccess = { kind: 'plugin', allowPrivileges: ['market'] } as const;
 const marketApplySchema = marketIdSchema.extend({
   expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).nullable(), document: z.record(z.string(), z.unknown()),
@@ -899,11 +900,11 @@ export const createAsAiHasWrittenPlugin = (
     }),
     'groups.list': ownUi({
       handler: async () => {
-        const { projects, groups: rows, workspaces: rawWorkspaces, ...result } = await listGroups();
+        const { projects, groups: rows, workspaces: rawWorkspaces, tagStore, ...result } = await listGroups();
         const relayIds = rawWorkspaces.filter(ws => ws.hasRelay).map(ws => ws.id);
         const versions = members.captureVersions();
         const [idleAlerts, summaries, adapters, relayThreads, prefs, memberSummaries, activities] = await Promise.all([
-          idleWatch.alerts(rows), secretary.list(rows, result.identities), members.adapters().catch(() => []),
+          idleWatch.alerts(rows), secretary.list(rows, result.identities, tagStore), members.adapters().catch(() => []),
           relayIds.length ? relay.list({}, relayIds).catch(() => []) : Promise.resolve([]),
           listPrefs.read().catch(() => ({ pinned: [], archived: [] })),
           members.call<SessionSummary[]>('harness.listSessions').catch(() => undefined)
@@ -934,6 +935,7 @@ export const createAsAiHasWrittenPlugin = (
         return { ...result, workspaces, groups, idleAlerts, ...summaries, adapterCapabilities, relayThreads, listPrefs: prefs };
       },
     }),
+    'groups.identities.detail': ownUi({ handler: () => store.identityDetails() }),
     'workspaces.inspectTargets': rpcMethod({
       access: echoesOrOwnUi, capability: 'groups', forbiddenMessage: GROUP_FORBIDDEN,
       input: workspaceInspectTargetsSchema,
@@ -1105,6 +1107,11 @@ export const createAsAiHasWrittenPlugin = (
     'templates.save': ownUi({
       input: templateSaveInput, handler: p => saveTemplate(p),
     }, 'templates'),
+    'market.templates.exists': rpcMethod({
+      capability: 'groups', access: marketAccess, input: marketIds,
+      handler: async ({ ids }) => ({ exists: Object.fromEntries(await Promise.all([...new Set(ids)].map(async id =>
+        [id, await templates.has(id)] as const))) }),
+    }),
     'market.templates.export': rpcMethod({
       capability: 'groups', access: marketAccess, input: marketIdSchema, handler: ({ id }) => templates.marketExport(id),
     }),
@@ -1116,6 +1123,9 @@ export const createAsAiHasWrittenPlugin = (
       capability: 'groups', access: marketWriteAccess, input: marketIdSchema, handler: ({ id }) => deleteTemplate(id),
     }),
     'market.secretaries.inspect': rpcMethod({ capability: 'groups', access: marketAccess, input: marketIdSchema, handler: ({ id }) => secretary.marketInspect(id) }),
+    'market.secretaries.exists': rpcMethod({
+      capability: 'groups', access: marketAccess, input: marketIds, handler: ({ ids }) => secretary.marketExists(ids),
+    }),
     'market.secretaries.export': rpcMethod({
       capability: 'groups', access: marketAccess, input: marketIdSchema, handler: ({ id }) => secretary.marketExport(id),
     }),

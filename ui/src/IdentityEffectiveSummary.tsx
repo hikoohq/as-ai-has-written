@@ -1,8 +1,10 @@
+import { useEffect } from "react";
 import { CollapsibleDocBlock, StatusBadge, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
 import { isIdentityItemPendingSetup } from "./pending-setup.js";
 import type { IdentityOption } from "./types.js";
+import { useWrittenIdentityContext } from "./v21-widgets.js";
 
 function resolveEffectiveCwd(workspaceRoot?: string, memberCwd?: string): string | null {
   const root = workspaceRoot?.trim();
@@ -47,6 +49,11 @@ export function IdentityEffectiveSummary({
   onViewIdentity,
 }: IdentityEffectiveSummaryProps) {
   useUiLocale();
+  const { identityDetailsLoading, ensureIdentityDetails } = useWrittenIdentityContext();
+  const needsHeavyDetail = Boolean(identity && identity.resolvedTools === undefined && identity.systemPrompt === undefined);
+  useEffect(() => {
+    if (needsHeavyDetail) void ensureIdentityDetails?.();
+  }, [needsHeavyDetail, ensureIdentityDetails]);
   if (!identity) return null;
 
   const rawHarnessId = identity.targetId || identity.harnessId;
@@ -63,6 +70,7 @@ export function IdentityEffectiveSummary({
   const effectiveCwd = resolveEffectiveCwd(workspaceRoot, memberCwd);
   const promptText = identity.systemPrompt?.trim() ?? "";
   const builtInTools = showTools ? (identity.resolvedTools ?? []) : [];
+  const detailLoading = Boolean(identityDetailsLoading && needsHeavyDetail);
 
   return (
     <div className="written-id-summary" aria-label={t("written.idSummary.aria", "所选身份生效属性摘要")}>
@@ -111,7 +119,11 @@ export function IdentityEffectiveSummary({
       {showTools && (
         <div className="written-id-summary-tools">
           <span className="written-id-summary-k">{t("written.idSummary.tools", "身份自带工具")}</span>
-          {builtInTools.length === 0 ? (
+          {detailLoading ? (
+            <span className="written-id-summary-muted" role="status">
+              {t("written.idSummary.toolsLoading", "正在加载身份工具与提示词…")}
+            </span>
+          ) : builtInTools.length === 0 ? (
             <span className="written-id-summary-muted">{t("written.idSummary.toolsNone", "无额外自带工具")}</span>
           ) : (
             <div className="written-id-summary-tool-chips">
@@ -125,6 +137,14 @@ export function IdentityEffectiveSummary({
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {!showTools && detailLoading && (
+        <div className="written-id-summary-tools" role="status">
+          <span className="written-id-summary-muted">
+            {t("written.idSummary.promptLoading", "正在加载身份系统提示词…")}
+          </span>
         </div>
       )}
 

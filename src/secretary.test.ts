@@ -384,7 +384,7 @@ test('groups.list reuses its core identities for a configured secretary', async 
   const writer = await writerSummary(f);
   assert.equal(writer.configured, true);
   assert.deepEqual(f.called('identities.list').slice(previous), [
-    { includeDefault: true, includeResolvedTools: true, includeSystemPrompt: true },
+    { includeDefault: true, includeResolvedTools: false, includeSystemPrompt: false },
   ]);
 });
 

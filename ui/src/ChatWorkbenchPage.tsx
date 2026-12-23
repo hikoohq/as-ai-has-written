@@ -95,6 +95,8 @@ export interface ChatWorkbenchPageProps {
   onNavigateSection: (payload: MainSectionNavPayload) => void;
   onRefreshCatalog: (options?: { throwOnError?: boolean; includeQuota?: boolean }) => Promise<void>;
   onGroupMembersLoaded?: (workspaceId: string, names: ReadonlyMap<string, string>) => void;
+  onGroupSessionsLoaded?: (workspaceId: string, sessionIds: readonly string[]) => void;
+  onRelaySessionsLoaded?: (workspaceId: string, threadId: string, sessionIds: readonly string[]) => void;
   onStatus: (text: string, error?: boolean) => void;
 }
 
@@ -138,6 +140,8 @@ export function ChatWorkbenchPage({
   onNavigateSection,
   onRefreshCatalog,
   onGroupMembersLoaded,
+  onGroupSessionsLoaded,
+  onRelaySessionsLoaded,
   onStatus,
 }: ChatWorkbenchPageProps) {
   useUiLocale();
@@ -812,6 +816,7 @@ export function ChatWorkbenchPage({
               onDeleted={() => guardWorkbenchAction(() => onSelectId(null))}
               onStatus={onStatus}
               onAtBottomChange={onSessionAtBottomChange}
+              onRelaySessionsLoaded={onRelaySessionsLoaded}
             />
           ) : selectedSecretary ? (
             <SecretaryView
@@ -873,6 +878,7 @@ export function ChatWorkbenchPage({
               onNavigateSection={onNavigateSection}
               onRefreshCatalog={onRefreshCatalog}
               onGroupMembersLoaded={onGroupMembersLoaded}
+              onGroupSessionsLoaded={onGroupSessionsLoaded}
               onStatus={onStatus}
             />
           ) : catalogError != null &&

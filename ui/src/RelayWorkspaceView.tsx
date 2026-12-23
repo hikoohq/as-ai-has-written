@@ -179,6 +179,7 @@ export interface RelayWorkspaceViewProps {
   onDeleted: () => void;
   onStatus: (text: string, error?: boolean) => void;
   onAtBottomChange?: (sessionKey: string, atBottom: boolean) => void;
+  onRelaySessionsLoaded?: (workspaceId: string, threadId: string, sessionIds: readonly string[]) => void;
 }
 
 export function RelayWorkspaceView({
@@ -198,6 +199,7 @@ export function RelayWorkspaceView({
   onDeleted,
   onStatus,
   onAtBottomChange,
+  onRelaySessionsLoaded,
 }: RelayWorkspaceViewProps) {
   useUiLocale();
   const bridge = useUiBridge();
@@ -558,6 +560,15 @@ export function RelayWorkspaceView({
   // The sidebar catalog may arrive after the thread or be replaced during a
   // read. Choosing a default identity should never restart that read.
   const threadReady = Boolean(freshDetail);
+  useEffect(() => {
+    if (!freshDetail || !onRelaySessionsLoaded) return;
+    const sessionIds: string[] = [];
+    if (freshDetail.activeSessionId) sessionIds.push(freshDetail.activeSessionId);
+    for (const sub of freshDetail.subagents ?? []) {
+      if (sub.sessionId) sessionIds.push(sub.sessionId);
+    }
+    onRelaySessionsLoaded(workspaceId, threadId, sessionIds);
+  }, [workspaceId, threadId, freshDetail, onRelaySessionsLoaded]);
   useEffect(() => {
     if (!threadReady || selectedIdentityKey || userSelectedIdentityRef.current) return;
     const fallback = pickPreferredInteractiveIdentity(identities, effectiveAdapterCapabilities, { allowWithIssues: true });

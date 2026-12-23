@@ -144,6 +144,7 @@ export interface GroupWorkspaceViewProps {
   onNavigateSection?: (payload: import("./types.js").MainSectionNavPayload) => void;
   onRefreshCatalog: (options?: { throwOnError?: boolean; includeQuota?: boolean }) => Promise<void>;
   onGroupMembersLoaded?: (workspaceId: string, names: ReadonlyMap<string, string>) => void;
+  onGroupSessionsLoaded?: (workspaceId: string, sessionIds: readonly string[]) => void;
   onStatus: (text: string, error?: boolean) => void;
 }
 
@@ -176,6 +177,7 @@ export function GroupWorkspaceView({
   onNavigateSection,
   onRefreshCatalog,
   onGroupMembersLoaded,
+  onGroupSessionsLoaded,
   onStatus,
 }: GroupWorkspaceViewProps) {
   const tier = useViewportTier();
@@ -249,6 +251,15 @@ export function GroupWorkspaceView({
   useEffect(() => {
     if (data.group) onGroupMembersLoaded?.(workspaceId, data.memberNames);
   }, [workspaceId, data.group, data.memberNames, onGroupMembersLoaded]);
+
+  useEffect(() => {
+    if (!data.statusesLoaded || !onGroupSessionsLoaded) return;
+    const sessionIds: string[] = [];
+    for (const row of data.statuses.values()) {
+      if (row.sessionId) sessionIds.push(row.sessionId);
+    }
+    onGroupSessionsLoaded(workspaceId, sessionIds);
+  }, [workspaceId, data.statusesLoaded, data.statuses, onGroupSessionsLoaded]);
 
   const seatResumeBusyNoticeRef = useRef<string | null>(null);
   const clearSeatResumeBusyNotice = useCallback(() => {

@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { notSupported, type CoreIdentityItem, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
-import { appendEvent, createWorkspace, memberPaths, readEvents, readGroup, readResource, readSessionIndex, readWorkspaceFile, workspacePaths, writeGroup,
+import { appendEvent, createWorkspace, memberPaths, readEvents, readGroup, readResource, readSessionIndex, readWorkspaceFile, userTagsPath, workspacePaths, writeGroup,
   writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent, type Mcp, type Skill } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { ListPrefsStore } from './list-prefs.js';
@@ -270,14 +270,49 @@ test('groups.list maps core identity options, labels and tools alongside local t
   const pending = { ...native, ref: { identity: 'pending' }, id: 'pending', harnessId: undefined, targetId: undefined, pendingSetup: true };
   t.mock.method(store.host, 'callCapability', async (capability: string, method: string, params: Document) => {
     assert.deepEqual([capability, method, params], ['hikoo.core', 'identities.list',
-      { includeDefault: true, includeResolvedTools: true, includeSystemPrompt: true }]);
+      { includeDefault: true, includeResolvedTools: false, includeSystemPrompt: false }]);
     return { identities: [identity, account, pending], issues: [issue] };
   });
-  const { identities: [row, managed, pendingRow], issues, tools } = await store.list(); const { id: _id, ...expected } = identity;
+  const { identities: [row, managed, pendingRow], issues, tools } = await store.list();
+  const { id: _id, systemPrompt: _prompt, resolvedTools: _resolvedTools, ...expected } = identity;
   assert.deepEqual(row, { ...expected, accountId: undefined }); assert.deepEqual(issues, [issue]);
   assert.equal(managed.accountId, 'review-account');
   assert.equal(pendingRow.pendingSetup, true);
   assert.deepEqual([tools.mcps, tools.skills], resolvedTools.map(({ id, name, targetId, digest }) => [{ id, name, targetId, digest }]));
+});
+
+test('groups list shares one tag read and the editor fetches identity details on demand', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'written-identity-details-')), home = join(base, 'home');
+  const file = userTagsPath(home);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({ specVersion: '1', items: { 'workspace:fixture': ['phase-one-tag'] } }));
+  const identity = { ref: { identity: 'editor' }, name: 'Editor', systemPrompt: 'p'.repeat(30_000), resolvedTools: [] };
+  const { systemPrompt, resolvedTools, ...summary } = identity;
+  const calls: Document[] = [];
+  const host = fixtureHost((method, params) => {
+    if (method !== 'identities.list') return [];
+    calls.push(params);
+    return { identities: [params.includeSystemPrompt ? identity : summary], issues: [] };
+  });
+  const { rpc } = await fixturePlugin(t, fixtureContext(home, host, base));
+  const parse = JSON.parse.bind(JSON);
+  let tagReads = 0;
+  t.mock.method(JSON, 'parse', (source: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+    if (typeof source === 'string' && source.includes('phase-one-tag')) tagReads++;
+    return parse(source, reviver);
+  });
+  const result = await rpc<{ identities: Document[] }>('groups.list');
+  assert.equal(tagReads, 1);
+  assert.equal(Object.hasOwn(result, 'tagStore'), false);
+  assert.equal(Object.hasOwn(result.identities[0], 'systemPrompt'), false);
+  assert.equal(Object.hasOwn(result.identities[0], 'resolvedTools'), false);
+  t.diagnostic(`groups.list tag reads: ${tagReads}; identity bytes with/without heavy fields: ${Buffer.byteLength(JSON.stringify(identity))}/${Buffer.byteLength(JSON.stringify(result.identities[0]))}`);
+  await assert.rejects(rpc('groups.identities.detail', {}, { callerKind: 'ui', callerId: 'other' }), { code: 'FORBIDDEN' });
+  assert.deepEqual(await rpc('groups.identities.detail'), { identities: [{ ref: identity.ref, systemPrompt, resolvedTools }] });
+  assert.deepEqual(calls, [
+    { includeDefault: true, includeResolvedTools: false, includeSystemPrompt: false },
+    { includeDefault: true, includeResolvedTools: true, includeSystemPrompt: true },
+  ]);
 });
 
 test('opendata.changed invalidates a warm groups.list cache before its TTL', async t => {

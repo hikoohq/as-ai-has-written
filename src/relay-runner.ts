@@ -239,9 +239,10 @@ export class RelayService {
     }
     const rows = await Promise.all(locations.map(async ({ root, workspace }) => {
       const summaries: RelayThreadSummary[] = [];
-      for (const threadId of await this.disk.threadIds(root)) {
+      const threadIds = await this.disk.threadIds(root);
+      const load = (threadId: string) => {
         const scope = { root, workspaceId: workspace.id, threadId };
-        const summary = await this.disk.withThread(scope, async (): Promise<RelayThreadSummary | undefined> => {
+        return this.disk.withThread(scope, async (): Promise<RelayThreadSummary | undefined> => {
           const state = await this.disk.load(scope, { repairMeta: true }).catch(error => {
             if (error?.code !== 'NOT_FOUND' && !(error instanceof SyntaxError)) throw error;
           });
@@ -255,7 +256,11 @@ export class RelayService {
             currentIdentityRef, participantKeys: Object.keys(participantSessions), createdAt, updatedAt,
             ...(activeSince && { activeSince }), stoppable: Boolean(turn) };
         });
-        if (summary) summaries.push(summary);
+      };
+      const concurrency = 4;
+      for (let start = 0; start < threadIds.length; start += concurrency) {
+        const batch = await Promise.all(threadIds.slice(start, start + concurrency).map(load));
+        summaries.push(...batch.filter(summary => summary !== undefined));
       }
       return summaries;
     }));

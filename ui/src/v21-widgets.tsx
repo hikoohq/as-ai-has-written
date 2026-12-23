@@ -102,6 +102,8 @@ export interface WrittenIdentityContextValue {
   quotaAccounts?: readonly QuotaPoolAccountSummary[];
   adapterCapabilities?: AdapterCapabilitiesMap;
   identities?: readonly IdentityOption[];
+  identityDetailsLoading?: boolean;
+  ensureIdentityDetails?: (opts?: { force?: boolean }) => Promise<void>;
   openQuickDerive: (onPicked: (created: DerivedIdentityResult) => void) => void;
   openScanHarness: (onTrusted: ScanHarnessTrustedHandler) => void;
   mergeQuotaSnapshots?: (snapshots: readonly (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[]) => void;

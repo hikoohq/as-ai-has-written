@@ -159,6 +159,12 @@ export class Secretary {
 
   configs() { return this.registry.readConfigs(); }
 
+  async marketExists(ids: readonly string[]) {
+    const { items } = await this.registry.readRegistry();
+    const registered = new Set(items.map(({ id }) => id));
+    return { exists: Object.fromEntries(ids.map(id => [id, registered.has(id)])) };
+  }
+
   async deliverScheduledTask(id: string, task: ScheduledTaskRecord, isFlightActive: () => boolean) {
     if (this.disposed || !(await this.configs()).some(config => config.id === id && config.enabled)) return 'inactive';
     return this.slot(id).enqueueScheduledTask(task, isFlightActive);
@@ -213,10 +219,10 @@ export class Secretary {
       ? this.fallback?.context(catalog, adapters, identities).catch(() => undefined) : undefined;
   }
 
-  async list(groups?: GroupBinding[], identities?: readonly FallbackIdentity[]) {
+  async list(groups?: GroupBinding[], identities?: readonly FallbackIdentity[], tagStore?: UserTagsStoreFile) {
     const [{ items: configs, chiefSecretaryId }, bindings, tags, catalog, adopted] = await Promise.all([
       this.registry.readRegistry(), groups ?? this.store.list().then(result => result.groups),
-      readUserTagsFile(this.store.home), this.bindingCatalog(), readMarketAdoptedIds(this.store.home),
+      tagStore ?? readUserTagsFile(this.store.home), this.bindingCatalog(), readMarketAdoptedIds(this.store.home),
     ]);
     const counts = new Map<string, number>();
     for (const { secretaryId, coSecretaryIds } of bindings) {

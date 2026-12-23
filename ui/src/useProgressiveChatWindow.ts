@@ -2,34 +2,55 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 export const DEFAULT_CHAT_FIRST_PAINT_COUNT = 18;
 export const DEFAULT_CHAT_EXPAND_STEP = 45;
+/** Enough text to fill any window; long messages further up can wait for the next frames. */
+export const FIRST_PAINT_CHARS = 16_000;
+/** Text one frame can lay out without a visible pause, also on a slow machine. */
+export const EXPAND_STEP_CHARS = 40_000;
+
+/** Characters shown by the item at `index`, counted from the newest one. */
+export type ItemCharsFromEnd = (index: number) => number;
 
 export interface ProgressiveWindowCalcInput {
   totalCount: number;
   firstPaintCount?: number;
   minRequiredCount?: number;
+  itemChars?: ItemCharsFromEnd;
+}
+
+/** Stops before `count` once the items after `from` hold `maxChars`; always admits at least one item. */
+function limitByChars(from: number, count: number, maxChars: number, itemChars?: ItemCharsFromEnd): number {
+  if (!itemChars) return count;
+  let chars = 0;
+  for (let index = from; index < count; index += 1) {
+    chars += itemChars(index);
+    if (chars >= maxChars) return index + 1;
+  }
+  return count;
 }
 
 /**
  * Pure first-paint window calculator shared across Group chat, Secretary chat, and Relay chat.
- * Renders only the bottom `firstPaintCount` (default 18, within [15, 20]) items on frame 1
- * unless a saved non-bottom anchor or active turn requires a slightly larger initial window.
+ * Renders only the bottom `firstPaintCount` (default 18, within [15, 20]) items on frame 1, fewer
+ * when they are long, unless a saved non-bottom anchor or active turn requires a larger window.
  */
 export function computeInitialProgressiveCount(input: ProgressiveWindowCalcInput): number {
   const total = Math.max(0, Math.floor(input.totalCount));
   if (total === 0) return 0;
-  const firstPaint = Math.max(1, Math.floor(input.firstPaintCount ?? DEFAULT_CHAT_FIRST_PAINT_COUNT));
+  const firstPaint = Math.min(total, Math.max(1, Math.floor(input.firstPaintCount ?? DEFAULT_CHAT_FIRST_PAINT_COUNT)));
   const minReq = Math.max(0, Math.floor(input.minRequiredCount ?? 0));
-  return Math.min(total, Math.max(firstPaint, minReq));
+  return Math.min(total, Math.max(limitByChars(0, firstPaint, FIRST_PAINT_CHARS, input.itemChars), minReq));
 }
 
 export function computeNextProgressiveStep(
   currentCount: number,
   targetCount: number,
   step = DEFAULT_CHAT_EXPAND_STEP,
+  itemChars?: ItemCharsFromEnd,
 ): number {
   const safeTarget = Math.max(0, Math.floor(targetCount));
   const safeStep = Math.max(1, Math.floor(step));
-  return Math.min(safeTarget, Math.max(0, Math.floor(currentCount)) + safeStep);
+  const current = Math.max(0, Math.floor(currentCount));
+  return limitByChars(current, Math.min(safeTarget, current + safeStep), EXPAND_STEP_CHARS, itemChars);
 }
 
 export interface UseProgressiveChatWindowOptions {
@@ -49,6 +70,8 @@ export interface UseProgressiveChatWindowOptions {
   minRequiredCount?: number;
   /** Items added per animation frame while expanding toward `steadyCount` (default 45). */
   step?: number;
+  /** Lets long items count for more, so a frame never has to render dozens of long replies. */
+  itemChars?: ItemCharsFromEnd;
   /** Called synchronously right before scheduling a progressive expansion commit (e.g. scroll snapshot). */
   onBeforeExpand?: () => void;
 }
@@ -64,8 +87,8 @@ export interface UseProgressiveChatWindowResult {
  * Progressive tail-window rendering hook for fast conversation switches.
  * - Frame 1 (synchronous in render when `sessionKey` changes): caps rendered items at `firstPaintCount`
  *   (default 18) so switching sessions never leaks the previous session's expanded limit.
- * - Subsequent frames (`requestAnimationFrame`): incrementally hydrates `+45` items/frame until
- *   reaching `steadyCount`; cancels immediately if the user switches away mid-hydration.
+ * - Subsequent frames (`requestAnimationFrame`): incrementally hydrates `+45` items/frame, fewer when
+ *   they are long, until reaching `steadyCount`; cancels immediately if the user switches away.
  */
 export function useProgressiveChatWindow({
   sessionKey,
@@ -74,19 +97,22 @@ export function useProgressiveChatWindow({
   steadyCount,
   minRequiredCount = 0,
   step = DEFAULT_CHAT_EXPAND_STEP,
+  itemChars,
   onBeforeExpand,
 }: UseProgressiveChatWindowOptions): UseProgressiveChatWindowResult {
   const onBeforeExpandRef = useRef(onBeforeExpand);
   onBeforeExpandRef.current = onBeforeExpand;
+  const itemCharsRef = useRef(itemChars);
+  itemCharsRef.current = itemChars;
 
   const [state, setState] = useState<{ key: string; count: number; hydrated: boolean }>(() => ({
     key: sessionKey,
-    count: computeInitialProgressiveCount({ totalCount, firstPaintCount, minRequiredCount }),
+    count: computeInitialProgressiveCount({ totalCount, firstPaintCount, minRequiredCount, itemChars }),
     hydrated: false,
   }));
 
   const isSameKey = state.key === sessionKey;
-  const initialCount = computeInitialProgressiveCount({ totalCount, firstPaintCount, minRequiredCount });
+  const initialCount = computeInitialProgressiveCount({ totalCount, firstPaintCount, minRequiredCount, itemChars });
   const finiteSteady = Number.isFinite(steadyCount);
   const targetCount = finiteSteady
     ? Math.min(totalCount, Math.max(Math.floor(steadyCount), initialCount))
@@ -121,7 +147,7 @@ export function useProgressiveChatWindow({
       }
       const raf = window.requestAnimationFrame(() => {
         onBeforeExpandRef.current?.();
-        const next = computeNextProgressiveStep(visibleCount, targetCount, step);
+        const next = computeNextProgressiveStep(visibleCount, targetCount, step, itemCharsRef.current);
         setState({
           key: sessionKey,
           count: next,
@@ -140,7 +166,7 @@ export function useProgressiveChatWindow({
 
     const raf = window.requestAnimationFrame(() => {
       onBeforeExpandRef.current?.();
-      const next = computeNextProgressiveStep(visibleCount, targetCount, step);
+      const next = computeNextProgressiveStep(visibleCount, targetCount, step, itemCharsRef.current);
       setState((prev) => {
         if (prev.key !== sessionKey) return prev;
         const merged = Math.max(prev.count, next);

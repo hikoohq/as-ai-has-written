@@ -198,11 +198,13 @@ function clampScrollTop(el: HTMLElement, top: number): number {
   return Math.min(max, Math.max(0, top));
 }
 
+const ANCHOR_SELECTOR = "[data-msg-id], [data-scroll-anchor]";
+
 function collectAnchorNodes(
   container: HTMLElement,
   itemKeys: readonly string[],
 ): Array<{ id: string; el: HTMLElement }> {
-  const explicit = container.querySelectorAll<HTMLElement>("[data-msg-id], [data-scroll-anchor]");
+  const explicit = container.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR);
   if (explicit.length > 0) {
     const list: Array<{ id: string; el: HTMLElement }> = [];
     for (const el of explicit) {
@@ -223,6 +225,13 @@ function collectAnchorNodes(
     }
   }
   return [];
+}
+
+/** Asked on every streamed frame, so it must not walk all messages just to learn the first one. */
+function firstAnchorId(container: HTMLElement, itemKeys: readonly string[]): string | undefined {
+  const first = container.querySelector<HTMLElement>(ANCHOR_SELECTOR);
+  const id = first && !first.closest("[inert]") ? first.dataset.msgId || first.dataset.scrollAnchor : undefined;
+  return id || collectAnchorNodes(container, itemKeys)[0]?.id;
 }
 
 function captureVisibleAnchor(
@@ -772,7 +781,7 @@ export function useChatScrollAnchor({
             applySavedAnchor(el, saved, itemKeysRef.current, true, allItemKeysRef.current);
           });
         }
-        headAnchorIdRef.current = collectAnchorNodes(el, itemKeysRef.current)[0]?.id;
+        headAnchorIdRef.current = firstAnchorId(el, itemKeysRef.current);
         const dist = distanceFromBottom(el);
         updateShowButton(dist > SHOW_FAB_DISTANCE_PX);
         setUnreadCount(
@@ -807,7 +816,7 @@ export function useChatScrollAnchor({
           el.scrollTop = scrollTop + delta;
         });
       }
-      headAnchorIdRef.current = collectAnchorNodes(el, itemKeys)[0]?.id;
+      headAnchorIdRef.current = firstAnchorId(el, itemKeys);
       return;
     }
 
@@ -825,7 +834,7 @@ export function useChatScrollAnchor({
         if (latestItemKey) lastSeenKeyRef.current = latestItemKey;
         updateShowButton(false);
         setUnreadCount(0);
-        headAnchorIdRef.current = collectAnchorNodes(el, itemKeys)[0]?.id;
+        headAnchorIdRef.current = firstAnchorId(el, itemKeys);
         restoredKeyRef.current = sessionKey;
         startBottomSettle(el);
       } else {
@@ -846,7 +855,7 @@ export function useChatScrollAnchor({
             computeTailUnread(itemKeys, lastSeenKeyRef.current, hasMoreOlderRef.current, allItemKeysRef.current),
           );
         }
-        headAnchorIdRef.current = collectAnchorNodes(el, itemKeys)[0]?.id;
+        headAnchorIdRef.current = firstAnchorId(el, itemKeys);
         restoredKeyRef.current = sessionKey;
         cancelRestoreRaf();
         restoreRafRef.current = window.requestAnimationFrame(() => {
@@ -872,7 +881,7 @@ export function useChatScrollAnchor({
     }
 
     // 3. Subsequent content updates (new messages / liveTurn deltas).
-    const firstRenderedId = collectAnchorNodes(el, itemKeys)[0]?.id;
+    const firstRenderedId = firstAnchorId(el, itemKeys);
     const prevHeadId = headAnchorIdRef.current;
     headAnchorIdRef.current = firstRenderedId;
     if (atBottomRef.current) {

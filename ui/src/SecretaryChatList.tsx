@@ -1045,6 +1045,7 @@ export function SecretaryChatList({
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Infinity,
     minRequiredCount,
+    itemChars: (index) => orderedMessages[orderedMessages.length - 1 - index].text.length,
     onBeforeExpand: onBeforeProgressiveExpand,
   });
 

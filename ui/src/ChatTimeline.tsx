@@ -1327,6 +1327,7 @@ export function ChatTimeline({
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Math.max(steadyRenderLimit, baseTimeline.minAnchorRequired),
     minRequiredCount: baseTimeline.minAnchorRequired,
+    itemChars: (index) => baseTimeline.visibleMessages[baseTimeline.visibleMessages.length - 1 - index].text.length,
     onBeforeExpand: () => {
       if (anchorRef.current && !anchorRef.current.atBottomRef.current) {
         anchorRef.current.beforePrepend();

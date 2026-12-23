@@ -332,6 +332,10 @@ export function RelayWorkspaceView({
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Infinity,
     minRequiredCount: minRequiredEventCount,
+    itemChars: (index) => {
+      const ev = orderedEvents[orderedEvents.length - 1 - index];
+      return "text" in ev ? ev.text.length : 0;
+    },
     onBeforeExpand: () => {
       if (!scrollAnchorRef.current.atBottomRef.current) {
         scrollAnchorRef.current.beforePrepend();

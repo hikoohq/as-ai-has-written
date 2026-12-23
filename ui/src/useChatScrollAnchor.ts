@@ -7,10 +7,13 @@ export { computeTailUnread, isTouchingChatBottom, NEAR_BOTTOM_PX, resolveVisible
 export const CHAT_SCROLL_STORAGE_KEY = "written.scroll-anchors.v1";
 export const CHAT_SCROLL_LRU_LIMIT = 50;
 export const SHOW_FAB_DISTANCE_PX = 160;
+/** Bubbles from a message that is about to be scrolled to, so following the newest message does not undo it. */
+export const CHAT_JUMP_EVENT = "written-chat-jump";
 
 const PERSIST_DEBOUNCE_MS = 150;
 const SETTLE_WINDOW_MS = 300;
 const PROGRAMMATIC_HOLD_MS = 100;
+const JUMP_HOLD_MS = 1500;
 
 export interface ChatScrollAnchorRecord {
   atBottom: boolean;
@@ -54,7 +57,6 @@ export interface UseChatScrollAnchorResult {
   isProgrammaticScroll: () => boolean;
   scrollToBottom: (opts?: { behavior?: "smooth" | "auto" }) => void;
   beforePrepend: () => void;
-  cancelPrepend: () => void;
 }
 
 const INTERACTIVE_END_SELECTOR = [
@@ -366,6 +368,7 @@ export function useChatScrollAnchor({
   const programmaticRef = useRef(false);
   const programmaticTimerRef = useRef<number | null>(null);
   const smoothToBottomRef = useRef(false);
+  const jumpingRef = useRef(false);
   const lastProgrammaticTopRef = useRef(0);
   const lastScrollTopRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
@@ -383,6 +386,7 @@ export function useChatScrollAnchor({
   }, []);
 
   const updateAtBottom = useCallback((next: boolean) => {
+    if (next && jumpingRef.current) return;
     atBottomRef.current = next;
     const key = sessionKeyRef.current;
     const prev = lastReportedAtBottomRef.current;
@@ -436,7 +440,7 @@ export function useChatScrollAnchor({
     const keys = itemKeysRef.current;
     const latestKey = keys.length > 0 ? keys[keys.length - 1] : undefined;
     const dist = distanceFromBottom(el);
-    const isAtBottom = dist <= 2 || (atBottomRef.current && dist <= NEAR_BOTTOM_PX);
+    const isAtBottom = !jumpingRef.current && (dist <= 2 || (atBottomRef.current && dist <= NEAR_BOTTOM_PX));
     atBottomRef.current = isAtBottom;
 
     if (isAtBottom) {
@@ -525,6 +529,7 @@ export function useChatScrollAnchor({
 
       cancelBottomSettle();
       cancelRestoreRaf();
+      jumpingRef.current = false;
       updateAtBottom(true);
       if (latestKey) lastSeenKeyRef.current = latestKey;
       setUnreadCount(0);
@@ -587,10 +592,6 @@ export function useChatScrollAnchor({
     cancelRestoreRaf();
     prependSnapshotRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
   }, [cancelBottomSettle, cancelRestoreRaf, scrollRef]);
-
-  const cancelPrepend = useCallback(() => {
-    prependSnapshotRef.current = null;
-  }, []);
 
   const isProgrammaticScroll = useCallback(
     () => programmaticRef.current || smoothToBottomRef.current || restoredKeyRef.current !== sessionKeyRef.current,
@@ -1015,6 +1016,39 @@ export function useChatScrollAnchor({
     });
   }, [cancelBottomSettle, cancelRestoreRaf, captureSnapshot, scrollRef, updateShowButton]);
 
+  // A jump leaves the bottom slowly, so until it ends new content must not count as "still at the bottom".
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    let timer = 0;
+    const end = () => {
+      window.clearTimeout(timer);
+      if (!jumpingRef.current) return;
+      jumpingRef.current = false;
+      handleScroll();
+    };
+    const start = () => {
+      cancelBottomSettle();
+      cancelRestoreRaf();
+      smoothToBottomRef.current = false;
+      programmaticRef.current = false;
+      jumpingRef.current = true;
+      updateAtBottom(false);
+      // Rows mounted for the jump are no reason to go back to the previous reading position.
+      headAnchorIdRef.current = firstAnchorId(el, itemKeysRef.current);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(end, JUMP_HOLD_MS);
+    };
+    el.addEventListener(CHAT_JUMP_EVENT, start);
+    el.addEventListener("scrollend", end);
+    return () => {
+      window.clearTimeout(timer);
+      jumpingRef.current = false;
+      el.removeEventListener(CHAT_JUMP_EVENT, start);
+      el.removeEventListener("scrollend", end);
+    };
+  }, [scrollRef, sessionKey, ready, cancelBottomSettle, cancelRestoreRaf, handleScroll, updateAtBottom]);
+
   // View-scoped keyboard shortcuts (Cmd+Shift+ArrowDown / Ctrl+Shift+End, and non-input End).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1052,8 +1086,7 @@ export function useChatScrollAnchor({
       isProgrammaticScroll,
       scrollToBottom,
       beforePrepend,
-      cancelPrepend,
     }),
-    [showButton, unreadCount, handleScroll, isProgrammaticScroll, scrollToBottom, beforePrepend, cancelPrepend],
+    [showButton, unreadCount, handleScroll, isProgrammaticScroll, scrollToBottom, beforePrepend],
   );
 }

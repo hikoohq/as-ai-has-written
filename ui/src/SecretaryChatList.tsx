@@ -1046,6 +1046,7 @@ export function SecretaryChatList({
     steadyCount: Infinity,
     minRequiredCount,
     itemChars: (index) => orderedMessages[orderedMessages.length - 1 - index].text.length,
+    scrollRef,
     onBeforeExpand: onBeforeProgressiveExpand,
   });
 
@@ -1111,15 +1112,15 @@ export function SecretaryChatList({
   }, []);
 
   const jumpToQuote = useStableCallback((quote: MessageQuote) => {
+    const index = orderedMessages.findIndex((m) => m.id === quote.messageId);
+    if (index >= 0 && !progressive.showItem(index)) {
+      pendingJumpRef.current = { quote, stepsLeft: 1 };
+      return;
+    }
     const existing = findMessageElement(scrollRef.current, quote.messageId);
     if (existing) {
       pendingJumpRef.current = null;
       highlightQuotedTarget(existing, quote, flashTimerRef, setQuoteFlashedId);
-      return;
-    }
-    if (msgById.has(quote.messageId)) {
-      pendingJumpRef.current = { quote, stepsLeft: 1 };
-      progressive.expandToCount(orderedMessages.length);
       return;
     }
     if (hasMore && !loadingMore) {
@@ -1133,14 +1134,12 @@ export function SecretaryChatList({
   useEffect(() => {
     const pending = pendingJumpRef.current;
     if (!pending || loadingMore) return;
+    const index = orderedMessages.findIndex((m) => m.id === pending.quote.messageId);
+    if (index >= 0 && !progressive.showItem(index)) return;
     const found = findMessageElement(scrollRef.current, pending.quote.messageId);
     if (found) {
       pendingJumpRef.current = null;
       highlightQuotedTarget(found, pending.quote, flashTimerRef, setQuoteFlashedId);
-      return;
-    }
-    if (msgById.has(pending.quote.messageId) && renderedMessages.length < orderedMessages.length) {
-      progressive.expandToCount(orderedMessages.length);
       return;
     }
     if (pending.stepsLeft > 1 && hasMore) {
@@ -1150,7 +1149,7 @@ export function SecretaryChatList({
     }
     pendingJumpRef.current = null;
     onStatus("未找到对应原消息（可能超出历史加载范围）。");
-  }, [messages.length, renderedMessages.length, orderedMessages.length, msgById, progressive, loadingMore, hasMore, scrollRef, onLoadOlder, onStatus]);
+  }, [renderedMessages.length, orderedMessages, progressive, loadingMore, hasMore, scrollRef, onLoadOlder, onStatus]);
 
   const causalGuardOptions = useMemo(() => {
     const source = allMessages ?? messages;

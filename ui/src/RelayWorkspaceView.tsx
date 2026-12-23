@@ -336,6 +336,7 @@ export function RelayWorkspaceView({
       const ev = orderedEvents[orderedEvents.length - 1 - index];
       return "text" in ev ? ev.text.length : 0;
     },
+    scrollRef,
     onBeforeExpand: () => {
       if (!scrollAnchorRef.current.atBottomRef.current) {
         scrollAnchorRef.current.beforePrepend();
@@ -747,15 +748,12 @@ export function RelayWorkspaceView({
   useEffect(() => {
     const pending = pendingJumpRef.current;
     if (!pending || !detail || expandingJumpRef.current) return;
+    const index = orderedEvents.findIndex((ev) => `seq:${ev.seq}` === pending.messageId);
+    if (index >= 0 && !progressive.showItem(index)) return;
     const targetEl = findMessageElement(scrollRef.current, pending.messageId);
     if (targetEl) {
       pendingJumpRef.current = null;
       highlightQuotedTarget(targetEl, pending, flashTimerRef, setQuoteFlashedId);
-      return;
-    }
-    const inLoaded = orderedEvents.some((ev) => `seq:${ev.seq}` === pending.messageId);
-    if (inLoaded && renderedEvents.length < orderedEvents.length) {
-      progressive.expandToCount(orderedEvents.length);
       return;
     }
     if (eventLimitRef.current >= RELAY_MAX_EVENT_LIMIT) {
@@ -765,15 +763,15 @@ export function RelayWorkspaceView({
   }, [detail, orderedEvents, renderedEvents.length, progressive, onStatus]);
 
   const jumpToQuote = useStableCallback((quote: MessageQuote) => {
+    const index = orderedEvents.findIndex((ev) => `seq:${ev.seq}` === quote.messageId);
+    if (index >= 0 && !progressive.showItem(index)) {
+      pendingJumpRef.current = quote;
+      return;
+    }
     const targetEl = findMessageElement(scrollRef.current, quote.messageId);
     if (targetEl) {
       pendingJumpRef.current = null;
       highlightQuotedTarget(targetEl, quote, flashTimerRef, setQuoteFlashedId);
-      return;
-    }
-    if (orderedEvents.some((ev) => `seq:${ev.seq}` === quote.messageId)) {
-      pendingJumpRef.current = quote;
-      progressive.expandToCount(orderedEvents.length);
       return;
     }
     if (expandingJumpRef.current) {

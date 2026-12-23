@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 
 export const DEFAULT_CHAT_FIRST_PAINT_COUNT = 18;
 export const DEFAULT_CHAT_EXPAND_STEP = 45;
@@ -6,6 +6,9 @@ export const DEFAULT_CHAT_EXPAND_STEP = 45;
 export const FIRST_PAINT_CHARS = 16_000;
 /** Text one frame can lay out without a visible pause, also on a slow machine. */
 export const EXPAND_STEP_CHARS = 40_000;
+/** Conversations with more text than this mount the rest only when the reader scrolls up to it. */
+export const AUTO_MOUNT_CHARS = 200_000;
+const PRELOAD_SCREENS = 2;
 
 /** Characters shown by the item at `index`, counted from the newest one. */
 export type ItemCharsFromEnd = (index: number) => number;
@@ -72,6 +75,8 @@ export interface UseProgressiveChatWindowOptions {
   step?: number;
   /** Lets long items count for more, so a frame never has to render dozens of long replies. */
   itemChars?: ItemCharsFromEnd;
+  /** The scroller holding the items; without it every item mounts on its own, however long they are. */
+  scrollRef?: RefObject<HTMLElement | null>;
   /** Called synchronously right before scheduling a progressive expansion commit (e.g. scroll snapshot). */
   onBeforeExpand?: () => void;
 }
@@ -79,8 +84,13 @@ export interface UseProgressiveChatWindowOptions {
 export interface UseProgressiveChatWindowResult {
   /** Number of tail items to render on this commit. */
   visibleCount: number;
-  /** Immediately expand the visible window to at least `nextCount` (e.g. quote jump or load older). */
+  /** Immediately expand the visible window to at least `nextCount`. */
   expandToCount: (nextCount: number) => void;
+  /**
+   * Prepares scrolling to the item at `index` (0 = oldest): true when it is rendered with enough above
+   * it that arriving there does not mount more and interrupt the scroll, otherwise it renders next.
+   */
+  showItem: (index: number) => boolean;
 }
 
 /**
@@ -89,6 +99,7 @@ export interface UseProgressiveChatWindowResult {
  *   (default 18) so switching sessions never leaks the previous session's expanded limit.
  * - Subsequent frames (`requestAnimationFrame`): incrementally hydrates `+45` items/frame, fewer when
  *   they are long, until reaching `steadyCount`; cancels immediately if the user switches away.
+ * - Past `AUTO_MOUNT_CHARS` it goes on only while the viewport is near the oldest rendered item.
  */
 export function useProgressiveChatWindow({
   sessionKey,
@@ -98,6 +109,7 @@ export function useProgressiveChatWindow({
   minRequiredCount = 0,
   step = DEFAULT_CHAT_EXPAND_STEP,
   itemChars,
+  scrollRef,
   onBeforeExpand,
 }: UseProgressiveChatWindowOptions): UseProgressiveChatWindowResult {
   const onBeforeExpandRef = useRef(onBeforeExpand);
@@ -139,46 +151,35 @@ export function useProgressiveChatWindow({
       return;
     }
 
-    // Sync state key after a session switch before scheduling progressive expansion.
-    if (!isSameKey) {
-      if (visibleCount >= targetCount) {
-        setState({ key: sessionKey, count: visibleCount, hydrated: !finiteSteady });
-        return;
-      }
-      const raf = window.requestAnimationFrame(() => {
-        onBeforeExpandRef.current?.();
-        const next = computeNextProgressiveStep(visibleCount, targetCount, step, itemCharsRef.current);
-        setState({
-          key: sessionKey,
-          count: next,
-          hydrated: !finiteSteady && next >= targetCount,
-        });
-      });
-      return () => window.cancelAnimationFrame(raf);
-    }
-
     if (visibleCount >= targetCount) {
-      if (!finiteSteady && !state.hydrated) {
-        setState({ key: sessionKey, count: visibleCount, hydrated: true });
+      if (!isSameKey || (!finiteSteady && !state.hydrated)) {
+        setState({ key: sessionKey, count: visibleCount, hydrated: !finiteSteady });
       }
       return;
     }
 
-    const raf = window.requestAnimationFrame(() => {
+    const expand = () => {
       onBeforeExpandRef.current?.();
       const next = computeNextProgressiveStep(visibleCount, targetCount, step, itemCharsRef.current);
       setState((prev) => {
-        if (prev.key !== sessionKey) return prev;
-        const merged = Math.max(prev.count, next);
-        return {
-          key: sessionKey,
-          count: merged,
-          hydrated: !finiteSteady && merged >= targetCount,
-        };
+        const count = prev.key === sessionKey ? Math.max(prev.count, next) : next;
+        return { key: sessionKey, count, hydrated: !finiteSteady && count >= targetCount };
       });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [sessionKey, isSameKey, totalCount, visibleCount, targetCount, finiteSteady, step, state.key, state.count, state.hydrated]);
+    };
+    const automatic = visibleCount < limitByChars(0, targetCount, AUTO_MOUNT_CHARS, itemCharsRef.current);
+    const el = automatic ? null : scrollRef?.current;
+    let raf = 0;
+    const request = () => {
+      if (raf || (el && el.scrollTop > PRELOAD_SCREENS * el.clientHeight)) return;
+      raf = window.requestAnimationFrame(expand);
+    };
+    request();
+    el?.addEventListener("scroll", request, { passive: true });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      el?.removeEventListener("scroll", request);
+    };
+  }, [sessionKey, isSameKey, totalCount, visibleCount, targetCount, finiteSteady, step, scrollRef, state.key, state.count, state.hydrated]);
 
   const expandToCount = useCallback(
     (nextCount: number) => {
@@ -196,6 +197,16 @@ export function useProgressiveChatWindow({
     [sessionKey, steadyCount, totalCount],
   );
 
+  const showItem = useCallback(
+    (index: number) => {
+      const needed = computeNextProgressiveStep(totalCount - index, totalCount, step, itemCharsRef.current);
+      if (visibleCount >= needed) return true;
+      expandToCount(needed);
+      return false;
+    },
+    [totalCount, visibleCount, step, expandToCount],
+  );
+
   // Callers list this object in hook dependencies, so it must not change on every render.
-  return useMemo(() => ({ visibleCount, expandToCount }), [visibleCount, expandToCount]);
+  return useMemo(() => ({ visibleCount, expandToCount, showItem }), [visibleCount, expandToCount, showItem]);
 }

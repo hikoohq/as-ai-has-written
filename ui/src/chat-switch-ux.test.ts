@@ -6,7 +6,8 @@ import React from "react";
 import type { Root } from "react-dom/client";
 import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
 import type { ChatMessage, CliGroup, CliGroupPane, GroupSummary, SecretaryMessage } from "./types.js";
-import { useProgressiveChatWindow } from "./useProgressiveChatWindow.js";
+import { useProgressiveChatWindow, type UseProgressiveChatWindowResult } from "./useProgressiveChatWindow.js";
+import type { UseChatScrollAnchorResult } from "./useChatScrollAnchor.js";
 
 let hooksRegistered = false;
 function ensureUnifiedReactAndTerminalStub(): void {
@@ -750,6 +751,99 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         assert.equal(observed.at(-1)?.visibleCount, 18);
         await React.act(async () => { latestExpand!(80); });
         assert.equal(observed.at(-1)?.visibleCount, 80);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("mounts a very long conversation up to a limit and goes on when the reader scrolls up or jumps", async () => {
+    await withFakeDom(async ({ doc, container, raf, createRoot }) => {
+      const scroller = doc.createElement("div");
+      scroller.clientHeight = 600;
+      scroller.scrollTop = 90_000;
+      const itemChars = () => 10_000;
+      let win: UseProgressiveChatWindowResult | null = null;
+      function Probe({ totalCount }: { totalCount: number }) {
+        win = useProgressiveChatWindow({
+          sessionKey: "relay:long",
+          totalCount,
+          steadyCount: Number.POSITIVE_INFINITY,
+          itemChars,
+          scrollRef: { current: scroller as unknown as HTMLElement },
+        });
+        return null;
+      }
+      const flushAll = async () => {
+        for (let i = 0; i < 40 && raf.pendingCount() > 0; i += 1) await React.act(async () => { raf.flushNextFrame(); });
+      };
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => { root.render(React.createElement(Probe, { totalCount: 100 })); });
+        await flushAll();
+        assert.equal(win!.visibleCount, 22, "200K characters mount on their own (2 at first, then 4 per frame)");
+
+        await React.act(async () => { scroller.dispatchEvent({ type: "scroll" }); });
+        assert.equal(raf.pendingCount(), 0, "far from the oldest row nothing more is mounted");
+
+        scroller.scrollTop = 800;
+        await React.act(async () => { scroller.dispatchEvent({ type: "scroll" }); });
+        await React.act(async () => { assert.equal(raf.flushNextFrame(), 1); });
+        assert.equal(win!.visibleCount, 26);
+
+        // Item 40 is the 60th from the end: it renders together with a batch above it, and is ready afterwards.
+        let ready = true;
+        await React.act(async () => { ready = win!.showItem(40); });
+        assert.equal(ready, false);
+        assert.equal(win!.visibleCount, 64);
+        assert.equal(win!.showItem(40), true);
+        assert.equal(win!.showItem(90), true);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("does not pull the page back to the bottom while a jump to a quoted message is under way", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const { CHAT_JUMP_EVENT, useChatScrollAnchor } = await import("./useChatScrollAnchor.js");
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const scroller = doc.createElement("div");
+      scroller.clientHeight = 600;
+      scroller.scrollHeight = 5000;
+      let anchor: UseChatScrollAnchorResult | null = null;
+      function Probe({ live }: { live: number }) {
+        anchor = useChatScrollAnchor({
+          sessionKey: "secretary:jump",
+          scrollRef: { current: scroller as unknown as HTMLDivElement },
+          itemKeys: ["a", "b"],
+          ready: true,
+          liveSignal: live,
+        });
+        return null;
+      }
+      const root = createRoot(container as unknown as Element);
+      const grow = async (live: number) => {
+        scroller.scrollHeight += 100;
+        await React.act(async () => { root.render(React.createElement(Probe, { live })); });
+      };
+      try {
+        await React.act(async () => { root.render(React.createElement(Probe, { live: 0 })); });
+        await grow(1);
+        assert.equal(scroller.scrollTop, 5100, "follows the newest text at the bottom");
+
+        await React.act(async () => { scroller.dispatchEvent({ type: CHAT_JUMP_EVENT }); });
+        // The smooth scroll has only moved one pixel when the next piece of the reply arrives.
+        scroller.scrollTop = 5100 - 600 - 1;
+        await React.act(async () => { anchor!.handleScroll(); });
+        await grow(2);
+        assert.equal(scroller.scrollTop, 4499);
+
+        await React.act(async () => { scroller.dispatchEvent({ type: "scrollend" }); });
+        assert.equal(anchor!.atBottomRef.current, false);
+        await React.act(async () => { anchor!.scrollToBottom(); });
+        await grow(3);
+        assert.equal(scroller.scrollTop, 5300, "the button brings following back");
       } finally {
         await React.act(async () => { root.unmount(); });
       }

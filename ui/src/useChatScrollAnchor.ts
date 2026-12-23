@@ -202,6 +202,15 @@ function clampScrollTop(el: HTMLElement, top: number): number {
 
 const ANCHOR_SELECTOR = "[data-msg-id], [data-scroll-anchor]";
 
+/**
+ * Messages inside a folded group have no position of their own. The whole page is inert as well while it
+ * shows a cached conversation, and the reading position must be restored right then.
+ */
+function isInsideFold(container: HTMLElement, el: HTMLElement): boolean {
+  const inert = el.closest("[inert]");
+  return inert !== null && container.contains(inert);
+}
+
 function collectAnchorNodes(
   container: HTMLElement,
   itemKeys: readonly string[],
@@ -210,7 +219,7 @@ function collectAnchorNodes(
   if (explicit.length > 0) {
     const list: Array<{ id: string; el: HTMLElement }> = [];
     for (const el of explicit) {
-      if (el.closest("[inert]")) continue;
+      if (isInsideFold(container, el)) continue;
       const id = el.dataset.msgId || el.dataset.scrollAnchor;
       if (id) list.push({ id, el });
     }
@@ -232,7 +241,7 @@ function collectAnchorNodes(
 /** Asked on every streamed frame, so it must not walk all messages just to learn the first one. */
 function firstAnchorId(container: HTMLElement, itemKeys: readonly string[]): string | undefined {
   const first = container.querySelector<HTMLElement>(ANCHOR_SELECTOR);
-  const id = first && !first.closest("[inert]") ? first.dataset.msgId || first.dataset.scrollAnchor : undefined;
+  const id = first && !isInsideFold(container, first) ? first.dataset.msgId || first.dataset.scrollAnchor : undefined;
   return id || collectAnchorNodes(container, itemKeys)[0]?.id;
 }
 

@@ -850,6 +850,68 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
     });
   });
 
+  it("returns to the reading position while the page is still an inert cached preview", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const { useChatScrollAnchor } = await import("./useChatScrollAnchor.js");
+    await withFakeDom(async ({ doc, container, raf, createRoot }) => {
+      const stage = doc.createElement("div");
+      const scroller = doc.createElement("div");
+      const fold = doc.createElement("div");
+      stage.appendChild(scroller);
+      scroller.appendChild(fold);
+      scroller.scrollHeight = 4000;
+      const addRow = (id: string, parent: FakeElement, top: number) => {
+        const row = doc.createElement("article");
+        row.dataset.msgId = id;
+        parent.appendChild(row);
+        row.closest = () => (parent === fold ? fold : stage.inert ? stage : null);
+        row.getBoundingClientRect = () => {
+          const y = top - scroller.scrollTop;
+          return { top: y, bottom: y + 1000, left: 0, right: 0, width: 0, height: 1000, x: 0, y } as ReturnType<FakeElement["getBoundingClientRect"]>;
+        };
+        return row;
+      };
+      const rows = [addRow("folded", fold, 1000), addRow("a", scroller, 0), addRow("b", scroller, 1000), addRow("c", scroller, 2000)];
+      scroller.querySelectorAll = () => rows;
+      scroller.querySelector = () => rows[0];
+
+      let anchor: UseChatScrollAnchorResult | null = null;
+      function Probe({ session }: { session: string }) {
+        anchor = useChatScrollAnchor({
+          sessionKey: session,
+          scrollRef: { current: scroller as unknown as HTMLDivElement },
+          itemKeys: ["a", "b", "c"],
+          ready: true,
+        });
+        return null;
+      }
+      const root = createRoot(container as unknown as Element);
+      const show = (session: string) => React.act(async () => { root.render(React.createElement(Probe, { session })); });
+      try {
+        await show("group:read");
+        scroller.scrollTop = 1300;
+        await React.act(async () => { scroller.dispatchEvent({ type: "wheel", deltaY: -1 }); });
+        await React.act(async () => { anchor!.handleScroll(); });
+        await React.act(async () => { raf.flushNextFrame(); });
+        await show("group:other");
+
+        scroller.scrollTop = 0;
+        // An older message was loaded meanwhile, so only the message itself tells where to go.
+        for (const [i, row] of rows.slice(1).entries()) {
+          row.getBoundingClientRect = () => {
+            const y = 500 + i * 1000 - scroller.scrollTop;
+            return { top: y, bottom: y + 1000, left: 0, right: 0, width: 0, height: 1000, x: 0, y } as ReturnType<FakeElement["getBoundingClientRect"]>;
+          };
+        }
+        stage.inert = true;
+        await show("group:read");
+        assert.equal(scroller.scrollTop, 1800, "300 px into message b, not into the folded one");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
   it("Three-surface real React 19 render: ChatTimeline, SecretaryChatList, and RelayWorkspaceView each render strictly 18 rows on frame 1 (out of 80) and hydrate to 60/80 via rAF", async () => {
     ensureUnifiedReactAndTerminalStub();
     const [{ PaperToastProvider, UiBridgeProvider }, { ChatPreviews }, { ChatTimeline }, { SecretaryChatList }, { RelayWorkspaceView }] = await Promise.all([

@@ -1,20 +1,21 @@
 import { strict as assert } from 'node:assert';
-import { mkdir, mkdtemp } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, quotaScopeKey, timeoutError, unavailable, type CoreIdentityIssue, type HarnessSessionStatus, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
-import { createWorkspace, readEvents, readGroup, workspacePaths, writeGroup, writeResource } from '@hikoo-core/ai-scroll-spec';
+import { createWorkspace, readEvents, readGroup, readResource, readWorkspaceFile, workspacePaths, writeGroup, writeResource,
+  writeWorkspaceFile } from '@hikoo-core/ai-scroll-spec';
 import type { MemberFallbackStatus } from './fallback.js';
 import { MemberFallback } from './member-fallback.js';
 import { Members } from './members.js';
 import type { Secretary } from './secretary.js';
 import { deliveries, pair, RUNTIME_FALLBACK_REQUEUE, type Message } from './rules.js';
-import type { ProjectGroup } from './store.js';
-import { deferred, fixtureContext, fixtureHost, fixturePlugin, group, stamp, until } from '../testing/groups.js';
+import { GroupStore, type ProjectGroup } from './store.js';
+import { deferred, fixtureContext, fixtureHost, fixtureMcp, fixturePlugin, group, groupCaller, stamp, until } from '../testing/groups.js';
 
 async function fixture(t: TestContext, mode: 'auto' | 'prompt', memberIds = ['worker'], modelFamilies = false) {
-  const base = await mkdtemp(join(tmpdir(), 'fallback-')), home = join(base, 'home'), root = join(base, 'project');
+  const base = await mkdtemp(join(tmpdir(), 'fallback-')), home = join(base, 'home'), root = join(base, 'project with spaces');
   await mkdir(root);
   const workspaceId = 'fallback-group';
   await createWorkspace(home, { id: workspaceId, name: 'Fallback', rootPath: root, repos: [] });
@@ -77,7 +78,9 @@ async function fixture(t: TestContext, mode: 'auto' | 'prompt', memberIds = ['wo
     listeners.set(topic, handlers);
     return () => { handlers.delete(listener); };
   } });
-  const { rpc } = await fixturePlugin(t, fixtureContext(home, host, base));
+  const context = fixtureContext(home, host, base);
+  const logError = t.mock.fn<(message?: string, details?: Record<string, unknown>) => void>();
+  const { rpc } = await fixturePlugin(t, { ...context, logger: { ...context.logger, error: logError } });
   const input = (memberId = 'worker') => ({ workspaceId, memberId });
   const quota = (scopeId: string, state: UnifiedQuotaSnapshot['state'], resetsAt?: string, bucket?: string) => {
     const scope = 'harness' as const;
@@ -91,10 +94,228 @@ async function fixture(t: TestContext, mode: 'auto' | 'prompt', memberIds = ['wo
   const send = async (memberId = 'worker') => (await rpc<{ messageId: string }>(
     'chat.send', { workspaceId, text: 'Continue the queued task', mentions: [memberId] })).messageId;
   const events = async () => (await rpc<{ events: Message[] }>('chat.list', { workspaceId })).events;
+  const worker = async () => (await readGroup(root) as ProjectGroup).members.find(member => member.id === 'worker')!;
+  const deliveryStatus = async (messageId: string) => deliveries(await events()).get(pair(messageId, 'worker'))?.status;
+  const leadTool = (tool: string, args = {}) => fixtureMcp(rpc, groupCaller(workspaceId), 'hikoo-group-chat', tool, { memberId: 'worker', ...args });
   return { home, root, configured, host, rpc, input, quota, status, opened, closed, sent, live, errors, send, events,
+    logError, worker, deliveryStatus, leadTool,
     emit: (sessionId: string, event: unknown) => listeners.get('harness.session.event')?.forEach(handler => handler({ sessionId, event })),
     failOpen: () => { failNextOpen = true; }, failClose: () => { failNextClose = true; } };
 }
+
+type FallbackFixture = Awaited<ReturnType<typeof fixture>>;
+
+async function registerScanWorkspace(f: FallbackFixture, id: string) {
+  const root = join(dirname(f.root), `${id} workspace`);
+  await mkdir(root);
+  await createWorkspace(f.home, { id, name: id, rootPath: root, repos: [] });
+  await writeGroup(root, group);
+  return root;
+}
+
+test('T-165-1 quota scans skip archived and missing workspaces while switching the active member', async t => {
+  const f = await fixture(t, 'auto');
+  const archived = await registerScanWorkspace(f, 'archived-manifest');
+  const catalogOnly = await registerScanWorkspace(f, 'archived-catalog');
+  await f.rpc('workspaces.setArchived', { workspaceId: 'archived-manifest', archived: true });
+  await writeResource(f.home, 'workspace', 'archived-catalog', { archived: true });
+  assert.equal((await readWorkspaceFile(archived))?.archived, true);
+  assert.equal((await readWorkspaceFile(catalogOnly))?.archived, undefined);
+  assert.equal((await readResource(f.home, 'workspace', 'archived-catalog')).document.archived, true);
+  await rm(await registerScanWorkspace(f, 'deleted'), { recursive: true });
+  const mismatched = await registerScanWorkspace(f, 'mismatched');
+  await writeWorkspaceFile(mismatched, { ...(await readWorkspaceFile(mismatched))!, id: 'different-workspace' });
+  await f.rpc('members.start', f.input());
+
+  const scans = t.mock.method(MemberFallback.prototype, 'quotaChanged');
+  const reads = t.mock.method(GroupStore.prototype, 'workspaceGroup');
+  for (let scan = 0; scan < 3; scan++) {
+    f.quota('original', 'exhausted');
+    const scanning = (scans.mock.calls.at(-1)?.this as MemberFallback | undefined)?.['scanning'];
+    assert.ok(scanning);
+    await scanning;
+  }
+  assert.deepEqual(f.opened.map(row => row.identity), ['original', 'backup']);
+  assert.deepEqual({
+    archivedReads: reads.mock.calls.map(call => String(call.arguments[0])).filter(id => id.startsWith('archived-')),
+    errors: f.logError.mock.calls.map(call => call.arguments[1]?.workspaceId),
+  }, { archivedReads: [], errors: [] });
+});
+
+test('T-165-2 a quota scan logs a malformed project group', async t => {
+  const f = await fixture(t, 'auto');
+  const corrupt = await registerScanWorkspace(f, 'corrupt');
+  await writeFile(workspacePaths(corrupt).group, '{');
+  const scans = t.mock.method(MemberFallback.prototype, 'quotaChanged');
+  f.quota('original', 'exhausted');
+  const scanning = (scans.mock.calls.at(-1)?.this as MemberFallback | undefined)?.['scanning'];
+  assert.ok(scanning);
+  await scanning;
+  const rows = f.logError.mock.calls.map(call => call.arguments[1]).filter(details => details?.workspaceId === 'corrupt');
+  assert.equal(rows.length, 1);
+  assert.match(String(rows[0]?.message), /SyntaxError/);
+});
+
+const authFailure = 'HTTP 401 Unauthorized';
+const unsupportedModel = "API Error: 400 Model 'fixture' isn't included in subscribed plan";
+
+function runtimeFailure(t: TestContext, f: FallbackFixture, initialError: string) {
+  let error: string | undefined = initialError;
+  const call = f.host.callCapability;
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => args[1] === 'harness.send' && error
+    ? { accepted: true, complete: false, error } : call(...args));
+  return (next?: string) => { error = next; };
+}
+
+async function runtimePausedFixture(t: TestContext, error = authFailure) {
+  const f = await fixture(t, 'auto');
+  await f.rpc('members.start', f.input());
+  f.errors.set('backup', 'ACCOUNT_NOT_FOUND');
+  f.errors.set('other', 'ACCOUNT_NOT_FOUND');
+  const setFailure = runtimeFailure(t, f, error);
+  const failed = await f.send();
+  await until(async () => await f.deliveryStatus(failed) === 'failed' && f.live.size === 0);
+  const paused = (await f.worker()).fallbackRun;
+  assert.equal(paused?.stopped, true);
+  assert.equal(paused?.originRuntimeFault?.kind, error === authFailure ? 'auth_failed' : 'model_unsupported');
+  return { ...f, setFailure };
+}
+
+test('T-166-1 runtime pause reports its cause and accepts an explicit start after recovery', async t => {
+  for (const [error, code, message] of [
+    [authFailure, 'MEMBER_RUNTIME_AUTH_FAILED', /身份认证失败.*。$/],
+    [unsupportedModel, 'MEMBER_RUNTIME_MODEL_UNSUPPORTED', /模型不受支持或不可用.*。$/],
+  ] as const) {
+    await t.test(`${code} on a direct send`, async t => {
+      const f = await runtimePausedFixture(t, error);
+      await assert.rejects(f.rpc('members.directSend', { ...f.input(), text: 'While paused' }), {
+        code: 'FAILED_PRECONDITION', message, details: { code, memberId: 'worker', localized: true },
+      });
+      assert.equal(f.opened.length, 1);
+      assert.equal((await f.worker()).fallbackRun?.stopped, true);
+    });
+  }
+  for (const viaLead of [false, true]) {
+    await t.test(viaLead ? 'start_member' : 'members.start', async t => {
+      const f = await runtimePausedFixture(t);
+      const pending = await f.send();
+      assert.equal(await f.deliveryStatus(pending), 'queued');
+      f.setFailure();
+      if (viaLead) await f.leadTool('start_member');
+      else await f.rpc('members.start', f.input());
+      assert.equal((await f.worker()).fallbackRun, undefined);
+      await until(async () => await f.deliveryStatus(pending) === 'delivered');
+      assert.deepEqual(f.opened.map(row => row.identity), ['original', 'original']);
+      assert.deepEqual(f.sent, [f.opened[1].id]);
+      assert.equal((await f.events()).some(row => row.from === 'system' && row.text?.includes('当前身份额度已恢复')), false);
+    });
+  }
+});
+
+test('T-166-2 explicit restart clears the runtime pause before delivery resumes', async t => {
+  for (const viaLead of [false, true]) {
+    await t.test(viaLead ? 'restart_member' : 'members.restart', async t => {
+      const f = await runtimePausedFixture(t);
+      const pending = await f.send();
+      assert.equal(await f.deliveryStatus(pending), 'queued');
+      f.setFailure();
+      if (viaLead) await f.leadTool('restart_member', { newSession: true });
+      else await f.rpc('members.restart', { ...f.input(), newSession: true });
+      assert.equal((await f.worker()).fallbackRun, undefined);
+      await until(async () => await f.deliveryStatus(pending) === 'delivered');
+      assert.equal((await f.status()).status.state, 'idle');
+      assert.deepEqual(f.opened.map(row => row.identity), ['original', 'original']);
+      assert.deepEqual(f.sent, [f.opened[1].id]);
+    });
+  }
+
+  await t.test('restart of an idle session carrying a persisted pause', async t => {
+    const f = await runtimePausedFixture(t);
+    const saved = await readGroup(f.root) as ProjectGroup;
+    const unpaused = { ...saved, members: saved.members.map(member => member.id === 'worker'
+      ? { ...member, fallbackRun: undefined } : member) };
+    f.setFailure();
+    await writeGroup(f.root, unpaused);
+    await f.rpc('members.start', f.input());
+    await writeGroup(f.root, saved);
+    const pending = await f.send();
+    assert.equal(await f.deliveryStatus(pending), 'queued');
+    await f.rpc('members.restart', { ...f.input(), newSession: true });
+    assert.equal((await f.worker()).fallbackRun?.stopped, undefined);
+    assert.equal((await f.worker()).fallbackRun?.originRuntimeFault, undefined);
+    await until(async () => await f.deliveryStatus(pending) === 'delivered');
+    assert.deepEqual(f.sent, [f.opened[2].id]);
+  });
+
+  for (const method of ['members.start', 'members.restart']) {
+    await t.test(`${method} returns from a paused backup to the available origin`, async t => {
+      const f = await fixture(t, 'auto');
+      await f.rpc('members.start', f.input());
+      f.errors.set('other', 'ACCOUNT_NOT_FOUND');
+      const setFailure = runtimeFailure(t, f, authFailure);
+      const failed = await f.send();
+      await until(async () => await f.deliveryStatus(failed) === 'failed' && f.live.size === 0);
+      const paused = await f.worker();
+      assert.deepEqual([paused.identity, paused.fallbackOrigin, paused.fallbackRun?.stopped, paused.fallbackRun?.originRuntimeFault?.kind],
+        ['backup', { identity: 'original' }, true, 'auth_failed']);
+      const pending = await f.send();
+      setFailure();
+      await f.rpc(method, f.input());
+      const restored = await f.worker();
+      assert.deepEqual([restored.identity, restored.fallbackOrigin, restored.fallbackRun], ['original', undefined, undefined]);
+      await until(async () => await f.deliveryStatus(pending) === 'delivered');
+      assert.deepEqual(f.opened.map(row => row.identity), ['original', 'backup', 'original']);
+    });
+  }
+
+  await t.test('a failed open retains the pause and a second runtime 401 can pause again', async t => {
+    const f = await runtimePausedFixture(t);
+    const paused = (await f.worker()).fallbackRun;
+    f.errors.set('original', 'ACCOUNT_NOT_FOUND');
+    f.failOpen();
+    await assert.rejects(f.rpc('members.start', f.input()), /Temporary adapter startup failure/);
+    assert.deepEqual((await f.worker()).fallbackRun, paused);
+    f.errors.delete('original');
+    await f.rpc('members.start', f.input());
+    assert.equal((await f.worker()).fallbackRun, undefined);
+    const failed = await f.send();
+    await until(async () => await f.deliveryStatus(failed) === 'failed' && f.live.size === 0);
+    assert.equal((await f.worker()).fallbackRun?.originRuntimeFault?.kind, 'auth_failed');
+    assert.equal((await f.worker()).fallbackRun?.stopped, true);
+    assert.equal(f.opened.length, 2);
+  });
+});
+
+test('T-166-3 real quota exhaustion still blocks both explicit entry points', async t => {
+  const f = await runtimePausedFixture(t);
+  for (const identity of ['original', 'backup', 'other']) {
+    f.errors.delete(identity);
+    f.quota(identity, 'exhausted');
+  }
+  for (const method of ['members.start', 'members.restart']) {
+    await assert.rejects(f.rpc(method, f.input()), {
+      code: 'FAILED_PRECONDITION', details: { code: 'QUOTA_EXHAUSTED', memberId: 'worker' },
+    });
+  }
+  assert.equal(f.opened.length, 1);
+  assert.equal((await f.worker()).fallbackRun?.stopped, true);
+});
+
+test('T-166-3 an exhausted single identity stays stopped when an older group has no backup chain', async t => {
+  for (const method of ['members.start', 'members.restart']) {
+    await t.test(method, async t => {
+      const f = await fixture(t, 'auto');
+      await writeGroup(f.root, { ...f.configured, members: f.configured.members.map(member => member.id === 'worker'
+        ? { ...member, fallbackIdentities: undefined, fallbackRun: { tried: [], stopped: true } } : member) });
+      f.quota('original', 'exhausted');
+      await assert.rejects(f.rpc(method, f.input()), {
+        code: 'FAILED_PRECONDITION', details: { code: 'QUOTA_EXHAUSTED', memberId: 'worker' },
+      });
+      assert.equal(f.opened.length, 0);
+      assert.equal((await f.worker()).fallbackRun?.stopped, true);
+    });
+  }
+});
 
 test('an accepted model error requeues the original group message and blocks restoration until the binding changes', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });

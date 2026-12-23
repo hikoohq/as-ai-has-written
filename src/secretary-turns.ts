@@ -1,4 +1,5 @@
-import { conflict, failedPrecondition, HOST_MCP_BY_SCOPE, MAX_CHANNEL_ATTACHMENTS_PER_MESSAGE, MAX_CHANNEL_MESSAGE_MEDIA_BYTES, notSupported, type ChannelAttachment, type HarnessSessionStatus, type HarnessTurnEvent, type HarnessTurnResult } from '@hikoo-core/ai-law-contracts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { conflict, failedPrecondition, HOST_MCP_BY_SCOPE, MAX_CHANNEL_ATTACHMENTS_PER_MESSAGE, MAX_CHANNEL_MESSAGE_MEDIA_BYTES, notSupported, type ChannelAttachment, type HarnessSessionStatus, type HarnessTurnEvent, type HarnessTurnResult, type SerializedVortexError } from '@hikoo-core/ai-law-contracts';
 import { extractMarkdownLocalImages, formatAttachmentPromptBlock, resolveHarnessImages, resolveSecretaryMediaForPrompt,
   storeSecretaryOutboundMedia, validateOutboundLocalFile } from './attachments.js';
 import type { AskUserCancelReason, AskUserCoordinator } from './ask-user.js';
@@ -26,6 +27,7 @@ type Session = { id: string; warnings: { code: string }[] };
 type EnqueueOptions = { deadline?: number; onQueued?: (id: string) => void; patrolWorkspaceIds?: string[]; priority?: boolean };
 
 export const idleTimeoutMessage = '秘书在 30 秒内未能完成空闲巡检。';
+export const COLD_START_OPEN_RETRY_DELAY_MS = 250;
 const failedReply = (message: string, outcome: DeliveryOutcome = 'unverified'): Reply =>
   ({ entry: { role: 'system', kind: 'turn-failed', text: message }, failure: { message, outcome } });
 const isQueuedChat = (turn: PersistedTurn) =>
@@ -33,6 +35,12 @@ const isQueuedChat = (turn: PersistedTurn) =>
 const queueConflict = () => conflict('这条消息已发送或已撤回，请刷新排队状态。');
 const interruptedMessage = '已中断本轮回复';
 const maxStreamedBytes = 256 * 1024;
+
+function isColdStartTimeout(error: unknown) {
+  const fault = error as Partial<SerializedVortexError> | null | undefined;
+  if (runtimeTurnInterrupted(typeof fault?.message === 'string' ? fault.message : String(error ?? ''))) return false;
+  return [fault?.code, fault?.details?.code, fault?.details?.sysCode].some(code => code === 'TIMEOUT' || code === 'DEADLINE_EXCEEDED');
+}
 
 function appendStreamedText(previous: string, delta: string) {
   const remaining = maxStreamedBytes - Buffer.byteLength(previous);
@@ -484,13 +492,27 @@ export class SecretaryTurns {
       if (turn.escalation && !(await this.escalationActive(turn.escalation))) return {};
       if (turn.patrol && !await this.patrolEnabled()) return {};
       if (!this.canDispatch()) return;
-      const session = await this.open(turn.epoch);
+      let session: Session | undefined;
+      try {
+        session = await this.open(turn.epoch);
+      } catch (error) {
+        if (!isColdStartTimeout(error)) throw error;
+        const canRetryOpen = () => !this.isDisposed() && this.canDispatch() &&
+          this.pending.get(turn.messageId) === turn && !turn.sent && !turn.restartIntent;
+        if (!canRetryOpen()) return;
+        await delay(COLD_START_OPEN_RETRY_DELAY_MS, undefined, { ref: false });
+        if (!canRetryOpen()) return;
+        if (turn.escalation && !(await this.escalationActive(turn.escalation))) return {};
+        if (turn.patrol && !await this.patrolEnabled()) return {};
+        if (!canRetryOpen()) return;
+        session = await this.open(turn.epoch);
+      }
+      if (this.pending.get(turn.messageId) !== turn) return;
       if (!session) {
         clearTimeout(turn.timer);
         this.pending.delete(turn.messageId);
         return;
       }
-      if (!this.pending.has(turn.messageId)) return;
       if (turn.escalation && !(await this.escalationActive(turn.escalation))) return {};
       if (turn.escalation && session.warnings.some(row => row.code === 'HOST_MCP_NAME_CONFLICT'))
         throw failedPrecondition(`身份工具占用了 ${HOST_MCP_BY_SCOPE.secretary}，秘书无法接管空闲巡检。`);
@@ -520,6 +542,7 @@ export class SecretaryTurns {
       ) : turnReply(result);
       return { ...reply, runtime };
     } catch (error) {
+      if (!attempted && this.pending.get(turn.messageId) !== turn) return;
       const { outcome, reason } = deliveryIssue(error, attempted);
       const reported = sessionId ? this.runtimeFromEvent(turn, sessionId) : undefined;
       const runtime = attempted && sessionId ? withCaughtRuntimeError(sessionId, turn.messageId, error, reported) : reported;

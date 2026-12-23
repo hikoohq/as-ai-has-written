@@ -11,13 +11,13 @@ import { readJsonValidated, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/
 import { GroupStore, id, isActiveGroup, requireLeadFullControl, sessionRotationSettings, type Project, type ProjectGroup, type ProjectGroupMember } from './store.js';
 import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRoot, loginTerminal, memberDisplayName, memberRef, memberTools, normalizePromptForResume, resolveMemberIdentityName, ROTATION_CONTEXT_HEADER, route, SECRETARY_ID, snapshotAvatar, teamPrompt, USER_INTERRUPT_QUEUED, type Message, type SecretaryAuthor } from './rules.js';
 import { readProgress } from './progress.js';
-import { fallbackSetupRequired, memberFallbackStatus, unavailableFallbackBindings, withCaughtRuntimeError, type RuntimeTurnObservation } from './fallback.js';
+import { fallbackSetupRequired, memberFallbackStatus, runtimeFaultPrecondition, unavailableFallbackBindings, withCaughtRuntimeError, type RuntimeTurnObservation } from './fallback.js';
 import type { FallbackStartGuards, ValidateColdStart } from './member-fallback.js';
 import type { AuthorSnapshot, GroupActiveMemberSummary, MemberRestartInput } from './contract.js';
 import { deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, sandboxWriteDenial,
   sandboxWriteDeniedMessage, type DeliveryOutcome, type SandboxWriteDenial } from './delivery-errors.js';
 import type { LiveTurnTracker } from './live-turns.js';
-import { bucketedTargetsFromAdapters, quotaScopeForRoute, quotaScopeOf, scopedQuota, type GatewayQuota } from './quota.js';
+import { bucketedTargetsFromAdapters, quotaScopeForRoute, quotaScopeOf, scopedExhausted, scopedQuota, type GatewayQuota } from './quota.js';
 import { remoteTui, TuiTakeover, waitForHeadlessIdle, type TuiTakeoverStatus } from './tui-takeover.js';
 import type { PrivateCommandMode } from './native-command-policy.js';
 import { plainCommandText, PrivateCommands, privateSendCommand } from './private-commands.js';
@@ -40,6 +40,7 @@ export interface MemberRestartOptions {
 type TakeoverTarget = { workspaceId: string; memberId: string; title: string; record: SessionRecord; live?: Opened; capabilities?: HarnessCapabilities };
 type TakeoverDelivery = { busy(key: string): boolean; rotating?(workspaceId: string, memberId: string): boolean;
   fallbackBeforeStart?(workspaceId: string, memberId: string, guards?: FallbackStartGuards): Promise<boolean | void> | undefined;
+  resetRuntimeFailures?(workspaceId: string, memberId: string): void;
   runtimeTurn?(workspaceId: string, memberId: string, turn: RuntimeTurnObservation): Promise<unknown>;
   onIdle?(workspaceId: string, memberId: string): void;
   kick(workspaceId: string, memberId: string): void };
@@ -823,20 +824,28 @@ export class Members {
 
   private async requireFallbackBeforeStart(workspaceId: string, memberId: string, guards?: FallbackStartGuards) {
     if (await this.takeoverDelivery?.fallbackBeforeStart?.(workspaceId, memberId, guards)) {
+      const project = await this.store.workspaceGroup(workspaceId);
+      const member = project?.group.members.find(row => row.id === memberId);
+      if (member?.fallbackRun?.stopped && member.fallbackRun.originRuntimeFault) {
+        const catalog = await readCatalog(this.store.home, ['identity', 'harness', 'gateway']);
+        const session = this.sessions.get(this.key(workspaceId, memberId));
+        if (!await scopedExhausted(this.quota, memberRef(member), catalog, session))
+          throw runtimeFaultPrecondition(member.fallbackRun.originRuntimeFault, memberId);
+      }
       throw failedPrecondition('该成员额度已耗尽，暂无可用备选身份。', { code: 'QUOTA_EXHAUSTED', memberId });
     }
   }
 
   private async changeWithColdFallback<T>(workspaceId: string, memberId: string, work: (beforeColdStart?: BeforeColdStart) => Promise<T>,
-    validateColdStart: ValidateColdStart = () => {}) {
+    validateColdStart: ValidateColdStart = () => {}, allowRuntimeUnlock = false) {
     const key = this.key(workspaceId, memberId);
     const beforeColdStart: BeforeColdStart | undefined = this.takeoverDelivery?.fallbackBeforeStart && (member => {
-      if (member.fallbackIdentities?.length || member.fallbackOrigin) throw prepareColdFallback;
+      if (member.fallbackIdentities?.length || member.fallbackOrigin || member.fallbackRun?.stopped) throw prepareColdFallback;
     });
     try { return await this.change(key, () => work(beforeColdStart)); }
     catch (error) { if (error !== prepareColdFallback) throw error; }
     // The fallback transition acquires the member queue before the original operation continues.
-    await this.requireFallbackBeforeStart(workspaceId, memberId, { validateColdStart });
+    await this.requireFallbackBeforeStart(workspaceId, memberId, { validateColdStart, allowRuntimeUnlock });
     return this.change(key, () => work());
   }
 
@@ -1013,15 +1022,18 @@ export class Members {
     const finish = announceColdStart ? this.beginStarting(workspaceId, memberId) : undefined;
     try {
       if (!validateWake && this.bindingChanges.get(key) === 'retry') await this.rebind(workspaceId, memberId, { startIfStopped: true });
-      await this.requireFallbackBeforeStart(workspaceId, memberId, { validateColdStart: validateWake, validateWake });
-      return await this.change(key, () => this.ensureStarted(workspaceId, memberId, key, { validateWake }));
+      const allowRuntimeUnlock = !validateWake;
+      await this.requireFallbackBeforeStart(workspaceId, memberId, { validateColdStart: validateWake, validateWake, allowRuntimeUnlock });
+      return await this.change(key, () => this.ensureStarted(workspaceId, memberId, key, { validateWake, allowRuntimeUnlock }));
     } finally {
       finish?.();
     }
   }
 
   private async ensureStarted(workspaceId: string, memberId: string, key: string,
-    { recovery, beforeColdStart, validateWake }: { recovery?: AutoRecovery; beforeColdStart?: BeforeColdStart; validateWake?: ValidateColdStart } = {}) {
+    { recovery, beforeColdStart, validateWake, allowRuntimeUnlock = false }: {
+      recovery?: AutoRecovery; beforeColdStart?: BeforeColdStart; validateWake?: ValidateColdStart; allowRuntimeUnlock?: boolean;
+    } = {}) {
     if (this.bindingChanges.has(key)) throw busy('请先完成成员身份切换。');
     if (this.tui.isInTui(key)) throw busy('Member is in TUI takeover.');
     this.store.requireGroupAvailable(workspaceId);
@@ -1032,27 +1044,28 @@ export class Members {
     let existing = await this.find(workspaceId, memberId, undefined, project.root);
     if (await this.closeInvalidatedSandbox(key, existing)) existing = undefined;
     const cold = isColdSession(existing);
-    if (cold && !recovery) {
-      this.cancelAutoRecovery(key);
-      beforeColdStart?.(member);
-    }
-    if (member.fallbackRun?.stopped) await this.clearQuotaStop(workspaceId, memberId);
+    if (cold && !recovery) this.cancelAutoRecovery(key);
+    if (!recovery && (cold || member.fallbackRun?.stopped)) beforeColdStart?.(member);
     const current = recovery
       ? this.requireAutoRecoveryTarget(workspaceId, memberId, await this.store.workspaceGroup(workspaceId), recovery)
       : { project, member };
-    if (existing) {
-      if (cold) {
+    let opened: Opened;
+    if (existing && !cold) {
+      if (recovery) this.cancelAutoRecovery(key);
+      this.setProblem(key);
+      opened = existing;
+    } else {
+      if (existing) {
         await this.closeSession(existing.id);
         this.forgetSession(key);
-      } else {
-        if (recovery) this.cancelAutoRecovery(key);
-        this.setProblem(key);
-        return existing;
       }
+      const finish = this.beginStarting(workspaceId, memberId);
+      try { opened = await this.open(current.project, current.member, current.member.memoryMode === 'stateless', undefined, { recovery, beforeOpen: validateWake }); }
+      finally { finish(); }
     }
-    const finish = this.beginStarting(workspaceId, memberId);
-    try { return await this.open(current.project, current.member, current.member.memoryMode === 'stateless', undefined, { recovery, beforeOpen: validateWake }); }
-    finally { finish(); }
+    if (member.fallbackRun?.stopped || (allowRuntimeUnlock && member.fallbackRun?.originRuntimeFault))
+      await this.clearQuotaStop(workspaceId, memberId, allowRuntimeUnlock);
+    return opened;
   }
 
   async directSend({ workspaceId, memberId, text, commandMode }: {
@@ -1077,6 +1090,7 @@ export class Members {
           const catalog = await readCatalog(this.store.home, ['identity', 'harness', 'gateway']);
           const { identity, harness } = resolveIdentity(catalog.resources, memberRef(member));
           const active = await this.find(workspaceId, memberId, undefined, project.root);
+          if (active && member.fallbackRun?.stopped) beforeColdStart?.(member);
           const cwd = resolve(project.root, member.cwd ?? '.');
           const snapshot = await this.privateCommands.snapshot(active?.targetId ?? harness?.targetId, cwd, active?.status,
             resolveSessionRoute(identity).mode === 'native');
@@ -1705,15 +1719,22 @@ export class Members {
     }
   }
 
-  private clearQuotaStop(workspaceId: string, memberId: string) {
-    return this.store.updateGroup(workspaceId, current => ({
+  private async clearQuotaStop(workspaceId: string, memberId: string, clearOriginFault = false) {
+    await this.store.updateGroup(workspaceId, current => ({
       ...current,
-      members: current.members.map(member => member.id === memberId && member.fallbackRun?.stopped
-        ? { ...member, fallbackRun: { ...member.fallbackRun, stopped: undefined } } : member),
+      members: current.members.map(member => {
+        if (member.id !== memberId || !member.fallbackRun) return member;
+        const run = { ...member.fallbackRun, stopped: undefined,
+          originRuntimeFault: clearOriginFault ? undefined : member.fallbackRun.originRuntimeFault };
+        const keepRun = member.fallbackOrigin || run.tried.length || run.recoveryNotified || run.switchedAt || run.originRuntimeFault || run.manualOverride;
+        return { ...member, fallbackRun: keepRun ? run : undefined };
+      }),
     }), undefined, {
       fallbackTransitionMemberId: memberId,
-      when: async ({ group }) => group.members.some(member => member.id === memberId && member.fallbackRun?.stopped === true),
+      when: async ({ group }) => group.members.some(member => member.id === memberId &&
+        (member.fallbackRun?.stopped || (clearOriginFault && member.fallbackRun?.originRuntimeFault))),
     });
+    if (clearOriginFault) this.takeoverDelivery?.resetRuntimeFailures?.(workspaceId, memberId);
   }
 
   async restart(p: MemberRestartInput, requesterId?: string,
@@ -1764,7 +1785,7 @@ export class Members {
         throw failedPrecondition('Member is no longer eligible for session rotation.');
       if (running) await this.requireActiveRecord(workspaceId, memberId, running.recordId);
       this.cancelAutoRecovery(key);
-      if (!automatic && isColdSession(running)) beforeColdStart?.(member);
+      if (!automatic && (isColdSession(running) || member.fallbackRun?.stopped)) beforeColdStart?.(member);
       const predecessorRecordId = rotate && member.memoryMode !== 'stateless' ? (automatic ? running?.recordId : record?.id) : undefined;
       const previous = predecessorRecordId ? `\n（前任会话记录 recordId=${predecessorRecordId}，可用 read_member_context 回看）` : '';
       const handoffText = handoffNote && `[换代交接] ${handoffNote}${previous}`;
@@ -1791,6 +1812,11 @@ export class Members {
       const resumed = Boolean(opened);
       if (resumed) await this.cancelDirectQueue(workspaceId, memberId);
       opened ??= await this.open(project, member, true, catalog, { includeRecentContext: !automatic, predecessorRecordId });
+      if (member.fallbackRun?.stopped || (!automatic && member.fallbackRun?.originRuntimeFault)) {
+        await this.clearQuotaStop(workspaceId, memberId, !automatic);
+      } else if (!automatic) {
+        this.takeoverDelivery?.resetRuntimeFailures?.(workspaceId, memberId);
+      }
       if (!automatic && handoffText) {
         handoff = await this.queueHandoff(workspaceId, memberId, requesterId ?? 'user', handoffText, { handled, secretaryAuthor, requesterRecordId });
       }
@@ -1799,7 +1825,7 @@ export class Members {
     }, async latest => {
       await requireRestartTarget(latest);
       await ownedRecord(latest);
-    });
+    }, !automatic);
   }
 
   private cancelMemberHandoff(key: string) {

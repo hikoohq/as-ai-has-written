@@ -55,6 +55,8 @@ const reasons = new Map([
   ['ENOTFOUND', '找不到服务地址，请检查网络连接与设置'],
   ['ECONNREFUSED', '本机服务没有响应，请确认对应应用已打开'],
   ['ETIMEDOUT', '连接服务超时'],
+  ['TIMEOUT', 'AI 引擎启动或响应超时，请稍后重试'],
+  ['DEADLINE_EXCEEDED', 'AI 引擎启动或响应超时，请稍后重试'],
 ]);
 
 export function safeFailureReason(error: unknown, fallback = '所选服务暂未接收请求') {

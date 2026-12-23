@@ -330,7 +330,7 @@ export class SecretarySlot {
       const fault = error as { code?: unknown; details?: { code?: unknown } } | undefined;
       const timedOut = [fault?.code, fault?.details?.code].some(code => code === 'TIMEOUT' || code === 'DEADLINE_EXCEEDED');
       return {
-        status: { state: 'unknown', reason: safeFailureReason(error, sessionStatusUnavailable), nativeSessionId: null },
+        status: { state: 'unknown', reason: timedOut ? sessionStatusUnavailable : safeFailureReason(error, sessionStatusUnavailable), nativeSessionId: null },
         failure: timedOut ? 'timeout' : 'error',
       };
     }

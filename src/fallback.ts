@@ -60,6 +60,28 @@ const runtimeFaultSchema = z.object({
 });
 export type RuntimeFallbackFault = z.output<typeof runtimeFaultSchema>;
 export type RuntimeFallbackErrorKind = RuntimeFallbackFault['kind'];
+
+export function runtimeFaultPrecondition(fault: RuntimeFallbackFault, memberId: string) {
+  switch (fault.kind) {
+    case 'auth_failed':
+      return failedPrecondition('该成员身份认证失败（如登录失效或密钥无效），且暂无可用备选身份。请检查身份登录或凭据配置后重试。', {
+        code: 'MEMBER_RUNTIME_AUTH_FAILED', memberId, localized: true,
+      });
+    case 'model_unsupported':
+      return failedPrecondition('该成员当前配置的模型不受支持或不可用，且暂无可用备选身份。请在「身份」或「网关」更换可用模型后重试。', {
+        code: 'MEMBER_RUNTIME_MODEL_UNSUPPORTED', memberId, localized: true,
+      });
+    case 'rate_limited':
+      return failedPrecondition('该成员触发上游请求限流，且暂无可用备选身份。请稍后重试或切换可用身份。', {
+        code: 'MEMBER_RUNTIME_RATE_LIMITED', memberId, localized: true,
+      });
+    case 'consecutive_failures':
+      return failedPrecondition('该成员连续运行时出错，且暂无可用备选身份，已暂停自动运行。请检查模型或身份状态后重试。', {
+        code: 'MEMBER_RUNTIME_FAULT_PAUSED', memberId, localized: true,
+      });
+  }
+}
+
 export type RuntimeTurnObservation = {
   sessionId: string; messageId: string; failed: boolean; error?: string;
   code?: string; detailCode?: string; sysCode?: string; httpStatus?: number;

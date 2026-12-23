@@ -1247,6 +1247,82 @@ test('secretary records and forwards delivery certainty without writing transpor
     assert.doesNotMatch(latest, /fixture token|\/private\/path|TIMEOUT|UNAVAILABLE|Harness/);
   }
 });
+async function secretaryColdStartFixture(t: TestContext, ...openErrors: Error[]) {
+  const f = await fixture(t, { writer: {} }), call = Members.prototype.call;
+  const open = t.mock.fn();
+  const send = t.mock.fn((messageId: unknown) => ({ accepted: true, complete: true, text: `Reply to ${messageId}` }));
+  t.mock.method(Members.prototype, 'call', async function(this: Members, method: string, params?: Document) {
+    if (method === 'sessions.open') {
+      open();
+      const error = openErrors.shift();
+      if (error) throw error;
+    }
+    if (method === 'harness.send') return send(params?.messageId);
+    return call.call(this, method, params);
+  });
+  const enqueue = () => f.secretary<{ messageId: string }>('writer', 'chat.send', { text: 'Cold start', busyMode: 'queue' });
+  const view = () => f.state('writer');
+  const settled = async () => {
+    await until(async () => !(await view()).session.busy);
+    return view();
+  };
+  return { ...f, open, send, enqueue, view, settled };
+}
+
+test('T-164-2 a secretary retries the cold open and sends the queued message once', async t => {
+  const f = await secretaryColdStartFixture(t, timeoutError('Fixture timeout', { code: 'ACP_INITIALIZE_TIMEOUT' }));
+  const { messageId } = await f.enqueue();
+  const { session, chat } = await f.settled();
+  assert.deepEqual({ opens: f.open.mock.callCount(), state: session.state, reason: session.reason,
+    failures: chat.filter(row => row.kind === 'turn-failed').map(row => row.text) },
+  { opens: 2, state: 'idle', reason: undefined, failures: [] });
+  assert.deepEqual(f.send.mock.calls.map(row => row.arguments), [[messageId]]);
+  assert.equal(chat.find(row => row.replyToMessageId === messageId)?.text, `Reply to ${messageId}`);
+});
+
+test('T-164-3 a second cold open timeout reports that the secretary message was never sent', async t => {
+  const f = await secretaryColdStartFixture(t, unavailable('Fixture deadline', { code: 'DEADLINE_EXCEEDED' }),
+    timeoutError('Fixture timeout', { code: 'ACP_SESSION_OPEN_TIMEOUT' }));
+  await f.enqueue();
+  const { session, chat } = await f.settled();
+  const reason = 'AI 引擎启动或响应超时，请稍后重试';
+  assert.deepEqual({ opens: f.open.mock.callCount(), sends: f.send.mock.callCount(), state: session.state, reason: session.reason,
+    failures: chat.filter(row => row.kind === 'turn-failed').map(row => row.text) },
+  { opens: 2, sends: 0, state: 'error', reason, failures: [`消息没发出，${reason}。`] });
+});
+
+test('T-164-4 secretary cancellation and stop during backoff prevent a second cold open', async t => {
+  for (const action of ['cancel', 'stop'] as const) {
+    await t.test(action, async t => {
+      const f = await secretaryColdStartFixture(t, timeoutError('Fixture timeout'));
+      const slot = SecretarySlot.prototype as unknown as { open: SecretarySlot['open'] };
+      const turns = SecretaryTurns.prototype as unknown as { dispatch: SecretaryTurns['dispatch']; finish: SecretaryTurns['finish'] };
+      const open = t.mock.method(slot, 'open'), dispatch = t.mock.method(turns, 'dispatch'), finish = t.mock.method(turns, 'finish');
+      const { messageId } = await f.enqueue();
+      await until(() => open.mock.callCount() > 0);
+      const firstOpen = open.mock.calls[0].result;
+      assert.ok(firstOpen);
+      await assert.rejects(firstOpen, { code: 'TIMEOUT' });
+      await setImmediate();
+      assert.equal(finish.mock.callCount(), 0, 'the first timeout must leave the turn waiting for retry');
+
+      if (action === 'stop') await f.secretary('writer', 'session.stop');
+      else await f.rpc('secretary.chat.cancelQueued', { id: 'writer', messageId });
+
+      const dispatched = dispatch.mock.calls[0].result;
+      assert.ok(dispatched);
+      let dispatchDone = false;
+      await Promise.all([dispatched.then(() => { dispatchDone = true; }), until(() => dispatchDone)]);
+      const { session, chat, queuedTurns } = await f.view();
+      assert.equal(f.open.mock.callCount(), 1);
+      assert.equal(f.send.mock.callCount(), 0);
+      assert.equal(chat.some(row => row.kind === 'turn-failed'), false);
+      assert.deepEqual(queuedTurns, []);
+      if (action === 'stop') assert.equal(session.state, 'stopped');
+    });
+  }
+});
+
 test('a secretary declining idle takeover leaves one visible notice and can take over later', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
   const prepare = t.mock.method(SecretarySlot.prototype, 'prepareEscalation');

@@ -158,6 +158,129 @@
   color: var(--sp-gold);
 }
 
+/* ---- Sortable 4-section drag handle & explicit up/down controls --------- */
+
+.written-chat-workbench .wsl-section[data-drop-target="true"] {
+  border-top: 2px solid var(--sp-accent);
+  border-radius: var(--sp-radius-s);
+}
+
+.written-chat-workbench .wsl-section[data-dragging="true"] {
+  opacity: 0.6;
+}
+
+.written-chat-workbench .wsl-section-reorder {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+  opacity: 0.55;
+  transition: opacity 130ms var(--sp-ease-out-fast);
+}
+
+.written-chat-workbench .wsl-section-head:hover .wsl-section-reorder,
+.written-chat-workbench .wsl-section-head:focus-within .wsl-section-reorder {
+  opacity: 1;
+}
+
+.written-chat-workbench .wsl-section-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 22px;
+  color: var(--sp-ink-2);
+  cursor: grab;
+  flex: none;
+  user-select: none;
+}
+
+.written-chat-workbench .wsl-section-drag-grip:active {
+  cursor: grabbing;
+}
+
+.written-chat-workbench .wsl-section-move-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+}
+
+/* Bear B2 + M1: on pointer/hover desktops collapse low-frequency ↑/↓ buttons until hover/focus-within (keep Tab-focusable, zero display:none); touch keeps them always visible. */
+@media (hover: hover) {
+  .written-chat-workbench .wsl-section-move-btns {
+    max-width: 0;
+    opacity: 0;
+    overflow: hidden;
+    transition:
+      max-width 150ms var(--sp-ease-out-fast),
+      opacity 130ms var(--sp-ease-out-fast);
+  }
+
+  .written-chat-workbench .wsl-section-head:hover .wsl-section-move-btns,
+  .written-chat-workbench .wsl-section-head:focus-within .wsl-section-move-btns {
+    max-width: 44px;
+    opacity: 1;
+  }
+}
+
+.written-chat-workbench .wsl-section-move-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--sp-radius-s);
+  background: transparent;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 120ms var(--sp-ease-out-fast), color 120ms var(--sp-ease-out-fast);
+}
+
+.written-chat-workbench .wsl-section-move-btn:hover:not(:disabled) {
+  background: var(--sp-hover);
+  color: var(--sp-ink);
+}
+
+.written-chat-workbench .wsl-section-move-btn:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: -1px;
+}
+
+.written-chat-workbench .wsl-section-move-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
+.written-chat-workbench .wsl-section-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: var(--sp-radius-pill);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--sp-accent) 12%, transparent);
+  color: var(--sp-accent);
+  flex: none;
+}
+
+.written-chat-workbench .wsl-section-status-pill[data-tone="warn"] {
+  background: color-mix(in srgb, var(--sp-gold) 15%, transparent);
+  color: var(--sp-gold);
+}
+
+.written-chat-workbench .wsl-section-status-pill[data-tone="error"] {
+  background: color-mix(in srgb, var(--sp-danger) 12%, transparent);
+  color: var(--sp-danger);
+}
+
 .written-chat-workbench .wsl-section-action {
   display: inline-flex;
   align-items: center;

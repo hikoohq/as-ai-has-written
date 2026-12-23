@@ -610,10 +610,17 @@ test('templates.save returns normalized tags and restores the template if tags c
 test('list preferences read 1.x and persist mutually exclusive flags and removal', async t => {
   const { home, store } = await groupFixture(t), key = 'group:team';
   const file = join(home, 'data', PLUGIN_ID, 'list-prefs.json'), prefs = new ListPrefsStore(store, '');
-  await writeJsonAtomic(file, { specVersion: '1.2', pinned: [key], archived: [] }); assert.deepEqual(await prefs.read(), { pinned: [key], archived: [] });
+  await writeJsonAtomic(file, { specVersion: '1.2', pinned: [key], archived: [] }); assert.deepEqual(await prefs.read(), {
+    pinned: [key], archived: [], sectionOrder: ['secretary', 'group', 'relay', 'cli'],
+  });
   await assert.rejects(prefs.set({ key, pinned: true, archived: true }), { code: 'INVALID_ARGUMENT' });
-  assert.deepEqual([await prefs.set({ key, archived: true }), await prefs.set({ key, pinned: true })], [{ pinned: [], archived: [key] }, { pinned: [key], archived: [] }]);
-  await prefs.remove(key); assert.deepEqual(await readJsonFile(file), { specVersion: '1', pinned: [], archived: [] });
+  assert.deepEqual([await prefs.set({ key, archived: true }), await prefs.set({ key, pinned: true })], [
+    { pinned: [], archived: [key], sectionOrder: ['secretary', 'group', 'relay', 'cli'] },
+    { pinned: [key], archived: [], sectionOrder: ['secretary', 'group', 'relay', 'cli'] },
+  ]);
+  await prefs.remove(key); assert.deepEqual(await readJsonFile(file), {
+    specVersion: '1', pinned: [], archived: [], sectionOrder: ['secretary', 'group', 'relay', 'cli'],
+  });
 });
 
 test('batch list preferences archive and restore more than two hundred rows with one change per atomic batch', async t => {
@@ -630,13 +637,19 @@ test('batch list preferences archive and restore more than two hundred rows with
     [{ key: archived[1], archived: true }, { key, archived: true, pinned: true }],
   ]) await assert.rejects(batch(bad), { code: 'INVALID_ARGUMENT' });
   assert.equal(writes(), 2);
-  assert.deepEqual((await rpc('groups.list') as { listPrefs: unknown }).listPrefs, { pinned: [key], archived: [extra] });
-  assert.deepEqual(await batch(archived.map(key => ({ key, archived: true }))), { pinned: [], archived: [extra, ...archived] });
+  assert.deepEqual((await rpc('groups.list') as { listPrefs: unknown }).listPrefs, {
+    pinned: [key], archived: [extra], sectionOrder: ['secretary', 'group', 'relay', 'cli'],
+  });
+  assert.deepEqual(await batch(archived.map(key => ({ key, archived: true }))), {
+    pinned: [], archived: [extra, ...archived], sectionOrder: ['secretary', 'group', 'relay', 'cli'],
+  });
   assert.equal(writes(), 3);
   await reload();
-  assert.deepEqual((await rpc('groups.list') as { listPrefs: unknown }).listPrefs, { pinned: [], archived: [extra, ...archived] });
+  assert.deepEqual((await rpc('groups.list') as { listPrefs: unknown }).listPrefs, {
+    pinned: [], archived: [extra, ...archived], sectionOrder: ['secretary', 'group', 'relay', 'cli'],
+  });
   assert.deepEqual(await batch(archived.map(item => ({ key: item, pinned: item === key, archived: false }))),
-    { pinned: [key], archived: [extra] });
+    { pinned: [key], archived: [extra], sectionOrder: ['secretary', 'group', 'relay', 'cli'] });
   assert.equal(writes(), 4);
 });
 
@@ -678,11 +691,16 @@ test('archiveCompleted uses the committed lifecycle inside the list preferences 
   // Start the lifecycle mutation first, then issue archiving from the stale list.
   const writing = lifecycle('main', 'active');
   const [first] = await Promise.all([archive(), writing]);
-  assert.deepEqual(first, { prefs: { archived: ['group:ready'], pinned: [] }, archived: [{ key: 'group:ready', wasPinned: true }] });
+  assert.deepEqual(first, {
+    prefs: { archived: ['group:ready'], pinned: [], sectionOrder: ['secretary', 'group', 'relay', 'cli'] },
+    archived: [{ key: 'group:ready', wasPinned: true }],
+  });
   assert.deepEqual(await archive(), { prefs: first.prefs, archived: [] });
   assert.equal(changed.calls.filter(call => call.arguments[1]?.listPrefsChanged).length, 1);
   const undo = first.archived.map(({ key, wasPinned }) => ({ key, archived: false, pinned: wasPinned }));
-  assert.deepEqual(await f.rpc('listPrefs.setMany', { items: undo }), { pinned: ['group:ready'], archived: [] });
+  assert.deepEqual(await f.rpc('listPrefs.setMany', { items: undo }), {
+    pinned: ['group:ready'], archived: [], sectionOrder: ['secretary', 'group', 'relay', 'cli'],
+  });
   await assert.rejects(f.rpc('listPrefs.archiveCompleted', { keys: ['group:main'] }), { code: 'INVALID_ARGUMENT' });
 });
 

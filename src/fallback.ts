@@ -227,17 +227,18 @@ function fallbackCandidateRef(slot: ChainSlot, id: string, catalog: Catalog): Co
 }
 
 export type FallbackIdentity = Pick<CoreIdentityItem, 'ref' | 'pendingSetup' | 'issues'>;
+export type FallbackHarness = { id: string; available: boolean; granted?: boolean };
 
-export async function unavailableFallbackBindings(host: PluginHostBridge, identities?: readonly FallbackIdentity[]) {
+export async function unavailableFallbackBindings(host: PluginHostBridge, identities?: readonly FallbackIdentity[], harnesses?: readonly FallbackHarness[]) {
   const [items, engines] = await Promise.all([
     identities ?? host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list', { includeDefault: true })
       .then(result => result.identities),
-    host.callCapability<{ harnesses: { id: string; available: boolean; granted?: boolean }[] }>(
-      'hikoo.core', 'harnesses.list', {}).catch(() => undefined),
+    harnesses ?? host.callCapability<{ harnesses: FallbackHarness[] }>('hikoo.core', 'harnesses.list', {})
+      .then(result => result.harnesses).catch(() => undefined),
   ]);
   const unavailable = new Set(items.filter(item => item.pendingSetup || item.issues.some(issue => issue.severity === 'error'))
     .map(item => identityKey(item.ref)));
-  for (const engine of engines?.harnesses ?? []) {
+  for (const engine of engines ?? []) {
     if (!engine.available || engine.granted === false) unavailable.add(identityKey({ harness: engine.id }));
   }
   return unavailable;

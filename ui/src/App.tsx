@@ -22,10 +22,19 @@ import {
   type QuotaChangedEvent,
   type QuotaListResult,
   type ShellBookmarkPageId,
+  type TerminalExitEvent,
+  type TerminalOpenedEvent,
+  type TerminalSessionInfo,
+  type TerminalStateEvent,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { t } from "./i18n.js";
 import { ChatWorkbenchPage } from "./ChatWorkbenchPage.js";
+import {
+  consumeCliNavDedupe,
+  stripCliNavParamsFromHash,
+  type CliNavDedupeRecord,
+} from "./cli-group-layout.js";
 import {
   runWorkbenchFileGuard,
   shouldGuardChatFileOnSectionNav,
@@ -72,6 +81,8 @@ import {
 } from "./UsageOverviewPage.js";
 import {
   buildSectionHash,
+  cliGroupListKey,
+  cliGroupSelection,
   isGroupArchived,
   parseNavFromHash,
   parseRelaySelection,
@@ -80,8 +91,10 @@ import {
   relaySelection,
   secretaryListKey,
   secretarySelection,
+  selectedCliGroupId,
   selectedSecretaryId as parseSecretaryId,
   type CatalogResponse,
+  type CliGroupsNavRequest,
   type GroupCreatePrefillRequest,
   type HistorianJobSnapshot,
   type IdleAlertItem,
@@ -157,7 +170,7 @@ function stripResumeSeatFromHash(): void {
 function stripOnboardingHashParams(): void {
   const raw = window.location.hash;
   if (!raw) return;
-  const nextHash = stripOnboardingParamsFromHash(raw);
+  const nextHash = stripCliNavParamsFromHash(stripOnboardingParamsFromHash(raw));
   if (nextHash !== raw) {
     window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
   }
@@ -181,6 +194,7 @@ export function App() {
   const [activeSection, setActiveSection] = useState<MainAppSection>(() => {
     const initialNav = parseNavFromHash(window.location.hash);
     if (initialNav.tab === "resume-seat" && initialNav.workspaceId && initialNav.itemId) return "chat";
+    if (initialNav.tab === "cli-groups" || initialNav.action === "write-code") return "chat";
     if (initialNav.action === "new-secretary") return "secretary";
     if (initialNav.action === "new-group") return "groups";
     if (initialNav.action === "browse-templates") return "templates";
@@ -191,13 +205,15 @@ export function App() {
     const initialSec: MainAppSection =
       initialNav.tab === "resume-seat" && initialNav.workspaceId && initialNav.itemId
         ? "chat"
-        : initialNav.action === "new-secretary"
-          ? "secretary"
-          : initialNav.action === "new-group"
-            ? "groups"
-            : initialNav.action === "browse-templates"
-              ? "templates"
-              : parseSectionFromHash(window.location.hash);
+        : initialNav.tab === "cli-groups" || initialNav.action === "write-code"
+          ? "chat"
+          : initialNav.action === "new-secretary"
+            ? "secretary"
+            : initialNav.action === "new-group"
+              ? "groups"
+              : initialNav.action === "browse-templates"
+                ? "templates"
+                : parseSectionFromHash(window.location.hash);
     return new Set([initialSec]);
   });
   const [viewVisible, setViewVisible] = useState(true);
@@ -325,6 +341,28 @@ export function App() {
       return null;
     })(),
   );
+  const [cliGroupsNavQueue, setCliGroupsNavQueue] = useState<CliGroupsNavRequest[]>(() => {
+    const initialNav = parseNavFromHash(window.location.hash);
+    if (initialNav.tab !== "cli-groups" && initialNav.action !== "write-code") return [];
+    return [
+      {
+        seq: 1,
+        ...(initialNav.itemId ? { terminalId: initialNav.itemId } : {}),
+        ...(initialNav.cwd ? { cwd: initialNav.cwd } : {}),
+        ...(initialNav.selectedHarnessId ? { selectedHarnessId: initialNav.selectedHarnessId } : {}),
+        ...(initialNav.action ? { action: initialNav.action } : {}),
+      },
+    ];
+  });
+  const lastCliNavRef = useRef<CliNavDedupeRecord | null>(
+    (() => {
+      const initialNav = parseNavFromHash(window.location.hash);
+      return initialNav.tab === "cli-groups" || initialNav.action === "write-code"
+        ? consumeCliNavDedupe(null, initialNav).record
+        : null;
+    })(),
+  );
+  const [cliSessions, setCliSessions] = useState<TerminalSessionInfo[]>([]);
   const navSeqRef = useRef(1);
 
   const [catalog, setCatalog] = useState<CatalogResponse>({
@@ -536,6 +574,7 @@ export function App() {
       return;
     }
     const isResumeSeat = payload.tab === "resume-seat" && Boolean(payload.workspaceId && payload.itemId);
+    const isCliGroupsNav = payload.tab === "cli-groups" || payload.action === "write-code";
     const oneShotAction = isWrittenOneShotNavAction(payload.action) ? payload.action : undefined;
     const actionSection: MainAppSection | undefined =
       oneShotAction === "new-secretary"
@@ -545,9 +584,10 @@ export function App() {
           : oneShotAction === "browse-templates"
             ? "templates"
             : undefined;
-    const nextSection: MainAppSection = isResumeSeat
-      ? "chat"
-      : (payload.section ?? pageSection ?? actionSection ?? activeSectionRef.current);
+    const nextSection: MainAppSection =
+      isResumeSeat || isCliGroupsNav
+        ? "chat"
+        : (payload.section ?? pageSection ?? actionSection ?? activeSectionRef.current);
     if (oneShotAction) {
       stripOnboardingHashParams();
       const dedupe = consumeOnboardingIntentDedupe(lastOnboardingIntentRef.current, payload);
@@ -623,7 +663,22 @@ export function App() {
       return;
     }
     if (nextSection === "chat") {
-      if (payload.tab === "relay") {
+      if (isCliGroupsNav) {
+        stripOnboardingHashParams();
+        const dedupe = consumeCliNavDedupe(lastCliNavRef.current, payload);
+        lastCliNavRef.current = dedupe.record;
+        if (!dedupe.accepted) return;
+        setChatRevealSeq((n) => n + 1);
+        const nextReq: CliGroupsNavRequest = {
+          seq: ++navSeqRef.current,
+          ...(payload.itemId ? { terminalId: payload.itemId } : {}),
+          ...(payload.cwd ? { cwd: payload.cwd } : {}),
+          ...(isValidHikooId(payload.selectedHarnessId) ? { selectedHarnessId: payload.selectedHarnessId } : {}),
+          ...(payload.action ? { action: payload.action } : {}),
+        };
+        setCliGroupsNavQueue((prev) => [...prev, nextReq]);
+        void refreshCatalogRef.current?.();
+      } else if (payload.tab === "relay") {
         if (payload.workspaceId && payload.itemId) {
           pendingRelayNavRef.current = null;
           setChatSelectedId(relaySelection(payload.workspaceId, payload.itemId));
@@ -903,6 +958,7 @@ export function App() {
               groups,
               secretaries: mergedSecs,
               relayThreads: relays,
+              cliGroups: Array.isArray(next.cliGroups) ? next.cliGroups : [],
             };
             catalogRef.current = nextCatalog;
             latestResult = nextCatalog;
@@ -948,15 +1004,25 @@ export function App() {
                 secs.find((s) => s.isChief && !archivedKeys.has(secretaryListKey(s.id)))?.id ??
                 secs.find((s) => !archivedKeys.has(secretaryListKey(s.id)))?.id ??
                 null;
+              const cliList = nextCatalog.cliGroups ?? [];
+              const firstActiveCli = cliList.find((c) => !archivedKeys.has(cliGroupListKey(c.id)));
               const pickFallback = () =>
                 firstActiveGroup?.workspaceId ??
                 (firstActiveRelay ? relaySelection(firstActiveRelay.workspaceId, firstActiveRelay.id) : null) ??
                 (firstActiveSecId ? secretarySelection(firstActiveSecId) : null) ??
+                (firstActiveCli ? cliGroupSelection(firstActiveCli.id) : null) ??
                 sortedGroups[0]?.workspaceId ??
                 (relays[0] ? relaySelection(relays[0].workspaceId, relays[0].id) : null) ??
-                (fallbackSecId ? secretarySelection(fallbackSecId) : null);
+                (fallbackSecId ? secretarySelection(fallbackSecId) : null) ??
+                (cliList[0] ? cliGroupSelection(cliList[0].id) : null);
 
               setChatSelectedId((prev) => {
+                const prevCliId = selectedCliGroupId(prev);
+                if (prevCliId) {
+                  if (cliList.some((c) => c.id === prevCliId)) return prev;
+                  if (firstActiveCli) return cliGroupSelection(firstActiveCli.id);
+                  return pickFallback();
+                }
                 const prevRelay = parseRelaySelection(prev);
                 if (prevRelay) {
                   if (relays.some((t) => t.workspaceId === prevRelay.workspaceId && t.id === prevRelay.threadId)) {
@@ -1120,6 +1186,78 @@ export function App() {
     setMountedSections((prev) => (prev.has(activeSection) ? prev : new Set(prev).add(activeSection)));
   }, [activeSection]);
 
+  const refreshCliSessions = useCallback(() => {
+    if (!bridge) return;
+    void bridge
+      .invoke<{ sessions?: TerminalSessionInfo[] }>("terminal.list", { scope: "workbench" })
+      .then((res) => {
+        if (Array.isArray(res?.sessions)) setCliSessions(res.sessions);
+      })
+      .catch(() => undefined);
+  }, [bridge]);
+
+  const handleCliSessionStarted = useCallback((session: TerminalSessionInfo) => {
+    if (session.meta?.workbench !== true) return;
+    setCliSessions((prev) => {
+      const idx = prev.findIndex((s) => s.terminalId === session.terminalId);
+      if (idx < 0) return [...prev, session];
+      const next = prev.slice();
+      next[idx] = session;
+      return next;
+    });
+  }, []);
+
+  const handleCliSessionKilled = useCallback((terminalId: string) => {
+    setCliSessions((prev) => prev.filter((s) => s.terminalId !== terminalId));
+  }, []);
+
+  useEffect(() => {
+    refreshCliSessions();
+  }, [refreshCliSessions]);
+
+  useUiEvent<TerminalOpenedEvent>("terminal.opened", (ev) => {
+    if (!ev?.session || ev.session.meta?.workbench !== true) return;
+    handleCliSessionStarted(ev.session);
+  });
+
+  useUiEvent<TerminalStateEvent>("terminal.state", (ev) => {
+    if (!ev?.terminalId || ev.workbench !== true) return;
+    setCliSessions((prev) => {
+      const idx = prev.findIndex((s) => s.terminalId === ev.terminalId);
+      if (idx < 0) return prev;
+      const cur = prev[idx]!;
+      if (cur.activity === ev.activity && cur.lastOutputAt === ev.lastOutputAt) return prev;
+      const next = prev.slice();
+      next[idx] = {
+        ...cur,
+        activity: ev.activity,
+        ...(ev.lastOutputAt ? { lastOutputAt: ev.lastOutputAt } : {}),
+      };
+      return next;
+    });
+  });
+
+  useUiEvent<TerminalExitEvent>("terminal.exit", (ev) => {
+    if (!ev?.terminalId || ev.workbench !== true) return;
+    setCliSessions((prev) => {
+      if (ev.removed === true) {
+        return prev.filter((s) => s.terminalId !== ev.terminalId);
+      }
+      const idx = prev.findIndex((s) => s.terminalId === ev.terminalId);
+      if (idx < 0) return prev;
+      const next = prev.slice();
+      next[idx] = {
+        ...prev[idx]!,
+        status: "exited",
+        activity: "exited",
+        exitCode: ev.exitCode,
+        signal: ev.signal,
+        exitedAt: ev.exitedAt,
+      };
+      return next;
+    });
+  });
+
   useEffect(() => {
     void refreshCatalog({ selectFirst: true });
   }, [refreshCatalog]);
@@ -1250,6 +1388,7 @@ export function App() {
         !data.secretaryChanged &&
         !data.relayChanged &&
         !data.listPrefsChanged &&
+        !data.cliGroupsChanged &&
         !data.historianChanged &&
         !data.knowledgeChanged &&
         !data.distillJob &&
@@ -1279,7 +1418,7 @@ export function App() {
     if (data.orgChartChanged && !data.groupChanged && !data.secretaryChanged && !data.relayChanged && !data.docsChanged && !data.progressChanged) {
       return;
     }
-    if (data.listPrefsChanged) {
+    if (data.listPrefsChanged || data.cliGroupsChanged) {
       if (visible) scheduleCatalogRefresh();
       else dirty.catalog = true;
       if (!data.groupChanged && !data.secretaryChanged && !data.relayChanged && !data.docsChanged && !data.progressChanged && !data.workspaceId) return;
@@ -1490,6 +1629,7 @@ export function App() {
       return;
     }
     void refreshCatalog({ includeQuota: true });
+    refreshCliSessions();
     signalSecretaryChange();
     setRelaySignal((n) => n + 1);
     if (historianEnabled) {
@@ -1852,6 +1992,16 @@ export function App() {
                     statusSignal={statusSignal}
                     secretarySignal={secretarySignal}
                     relaySignal={relaySignal}
+                    cliSessions={cliSessions}
+                    cliGroupsNavRequest={cliGroupsNavQueue[0] ?? null}
+                    onCliGroupsNavHandled={(seq) => {
+                      setCliGroupsNavQueue((prev) => prev.filter((item) => item.seq !== seq));
+                    }}
+                    onCliGroupsReplace={(nextGroups) => {
+                      setCatalog((prev) => ({ ...prev, cliGroups: nextGroups }));
+                    }}
+                    onCliSessionStarted={handleCliSessionStarted}
+                    onCliSessionKilled={handleCliSessionKilled}
                     relayCreateRequest={relayCreateRequest}
                     seatResumeRequest={seatResumeRequest}
                     onSeatResumeHandled={(seq) => {

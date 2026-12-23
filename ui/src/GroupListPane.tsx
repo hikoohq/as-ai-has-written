@@ -1,6 +1,12 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type ReactNode } from "react";
+import type { TerminalSessionInfo } from "@hikoo-core/ai-law-contracts";
 import { Button, EmptyState, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import {
+  shortCwdLabel,
+  summarizeCliGroupRuntime,
+  summarizeCliSectionRuntime,
+} from "./cli-group-layout.js";
 import { buildArchiveCompletedPlan, deriveGroupRuntimeStatus, getGroupActivityTs } from "./group-runtime-status.js";
 import { MemberTelemetryChip } from "./MemberTelemetryChip.js";
 import {
@@ -19,12 +25,16 @@ import {
   DEFAULT_SIDEBAR_OPEN_SECTIONS,
   findSelectedSidebarSection,
   isSidebarSectionExpanded,
+  moveSidebarSection,
+  normalizeSidebarSectionOrder,
   prefersReducedMotion,
   reconcileSectionCollapseOverride,
+  reorderSidebarSections,
   toggleSidebarSectionCollapse,
   type SidebarOpenSections,
   type SidebarSectionCollapseOverride,
   type SidebarSectionId,
+  type SidebarSortableSectionId,
 } from "./sidebar-section-state.js";
 import { SidebarFloatingMenu, type SidebarMenuAction } from "./SidebarMenu.js";
 import { getSecretaryRotatingSnapshot, subscribeSecretaryRotating } from "./secretary-snapshot.js";
@@ -32,6 +42,8 @@ import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import type { FallbackAvatarSource, FallbackStatusSnapshot } from "./member-fallback.js";
 import { AvatarBadge } from "./v21-widgets.js";
 import {
+  cliGroupListKey,
+  cliGroupSelection,
   encodeSecretaryIdentityKey,
   formatCompactRelativeTime,
   formatRunDuration,
@@ -49,6 +61,7 @@ import {
   secretaryDisplayName,
   secretaryListKey,
   secretarySelection,
+  type CliGroup,
   type GroupSummary,
   type HarnessSessionMetrics,
   type IdleAlertItem,
@@ -79,7 +92,7 @@ function visualStateLabel(state: SessionVisualState): string {
 
 interface SidebarEntry {
   key: string;
-  kind: "group" | "secretary" | "relay";
+  kind: "group" | "secretary" | "relay" | "cli";
   selectionId: string;
   state: SessionVisualState;
   stateLabel?: string;
@@ -111,6 +124,7 @@ interface SidebarEntry {
   dataWsId?: string;
   dataSecId?: string;
   dataRelayId?: string;
+  dataCliId?: string;
   workspaceId?: string;
   workspaceName?: string;
 }
@@ -124,6 +138,8 @@ export interface SessionListPaneProps {
   groups: readonly GroupSummary[];
   secretaries: readonly SecretarySummary[];
   relayThreads: readonly RelayThreadSummary[];
+  cliGroups?: readonly CliGroup[];
+  cliSessions?: readonly TerminalSessionInfo[];
   identities: readonly StandardIdentityItem[];
   idleAlerts: readonly IdleAlertItem[];
   listPrefs?: ListPrefs;
@@ -137,14 +153,17 @@ export interface SessionListPaneProps {
   onSelectGroup: (workspaceId: string) => void;
   onSelectSecretary: (secretaryId: string) => void;
   onSelectRelay: (workspaceId: string, threadId: string) => void;
+  onSelectCliGroup?: (groupId: string) => void;
   onManageSecretaries: () => void;
   onCreateSecretary: () => void;
   onCreateGroup: () => void;
+  onCreateCliGroup?: () => void;
   onOpenSecretaryConfig: (secretaryId: string) => void;
   onOpenGroupConfig: (workspaceId: string) => void;
   onCreateRelay: (workspaceId?: string) => void;
   onTogglePin: (key: string, nextPinned: boolean) => void;
   onToggleArchive: (key: string, nextArchived: boolean) => void;
+  onReorderSections?: (nextOrder: SidebarSortableSectionId[]) => void;
   archivingCompleted?: boolean;
   onArchiveCompleted?: () => void;
   onGroupLifecycle: (group: GroupSummary, lifecycle: "active" | "paused" | "completed") => void;
@@ -153,6 +172,8 @@ export interface SessionListPaneProps {
   onRelayStop: (thread: RelayThreadSummary) => void;
   onRelayRename: (thread: RelayThreadSummary) => void;
   onRelayDelete: (thread: RelayThreadSummary) => void;
+  onCliGroupRename?: (group: CliGroup) => void;
+  onCliGroupDelete?: (group: CliGroup) => void;
 }
 
 function parseTs(iso?: string): number {
@@ -198,10 +219,12 @@ function CollapsibleSection({
   onToggle,
   title,
   count,
+  statusPill,
   extraClass = "",
   pinGlyph = false,
   action,
   ariaLabel,
+  sortable,
   children,
 }: {
   sectionId: SidebarSectionId;
@@ -210,10 +233,25 @@ function CollapsibleSection({
   onToggle: () => void;
   title: string;
   count: number;
+  statusPill?: { text: string; tone?: "working" | "warn" | "error" };
   extraClass?: string;
   pinGlyph?: boolean;
   action?: ReactNode;
   ariaLabel: string;
+  sortable?: {
+    canMoveUp: boolean;
+    canMoveDown: boolean;
+    dragging: boolean;
+    dropTarget: boolean;
+    onMoveUp: () => void;
+    onMoveDown: () => void;
+    onDragStart: (e: DragEvent<HTMLElement>) => void;
+    onDragEnter: (e: DragEvent<HTMLElement>) => void;
+    onDragOver: (e: DragEvent<HTMLElement>) => void;
+    onDragLeave: () => void;
+    onDrop: (e: DragEvent<HTMLElement>) => void;
+    onDragEnd: () => void;
+  };
   children: ReactNode;
 }) {
   return (
@@ -222,9 +260,52 @@ function CollapsibleSection({
       data-section={sectionId}
       data-open={open ? "true" : "false"}
       data-has-selected={hasSelected ? "true" : undefined}
+      data-dragging={sortable?.dragging ? "true" : undefined}
+      data-drop-target={sortable?.dropTarget ? "true" : undefined}
       aria-label={ariaLabel}
+      onDragEnter={sortable?.onDragEnter}
+      onDragOver={sortable?.onDragOver}
+      onDragLeave={sortable?.onDragLeave}
+      onDrop={sortable?.onDrop}
     >
       <div className="wsl-section-head">
+        {sortable && (
+          <div className="wsl-section-reorder">
+            <span
+              className="wsl-section-drag-grip"
+              draggable
+              title={t("written.sidebar.dragSectionTip", "拖拽调整分区顺序，或点击上下箭头调序")}
+              onDragStart={sortable.onDragStart}
+              onDragEnd={sortable.onDragEnd}
+            >
+              ⋮⋮
+            </span>
+            <span className="wsl-section-move-btns">
+              <button
+                type="button"
+                className="wsl-section-move-btn"
+                data-wsl-move="up"
+                disabled={!sortable.canMoveUp}
+                title={t("written.sidebar.moveSectionUp", "上移分区")}
+                aria-label={`${title} ${t("written.sidebar.moveSectionUp", "上移分区")}`}
+                onClick={sortable.onMoveUp}
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                className="wsl-section-move-btn"
+                data-wsl-move="down"
+                disabled={!sortable.canMoveDown}
+                title={t("written.sidebar.moveSectionDown", "下移分区")}
+                aria-label={`${title} ${t("written.sidebar.moveSectionDown", "下移分区")}`}
+                onClick={sortable.onMoveDown}
+              >
+                ↓
+              </button>
+            </span>
+          </div>
+        )}
         <button
           type="button"
           className="wsl-section-toggle"
@@ -235,6 +316,11 @@ function CollapsibleSection({
           {pinGlyph && <Icon name="pin" className="icon wsl-section-pin-glyph" />}
           <span className="wsl-section-label" title={title}>{title}</span>
           <span className="wsl-section-count">{count}</span>
+          {statusPill && (
+            <span className="wsl-section-status-pill" data-tone={statusPill.tone}>
+              {statusPill.text}
+            </span>
+          )}
         </button>
         {action && <div className="wsl-section-action">{action}</div>}
       </div>
@@ -307,6 +393,7 @@ const SessionRow = memo(function SessionRow({
       data-ws-id={entry.dataWsId}
       data-sec-id={entry.dataSecId}
       data-relay-id={entry.dataRelayId}
+      data-cli-id={entry.dataCliId}
     >
       <button
         type="button"
@@ -426,6 +513,9 @@ const SessionRow = memo(function SessionRow({
               {showKindGlyph && entry.kind === "relay" && (
                 <Icon name="branch" className="icon wsl-kind-glyph" />
               )}
+              {entry.kind === "cli" && (
+                <Icon name="terminal" className="icon wsl-kind-glyph" />
+              )}
               <span className="wsl-title" title={entry.title}>
                 {entry.title}
               </span>
@@ -479,8 +569,8 @@ const SessionRow = memo(function SessionRow({
           type="button"
           className="wsl-icon-btn"
           disabled={busy}
-          title="更多操作"
-          aria-label={`更多操作：${entry.title}`}
+          title={t("written.sidebar.moreActions", "更多操作")}
+          aria-label={t("written.sidebar.moreActionsFor", "更多操作：{title}", { title: entry.title })}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           onClick={(event) => {
@@ -499,6 +589,8 @@ export function SessionListPane({
   groups,
   secretaries,
   relayThreads,
+  cliGroups = [],
+  cliSessions = [],
   identities,
   idleAlerts,
   listPrefs,
@@ -512,14 +604,17 @@ export function SessionListPane({
   onSelectGroup,
   onSelectSecretary,
   onSelectRelay,
+  onSelectCliGroup,
   onManageSecretaries,
   onCreateSecretary,
   onCreateGroup,
+  onCreateCliGroup,
   onOpenSecretaryConfig,
   onOpenGroupConfig,
   onCreateRelay,
   onTogglePin,
   onToggleArchive,
+  onReorderSections,
   archivingCompleted = false,
   onArchiveCompleted,
   onGroupLifecycle,
@@ -528,6 +623,8 @@ export function SessionListPane({
   onRelayStop,
   onRelayRename,
   onRelayDelete,
+  onCliGroupRename,
+  onCliGroupDelete,
 }: SessionListPaneProps) {
   useUiLocale();
   const wsPanelIdPrefix = useId();
@@ -537,6 +634,9 @@ export function SessionListPane({
   }));
   const [manualSectionCollapse, setManualSectionCollapse] =
     useState<SidebarSectionCollapseOverride | null>(null);
+  const [draggingSection, setDraggingSection] = useState<SidebarSortableSectionId | null>(null);
+  const draggingSectionRef = useRef<SidebarSortableSectionId | null>(null);
+  const [dropTargetSection, setDropTargetSection] = useState<SidebarSortableSectionId | null>(null);
   const [collapsedRelayWorkspaces, setCollapsedRelayWorkspaces] = useState<ReadonlySet<string>>(() =>
     readCollapsedRelayWorkspaces(),
   );
@@ -1018,12 +1118,137 @@ export function SessionListPane({
       });
     }
 
+    for (const cliGroup of cliGroups) {
+      const key = cliGroupListKey(cliGroup.id);
+      const archived = archivedSet.has(key);
+      const pinned = !archived && pinnedSet.has(key);
+      const rt = summarizeCliGroupRuntime(cliGroup, cliSessions);
+      const cwdShort = shortCwdLabel(cliGroup.defaultCwd || cliGroup.panes[0]?.cwd);
+      const title = cliGroup.name?.trim() || t("written.cli.quickGroupName", "快速终端组");
+
+      let alertBadge: string | undefined;
+      let summaryTone: "error" | "warn" | undefined;
+      let summary: string;
+      if (rt.errorExitCount > 0) {
+        alertBadge = t("written.sidebar.cliErrorBadge", "异常退出");
+        summaryTone = "error";
+        summary = t("written.sidebar.cliSummaryError", "{count} 格异常退出 · 共 {total} 格", {
+          count: rt.errorExitCount,
+          total: rt.paneCount,
+        });
+      } else if (rt.awaitingCount > 0) {
+        alertBadge = t("written.sidebar.cliAttentionBadge", "待输入");
+        summaryTone = "warn";
+        summary = t("written.sidebar.cliSummaryAwaiting", "{count} 格等待输入 · 共 {total} 格", {
+          count: rt.awaitingCount,
+          total: rt.paneCount,
+        });
+      } else if (rt.runningCount > 0) {
+        summary = [
+          t("written.sidebar.cliSummaryRunning", "{running}/{total} 格运行中", {
+            running: rt.runningCount,
+            total: rt.paneCount,
+          }),
+          cwdShort,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+      } else {
+        summary = [
+          t("written.sidebar.cliSummaryStandby", "{total} 个窗格 · 未启动", {
+            total: rt.paneCount,
+          }),
+          cwdShort,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+      }
+
+      if (hasQuery) {
+        const hay = [
+          title,
+          cliGroup.id,
+          cliGroup.defaultCwd ?? "",
+          ...cliGroup.panes.map((p) => `${p.title ?? ""} ${p.cwd} ${p.worktreeBranch ?? ""}`),
+          summary,
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(query)) continue;
+      }
+
+      const menuActions: SidebarMenuAction[] = [
+        {
+          id: "pin",
+          label: pinned ? t("written.sidebar.unpin", "取消置顶") : t("written.sidebar.pin", "置顶"),
+          icon: "pin",
+          onSelect: () => onTogglePin(key, !pinned),
+        },
+        ...(onCliGroupRename
+          ? [
+              {
+                id: "rename",
+                label: t("written.cli.renameTitle", "重命名"),
+                icon: "edit",
+                onSelect: () => onCliGroupRename(cliGroup),
+              },
+            ]
+          : []),
+        {
+          id: "archive",
+          label: archived ? t("written.sidebar.unarchive", "取消归档") : t("written.sidebar.archive", "归档"),
+          icon: archived ? "unarchive" : "archive",
+          dividerBefore: true,
+          onSelect: () => onToggleArchive(key, !archived),
+        },
+        ...(onCliGroupDelete
+          ? [
+              {
+                id: "delete",
+                label: t("written.action.delete", "删除"),
+                icon: "trash",
+                danger: true,
+                onSelect: () => onCliGroupDelete(cliGroup),
+              },
+            ]
+          : []),
+      ];
+
+      list.push({
+        key,
+        kind: "cli",
+        selectionId: cliGroupSelection(cliGroup.id),
+        state: rt.visualState,
+        alertKind: rt.alertKind,
+        alertBadge,
+        title,
+        summary,
+        summaryTone,
+        lastActivityAt: cliGroup.updatedAt,
+        sortTs: parseTs(cliGroup.updatedAt),
+        pinned,
+        archived,
+        quickAction: archived
+          ? {
+              icon: "unarchive",
+              label: t("written.sidebar.unarchive", "取消归档"),
+              onClick: () => onToggleArchive(key, false),
+            }
+          : undefined,
+        menuActions,
+        onSelect: () => onSelectCliGroup?.(cliGroup.id),
+        dataCliId: cliGroup.id,
+      });
+    }
+
     return list;
   }, [
     secretaries,
     rotatingSecretaries,
     relayThreads,
     groups,
+    cliGroups,
+    cliSessions,
     identities,
     listPrefs,
     pinnedSet,
@@ -1037,6 +1262,7 @@ export function SessionListPane({
     onSelectGroup,
     onSelectSecretary,
     onSelectRelay,
+    onSelectCliGroup,
     onOpenSecretaryConfig,
     onOpenGroupConfig,
     onTogglePin,
@@ -1047,6 +1273,8 @@ export function SessionListPane({
     onRelayStop,
     onRelayRename,
     onRelayDelete,
+    onCliGroupRename,
+    onCliGroupDelete,
   ]);
 
   const hasEntries = visible && allEntries.length > 0;
@@ -1070,16 +1298,18 @@ export function SessionListPane({
     }
   }, [menuState, entryByKey]);
 
-  const { pinnedItems, archivedItems, secretaryItems, relayItems, groupItems } = useMemo(() => {
+  const { pinnedItems, archivedItems, secretaryItems, relayItems, groupItems, cliItems } = useMemo(() => {
     const pinned: SidebarEntry[] = [];
     const archived: SidebarEntry[] = [];
     const sec: SidebarEntry[] = [];
     const rel: RelaySidebarEntry[] = [];
     const grp: SidebarEntry[] = [];
+    const cli: SidebarEntry[] = [];
     for (const entry of allEntries) {
       if (entry.archived) archived.push(entry);
       else if (entry.pinned) pinned.push(entry);
       else if (entry.kind === "secretary") sec.push(entry);
+      else if (entry.kind === "cli") cli.push(entry);
       else if (entry.kind === "relay") {
         rel.push({
           ...entry,
@@ -1093,14 +1323,34 @@ export function SessionListPane({
     sec.sort(compareSidebarEntries);
     rel.sort(compareSidebarEntries);
     grp.sort(compareSidebarEntries);
+    cli.sort(compareSidebarEntries);
     return {
       pinnedItems: pinned,
       archivedItems: archived,
       secretaryItems: sec,
       relayItems: rel,
       groupItems: grp,
+      cliItems: cli,
     };
   }, [allEntries]);
+
+  const cliSectionGroups = useMemo(() => {
+    if (hasQuery) {
+      const visibleIds = new Set(cliItems.map((item) => item.dataCliId).filter(Boolean));
+      return cliGroups.filter((g) => visibleIds.has(g.id));
+    }
+    return cliGroups.filter((g) => !archivedSet.has(cliGroupListKey(g.id)));
+  }, [archivedSet, cliGroups, cliItems, hasQuery]);
+
+  const cliSectionSummary = useMemo(
+    () => summarizeCliSectionRuntime(cliSectionGroups, cliSessions),
+    [cliSectionGroups, cliSessions],
+  );
+
+  const sortableOrder = useMemo(
+    () => normalizeSidebarSectionOrder(listPrefs?.sectionOrder),
+    [listPrefs?.sectionOrder],
+  );
 
   const relayWorkspaceGroups = useMemo(
     () => groupRelayEntriesByWorkspace(relayItems),
@@ -1119,9 +1369,10 @@ export function SessionListPane({
         secretary: secretaryItems,
         relay: relayItems,
         group: groupItems,
+        cli: cliItems,
         archived: archivedItems,
       }),
-    [selectedId, pinnedItems, secretaryItems, relayItems, groupItems, archivedItems],
+    [selectedId, pinnedItems, secretaryItems, relayItems, groupItems, cliItems, archivedItems],
   );
 
   useEffect(() => {
@@ -1164,6 +1415,15 @@ export function SessionListPane({
         openSections,
         hasQuery,
         hasSelectedEntry: selectedSection === "group",
+        selectedId,
+        revealSeq,
+        manualCollapseOverride: manualSectionCollapse,
+      }),
+      cli: isSidebarSectionExpanded({
+        section: "cli",
+        openSections,
+        hasQuery,
+        hasSelectedEntry: selectedSection === "cli",
         selectedId,
         revealSeq,
         manualCollapseOverride: manualSectionCollapse,
@@ -1298,6 +1558,7 @@ export function SessionListPane({
     if (!hasQuery || secretaryItems.length > 0) nextRenderedOpen.secretary = sectionOpen.secretary;
     if (!hasQuery || groupItems.length > 0) nextRenderedOpen.group = sectionOpen.group;
     if (!hasQuery || relayItems.length > 0) nextRenderedOpen.relay = sectionOpen.relay;
+    if (!hasQuery || cliItems.length > 0) nextRenderedOpen.cli = sectionOpen.cli;
     if (archivedItems.length > 0) nextRenderedOpen.archived = sectionOpen.archived;
     prevRenderedOpenRef.current = nextRenderedOpen;
 
@@ -1321,6 +1582,7 @@ export function SessionListPane({
     secretaryItems.length,
     relayItems.length,
     groupItems.length,
+    cliItems.length,
     archivedItems.length,
     relayWorkspaceGroups,
     collapsedRelayWorkspaces,
@@ -1400,26 +1662,136 @@ export function SessionListPane({
     );
   }
 
-  return (
-    <div className="wsl-root" ref={rootRef}>
-      {pinnedItems.length > 0 && (
-        <CollapsibleSection
-          sectionId="pinned"
-          open={sectionOpen.pinned}
-          hasSelected={selectedSection === "pinned"}
-          onToggle={() => toggleSection("pinned")}
-          title={t("written.sidebar.sectionPinned", "置顶")}
-          count={pinnedItems.length}
-          extraClass="wsl-section--pinned"
-          pinGlyph
-          ariaLabel={t("written.sidebar.sectionPinnedAria", "置顶会话")}
-        >
-          {pinnedItems.map((entry) => renderRow(entry, true))}
-        </CollapsibleSection>
-      )}
+  const parseSortableSectionId = (raw: string | null | undefined): SidebarSortableSectionId | null => {
+    const clean = raw?.trim();
+    if (clean === "secretary" || clean === "group" || clean === "relay" || clean === "cli") return clean;
+    return null;
+  };
 
-      {(!hasQuery || secretaryItems.length > 0) && (
+  const readDraggedSection = (e: DragEvent<HTMLElement>): SidebarSortableSectionId | null => {
+    if (draggingSectionRef.current) return draggingSectionRef.current;
+    try {
+      const dt = e.dataTransfer;
+      if (!dt) return null;
+      return (
+        parseSortableSectionId(dt.getData("application/x-hikoo-section")) ??
+        parseSortableSectionId(dt.getData("text/plain"))
+      );
+    } catch {
+      return null;
+    }
+  };
+
+  const hasSectionDragPayload = (e: DragEvent<HTMLElement>): boolean => {
+    if (draggingSectionRef.current) return true;
+    const types = e.dataTransfer?.types;
+    if (!types) return false;
+    const list = Array.from(types);
+    return list.includes("application/x-hikoo-section") || list.includes("text/plain");
+  };
+
+  const buildSortableProps = (section: SidebarSortableSectionId, idx: number) => {
+    if (hasQuery || !onReorderSections) return undefined;
+    const handleDragOverOrEnter = (e: DragEvent<HTMLElement>) => {
+      const source = readDraggedSection(e);
+      if (source === section) return;
+      if (!source && !hasSectionDragPayload(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      if (dropTargetSection !== section) setDropTargetSection(section);
+    };
+    return {
+      canMoveUp: idx > 0,
+      canMoveDown: idx < sortableOrder.length - 1,
+      dragging: draggingSection === section,
+      dropTarget: dropTargetSection === section && draggingSection !== section,
+      onMoveUp: () => {
+        const next = moveSidebarSection(sortableOrder, section, -1);
+        if (next.some((id, i) => id !== sortableOrder[i])) onReorderSections(next);
+      },
+      onMoveDown: () => {
+        const next = moveSidebarSection(sortableOrder, section, 1);
+        if (next.some((id, i) => id !== sortableOrder[i])) onReorderSections(next);
+      },
+      onDragStart: (e: DragEvent<HTMLElement>) => {
+        draggingSectionRef.current = section;
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("application/x-hikoo-section", section);
+          e.dataTransfer.setData("text/plain", section);
+        }
+        window.requestAnimationFrame(() => {
+          if (draggingSectionRef.current === section) setDraggingSection(section);
+        });
+      },
+      onDragEnter: handleDragOverOrEnter,
+      onDragOver: handleDragOverOrEnter,
+      onDragLeave: () => {
+        if (dropTargetSection === section) setDropTargetSection(null);
+      },
+      onDrop: (e: DragEvent<HTMLElement>) => {
+        e.preventDefault();
+        const source = readDraggedSection(e);
+        draggingSectionRef.current = null;
+        setDraggingSection(null);
+        setDropTargetSection(null);
+        if (!source || source === section) return;
+        const next = reorderSidebarSections(sortableOrder, source, section);
+        if (next.some((id, i) => id !== sortableOrder[i])) onReorderSections(next);
+      },
+      onDragEnd: () => {
+        draggingSectionRef.current = null;
+        setDraggingSection(null);
+        setDropTargetSection(null);
+      },
+    };
+  };
+
+  // M5 + B13: Never let one group's error/awaiting state hide running count of sibling groups.
+  const cliHeaderPill = (() => {
+    const { runningPanes, awaitingPanes, errorExitPanes } = cliSectionSummary;
+    if (errorExitPanes > 0 && runningPanes > 0) {
+      return {
+        text: t("written.sidebar.cliRunningErrorPill", "{running} 运行 · {err} 异常", {
+          running: runningPanes,
+          err: errorExitPanes,
+        }),
+        tone: "error" as const,
+      };
+    }
+    if (errorExitPanes > 0) {
+      return { text: t("written.sidebar.cliErrorBadge", "异常退出"), tone: "error" as const };
+    }
+    if (awaitingPanes > 0 && runningPanes > 0) {
+      return {
+        text: t("written.sidebar.cliRunningAttentionPill", "{running} 运行 · {wait} 待输入", {
+          running: runningPanes,
+          wait: awaitingPanes,
+        }),
+        tone: "warn" as const,
+      };
+    }
+    if (awaitingPanes > 0) {
+      return { text: t("written.sidebar.cliAttentionBadge", "待输入"), tone: "warn" as const };
+    }
+    if (runningPanes > 0) {
+      return {
+        text: t("written.sidebar.cliRunningPill", "{count} 运行", {
+          count: runningPanes,
+        }),
+        tone: "working" as const,
+      };
+    }
+    return undefined;
+  })();
+
+  const renderSortableSection = (section: SidebarSortableSectionId, idx: number) => {
+    const sortable = buildSortableProps(section, idx);
+    if (section === "secretary") {
+      if (hasQuery && secretaryItems.length === 0) return null;
+      return (
         <CollapsibleSection
+          key="secretary"
           sectionId="secretary"
           open={sectionOpen.secretary}
           hasSelected={selectedSection === "secretary"}
@@ -1427,6 +1799,7 @@ export function SessionListPane({
           title={t("written.sidebar.sectionSecretary", "秘书")}
           count={secretaryItems.length}
           ariaLabel={t("written.sidebar.sectionSecretaryAria", "秘书列表")}
+          sortable={sortable}
           action={
             <>
               <Button
@@ -1474,10 +1847,14 @@ export function SessionListPane({
             secretaryItems.map((entry) => renderRow(entry))
           )}
         </CollapsibleSection>
-      )}
+      );
+    }
 
-      {(!hasQuery || groupItems.length > 0) && (
+    if (section === "group") {
+      if (hasQuery && groupItems.length === 0) return null;
+      return (
         <CollapsibleSection
+          key="group"
           sectionId="group"
           open={sectionOpen.group}
           hasSelected={selectedSection === "group"}
@@ -1485,6 +1862,7 @@ export function SessionListPane({
           title={t("written.sidebar.sectionGroups", "项目组")}
           count={groupItems.length}
           ariaLabel={t("written.sidebar.sectionGroupsAria", "项目组列表")}
+          sortable={sortable}
           action={
             <>
               {unarchivedCompletedCount > 0 && onArchiveCompleted && (
@@ -1548,10 +1926,14 @@ export function SessionListPane({
             groupItems.map((entry) => renderRow(entry))
           )}
         </CollapsibleSection>
-      )}
+      );
+    }
 
-      {(!hasQuery || relayItems.length > 0) && (
+    if (section === "relay") {
+      if (hasQuery && relayItems.length === 0) return null;
+      return (
         <CollapsibleSection
+          key="relay"
           sectionId="relay"
           open={sectionOpen.relay}
           hasSelected={selectedSection === "relay"}
@@ -1559,6 +1941,7 @@ export function SessionListPane({
           title={t("written.sidebar.sectionRelay", "多身份工作台")}
           count={relayItems.length}
           ariaLabel={t("written.sidebar.sectionRelayAria", "多身份接力线程列表")}
+          sortable={sortable}
           action={
             <Button
               size="small"
@@ -1685,7 +2068,82 @@ export function SessionListPane({
             })
           )}
         </CollapsibleSection>
+      );
+    }
+
+    // section === "cli"
+    if (hasQuery && cliItems.length === 0) return null;
+    return (
+      <CollapsibleSection
+        key="cli"
+        sectionId="cli"
+        open={sectionOpen.cli}
+        hasSelected={selectedSection === "cli"}
+        onToggle={() => toggleSection("cli")}
+        title={t("written.sidebar.sectionCli", "CLI 组")}
+        count={cliItems.length}
+        statusPill={cliHeaderPill}
+        ariaLabel={t("written.sidebar.sectionCliAria", "CLI 组列表")}
+        sortable={sortable}
+        action={
+          onCreateCliGroup && (
+            <Button
+              size="small"
+              variant="quiet"
+              className="wsl-section-add-btn"
+              data-wsl-action="new-cli"
+              title={t("written.sidebar.ctaNewCli", "新建 CLI 组")}
+              aria-label={t("written.sidebar.ctaNewCli", "新建 CLI 组")}
+              onClick={onCreateCliGroup}
+            >
+              <Icon name="plus" />
+              <span>{t("written.sidebar.newShort", "新建")}</span>
+            </Button>
+          )
+        }
+      >
+        {cliGroups.length === 0 ? (
+          onCreateCliGroup ? (
+            <button
+              type="button"
+              className="wsl-cta-row"
+              data-wsl-cta="new-cli"
+              onClick={onCreateCliGroup}
+            >
+              <Icon name="plus" />
+              <span className="wsl-cta-copy">{t("written.sidebar.ctaNewCli", "新建 CLI 组")}</span>
+            </button>
+          ) : null
+        ) : cliItems.length === 0 ? (
+          <p className="wsl-empty-hint">
+            {t("written.sidebar.allCliMoved", "全部 CLI 组已在置顶或已归档中")}
+          </p>
+        ) : (
+          cliItems.map((entry) => renderRow(entry))
+        )}
+      </CollapsibleSection>
+    );
+  };
+
+  return (
+    <div className="wsl-root" ref={rootRef}>
+      {pinnedItems.length > 0 && (
+        <CollapsibleSection
+          sectionId="pinned"
+          open={sectionOpen.pinned}
+          hasSelected={selectedSection === "pinned"}
+          onToggle={() => toggleSection("pinned")}
+          title={t("written.sidebar.sectionPinned", "置顶")}
+          count={pinnedItems.length}
+          extraClass="wsl-section--pinned"
+          pinGlyph
+          ariaLabel={t("written.sidebar.sectionPinnedAria", "置顶会话")}
+        >
+          {pinnedItems.map((entry) => renderRow(entry, true))}
+        </CollapsibleSection>
       )}
+
+      {sortableOrder.map((section, idx) => renderSortableSection(section, idx))}
 
       {archivedItems.length > 0 && (
         <CollapsibleSection
@@ -1705,7 +2163,11 @@ export function SessionListPane({
       <SidebarFloatingMenu
         open={Boolean(menuState && activeMenuEntry)}
         anchorEl={menuState?.anchorEl ?? null}
-        ariaLabel={activeMenuEntry ? `${activeMenuEntry.title} 更多操作` : "更多操作"}
+        ariaLabel={
+          activeMenuEntry
+            ? t("written.sidebar.moreActionsFor", "更多操作：{title}", { title: activeMenuEntry.title })
+            : t("written.sidebar.moreActions", "更多操作")
+        }
         actions={activeMenuEntry?.menuActions ?? []}
         onClose={() => setMenuState(null)}
       />

@@ -126,6 +126,10 @@ export function SidebarFloatingMenu({
 export interface RelayRenameDialogProps {
   open: boolean;
   initialTitle: string;
+  title?: string;
+  fieldLabel?: string;
+  placeholder?: string;
+  requiredError?: string;
   onClose: () => void;
   onSubmit: (nextTitle: string) => Promise<void>;
 }
@@ -133,6 +137,10 @@ export interface RelayRenameDialogProps {
 export function RelayRenameDialog({
   open,
   initialTitle,
+  title: dialogTitle,
+  fieldLabel,
+  placeholder,
+  requiredError,
   onClose,
   onSubmit,
 }: RelayRenameDialogProps) {
@@ -213,9 +221,10 @@ export function RelayRenameDialog({
 
   if (!open) return null;
 
+  const effectiveRequiredErr = requiredError ?? t("written.relay.rename.requiredErr", "请输入接力线程标题。");
   const titleError = (() => {
     const clean = title.trim();
-    if (!clean) return submitAttempted ? t("written.relay.rename.requiredErr", "请输入接力线程标题。") : undefined;
+    if (!clean) return submitAttempted ? effectiveRequiredErr : undefined;
     if (Array.from(clean).length > 120) return t("written.relay.rename.tooLongErr", "标题不超过 120 字。");
     return undefined;
   })();
@@ -226,7 +235,7 @@ export function RelayRenameDialog({
     setSubmitAttempted(true);
     const clean = title.trim();
     if (!clean) {
-      toast.push({ tone: "error", text: t("written.relay.rename.requiredErr", "请输入接力线程标题。") });
+      toast.push({ tone: "error", text: effectiveRequiredErr });
       focusFormField("wsl-rename-input");
       return;
     }
@@ -264,11 +273,11 @@ export function RelayRenameDialog({
           aria-labelledby="wsl-rename-title"
         >
           <h3 id="wsl-rename-title" className="sp-confirm-title">
-            {t("written.relay.rename.dialogTitle", "重命名接力线程")}
+            {dialogTitle ?? t("written.relay.rename.dialogTitle", "重命名接力线程")}
           </h3>
           <form className="wsl-rename-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
             <Field
-              label={t("written.relay.rename.fieldLabel", "线程标题")}
+              label={fieldLabel ?? t("written.relay.rename.fieldLabel", "线程标题")}
               htmlFor="wsl-rename-input"
               required
               reserveMessageSlot
@@ -281,7 +290,7 @@ export function RelayRenameDialog({
                 aria-invalid={titleError ? "true" : undefined}
                 value={title}
                 maxLength={120}
-                placeholder={t("written.relay.rename.placeholder", "输入新的接力线程标题")}
+                placeholder={placeholder ?? t("written.relay.rename.placeholder", "输入新的接力线程标题")}
                 onChange={(e) => setTitle(e.target.value)}
               />
             </Field>

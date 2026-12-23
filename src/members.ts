@@ -1601,23 +1601,26 @@ export class Members {
     const key = this.key(workspaceId, memberId);
     if (this.bindingChanges.has(key) && !this.store.isDeleting(workspaceId)) this.cancelMemberHandoff(key);
     return this.change(key, async () => {
-      const retry = this.bindingChanges.get(key) === 'retry';
-      if (this.store.isDeleting(workspaceId)) return;
-      if (!this.bindingChanges.has(key)) {
+      const staged = this.bindingChanges.get(key);
+      if (this.store.isDeleting(workspaceId)) {
+        if (staged) this.bindingChanges.set(key, 'retry');
+        return;
+      }
+      if (!staged) {
         const validate = beforeExecute ?? validateWake;
         if (validate) await validate(await this.store.project(workspaceId));
         return;
       }
-      const project = await this.store.project(workspaceId);
+      const retry = staged === 'retry';
       let oldSessionClosed = false;
       let detached = false;
-      let verifiedOldSession = false;
       let rejected = false;
       const verify = beforeExecute && (async (current: Project) => {
         try { await beforeExecute(current); }
         catch (error) { rejected = true; throw error; }
       });
       try {
+        const project = await this.store.project(workspaceId);
         if (verify) await verify(project);
         if (validateWake) await validateWake(project);
         const member = project.group.members.find(row => row.id === memberId);
@@ -1628,7 +1631,7 @@ export class Members {
         const running = await this.find(workspaceId, memberId, undefined, project.root);
         this.cancelAutoRecovery(key);
         const takeover = this.isInTui(workspaceId, memberId);
-        if (retry && (takeover || this.takeoverDelivery?.busy(key) ||
+        if (retry && (takeover || this.directTurns.has(key) || this.takeoverDelivery?.busy(key) ||
           (running && (isRunning(running.status.state) || running.status.state === 'unknown')))) {
           throw busy('成员正在处理消息，请稍后重试。', { code: 'MEMBER_TURN_BUSY', memberId });
         }
@@ -1644,10 +1647,7 @@ export class Members {
           }
         }
         const restart = !deferOpen && Boolean(running || takeover || this.problems.has(key) || startIfStopped);
-        if (running) {
-          await this.requireActiveRecord(workspaceId, memberId, running.recordId);
-          verifiedOldSession = true;
-        }
+        if (running) await this.requireActiveRecord(workspaceId, memberId, running.recordId);
         await this.tui.onMemberStop(key);
         if (running) await this.closeSession(running.id);
         this.forgetSession(key);
@@ -1675,12 +1675,13 @@ export class Members {
             await rollbackBeforeClose();
             rejected = true;
           } catch (rollbackError) {
+            rejected = false;
             this.logger.warn('Could not restore the previous member binding.', { workspaceId, memberId, reason: problemReason(rollbackError) });
           }
         }
         if (rejected || detached) this.bindingChanges.delete(key);
-        // Keep deliveries blocked while an owned old session awaits a safe retry.
-        else if (verifiedOldSession) this.bindingChanges.set(key, 'retry');
+        // Keep deliveries blocked until retry can recheck the old session's ownership.
+        else this.bindingChanges.set(key, 'retry');
         if (!rejected && error !== memberWakeCancelled) this.recordError(workspaceId, memberId, error);
         throw error;
       }

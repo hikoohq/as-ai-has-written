@@ -84,6 +84,7 @@ import {
   DEFAULT_CHAT_FIRST_PAINT_COUNT,
   useProgressiveChatWindow,
 } from "./useProgressiveChatWindow.js";
+import { useStableCallback } from "./useStableCallback.js";
 import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
 import { formatWrittenError } from "./written-errors.js";
 import {
@@ -1480,36 +1481,33 @@ export function ChatTimeline({
     );
   }, []);
 
-  const jumpToQuote = useCallback(
-    (quote: MessageQuote) => {
-      const existing = findMessageElement(scrollRef.current, quote.messageId);
-      if (existing) {
-        pendingJumpRef.current = null;
-        highlightQuotedTarget(existing, quote, flashTimerRef, setQuoteFlashedId);
-        return;
-      }
-      if (visibleMessageById.has(quote.messageId)) {
-        pendingJumpRef.current = { quote, stepsLeft: 1 };
-        setLimitState({ key: sessionKey, limit: Math.max(steadyRenderLimit, visibleMessages.length) });
-        progressive.expandToCount(visibleMessages.length);
-        return;
-      }
-      if (messageById.has(quote.messageId)) {
-        onStatus(t("written.chat.quoteHiddenSystem", "原消息属于当前已隐藏的系统提示，可点击顶栏恢复显示。"));
-        return;
-      }
-      if (chat?.hasMore && onLoadOlder && !loadingOlder) {
-        pendingJumpRef.current = { quote, stepsLeft: MAX_JUMP_LOAD_STEPS };
-        const nextLimit = Math.max(steadyRenderLimit, visibleMessages.length) + 100;
-        setLimitState({ key: sessionKey, limit: nextLimit });
-        progressive.expandToCount(nextLimit);
-        void onLoadOlder();
-        return;
-      }
-      onStatus("原消息已不在当前记录中。");
-    },
-    [sessionKey, steadyRenderLimit, visibleMessages.length, visibleMessageById, chat?.hasMore, loadingOlder, messageById, onLoadOlder, onStatus, progressive],
-  );
+  const jumpToQuote = useStableCallback((quote: MessageQuote) => {
+    const existing = findMessageElement(scrollRef.current, quote.messageId);
+    if (existing) {
+      pendingJumpRef.current = null;
+      highlightQuotedTarget(existing, quote, flashTimerRef, setQuoteFlashedId);
+      return;
+    }
+    if (visibleMessageById.has(quote.messageId)) {
+      pendingJumpRef.current = { quote, stepsLeft: 1 };
+      setLimitState({ key: sessionKey, limit: Math.max(steadyRenderLimit, visibleMessages.length) });
+      progressive.expandToCount(visibleMessages.length);
+      return;
+    }
+    if (messageById.has(quote.messageId)) {
+      onStatus(t("written.chat.quoteHiddenSystem", "原消息属于当前已隐藏的系统提示，可点击顶栏恢复显示。"));
+      return;
+    }
+    if (chat?.hasMore && onLoadOlder && !loadingOlder) {
+      pendingJumpRef.current = { quote, stepsLeft: MAX_JUMP_LOAD_STEPS };
+      const nextLimit = Math.max(steadyRenderLimit, visibleMessages.length) + 100;
+      setLimitState({ key: sessionKey, limit: nextLimit });
+      progressive.expandToCount(nextLimit);
+      void onLoadOlder();
+      return;
+    }
+    onStatus("原消息已不在当前记录中。");
+  });
 
   useEffect(() => {
     const pending = pendingJumpRef.current;

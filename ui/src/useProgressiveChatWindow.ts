@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 export const DEFAULT_CHAT_FIRST_PAINT_COUNT = 18;
 export const DEFAULT_CHAT_EXPAND_STEP = 45;
@@ -170,8 +170,6 @@ export function useProgressiveChatWindow({
     [sessionKey, steadyCount, totalCount],
   );
 
-  return {
-    visibleCount,
-    expandToCount,
-  };
+  // Callers list this object in hook dependencies, so it must not change on every render.
+  return useMemo(() => ({ visibleCount, expandToCount }), [visibleCount, expandToCount]);
 }

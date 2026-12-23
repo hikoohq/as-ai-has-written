@@ -109,6 +109,7 @@ import {
   type StartConfirmRequest,
   type WorkspaceFilesSignal,
 } from "./types.js";
+import { useStableCallback } from "./useStableCallback.js";
 import { useWorkspaceData } from "./useWorkspaceData.js";
 import type { ChatPreviews } from "./chat-previews.js";
 
@@ -641,6 +642,8 @@ export function GroupWorkspaceView({
     (memberId: string) => { setContextMemberId(null); onNavigateSection?.({ section: "groups", workspaceId, tab: "members", memberId }); },
     [onNavigateSection, workspaceId],
   );
+
+  const handleOpenWorkspaceSettings = useStableCallback(() => onOpenWorkspace(workspaceId, "overview"));
 
   const openDoc = useCallback(
     (docName: string) => {
@@ -1548,7 +1551,7 @@ export function GroupWorkspaceView({
               onStartMember={data.startMember}
               onApplyFallback={data.applyMemberFallback}
               onEditMemberIdentity={handleEditMemberIdentity}
-              onOpenWorkspaceSettings={() => onOpenWorkspace(workspaceId, "overview")}
+              onOpenWorkspaceSettings={handleOpenWorkspaceSettings}
               onQuote={handleAddQuote}
               onReplyMessage={handleReplyMessage}
               onResend={data.resendMessage}

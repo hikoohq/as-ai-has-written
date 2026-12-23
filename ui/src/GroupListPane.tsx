@@ -52,6 +52,8 @@ import {
 } from "./sidebar-section-state.js";
 import { SidebarFloatingMenu, type SidebarMenuAction } from "./SidebarMenu.js";
 import { getSecretaryRotatingSnapshot, subscribeSecretaryRotating } from "./secretary-snapshot.js";
+import { sameExceptHandlers } from "./reuse-unchanged.js";
+import { useStableCallback } from "./useStableCallback.js";
 import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import type { FallbackAvatarSource, FallbackStatusSnapshot } from "./member-fallback.js";
 import { AvatarBadge } from "./v21-widgets.js";
@@ -369,6 +371,7 @@ function CollapsibleSection({
   );
 }
 
+/** Handlers inside `entry` are never called from here: the list looks the row up by key when it is clicked. */
 const SessionRow = memo(function SessionRow({
   entry,
   identities,
@@ -382,7 +385,9 @@ const SessionRow = memo(function SessionRow({
   activeSubId,
   panelId,
   onToggleExpand,
-  nowMs,
+  timeText,
+  onSelect,
+  onQuickAction,
   onOpenMenu,
 }: {
   entry: SidebarEntry;
@@ -397,14 +402,12 @@ const SessionRow = memo(function SessionRow({
   activeSubId?: string;
   panelId?: string;
   onToggleExpand?: (rowId: string) => void;
-  nowMs: number;
-  onOpenMenu: (entry: SidebarEntry, anchor: HTMLElement) => void;
+  timeText: string;
+  onSelect: (key: string, subId?: string) => void;
+  onQuickAction: (key: string) => void;
+  onOpenMenu: (key: string, anchor: HTMLElement) => void;
 }) {
   useUiLocale();
-  const timeText =
-    entry.state === "working" && entry.activeSince
-      ? formatRunDuration(entry.activeSince, nowMs)
-      : formatCompactRelativeTime(entry.lastActivityAt, nowMs);
   const workingTime = entry.state === "working" && Boolean(entry.activeSince && timeText);
   const showUnreadDot = unread && entry.kind !== "group";
   const unreadLabel = showUnreadDot
@@ -462,7 +465,7 @@ const SessionRow = memo(function SessionRow({
         type="button"
         className="wsl-row-main"
         aria-current={selected ? "true" : undefined}
-        onClick={entry.onSelect}
+        onClick={() => onSelect(entry.key)}
       >
         {entry.kind === "secretary" || entry.kind === "group" ? (
           <span className="wsl-media-row">
@@ -622,7 +625,7 @@ const SessionRow = memo(function SessionRow({
             aria-label={entry.quickAction.label}
             onClick={(event) => {
               event.stopPropagation();
-              entry.quickAction?.onClick();
+              onQuickAction(entry.key);
             }}
           >
             <Icon name={entry.quickAction.icon} />
@@ -638,7 +641,7 @@ const SessionRow = memo(function SessionRow({
           aria-expanded={menuOpen}
           onClick={(event) => {
             event.stopPropagation();
-            onOpenMenu(entry, event.currentTarget);
+            onOpenMenu(entry.key, event.currentTarget);
           }}
         >
           <Icon name="more" />
@@ -674,7 +677,7 @@ const SessionRow = memo(function SessionRow({
                   data-active={isSubActive ? "true" : undefined}
                   aria-current={isSubActive ? "true" : undefined}
                   title={[sub.label, sub.stateTitle, sub.tag].filter(Boolean).join(" · ")}
-                  onClick={sub.onSelect}
+                  onClick={() => onSelect(entry.key, sub.id)}
                 >
                   <span className="wsl-subrow-dot" data-tone={sub.tone} aria-hidden="true" />
                   <span className="wsl-subrow-name">{sub.label}</span>
@@ -688,7 +691,7 @@ const SessionRow = memo(function SessionRow({
       </div>
     </div>
   );
-});
+}, sameExceptHandlers);
 
 export function SessionListPane({
   groups,
@@ -1897,8 +1900,16 @@ export function SessionListPane({
     });
   }, []);
 
-  const handleOpenMenu = useCallback((entry: SidebarEntry, anchorEl: HTMLElement) => {
-    setMenuState((prev) => (prev?.key === entry.key ? null : { key: entry.key, anchorEl }));
+  const handleSelect = useStableCallback((key: string, subId?: string) => {
+    const entry = entryByKey.get(key);
+    const target = subId === undefined ? entry : entry?.subItems?.find((sub) => sub.id === subId);
+    target?.onSelect();
+  });
+
+  const handleQuickAction = useStableCallback((key: string) => entryByKey.get(key)?.quickAction?.onClick());
+
+  const handleOpenMenu = useCallback((key: string, anchorEl: HTMLElement) => {
+    setMenuState((prev) => (prev?.key === key ? null : { key, anchorEl }));
   }, []);
 
   const activeMenuEntry = menuState ? (entryByKey.get(menuState.key) ?? null) : null;
@@ -1939,7 +1950,13 @@ export function SessionListPane({
         activeSubId={activeSubId}
         panelId={panelId}
         onToggleExpand={onToggleExpand}
-        nowMs={nowMs}
+        timeText={
+          entry.state === "working" && entry.activeSince
+            ? formatRunDuration(entry.activeSince, nowMs)
+            : formatCompactRelativeTime(entry.lastActivityAt, nowMs)
+        }
+        onSelect={handleSelect}
+        onQuickAction={handleQuickAction}
         onOpenMenu={handleOpenMenu}
       />
     );

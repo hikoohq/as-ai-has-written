@@ -342,6 +342,7 @@ describe("relay-presentation: 3-state handoff, syncMode, bilingual copy & orphan
   it("keeps RelaySubagentCard stateless read-only with zero active subagent RPCs or controls", () => {
     const cardSrc = fs.readFileSync(path.resolve(process.cwd(), "ui/src/RelaySubagentCard.tsx"), "utf8");
     const viewSrc = fs.readFileSync(path.resolve(process.cwd(), "ui/src/RelayWorkspaceView.tsx"), "utf8");
+    const timelineSrc = fs.readFileSync(path.resolve(process.cwd(), "ui/src/RelayTimeline.tsx"), "utf8");
     const drawerSrc = fs.readFileSync(path.resolve(process.cwd(), "ui/src/RelayCreateDrawer.tsx"), "utf8");
 
     assert.equal(/["']relay\.subagent\./.test(cardSrc), false);
@@ -350,11 +351,11 @@ describe("relay-presentation: 3-state handoff, syncMode, bilingual copy & orphan
     assert.match(cardSrc, /<details\b/);
     assert.match(cardSrc, /cleanupStatus !== "cleaned"/);
 
-    assert.equal(/["']relay\.subagent\./.test(viewSrc), false);
+    assert.equal(/["']relay\.subagent\./.test(viewSrc + timelineSrc), false);
     assert.equal(viewSrc.includes("subagentMcpNotice"), false);
     assert.equal(viewSrc.includes("subagentPolicy"), false);
     assert.match(viewSrc, /<RelayRenameDialog\b/);
-    assert.match(viewSrc, /relay-seed-card is-checkpoint/);
+    assert.match(timelineSrc, /relay-seed-card is-checkpoint/);
     assert.match(viewSrc, /relay-summarizing-bar/);
 
     assert.equal(drawerSrc.includes("subagentPolicy"), false);

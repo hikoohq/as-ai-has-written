@@ -109,6 +109,7 @@ import {
   type WrittenChangedPayload,
 } from "./types.js";
 import { prefillChatDraft, prefillSecretaryDraft, readChatDraft } from "./composer-drafts.js";
+import { reuseUnchangedCatalog } from "./reuse-unchanged.js";
 import { readChatScrollAnchor } from "./useChatScrollAnchor.js";
 import { useRestoreInputFocus } from "./useRestoreInputFocus.js";
 import {
@@ -952,14 +953,14 @@ export function App() {
               if (!prior?.sessionId || prior.sessionId !== sec.sessionId) return sec;
               return prior.metrics ? { ...sec, metrics: prior.metrics } : { ...sec, metrics: undefined };
             });
-            const nextCatalog: CatalogResponse = {
+            const nextCatalog = reuseUnchangedCatalog(catalogRef.current, {
               ...next,
               workspaces: Array.isArray(next.workspaces) ? next.workspaces : [],
               groups,
               secretaries: mergedSecs,
               relayThreads: relays,
               cliGroups: Array.isArray(next.cliGroups) ? next.cliGroups : [],
-            };
+            });
             catalogRef.current = nextCatalog;
             latestResult = nextCatalog;
             setCatalog(nextCatalog);

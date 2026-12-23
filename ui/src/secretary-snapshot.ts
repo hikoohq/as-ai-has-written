@@ -1,3 +1,4 @@
+import { reuseUnchanged } from "./reuse-unchanged.js";
 import type {
   SecretaryMessage,
   SecretaryStateResponse,
@@ -182,46 +183,11 @@ export function clearSecretarySnapshots(): void {
   }
 }
 
-function sameMessage(a: SecretaryMessage, b: SecretaryMessage): boolean {
-  if (a === b) return true;
-  if (
-    a.id !== b.id ||
-    a.seq !== b.seq ||
-    a.ts !== b.ts ||
-    a.role !== b.role ||
-    a.text !== b.text ||
-    a.kind !== b.kind
-  ) {
-    return false;
-  }
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
 export function reconcileChatMessages(
   prev: SecretaryMessage[],
   incoming: SecretaryMessage[],
 ): SecretaryMessage[] {
-  if (prev === incoming) return prev;
-  if (prev.length === 0) return incoming.length === 0 ? prev : incoming;
-  if (incoming.length === 0) return incoming;
-
-  const prevById = new Map<string, SecretaryMessage>();
-  for (const msg of prev) prevById.set(msg.id, msg);
-
-  let identical = prev.length === incoming.length;
-  const next = new Array<SecretaryMessage>(incoming.length);
-  for (let i = 0; i < incoming.length; i++) {
-    const item = incoming[i];
-    const hit = prevById.get(item.id);
-    if (hit && sameMessage(hit, item)) {
-      next[i] = hit;
-      if (identical && prev[i] !== hit) identical = false;
-    } else {
-      next[i] = item;
-      identical = false;
-    }
-  }
-  return identical ? prev : next;
+  return reuseUnchanged(prev, incoming, (msg) => msg.id);
 }
 
 export function mergeIncomingSecretaryChat(params: {

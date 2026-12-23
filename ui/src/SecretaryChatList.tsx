@@ -71,6 +71,7 @@ import {
   DEFAULT_CHAT_FIRST_PAINT_COUNT,
   useProgressiveChatWindow,
 } from "./useProgressiveChatWindow.js";
+import { useStableCallback } from "./useStableCallback.js";
 import {
   formatDay,
   formatTime,
@@ -1108,28 +1109,25 @@ export function SecretaryChatList({
     setOpenActionsMsgId((cur) => (open ? messageId : cur === messageId ? null : cur));
   }, []);
 
-  const jumpToQuote = useCallback(
-    (quote: MessageQuote) => {
-      const existing = findMessageElement(scrollRef.current, quote.messageId);
-      if (existing) {
-        pendingJumpRef.current = null;
-        highlightQuotedTarget(existing, quote, flashTimerRef, setQuoteFlashedId);
-        return;
-      }
-      if (msgById.has(quote.messageId)) {
-        pendingJumpRef.current = { quote, stepsLeft: 1 };
-        progressive.expandToCount(orderedMessages.length);
-        return;
-      }
-      if (hasMore && !loadingMore) {
-        pendingJumpRef.current = { quote, stepsLeft: MAX_JUMP_LOAD_STEPS };
-        onLoadOlder();
-        return;
-      }
-      onStatus("原消息已不在当前记录中。");
-    },
-    [scrollRef, msgById, orderedMessages.length, progressive, hasMore, loadingMore, onLoadOlder, onStatus],
-  );
+  const jumpToQuote = useStableCallback((quote: MessageQuote) => {
+    const existing = findMessageElement(scrollRef.current, quote.messageId);
+    if (existing) {
+      pendingJumpRef.current = null;
+      highlightQuotedTarget(existing, quote, flashTimerRef, setQuoteFlashedId);
+      return;
+    }
+    if (msgById.has(quote.messageId)) {
+      pendingJumpRef.current = { quote, stepsLeft: 1 };
+      progressive.expandToCount(orderedMessages.length);
+      return;
+    }
+    if (hasMore && !loadingMore) {
+      pendingJumpRef.current = { quote, stepsLeft: MAX_JUMP_LOAD_STEPS };
+      onLoadOlder();
+      return;
+    }
+    onStatus("原消息已不在当前记录中。");
+  });
 
   useEffect(() => {
     const pending = pendingJumpRef.current;

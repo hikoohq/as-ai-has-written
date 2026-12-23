@@ -11,32 +11,35 @@ export interface SequencedItemInfo {
   /** Optional persisted anchorSeq when an assistant reply belongs to an earlier trigger seq. */
   anchorSeq?: number;
   ids?: readonly string[];
+  /**
+   * True for non-user process notices / folded notice runs that belong to the current turn's
+   * trace rather than acting as a new user interjection boundary. Defaults to `false`.
+   */
+  isProcessNotice?: boolean;
 }
 
-function effectiveAnchorSeq(seq: number, anchorSeq: number | undefined, minWindowSeq: number): number {
-  if (
-    typeof anchorSeq === "number" &&
-    Number.isFinite(anchorSeq) &&
-    anchorSeq < seq &&
-    anchorSeq >= minWindowSeq
-  ) {
-    return anchorSeq;
-  }
-  return seq;
+export interface SortSequencedChatOptions<T> {
+  /**
+   * Identifies genuine user interjections that truncate an earlier turn's reply.
+   * When omitted, defaults to `(item) => resolveRank(item) === 0` for backward compatibility.
+   */
+  isUserInterjection?: (item: T) => boolean;
 }
 
 /**
  * Orders sequenced messages (Secretary chat / Relay thread) so anchored events (`handoff` / `assistant`)
- * carrying a persisted `anchorSeq` stay anchored right below their triggering message even after user
- * interjections and page reloads, while keeping physical `seq` strictly monotonic for cursors and
- * pagination. When `anchorSeq` lies before the currently loaded page window, falls back to physical `seq`.
+ * carrying a persisted `anchorSeq` stay anchored below all process notices of their own turn and right
+ * above the first genuine user interjection after `anchorSeq` (or at physical `seq` when no user
+ * interjection occurred), keeping physical `seq` strictly monotonic for cursors and pagination.
+ * When `anchorSeq` lies before the currently loaded page window, falls back to physical `seq`.
  *
- * `roleRank` maps each item to its ordering tier within the same anchor (`0` = user/other, `1` = handoff,
- * `2` = assistant; passing a boolean predicate treats `true` as `2` and `false` as `0`).
+ * `roleRank` maps each item to its ordering tier within the same anchor (`0` = user/other, `1` = handoff/anchored-system,
+ * `2` = assistant/secretary; passing a boolean predicate treats `true` as `2` and `false` as `0`).
  */
 export function sortSequencedChatByAnchor<T extends AnchoredSequencedMessage>(
   items: readonly T[],
   roleRank: (item: T) => boolean | number,
+  options?: SortSequencedChatOptions<T>,
 ): T[] {
   if (items.length <= 1) return items.slice();
   let minWindowSeq = Infinity;
@@ -52,15 +55,67 @@ export function sortSequencedChatByAnchor<T extends AnchoredSequencedMessage>(
     const r = roleRank(item);
     return typeof r === "boolean" ? (r ? 2 : 0) : r;
   };
-  return items.slice().sort((a, b) => {
-    const aRank = resolveRank(a);
-    const bRank = resolveRank(b);
-    const aAnchor = aRank > 0 ? effectiveAnchorSeq(a.seq, a.anchorSeq, minWindowSeq) : a.seq;
-    const bAnchor = bRank > 0 ? effectiveAnchorSeq(b.seq, b.anchorSeq, minWindowSeq) : b.seq;
-    if (aAnchor !== bAnchor) return aAnchor - bAnchor;
-    if (aRank !== bRank) return aRank - bRank;
+  const isUser = options?.isUserInterjection ?? ((item: T) => resolveRank(item) === 0);
+
+  const userSeqs: number[] = [];
+  for (const item of items) {
+    if (isUser(item) && Number.isFinite(item.seq)) {
+      userSeqs.push(item.seq);
+    }
+  }
+  userSeqs.sort((a, b) => a - b);
+
+  const findNextUserSeq = (afterSeq: number): number => {
+    let lo = 0;
+    let hi = userSeqs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (userSeqs[mid] <= afterSeq) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < userSeqs.length ? userSeqs[lo] : Infinity;
+  };
+
+  // Precompute deterministic tuple keys (effectiveSortSeq, rank, seq) for strict weak ordering.
+  const keyed = items.map((item) => {
+    const rank = resolveRank(item);
+    let effectiveSortSeq = item.seq;
+    if (
+      rank > 0 &&
+      typeof item.anchorSeq === "number" &&
+      Number.isFinite(item.anchorSeq) &&
+      item.anchorSeq >= minWindowSeq &&
+      item.anchorSeq < item.seq
+    ) {
+      const anchor = item.anchorSeq;
+      const nextUserSeq = findNextUserSeq(anchor);
+      if (nextUserSeq < item.seq) {
+        let lastSpanSeq = anchor;
+        for (const y of items) {
+          if (
+            y.seq >= anchor &&
+            y.seq < nextUserSeq &&
+            !(typeof y.anchorSeq === "number" && Number.isFinite(y.anchorSeq) && y.anchorSeq < anchor) &&
+            y.seq > lastSpanSeq
+          ) {
+            lastSpanSeq = y.seq;
+          }
+        }
+        effectiveSortSeq = lastSpanSeq;
+      } else {
+        effectiveSortSeq = item.seq;
+      }
+    }
+    return { item, effectiveSortSeq, rank, seq: item.seq };
+  });
+
+  keyed.sort((a, b) => {
+    if (a.effectiveSortSeq !== b.effectiveSortSeq) return a.effectiveSortSeq - b.effectiveSortSeq;
+    if (a.rank !== b.rank) return a.rank - b.rank;
     return a.seq - b.seq;
   });
+
+  return keyed.map((entry) => entry.item);
 }
 
 export interface PersistedAnchorEntry {
@@ -186,10 +241,10 @@ export function isLiveTurnCausallyReady<T>(
 
 /**
  * Resolves the insertion index for an active `liveTurn` inside a sequenced message list.
- * Uses the same effective-anchor ordering as `sortSequencedChatByAnchor` so streaming, persisted,
- * and reloaded timelines produce the exact same order across back-to-back interjections.
- * When `anchorSeq` falls outside (before) the currently loaded page window, appends at `items.length`
- * so streaming matches persisted fallback order without jumping from top to bottom on completion.
+ * Mirrors `sortSequencedChatByAnchor`: when no genuine user interjection exists after the
+ * triggering message's seq (or when the trigger lies before the loaded page window), pins
+ * `liveTurn` at `items.length` below all same-turn process notices; otherwise inserts strictly
+ * above the first genuine user interjection after the trigger.
  * Returns `-1` when the causal guardrail determines the triggering message is not yet in the list.
  */
 export function resolveSequencedLiveTurnIndex<T>(
@@ -200,41 +255,51 @@ export function resolveSequencedLiveTurnIndex<T>(
 ): number {
   if (!liveTurn) return -1;
   if (!isLiveTurnCausallyReady(items, liveTurn, getInfo, guardOptions)) return -1;
+  if (items.length === 0) return 0;
+
+  const infos = items.map(getInfo);
+  let minWindowSeq = Infinity;
+  for (const info of infos) {
+    if (info.maxSeq < minWindowSeq) minWindowSeq = info.maxSeq;
+  }
+
+  let resolvedAnchorSeq: number | undefined;
   if (typeof liveTurn.anchorSeq === "number" && Number.isFinite(liveTurn.anchorSeq)) {
-    if (items.length === 0) return 0;
-    let minWindowSeq = Infinity;
-    for (const item of items) {
-      const s = getInfo(item).maxSeq;
-      if (s < minWindowSeq) minWindowSeq = s;
-    }
-    if (liveTurn.anchorSeq < minWindowSeq) {
-      return items.length;
-    }
-    let lastAtOrBefore = -1;
-    for (let i = 0; i < items.length; i += 1) {
-      const info = getInfo(items[i]);
-      const eff = effectiveAnchorSeq(info.maxSeq, info.anchorSeq, minWindowSeq);
-      if (eff <= liveTurn.anchorSeq) {
-        lastAtOrBefore = i;
-      }
-    }
-    return lastAtOrBefore + 1;
-  }
-  const anchorId =
-    liveTurn.anchorMessageId?.trim() ||
-    (liveTurn.messageId && liveTurn.messageId !== "pending" ? liveTurn.messageId : "");
-  if (anchorId) {
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      const info = getInfo(items[i]);
-      if (info.ids && info.ids.includes(anchorId)) {
-        let insertAt = i + 1;
-        while (insertAt < items.length && getInfo(items[insertAt]).anchorSeq === info.maxSeq) {
-          insertAt += 1;
+    resolvedAnchorSeq = liveTurn.anchorSeq;
+  } else {
+    const anchorId =
+      liveTurn.anchorMessageId?.trim() ||
+      (liveTurn.messageId && liveTurn.messageId !== "pending" ? liveTurn.messageId : "");
+    if (anchorId) {
+      for (let i = infos.length - 1; i >= 0; i -= 1) {
+        if (infos[i].ids?.includes(anchorId)) {
+          resolvedAnchorSeq = infos[i].maxSeq;
+          break;
         }
-        return insertAt;
+      }
+      if (resolvedAnchorSeq === undefined && guardOptions?.allPersistedEntries) {
+        for (let i = guardOptions.allPersistedEntries.length - 1; i >= 0; i -= 1) {
+          const entry = guardOptions.allPersistedEntries[i];
+          if (entry.id?.trim() === anchorId && Number.isFinite(entry.seq)) {
+            resolvedAnchorSeq = entry.seq;
+            break;
+          }
+        }
       }
     }
   }
+
+  if (resolvedAnchorSeq === undefined || resolvedAnchorSeq < minWindowSeq) {
+    return items.length;
+  }
+
+  for (let i = 0; i < infos.length; i += 1) {
+    const info = infos[i];
+    if (!info.isProcessNotice && info.anchorSeq === undefined && info.maxSeq > resolvedAnchorSeq) {
+      return i;
+    }
+  }
+
   return items.length;
 }
 

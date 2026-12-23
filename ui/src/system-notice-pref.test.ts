@@ -171,8 +171,10 @@ test("hide-system-notices shared menu item exposes checked state, hidden count, 
 
 test("secretary hide predicate uses noise whitelist and preserves action receipts, group replies, escalations, and approvals", () => {
   assert.equal(isSecretarySystemNotice({ role: "system", kind: "patrol", text: "巡检正常" }), true);
-  assert.equal(isSecretarySystemNotice({ role: "system", kind: "quota-alert", text: "低额度" }), true);
-  assert.equal(isSecretarySystemNotice({ role: "system", kind: "channel-delivery-failed", text: "回推失败" }), true);
+  assert.equal(isSecretarySystemNotice({ role: "system", kind: "scheduled-task", text: "每日 17:40 汇总进展" }), true);
+  assert.equal(isSecretarySystemNotice({ role: "system", kind: "quota-alert", text: "低额度" }), false);
+  assert.equal(isSecretarySystemNotice({ role: "system", kind: "channel-delivery-failed", text: "回推失败" }), false);
+  assert.equal(isSecretarySystemNotice({ role: "system", kind: "turn-failed", text: "回合执行失败" }), false);
   assert.equal(isSecretarySystemNotice({ role: "system", kind: "action-result", text: "执行回执" }), false);
   assert.equal(isSecretarySystemNotice({ role: "system", text: "定时巡检：[{\"id\":\"ws\"}]" }), true);
 
@@ -185,7 +187,16 @@ test("secretary hide predicate uses noise whitelist and preserves action receipt
   assert.equal(isSecretarySystemNotice({ role: "user", kind: "chat", text: "用户消息" }), false);
   assert.equal(isSecretarySystemNotice({ role: "secretary", kind: "escalation", text: "需您关注" }), false);
 
-  assert.equal(isGroupSystemNotice({ from: "system" }), true);
+  // Project group chat: only low-noise Tier 1 (scheduled wake / Level-1 routine idle) is hideable;
+  // Tier 2/3/4 and unknown system notices remain visible.
+  assert.equal(isGroupSystemNotice({ from: "system", text: "定时巡检唤醒 · 核对进展" }), true);
+  assert.equal(isGroupSystemNotice({ from: "system", text: "【Hikoo 定时任务】巡检状态" }), true);
+  assert.equal(isGroupSystemNotice({ from: "system", text: "空闲提醒 · 泳道空闲 15 分钟", xIdleWatch: { level: 1, idleMinutes: 15 } }), true);
+  assert.equal(isGroupSystemNotice({ from: "system", text: "已自动切换至备选身份 猫猫（Carbon） 续跑" }), false);
+  assert.equal(isGroupSystemNotice({ from: "system", text: "超时空闲提醒 · 严重停滞", xIdleWatch: { level: 2, idleMinutes: 30 } }), false);
+  assert.equal(isGroupSystemNotice({ from: "system", text: "写入路径被工作区沙箱拦截 SANDBOX_WRITE_DENIED" }), false);
+  assert.equal(isGroupSystemNotice({ from: "system", text: "用户已拒绝权限申请" }), false);
+  assert.equal(isGroupSystemNotice({ from: "system" }), false);
   assert.equal(isGroupSystemNotice({ from: "user" }), false);
   assert.equal(isGroupSystemNotice({ from: "secretary" }), false);
   assert.equal(isGroupSystemNotice({ from: "lead" }), false);

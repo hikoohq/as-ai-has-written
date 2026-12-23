@@ -1,5 +1,10 @@
 import { t } from "./i18n.js";
-import { LEGACY_PATROL_JSON_RE } from "./system-notice-pref.js";
+import {
+  LEGACY_PATROL_JSON_RE,
+  LEGACY_RECOVERY_RE,
+  LEGACY_TEAM_PLAN_RE,
+  resolveActionResultStatus,
+} from "./system-notice-tiers.js";
 import type { SecretaryMessage } from "./types.js";
 
 export type SecretarySystemTone =
@@ -34,32 +39,19 @@ export interface SecretarySystemPresentation {
   };
 }
 
-const LEGACY_TEAM_PLAN_RE = /^项目组「([^」]+)」.*提交了\s*\d+\s*人组队方案/;
-
-function resolveActionResultStatus(
-  msg: Pick<SecretaryMessage, "actionResult" | "text">,
-): "approved" | "rejected" | "failed" {
-  const explicit = msg.actionResult?.status;
-  if (explicit === "approved" || explicit === "rejected" || explicit === "failed") {
-    return explicit;
-  }
-  const text = msg.text ?? "";
-  if (/已拒绝|被拒绝/.test(text)) return "rejected";
-  if (/失败|未完成|未能执行/.test(text)) return "failed";
-  return "approved";
-}
-
 /**
- * Maps any secretary system message onto one of the 4 restrained semantic visual tiers
+ * Maps any secretary system message onto the 4-tier semantic visual presentation
  * (pure CSS token modifiers; zero hardcoded hex):
- * 1. Action receipts: approved (pine green) / rejected (neutral dashed) / failed (vermilion)
- * 2. Collaboration & pending decisions: escalation / team-plan / group-reply (warm gold)
- * 3. Alerts & errors: quota-alert low (warm orange) / quota exhausted & delivery failed (vermilion)
- * 4. Background quiet & runtime handoff: patrol (light neutral gray) / recovery (cool cyan/teal)
+ * 1. Tier 1 process trace: action-approved / patrol / scheduled-task
+ * 2. Tier 2 collab & handoff: team-plan / group-reply (warm gold) & recovery (cool cyan)
+ * 3. Tier 3 alerts & errors: escalation & quota-alert low (warm orange) / action-failed, turn-failed, quota exhausted & delivery failed (vermilion)
+ * 4. Tier 4 rejected/cancelled: action-rejected (neutral dashed)
  */
 export function resolveSecretarySystemPresentation(
   msg: Pick<SecretaryMessage, "role" | "kind" | "text" | "actionResult" | "quotaAlert" | "groupReply">,
 ): SecretarySystemPresentation {
+  const trimmed = (msg.text ?? "").trim();
+
   if (msg.kind === "action-result") {
     const status = resolveActionResultStatus(msg);
     if (status === "failed") {
@@ -92,11 +84,21 @@ export function resolveSecretarySystemPresentation(
     };
   }
 
+  if (msg.kind === "escalation") {
+    return {
+      tone: "alert-low",
+      className: "wsp-system-msg wsp-sys-alert-low",
+      badge: {
+        label: t("written.sn.badge.escalation", "超时升级"),
+        tone: "quota-low",
+      },
+    };
+  }
+
   if (
-    msg.kind === "escalation" ||
     msg.kind === "team-plan" ||
     msg.kind === "group-reply" ||
-    (!msg.kind && LEGACY_TEAM_PLAN_RE.test((msg.text ?? "").trim()))
+    (!msg.kind && LEGACY_TEAM_PLAN_RE.test(trimmed))
   ) {
     return {
       tone: "collab",
@@ -111,6 +113,17 @@ export function resolveSecretarySystemPresentation(
       : { tone: "alert-low", className: "wsp-system-msg wsp-sys-alert-low" };
   }
 
+  if (msg.kind === "turn-failed") {
+    return {
+      tone: "alert-error",
+      className: "wsp-system-msg wsp-sys-alert-error",
+      badge: {
+        label: t("written.sn.badge.turnFailed", "回合失败"),
+        tone: "action-failed",
+      },
+    };
+  }
+
   if (msg.kind === "channel-delivery-failed") {
     return {
       tone: "alert-error",
@@ -120,7 +133,8 @@ export function resolveSecretarySystemPresentation(
 
   if (
     msg.kind === "patrol" ||
-    (!msg.kind && LEGACY_PATROL_JSON_RE.test((msg.text ?? "").trim()))
+    msg.kind === "scheduled-task" ||
+    (!msg.kind && LEGACY_PATROL_JSON_RE.test(trimmed))
   ) {
     return {
       tone: "patrol",
@@ -128,7 +142,7 @@ export function resolveSecretarySystemPresentation(
     };
   }
 
-  if (msg.kind === "recovery") {
+  if (msg.kind === "recovery" || (!msg.kind && LEGACY_RECOVERY_RE.test(trimmed))) {
     return {
       tone: "runtime",
       className: "wsp-system-msg wsp-sys-runtime",

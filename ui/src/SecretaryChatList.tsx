@@ -45,10 +45,25 @@ import type { PrivateSlashAlternativeHandlers } from "./usePrivateSlash.js";
 import { SelectionQuoteBar } from "./SelectionQuoteBar.js";
 import {
   linkifyActionResultText,
-  resolveSecretarySystemPresentation,
   type SecretaryAudienceBadgeTone,
 } from "./secretary-system-tone.js";
-import { LEGACY_PATROL_JSON_RE } from "./system-notice-pref.js";
+import {
+  isLongNoticeBody,
+  LEGACY_TEAM_PLAN_RE,
+  parsePatrolMessage,
+  segmentSecretaryTimelineItems,
+  summarizeActionBatchCategories,
+  truncateSingleLine,
+  type SecretaryNoticeClassification,
+} from "./system-notice-tiers.js";
+import {
+  SystemNoticeTier1Strip,
+  SystemNoticeTier2Card,
+  SystemNoticeTier3AlertCard,
+  SystemNoticeTier4QuietStrip,
+  type NoticeGotoAction,
+  type Tier1DrawerEntry,
+} from "./SystemNoticeCards.js";
 import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
 import { TuiHistoryCard } from "./TuiHistoryCard.js";
 import { readChatScrollAnchor, resolveVisibleAnchorId } from "./useChatScrollAnchor.js";
@@ -145,85 +160,6 @@ export interface SecretaryChatListProps {
     busyMode?: BusySendMode,
   ) => Promise<boolean> | boolean | void;
   onStatus: (text: string, error?: boolean) => void;
-}
-
-interface ParsedPatrol {
-  summary: string;
-  tone: "neutral" | "warn";
-  detailText: string | null;
-}
-
-const LEGACY_TEAM_PLAN_RE = /^项目组「([^」]+)」.*提交了\s*\d+\s*人组队方案/;
-const SYSTEM_TO_SECRETARY_KINDS = new Set<SecretaryMessage["kind"]>([
-  "patrol",
-  "group-reply",
-  "team-plan",
-  "escalation",
-  "recovery",
-]);
-
-function parsePatrolMessage(rawText: string): ParsedPatrol {
-  const trimmed = rawText.trim();
-  const legacyMatch = LEGACY_PATROL_JSON_RE.exec(trimmed);
-  if (legacyMatch) {
-    const rawJson = legacyMatch[1];
-    try {
-      const parsed: unknown = JSON.parse(rawJson);
-      if (Array.isArray(parsed)) {
-        const total = parsed.length;
-        const issueCount = parsed.filter((row) => {
-          if (!row || typeof row !== "object") return false;
-          const item = row as Record<string, unknown>;
-          const progress = item.progress as Record<string, unknown> | undefined;
-          return Boolean(
-            item.error ||
-              (Array.isArray(item.problems) && item.problems.length > 0) ||
-              (Array.isArray(item.blocked) && item.blocked.length > 0) ||
-              progress?.status === "blocked",
-          );
-        }).length;
-        const summary =
-          total === 0
-            ? "定时巡检 · 无待跟进组（历史记录）"
-            : issueCount > 0
-              ? `定时巡检 · ${issueCount} 组异常/阻塞（历史记录）`
-              : `定时巡检 · ${total} 个项目组正常（历史记录）`;
-        return {
-          summary,
-          tone: issueCount > 0 ? "warn" : "neutral",
-          detailText: JSON.stringify(parsed, null, 2),
-        };
-      }
-    } catch {
-      // Fallback safely when legacy JSON is truncated or malformed.
-    }
-    const looksWarn = /"status"\s*:\s*"blocked"|"error"\s*:\s*"|"blocked"\s*:\s*\[\s*"|"problems"\s*:\s*\[\s*\{/.test(rawJson);
-    return {
-      summary: looksWarn ? "定时巡检 · 发现异常/阻塞（历史记录）" : "定时巡检 · 历史详情记录",
-      tone: looksWarn ? "warn" : "neutral",
-      detailText: rawJson,
-    };
-  }
-
-  const chars = Array.from(trimmed);
-  const isLong = chars.length > 80 || trimmed.includes("\n");
-  const firstLine = trimmed.split(/\r?\n/, 1)[0]?.trim() || "定时巡检";
-  const summary =
-    Array.from(firstLine).length > 60
-      ? `${Array.from(firstLine).slice(0, 60).join("")}…`
-      : firstLine;
-  const tone = /异常|阻塞|失败/.test(trimmed) ? "warn" : "neutral";
-  return { summary, tone, detailText: isLong ? trimmed : null };
-}
-
-function FoldChevron() {
-  return (
-    <span className="wsp-chevron" aria-hidden="true">
-      <svg viewBox="0 0 16 16">
-        <path d="M4 6L8 10L12 6" />
-      </svg>
-    </span>
-  );
 }
 
 function MediaKindIcon({ kind }: { kind: SecretaryMediaAttachment["kind"] }) {
@@ -361,115 +297,444 @@ const SecretaryMediaStrip = memo(function SecretaryMediaStrip({
   );
 });
 
-const PatrolPill = memo(function PatrolPill({ msg }: { msg: SecretaryMessage }) {
-  const [detailOpen, setDetailOpen] = useState(false);
-  const parsed = useMemo(() => parsePatrolMessage(msg.text), [msg.text]);
+function buildGotoAction(
+  workspaceId: string | undefined,
+  groupName: string | undefined,
+  onOpenWorkspace: (workspaceId: string) => void,
+): NoticeGotoAction | undefined {
+  if (!workspaceId) return undefined;
+  return {
+    workspaceId,
+    label: t("written.sec.chat.gotoGroup", "前往「{name}」", { name: groupName || workspaceId }),
+    onOpen: onOpenWorkspace,
+  };
+}
 
-  return (
-    <div className="wsp-patrol-row" data-tone={parsed.tone} data-patrol-id={msg.id} data-scroll-anchor={msg.id}>
-      <div className="wsp-patrol-line">
-        <span className="wsp-patrol-rule" aria-hidden="true" />
-        <div className="wsp-patrol-pill">
-          <span className="wsp-patrol-dot" aria-hidden="true" />
-          <span className="wsp-patrol-text" title={parsed.summary}>
-            {parsed.summary}
-          </span>
-          <span className="wsp-audience-tag is-to-secretary">
-            {t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉")}
-          </span>
-          <time className="wsp-patrol-time" dateTime={msg.ts}>
-            {formatTime(msg.ts)}
-          </time>
-          {parsed.detailText && (
-            <button
-              type="button"
-              className="wsp-fold-trigger is-inline"
-              aria-expanded={detailOpen}
-              onClick={() => setDetailOpen((v) => !v)}
-            >
-              <span>
-                {detailOpen
-                  ? t("written.sec.chat.hideDetail", "收起详情")
-                  : t("written.sec.chat.showDetail", "查看详情")}
-              </span>
-              <FoldChevron />
-            </button>
-          )}
-        </div>
-        <span className="wsp-patrol-rule" aria-hidden="true" />
-      </div>
-
-      {parsed.detailText && (
-        <div
-          className="wsp-fold-body"
-          data-open={detailOpen ? "true" : "false"}
-          inert={!detailOpen}
-        >
-          <div className="wsp-fold-inner">
-            <div className="wsp-patrol-raw-wrap">
-              <pre className="wsp-patrol-raw">{parsed.detailText}</pre>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-});
-
-const PatrolRunBlock = memo(function PatrolRunBlock({
+const SecretaryPatrolRunCard = memo(function SecretaryPatrolRunCard({
   day,
   older,
   latest,
+  quoteFlashed,
 }: {
   day?: string;
   older: readonly SecretaryMessage[];
   latest: SecretaryMessage;
+  quoteFlashed: boolean;
 }) {
-  const [olderOpen, setOlderOpen] = useState(false);
+  const locale = useUiLocale();
+  const parsed = useMemo(() => parsePatrolMessage(latest.text), [latest.text, locale]);
+  const olderEntries = useMemo<Tier1DrawerEntry[]>(
+    () =>
+      older.map((item) => ({
+        id: item.id,
+        msgId: item.id,
+        ts: item.ts,
+        text: parsePatrolMessage(item.text).summary,
+      })),
+    [older, locale],
+  );
+  const detailDrawer = useMemo(
+    () =>
+      parsed.detailText
+        ? {
+            entries: [
+              {
+                id: `${latest.id}:detail`,
+                ts: latest.ts,
+                text: parsed.detailText,
+                rawPre: true,
+              },
+            ],
+            collapsedLabel: t("written.sec.chat.showDetail", "查看详情"),
+            expandedLabel: t("written.sec.chat.hideDetail", "收起详情"),
+          }
+        : undefined,
+    [latest.id, latest.ts, parsed.detailText, locale],
+  );
 
   return (
-    <div className="wsp-patrol-block" data-patrol-run-count={older.length + 1}>
-      {day && (
-        <div className="spt-day" role="separator">
-          <span className="spt-day-label">{day}</span>
-        </div>
-      )}
-      {older.length > 0 && (
-        <div className="wsp-patrol-row" data-tone="neutral">
-          <div className="wsp-patrol-line">
-            <span className="wsp-patrol-rule" aria-hidden="true" />
-            <button
-              type="button"
-              className="wsp-fold-trigger"
-              aria-expanded={olderOpen}
-              onClick={() => setOlderOpen((v) => !v)}
-            >
-              <span>
-                {olderOpen
-                  ? t("written.sec.chat.hideOlderPatrols", "收起较早巡检（{count} 条）", { count: older.length })
-                  : t("written.sec.chat.showOlderPatrols", "已收纳 {count} 条较早巡检", { count: older.length })}
-              </span>
-              <FoldChevron />
-            </button>
-            <span className="wsp-patrol-rule" aria-hidden="true" />
-          </div>
-          <div
-            className="wsp-fold-body"
-            data-open={olderOpen ? "true" : "false"}
-            inert={!olderOpen}
-          >
-            <div className="wsp-fold-inner">
-              <div className="wsp-patrol-older-list">
-                {older.map((item) => (
-                  <PatrolPill key={item.id} msg={item} />
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-      <PatrolPill key={latest.id} msg={latest} />
-    </div>
+    <SystemNoticeTier1Strip
+      msgId={older.length === 0 ? latest.id : undefined}
+      scrollAnchorId={older.length > 0 ? latest.id : undefined}
+      day={day}
+      subtype="patrol"
+      styleVariant={parsed.tone === "warn" ? "warn-hint" : "default"}
+      icon={parsed.tone === "warn" ? "dot-warn" : "dot"}
+      summary={parsed.summary}
+      secondaryBadge={{
+        label: t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉"),
+        tone: "muted",
+      }}
+      ts={latest.ts}
+      highlighted={quoteFlashed}
+      olderSection={
+        older.length > 0
+          ? {
+              count: older.length,
+              collapsedLabel: t("written.sec.chat.showOlderPatrols", "已收纳 {count} 条较早巡检", {
+                count: older.length,
+              }),
+              expandedLabel: t("written.sec.chat.hideOlderPatrols", "收起较早巡检（{count} 条）", {
+                count: older.length,
+              }),
+              entries: olderEntries,
+            }
+          : undefined
+      }
+      drawer={detailDrawer}
+    />
+  );
+});
+
+const SecretaryActionBatchCard = memo(function SecretaryActionBatchCard({
+  day,
+  items,
+  latest,
+  quoteFlashed,
+  onOpenWorkspace,
+  onFileLink,
+  onExternalLink,
+}: {
+  day?: string;
+  items: readonly SecretaryMessage[];
+  latest: SecretaryMessage;
+  quoteFlashed: boolean;
+  onOpenWorkspace: (workspaceId: string) => void;
+  onFileLink?: (file: FileLinkTarget) => void;
+  onExternalLink?: (url: string) => void;
+}) {
+  const locale = useUiLocale();
+  const subSummary = useMemo(() => summarizeActionBatchCategories(items), [items, locale]);
+  const entries = useMemo<Tier1DrawerEntry[]>(
+    () =>
+      items.map((item) => ({
+        id: item.id,
+        msgId: item.id,
+        ts: item.ts,
+        text: linkifyActionResultText(item.text),
+        goto: buildGotoAction(item.actionResult?.workspaceId, item.actionResult?.groupName, onOpenWorkspace),
+      })),
+    [items, onOpenWorkspace, locale],
+  );
+
+  return (
+    <SystemNoticeTier1Strip
+      scrollAnchorId={latest.id}
+      day={day}
+      subtype="action-auto-batch"
+      styleVariant="default"
+      icon="check"
+      summary={t("written.sn.autoFoldTitle", "已自动执行 {count} 项操作", { count: items.length })}
+      subSummary={subSummary}
+      ts={latest.ts}
+      highlighted={quoteFlashed}
+      drawer={{
+        entries,
+        collapsedLabel: t("written.sn.viewDetail", "展开明细"),
+        expandedLabel: t("written.sn.hideDetail", "收起明细"),
+        wholeStripInteractive: true,
+        numbered: true,
+      }}
+      markdown={{ onFileLink, onExternalLink }}
+    />
+  );
+});
+
+const SecretaryScheduledRunCard = memo(function SecretaryScheduledRunCard({
+  day,
+  items,
+  latest,
+  quoteFlashed,
+  onFileLink,
+  onExternalLink,
+}: {
+  day?: string;
+  items: readonly SecretaryMessage[];
+  latest: SecretaryMessage;
+  quoteFlashed: boolean;
+  onFileLink?: (file: FileLinkTarget) => void;
+  onExternalLink?: (url: string) => void;
+}) {
+  useUiLocale();
+  const entries = useMemo<Tier1DrawerEntry[]>(
+    () =>
+      items.map((item) => ({
+        id: item.id,
+        msgId: item.id,
+        ts: item.ts,
+        text: item.text,
+      })),
+    [items],
+  );
+
+  return (
+    <SystemNoticeTier1Strip
+      scrollAnchorId={latest.id}
+      day={day}
+      subtype="scheduled-task-batch"
+      styleVariant="schedule"
+      icon="clock"
+      badge={{ label: t("written.sn.badge.scheduledTask", "定时任务"), tone: "info" }}
+      summary={t("written.sn.scheduledFoldTitle", "已触发 {count} 次定时任务", { count: items.length })}
+      ts={latest.ts}
+      highlighted={quoteFlashed}
+      drawer={{
+        entries,
+        collapsedLabel: t("written.sn.viewDetail", "展开明细"),
+        expandedLabel: t("written.sn.hideDetail", "收起明细"),
+        wholeStripInteractive: true,
+        numbered: true,
+      }}
+      markdown={{ onFileLink, onExternalLink }}
+    />
+  );
+});
+
+const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
+  msg,
+  classification,
+  attachmentScope,
+  day,
+  quoteFlashed,
+  onOpenWorkspace,
+  onFileLink,
+  onExternalLink,
+  onOpenLightbox,
+}: {
+  msg: SecretaryMessage;
+  classification: SecretaryNoticeClassification;
+  attachmentScope: AttachmentScope;
+  day?: string;
+  quoteFlashed: boolean;
+  onOpenWorkspace: (workspaceId: string) => void;
+  onFileLink?: (file: FileLinkTarget) => void;
+  onExternalLink?: (url: string) => void;
+  onOpenLightbox: (images: readonly ChatAttachmentItem[], index: number) => void;
+}) {
+  useUiLocale();
+  const markdown = useMemo(
+    () => ({ onFileLink, onExternalLink }),
+    [onFileLink, onExternalLink],
+  );
+  const mediaChildren =
+    (msg.attachments && msg.attachments.length > 0) || (msg.mediaAttachments && msg.mediaAttachments.length > 0) ? (
+      <>
+        {msg.attachments && msg.attachments.length > 0 && (
+          <ScopedAttachmentGallery
+            scope={attachmentScope}
+            attachments={msg.attachments}
+            onOpenLightbox={onOpenLightbox}
+          />
+        )}
+        {msg.mediaAttachments && msg.mediaAttachments.length > 0 && (
+          <SecretaryMediaStrip items={msg.mediaAttachments} onFileLink={onFileLink} />
+        )}
+      </>
+    ) : null;
+
+  // Tier 1 · Single process trace strips (single auto-action, manual-action, single scheduled-task)
+  if (classification.tier === 1) {
+    if (classification.subtype === "scheduled-task") {
+      const summary = truncateSingleLine(msg.text, 64) || t("written.sn.badge.scheduledTask", "定时任务");
+      return (
+        <SystemNoticeTier1Strip
+          msgId={msg.id}
+          day={day}
+          subtype="scheduled-task"
+          styleVariant="schedule"
+          icon="clock"
+          badge={{ label: t("written.sn.badge.scheduledTask", "定时任务"), tone: "info" }}
+          summary={summary}
+          ts={msg.ts}
+          highlighted={quoteFlashed}
+          drawer={
+            msg.text.trim().length > 0
+              ? {
+                  entries: [{ id: `${msg.id}:prompt`, ts: msg.ts, text: msg.text }],
+                  collapsedLabel: t("written.sn.viewDetail", "展开明细"),
+                  expandedLabel: t("written.sn.hideDetail", "收起明细"),
+                  wholeStripInteractive: true,
+                }
+              : undefined
+          }
+          markdown={markdown}
+        />
+      );
+    }
+
+    const isManual = classification.subtype === "action-manual";
+    const linked = linkifyActionResultText(msg.text);
+    const needsDetail = Array.from(msg.text.trim()).length > 76 || msg.text.includes("\n");
+    const goto = buildGotoAction(msg.actionResult?.workspaceId, msg.actionResult?.groupName, onOpenWorkspace);
+
+    return (
+      <SystemNoticeTier1Strip
+        msgId={msg.id}
+        day={day}
+        subtype={classification.subtype}
+        styleVariant={isManual ? "manual-ok" : "default"}
+        icon="check"
+        badge={
+          isManual
+            ? { label: t("written.sn.badge.manualApproved", "已手动批准执行"), tone: "ok" }
+            : undefined
+        }
+        summary={
+          needsDetail ? (
+            truncateSingleLine(msg.text, 72)
+          ) : (
+            <MarkdownContent
+              text={linked}
+              variant="chat"
+              className="sn-t1-inline-md"
+              onFileLink={onFileLink}
+              onExternalLink={onExternalLink}
+            />
+          )
+        }
+        ts={msg.ts}
+        highlighted={quoteFlashed}
+        goto={goto}
+        drawer={
+          needsDetail
+            ? {
+                entries: [{ id: `${msg.id}:detail`, ts: msg.ts, text: linked }],
+                collapsedLabel: t("written.sn.viewDetail", "展开明细"),
+                expandedLabel: t("written.sn.hideDetail", "收起明细"),
+              }
+            : undefined
+        }
+        markdown={markdown}
+      />
+    );
+  }
+
+  // Tier 2 · Collaboration & Handoff Light Cards (Fixed width min(100%, 40rem))
+  if (classification.tier === 2) {
+    let source = t("written.sn.genericSystem", "系统提示");
+    let seat: string | undefined;
+    let badge: { label: string; tone: "gold" | "info" | "muted" } | undefined;
+    let goto: NoticeGotoAction | undefined;
+
+    if (classification.subtype === "group-reply") {
+      source = msg.groupReply?.groupName || t("written.sec.chat.groupReply", "群消息回复");
+      seat = msg.groupReply?.fromName;
+      badge =
+        msg.groupReply?.via === "mention"
+          ? { label: t("written.sec.groupMentionBadge", "群聊 @ 你"), tone: "gold" }
+          : { label: t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉"), tone: "muted" };
+      goto = buildGotoAction(msg.groupReply?.workspaceId, msg.groupReply?.groupName, onOpenWorkspace);
+    } else if (classification.subtype === "team-plan") {
+      const legacyMatch = !msg.kind ? LEGACY_TEAM_PLAN_RE.exec(msg.text.trim()) : null;
+      const groupName = msg.teamProposal?.groupName ?? legacyMatch?.[1];
+      source = groupName
+        ? t("written.sec.chat.teamPlanWithGroup", "组队方案 · {group}", { group: groupName })
+        : t("written.sec.chat.teamPlan", "组队方案");
+      seat = msg.teamProposal?.proposedByName
+        ? msg.teamProposal.memberCount
+          ? `${msg.teamProposal.proposedByName} · ${t("written.groups.memberCount", "{n} 名成员", { n: msg.teamProposal.memberCount })}`
+          : msg.teamProposal.proposedByName
+        : undefined;
+      badge = { label: t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉"), tone: "gold" };
+      goto = buildGotoAction(msg.teamProposal?.workspaceId, msg.teamProposal?.groupName, onOpenWorkspace);
+    } else if (classification.subtype === "recovery") {
+      source = t("written.sec.chat.recovery", "重启恢复交接");
+      badge = { label: t("written.sec.chat.recoveryTag", "运行时交接"), tone: "info" };
+    }
+
+    return (
+      <SystemNoticeTier2Card
+        msgId={msg.id}
+        day={day}
+        variant={classification.variant === "handoff" ? "handoff" : "collab"}
+        subtype={classification.subtype}
+        source={source}
+        seat={seat}
+        badge={badge}
+        ts={msg.ts}
+        bodyText={msg.text}
+        collapsible={isLongNoticeBody(msg.text)}
+        highlighted={quoteFlashed}
+        goto={goto}
+        markdown={markdown}
+      >
+        {mediaChildren}
+      </SystemNoticeTier2Card>
+    );
+  }
+
+  // Tier 3 · Alert & Error Highlight Cards (NEVER folded)
+  if (classification.tier === 3) {
+    const level: "warn" | "error" = classification.variant === "warn" ? "warn" : "error";
+    let badge = t("written.sec.chat.actionStatusFailed", "执行失败");
+    let title = t("written.sec.chat.actionResult", "执行回执");
+    let bodyText = msg.text;
+    let goto: NoticeGotoAction | undefined;
+
+    if (classification.subtype === "action-failed") {
+      badge = t("written.sec.chat.actionStatusFailed", "执行失败");
+      title = msg.actionResult?.groupName
+        ? `${t("written.sec.chat.actionResult", "执行回执")} · ${msg.actionResult.groupName}`
+        : t("written.sec.chat.actionResult", "执行回执");
+      bodyText = linkifyActionResultText(msg.text);
+      goto = buildGotoAction(msg.actionResult?.workspaceId, msg.actionResult?.groupName, onOpenWorkspace);
+    } else if (classification.subtype === "turn-failed") {
+      badge = t("written.sn.badge.turnFailed", "回合失败");
+      title = t("written.sn.turnFailedTitle", "回合执行失败 · 秘书会话异常中断");
+    } else if (classification.subtype === "channel-delivery-failed") {
+      badge = t("written.channel.deliveryFailedTag", "回推失败");
+      title = t("written.channel.deliveryFailedAuthor", "外部渠道回推失败");
+    } else if (classification.subtype === "escalation") {
+      badge = t("written.sn.badge.escalation", "超时升级");
+      title = msg.escalation?.groupName
+        ? t("written.sec.chat.escalationWithGroup", "超时空闲提醒 · {group}", {
+            group: msg.escalation.groupName,
+          })
+        : t("written.sec.chat.escalation", "超时空闲提醒");
+      goto = buildGotoAction(msg.escalation?.workspaceId, msg.escalation?.groupName, onOpenWorkspace);
+    } else if (classification.subtype === "quota-low" || classification.subtype === "quota-exhausted") {
+      const exhausted = classification.subtype === "quota-exhausted";
+      badge = exhausted
+        ? t("written.quota.alertTagExhausted", "额度耗尽告警")
+        : t("written.quota.alertTagLow", "低额度提醒");
+      title = t("written.quota.alertAuthor", "额度预警");
+      bodyText = msg.quotaAlert ? formatLocalizedQuotaAlertBody(msg.quotaAlert) : msg.text;
+    }
+
+    return (
+      <SystemNoticeTier3AlertCard
+        msgId={msg.id}
+        day={day}
+        level={level}
+        subtype={classification.subtype}
+        badge={badge}
+        title={title}
+        ts={msg.ts}
+        bodyText={bodyText}
+        highlighted={quoteFlashed}
+        goto={goto}
+        showNeverFoldTag
+        markdown={markdown}
+      >
+        {mediaChildren}
+      </SystemNoticeTier3AlertCard>
+    );
+  }
+
+  // Tier 4 · Rejected / Cancelled Quiet Dashed Strip
+  const goto = buildGotoAction(msg.actionResult?.workspaceId, msg.actionResult?.groupName, onOpenWorkspace);
+  return (
+    <SystemNoticeTier4QuietStrip
+      msgId={msg.id}
+      day={day}
+      subtype={classification.subtype}
+      badge={t("written.sec.chat.actionStatusRejected", "已拒绝")}
+      ts={msg.ts}
+      bodyText={linkifyActionResultText(msg.text)}
+      highlighted={quoteFlashed}
+      goto={goto}
+      markdown={markdown}
+    />
   );
 });
 
@@ -520,15 +785,13 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
 }: SecretaryMessageRowProps) {
   useUiLocale();
   const isUser = msg.role === "user";
-  const isSystem = msg.role === "system";
-  const role = isUser ? "user" : isSystem ? "system" : "assistant";
-  let author = resolveSecretaryMessageAuthor(msg, secretaryName);
+  const role = isUser ? "user" : "assistant";
+  const author = resolveSecretaryMessageAuthor(msg, secretaryName);
   let gotoWs: { id: string; name: string } | null = null;
   let audienceBadge: {
     label: string;
     tone: SecretaryAudienceBadgeTone;
   } | null = null;
-  const systemPresentation = isSystem ? resolveSecretarySystemPresentation(msg) : null;
   const channelSourceBadge = (() => {
     if (!isUser || !msg.channelSource) return null;
     const src = msg.channelSource;
@@ -550,78 +813,11 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
     return { label, title };
   })();
 
-  if (!isUser && !isSystem && msg.kind === "escalation") {
+  if (!isUser && msg.kind === "escalation") {
     if (msg.escalation?.workspaceId) {
       gotoWs = { id: msg.escalation.workspaceId, name: msg.escalation.groupName };
     }
     audienceBadge = { label: t("written.sec.chat.needAttention", "需您关注"), tone: "user-action" };
-  } else if (isSystem) {
-    if (msg.kind === "escalation") {
-      author = msg.escalation?.groupName
-        ? t("written.sec.chat.escalationWithGroup", "超时空闲提醒 · {group}", { group: msg.escalation.groupName })
-        : t("written.sec.chat.escalation", "超时空闲提醒");
-      if (msg.escalation?.workspaceId) {
-        gotoWs = { id: msg.escalation.workspaceId, name: msg.escalation.groupName };
-      }
-    } else if (msg.kind === "group-reply") {
-      author = msg.groupReply
-        ? `${msg.groupReply.fromName} · ${msg.groupReply.groupName}`
-        : t("written.sec.chat.groupReply", "群消息回复");
-      if (msg.groupReply?.workspaceId) {
-        gotoWs = { id: msg.groupReply.workspaceId, name: msg.groupReply.groupName };
-      }
-      if (msg.groupReply?.via === "mention") {
-        audienceBadge = {
-          label: t("written.sec.groupMentionBadge", "群聊 @ 你"),
-          tone: "to-secretary",
-        };
-      }
-    } else if (msg.kind === "team-plan") {
-      author = msg.teamProposal?.groupName
-        ? t("written.sec.chat.teamPlanWithGroup", "组队方案 · {group}", { group: msg.teamProposal.groupName })
-        : t("written.sec.chat.teamPlan", "组队方案");
-      if (msg.teamProposal?.workspaceId) {
-        gotoWs = { id: msg.teamProposal.workspaceId, name: msg.teamProposal.groupName };
-      }
-    } else if (msg.kind === "action-result") {
-      author = t("written.sec.chat.actionResult", "执行回执");
-      if (msg.actionResult?.workspaceId) {
-        gotoWs = { id: msg.actionResult.workspaceId, name: msg.actionResult.groupName };
-      }
-      if (systemPresentation?.badge) {
-        audienceBadge = systemPresentation.badge;
-      }
-    } else if (msg.kind === "recovery") {
-      author = t("written.sec.chat.recovery", "重启恢复交接");
-      if (systemPresentation?.badge) {
-        audienceBadge = systemPresentation.badge;
-      }
-    } else if (msg.kind === "quota-alert") {
-      author = t("written.quota.alertAuthor", "额度预警");
-      const exhausted = msg.quotaAlert?.level === "exhausted";
-      audienceBadge = {
-        label: exhausted
-          ? t("written.quota.alertTagExhausted", "额度耗尽告警")
-          : t("written.quota.alertTagLow", "低额度提醒"),
-        tone: exhausted ? "quota-exhausted" : "quota-low",
-      };
-    } else if (msg.kind === "channel-delivery-failed") {
-      author = t("written.channel.deliveryFailedAuthor", "外部渠道回推失败");
-      audienceBadge = {
-        label: t("written.channel.deliveryFailedTag", "回推失败"),
-        tone: "delivery-failed",
-      };
-    } else {
-      const legacyTeam = !msg.kind ? LEGACY_TEAM_PLAN_RE.exec(msg.text.trim()) : null;
-      if (legacyTeam) {
-        author = t("written.sec.chat.teamPlanWithGroup", "组队方案 · {group}", { group: legacyTeam[1] });
-        audienceBadge = { label: t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉"), tone: "to-secretary" };
-      }
-    }
-
-    if (!audienceBadge && SYSTEM_TO_SECRETARY_KINDS.has(msg.kind)) {
-      audienceBadge = { label: t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉"), tone: "to-secretary" };
-    }
   }
 
   return (
@@ -629,12 +825,11 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
       role={role}
       day={day}
       showByline
-      className={systemPresentation ? systemPresentation.className : undefined}
       dataMsgId={msg.id}
       quoteFlashed={quoteFlashed}
       actionsOpen={actionsOpen}
       avatar={
-        !isUser && !isSystem ? (
+        !isUser ? (
           <AvatarBadge src={secretaryAvatar} name={secretaryName} size="m" tone="gold" className="spt-avatar" />
         ) : undefined
       }
@@ -667,39 +862,37 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
         ) : undefined
       }
       actions={
-        !isSystem ? (
-          <MessageActionsBar
-            source={{
-              author,
-              originLabel: `秘书「${secretaryName}」`,
-              seq: msg.seq,
-              text: msg.text,
-              quotes: msg.quotes,
-              quoteOnly: msg.xQuoteOnly,
-            }}
-            rawText={msg.text}
-            forwardTargets={forwardTargets}
-            canReply={canReply && Boolean(onQuote)}
-            onReply={
-              onQuote
-                ? () =>
-                    onQuote(
-                      {
-                        messageId: msg.id,
-                        seq: msg.seq,
-                        author,
-                        excerpt: msg.text,
-                        whole: true,
-                      },
-                      false,
-                    )
-                : undefined
-            }
-            onForwardOpenChange={(open) => onForwardOpenChange(msg.id, open)}
-            onForwarded={onForwarded}
-            onStatus={onStatus}
-          />
-        ) : undefined
+        <MessageActionsBar
+          source={{
+            author,
+            originLabel: `秘书「${secretaryName}」`,
+            seq: msg.seq,
+            text: msg.text,
+            quotes: msg.quotes,
+            quoteOnly: msg.xQuoteOnly,
+          }}
+          rawText={msg.text}
+          forwardTargets={forwardTargets}
+          canReply={canReply && Boolean(onQuote)}
+          onReply={
+            onQuote
+              ? () =>
+                  onQuote(
+                    {
+                      messageId: msg.id,
+                      seq: msg.seq,
+                      author,
+                      excerpt: msg.text,
+                      whole: true,
+                    },
+                    false,
+                  )
+              : undefined
+          }
+          onForwardOpenChange={(open) => onForwardOpenChange(msg.id, open)}
+          onForwarded={onForwarded}
+          onStatus={onStatus}
+        />
       }
       footer={
         gotoWs ? (
@@ -723,13 +916,7 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
         !(msg.xAttachmentOnly && hasVisibleAttachments(msg)) &&
         (msg.text.trim().length > 0 || !hasVisibleAttachments(msg)) && (
         <MarkdownContent
-          text={
-            msg.kind === "quota-alert" && msg.quotaAlert
-              ? formatLocalizedQuotaAlertBody(msg.quotaAlert)
-              : msg.kind === "action-result"
-                ? linkifyActionResultText(msg.text)
-                : msg.text
-          }
+          text={msg.text}
           variant="chat"
           className="spt-text"
           onFileLink={onFileLink}
@@ -752,59 +939,6 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
     </TranscriptMessage>
   );
 });
-
-type RenderChatItem =
-  | { type: "message"; key: string; msg: SecretaryMessage; day?: string }
-  | { type: "patrol-run"; key: string; day?: string; older: SecretaryMessage[]; latest: SecretaryMessage };
-
-function isPatrolMessage(msg: SecretaryMessage): boolean {
-  return (
-    msg.kind === "patrol" ||
-    (msg.role === "system" && !msg.kind && LEGACY_PATROL_JSON_RE.test(msg.text.trim()))
-  );
-}
-
-function groupChatItems(messages: readonly SecretaryMessage[]): RenderChatItem[] {
-  const items: RenderChatItem[] = [];
-  let lastDay = "";
-  let i = 0;
-
-  while (i < messages.length) {
-    const msg = messages[i];
-    const day = formatDay(msg.ts);
-    const showDay = Boolean(day && day !== lastDay);
-    if (day) lastDay = day;
-
-    if (isPatrolMessage(msg)) {
-      const run: SecretaryMessage[] = [msg];
-      let j = i + 1;
-      while (j < messages.length && isPatrolMessage(messages[j]) && formatDay(messages[j].ts) === day) {
-        run.push(messages[j]);
-        j++;
-      }
-      const latest = run[run.length - 1];
-      items.push({
-        type: "patrol-run",
-        key: `patrol:${run[0].id}`,
-        day: showDay ? day : undefined,
-        older: run.slice(0, -1),
-        latest,
-      });
-      i = j;
-      continue;
-    }
-
-    items.push({
-      type: "message",
-      key: msg.id,
-      msg,
-      day: showDay ? day : undefined,
-    });
-    i++;
-  }
-
-  return items;
-}
 
 export function SecretaryChatList({
   scrollRef,
@@ -872,7 +1006,12 @@ export function SecretaryChatList({
   const { identities: ctxIdentities } = useWrittenIdentityContext();
   const effectiveIdentities = identities ?? ctxIdentities;
   const orderedMessages = useMemo(
-    () => sortSequencedChatByAnchor(messages, (m) => m.role === "secretary"),
+    () =>
+      sortSequencedChatByAnchor(
+        messages,
+        (m) => (m.role === "secretary" ? 2 : m.role === "system" && typeof m.anchorSeq === "number" ? 1 : 0),
+        { isUserInterjection: (m) => m.role === "user" },
+      ),
     [messages],
   );
   const sessionKey = `secretary:${secretaryId}`;
@@ -917,7 +1056,10 @@ export function SecretaryChatList({
     onProgressiveRenderedCountChange?.(renderedMessages.length);
   }, [renderedMessages.length, onProgressiveRenderedCountChange]);
 
-  const renderItems = useMemo(() => groupChatItems(renderedMessages), [renderedMessages, locale]);
+  const renderItems = useMemo(
+    () => segmentSecretaryTimelineItems(renderedMessages, formatDay),
+    [renderedMessages, locale],
+  );
   const queuedPosByMsgId = useMemo(() => {
     const map = new Map<string, number>();
     for (const q of queuedTurns) map.set(q.messageId, q.position);
@@ -1026,17 +1168,29 @@ export function SecretaryChatList({
       resolveSequencedLiveTurnIndex(
         renderItems,
         effectiveLiveTurn,
-        (item) =>
-          item.type === "patrol-run"
-            ? {
-                maxSeq: item.latest.seq,
-                ids: [...item.older.map((m) => m.id), item.latest.id],
-              }
-            : {
-                maxSeq: item.msg.seq,
-                anchorSeq: item.msg.role === "secretary" ? item.msg.anchorSeq : undefined,
-                ids: [item.msg.id],
-              },
+        (item) => {
+          if (item.type === "message") {
+            return {
+              maxSeq: item.msg.seq,
+              anchorSeq: item.msg.role === "secretary" ? item.msg.anchorSeq : undefined,
+              ids: item.ids,
+              isProcessNotice: item.msg.role !== "user",
+            };
+          }
+          if (item.type === "system-notice") {
+            return {
+              maxSeq: item.msg.seq,
+              anchorSeq: typeof item.msg.anchorSeq === "number" ? item.msg.anchorSeq : undefined,
+              ids: item.ids,
+              isProcessNotice: true,
+            };
+          }
+          return {
+            maxSeq: item.maxSeq,
+            ids: item.ids,
+            isProcessNotice: true,
+          };
+        },
         causalGuardOptions,
       ),
     [renderItems, effectiveLiveTurn, causalGuardOptions],
@@ -1146,11 +1300,55 @@ export function SecretaryChatList({
               const rows: ReactNode[] = renderItems.map((item) => {
                 if (item.type === "patrol-run") {
                   return (
-                    <PatrolRunBlock
+                    <SecretaryPatrolRunCard
                       key={item.key}
                       day={item.day}
                       older={item.older}
                       latest={item.latest}
+                      quoteFlashed={Boolean(quoteFlashedId && item.ids.includes(quoteFlashedId))}
+                    />
+                  );
+                }
+                if (item.type === "action-batch") {
+                  return (
+                    <SecretaryActionBatchCard
+                      key={item.key}
+                      day={item.day}
+                      items={item.items}
+                      latest={item.latest}
+                      quoteFlashed={Boolean(quoteFlashedId && item.ids.includes(quoteFlashedId))}
+                      onOpenWorkspace={onOpenWorkspace}
+                      onFileLink={onFileLink}
+                      onExternalLink={onExternalLink}
+                    />
+                  );
+                }
+                if (item.type === "scheduled-run") {
+                  return (
+                    <SecretaryScheduledRunCard
+                      key={item.key}
+                      day={item.day}
+                      items={item.items}
+                      latest={item.latest}
+                      quoteFlashed={Boolean(quoteFlashedId && item.ids.includes(quoteFlashedId))}
+                      onFileLink={onFileLink}
+                      onExternalLink={onExternalLink}
+                    />
+                  );
+                }
+                if (item.type === "system-notice") {
+                  return (
+                    <SecretarySystemNoticeCard
+                      key={item.key}
+                      msg={item.msg}
+                      classification={item.classification}
+                      attachmentScope={attachmentScope}
+                      day={item.day}
+                      quoteFlashed={quoteFlashedId === item.msg.id}
+                      onOpenWorkspace={onOpenWorkspace}
+                      onFileLink={onFileLink}
+                      onExternalLink={onExternalLink}
+                      onOpenLightbox={handleOpenLightbox}
                     />
                   );
                 }

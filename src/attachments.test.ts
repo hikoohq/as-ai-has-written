@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import os = require('node:os');
 import { tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { workspacePaths } from '@hikoo-core/ai-scroll-spec';
 import { extractMarkdownLocalImages, uploadImage, validateOutboundLocalFile } from './attachments.js';
@@ -81,8 +81,8 @@ test('outbound temporary files need a scoped directory and follow a bound worksp
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const parent = join(root, 'secretary', 'items', 'writer'), project = join(root, 'project');
   const projectTmp = workspacePaths(project).tmp, memberTmp = join(projectTmp, 'worker');
-  const [secretaryTmp, workspaceTmp, dedicatedTmp] = [join(parent, 'tmp'), join(parent, 'workspace', 'tmp'), join(root, 'dedicated')];
-  for (const dir of [secretaryTmp, workspaceTmp, dedicatedTmp]) {
+  const secretaryTmp = join(parent, 'tmp'), workspaceTmp = join(parent, 'workspace', 'tmp');
+  for (const dir of [secretaryTmp, workspaceTmp]) {
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(join(dir, 'preview.txt'), 'test fixture');
   }
@@ -91,21 +91,14 @@ test('outbound temporary files need a scoped directory and follow a bound worksp
   await fs.writeFile(join(memberTmp, 'capture.png'), png);
   const unrelated = join(root, 'unrelated.txt');
   await fs.writeFile(unrelated, 'test fixture');
-  const short = join(root, 'short'), link = join(root, 'temp-link');
+  const short = join(root, 'short');
   await fs.symlink(projectTmp, short, 'dir');
-  await fs.symlink(dedicatedTmp, link, 'dir');
   const scope = { root, parent, projects: [project] };
   for (const path of [join(secretaryTmp, 'preview.txt'), join(workspaceTmp, 'preview.txt')]) {
     assert.equal((await validateOutboundLocalFile(scope, path)).content.toString(), 'test fixture');
   }
   const capture = await validateOutboundLocalFile(scope, join(short, 'worker', 'capture.png'), { kind: 'image' });
   assert.deepEqual([capture.content, capture.mimeType], [png, 'image/png']);
-  const dedicatedFile = join(dedicatedTmp, 'preview.txt');
-  const withTemp = (dir: string) => ({ ...scope, tempDirs: [dir] });
-  assert.equal((await validateOutboundLocalFile(withTemp(dedicatedTmp), dedicatedFile)).content.toString(), 'test fixture');
-  await assert.rejects(validateOutboundLocalFile(withTemp(tmpdir()), unrelated), { code: 'FORBIDDEN' });
-  await assert.rejects(validateOutboundLocalFile(withTemp(link), dedicatedFile), { code: 'FORBIDDEN' });
-  await assert.rejects(validateOutboundLocalFile(withTemp(link + sep), dedicatedFile), { code: 'FORBIDDEN' });
   await assert.rejects(validateOutboundLocalFile(scope, unrelated), { code: 'FORBIDDEN' });
   await assert.rejects(validateOutboundLocalFile(scope, tmpdir()), { code: 'FORBIDDEN' });
 });

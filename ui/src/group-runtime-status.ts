@@ -35,7 +35,7 @@ export function filterVisibleActiveMembers(
 type StorageReader = Pick<Storage, "getItem">;
 type StorageWriter = Pick<Storage, "setItem" | "removeItem">;
 
-function defaultRowCollapseStorage(): Storage | null {
+function defaultPersistedSetStorage(): Storage | null {
   try {
     return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
   } catch {
@@ -43,9 +43,11 @@ function defaultRowCollapseStorage(): Storage | null {
   }
 }
 
-export function readCollapsedRowIds(
+/** Shared localStorage reader for bounded collapsed-ID sets in the sidebar. */
+export function readPersistedIdSet(
   storageKey: string,
-  storage: StorageReader | null = defaultRowCollapseStorage(),
+  maxItems = SIDEBAR_ROW_COLLAPSED_MAX,
+  storage: StorageReader | null = defaultPersistedSetStorage(),
 ): Set<string> {
   if (!storage) return new Set();
   try {
@@ -59,7 +61,7 @@ export function readCollapsedRowIds(
       const trimmed = item.trim();
       if (!trimmed) continue;
       ids.add(trimmed);
-      if (ids.size >= SIDEBAR_ROW_COLLAPSED_MAX) break;
+      if (ids.size >= maxItems) break;
     }
     return ids;
   } catch {
@@ -67,10 +69,12 @@ export function readCollapsedRowIds(
   }
 }
 
-export function writeCollapsedRowIds(
+/** Shared localStorage writer for bounded collapsed-ID sets in the sidebar. */
+export function writePersistedIdSet(
   storageKey: string,
   collapsedIds: ReadonlySet<string>,
-  storage: StorageWriter | null = defaultRowCollapseStorage(),
+  maxItems = SIDEBAR_ROW_COLLAPSED_MAX,
+  storage: StorageWriter | null = defaultPersistedSetStorage(),
 ): void {
   if (!storage) return;
   try {
@@ -82,7 +86,7 @@ export function writeCollapsedRowIds(
       seen.add(trimmed);
       normalized.push(trimmed);
     }
-    const bounded = normalized.slice(-SIDEBAR_ROW_COLLAPSED_MAX);
+    const bounded = normalized.slice(-maxItems);
     if (bounded.length === 0) {
       storage.removeItem(storageKey);
       return;
@@ -93,12 +97,26 @@ export function writeCollapsedRowIds(
   }
 }
 
+export function readCollapsedRowIds(
+  storageKey: string,
+  storage?: StorageReader | null,
+): Set<string> {
+  return readPersistedIdSet(storageKey, SIDEBAR_ROW_COLLAPSED_MAX, storage);
+}
+
+export function writeCollapsedRowIds(
+  storageKey: string,
+  collapsedIds: ReadonlySet<string>,
+  storage?: StorageWriter | null,
+): void {
+  writePersistedIdSet(storageKey, collapsedIds, SIDEBAR_ROW_COLLAPSED_MAX, storage);
+}
+
 export function toggleCollapsedRowId(rowId: string, collapsedIds: ReadonlySet<string>): Set<string> {
   const next = new Set(collapsedIds);
   if (next.has(rowId)) {
     next.delete(rowId);
   } else {
-    next.delete(rowId);
     next.add(rowId);
     while (next.size > SIDEBAR_ROW_COLLAPSED_MAX) {
       const oldest = next.values().next().value;

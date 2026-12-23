@@ -151,6 +151,7 @@ interface SidebarEntry {
   collapseRowId?: string;
   toggleAriaLabel?: string;
   subListAriaLabel?: string;
+  defaultActiveSubId?: string;
   dataWsId?: string;
   dataSecId?: string;
   dataRelayId?: string;
@@ -174,6 +175,7 @@ export interface SessionListPaneProps {
   idleAlerts: readonly IdleAlertItem[];
   listPrefs?: ListPrefs;
   selectedId: string | null;
+  activeCliPanesByGroup?: Readonly<Record<string, string>>;
   search: string;
   visible: boolean;
   listVisible?: boolean;
@@ -377,6 +379,7 @@ const SessionRow = memo(function SessionRow({
   showKindGlyph,
   nested = false,
   expanded = false,
+  activeSubId,
   panelId,
   onToggleExpand,
   nowMs,
@@ -391,11 +394,13 @@ const SessionRow = memo(function SessionRow({
   showKindGlyph: boolean;
   nested?: boolean;
   expanded?: boolean;
+  activeSubId?: string;
   panelId?: string;
   onToggleExpand?: (rowId: string) => void;
   nowMs: number;
   onOpenMenu: (entry: SidebarEntry, anchor: HTMLElement) => void;
 }) {
+  useUiLocale();
   const timeText =
     entry.state === "working" && entry.activeSince
       ? formatRunDuration(entry.activeSince, nowMs)
@@ -656,7 +661,9 @@ const SessionRow = memo(function SessionRow({
       <div id={panelId} className="wsl-ws-body wsl-row-subbody" inert={!expanded}>
         <div className="wsl-ws-inner">
           <div className="wsl-ws-children wsl-sublist" role="list" aria-label={entry.subListAriaLabel}>
-            {entry.subItems!.map((sub) => (
+            {entry.subItems!.map((sub) => {
+              const isSubActive = Boolean(activeSubId && sub.id === activeSubId);
+              return (
               <div key={sub.id} role="listitem" className="wsl-subrow-item">
                 <button
                   type="button"
@@ -664,6 +671,8 @@ const SessionRow = memo(function SessionRow({
                   data-subkind={sub.subKind}
                   data-sub-id={sub.id}
                   data-tone={sub.tone}
+                  data-active={isSubActive ? "true" : undefined}
+                  aria-current={isSubActive ? "true" : undefined}
                   title={[sub.label, sub.stateTitle, sub.tag].filter(Boolean).join(" · ")}
                   onClick={sub.onSelect}
                 >
@@ -672,7 +681,8 @@ const SessionRow = memo(function SessionRow({
                   {sub.tag && <span className="wsl-subrow-tag">{sub.tag}</span>}
                 </button>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </div>
@@ -690,6 +700,7 @@ export function SessionListPane({
   idleAlerts,
   listPrefs,
   selectedId,
+  activeCliPanesByGroup,
   search,
   visible,
   listVisible,
@@ -723,7 +734,7 @@ export function SessionListPane({
   onCliGroupRename,
   onCliGroupDelete,
 }: SessionListPaneProps) {
-  useUiLocale();
+  const locale = useUiLocale();
   const wsPanelIdPrefix = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [openSections, setOpenSections] = useState<SidebarOpenSections>(() => ({
@@ -1053,15 +1064,22 @@ export function SessionListPane({
       if (state === "attention") {
         if (lifecycle === "paused" && errors > 0) {
           alertBadge = t("written.status.error", "异常");
-          summary = t("written.sidebar.groupErrors", "{count} 位成员异常或断连", { count: errors });
+          summary = errors === 1
+            ? t("written.sidebar.groupErrorsOne", "1 位成员异常或断连")
+            : t("written.sidebar.groupErrors", "{count} 位成员异常或断连", { count: errors });
           summaryTone = "error";
         } else if (blockedCount > 0 || isProgressBlocked) {
           alertBadge = t("written.sidebar.alertBlocked", "阻塞");
-          summary = group.progress?.blockedTitle || t("written.sidebar.blockedSteps", "{count} 项步骤受阻", { count: blockedCount || 1 });
+          const blockedVal = blockedCount || 1;
+          summary = group.progress?.blockedTitle || (blockedVal === 1
+            ? t("written.sidebar.blockedStepsOne", "1 项步骤受阻")
+            : t("written.sidebar.blockedSteps", "{count} 项步骤受阻", { count: blockedVal }));
           summaryTone = "error";
         } else if (errors > 0) {
           alertBadge = t("written.status.error", "异常");
-          summary = t("written.sidebar.groupErrors", "{count} 位成员异常或断连", { count: errors });
+          summary = errors === 1
+            ? t("written.sidebar.groupErrorsOne", "1 位成员异常或断连")
+            : t("written.sidebar.groupErrors", "{count} 位成员异常或断连", { count: errors });
           summaryTone = "error";
         } else {
           alertBadge = t("written.sidebar.alertPending", "待处理");
@@ -1079,15 +1097,21 @@ export function SessionListPane({
       } else if (group.progress?.activeStepTitle) {
         summary = group.progress.activeStepTitle;
       } else if (running > 0) {
-        summary = t("written.sidebar.groupWorkingMembers", "{count} 位成员工作中", { count: running });
+        summary = running === 1
+          ? t("written.sidebar.groupWorkingMembersOne", "1 位成员工作中")
+          : t("written.sidebar.groupWorkingMembers", "{count} 位成员工作中", { count: running });
       } else if (group.members === 0) {
         summary = t("written.sidebar.groupNoMembers", "暂无可用成员");
       } else if (secName) {
         summary = t("written.sidebar.groupSecMembers", "秘书 {name} · {count} 人", { name: secName, count: group.members });
       } else if (online > 0) {
-        summary = t("written.sidebar.groupIdleMembers", "{count} 位成员空闲", { count: online });
+        summary = online === 1
+          ? t("written.sidebar.groupIdleMembersOne", "1 位成员空闲")
+          : t("written.sidebar.groupIdleMembers", "{count} 位成员空闲", { count: online });
       } else {
-        summary = t("written.sidebar.groupStandbyMembers", "{count} 位成员待命", { count: group.members });
+        summary = group.members === 1
+          ? t("written.sidebar.groupStandbyMembersOne", "1 位成员待命")
+          : t("written.sidebar.groupStandbyMembers", "{count} 位成员待命", { count: group.members });
       }
 
       const title = group.name?.trim() || "未命名项目组";
@@ -1295,13 +1319,14 @@ export function SessionListPane({
                 (pane.kind === "tui"
                   ? matched?.name?.trim() ||
                     pane.identityRef?.identity ||
-                    pane.identityRef?.harness ||
+                    (pane.identityRef?.harness ? targetLabel(pane.identityRef.harness) : "") ||
                     t("written.cli.kindTuiShort", "AI CLI")
                   : shortCwdLabel(pane.cwd || pane.worktreePath) || t("written.cli.kindShellShort", "终端"));
               const rawEngine =
                 pane.kind === "tui"
-                  ? sess?.meta?.targetId ||
-                    sess?.meta?.harnessId ||
+                  ? (sess?.status === "running"
+                      ? sess?.meta?.targetId || sess?.meta?.harnessId
+                      : undefined) ||
                     matched?.targetId ||
                     matched?.harnessId ||
                     pane.identityRef?.harness
@@ -1366,9 +1391,11 @@ export function SessionListPane({
           .join(" · ");
       } else {
         summary = [
-          t("written.sidebar.cliSummaryStandby", "{total} 个窗格 · 未启动", {
-            total: rt.paneCount,
-          }),
+          rt.paneCount === 1
+            ? t("written.sidebar.cliSummaryStandbyOne", "1 个窗格 · 未启动")
+            : t("written.sidebar.cliSummaryStandby", "{total} 个窗格 · 未启动", {
+                total: rt.paneCount,
+              }),
           cwdShort,
         ]
           .filter(Boolean)
@@ -1457,6 +1484,7 @@ export function SessionListPane({
               subListAriaLabel: t("written.sidebar.cliPanesListAria", "{name} 窗格列表", {
                 name: title,
               }),
+              defaultActiveSubId: cliGroup.activePaneId || orderedPanes[0]?.id,
             }
           : {}),
         dataCliId: cliGroup.id,
@@ -1481,6 +1509,7 @@ export function SessionListPane({
     activeGroupsBySecretary,
     hasQuery,
     query,
+    locale,
     onSelectGroup,
     onSelectGroupMember,
     onSelectSecretary,
@@ -1890,18 +1919,24 @@ export function SessionListPane({
         : handleToggleGroupRow
       : undefined;
     const panelId = hasSubItems ? `${wsPanelIdPrefix}-row-${entry.key}` : undefined;
+    const isSelectedRow = selectedId === entry.selectionId;
+    const activeSubId =
+      entry.kind === "cli" && isSelectedRow && entry.collapseRowId
+        ? activeCliPanesByGroup?.[entry.collapseRowId] || entry.defaultActiveSubId
+        : undefined;
     return (
       <SessionRow
         key={entry.key}
         entry={entry}
         identities={identities}
-        selected={selectedId === entry.selectionId}
+        selected={isSelectedRow}
         busy={busyKeys.has(entry.key)}
         unread={entry.kind !== "group" && Boolean(unreadKeys?.has(entry.key))}
         menuOpen={menuState?.key === entry.key}
         showKindGlyph={showKindGlyph}
         nested={nested}
         expanded={expanded}
+        activeSubId={activeSubId}
         panelId={panelId}
         onToggleExpand={onToggleExpand}
         nowMs={nowMs}

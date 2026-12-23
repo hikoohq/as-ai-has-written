@@ -275,7 +275,9 @@ const secretaryTools = {
   send_attachment: mcpTool(z.strictObject({
     path: z.string().min(1).max(4096), kind: z.enum(CHANNEL_ATTACHMENT_KINDS).optional(),
     filename: z.string().max(1024).optional(), caption: z.string().max(16_000).optional(),
-  }), 'Send a local image, audio recording or file from an approved workspace to the user in Hikoo and linked private channels. Use the absolute file path.'),
+  }), 'Send a local image, audio recording or file from an approved workspace to the user in Hikoo and linked private channels. ' +
+    'Use an absolute path. Save screenshots and temporary files you plan to send in your own workspace/ or a project workspace you manage or co-manage. ' +
+    'Keep outbound files out of /tmp and $TMPDIR.'),
   read_memory: mcpTool(noArgs, 'Read this secretary’s personal long-term memory.', { readOnlyHint: true }),
   read_previous_context: mcpTool(z.strictObject({
     recordId: nonEmptyStringSchema.optional(), limit: z.number().int().min(1).max(100).default(20),

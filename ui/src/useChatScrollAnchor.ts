@@ -205,7 +205,7 @@ function collectAnchorNodes(
   const explicit = container.querySelectorAll<HTMLElement>("[data-msg-id], [data-scroll-anchor]");
   if (explicit.length > 0) {
     const list: Array<{ id: string; el: HTMLElement }> = [];
-    for (const el of Array.from(explicit)) {
+    for (const el of explicit) {
       if (el.closest("[inert]")) continue;
       const id = el.dataset.msgId || el.dataset.scrollAnchor;
       if (id) list.push({ id, el });
@@ -291,18 +291,18 @@ function hasBlockingOverlay(
 ): boolean {
   if (modalScope === "dialog") {
     const ownDialog = scrollEl?.closest<HTMLElement>("[aria-modal='true']") ?? null;
-    for (const modal of Array.from(document.querySelectorAll("[aria-modal='true']"))) {
+    for (const modal of document.querySelectorAll("[aria-modal='true']")) {
       if (modal !== ownDialog && isElementVisible(modal)) return true;
     }
-    for (const pop of Array.from(document.querySelectorAll(".paper-popover, [role='menu'], [role='listbox']"))) {
+    for (const pop of document.querySelectorAll(".paper-popover, [role='menu'], [role='listbox']")) {
       if (isElementVisible(pop)) return true;
     }
     return false;
   }
 
-  for (const el of Array.from(document.querySelectorAll(
+  for (const el of document.querySelectorAll(
     "[aria-modal='true'], .written-floating-panel, .paper-popover, [role='menu'], [role='listbox']",
-  ))) {
+  )) {
     if (isElementVisible(el)) return true;
   }
   return false;
@@ -490,7 +490,7 @@ export function useChatScrollAnchor({
         pin();
       });
       ro.observe(el);
-      for (const child of Array.from(el.children)) ro.observe(child);
+      for (const child of el.children) ro.observe(child);
     }
     const timer = window.setTimeout(() => {
       cancelBottomSettle();
@@ -675,7 +675,7 @@ export function useChatScrollAnchor({
       }
     });
     const syncChildren = () => {
-      for (const child of Array.from(el.children)) {
+      for (const child of el.children) {
         if (!observed.has(child)) {
           observed.add(child);
           ro.observe(child);

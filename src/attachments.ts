@@ -306,7 +306,6 @@ type OutboundScope = AttachmentScope & {
   cwd?: string;
   projects: readonly string[];
   excludedProjects?: readonly string[];
-  tempDirs?: readonly string[];
 };
 type OutboundOptions = { kind?: ChannelAttachmentKind; filename?: string };
 const unsafePath = /[\p{Cc}\u2028\u2029]/u;
@@ -362,13 +361,6 @@ export async function validateOutboundLocalFile(scope: OutboundScope, input: str
   if (cwd && !(publicTmp && isPathWithin(cwd, publicTmp) && isPathWithin(publicTmp, path))) allowed.push(cwd);
   for (const dir of defaultRoots) {
     if (await realpath(dir).catch(() => undefined) === dir) allowed.push(dir);
-  }
-  for (const dir of scope.tempDirs ?? []) {
-    const candidate = resolve(dir);
-    const entry = await lstat(candidate).catch(() => undefined);
-    if (!entry?.isDirectory()) continue;
-    const actual = await realpath(candidate).catch(() => undefined);
-    if (actual && publicTmp && !isPathWithin(actual, publicTmp)) allowed.push(actual);
   }
   if (!allowed.some(dir => dir && isPathWithin(dir, path))) throw forbiddenPath();
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);

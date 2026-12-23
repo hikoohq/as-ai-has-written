@@ -26,6 +26,7 @@ import {
   applyCliPaneLaunchResult,
   buildCliPaneIdentityRef,
   createCliGroupOperationCoordinator,
+  isCliTerminalMissingError,
   launchCliPaneSession,
   makeCliId,
   matchSessionForPane,
@@ -329,6 +330,7 @@ export function ChatWorkbenchPage({
 
   const openWorkspace = useCallback(
     (workspaceId: string) => {
+      setGroupMemberFocusRequest(null);
       if (selectedIdRef.current === workspaceId) {
         setMobileView("detail");
         onSelectId(workspaceId, { openDetail: true });
@@ -344,6 +346,7 @@ export function ChatWorkbenchPage({
 
   const openWorkspaceWithReveal = useCallback(
     (workspaceId: string) => {
+      setGroupMemberFocusRequest(null);
       if (selectedIdRef.current === workspaceId) {
         setLocalRevealSeq((n) => n + 1);
         setMobileView("detail");
@@ -361,6 +364,7 @@ export function ChatWorkbenchPage({
 
   const openSecretary = useCallback(
     (secId: string) => {
+      setGroupMemberFocusRequest(null);
       const nextId = secretarySelection(secId);
       if (selectedIdRef.current === nextId) {
         setMobileView("detail");
@@ -377,6 +381,7 @@ export function ChatWorkbenchPage({
 
   const openSecretaryWithReveal = useCallback(
     (secId: string) => {
+      setGroupMemberFocusRequest(null);
       const nextId = secretarySelection(secId);
       if (selectedIdRef.current === nextId) {
         setLocalRevealSeq((n) => n + 1);
@@ -395,6 +400,7 @@ export function ChatWorkbenchPage({
 
   const openRelay = useCallback(
     (workspaceId: string, threadId: string) => {
+      setGroupMemberFocusRequest(null);
       const nextId = relaySelection(workspaceId, threadId);
       if (selectedIdRef.current === nextId) {
         setMobileView("detail");
@@ -411,6 +417,7 @@ export function ChatWorkbenchPage({
 
   const openRelayWithReveal = useCallback(
     (workspaceId: string, threadId: string) => {
+      setGroupMemberFocusRequest(null);
       const nextId = relaySelection(workspaceId, threadId);
       if (selectedIdRef.current === nextId) {
         setLocalRevealSeq((n) => n + 1);
@@ -487,6 +494,7 @@ export function ChatWorkbenchPage({
 
   const openCliGroup = useCallback(
     (groupId: string) => {
+      setGroupMemberFocusRequest(null);
       const nextId = cliGroupSelection(groupId);
       if (selectedIdRef.current === nextId) {
         setMobileView("detail");
@@ -503,6 +511,7 @@ export function ChatWorkbenchPage({
 
   const openCliGroupWithReveal = useCallback(
     (groupId: string) => {
+      setGroupMemberFocusRequest(null);
       const nextId = cliGroupSelection(groupId);
       if (selectedIdRef.current === nextId) {
         setLocalRevealSeq((n) => n + 1);
@@ -526,6 +535,7 @@ export function ChatWorkbenchPage({
   const cliCoordinatorRef = useRef(createCliGroupOperationCoordinator());
   const [cliFocusRequest, setCliFocusRequest] = useState<{ groupId: string; paneId: string; seq: number } | null>(null);
   const cliFocusSeqRef = useRef(0);
+  const [activeCliPanesByGroup, setActiveCliPanesByGroup] = useState<Readonly<Record<string, string>>>({});
   const [groupMemberFocusRequest, setGroupMemberFocusRequest] = useState<{
     workspaceId: string;
     memberId: string;
@@ -533,10 +543,20 @@ export function ChatWorkbenchPage({
   } | null>(null);
   const groupMemberFocusSeqRef = useRef(0);
 
+  const handleActiveCliPaneChange = useCallback((groupId: string, paneId: string) => {
+    setActiveCliPanesByGroup((prev) => (prev[groupId] === paneId ? prev : { ...prev, [groupId]: paneId }));
+  }, []);
+
+  const consumeGroupMemberFocus = useCallback((seq: number) => {
+    setGroupMemberFocusRequest((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
   const openCliPane = useCallback(
     (groupId: string, paneId: string) => {
+      setGroupMemberFocusRequest(null);
       const nextId = cliGroupSelection(groupId);
       const apply = () => {
+        setActiveCliPanesByGroup((prev) => (prev[groupId] === paneId ? prev : { ...prev, [groupId]: paneId }));
         setCliFocusRequest({ groupId, paneId, seq: ++cliFocusSeqRef.current });
         setMobileView("detail");
         onSelectId(nextId, { openDetail: true });
@@ -569,13 +589,6 @@ export function ChatWorkbenchPage({
     },
     [guardWorkbenchAction, onSelectId],
   );
-
-  const isTerminalMissingError = useCallback((err: unknown): boolean => {
-    if (!err || typeof err !== "object") return false;
-    const rec = err as { code?: unknown; details?: { code?: unknown }; message?: unknown };
-    if (rec.code === "NOT_FOUND" || rec.details?.code === "TERMINAL_NOT_FOUND") return true;
-    return typeof rec.message === "string" && /not found/i.test(rec.message);
-  }, []);
 
   const handleSaveCliGroup = useCallback(
     async (next: CliGroup, options?: CliGroupSaveOptions): Promise<CliGroup | null> => {
@@ -712,7 +725,7 @@ export function ChatWorkbenchPage({
           await bridge.invoke("terminal.kill", { terminalId: session.terminalId });
           onCliSessionKilled?.(session.terminalId);
         } catch (err) {
-          if (isTerminalMissingError(err)) {
+          if (isCliTerminalMissingError(err)) {
             onCliSessionKilled?.(session.terminalId);
             continue;
           }
@@ -746,7 +759,6 @@ export function ChatWorkbenchPage({
     bridge,
     deleteCliTarget,
     deletingCliGroup,
-    isTerminalMissingError,
     onCliGroupsReplace,
     onCliSessionKilled,
     onSelectId,
@@ -1369,6 +1381,7 @@ export function ChatWorkbenchPage({
             idleAlerts={catalog.idleAlerts ?? []}
             listPrefs={catalog.listPrefs}
             selectedId={selectedId}
+            activeCliPanesByGroup={activeCliPanesByGroup}
             search={search}
             visible={visible}
             listVisible={listVisible}
@@ -1417,6 +1430,7 @@ export function ChatWorkbenchPage({
               focusPaneRequest={
                 cliFocusRequest?.groupId === selectedCliGroup.id ? cliFocusRequest : null
               }
+              onActivePaneChange={handleActiveCliPaneChange}
               onBack={mobileBack}
               onMutateGroup={handleMutateCliGroup}
               onRenameGroup={requestCliGroupRename}
@@ -1502,6 +1516,7 @@ export function ChatWorkbenchPage({
                   ? groupMemberFocusRequest
                   : null
               }
+              onConsumeFocusMemberRequest={consumeGroupMemberFocus}
               sectionEpoch={sectionEpoch}
               visible={visible}
               fileDirtyGuardRef={activeFileGuardRef}

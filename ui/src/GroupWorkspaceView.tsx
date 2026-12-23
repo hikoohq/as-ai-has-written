@@ -135,6 +135,7 @@ export interface GroupWorkspaceViewProps {
   seatResumeRequest?: SeatResumeRequest | null;
   onSeatResumeHandled?: (seq: number) => void;
   focusMemberRequest?: { workspaceId: string; memberId: string; seq: number } | null;
+  onConsumeFocusMemberRequest?: (seq: number) => void;
   sectionEpoch: number;
   visible?: boolean;
   fileDirtyGuardRef?: MutableRefObject<WorkbenchFileDirtyGuard | null>;
@@ -169,6 +170,7 @@ export function GroupWorkspaceView({
   seatResumeRequest,
   onSeatResumeHandled,
   focusMemberRequest,
+  onConsumeFocusMemberRequest,
   sectionEpoch,
   visible = true,
   fileDirtyGuardRef,
@@ -1709,6 +1711,7 @@ export function GroupWorkspaceView({
                 statusesLoaded={data.statusesLoaded}
                 memberAvatars={memberAvatars}
                 focusMemberRequest={focusMemberRequest}
+                onConsumeFocusMemberRequest={onConsumeFocusMemberRequest}
                 onStartMember={async (id) => { await data.startMember(id); }}
                 onStopMember={stopMember}
                 onRefreshQuota={data.refreshQuota}

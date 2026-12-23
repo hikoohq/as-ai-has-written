@@ -19,7 +19,7 @@ import { PrivateCommands } from './private-commands.js';
 import { MAX_STEPS, readProgress, writeProgressPatch } from './progress.js';
 import { GatewayQuota, quotaBucketLabel } from './quota.js';
 import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_SCHEDULE_RULE, pair, SECRETARY_DISPATCH_ONLY_RULE,
-  SECRETARY_TOOL_DISCOVERY_RULE, type Message } from './rules.js';
+  SECRETARY_OUTBOUND_FILES_RULE, SECRETARY_TOOL_DISCOVERY_RULE, type Message } from './rules.js';
 import { SecretaryFallback } from './secretary-fallback.js';
 import { SecretarySlot } from './secretary-session.js';
 import { readSecretaryIdentity, secretaryDisplayName, secretaryIdentityFingerprint, SecretaryItemStore, SecretaryStore,
@@ -1789,7 +1789,8 @@ test('secretary Markdown is persisted and Soul changes invalidate the live sessi
   const configure = (settings: Document) => f.secretary('profile', 'configure', settings);
   const { session } = await f.start('profile'), record = session.recordId!;
   const prompt = () => (f.called('sessions.open').at(-1)?.extra as Document).systemPrompt;
-  const rules = [SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE, INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_SCHEDULE_RULE].join('\n\n');
+  const rules = [SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE, INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_SCHEDULE_RULE,
+    SECRETARY_OUTBOUND_FILES_RULE].join('\n\n');
   assert.equal(prompt(), 'Standard prompt\n\n# 秘书人格（SOUL.md）\n\nSoul\n\n# 个人长期记忆（MEMORY.md）\n\nMemory\n\n' +
     rules);
   assert.deepEqual(await f.tool(record, 'update_memory', { content: 'Next', mode: 'append' }), { saved: true, length: 12 });

@@ -1,4 +1,9 @@
-import { RUNTIME_SORT_RANK, type GroupVisualState } from "./group-runtime-status.js";
+import {
+  readPersistedIdSet,
+  RUNTIME_SORT_RANK,
+  writePersistedIdSet,
+  type GroupVisualState,
+} from "./group-runtime-status.js";
 import { t } from "./i18n.js";
 
 export const RELAY_WORKSPACE_COLLAPSED_KEY = "written.relay-ws-collapsed";
@@ -53,14 +58,6 @@ export interface RelayRowSummaryInput {
 
 type StorageReader = Pick<Storage, "getItem">;
 type StorageWriter = Pick<Storage, "setItem" | "removeItem">;
-
-function defaultStorage(): Storage | null {
-  try {
-    return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
-  } catch {
-    return null;
-  }
-}
 
 export function compareSidebarEntries(
   a: Pick<RelayWorkspaceEntryLike, "state" | "sortTs" | "title"> & { selectionId?: string },
@@ -202,51 +199,16 @@ export function describeCollapsedWorkspaceStatus(
  * Defaults to an empty set (all workspaces expanded) when absent, corrupt, or inaccessible.
  */
 export function readCollapsedRelayWorkspaces(
-  storage: StorageReader | null = defaultStorage(),
+  storage?: StorageReader | null,
 ): Set<string> {
-  if (!storage) return new Set();
-  try {
-    const raw = storage.getItem(RELAY_WORKSPACE_COLLAPSED_KEY);
-    if (!raw) return new Set();
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set();
-    const ids = new Set<string>();
-    for (const item of parsed) {
-      if (typeof item !== "string") continue;
-      const trimmed = item.trim();
-      if (!trimmed) continue;
-      ids.add(trimmed);
-      if (ids.size >= RELAY_WORKSPACE_COLLAPSED_MAX) break;
-    }
-    return ids;
-  } catch {
-    return new Set();
-  }
+  return readPersistedIdSet(RELAY_WORKSPACE_COLLAPSED_KEY, RELAY_WORKSPACE_COLLAPSED_MAX, storage);
 }
 
 export function writeCollapsedRelayWorkspaces(
   collapsedIds: ReadonlySet<string>,
-  storage: StorageWriter | null = defaultStorage(),
+  storage?: StorageWriter | null,
 ): void {
-  if (!storage) return;
-  try {
-    const normalized: string[] = [];
-    const seen = new Set<string>();
-    for (const id of collapsedIds) {
-      const trimmed = id.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      normalized.push(trimmed);
-      if (normalized.length >= RELAY_WORKSPACE_COLLAPSED_MAX) break;
-    }
-    if (normalized.length === 0) {
-      storage.removeItem(RELAY_WORKSPACE_COLLAPSED_KEY);
-      return;
-    }
-    storage.setItem(RELAY_WORKSPACE_COLLAPSED_KEY, JSON.stringify(normalized));
-  } catch {
-    // Ignore storage quota or security errors.
-  }
+  writePersistedIdSet(RELAY_WORKSPACE_COLLAPSED_KEY, collapsedIds, RELAY_WORKSPACE_COLLAPSED_MAX, storage);
 }
 
 /**

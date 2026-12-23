@@ -275,10 +275,11 @@ export function SecretaryView({
   const allMessageKeys = useMemo(() => chatMessages.map((m) => m.id), [chatMessages]);
   const messageKeys = useMemo(() => visibleChatMessages.map((m) => m.id), [visibleChatMessages]);
   const lastMsg = visibleChatMessages[visibleChatMessages.length - 1];
+  const [progressiveRenderedCount, setProgressiveRenderedCount] = useState(0);
   const livePartsSig = liveTurn
     ? `${liveTurn.messageId}:${liveTurn.status}:${liveTurn.parts.length}:${liveTurn.parts.reduce((sum, part) => sum + ("text" in part && typeof part.text === "string" ? part.text.length : 1), 0)}`
     : "";
-  const liveSignal = `${lastMsg?.id ?? ""}:${lastMsg?.text.length ?? 0}:${livePartsSig}:${Boolean(state?.session.busy) || sending}`;
+  const liveSignal = `${progressiveRenderedCount}:${lastMsg?.id ?? ""}:${lastMsg?.text.length ?? 0}:${livePartsSig}:${Boolean(state?.session.busy) || sending}`;
   const scrollSessionKey = `secretary:${secretaryId}`;
   const handleAtBottomChange = useCallback(
     (atBottom: boolean) => {
@@ -299,6 +300,11 @@ export function SecretaryView({
     modalScope: "background",
     onAtBottomChange: handleAtBottomChange,
   });
+  const handleBeforeProgressiveExpand = useCallback(() => {
+    if (!scrollAnchor.atBottomRef.current) {
+      scrollAnchor.beforePrepend();
+    }
+  }, [scrollAnchor]);
 
   useLayoutEffect(() => {
     if (!restoringAnchor && pendingScrollToBottomRef.current) {
@@ -2288,6 +2294,8 @@ export function SecretaryView({
                 inactiveGroupReasons={inactiveGroupReasons}
                 onRefreshOverview={() => void loadTaskOverview()}
                 onScroll={handleChatScroll}
+                onBeforeProgressiveExpand={handleBeforeProgressiveExpand}
+                onProgressiveRenderedCountChange={setProgressiveRenderedCount}
                 restoringAnchor={restoringAnchor}
                 showScrollButton={scrollAnchor.showButton || restoringAnchor}
                 unreadCount={scrollAnchor.unreadCount}

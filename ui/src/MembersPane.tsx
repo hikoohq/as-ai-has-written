@@ -50,6 +50,7 @@ export interface MembersPaneProps {
   statusesLoaded?: boolean;
   memberAvatars?: ReadonlyMap<string, string>;
   focusMemberRequest?: { workspaceId: string; memberId: string; seq: number } | null;
+  onConsumeFocusMemberRequest?: (seq: number) => void;
   onStartMember: (memberId: string) => Promise<void>;
   onStopMember: (memberId: string, opts?: { reason?: "clear_error" }) => Promise<void>;
   onRefreshQuota?: (memberId?: string) => Promise<void>;
@@ -317,6 +318,7 @@ export function MembersPane({
   statusesLoaded = true,
   memberAvatars,
   focusMemberRequest,
+  onConsumeFocusMemberRequest,
   onStartMember,
   onStopMember,
   onRefreshQuota,
@@ -360,6 +362,7 @@ export function MembersPane({
     if (focusMemberRequest.seq <= lastFocusSeqRef.current) return;
     lastFocusSeqRef.current = focusMemberRequest.seq;
     const target = group.members.find((m) => m.id === focusMemberRequest.memberId);
+    onConsumeFocusMemberRequest?.(focusMemberRequest.seq);
     if (!target) return;
     if (viewMode !== "list") setViewMode("list");
     if (target.disabled === true) setShowDisabled(true);
@@ -369,7 +372,7 @@ export function MembersPane({
       highlightTimerRef.current = null;
       setHighlightedMemberId((cur) => (cur === target.id ? null : cur));
     }, 2400);
-  }, [focusMemberRequest, workspaceId, group.members, viewMode]);
+  }, [focusMemberRequest, workspaceId, group.members, viewMode, onConsumeFocusMemberRequest]);
 
   useEffect(() => {
     if (!highlightedMemberId || viewMode !== "list") return;

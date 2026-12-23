@@ -30,8 +30,8 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
-  flex: 1 1 220px;
+  min-width: min(260px, 100%);
+  flex: 1 1 280px;
 }
 
 .clig-header-meta {
@@ -301,6 +301,7 @@
   border-radius: var(--sp-radius-m);
   background: var(--sp-surface);
   overflow: hidden;
+  container: clig-pane / inline-size;
   transition: border-color 130ms var(--sp-ease-out-fast), box-shadow 130ms var(--sp-ease-out-fast);
 }
 
@@ -442,7 +443,7 @@
 .clig-pane-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   flex: none;
 }
 
@@ -451,8 +452,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: 0;
   border-radius: var(--sp-radius-s);
@@ -460,6 +461,21 @@
   color: var(--sp-ink-2);
   cursor: pointer;
   transition: background-color 120ms var(--sp-ease-out-fast), color 120ms var(--sp-ease-out-fast);
+}
+
+@container clig-pane (max-width: 440px) {
+  .clig-pane-head {
+    flex-wrap: wrap;
+    gap: 4px 6px;
+  }
+
+  .clig-pane-head-left {
+    flex: 1 1 100%;
+  }
+
+  .clig-pane-actions {
+    margin-left: auto;
+  }
 }
 
 .clig-pane-icon-btn:hover:not(:disabled) {
@@ -686,7 +702,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 170px;
+  max-width: 220px;
   min-width: 0;
   padding: 1px 7px;
   border-radius: var(--sp-radius-pill);
@@ -697,7 +713,7 @@
   font-weight: 500;
   line-height: 1.45;
   cursor: pointer;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   transition:
     background-color 120ms var(--sp-ease-out-fast),
     border-color 120ms var(--sp-ease-out-fast),
@@ -793,6 +809,23 @@
 .clig-harness-pop-muted {
   font-size: var(--sp-text-data-tiny);
   color: var(--sp-ink-2);
+}
+
+.clig-harness-pop-drift-note {
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-gold);
+  font-weight: 500;
+}
+
+.clig-win-card[data-active="true"] {
+  border-color: var(--sp-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--sp-accent) 36%, transparent);
+}
+
+/* UX-1: Prevent background overlay scrollbars from bleeding above open modal dialogs. */
+body:has([aria-modal="true"]) > .sp-scrollbar:not(.is-dragging) {
+  opacity: 0 !important;
+  pointer-events: none !important;
 }
 
 .clig-harness-pop-error {
@@ -965,11 +998,7 @@
 
 @container sld-detail (max-width: 720px) {
   .clig-pane-harness-btn {
-    max-width: 120px;
-  }
-
-  .clig-pane-harness-tools {
-    display: none;
+    max-width: 190px;
   }
 }
 
@@ -1034,7 +1063,8 @@
   }
 
   .clig-pane-head-left {
-    flex: 1 1 140px;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
   }
 
   .clig-pane-actions {
@@ -1090,7 +1120,8 @@
   }
 
   .clig-pane-head-left {
-    flex: 1 1 140px;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
   }
 
   .clig-pane-actions {

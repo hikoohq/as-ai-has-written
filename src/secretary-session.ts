@@ -19,8 +19,8 @@ import { fallbackApprovalPending, fallbackSetupRequired, legacyBindingPermission
 import { isOnline, mergeSessionMetrics, stripSessionSpeed, type Members, type SessionSummary } from './members.js';
 import { bucketedTargetsFromAdapters, liveQuotaScope, quotaScopeForRoute, scopedExhausted } from './quota.js';
 import { chatBody, composePromptWithQuotes, type MessageQuote } from './quotes.js';
-import { INTERACTIVE_ASK_USER_RULE, memberDisplayName, NO_BLOCKING_SCHEDULE_RULE, SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE,
-  type GroupReplyVia, type Message } from './rules.js';
+import { INTERACTIVE_ASK_USER_RULE, memberDisplayName, NO_BLOCKING_SCHEDULE_RULE, SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_OUTBOUND_FILES_RULE,
+  SECRETARY_TOOL_DISCOVERY_RULE, type GroupReplyVia, type Message } from './rules.js';
 import { isSecretaryApprovalVisible } from './secretary-actions.js';
 import { managedGroupsSnapshot, recentHandoffChat, secretaryColdStartContext, secretaryHandoffPrompt } from './secretary-context.js';
 import { requireSecretaryPermission, resolveSecretaryPermissions } from './secretary-permissions.js';
@@ -445,7 +445,7 @@ export class SecretarySlot {
     const ownWorkspaceDir = join(this.item.dir, 'workspace');
     const [{ isChief }, { managedGroupIds, coManagedGroupIds }] = await Promise.all([
       this.registry.requireProfile(this.id), this.store.secretaryGroupBindings(this.id),
-      mkdir(join(ownWorkspaceDir, 'tmp'), { recursive: true, mode: 0o700 }),
+      mkdir(ownWorkspaceDir, { recursive: true, mode: 0o700 }),
       mkdir(join(this.item.dir, 'tmp'), { recursive: true, mode: 0o700 }),
     ]);
     return { scope: 'secretary', ownWorkspaceDir, isChief, managedWorkspaceIds: [...managedGroupIds, ...coManagedGroupIds],
@@ -614,7 +614,7 @@ export class SecretarySlot {
             systemPrompt: [identity.kind === 'identity' && identity.systemPrompt?.trim(), soul ? '# 秘书人格（SOUL.md）\n\n' + soul : '',
               memory ? '# 个人长期记忆（MEMORY.md）\n\n' + memory : '', continuity,
               dispatchOnly && SECRETARY_DISPATCH_ONLY_RULE, SECRETARY_TOOL_DISCOVERY_RULE, INTERACTIVE_ASK_USER_RULE,
-              NO_BLOCKING_SCHEDULE_RULE].filter(Boolean).join('\n\n'),
+              NO_BLOCKING_SCHEDULE_RULE, SECRETARY_OUTBOUND_FILES_RULE].filter(Boolean).join('\n\n'),
           };
           if (handoff?.previous && handoff.automaticBytes !== undefined &&
             !await this.rotationAllowed(await this.config(), epoch, handoff.previous, handoff.automaticBytes)) return;

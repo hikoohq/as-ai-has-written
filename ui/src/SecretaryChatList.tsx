@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   Button,
   MarkdownContent,
@@ -115,6 +115,10 @@ export interface SecretaryChatListProps {
   inactiveGroupReasons?: ReadonlyMap<string, import("./secretary-archived-filter.js").GroupInactiveReason>;
   onRefreshOverview: () => void;
   onScroll: () => void;
+  /** Called right before progressive rAF expansion commits so upper `useChatScrollAnchor` can preserve scroll offset. */
+  onBeforeProgressiveExpand?: () => void;
+  /** Reports rendered message count so upper `useChatScrollAnchor` pins bottom cleanly while hydrating. */
+  onProgressiveRenderedCountChange?: (count: number) => void;
   restoringAnchor?: boolean;
   showScrollButton?: boolean;
   unreadCount?: number;
@@ -839,6 +843,8 @@ export function SecretaryChatList({
   inactiveGroupReasons,
   onRefreshOverview,
   onScroll,
+  onBeforeProgressiveExpand,
+  onProgressiveRenderedCountChange,
   restoringAnchor = false,
   showScrollButton = false,
   unreadCount = 0,
@@ -893,28 +899,13 @@ export function SecretaryChatList({
     return needed;
   }, [orderedMessages, allMessages, messages, sessionKey, effectiveLiveTurn?.anchorSeq]);
 
-  const expandScrollSnapRef = useRef<{
-    scrollHeight: number;
-    scrollTop: number;
-    wasAtBottom: boolean;
-  } | null>(null);
-
   const progressive = useProgressiveChatWindow({
     sessionKey,
     totalCount: orderedMessages.length,
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Infinity,
     minRequiredCount,
-    onBeforeExpand: () => {
-      const el = scrollRef.current;
-      if (!el || el.clientHeight <= 0) return;
-      const dist = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
-      expandScrollSnapRef.current = {
-        scrollHeight: el.scrollHeight,
-        scrollTop: el.scrollTop,
-        wasAtBottom: dist <= 24,
-      };
-    },
+    onBeforeExpand: onBeforeProgressiveExpand,
   });
 
   const renderedMessages = useMemo(() => {
@@ -922,19 +913,9 @@ export function SecretaryChatList({
     return start === 0 ? orderedMessages : orderedMessages.slice(start);
   }, [orderedMessages, progressive.visibleCount]);
 
-  useLayoutEffect(() => {
-    const snap = expandScrollSnapRef.current;
-    if (!snap) return;
-    expandScrollSnapRef.current = null;
-    const el = scrollRef.current;
-    if (!el || el.clientHeight <= 0) return;
-    if (snap.wasAtBottom) {
-      el.scrollTop = el.scrollHeight;
-    } else {
-      const delta = el.scrollHeight - snap.scrollHeight;
-      if (delta > 0) el.scrollTop = snap.scrollTop + delta;
-    }
-  }, [renderedMessages.length, sessionKey, scrollRef]);
+  useEffect(() => {
+    onProgressiveRenderedCountChange?.(renderedMessages.length);
+  }, [renderedMessages.length, onProgressiveRenderedCountChange]);
 
   const renderItems = useMemo(() => groupChatItems(renderedMessages), [renderedMessages, locale]);
   const queuedPosByMsgId = useMemo(() => {

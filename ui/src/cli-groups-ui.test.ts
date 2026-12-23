@@ -21,9 +21,9 @@ import {
   didCliPaneRuntimeConfigChange,
   launchCliPaneSession,
   layoutContainsPane,
+  matchSessionForPane,
   reconcileCliPaneEdit,
   removePaneFromGroup,
-  resolveCliFocusTransition,
   resolveCliPaneHarnessSummary,
   resolveOnboardingCliLaunchRef,
   resolveTargetCliGroupForExternalLaunch,
@@ -591,7 +591,10 @@ describe("v0.1.6 CLI group Harness experience, running reconfig safety & Zoom fo
         committedRestartPane = pane;
         return pane;
       },
-      launchPane: async (pane) => { restartOrder.push(`launch:${pane.kind}:${pane.identityRef?.harness}`); },
+      launchPane: async (pane) => {
+        restartOrder.push(`launch:${pane.kind}:${pane.identityRef?.harness}`);
+        return true;
+      },
     });
     assert.equal(restartRes.committed, true);
     assert.equal(restartRes.runtimeChanged, true);
@@ -674,9 +677,12 @@ describe("v0.1.6 CLI group Harness experience, running reconfig safety & Zoom fo
       formatEngineLabel: (id) => (id === "codex-cli" ? "Codex" : id),
     });
     assert.equal(nativeSummary.engineLabel, "Codex");
-    assert.equal(nativeSummary.supplySummary, "本机原生");
+    assert.equal(nativeSummary.supplySummary, "本地默认");
     assert.deepEqual(nativeSummary.tools, []);
     assert.equal(nativeSummary.toolCount, 0);
+    assert.equal(nativeSummary.runtimeToolCount, null);
+    assert.equal(nativeSummary.configToolCount, 0);
+    assert.equal(nativeSummary.toolsDrifted, false);
     assert.equal(nativeSummary.effectiveCwd, "/repo/app");
     assert.equal(nativeSummary.needsIdentityDetails, false);
 
@@ -721,57 +727,163 @@ describe("v0.1.6 CLI group Harness experience, running reconfig safety & Zoom fo
     assert.equal(liveSummary.model, "claude-opus-4-6");
     assert.equal(liveSummary.supplySummary, "Anthropic Gateway · Primary");
     assert.equal(liveSummary.toolCount, 2);
+    assert.equal(liveSummary.runtimeToolCount, 2);
+    assert.equal(liveSummary.configToolCount, 2);
+    assert.equal(liveSummary.toolsDrifted, false);
     assert.equal(liveSummary.tools.length, 2);
     assert.equal(liveSummary.effectiveCwd, "/repo/app/.hikoo/wt/p-live");
     assert.equal(liveSummary.worktreeBranch, "feat/cli-ux");
   });
 
-  test("Counterexample 3 (Zoom occlusion): focusing pane 2 from sidebar while pane 1 is zoomed switches Zoom focus to pane 2 and ignores foreign groupId", () => {
-    const paneIds = new Set(["p1", "p2", "p3"]);
+  test("BULL-01/04/05 regressions: block in-flight launch reconfigure, isolate exited mismatch, and surface drifted tool snapshots", async () => {
+    // BULL-01: substantive reconfigure while launch is in-flight is rejected before kill/commit/launch; failed launch reports launched=false
+    const existingShell = makePane("p1", { kind: "shell", cwd: "/repo/app", workspaceIsolation: false });
+    const toTuiNext = reconcileCliPaneEdit(existingShell, {
+      id: "p1",
+      kind: "tui",
+      cwd: "/repo/app",
+      identityRef: { harness: "codex-cli" },
+      workspaceIsolation: true,
+    });
+    let sideEffects = 0;
+    await assert.rejects(
+      applyCliPaneConfigureEdit({
+        existing: existingShell,
+        isLaunching: true,
+        nextPane: toTuiNext,
+        launchNow: true,
+        killTerminal: async () => { sideEffects += 1; },
+        onSessionKilled: () => { sideEffects += 1; },
+        commitPane: async (pane) => { sideEffects += 1; return pane; },
+        launchPane: async () => { sideEffects += 1; return true; },
+      }),
+      /启动中/,
+    );
+    assert.equal(sideEffects, 0);
 
-    // Foreign groupId is ignored cleanly.
-    const ignored = resolveCliFocusTransition({
-      groupId: "g1",
-      paneIds,
-      currentActivePaneId: "p1",
-      currentZoomedPaneId: "p1",
-      request: { groupId: "g-other", paneId: "p2", seq: 1 },
-      lastSeq: 0,
+    const skippedLaunchRes = await applyCliPaneConfigureEdit({
+      existing: existingShell,
+      isLaunching: false,
+      nextPane: toTuiNext,
+      launchNow: true,
+      killTerminal: async () => {},
+      onSessionKilled: () => {},
+      commitPane: async (pane) => pane,
+      launchPane: async () => false,
     });
-    assert.equal(ignored.handled, false);
-    assert.equal(ignored.activePaneId, "p1");
-    assert.equal(ignored.zoomedPaneId, "p1");
+    assert.equal(skippedLaunchRes.committed, true);
+    assert.equal(skippedLaunchRes.launched, false);
 
-    // Matching groupId while p1 is zoomed: immediately moves BOTH activePaneId and zoomedPaneId to p2 (zero occlusion).
-    const switched = resolveCliFocusTransition({
-      groupId: "g1",
-      paneIds,
-      currentActivePaneId: "p1",
-      currentZoomedPaneId: "p1",
-      request: { groupId: "g1", paneId: "p2", seq: 2 },
-      lastSeq: 0,
+    // BULL-04: substantive edit on exited pane releases stale exited session & matchSessionForPane refuses mismatched exited session
+    const exitedClaudePane = makePane("p-exit", {
+      kind: "tui",
+      cwd: "/repo/dir-a",
+      identityRef: { harness: "claude-code" },
+      lastTerminalId: "term-exited-1",
     });
-    assert.deepEqual(switched, {
-      handled: true,
-      nextSeq: 2,
-      activePaneId: "p2",
-      zoomedPaneId: "p2",
+    const exitedClaudeSession = makeSession("term-exited-1", {
+      kind: "tui",
+      status: "exited",
+      cwd: "/repo/dir-a",
+      meta: {
+        cliGroupId: "g1",
+        cliPaneId: "p-exit",
+        targetId: "claude-code",
+        harnessId: "claude-code",
+        supplySummary: "Old Gateway",
+        toolCount: 3,
+      },
     });
+    const reconfiguredCodexPane = reconcileCliPaneEdit(exitedClaudePane, {
+      id: "p-exit",
+      kind: "tui",
+      cwd: "/repo/dir-b",
+      identityRef: { harness: "codex-cli" },
+      workspaceIsolation: false,
+    });
+    const killedIds: string[] = [];
+    const savedExitedEdit = await applyCliPaneConfigureEdit({
+      existing: exitedClaudePane,
+      liveSession: exitedClaudeSession,
+      nextPane: reconfiguredCodexPane,
+      launchNow: false,
+      killTerminal: async (tid) => { killedIds.push(tid); },
+      onSessionKilled: (tid) => { killedIds.push(`cb:${tid}`); },
+      commitPane: async (pane) => pane,
+      launchPane: async () => true,
+    });
+    assert.deepEqual(killedIds, ["term-exited-1", "cb:term-exited-1"]);
+    assert.equal(savedExitedEdit.pane?.lastTerminalId, undefined);
+    // Even if exitedClaudeSession remained in memory, matchSessionForPane must NOT bind it to the reconfigured pane!
+    assert.equal(matchSessionForPane("g1", savedExitedEdit.pane!, [exitedClaudeSession]), undefined);
+    const summaryAfterReconfig = resolveCliPaneHarnessSummary({
+      pane: savedExitedEdit.pane!,
+      session: matchSessionForPane("g1", savedExitedEdit.pane!, [exitedClaudeSession]),
+      identities: [
+        {
+          id: "harness:codex-cli",
+          ref: { harness: "codex-cli" },
+          name: "Codex",
+          default: true,
+          targetId: "codex-cli",
+          harnessId: "codex-cli",
+          resolvedTools: [],
+          issues: [],
+        },
+      ],
+      formatEngineLabel: (id) => (id === "codex-cli" ? "Codex" : id),
+    });
+    assert.equal(summaryAfterReconfig.engineLabel, "Codex");
+    assert.equal(summaryAfterReconfig.effectiveCwd, "/repo/dir-b");
+    assert.equal(summaryAfterReconfig.toolCount, 0);
 
-    // When not zoomed, zoomedPaneId stays undefined while focusing p3.
-    const unzoomed = resolveCliFocusTransition({
-      groupId: "g1",
-      paneIds,
-      currentActivePaneId: "p2",
-      currentZoomedPaneId: undefined,
-      request: { groupId: "g1", paneId: "p3", seq: 3 },
-      lastSeq: 2,
+    // Title-only edit on exited pane preserves lastTerminalId and keeps exited history intact.
+    const titleOnlyExited = reconcileCliPaneEdit(exitedClaudePane, {
+      id: "p-exit",
+      kind: "tui",
+      title: "Renamed Exited",
+      cwd: "/repo/dir-a",
+      identityRef: { harness: "claude-code" },
+      workspaceIsolation: false,
     });
-    assert.deepEqual(unzoomed, {
-      handled: true,
-      nextSeq: 3,
-      activePaneId: "p3",
-      zoomedPaneId: undefined,
+    const titleOnlyRes = await applyCliPaneConfigureEdit({
+      existing: exitedClaudePane,
+      liveSession: exitedClaudeSession,
+      nextPane: titleOnlyExited,
+      launchNow: false,
+      killTerminal: async () => { throw new Error("must not kill exited history on title-only edit"); },
+      onSessionKilled: () => { throw new Error("must not clear exited session on title-only edit"); },
+      commitPane: async (pane) => pane,
+      launchPane: async () => true,
     });
+    assert.equal(titleOnlyRes.pane?.lastTerminalId, "term-exited-1");
+
+    // BULL-05: running session snapshot toolCount=0 vs updated identity with 1 MCP -> flags drift cleanly!
+    const driftedSummary = resolveCliPaneHarnessSummary({
+      pane: makePane("p-drift", { kind: "tui", cwd: "/repo/app", identityRef: { identity: "coder-pro" } }),
+      session: makeSession("term-drift", {
+        kind: "tui",
+        status: "running",
+        meta: { workbench: true, targetId: "codex-cli", toolCount: 0 },
+      }),
+      identities: [
+        {
+          id: "identity:coder-pro",
+          ref: { identity: "coder-pro" },
+          name: "Coder Pro",
+          targetId: "codex-cli",
+          harnessId: "codex-cli",
+          resolvedTools: [
+            { kind: "mcp", id: "mcp-new", name: "New MCP", targetId: "mcp-new", digest: "d9", sources: ["direct"] },
+          ],
+          issues: [],
+        },
+      ],
+      formatEngineLabel: (id) => (id === "codex-cli" ? "Codex" : id),
+    });
+    assert.equal(driftedSummary.runtimeToolCount, 0);
+    assert.equal(driftedSummary.configToolCount, 1);
+    assert.equal(driftedSummary.toolCount, 0);
+    assert.equal(driftedSummary.toolsDrifted, true);
   });
 });

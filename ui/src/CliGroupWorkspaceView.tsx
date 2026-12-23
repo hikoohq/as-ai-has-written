@@ -48,6 +48,7 @@ import {
   clampCliSplitRatio,
   cycleLayoutPaneId,
   deriveCliPaneRuntime,
+  didCliPaneRuntimeConfigChange,
   isCliTerminalMissingError,
   launchCliPaneSession,
   layoutContainsPane,
@@ -57,7 +58,6 @@ import {
   presetPaneCount,
   reconcileCliPaneEdit,
   removePaneFromGroup,
-  resolveCliFocusTransition,
   resolveCliPaneHarnessSummary,
   shortCwdLabel,
   summarizeCliGroupRuntime,
@@ -160,7 +160,16 @@ function decodeIdentityOptionId(value: string): CoreIdentityRef | undefined {
   return undefined;
 }
 
-const isTerminalMissingError = isCliTerminalMissingError;
+/**
+ * UX-1: Immediately dismiss any background overlay scrollbar thumb when a modal opens so
+ * a recently scrolled sidebar scrollbar (z-index 2300) never bleeds across the dialog.
+ */
+function dismissStaleOverlayScrollbars(): void {
+  if (typeof document === "undefined") return;
+  for (const el of Array.from(document.querySelectorAll<HTMLElement>(".sp-scrollbar.is-visible"))) {
+    el.classList.remove("is-visible");
+  }
+}
 
 /* ---------- AI Pane Harness Quick-Look Badge & Popover --------------------- */
 
@@ -169,15 +178,18 @@ function CliPaneHarnessBadge({
   session,
   identities,
   toolsCatalog,
+  open,
+  onOpenChange,
 }: {
   pane: CliGroupPane;
   session?: TerminalSessionInfo;
   identities: readonly StandardIdentityItem[];
   toolsCatalog?: ToolCatalog;
+  open: boolean;
+  onOpenChange: (nextOpen: boolean) => void;
 }) {
   useUiLocale();
-  const [open, setOpen] = useState(false);
-  const close = useCallback(() => setOpen(false), []);
+  const close = useCallback(() => onOpenChange(false), [onOpenChange]);
   const { anchorRef, popoverRef } = useAnchoredPopover<HTMLButtonElement, HTMLDivElement>(open, close, {
     align: "start",
     offset: 6,
@@ -193,7 +205,7 @@ function CliPaneHarnessBadge({
         identities,
         toolsCatalog,
         formatEngineLabel: (id) => targetLabel(id),
-        nativeSupplyLabel: t("written.cli.supplyNative", "本机原生"),
+        nativeSupplyLabel: t("written.cli.supplyNative", "本地默认"),
         accountPoolSupplyLabel: t("written.cli.supplyAccountPool", "账号池"),
         fallbackEngineLabel: t("written.cli.kindTuiShort", "AI CLI"),
       }),
@@ -209,6 +221,12 @@ function CliPaneHarnessBadge({
   const detailLoading = Boolean(open && summary.needsIdentityDetails && identityDetailsLoading);
   const detailFailed = Boolean(open && summary.needsIdentityDetails && !detailLoading && identityDetailsError);
   const badgeToolCount = summary.toolCount !== null && summary.toolCount > 0 ? summary.toolCount : null;
+  const badgeToolText =
+    badgeToolCount === null
+      ? null
+      : badgeToolCount === 1
+        ? t("written.cli.harnessToolsCountOne", "工具 1")
+        : t("written.cli.harnessToolsCount", "工具 {count}", { count: badgeToolCount });
 
   return (
     <>
@@ -220,18 +238,16 @@ function CliPaneHarnessBadge({
         data-action="pane-harness-info"
         aria-expanded={open}
         aria-haspopup="dialog"
-        title={t("written.cli.harnessBadgeTip", "查看底层引擎、供应来源与已挂载工具")}
+        title={t("written.cli.harnessBadgeTip", "查看 AI 引擎、模型来源与已挂载工具")}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation();
-          setOpen((v) => !v);
+          onOpenChange(!open);
         }}
       >
         <span className="clig-pane-harness-name">{summary.engineLabel}</span>
-        {badgeToolCount !== null && (
-          <span className="clig-pane-harness-tools">
-            · {t("written.cli.harnessToolsCount", "工具 {count}", { count: badgeToolCount })}
-          </span>
+        {badgeToolText && (
+          <span className="clig-pane-harness-tools">· {badgeToolText}</span>
         )}
       </button>
 
@@ -246,7 +262,7 @@ function CliPaneHarnessBadge({
           >
             <div className="clig-harness-pop-row">
               <span className="clig-harness-pop-label">
-                {t("written.cli.harnessFieldEngine", "底层引擎")}
+                {t("written.cli.harnessFieldEngine", "AI 引擎")}
               </span>
               <span className="clig-harness-pop-value">
                 <strong>{summary.engineLabel}</strong>
@@ -256,7 +272,7 @@ function CliPaneHarnessBadge({
 
             <div className="clig-harness-pop-row">
               <span className="clig-harness-pop-label">
-                {t("written.cli.harnessFieldSupply", "供应来源")}
+                {t("written.cli.harnessFieldSupply", "模型来源")}
               </span>
               <span className="clig-harness-pop-value">{summary.supplySummary}</span>
             </div>
@@ -264,7 +280,9 @@ function CliPaneHarnessBadge({
             <div className="clig-harness-pop-row clig-harness-pop-row--stack">
               <div className="clig-harness-pop-head">
                 <span className="clig-harness-pop-label">
-                  {t("written.cli.harnessFieldTools", "已挂载工具")}
+                  {summary.toolsDrifted
+                    ? t("written.cli.harnessFieldRuntimeTools", "当前会话快照")
+                    : t("written.cli.harnessFieldTools", "已挂载工具")}
                 </span>
                 {summary.toolCount !== null && (
                   <span className="clig-harness-pop-count">
@@ -272,6 +290,14 @@ function CliPaneHarnessBadge({
                   </span>
                 )}
               </div>
+              {summary.toolsDrifted && (
+                <div className="clig-harness-pop-drift-note" data-tools-drifted="true">
+                  {t("written.cli.harnessFieldConfigToolsAfterRestart", "当前身份配置（重启此格后生效）")}
+                  {summary.configToolCount !== null
+                    ? ` · ${t("written.cli.harnessToolsCountShort", "{count} 项", { count: summary.configToolCount })}`
+                    : ""}
+                </div>
+              )}
               {detailLoading ? (
                 <div className="clig-harness-pop-muted" role="status">
                   {t("written.cli.harnessToolsLoading", "正在加载已挂载工具…")}
@@ -289,7 +315,7 @@ function CliPaneHarnessBadge({
                     </button>
                   )}
                 </div>
-              ) : summary.tools.length > 0 ? (
+              ) : summary.tools.length > 0 && (!summary.toolsDrifted || summary.configToolCount !== 0) ? (
                 <ul className="clig-harness-tool-list">
                   {summary.tools.map((tool) => (
                     <li key={`${tool.kind}:${tool.id}`} className="clig-harness-tool-item">
@@ -300,9 +326,15 @@ function CliPaneHarnessBadge({
                     </li>
                   ))}
                 </ul>
+              ) : summary.runtimeToolCount === 0 ? (
+                <div className="clig-harness-pop-muted">
+                  {t("written.cli.harnessToolsSessionNone", "当前会话启动时未挂载额外工具")}
+                </div>
               ) : summary.toolCount && summary.toolCount > 0 ? (
                 <div className="clig-harness-pop-muted">
-                  {t("written.cli.harnessToolsCount", "工具 {count}", { count: summary.toolCount })}
+                  {summary.toolCount === 1
+                    ? t("written.cli.harnessToolsCountOne", "工具 1")
+                    : t("written.cli.harnessToolsCount", "工具 {count}", { count: summary.toolCount })}
                 </div>
               ) : (
                 <div className="clig-harness-pop-muted">
@@ -478,11 +510,19 @@ export function CliGroupCreateDialog({
     );
   };
 
+  useEffect(() => {
+    if (open) dismissStaleOverlayScrollbars();
+  }, [open]);
+
   const handleSubmit = async (autoLaunch: boolean) => {
     if (saving) return;
     const trimmedCwd = cwd.trim();
     if (!trimmedCwd) {
       toast.push({ tone: "warn", text: t("written.cli.cwdPh", "输入或选择本地目录路径") });
+      return;
+    }
+    if (!isAbsolutePathLike(trimmedCwd)) {
+      toast.push({ tone: "warn", text: t("written.cli.invalidAbsoluteCwd", "请输入有效的绝对目录路径。") });
       return;
     }
     const count = presetPaneCount(preset);
@@ -712,7 +752,7 @@ export function CliGroupCreateDialog({
             onChange={(e) => setWorkspaceIsolation(e.target.checked)}
             disabled={saving}
           />
-          <span>{t("written.cli.sandboxToggle", "启用工作区写边界沙箱（默认关闭，与多身份权限一致）")}</span>
+          <span>{t("written.cli.sandboxToggle", "限制仅可写入当前目录（默认关闭）")}</span>
         </label>
 
         <div className="clig-dialog-actions">
@@ -836,13 +876,19 @@ function CliPaneConfigDialog({
     setCreateWorktree(Boolean(basePane?.worktreePath));
     setWorktreeBranch(basePane?.worktreeBranch ?? "");
     setGitInfo(null);
+    gitInfoCwdKeyRef.current = "";
     setSaving(false);
+    dismissStaleOverlayScrollbars();
   }, [request, group.defaultCwd, baseTuiOptions]);
+
+  const gitInfoCwdKeyRef = useRef("");
 
   useEffect(() => {
     if (!request || !bridge) return;
     const trimmed = cwd.trim();
+    const cwdKey = normalizeCwdKey(trimmed);
     if (!isAbsolutePathLike(trimmed)) {
+      gitInfoCwdKeyRef.current = "";
       setGitInfo(null);
       return;
     }
@@ -851,10 +897,16 @@ function CliPaneConfigDialog({
       void bridge
         .invoke<CliGroupGitInspectResult>("cliGroups.inspectGitCwd", { cwd: trimmed })
         .then((res) => {
-          if (!cancelled) setGitInfo(res ?? null);
+          if (!cancelled) {
+            gitInfoCwdKeyRef.current = cwdKey;
+            setGitInfo(res ?? null);
+          }
         })
         .catch(() => {
-          if (!cancelled) setGitInfo(null);
+          if (!cancelled) {
+            gitInfoCwdKeyRef.current = "";
+            setGitInfo(null);
+          }
         });
     }, 180);
     return () => {
@@ -886,6 +938,10 @@ function CliPaneConfigDialog({
       toast.push({ tone: "warn", text: t("written.cli.cwdPh", "输入或选择本地目录路径") });
       return;
     }
+    if (!isAbsolutePathLike(trimmedCwd)) {
+      toast.push({ tone: "warn", text: t("written.cli.invalidAbsoluteCwd", "请输入有效的绝对目录路径。") });
+      return;
+    }
     const ref = kind === "tui" ? decodeIdentityOptionId(identityId) : undefined;
     if (kind === "tui" && !ref) {
       toast.push({ tone: "warn", text: t("written.cli.identityLabel", "选择 AI 身份") });
@@ -893,7 +949,33 @@ function CliPaneConfigDialog({
     }
     setSaving(true);
     try {
-      const shouldCreateWorktree = Boolean(gitInfo?.isGitRepo && createWorktree && !keepingExistingWorktree);
+      let shouldCreateWorktree = false;
+      if (createWorktree && !keepingExistingWorktree) {
+        const cwdKey = normalizeCwdKey(trimmedCwd);
+        let inspected = gitInfoCwdKeyRef.current === cwdKey ? gitInfo : null;
+        if (!inspected && bridge) {
+          try {
+            inspected = (await bridge.invoke<CliGroupGitInspectResult>("cliGroups.inspectGitCwd", {
+              cwd: trimmedCwd,
+            })) ?? null;
+            gitInfoCwdKeyRef.current = cwdKey;
+            setGitInfo(inspected);
+          } catch {
+            inspected = null;
+          }
+        }
+        if (!inspected?.isGitRepo) {
+          toast.push({
+            tone: "error",
+            text: t(
+              "written.cli.worktreeNotGitRepoErr",
+              "所选目录不是 Git 仓库或检测失败，无法创建独立 Worktree；请取消勾选或改选 Git 仓库目录。",
+            ),
+          });
+          return;
+        }
+        shouldCreateWorktree = true;
+      }
       const shouldClearWorktree = Boolean(existingWorktreePath && !createWorktree);
       await onConfirm({
         kind,
@@ -915,7 +997,7 @@ function CliPaneConfigDialog({
   };
 
   const isLiveRunning = Boolean(request?.mode === "configure" && liveSession?.status === "running");
-  const willCreateNewWorktree = Boolean(gitInfo?.isGitRepo && createWorktree && !keepingExistingWorktree);
+  const willCreateNewWorktree = Boolean(createWorktree && !keepingExistingWorktree);
   const willClearWorktree = Boolean(existingWorktreePath && !createWorktree);
   const runningRuntimeChanged = Boolean(
     isLiveRunning &&
@@ -1086,7 +1168,7 @@ function CliPaneConfigDialog({
             onChange={(e) => setWorkspaceIsolation(e.target.checked)}
             disabled={saving}
           />
-          <span>{t("written.cli.sandboxToggle", "启用工作区写边界沙箱（默认关闭，与多身份权限一致）")}</span>
+          <span>{t("written.cli.sandboxToggle", "限制仅可写入当前目录（默认关闭）")}</span>
         </label>
 
         <div className="clig-dialog-actions">
@@ -1122,6 +1204,7 @@ export interface CliGroupWorkspaceViewProps {
   visible: boolean;
   coordinator: CliGroupOperationCoordinator;
   focusPaneRequest?: { groupId: string; paneId: string; seq: number } | null;
+  onActivePaneChange?: (groupId: string, paneId: string) => void;
   onBack?: () => void;
   onMutateGroup: (groupId: string, mutator: (latest: CliGroup) => CliGroup | null) => Promise<CliGroup | null>;
   onDeleteGroup: (group: CliGroup) => void;
@@ -1140,6 +1223,7 @@ export function CliGroupWorkspaceView({
   visible,
   coordinator,
   focusPaneRequest,
+  onActivePaneChange,
   onBack,
   onMutateGroup,
   onDeleteGroup,
@@ -1167,6 +1251,7 @@ export function CliGroupWorkspaceView({
   const [draftLayout, setDraftLayout] = useState<CliGroupLayoutNode>(group.layout);
   const [draggingSplitId, setDraggingSplitId] = useState<string | null>(null);
   const [paneModal, setPaneModal] = useState<PaneModalRequest | null>(null);
+  const [openHarnessPaneId, setOpenHarnessPaneId] = useState<string | null>(null);
   const [launchingPaneIds, setLaunchingPaneIds] = useState<ReadonlySet<string>>(() => new Set());
   const [launchingAll, setLaunchingAll] = useState(false);
   const [closePaneConfirm, setClosePaneConfirm] = useState<{ pane: CliGroupPane; session: TerminalSessionInfo } | null>(null);
@@ -1212,20 +1297,21 @@ export function CliGroupWorkspaceView({
   zoomedPaneIdRef.current = zoomedPaneId;
   const canAddPane = group.panes.length < MAX_CLI_GROUP_PANES;
 
+  useEffect(() => {
+    setOpenHarnessPaneId(null);
+  }, [group.id, paneModal]);
+
+  useEffect(() => {
+    if (activePaneId) onActivePaneChange?.(group.id, activePaneId);
+  }, [group.id, activePaneId, onActivePaneChange]);
+
   const lastFocusSeqRef = useRef(0);
   useEffect(() => {
-    const transition = resolveCliFocusTransition({
-      groupId: group.id,
-      paneIds: new Set(paneById.keys()),
-      currentActivePaneId: activePaneIdRef.current,
-      currentZoomedPaneId: zoomedPaneIdRef.current,
-      request: focusPaneRequest,
-      lastSeq: lastFocusSeqRef.current,
-    });
-    if (!transition.handled) return;
-    lastFocusSeqRef.current = transition.nextSeq;
-    setActivePaneIdState(transition.activePaneId);
-    setZoomedPaneIdState(transition.zoomedPaneId);
+    if (!focusPaneRequest || focusPaneRequest.seq <= lastFocusSeqRef.current) return;
+    if (focusPaneRequest.groupId !== group.id || !paneById.has(focusPaneRequest.paneId)) return;
+    lastFocusSeqRef.current = focusPaneRequest.seq;
+    setActivePaneIdState(focusPaneRequest.paneId);
+    setZoomedPaneIdState((prev) => (prev ? focusPaneRequest.paneId : undefined));
     setFocusNonce((n) => n + 1);
   }, [focusPaneRequest, group.id, paneById]);
 
@@ -1237,16 +1323,17 @@ export function CliGroupWorkspaceView({
     setFocusNonce((n) => n + 1);
   }, []);
 
-  // B06: Synchronously focus the active pane's xterm textarea on pane switch/zoom/focusNonce (zero rAF lag).
+  // B06: Synchronously focus the active pane's xterm textarea (or scroll external card into view).
   useEffect(() => {
     if (!visible || !activePaneId) return;
     const root = workspaceRef.current;
     if (!root) return;
     const panes = root.querySelectorAll<HTMLElement>("[data-pane-id]");
-    for (const el of panes) {
+    for (const el of Array.from(panes)) {
       if (el.dataset.paneId !== activePaneId) continue;
       const ta = el.querySelector<HTMLElement>(".xterm-helper-textarea");
-      ta?.focus({ preventScroll: true });
+      if (ta) ta.focus({ preventScroll: true });
+      else if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "nearest", inline: "nearest" });
       break;
     }
   }, [visible, activePaneId, focusNonce]);
@@ -1257,7 +1344,11 @@ export function CliGroupWorkspaceView({
       if (pane.kind === "tui" && pane.identityRef) {
         const matched = resolveMemberIdentity(pane.identityRef, identities);
         if (matched?.name) return matched.name;
-        return pane.identityRef.identity || pane.identityRef.harness || t("written.cli.kindTuiShort", "AI CLI");
+        return (
+          pane.identityRef.identity ||
+          (pane.identityRef.harness ? targetLabel(pane.identityRef.harness) : "") ||
+          t("written.cli.kindTuiShort", "AI CLI")
+        );
       }
       return shortCwdLabel(pane.cwd || pane.worktreePath) || t("written.cli.kindShellShort", "终端");
     },
@@ -1315,9 +1406,13 @@ export function CliGroupWorkspaceView({
           onSessionKilled(outcome.session.terminalId);
           return null;
         }
-        onSessionStarted(outcome.session);
+        let staleLaunchConfig = false;
         const committed = await onMutateGroup(groupId, (latest) => {
-          if (!latest.panes.some((p) => p.id === pane.id)) return null;
+          const latestPane = latest.panes.find((p) => p.id === pane.id);
+          if (!latestPane || didCliPaneRuntimeConfigChange(pane, latestPane)) {
+            staleLaunchConfig = true;
+            return null;
+          }
           return {
             ...latest,
             panes: latest.panes.map((p) =>
@@ -1335,11 +1430,12 @@ export function CliGroupWorkspaceView({
             ),
           };
         });
-        if (!committed) {
+        if (!committed || staleLaunchConfig) {
           await bridge.invoke("terminal.kill", { terminalId: outcome.session.terminalId }).catch(() => undefined);
           onSessionKilled(outcome.session.terminalId);
           return null;
         }
+        onSessionStarted(outcome.session);
         focusPaneLocally(pane.id);
         // B10: release previously exited daemon buffer after replacement launch succeeds.
         if (prevExitedId && prevExitedId !== outcome.session.terminalId) {
@@ -1461,7 +1557,7 @@ export function CliGroupWorkspaceView({
           await bridge.invoke("terminal.kill", { terminalId: session.terminalId });
           onSessionKilled(session.terminalId);
         } catch (err) {
-          if (isTerminalMissingError(err)) {
+          if (isCliTerminalMissingError(err)) {
             onSessionKilled(session.terminalId);
           } else if (session.status === "running") {
             toast.push({ tone: "error", text: formatVortexError(err) });
@@ -1583,6 +1679,11 @@ export function CliGroupWorkspaceView({
         const outcome = await applyCliPaneConfigureEdit({
           existing,
           liveSession,
+          isLaunching: coordinator.isPaneLaunching(groupId, paneId),
+          launchingErrorMessage: t(
+            "written.cli.launchingReconfigBlocked",
+            "该窗格正在启动中，请稍候启动完成后再修改运行配置。",
+          ),
           nextPane,
           launchNow: input.launchNow,
           killTerminal: async (terminalId) => {
@@ -1604,7 +1705,8 @@ export function CliGroupWorkspaceView({
             return saved && committedPane ? committedPane : null;
           },
           launchPane: async (paneToLaunch) => {
-            await startPane(paneToLaunch, { resume: false });
+            const started = await startPane(paneToLaunch, { resume: false });
+            return Boolean(started);
           },
         });
         if (!outcome.committed || !outcome.pane) return;
@@ -1808,6 +1910,10 @@ export function CliGroupWorkspaceView({
                 session={session}
                 identities={identities}
                 toolsCatalog={toolsCatalog}
+                open={openHarnessPaneId === pane.id}
+                onOpenChange={(nextOpen) =>
+                  setOpenHarnessPaneId((cur) => (nextOpen ? pane.id : cur === pane.id ? null : cur))
+                }
               />
             )}
             {pane.worktreeBranch && (
@@ -1974,19 +2080,6 @@ export function CliGroupWorkspaceView({
               <div className="clig-skeleton-meta">
                 <div className="clig-skeleton-title-row">
                   <div className="clig-skeleton-title">{label}</div>
-                  <span className="clig-pane-badge">
-                    {pane.kind === "tui"
-                      ? t("written.cli.skeletonKindTui", "AI 身份 CLI · {engine}", {
-                          engine: resolveCliPaneHarnessSummary({
-                            pane,
-                            identities,
-                            toolsCatalog,
-                            formatEngineLabel: (id) => targetLabel(id),
-                            fallbackEngineLabel: t("written.cli.kindTuiShort", "AI CLI"),
-                          }).engineLabel,
-                        })
-                      : t("written.cli.skeletonKindShell", "普通终端 (Shell)")}
-                  </span>
                 </div>
                 {pane.worktreeBranch && (
                   <div className="clig-skeleton-branch" title={pane.worktreeBranch}>
@@ -1998,9 +2091,14 @@ export function CliGroupWorkspaceView({
                     </span>
                   </div>
                 )}
-                <div className="clig-skeleton-cwd" title={pane.cwd}>
-                  {shortCwdLabel(pane.cwd) || pane.cwd}
-                </div>
+                {(() => {
+                  const cwdShort = shortCwdLabel(pane.cwd) || pane.cwd;
+                  return cwdShort && cwdShort !== label ? (
+                    <div className="clig-skeleton-cwd" title={pane.cwd}>
+                      {cwdShort}
+                    </div>
+                  ) : null;
+                })()}
               </div>
               <div className="clig-skeleton-actions">
                 {canResume && (
@@ -2023,20 +2121,18 @@ export function CliGroupWorkspaceView({
                   <Icon name="terminal" />
                   <span>{t("written.cli.startPane", "启动此格")}</span>
                 </Button>
-                <Button
-                  size="small"
-                  variant="quiet"
-                  onClick={() =>
-                    setPaneModal({ mode: "configure", targetPaneId: pane.id, initialPane: pane })
-                  }
-                >
-                  <Icon name="settings" />
-                  <span>
-                    {pane.kind === "shell"
-                      ? t("written.cli.switchToTuiOrConfig", "切换为 AI CLI / 配置")
-                      : t("written.cli.configurePane", "配置窗格")}
-                  </span>
-                </Button>
+                {pane.kind === "shell" && (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    onClick={() =>
+                      setPaneModal({ mode: "configure", targetPaneId: pane.id, initialPane: pane })
+                    }
+                  >
+                    <Icon name="settings" />
+                    <span>{t("written.cli.switchToTuiOrConfig", "切换为 AI CLI")}</span>
+                  </Button>
+                )}
               </div>
             </div>
           )}
@@ -2274,16 +2370,36 @@ export function CliGroupWorkspaceView({
             </Button>
           </div>
           <div className="clig-win-grid">
-            {group.panes.map((pane) => (
-              <div key={pane.id} className="clig-win-card">
+            {group.panes.map((pane) => {
+              const cardLabel = resolvePaneLabel(pane);
+              const cardCwd = shortCwdLabel(pane.cwd) || pane.cwd;
+              const isCardActive = pane.id === activePaneId;
+              return (
+              <div
+                key={pane.id}
+                className="clig-win-card"
+                data-pane-id={pane.id}
+                data-active={isCardActive ? "true" : undefined}
+                onMouseDown={() => handleSelectPane(pane.id)}
+              >
                 <div className="clig-title-row">
                   <Icon name="terminal" />
-                  <span className="clig-pane-title">{resolvePaneLabel(pane)}</span>
-                  <span className="clig-pane-badge">
-                    {pane.kind === "shell"
-                      ? t("written.cli.kindShellShort", "终端")
-                      : t("written.cli.kindTuiShort", "AI CLI")}
-                  </span>
+                  <span className="clig-pane-title">{cardLabel}</span>
+                  {pane.kind === "shell" ? (
+                    <span className="clig-pane-badge">
+                      {t("written.cli.kindShellShort", "终端")}
+                    </span>
+                  ) : (
+                    <CliPaneHarnessBadge
+                      pane={pane}
+                      identities={identities}
+                      toolsCatalog={toolsCatalog}
+                      open={openHarnessPaneId === pane.id}
+                      onOpenChange={(nextOpen) =>
+                        setOpenHarnessPaneId((cur) => (nextOpen ? pane.id : cur === pane.id ? null : cur))
+                      }
+                    />
+                  )}
                 </div>
                 {pane.worktreeBranch && (
                   <span className="clig-pane-branch" title={pane.worktreeBranch}>
@@ -2291,9 +2407,11 @@ export function CliGroupWorkspaceView({
                     <span>{pane.worktreeBranch}</span>
                   </span>
                 )}
-                <div className="clig-skeleton-cwd" title={pane.cwd}>
-                  {shortCwdLabel(pane.cwd) || pane.cwd}
-                </div>
+                {cardCwd && cardCwd !== cardLabel && (
+                  <div className="clig-skeleton-cwd" title={pane.cwd}>
+                    {cardCwd}
+                  </div>
+                )}
                 <div className="clig-skeleton-actions">
                   <Button size="small" variant="primary" onClick={() => void openPaneExternally(pane)}>
                     <Icon name="external" />
@@ -2310,7 +2428,8 @@ export function CliGroupWorkspaceView({
                   </Button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       ) : (

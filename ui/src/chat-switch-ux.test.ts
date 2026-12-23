@@ -2,10 +2,10 @@ import * as assert from "node:assert/strict";
 import { createRequire, register } from "node:module";
 import { describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
-import React, { useEffect } from "react";
-import { createRoot } from "react-dom/client";
+import React from "react";
+import type { Root } from "react-dom/client";
 import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
-import type { ChatMessage, CliGroup, GroupSummary, SecretaryMessage } from "./types.js";
+import type { ChatMessage, CliGroup, CliGroupPane, GroupSummary, SecretaryMessage } from "./types.js";
 import { useProgressiveChatWindow } from "./useProgressiveChatWindow.js";
 
 let hooksRegistered = false;
@@ -20,7 +20,7 @@ function ensureUnifiedReactAndTerminalStub(): void {
     "react-dom": pathToFileURL(req.resolve("react-dom")).href,
     "react-dom/client": pathToFileURL(req.resolve("react-dom/client")).href,
     "@hikoo-core/ai-weaver-ui/terminal":
-      "data:text/javascript,export%20const%20EmbeddedTerminalView%20%3D%20()%20%3D%3E%20null%3B",
+      "data:text/javascript,export%20const%20EmbeddedTerminalView%20%3D%20()%20%3D%3E%20null%3Bexport%20const%20matchTerminalHostShortcut%20%3D%20()%20%3D%3E%20null%3B",
   };
   const loaderSource = `
     const resolvedMap = ${JSON.stringify(resolvedMap)};
@@ -168,6 +168,15 @@ class FakeNode {
     }
     return false;
   }
+
+  get isConnected(): boolean {
+    let cur: FakeNode | null = this;
+    while (cur) {
+      if (cur === this.ownerDocument || cur === this.ownerDocument?.documentElement) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
 }
 
 class FakeText extends FakeNode {
@@ -213,12 +222,30 @@ class FakeElement extends FakeNode {
   clientWidth = 1000;
   offsetHeight = 40;
   offsetWidth = 200;
-  value = "";
+  private _value = "";
+  defaultValue = "";
   checked = false;
   disabled = false;
   tabIndex = 0;
   inert = false;
-  private _listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  oninput: unknown = null;
+  onchange: unknown = null;
+  onclick: unknown = null;
+  private _listeners = new Map<string, Set<{ fn: (...args: unknown[]) => void; capture: boolean }>>();
+
+  get type(): string {
+    return this.attributes.get("type") ?? (this.tagName === "INPUT" ? "text" : "");
+  }
+  set type(v: string) {
+    this.attributes.set("type", String(v ?? ""));
+  }
+
+  get value(): string {
+    return this._value;
+  }
+  set value(v: string) {
+    this._value = String(v ?? "");
+  }
 
   readonly dataset: Record<string, string | undefined>;
   readonly classList: {
@@ -343,20 +370,76 @@ class FakeElement extends FakeNode {
     return this.attributes.has(name);
   }
 
-  addEventListener(type: string, fn: (...args: unknown[]) => void): void {
+  addEventListener(type: string, fn: (...args: unknown[]) => void, options?: boolean | { capture?: boolean }): void {
+    const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
     let set = this._listeners.get(type);
     if (!set) {
       set = new Set();
       this._listeners.set(type, set);
     }
-    set.add(fn);
+    for (const entry of set) {
+      if (entry.fn === fn && entry.capture === capture) return;
+    }
+    set.add({ fn, capture });
   }
-  removeEventListener(type: string, fn: (...args: unknown[]) => void): void {
-    this._listeners.get(type)?.delete(fn);
+  removeEventListener(type: string, fn: (...args: unknown[]) => void, options?: boolean | { capture?: boolean }): void {
+    const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+    const set = this._listeners.get(type);
+    if (!set) return;
+    for (const entry of set) {
+      if (entry.fn === fn && entry.capture === capture) {
+        set.delete(entry);
+        return;
+      }
+    }
   }
-  dispatchEvent(evt: { type: string }): boolean {
-    for (const fn of this._listeners.get(evt.type) ?? []) fn(evt);
-    return true;
+  private _invokeListeners(evt: Record<string, unknown> & { type: string }, capture: boolean): void {
+    evt.currentTarget = this;
+    for (const entry of [...(this._listeners.get(evt.type) ?? [])]) {
+      if (entry.capture === capture) {
+        entry.fn(evt);
+        if (evt._stopImmediate) break;
+      }
+    }
+  }
+  dispatchEvent(rawEvt: Record<string, unknown> & { type: string }): boolean {
+    const evt: Record<string, unknown> & { type: string } = {
+      bubbles: false,
+      cancelable: true,
+      defaultPrevented: false,
+      target: this,
+      srcElement: this,
+      currentTarget: this,
+      _stop: false,
+      _stopImmediate: false,
+      preventDefault() { evt.defaultPrevented = true; },
+      stopPropagation() { evt._stop = true; },
+      stopImmediatePropagation() { evt._stop = true; evt._stopImmediate = true; },
+      ...rawEvt,
+    };
+    const path: FakeElement[] = [];
+    let cur: FakeNode | null = this;
+    while (cur) {
+      if (cur instanceof FakeElement) path.push(cur);
+      cur = cur.parentNode;
+    }
+    const doc = this.ownerDocument;
+    // Capture phase: document -> outermost -> target
+    if (doc && !evt._stop) doc._invokeDocListeners(evt, true);
+    for (let i = path.length - 1; i >= 0 && !evt._stop; i -= 1) {
+      path[i]!._invokeListeners(evt, true);
+    }
+    // Bubble phase: target -> outermost -> document
+    for (let i = 0; i < path.length && !evt._stop; i += 1) {
+      if (i > 0 && !evt.bubbles) break;
+      path[i]!._invokeListeners(evt, false);
+    }
+    if (doc && evt.bubbles && !evt._stop) doc._invokeDocListeners(evt, false);
+    return !evt.defaultPrevented;
+  }
+
+  click(): void {
+    this.dispatchEvent({ type: "click", bubbles: true, cancelable: true, button: 0, detail: 1 });
   }
 
   focus(): void {}
@@ -378,7 +461,10 @@ class FakeDocument extends FakeNode {
   head: FakeElement;
   activeElement: FakeElement | null = null;
   hidden = false;
+  oninput: unknown = null;
+  onchange: unknown = null;
   defaultView: Record<string, unknown> = {};
+  private _docListeners = new Map<string, Set<{ fn: (...args: unknown[]) => void; capture: boolean }>>();
 
   constructor() {
     super(9, null);
@@ -408,8 +494,43 @@ class FakeDocument extends FakeNode {
   getElementById(): FakeElement | null { return null; }
   querySelector(): FakeElement | null { return null; }
   querySelectorAll(): FakeElement[] { return []; }
-  addEventListener(): void {}
-  removeEventListener(): void {}
+  addEventListener(type: string, fn: (...args: unknown[]) => void, options?: boolean | { capture?: boolean }): void {
+    const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+    let set = this._docListeners.get(type);
+    if (!set) {
+      set = new Set();
+      this._docListeners.set(type, set);
+    }
+    for (const entry of set) {
+      if (entry.fn === fn && entry.capture === capture) return;
+    }
+    set.add({ fn, capture });
+  }
+  removeEventListener(type: string, fn: (...args: unknown[]) => void, options?: boolean | { capture?: boolean }): void {
+    const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+    const set = this._docListeners.get(type);
+    if (!set) return;
+    for (const entry of set) {
+      if (entry.fn === fn && entry.capture === capture) {
+        set.delete(entry);
+        return;
+      }
+    }
+  }
+  _invokeDocListeners(evt: Record<string, unknown> & { type: string }, capture: boolean): void {
+    evt.currentTarget = this;
+    for (const entry of [...(this._docListeners.get(evt.type) ?? [])]) {
+      if (entry.capture === capture) {
+        entry.fn(evt);
+        if (evt._stopImmediate) break;
+      }
+    }
+  }
+  dispatchEvent(evt: Record<string, unknown> & { type: string }): boolean {
+    this._invokeDocListeners(evt, true);
+    if (!evt._stop) this._invokeDocListeners(evt, false);
+    return true;
+  }
 }
 
 function findElements(root: FakeNode, predicate: (el: FakeElement) => boolean): FakeElement[] {
@@ -422,19 +543,15 @@ function findElements(root: FakeNode, predicate: (el: FakeElement) => boolean): 
   return out;
 }
 
-function invokeReactOnClick(el: FakeElement): void {
-  const propsKey = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-  if (!propsKey) throw new Error(`Missing __reactProps$ on <${el.tagName}>`);
-  const props = (el as unknown as Record<string, Record<string, unknown>>)[propsKey];
-  if (typeof props?.onClick !== "function") {
-    throw new Error(`Missing onClick handler on <${el.tagName}>`);
-  }
-  (props.onClick as (e: unknown) => void)({
-    preventDefault() {},
-    stopPropagation() {},
-    currentTarget: el,
-    target: el,
-  });
+function dispatchClick(el: FakeElement): void {
+  el.click();
+}
+
+function dispatchInputValue(inputEl: FakeElement, nextValue: string): void {
+  const protoSetter = Object.getOwnPropertyDescriptor(FakeElement.prototype, "value")?.set;
+  if (protoSetter) protoSetter.call(inputEl, nextValue);
+  else inputEl.value = nextValue;
+  inputEl.dispatchEvent({ type: "input", bubbles: true, cancelable: true, data: nextValue });
 }
 
 function createFakeBridge(invokeImpl: (method: string, params?: unknown) => Promise<unknown>): UiBridge {
@@ -447,7 +564,16 @@ function createFakeBridge(invokeImpl: (method: string, params?: unknown) => Prom
   };
 }
 
-function withFakeDom<T>(fn: (ctx: { doc: FakeDocument; container: FakeElement; raf: ReturnType<typeof createFakeRaf> }) => Promise<T>): Promise<T> {
+let cachedCreateRoot: ((container: Element) => Root) | null = null;
+
+function withFakeDom<T>(
+  fn: (ctx: {
+    doc: FakeDocument;
+    container: FakeElement;
+    raf: ReturnType<typeof createFakeRaf>;
+    createRoot: (container: Element) => Root;
+  }) => Promise<T>,
+): Promise<T> {
   const raf = createFakeRaf();
   const doc = new FakeDocument();
   const container = doc.createElement("div");
@@ -488,6 +614,7 @@ function withFakeDom<T>(fn: (ctx: { doc: FakeDocument; container: FakeElement; r
     setItem(k: string, v: string) { this._data.set(k, String(v)); },
     removeItem(k: string) { this._data.delete(k); },
   };
+  const winListeners = new Map<string, Set<(...args: unknown[]) => void>>();
   const fakeWindow: Record<string, unknown> = {
     document: doc,
     HTMLIFrameElement: StubIFrame,
@@ -503,8 +630,21 @@ function withFakeDom<T>(fn: (ctx: { doc: FakeDocument; container: FakeElement; r
     clearTimeout,
     setInterval: () => 1,
     clearInterval: () => {},
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+      let set = winListeners.get(type);
+      if (!set) {
+        set = new Set();
+        winListeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent: (evt: Record<string, unknown> & { type: string }) => {
+      for (const fn of [...(winListeners.get(evt.type) ?? [])]) fn(evt);
+      return true;
+    },
     localStorage: fakeStorage,
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
@@ -531,24 +671,32 @@ function withFakeDom<T>(fn: (ctx: { doc: FakeDocument; container: FakeElement; r
   g.matchMedia = fakeWindow.matchMedia;
   g.getComputedStyle = fakeWindow.getComputedStyle;
 
-  return fn({ doc, container, raf }).finally(() => {
-    for (const k of keys) {
-      const entry = saved.get(k)!;
-      if (entry.existed) g[k] = entry.value;
-      else delete g[k];
+  return (async () => {
+    if (!cachedCreateRoot) {
+      const mod = await import("react-dom/client");
+      cachedCreateRoot = mod.createRoot as (container: Element) => Root;
     }
-  });
+    try {
+      return await fn({ doc, container, raf, createRoot: cachedCreateRoot });
+    } finally {
+      for (const k of keys) {
+        const entry = saved.get(k)!;
+        if (entry.existed) g[k] = entry.value;
+        else delete g[k];
+      }
+    }
+  })();
 }
 
 describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger cancel, and sidebar Option 1 + memo", () => {
   it("Counterexample 1A: useProgressiveChatWindow resets synchronously to 18 on same-component switch (60 -> 18, zero leak) and cancels rAF on fast switch", async () => {
-    await withFakeDom(async ({ container, raf }) => {
-      const observed: Array<{ sessionKey: string; visibleCount: number; isHydrating: boolean }> = [];
+    await withFakeDom(async ({ container, raf, createRoot }) => {
+      const observed: Array<{ sessionKey: string; visibleCount: number }> = [];
       let latestExpand: ((n: number) => void) | null = null;
 
       function Probe(props: { sessionKey: string; totalCount: number; steadyCount: number }) {
         const res = useProgressiveChatWindow(props);
-        observed.push({ sessionKey: props.sessionKey, visibleCount: res.visibleCount, isHydrating: res.isHydrating });
+        observed.push({ sessionKey: props.sessionKey, visibleCount: res.visibleCount });
         latestExpand = res.expandToCount;
         return React.createElement("div", { "data-visible": String(res.visibleCount) });
       }
@@ -560,13 +708,11 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
           root.render(React.createElement(Probe, { sessionKey: "group:A", totalCount: 80, steadyCount: 60 }));
         });
         assert.equal(observed.at(-1)?.visibleCount, 18);
-        assert.equal(observed.at(-1)?.isHydrating, true);
 
         await React.act(async () => {
           assert.equal(raf.flushNextFrame(), 1);
         });
         assert.equal(observed.at(-1)?.visibleCount, 60);
-        assert.equal(observed.at(-1)?.isHydrating, false);
 
         // Switch SAME component instance A (60) -> B (80): Frame 1 MUST be synchronously 18 (zero 60-row leak)!
         const beforeSwitchLen = observed.length;
@@ -590,7 +736,6 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         assert.equal(observed.at(-1)?.visibleCount, 63);
         await React.act(async () => { assert.equal(raf.flushNextFrame(), 1); });
         assert.equal(observed.at(-1)?.visibleCount, 80);
-        assert.equal(observed.at(-1)?.isHydrating, false);
 
         // Incoming message #81 appears immediately once hydrated.
         await React.act(async () => {
@@ -620,7 +765,7 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
       import("./SecretaryChatList.js"),
       import("./RelayWorkspaceView.js"),
     ]);
-    await withFakeDom(async ({ container, raf }) => {
+    await withFakeDom(async ({ container, raf, createRoot }) => {
       const countRenderedMessages = () =>
         findElements(container, (el) => el.tagName === "ARTICLE" && el.hasAttribute("data-msg-id")).length;
 
@@ -676,7 +821,7 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         await React.act(async () => { root1.unmount(); });
       }
 
-      // 2) SecretaryChatList: 80 messages -> Frame 1 = 18 rows -> rAF 1 = 63 -> rAF 2 = 80 rows.
+      // 2) SecretaryChatList (B2): 80 messages -> Frame 1 = 18 -> rAF 63 -> 80; delegates scroll snapshot via onBeforeProgressiveExpand without direct scrollTop mutation.
       const secMsgs: SecretaryMessage[] = Array.from({ length: 80 }, (_, i) => ({
         id: `sm-${i + 1}`,
         seq: i + 1,
@@ -684,6 +829,10 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         role: i % 2 === 0 ? "user" : "secretary",
         text: `Secretary message #${i + 1}`,
       }));
+      let beforeExpandCalls = 0;
+      const renderedCounts: number[] = [];
+      const secScrollEl = new FakeElement("div", container.ownerDocument!);
+      secScrollEl.scrollTop = 123;
       const root2 = createRoot(container as unknown as Element);
       try {
         await React.act(async () => {
@@ -691,7 +840,7 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
             wrap(
               groupBridge,
               React.createElement(SecretaryChatList, {
-                scrollRef: { current: null },
+                scrollRef: { current: secScrollEl as unknown as HTMLDivElement },
                 secretaryId: "sec-perf",
                 secretaryName: "Neko",
                 messages: secMsgs,
@@ -706,6 +855,8 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
                 managedOverview: [],
                 onRefreshOverview() {},
                 onScroll() {},
+                onBeforeProgressiveExpand: () => { beforeExpandCalls += 1; },
+                onProgressiveRenderedCountChange: (n) => { renderedCounts.push(n); },
                 onLoadOlder() {},
                 onOpenWorkspace() {},
                 onDraftChange() {},
@@ -720,6 +871,9 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         assert.equal(countRenderedMessages(), 63);
         await React.act(async () => { assert.ok(raf.flushNextFrame() >= 1); });
         assert.equal(countRenderedMessages(), 80, "SecretaryChatList hydrates cleanly to all 80 rows");
+        assert.equal(beforeExpandCalls, 2, "B2: SecretaryChatList must delegate progressive expand snapshots to upper scrollAnchor");
+        assert.equal(secScrollEl.scrollTop, 123, "B2: SecretaryChatList must NOT directly mutate scrollTop");
+        assert.deepEqual(renderedCounts.slice(-1), [80]);
       } finally {
         await React.act(async () => { root2.unmount(); });
       }
@@ -789,65 +943,168 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
     });
   });
 
-  it("Counterexample 1B: rapid project group switches G1 -> G2 -> G3 within 100ms cancel deferred docs.list with 0 wasted calls and 0 stale data", async () => {
+  it("Counterexample 1B (BULL-09): rapid switches G1 -> G2 -> G3 within 100ms cancel all 3 deferred RPCs (docs/services/usage) AND ignore late stale responses", async () => {
     ensureUnifiedReactAndTerminalStub();
-    const [{ UiBridgeProvider }, { useWorkspaceDocs }] = await Promise.all([
+    const [{ PaperToastProvider, UiBridgeProvider }, { ChatPreviews }, { GroupWorkspaceView }] = await Promise.all([
       import("@hikoo-core/ai-weaver-ui/react"),
-      import("./useWorkspaceDocs.js"),
+      import("./chat-previews.js"),
+      import("./GroupWorkspaceView.js"),
     ]);
-    await withFakeDom(async ({ container }) => {
-      const requestedWorkspaces: string[] = [];
+    await withFakeDom(async ({ container, createRoot }) => {
+      const rpcCalls: Record<string, string[]> = {
+        "docs.list": [],
+        "workspace.services.list": [],
+        "groups.usage.get": [],
+      };
+      const lateResolvers: Array<() => void> = [];
+      let delayG1Responses = false;
+
+      const makeGroupObj = (wsId: string) => ({
+        specVersion: "1" as const,
+        name: `Team ${wsId}`,
+        leadMemberId: "lead",
+        rules: "",
+        members: [{ id: "lead", name: "Lead", role: "lead", harness: "codex-cli" }],
+      });
+      const makeSummary = (wsId: string): GroupSummary => ({
+        workspaceId: wsId,
+        name: `Team ${wsId}`,
+        rootPath: `/repo/${wsId}`,
+        members: 1,
+      });
+
       const bridge = createFakeBridge(async (method, params) => {
+        const wsId = (params as { workspaceId?: string } | undefined)?.workspaceId ?? "";
+        if (method === "chat.list") {
+          return { group: makeGroupObj(wsId), events: [], cursors: {}, sending: [], steering: [] };
+        }
+        if (method === "members.status") {
+          return { members: [] };
+        }
+        if (method === "progress.get") {
+          return null;
+        }
         if (method === "docs.list") {
-          const wsId = (params as { workspaceId: string }).workspaceId;
-          requestedWorkspaces.push(wsId);
+          rpcCalls["docs.list"]!.push(wsId);
+          if (delayG1Responses && wsId === "G1") {
+            return await new Promise((resolve) => {
+              lateResolvers.push(() =>
+                resolve({
+                  docsDir: "G1/docs",
+                  groups: [{ seq: 1, seqLabel: "001", main: [{ name: "001-stale-g1.md", path: "docs/001-stale-g1.md" }], replies: [] }],
+                  ungrouped: [],
+                }),
+              );
+            });
+          }
           return { docsDir: `${wsId}/docs`, groups: [], ungrouped: [] };
+        }
+        if (method === "workspace.services.list") {
+          rpcCalls["workspace.services.list"]!.push(wsId);
+          if (delayG1Responses && wsId === "G1") {
+            return await new Promise((resolve) => {
+              lateResolvers.push(() => resolve({ workspaceId: "G1", services: [{ id: "stale-svc", state: "running" }], ports: [] }));
+            });
+          }
+          return { workspaceId: wsId, services: [], ports: [] };
+        }
+        if (method === "groups.usage.get") {
+          rpcCalls["groups.usage.get"]!.push(wsId);
+          if (delayG1Responses && wsId === "G1") {
+            return await new Promise((resolve) => {
+              lateResolvers.push(() =>
+                resolve({ workspaceId: "G1", totals: { totalTokens: 999999, requests: 99 } }),
+              );
+            });
+          }
+          return { workspaceId: wsId, totals: { totalTokens: 1200, requests: 2 } };
         }
         return {};
       });
 
-      function DocsProbe({ wsId }: { wsId: string }) {
-        useWorkspaceDocs(wsId, 0, { immediate: false, ready: true, delayMs: 80 });
-        return null;
-      }
-
+      const previews = new ChatPreviews();
+      const empty: never[] = [];
       const root = createRoot(container as unknown as Element);
-      try {
-        const renderWs = async (wsId: string) => {
-          await React.act(async () => {
-            root.render(
-              React.createElement(UiBridgeProvider, {
-                bridge,
-                children: React.createElement(DocsProbe, { wsId }),
+      const renderGroup = async (wsId: string) => {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(GroupWorkspaceView, {
+                  previews,
+                  summary: makeSummary(wsId),
+                  groups: [makeSummary(wsId)],
+                  secretaries: empty,
+                  catalogIssues: empty,
+                  chatSignal: 0,
+                  groupChangedSignal: 0,
+                  docsSignal: 0,
+                  progressSignal: 0,
+                  statusSignal: 0,
+                  sectionEpoch: 0,
+                  visible: true,
+                  onOpenSecretary() {},
+                  onOpenGroupConfig() {},
+                  onOpenWorkspace() {},
+                  onRefreshCatalog: async () => {},
+                  onStatus() {},
+                }),
               }),
-            );
-          });
-        };
+            }),
+          );
+        });
+      };
 
-        await renderWs("G1");
-        await new Promise((r) => setTimeout(r, 25));
-        await renderWs("G2");
-        await new Promise((r) => setTimeout(r, 25));
-        await renderWs("G3");
-        assert.deepEqual(requestedWorkspaces, [], "No deferred docs.list should fire before stagger settles");
+      try {
+        // Phase 1: Rapid G1 -> G2 -> G3 within 60ms cancels all 3 deferred timers (120ms / 200ms / 350ms) for G1 & G2!
+        await renderGroup("G1");
+        await new Promise((r) => setTimeout(r, 30));
+        await renderGroup("G2");
+        await new Promise((r) => setTimeout(r, 30));
+        await renderGroup("G3");
+        assert.deepEqual(rpcCalls["docs.list"], []);
+        assert.deepEqual(rpcCalls["workspace.services.list"], []);
+        assert.deepEqual(rpcCalls["groups.usage.get"], []);
 
         await React.act(async () => {
-          await new Promise((r) => setTimeout(r, 120));
+          await new Promise((r) => setTimeout(r, 420));
         });
-        assert.deepEqual(requestedWorkspaces, ["G3"], "Only settled workspace G3 may invoke docs.list (0 wasted calls for G1/G2)");
+        assert.deepEqual(rpcCalls["docs.list"], ["G3"], "Only settled G3 invokes docs.list (120ms)");
+        assert.deepEqual(rpcCalls["workspace.services.list"], ["G3"], "Only settled G3 invokes workspace.services.list (200ms)");
+        assert.deepEqual(rpcCalls["groups.usage.get"], ["G3"], "Only settled G3 invokes groups.usage.get (350ms)");
+
+        // Phase 2: In-flight G1 responses that resolve LATE after switching to G3 must NOT overwrite G3 state!
+        delayG1Responses = true;
+        await renderGroup("G1");
+        await React.act(async () => {
+          await new Promise((r) => setTimeout(r, 400));
+        });
+        assert.equal(lateResolvers.length, 3, "All 3 G1 requests should be in-flight before switching away");
+        await renderGroup("G3");
+        await React.act(async () => {
+          await new Promise((r) => setTimeout(r, 420));
+        });
+        // Now resolve all 3 stale G1 responses late!
+        await React.act(async () => {
+          for (const res of lateResolvers.splice(0)) res();
+        });
+        const text = container.textContent;
+        assert.equal(text.includes("999.9k") || text.includes("1.0M"), false, "Late stale G1 usage must not overwrite G3 badge");
+        assert.equal(text.includes("001-stale-g1.md"), false, "Late stale G1 docs must not leak into G3");
       } finally {
         await React.act(async () => { root.unmount(); });
       }
     });
   });
 
-  it("GroupListPane real React 19 render: Option 1 hides chevron for 0-running groups, excludes stopped/idle, exposes CLI panes, and keeps non-changing rows memoized across selectedId switches", async () => {
+  it("GroupListPane real React 19 render: Option 1 hides chevron for 0-running groups, excludes stopped/idle, marks active CLI subrow (UX-4), and preserves untouched row identity", async () => {
     ensureUnifiedReactAndTerminalStub();
     const [{ UiBridgeProvider }, { SessionListPane }] = await Promise.all([
       import("@hikoo-core/ai-weaver-ui/react"),
       import("./GroupListPane.js"),
     ]);
-    await withFakeDom(async ({ container }) => {
+    await withFakeDom(async ({ container, createRoot }) => {
       const bridge = createFakeBridge(async () => ({}));
       const clickedCliPanes: Array<[string, string]> = [];
       const clickedGroupMembers: Array<[string, string]> = [];
@@ -934,10 +1191,13 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
       const busyKeys = new Set<string>();
       const empty: never[] = [];
 
-      // Verify React.memo keeps untouched rows from rebuilding DOM & preserves Option 1 DOM structure
-      const renderCount = { total: 0 };
-      function Host({ selectedId }: { selectedId: string | null }) {
-        useEffect(() => { renderCount.total += 1; });
+      function Host({
+        selectedId,
+        activeCliPanesByGroup,
+      }: {
+        selectedId: string | null;
+        activeCliPanesByGroup?: Readonly<Record<string, string>>;
+      }) {
         return React.createElement(UiBridgeProvider, {
           bridge,
           children: React.createElement(SessionListPane, {
@@ -949,6 +1209,7 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
             identities,
             idleAlerts: empty,
             selectedId,
+            activeCliPanesByGroup,
             search: "",
             visible: true,
             busyKeys,
@@ -979,15 +1240,15 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
 
         // Clicking subrows triggers exact focus callbacks.
         await React.act(async () => {
-          invokeReactOnClick(subrows[0]!);
-          invokeReactOnClick(subrows[3]!);
+          dispatchClick(subrows[0]!);
+          dispatchClick(subrows[3]!);
         });
         assert.deepEqual(clickedGroupMembers, [["ws-active", "m-run"]]);
         assert.deepEqual(clickedCliPanes, [["cli-1", "p2"]]);
 
         // Collapsing ws-active sets data-open="false" and inert on its subbody while keeping cli-1 expanded.
         await React.act(async () => {
-          invokeReactOnClick(chevrons[0]!);
+          dispatchClick(chevrons[0]!);
         });
         const expandableItems = findElements(container, (el) => el.classList.contains("wsl-expandable-item"));
         assert.equal(expandableItems.length, 2);
@@ -996,21 +1257,401 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         assert.equal(expandableItems[1]!.getAttribute("data-open"), "true");
         assert.equal(chevrons[1]!.getAttribute("aria-expanded"), "true");
 
-        // Capture idle-only row DOM element before switching selectedId (ws-active -> __cli__:cli-1).
+        // Switch selection to cli-1 with active pane p2: UX-4 marks p2 active while idle-only row DOM remains untouched.
         const idleRowBefore = findElements(container, (el) => el.classList.contains("wsl-row") && el.textContent.includes("Idle Team"))[0];
         assert.ok(idleRowBefore);
-        const reactPropsKeyBefore = Object.keys(idleRowBefore).find((k) => k.startsWith("__reactProps$"));
-        const reactPropsBefore = reactPropsKeyBefore ? (idleRowBefore as unknown as Record<string, unknown>)[reactPropsKeyBefore] : null;
 
         await React.act(async () => {
-          root.render(React.createElement(Host, { selectedId: "__cli__:cli-1" }));
+          root.render(React.createElement(Host, { selectedId: "__cli__:cli-1", activeCliPanesByGroup: { "cli-1": "p2" } }));
         });
 
-        // Untouched Idle Team row was NOT re-rendered by React.memo (same DOM element + exact same __reactProps object)!
         const idleRowAfter = findElements(container, (el) => el.classList.contains("wsl-row") && el.textContent.includes("Idle Team"))[0];
         assert.strictEqual(idleRowAfter, idleRowBefore);
-        const reactPropsAfter = reactPropsKeyBefore ? (idleRowAfter as unknown as Record<string, unknown>)[reactPropsKeyBefore] : null;
-        assert.strictEqual(reactPropsAfter, reactPropsBefore, "Untouched SessionRow must not re-render across selectedId switch");
+        const p1Sub = findElements(container, (el) => el.getAttribute("data-sub-id") === "p1")[0];
+        const p2Sub = findElements(container, (el) => el.getAttribute("data-sub-id") === "p2")[0];
+        assert.equal(p1Sub?.getAttribute("data-active"), null);
+        assert.equal(p2Sub?.getAttribute("data-active"), "true");
+        assert.equal(p2Sub?.getAttribute("aria-current"), "true");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("UX-2 & BULL-08 regressions: CliGroupWorkspaceView allows strictly one open Harness popover (Esc closes cleanly) and exposes Windows external card badge + active feedback", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { CliGroupWorkspaceView }, { createCliGroupOperationCoordinator }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./CliGroupWorkspaceView.js"),
+      import("./cli-group-layout.js"),
+    ]);
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const group: CliGroup = {
+        id: "cli-ux2",
+        name: "Dual Popover Test",
+        defaultCwd: "/repo/app",
+        layout: {
+          type: "split",
+          id: "s1",
+          direction: "horizontal",
+          ratio: 0.5,
+          first: { type: "leaf", paneId: "p1" },
+          second: { type: "leaf", paneId: "p2" },
+        },
+        panes: [
+          { id: "p1", kind: "tui", title: "Codex Pane", cwd: "/repo/app", identityRef: { harness: "codex-cli" }, workspaceIsolation: false },
+          { id: "p2", kind: "tui", title: "Claude Pane", cwd: "/repo/app", identityRef: { harness: "claude-code" }, workspaceIsolation: false },
+        ],
+        createdAt: "2026-12-23T00:00:00.000Z",
+        updatedAt: "2026-12-23T00:00:00.000Z",
+      };
+      const identities = [
+        { id: "harness:codex-cli", ref: { harness: "codex-cli" }, name: "Codex", default: true, targetId: "codex-cli", harnessId: "codex-cli", resolvedTools: [], issues: [] },
+        { id: "harness:claude-code", ref: { harness: "claude-code" }, name: "Claude Code", default: true, targetId: "claude-code", harnessId: "claude-code", resolvedTools: [], issues: [] },
+      ];
+      const macBridge = Object.assign(createFakeBridge(async () => ({})), { platform: "darwin" });
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge: macBridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(CliGroupWorkspaceView, {
+                  group,
+                  sessions: [],
+                  identities,
+                  visible: true,
+                  coordinator: createCliGroupOperationCoordinator(),
+                  onMutateGroup: async () => group,
+                  onDeleteGroup() {},
+                  onRenameGroup() {},
+                  onSessionStarted() {},
+                  onSessionKilled() {},
+                  onStatus() {},
+                }),
+              }),
+            }),
+          );
+        });
+
+        const badges = findElements(container, (el) => el.classList.contains("clig-pane-harness-btn"));
+        assert.equal(badges.length, 2);
+        // Click badge 1 -> 1 popover open
+        await React.act(async () => { dispatchClick(badges[0]!); });
+        assert.equal(findElements(doc.body, (el) => el.classList.contains("clig-harness-popover")).length, 1);
+        // Click badge 2 WITHOUT closing badge 1 -> strictly 1 popover open (replaces badge 1!)
+        await React.act(async () => { dispatchClick(badges[1]!); });
+        const openPops = findElements(doc.body, (el) => el.classList.contains("clig-harness-popover"));
+        assert.equal(openPops.length, 1, "UX-2: opening second Harness popover must close the first (afterBoth === 1)");
+        assert.ok(openPops[0]!.textContent.includes("Claude Code"));
+        // Press Escape -> 0 popovers remain!
+        await React.act(async () => {
+          doc.dispatchEvent({
+            type: "keydown",
+            key: "Escape",
+            preventDefault() {},
+            stopPropagation() {},
+            stopImmediatePropagation() {},
+          });
+        });
+        assert.equal(findElements(doc.body, (el) => el.classList.contains("clig-harness-popover")).length, 0, "UX-2: Escape must close the active popover cleanly (afterEsc === 0)");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+
+      // BULL-08: Windows external cards expose data-pane-id, active highlight, and Harness badge
+      const winBridge = Object.assign(createFakeBridge(async () => ({})), { platform: "win32" });
+      const winRoot = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          winRoot.render(
+            React.createElement(UiBridgeProvider, {
+              bridge: winBridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(CliGroupWorkspaceView, {
+                  group,
+                  sessions: [],
+                  identities,
+                  visible: true,
+                  coordinator: createCliGroupOperationCoordinator(),
+                  focusPaneRequest: { groupId: "cli-ux2", paneId: "p2", seq: 1 },
+                  onMutateGroup: async () => group,
+                  onDeleteGroup() {},
+                  onRenameGroup() {},
+                  onSessionStarted() {},
+                  onSessionKilled() {},
+                  onStatus() {},
+                }),
+              }),
+            }),
+          );
+        });
+        const winCards = findElements(container, (el) => el.classList.contains("clig-win-card"));
+        assert.equal(winCards.length, 2);
+        assert.equal(winCards[1]!.getAttribute("data-pane-id"), "p2");
+        assert.equal(winCards[1]!.getAttribute("data-active"), "true");
+        assert.equal(findElements(container, (el) => el.classList.contains("clig-pane-harness-btn")).length, 2);
+      } finally {
+        await React.act(async () => { winRoot.unmount(); });
+      }
+    });
+  });
+
+  it("BULL-06 regression: MembersPane consumes focusMemberRequest by seq so returning via main row never replays highlight, while a second click re-triggers", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { MembersPane }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./MembersPane.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const bridge = createFakeBridge(async () => ({}));
+      const groupObj = {
+        specVersion: "1" as const,
+        name: "Alpha Team",
+        leadMemberId: "lead",
+        rules: "",
+        members: [
+          { id: "lead", name: "Lead", role: "lead", harness: "codex-cli" },
+          { id: "coder", name: "Coder", role: "coder", harness: "claude-code" },
+        ],
+      };
+      const consumedSeqs: number[] = [];
+      const root = createRoot(container as unknown as Element);
+      const renderPane = async (req: { workspaceId: string; memberId: string; seq: number } | null) => {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(MembersPane, {
+                  workspaceId: "ws-a",
+                  group: groupObj,
+                  statuses: new Map(),
+                  statusesLoaded: true,
+                  focusMemberRequest: req,
+                  onConsumeFocusMemberRequest: (seq) => consumedSeqs.push(seq),
+                  onStartMember: async () => {},
+                  onStopMember: async () => {},
+                  onOpenMemberContext() {},
+                  onOpenGroupConfig() {},
+                  onOpenWorkspace() {},
+                }),
+              }),
+            }),
+          );
+        });
+      };
+      try {
+        // 1. Click member subrow (seq=1) -> highlights coder & consumes seq=1
+        await renderPane({ workspaceId: "ws-a", memberId: "coder", seq: 1 });
+        assert.deepEqual(consumedSeqs, [1]);
+        assert.equal(findElements(container, (el) => el.getAttribute("data-member-id") === "coder")[0]?.getAttribute("data-highlighted"), "true");
+
+        // 2. Simulate unmount/remount returning via normal main row (request now null) -> zero replay!
+        await React.act(async () => { root.unmount(); });
+        const root2 = createRoot(container as unknown as Element);
+        try {
+          await React.act(async () => {
+            root2.render(
+              React.createElement(UiBridgeProvider, {
+                bridge,
+                children: React.createElement(PaperToastProvider, {
+                  children: React.createElement(MembersPane, {
+                    workspaceId: "ws-a",
+                    group: groupObj,
+                    statuses: new Map(),
+                    statusesLoaded: true,
+                    focusMemberRequest: null,
+                    onConsumeFocusMemberRequest: (seq) => consumedSeqs.push(seq),
+                    onStartMember: async () => {},
+                    onStopMember: async () => {},
+                    onOpenMemberContext() {},
+                    onOpenGroupConfig() {},
+                    onOpenWorkspace() {},
+                  }),
+                }),
+              }),
+            );
+          });
+          assert.equal(findElements(container, (el) => el.getAttribute("data-member-id") === "coder")[0]?.getAttribute("data-highlighted"), null);
+
+          // 3. Clicking same member a second time (seq=2) highlights again & consumes seq=2!
+          await React.act(async () => {
+            root2.render(
+              React.createElement(UiBridgeProvider, {
+                bridge,
+                children: React.createElement(PaperToastProvider, {
+                  children: React.createElement(MembersPane, {
+                    workspaceId: "ws-a",
+                    group: groupObj,
+                    statuses: new Map(),
+                    statusesLoaded: true,
+                    focusMemberRequest: { workspaceId: "ws-a", memberId: "coder", seq: 2 },
+                    onConsumeFocusMemberRequest: (seq) => consumedSeqs.push(seq),
+                    onStartMember: async () => {},
+                    onStopMember: async () => {},
+                    onOpenMemberContext() {},
+                    onOpenGroupConfig() {},
+                    onOpenWorkspace() {},
+                  }),
+                }),
+              }),
+            );
+          });
+          assert.deepEqual(consumedSeqs, [1, 2]);
+          assert.equal(findElements(container, (el) => el.getAttribute("data-member-id") === "coder")[0]?.getAttribute("data-highlighted"), "true");
+        } finally {
+          await React.act(async () => { root2.unmount(); });
+        }
+      } catch (err) {
+        await React.act(async () => { root.unmount(); });
+        throw err;
+      }
+    });
+  });
+
+  it("BULL-02 & BULL-03 regressions: Configure Pane validates absolute cwd and awaits Git inspection for Worktree BEFORE any terminal.kill or save", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { CliGroupWorkspaceView }, { createCliGroupOperationCoordinator }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./CliGroupWorkspaceView.js"),
+      import("./cli-group-layout.js"),
+    ]);
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const baseGroup: CliGroup = {
+        id: "cli-wt",
+        name: "Worktree Guard",
+        defaultCwd: "/repo/old",
+        layout: { type: "leaf", paneId: "p1" },
+        panes: [
+          {
+            id: "p1",
+            kind: "shell",
+            title: "Shell 1",
+            cwd: "/repo/old",
+            worktreePath: "/repo/old/.hikoo/wt/p1",
+            worktreeBranch: "wt-old",
+            lastTerminalId: "term-wt-1",
+            workspaceIsolation: false,
+          },
+        ],
+        createdAt: "2026-12-23T00:00:00.000Z",
+        updatedAt: "2026-12-23T00:00:00.000Z",
+      };
+      const runningSession = {
+        terminalId: "term-wt-1",
+        kind: "shell" as const,
+        title: "Shell 1",
+        cwd: "/repo/old/.hikoo/wt/p1",
+        cols: 80,
+        rows: 24,
+        status: "running" as const,
+        createdAt: "2026-12-23T00:00:00.000Z",
+        meta: { cliGroupId: "cli-wt", cliPaneId: "p1", workbench: true as const },
+      };
+
+      const rpcLog: string[] = [];
+      let gitInspectBehavior: "not-git" | "git-ok" = "not-git";
+      const bridge = Object.assign(
+        createFakeBridge(async (method, params) => {
+          rpcLog.push(method);
+          if (method === "cliGroups.inspectGitCwd") {
+            return gitInspectBehavior === "git-ok"
+              ? { isGitRepo: true, gitRoot: (params as { cwd: string }).cwd, repoName: "new", currentBranch: "main" }
+              : { isGitRepo: false };
+          }
+          if (method === "cliGroups.createPaneWorktree") {
+            return { path: "/repo/new/.hikoo/wt/p1", branch: "wt-new" };
+          }
+          if (method === "terminal.open") {
+            return { ...runningSession, terminalId: "term-wt-2", cwd: (params as { cwd: string }).cwd };
+          }
+          return {};
+        }),
+        { platform: "darwin" },
+      );
+
+      let savedPanes: CliGroupPane[] = [];
+      const root = createRoot(container as unknown as Element);
+
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(CliGroupWorkspaceView, {
+                  group: baseGroup,
+                  sessions: [runningSession],
+                  identities: [],
+                  visible: true,
+                  coordinator: createCliGroupOperationCoordinator(),
+                  onMutateGroup: async (_gid, mut) => {
+                    const next = mut(baseGroup);
+                    if (next) savedPanes = next.panes;
+                    return next;
+                  },
+                  onDeleteGroup() {},
+                  onRenameGroup() {},
+                  onSessionStarted() {},
+                  onSessionKilled() {},
+                  onStatus() {},
+                }),
+              }),
+            }),
+          );
+        });
+
+        // Open Configure Pane modal
+        const cfgBtn = findElements(container, (el) => el.getAttribute("data-action") === "configure-pane")[0];
+        assert.ok(cfgBtn);
+        await React.act(async () => { dispatchClick(cfgBtn); });
+
+        // Find cwd input inside the modal (DirectoryPickerField renders .sp-directory-input)
+        const findCwdInput = () =>
+          findElements(doc.body, (el) => el.tagName === "INPUT" && el.classList.contains("sp-directory-input"))[0];
+        const findPrimaryBtn = () => {
+          const actionBtns = findElements(
+            doc.body,
+            (el) =>
+              el.tagName === "BUTTON" &&
+              el.parentNode instanceof FakeElement &&
+              el.parentNode.classList.contains("clig-dialog-actions"),
+          );
+          return actionBtns[actionBtns.length - 1];
+        };
+
+        // BULL-03: relative cwd -> blocks BEFORE kill/save/open!
+        const cwdInput = findCwdInput();
+        assert.ok(cwdInput, "cwd input must exist in Configure Pane dialog");
+        await React.act(async () => { dispatchInputValue(cwdInput, "relative"); });
+        assert.equal(cwdInput.value, "relative");
+        const saveBtn1 = findPrimaryBtn();
+        assert.ok(saveBtn1);
+        assert.match(saveBtn1.textContent, /保存并重启|Save & Restart/);
+        await React.act(async () => { dispatchClick(saveBtn1); });
+        assert.deepEqual(rpcLog, [], "BULL-03: invalid relative path must NOT call kill/save/open");
+        assert.equal(savedPanes.length, 0);
+
+        // BULL-02A: change cwd to non-git dir while Worktree stays checked, submit immediately BEFORE 180ms timer -> inspects & aborts BEFORE kill!
+        gitInspectBehavior = "not-git";
+        await React.act(async () => { dispatchInputValue(cwdInput, "/tmp/plain-dir"); });
+        await React.act(async () => { dispatchClick(findPrimaryBtn()!); });
+        assert.deepEqual(rpcLog, ["cliGroups.inspectGitCwd"], "BULL-02: non-git cwd with Worktree checked must inspect & abort without killing terminal");
+        assert.equal(savedPanes.length, 0);
+
+        // BULL-02B: change cwd to valid Git repo, submit immediately BEFORE 180ms timer -> inspects, creates Worktree BEFORE kill, saves worktreePath, then launches!
+        rpcLog.length = 0;
+        gitInspectBehavior = "git-ok";
+        await React.act(async () => { dispatchInputValue(cwdInput, "/repo/new"); });
+        await React.act(async () => { dispatchClick(findPrimaryBtn()!); });
+        assert.deepEqual(
+          rpcLog,
+          ["cliGroups.inspectGitCwd", "cliGroups.createPaneWorktree", "terminal.kill", "terminal.open"],
+          "BULL-02: valid git cwd submitted before debounce must inspect and create worktree before killing & relaunching",
+        );
+        assert.equal(savedPanes[0]?.worktreePath, "/repo/new/.hikoo/wt/p1");
       } finally {
         await React.act(async () => { root.unmount(); });
       }

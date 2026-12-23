@@ -56,8 +56,6 @@ export interface UseProgressiveChatWindowOptions {
 export interface UseProgressiveChatWindowResult {
   /** Number of tail items to render on this commit. */
   visibleCount: number;
-  /** True while progressive hydration has not yet reached the steady target. */
-  isHydrating: boolean;
   /** Immediately expand the visible window to at least `nextCount` (e.g. quote jump or load older). */
   expandToCount: (nextCount: number) => void;
 }
@@ -106,8 +104,6 @@ export function useProgressiveChatWindow({
   } else {
     visibleCount = Math.min(totalCount, Math.max(state.count, minRequiredCount));
   }
-
-  const isHydrating = totalCount > 0 && visibleCount < targetCount;
 
   useEffect(() => {
     if (totalCount <= 0) {
@@ -176,7 +172,6 @@ export function useProgressiveChatWindow({
 
   return {
     visibleCount,
-    isHydrating,
     expandToCount,
   };
 }

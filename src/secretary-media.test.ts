@@ -1,9 +1,11 @@
 import { strict as assert } from 'node:assert';
-import { readFile, stat, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { ChannelAttachment } from '@hikoo-core/ai-law-contracts';
-import type { Document } from '@hikoo-core/ai-scroll-spec';
+import { workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
 import { deferred, logger, pngUpload, secretaryFixture, until } from '../testing/groups.js';
 import { Members } from './members.js';
 import type { Secretary } from './secretary.js';
@@ -163,6 +165,60 @@ test('a chief cannot send unbound project files via the tool or a Markdown reply
   assert.equal(reply?.attachments?.length, 1);
   assert.deepEqual((outbound[3].attachments as ChannelAttachment[]).map(item => item.filename), ['co.png']);
   await assert.rejects(send(primaryImage), { code: 'FORBIDDEN' });
+});
+
+test('secretary screenshots use workspace paths in tool sends and Markdown replies', async t => {
+  const outbound: Document[] = [];
+  const f = await secretaryFixture(t, { writer: {} }, {
+    id: pluginId, call(method, params) {
+      if (method !== 'channel.deliver') return status;
+      outbound.push(params);
+      return { delivered: true, externalMessageIds: ['reply'] };
+    },
+  });
+  await f.bind('writer', 'main');
+  const { session } = await f.secretary('writer', 'session.attach', { nativeSessionId: 'attached', cwd: tmpdir() });
+  const ownWorkspace = join(f.dir, 'items', 'writer', 'workspace');
+  const projectTmp = workspacePaths(f.root).tmp, memberTmp = join(projectTmp, 'lead');
+  const shortLink = join(dirname(f.root), 'project-tmp');
+  await mkdir(memberTmp, { recursive: true });
+  await symlink(projectTmp, shortLink, 'dir');
+  const sandboxTmp = await mkdtemp(join(tmpdir(), 'hikoo-sandbox-'));
+  const publicImage = join(tmpdir(), 'written-outbound-' + randomUUID() + '.png');
+  t.after(() => Promise.all([rm(sandboxTmp, { recursive: true, force: true }), rm(publicImage, { force: true })]));
+  const allowed = [join(ownWorkspace, 'workspace.png'), join(shortLink, 'lead', 'project.png')];
+  const denied = [join(sandboxTmp, 'isolated.png'), publicImage];
+  const files = [...allowed, ...denied];
+  const data = files.map((_, i) => Buffer.concat([png, Buffer.from([i])]));
+  for (const [i, file] of files.entries()) await writeFile(file, data[i]);
+
+  const send = (path: string) => f.tool<{ sent: boolean }>(session.recordId!, 'send_attachment', { path });
+  for (const path of [...denied, tmpdir()]) await assert.rejects(send(path), { code: 'FORBIDDEN' });
+  assert.equal(outbound.length, 0);
+  for (const path of allowed) assert.equal((await send(path)).sent, true);
+
+  const text = files.map(path => '![preview](<' + path + '>)').join('\n');
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method !== 'harness.send') return call.call(this, method, params);
+    return Promise.resolve({ accepted: true, complete: true, text });
+  });
+  await f.secretary('writer', 'chat.send', { text: 'Show the screenshots' });
+  await until(() => outbound.length === 3);
+  const delivered = allowed.map((path, i) => [basename(path), data[i].toString('base64')]);
+  assert.deepEqual(outbound.map(row => (row.attachments as ChannelAttachment[] | undefined)
+    ?.map(({ filename, dataBase64 }) => [filename, dataBase64])), [[delivered[0]], [delivered[1]], delivered]);
+  const reply = (await f.state('writer')).chat.at(-1);
+  assert.equal(reply?.text, text);
+  assert.deepEqual(reply?.attachments?.map(image => image.name), allowed.map(path => basename(path)));
+  assert.equal(reply?.mediaAttachments, undefined);
+
+  const { tools } = await f.tools(session.recordId!) as { tools: { name: string; description: string }[] };
+  const description = tools.find(tool => tool.name === 'send_attachment')?.description ?? '';
+  const prompt = String((f.called('sessions.open').at(-1)?.extra as Document).systemPrompt);
+  assert.match(description, /workspace\/.*project workspace.*\/tmp.*\$TMPDIR/u);
+  assert.match(prompt, /send_attachment.*Markdown.*workspace\/.*项目工作区.*\/tmp.*\$TMPDIR/u);
+  await assert.rejects(stat(join(ownWorkspace, 'tmp')), { code: 'ENOENT' });
 });
 
 test('Markdown reply images stay text when the secretary cannot send local attachments', async t => {

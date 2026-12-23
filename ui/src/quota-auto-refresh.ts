@@ -437,11 +437,12 @@ export function selectRefreshedWorkspaceQuotaKeys(
   return keys;
 }
 
-export type QuotaRefreshOutcome = "refreshed" | "kept-cache" | "no-cache" | "empty";
+export type QuotaRefreshOutcome = "refreshed" | "partial" | "kept-cache" | "no-cache" | "empty";
 
 /**
  * Classifies the manual quota refresh result:
- * - `refreshed`: at least one fresh valid snapshot came back.
+ * - `refreshed`: every queried snapshot came back fresh and valid.
+ * - `partial`: some snapshots came back fresh, while others stayed cached/failed/empty.
  * - `kept-cache`: nothing fresher than before, and a prior cached snapshot existed.
  * - `no-cache`: nothing fresher and no cached snapshot was ever held (first query failed / empty record).
  * - `empty`: the backend reported zero queryable snapshots.
@@ -452,7 +453,8 @@ export function resolveQuotaRefreshOutcome(input: {
   hasPriorCache: boolean;
 }): QuotaRefreshOutcome {
   if (input.totalSnapshots === 0) return "empty";
-  if (input.freshCount > 0) return "refreshed";
+  if (input.freshCount >= input.totalSnapshots) return "refreshed";
+  if (input.freshCount > 0) return "partial";
   return input.hasPriorCache ? "kept-cache" : "no-cache";
 }
 
@@ -479,6 +481,18 @@ export function formatQuotaRefreshFeedback(input: {
         input.target === "secretary"
           ? t("written.quota.refreshSecretaryDone", "已刷新秘书额度。")
           : t("written.quota.refreshMembersDone", "已刷新成员额度。"),
+    };
+  }
+  if (outcome === "partial") {
+    const rest = Math.max(0, input.totalSnapshots - input.freshCount);
+    return {
+      outcome,
+      error: true,
+      text: t(
+        "written.quota.refreshMembersPartial",
+        "成员额度刷新部分完成：{fresh} 项成功，{rest} 项未更新。",
+        { fresh: input.freshCount, rest },
+      ),
     };
   }
   if (outcome === "kept-cache") {

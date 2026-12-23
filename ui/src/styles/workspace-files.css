@@ -282,6 +282,10 @@
   border-radius: var(--sp-radius-s);
   color: var(--sp-ink);
   transition: background-color 130ms ease;
+  /* A changed-files list can hold thousands of rows; those off screen are not laid out. */
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 24px;
+  overflow-clip-margin: 4px;
 }
 
 .written-file-row.is-hidden-entry {

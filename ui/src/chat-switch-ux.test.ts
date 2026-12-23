@@ -912,6 +912,61 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
     });
   });
 
+  it("lists file names before folder sizes are known and drops what arrives for another workspace", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { WorkspaceFilesPanel }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./WorkspaceFilesPanel.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const pending: Array<{ key: string; finish: () => void }> = [];
+      const bridge = createFakeBridge((_method, params) => {
+        const p = params as { workspaceId: string; relativePath?: string; shallow?: boolean };
+        const at = p.relativePath ? `${p.relativePath}/` : "";
+        const name = `${p.workspaceId}-dir`;
+        const listing = {
+          workspaceId: p.workspaceId, rootPath: "/ws", relativePath: p.relativePath ?? "", hasDocsDir: false, hiddenCount: 0, repos: [],
+          entries: [{ name, relativePath: at + name, kind: "dir", size: p.shallow ? 0 : 2048, sizePartial: p.shallow, mtime: "2026-12-23T00:00:00.000Z" }],
+        };
+        return new Promise((resolve) => {
+          pending.push({ key: `${p.workspaceId}:${p.relativePath ?? ""}:${p.shallow ? "names" : "full"}`, finish: () => resolve(listing) });
+        });
+      });
+      const root = createRoot(container as unknown as Element);
+      const show = (workspaceId: string) => React.act(async () => {
+        root.render(React.createElement(UiBridgeProvider, {
+          bridge,
+          children: React.createElement(PaperToastProvider, { children: React.createElement(WorkspaceFilesPanel, { workspaceId, active: true }) }),
+        }));
+      });
+      const answer = async (key: string) => {
+        const index = pending.findIndex((call) => call.key === key);
+        assert.ok(index >= 0, `${key} was not asked, only ${pending.map((call) => call.key).join(", ")}`);
+        const [call] = pending.splice(index, 1);
+        await React.act(async () => { call.finish(); });
+      };
+      const rows = () => findElements(container, (el) => el.hasAttribute("data-file-path")).map((row) =>
+        [row.getAttribute("data-file-path"), findElements(row, (el) => el.classList.contains("written-file-size"))[0]!.textContent]);
+      try {
+        await show("a");
+        assert.deepEqual(pending.map((call) => call.key), ["a::names"], "the folder is listed once");
+        await answer("a::names");
+        assert.deepEqual(rows(), [["a-dir", "—"]]);
+        await answer("a::full");
+        assert.deepEqual(rows(), [["a-dir", "2.0 KB"]]);
+
+        await React.act(async () => { dispatchClick(findElements(container, (el) => el.classList.contains("written-file-main"))[0]!); });
+        await show("b");
+        await answer("a:a-dir:names");
+        await answer("b::names");
+        assert.deepEqual(rows(), [["b-dir", "—"]]);
+        assert.deepEqual(pending.map((call) => call.key), ["b::full"], "the folder of the other workspace is not measured any more");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
   it("Three-surface real React 19 render: ChatTimeline, SecretaryChatList, and RelayWorkspaceView each render strictly 18 rows on frame 1 (out of 80) and hydrate to 60/80 via rAF", async () => {
     ensureUnifiedReactAndTerminalStub();
     const [{ PaperToastProvider, UiBridgeProvider }, { ChatPreviews }, { ChatTimeline }, { SecretaryChatList }, { RelayWorkspaceView }] = await Promise.all([

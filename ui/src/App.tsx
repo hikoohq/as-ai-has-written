@@ -66,6 +66,7 @@ import {
   type OnboardingIntentDedupeRecord,
 } from "./onboarding-nav.js";
 import { SecretaryPage } from "./SecretaryPage.js";
+import { SectionHost } from "./SectionHost.js";
 import {
   pickFallbackSecretaryId,
   reconcileChatSecretarySelection,
@@ -2029,136 +2030,106 @@ export function App() {
               )}
 
               {(activeSection === "secretary" || mountedSections.has("secretary")) && (
-                <div
-                  className="written-section-host"
-                  hidden={activeSection !== "secretary"}
-                  inert={activeSection !== "secretary" || undefined}
-                >
-                  <SurfaceScopeProvider active={activeSection === "secretary" && viewVisible}>
-                    <SecretaryPage
-                      catalog={enrichedCatalog}
-                      loaded={loaded}
-                      guideTrigger={guideTrigger}
-                      catalogSuccessSeq={catalogSuccessSeq}
-                      standardIdentities={standardIdentities}
-                      initialSecretaryId={focusSecretary?.id ?? null}
-                      initialSecretarySeq={focusSecretary?.seq ?? 0}
-                      initialSecretarySubTab={focusSecretary?.subTab ?? null}
-                      initialSecretaryFocus={focusSecretary?.focus ?? null}
-                      initialTab={focusSecretaryTab?.tab ?? null}
-                      initialTabSeq={focusSecretaryTab?.seq ?? 0}
-                      onboardingCreateRequest={onboardingCreateSecretary}
-                      onOnboardingCreateHandled={(seq) => {
-                        setOnboardingCreateSecretary((prev) => (prev?.seq === seq ? null : prev));
-                      }}
-                      secretarySignal={secretaryEditorSignal}
-                      sectionEpoch={sectionEpoch}
-                      active={activeSection === "secretary" && viewVisible}
-                      onNavigateSection={navigateSection}
-                      onRefreshCatalog={refreshCatalogVoid}
-                      onSessionDeleted={handleSessionDeleted}
-                      onStatus={setStatus}
-                    />
-                  </SurfaceScopeProvider>
-                </div>
+                <SectionHost active={activeSection === "secretary"} visible={viewVisible}>
+                  <SecretaryPage
+                    catalog={enrichedCatalog}
+                    loaded={loaded}
+                    guideTrigger={guideTrigger}
+                    catalogSuccessSeq={catalogSuccessSeq}
+                    standardIdentities={standardIdentities}
+                    initialSecretaryId={focusSecretary?.id ?? null}
+                    initialSecretarySeq={focusSecretary?.seq ?? 0}
+                    initialSecretarySubTab={focusSecretary?.subTab ?? null}
+                    initialSecretaryFocus={focusSecretary?.focus ?? null}
+                    initialTab={focusSecretaryTab?.tab ?? null}
+                    initialTabSeq={focusSecretaryTab?.seq ?? 0}
+                    onboardingCreateRequest={onboardingCreateSecretary}
+                    onOnboardingCreateHandled={(seq) => {
+                      setOnboardingCreateSecretary((prev) => (prev?.seq === seq ? null : prev));
+                    }}
+                    secretarySignal={secretaryEditorSignal}
+                    sectionEpoch={sectionEpoch}
+                    active={activeSection === "secretary" && viewVisible}
+                    onNavigateSection={navigateSection}
+                    onRefreshCatalog={refreshCatalogVoid}
+                    onSessionDeleted={handleSessionDeleted}
+                    onStatus={setStatus}
+                  />
+                </SectionHost>
               )}
 
               {(activeSection === "groups" || mountedSections.has("groups")) && (
-                <div
-                  className="written-section-host"
-                  hidden={activeSection !== "groups"}
-                  inert={activeSection !== "groups" || undefined}
-                >
-                  <SurfaceScopeProvider active={activeSection === "groups" && viewVisible}>
-                    <GroupsConfigPage
-                      catalog={enrichedCatalog}
-                      loaded={loaded}
-                      guideTrigger={guideTrigger}
-                      initialWorkspaceId={focusWorkspace?.id ?? null}
-                      initialWorkspaceSeq={focusWorkspace?.seq ?? 0}
-                      initialTab={focusWorkspace?.tab ?? null}
-                      initialMemberId={focusWorkspace?.memberId ?? null}
-                      createPrefill={groupCreatePrefill}
-                      onCreatePrefillHandled={(seq) => {
-                        setGroupCreatePrefill((prev) => (prev?.seq === seq ? null : prev));
-                      }}
-                      active={activeSection === "groups" && viewVisible}
-                      groupsConfigSignal={groupsConfigSignal}
-                      sectionEpoch={sectionEpoch}
-                      onNavigateSection={navigateSection}
-                      onHandoffToGroup={handoffTaskToExistingGroup}
-                      onRefreshCatalog={refreshCatalogVoid}
-                      onStatus={setStatus}
-                    />
-                  </SurfaceScopeProvider>
-                </div>
+                <SectionHost active={activeSection === "groups"} visible={viewVisible}>
+                  <GroupsConfigPage
+                    catalog={enrichedCatalog}
+                    loaded={loaded}
+                    guideTrigger={guideTrigger}
+                    initialWorkspaceId={focusWorkspace?.id ?? null}
+                    initialWorkspaceSeq={focusWorkspace?.seq ?? 0}
+                    initialTab={focusWorkspace?.tab ?? null}
+                    initialMemberId={focusWorkspace?.memberId ?? null}
+                    createPrefill={groupCreatePrefill}
+                    onCreatePrefillHandled={(seq) => {
+                      setGroupCreatePrefill((prev) => (prev?.seq === seq ? null : prev));
+                    }}
+                    active={activeSection === "groups" && viewVisible}
+                    groupsConfigSignal={groupsConfigSignal}
+                    sectionEpoch={sectionEpoch}
+                    onNavigateSection={navigateSection}
+                    onHandoffToGroup={handoffTaskToExistingGroup}
+                    onRefreshCatalog={refreshCatalogVoid}
+                    onStatus={setStatus}
+                  />
+                </SectionHost>
               )}
 
               {(activeSection === "templates" || mountedSections.has("templates")) && (
-                <div
-                  className="written-section-host"
-                  hidden={activeSection !== "templates"}
-                  inert={activeSection !== "templates" || undefined}
-                >
-                  <SurfaceScopeProvider active={activeSection === "templates" && viewVisible}>
-                    <TemplatesPage
-                      catalog={enrichedCatalog}
-                      loaded={loaded}
-                      guideTrigger={guideTrigger}
-                      initialTab={focusTemplatesTab?.tab}
-                      initialTabSeq={focusTemplatesTab?.seq ?? 0}
-                      handoffRequest={templateHandoffRequest}
-                      onHandoffHandled={(seq) => {
-                        setTemplateHandoffRequest((prev) => (prev?.seq === seq ? null : prev));
-                      }}
-                      onboardingBrowseRequest={onboardingBrowseTemplates}
-                      onOnboardingBrowseHandled={(seq) => {
-                        setOnboardingBrowseTemplates((prev) => (prev?.seq === seq ? null : prev));
-                      }}
-                      sectionEpoch={sectionEpoch}
-                      active={activeSection === "templates" && viewVisible}
-                      onNavigateSection={navigateSection}
-                      onRefreshCatalog={refreshCatalogVoid}
-                      onStatus={setStatus}
-                    />
-                  </SurfaceScopeProvider>
-                </div>
+                <SectionHost active={activeSection === "templates"} visible={viewVisible}>
+                  <TemplatesPage
+                    catalog={enrichedCatalog}
+                    loaded={loaded}
+                    guideTrigger={guideTrigger}
+                    initialTab={focusTemplatesTab?.tab}
+                    initialTabSeq={focusTemplatesTab?.seq ?? 0}
+                    handoffRequest={templateHandoffRequest}
+                    onHandoffHandled={(seq) => {
+                      setTemplateHandoffRequest((prev) => (prev?.seq === seq ? null : prev));
+                    }}
+                    onboardingBrowseRequest={onboardingBrowseTemplates}
+                    onOnboardingBrowseHandled={(seq) => {
+                      setOnboardingBrowseTemplates((prev) => (prev?.seq === seq ? null : prev));
+                    }}
+                    sectionEpoch={sectionEpoch}
+                    active={activeSection === "templates" && viewVisible}
+                    onNavigateSection={navigateSection}
+                    onRefreshCatalog={refreshCatalogVoid}
+                    onStatus={setStatus}
+                  />
+                </SectionHost>
               )}
 
               {(activeSection === "historian" || mountedSections.has("historian")) && (
-                <div
-                  className="written-section-host"
-                  hidden={activeSection !== "historian"}
-                  inert={activeSection !== "historian" || undefined}
-                >
-                  <SurfaceScopeProvider active={activeSection === "historian" && viewVisible}>
-                    <HistorianPage
-                      active={activeSection === "historian" && viewVisible}
-                      historianSignal={historianSignal}
-                      jobsSignal={historianJobsSignal}
-                      knowledgeSignal={knowledgeSignal}
-                      liveJobEvent={liveDistillJob}
-                      focusRequest={focusHistorian}
-                      onStatus={setStatus}
-                    />
-                  </SurfaceScopeProvider>
-                </div>
+                <SectionHost active={activeSection === "historian"} visible={viewVisible}>
+                  <HistorianPage
+                    active={activeSection === "historian" && viewVisible}
+                    historianSignal={historianSignal}
+                    jobsSignal={historianJobsSignal}
+                    knowledgeSignal={knowledgeSignal}
+                    liveJobEvent={liveDistillJob}
+                    focusRequest={focusHistorian}
+                    onStatus={setStatus}
+                  />
+                </SectionHost>
               )}
 
               {(activeSection === "usage" || mountedSections.has("usage")) && (
-                <div
-                  className="written-section-host"
-                  hidden={activeSection !== "usage"}
-                  inert={activeSection !== "usage" || undefined}
-                >
-                  <SurfaceScopeProvider active={activeSection === "usage" && viewVisible}>
-                    <UsageOverviewPage
-                      active={activeSection === "usage" && viewVisible}
-                      focusRequest={focusUsage}
-                      onStatus={setStatus}
-                    />
-                  </SurfaceScopeProvider>
-                </div>
+                <SectionHost active={activeSection === "usage"} visible={viewVisible}>
+                  <UsageOverviewPage
+                    active={activeSection === "usage" && viewVisible}
+                    focusRequest={focusUsage}
+                    onStatus={setStatus}
+                  />
+                </SectionHost>
               )}
             </div>
       </section>

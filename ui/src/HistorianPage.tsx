@@ -156,7 +156,6 @@ function HistorianPageEnabled({
   const [echoesError, setEchoesError] = useState<string | null>(null);
   const [selectedEchoIds, setSelectedEchoIds] = useState<string[]>([]);
 
-  const loadedOnceRef = useRef(false);
   const lastFocusSeqRef = useRef(0);
   const echoesSeqRef = useRef(0);
 
@@ -207,25 +206,16 @@ function HistorianPageEnabled({
   }, [bridge, onStatus]);
 
   useEffect(() => {
-    if (!active && !loadedOnceRef.current) return;
-    loadedOnceRef.current = true;
-    void Promise.all([loadConfig(), loadKnowledge(), loadJobs()]);
-  }, [active, loadConfig, loadJobs, loadKnowledge]);
+    if (active) void loadConfig();
+  }, [active, historianSignal, loadConfig]);
 
   useEffect(() => {
-    if (!loadedOnceRef.current || !historianSignal) return;
-    void loadConfig();
-  }, [historianSignal, loadConfig]);
+    if (active) void loadJobs();
+  }, [active, jobsSignal, loadJobs]);
 
   useEffect(() => {
-    if (!loadedOnceRef.current || !jobsSignal) return;
-    void loadJobs();
-  }, [jobsSignal, loadJobs]);
-
-  useEffect(() => {
-    if (!loadedOnceRef.current || !knowledgeSignal) return;
-    void loadKnowledge();
-  }, [knowledgeSignal, loadKnowledge]);
+    if (active) void loadKnowledge();
+  }, [active, knowledgeSignal, loadKnowledge]);
 
   useEffect(() => {
     if (!focusRequest || focusRequest.seq === lastFocusSeqRef.current) return;

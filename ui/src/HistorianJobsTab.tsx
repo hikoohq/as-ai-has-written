@@ -194,6 +194,15 @@ export function HistorianJobsTab({
     }
   }, [liveJobEvent, loadSnapshot, selectedJobId]);
 
+  // Live events are missed while the page is hidden or the daemon restarts; the list tells.
+  const listedState = jobs.find((job) => job.jobId === selectedJobId)?.state;
+  const shownState = snapshotMatchesSelection ? snapshot?.state : undefined;
+  const shownStateRef = useRef(shownState);
+  shownStateRef.current = shownState;
+  useEffect(() => {
+    if (listedState && shownStateRef.current && listedState !== shownStateRef.current) void loadSnapshot(selectedJobId);
+  }, [jobs, listedState, loadSnapshot, selectedJobId]);
+
   const targetOptions = useMemo<TargetOption[]>(() => {
     const out: TargetOption[] = [
       {

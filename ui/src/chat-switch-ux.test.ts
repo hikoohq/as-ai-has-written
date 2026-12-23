@@ -912,6 +912,79 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
     });
   });
 
+  it("does not redraw a hidden section and brings it up to date when it is shown", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ useSurfaceScopeActive }, { SectionHost }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./SectionHost.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const drawn: string[] = [];
+      function Page({ value }: { value: number }) {
+        drawn.push(`${value}:${useSurfaceScopeActive() ? "shown" : "hidden"}`);
+        return null;
+      }
+      const root = createRoot(container as unknown as Element);
+      const show = (active: boolean, value: number, visible = true) => React.act(async () => {
+        root.render(React.createElement(SectionHost, { active, visible, children: React.createElement(Page, { value }) }));
+      });
+      try {
+        await show(true, 1);
+        await show(false, 2);
+        await show(false, 3);
+        await show(false, 4, false);
+        assert.deepEqual(drawn, ["1:shown", "2:hidden"]);
+        assert.equal(container.childNodes.length, 1);
+        await show(true, 5);
+        await show(true, 6, false);
+        assert.deepEqual(drawn.slice(2), ["5:shown", "6:hidden"]);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("reloads the open distill job when the list shows a state the page has not seen", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { HistorianJobsTab }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./HistorianJobsTab.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      let state = "running";
+      const asked: string[] = [];
+      const job = () => ({ jobId: "job-1", state, createdAt: "2026-12-23T00:00:00.000Z", updatedAt: "2026-12-23T00:00:00.000Z" });
+      const bridge = createFakeBridge(async (method) => {
+        asked.push(method);
+        return job();
+      });
+      const root = createRoot(container as unknown as Element);
+      const show = () => React.act(async () => {
+        root.render(React.createElement(UiBridgeProvider, {
+          bridge,
+          children: React.createElement(PaperToastProvider, {
+            children: React.createElement(HistorianJobsTab, {
+              jobs: [job()], workspaceNames: {}, config: null, onRefreshJobs: () => {}, onOpenDistillDrawer: () => {}, onDraftSaved: () => {}, onStatus: () => {},
+            } as unknown as React.ComponentProps<typeof HistorianJobsTab>),
+          }),
+        }));
+      });
+      const loads = () => asked.filter((method) => method === "historian.jobs.get").length;
+      try {
+        await show();
+        await show();
+        assert.equal(loads(), 1);
+        state = "failed";
+        await show();
+        assert.equal(loads(), 2);
+        await show();
+        assert.equal(loads(), 2);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
   it("lists file names before folder sizes are known and drops what arrives for another workspace", async () => {
     ensureUnifiedReactAndTerminalStub();
     const [{ PaperToastProvider, UiBridgeProvider }, { WorkspaceFilesPanel }] = await Promise.all([

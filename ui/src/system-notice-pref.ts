@@ -1,4 +1,14 @@
 import type { UnreportedTurnNotice } from "../../src/live-turns.js";
+import {
+  classifyGroupSystemNotice,
+  classifySecretarySystemNotice,
+  LEGACY_PATROL_JSON_RE,
+  type GroupDeliveryHint,
+  type GroupNoticeInput,
+  type SecretaryNoticeInput,
+} from "./system-notice-tiers.js";
+
+export { LEGACY_PATROL_JSON_RE };
 
 export const HIDDEN_DELIVERY_REASONS = new Set([
   "IDLE_REMINDER_CANCELLED",
@@ -206,38 +216,30 @@ export function subscribeHideSystemNotices(listener: Listener): () => void {
   };
 }
 
-export const LEGACY_PATROL_JSON_RE = /^定时巡检[：:]\s*(\[[\s\S]*)$/;
-
-const HIDEABLE_SECRETARY_SYSTEM_KINDS = new Set<string>([
-  "patrol",
-  "quota-alert",
-  "channel-delivery-failed",
-]);
-
 /**
- * Strict noise whitelist for secretary private chat:
- * ONLY `role === "system"` notices whose `kind` is an explicit low-signal system event
- * (`patrol`, `quota-alert`, `channel-delivery-failed`, or legacy patrol JSON)
- * may be hidden.
- * Real `group-reply` messages, `action-result` receipts, `escalation`, `team-plan`,
- * unknown kinds, user messages, real secretary replies, approvals, live turns, and
- * TUI history are NEVER hidden.
+ * Low-noise filter predicate for secretary private chat:
+ * Delegates strictly to the 4-tier system notice classifier's `lowNoiseHideable` flag
+ * (`patrol`, legacy patrol JSON, and `scheduled-task` only).
+ * Alerts (`quota-alert`, `channel-delivery-failed`, `turn-failed`, `escalation`, failed actions),
+ * collaboration/handoff cards (`group-reply`, `team-plan`, `recovery`), action receipts,
+ * unknown system notices, user messages, and real secretary replies are NEVER hidden.
  */
-export function isSecretarySystemNotice(msg: { role: string; kind?: string; text?: string }): boolean {
-  if (msg.role !== "system") return false;
-  if (typeof msg.kind === "string" && msg.kind.length > 0) {
-    return HIDEABLE_SECRETARY_SYSTEM_KINDS.has(msg.kind);
-  }
-  return typeof msg.text === "string" && LEGACY_PATROL_JSON_RE.test(msg.text.trim());
+export function isSecretarySystemNotice(msg: SecretaryNoticeInput): boolean {
+  return classifySecretarySystemNotice(msg)?.lowNoiseHideable ?? false;
 }
 
 /**
- * Strict single-condition predicate for project group chat:
- * ONLY `from === "system"` messages may be hidden (including IdleWatch notices).
- * User, secretary, and member messages are NEVER matched.
+ * Low-noise filter predicate for project group chat:
+ * Delegates strictly to the 4-tier group notice classifier's `lowNoiseHideable` flag
+ * (scheduled patrol wakes / scheduled tasks and Level-1 routine idle reminders only).
+ * Tier 2 handoff/lifecycle cards, Tier 3 stall/sandbox/delivery alerts, Tier 4 rejected notices,
+ * unknown system messages, and all user/secretary/member messages are NEVER hidden.
  */
-export function isGroupSystemNotice(msg: { from: string }): boolean {
-  return msg.from === "system";
+export function isGroupSystemNotice(
+  msg: GroupNoticeInput,
+  deliveries?: readonly GroupDeliveryHint[],
+): boolean {
+  return classifyGroupSystemNotice(msg, deliveries)?.lowNoiseHideable ?? false;
 }
 
 /**

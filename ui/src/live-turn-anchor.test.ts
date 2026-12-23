@@ -271,4 +271,176 @@ describe("#7/#12 live-turn anchoring, persisted reply sorting, and group multi-p
       false,
     );
   });
+
+  it("pins streaming liveTurn and persisted secretary reply below same-turn action-result receipts (seq 1659 -> 1660..1667 -> 1668)", () => {
+    type SecMsg = {
+      id: string;
+      role: "user" | "system" | "secretary";
+      kind?: string;
+      seq: number;
+      anchorSeq?: number;
+    };
+    const secRank = (m: SecMsg) =>
+      m.role === "secretary" ? 2 : m.role === "system" && typeof m.anchorSeq === "number" ? 1 : 0;
+    const secInfo = (m: SecMsg) => ({
+      maxSeq: m.seq,
+      anchorSeq: m.role === "secretary" || (m.role === "system" && typeof m.anchorSeq === "number") ? m.anchorSeq : undefined,
+      ids: [m.id],
+      isProcessNotice: m.role !== "user",
+    });
+
+    const user1659: SecMsg = { id: "u-1659", role: "user", seq: 1659 };
+    const receipts: SecMsg[] = Array.from({ length: 8 }, (_, idx) => ({
+      id: `sys-${1660 + idx}`,
+      role: "system",
+      kind: "action-result",
+      seq: 1660 + idx,
+    }));
+    const reply1668: SecMsg = { id: "sec-1668", role: "secretary", seq: 1668, anchorSeq: 1659 };
+
+    // 1. Incremental streaming: receipts arrive 0..8 one by one; liveTurn stays pinned at the tail (with anchorSeq or first-frame messageId only).
+    for (let count = 0; count <= receipts.length; count += 1) {
+      const current = [user1659, ...receipts.slice(0, count)];
+      assert.equal(
+        resolveSequencedLiveTurnIndex(current, { messageId: "u-1659", anchorSeq: 1659, parts: [] }, secInfo),
+        current.length,
+        `anchorSeq liveTurn must stay pinned at tail with ${count} receipts`,
+      );
+      assert.equal(
+        resolveSequencedLiveTurnIndex(current, { messageId: "u-1659", parts: [] }, secInfo),
+        current.length,
+        `first-frame messageId-only liveTurn must stay pinned at tail with ${count} receipts`,
+      );
+    }
+
+    // 2. Folded renderItems view (1 user row + 1 folded 8-item action-batch): liveTurn also lands at tail (index 2).
+    const foldedRenderItems = [
+      { maxSeq: 1659, ids: ["u-1659"], isProcessNotice: false },
+      { maxSeq: 1667, ids: receipts.map((r) => r.id), isProcessNotice: true },
+    ];
+    assert.equal(
+      resolveSequencedLiveTurnIndex(
+        foldedRenderItems,
+        { messageId: "u-1659", anchorSeq: 1659, parts: [] },
+        (item) => item,
+        { allPersistedEntries: [user1659, ...receipts].map((m) => ({ seq: m.seq, id: m.id })) },
+      ),
+      2,
+    );
+
+    // 3. Persisted / reloaded order: [1659, 1660..1667, 1668] (zero inversion, zero jump from streaming to persisted).
+    const sorted = sortSequencedChatByAnchor([user1659, ...receipts, reply1668], secRank, {
+      isUserInterjection: (m) => m.role === "user",
+    });
+    assert.deepEqual(
+      sorted.map((m) => m.seq),
+      [1659, 1660, 1661, 1662, 1663, 1664, 1665, 1666, 1667, 1668],
+    );
+  });
+
+  it("truncates earlier turn strictly above a genuine user interjection and handles out-of-window pagination cleanly", () => {
+    type SecMsg = {
+      id: string;
+      role: "user" | "system" | "secretary";
+      kind?: string;
+      seq: number;
+      anchorSeq?: number;
+    };
+    const secRank = (m: SecMsg) =>
+      m.role === "secretary" ? 2 : m.role === "system" && typeof m.anchorSeq === "number" ? 1 : 0;
+    const secInfo = (m: SecMsg) => ({
+      maxSeq: m.seq,
+      anchorSeq: m.role === "secretary" || (m.role === "system" && typeof m.anchorSeq === "number") ? m.anchorSeq : undefined,
+      ids: [m.id],
+      isProcessNotice: m.role !== "user",
+    });
+
+    // Mid-turn genuine user interjection at seq=1663
+    const base: SecMsg[] = [
+      { id: "u-1659", role: "user", seq: 1659 },
+      { id: "sys-1660", role: "system", kind: "action-result", seq: 1660 },
+      { id: "sys-1661", role: "system", kind: "action-result", seq: 1661 },
+      { id: "sys-1662", role: "system", kind: "action-result", seq: 1662 },
+      { id: "u-1663", role: "user", seq: 1663 },
+      { id: "sys-1664", role: "system", kind: "action-result", seq: 1664 },
+      { id: "sys-1665", role: "system", kind: "action-result", seq: 1665 },
+    ];
+
+    // Turn 1 streaming (anchorSeq=1659 or messageId="u-1659") lands after 1662 and strictly before 1663 user interjection (index 4).
+    assert.equal(
+      resolveSequencedLiveTurnIndex(base, { messageId: "u-1659", anchorSeq: 1659, parts: [] }, secInfo),
+      4,
+    );
+    assert.equal(
+      resolveSequencedLiveTurnIndex(base, { messageId: "u-1659", parts: [] }, secInfo),
+      4,
+    );
+
+    // Persisted Turn 1 reply (1666, anchorSeq=1659) + anchored system note (1666.5 -> use integer seq 1666/1667) + Turn 2 reply (1668, anchorSeq=1663).
+    const persistedBoth: SecMsg[] = [
+      ...base,
+      { id: "steer-1666", role: "system", kind: "action-result", seq: 1666, anchorSeq: 1659 },
+      { id: "sec-1667", role: "secretary", seq: 1667, anchorSeq: 1659 },
+    ];
+    const sortedAfterTurn1 = sortSequencedChatByAnchor(persistedBoth, secRank, {
+      isUserInterjection: (m) => m.role === "user",
+    });
+    assert.deepEqual(
+      sortedAfterTurn1.map((m) => m.id),
+      ["u-1659", "sys-1660", "sys-1661", "sys-1662", "steer-1666", "sec-1667", "u-1663", "sys-1664", "sys-1665"],
+    );
+
+    // Turn 2 streaming (anchorSeq=1663) lands at tail (after sys-1665, index 9).
+    assert.equal(
+      resolveSequencedLiveTurnIndex(sortedAfterTurn1, { messageId: "u-1663", anchorSeq: 1663, parts: [] }, secInfo),
+      9,
+    );
+
+    const withTurn2Reply = sortSequencedChatByAnchor(
+      [...persistedBoth, { id: "sec-1668", role: "secretary", seq: 1668, anchorSeq: 1663 }],
+      secRank,
+      { isUserInterjection: (m) => m.role === "user" },
+    );
+    assert.deepEqual(
+      withTurn2Reply.map((m) => m.id),
+      ["u-1659", "sys-1660", "sys-1661", "sys-1662", "steer-1666", "sec-1667", "u-1663", "sys-1664", "sys-1665", "sec-1668"],
+    );
+
+    // Out-of-window pagination [1662..1668] missing trigger 1659:
+    const partialWindow: SecMsg[] = [
+      { id: "sys-1662", role: "system", kind: "action-result", seq: 1662 },
+      { id: "u-1663", role: "user", seq: 1663 },
+      { id: "sys-1664", role: "system", kind: "action-result", seq: 1664 },
+      { id: "sys-1665", role: "system", kind: "action-result", seq: 1665 },
+    ];
+    // With hasMore=true, out-of-window streaming falls back to tail; with hasMore=false, causal guard blocks (-1).
+    assert.equal(
+      resolveSequencedLiveTurnIndex(partialWindow, { messageId: "u-1659", anchorSeq: 1659, parts: [] }, secInfo, { hasMore: true }),
+      partialWindow.length,
+    );
+    assert.equal(
+      resolveSequencedLiveTurnIndex(partialWindow, { messageId: "u-1659", anchorSeq: 1659, parts: [] }, secInfo, { hasMore: false }),
+      -1,
+    );
+    // Persisted reply 1667 (anchorSeq=1659 < minWindowSeq=1662) stays at tail until older page loads.
+    const partialCompleted: SecMsg[] = [
+      ...partialWindow,
+      { id: "sec-1667", role: "secretary", seq: 1667, anchorSeq: 1659 },
+    ];
+    assert.deepEqual(
+      sortSequencedChatByAnchor(partialCompleted, secRank, { isUserInterjection: (m) => m.role === "user" }).map((m) => m.id),
+      ["sys-1662", "u-1663", "sys-1664", "sys-1665", "sec-1667"],
+    );
+    // Prepending older page [1659..1661] restores sec-1667 cleanly above u-1663.
+    const afterLoadOlder: SecMsg[] = [
+      { id: "u-1659", role: "user", seq: 1659 },
+      { id: "sys-1660", role: "system", kind: "action-result", seq: 1660 },
+      { id: "sys-1661", role: "system", kind: "action-result", seq: 1661 },
+      ...partialCompleted,
+    ];
+    assert.deepEqual(
+      sortSequencedChatByAnchor(afterLoadOlder, secRank, { isUserInterjection: (m) => m.role === "user" }).map((m) => m.id),
+      ["u-1659", "sys-1660", "sys-1661", "sys-1662", "sec-1667", "u-1663", "sys-1664", "sys-1665"],
+    );
+  });
 });

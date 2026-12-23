@@ -75,7 +75,11 @@ import {
 import { clearNoticeIfMatching } from "./seat-resume-notice.js";
 import { ProgressBar } from "./ProgressBar.js";
 import { ProgressEditorDrawer } from "./ProgressEditorDrawer.js";
-import { isGroupSystemNotice } from "./system-notice-pref.js";
+import {
+  collectFullyCancelledMessageIds,
+  HIDDEN_DELIVERY_REASONS,
+  isGroupSystemNotice,
+} from "./system-notice-pref.js";
 import { buildHideSystemNoticesMenuItem, useHideSystemNotices } from "./SystemNoticeToggle.js";
 import { t } from "./i18n.js";
 import { readQuoteDraft, saveQuoteDraft } from "./composer-drafts.js";
@@ -579,9 +583,24 @@ export function GroupWorkspaceView({
 
   const hiddenSystemCount = useMemo(() => {
     if (!hideSystemNotices) return 0;
+    const events = timelineChat?.events ?? [];
+    const latestDelivery = new Map<string, Extract<(typeof events)[number], { type: "delivery" }>>();
+    for (const ev of events) {
+      if (ev.type === "delivery") latestDelivery.set(`${ev.messageId}\0${ev.to}`, ev);
+    }
+    const cancelledIds = collectFullyCancelledMessageIds(latestDelivery.values());
+    const byMsg = new Map<string, Array<Extract<(typeof events)[number], { type: "delivery" }>>>();
+    for (const del of latestDelivery.values()) {
+      if (del.reason && HIDDEN_DELIVERY_REASONS.has(del.reason)) continue;
+      const list = byMsg.get(del.messageId) ?? [];
+      list.push(del);
+      byMsg.set(del.messageId, list);
+    }
     let count = 0;
-    for (const ev of timelineChat?.events ?? []) {
-      if (ev.type === "message" && isGroupSystemNotice(ev)) count += 1;
+    for (const ev of events) {
+      if (ev.type === "message" && !cancelledIds.has(ev.id) && isGroupSystemNotice(ev, byMsg.get(ev.id))) {
+        count += 1;
+      }
     }
     return count;
   }, [timelineChat?.events, hideSystemNotices]);

@@ -59,6 +59,20 @@ import {
   messageSenderKey,
   resolveDeliveryStatusInfo,
 } from "./system-notice-pref.js";
+import {
+  isLongNoticeBody,
+  segmentGroupTimelineItems,
+  truncateSingleLine,
+  type GroupNoticeClassification,
+  type GroupRenderBlock,
+} from "./system-notice-tiers.js";
+import {
+  SystemNoticeTier1Strip,
+  SystemNoticeTier2Card,
+  SystemNoticeTier3AlertCard,
+  SystemNoticeTier4QuietStrip,
+  type Tier1DrawerEntry,
+} from "./SystemNoticeCards.js";
 import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
 import { readChatScrollAnchor, resolveVisibleAnchorId, useChatScrollAnchor } from "./useChatScrollAnchor.js";
 import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
@@ -700,6 +714,315 @@ const ChatMessageRow = memo(function ChatMessageRow({
   );
 }, areChatRowPropsEqual);
 
+const GroupSystemNoticeBlock = memo(function GroupSystemNoticeBlock({
+  block,
+  memberNames,
+  secretaryNames,
+  primarySecretaryId,
+  coSecretaryIds,
+  knownDocNames,
+  quoteFlashed,
+  onOpenDoc,
+  onFileLink,
+  onExternalLink,
+  onOpenWorkspaceSettings,
+}: {
+  block: Extract<GroupRenderBlock<ChatRowItem>, { type: "system-single" | "system-batch" }>;
+  memberNames: ReadonlyMap<string, string>;
+  secretaryNames?: ReadonlyMap<string, string>;
+  primarySecretaryId?: string;
+  coSecretaryIds?: readonly string[];
+  knownDocNames: ReadonlySet<string>;
+  quoteFlashed: boolean;
+  onOpenDoc: (name: string) => void;
+  onFileLink?: (file: FileLinkTarget) => void;
+  onExternalLink?: (url: string) => void;
+  onOpenWorkspaceSettings?: () => void;
+}) {
+  const locale = useUiLocale();
+  const secretaryFallback = t("written.chat.secretaryFallback", "秘书");
+  const inlineMentionTargets = useMemo(
+    () =>
+      buildInlineMentionTargets({
+        memberNames,
+        secretaryNames,
+        primarySecretaryId,
+        coSecretaryIds,
+        secretaryFallback,
+      }),
+    [memberNames, secretaryNames, primarySecretaryId, coSecretaryIds, secretaryFallback, locale],
+  );
+  const appendText = useCallback(
+    (parent: Node, text: string) =>
+      appendInlineDocAndMentionRefs(parent, text, knownDocNames, inlineMentionTargets),
+    [knownDocNames, inlineMentionTargets],
+  );
+  const markdown = useMemo(
+    () => ({ onDocLink: onOpenDoc, onFileLink, onExternalLink, appendText }),
+    [onOpenDoc, onFileLink, onExternalLink, appendText],
+  );
+
+  const normalizeText = useCallback(
+    (raw: string) => normalizeBacktickMentionsInMarkdown(raw, inlineMentionTargets),
+    [inlineMentionTargets],
+  );
+
+  const renderDeliveryReasons = (deliveries: readonly DeliveryEvent[]) => {
+    const reasons = deliveries
+      .filter((d) => (d.reason && !INTERNAL_DELIVERY_REASONS.has(d.reason)) || d.xDeliveryError?.code === "SANDBOX_WRITE_DENIED")
+      .map((d) => {
+        if (d.xDeliveryError?.code === "SANDBOX_WRITE_DENIED") {
+          return `${deliveryTargetLabel(d, memberNames)}：${formatWrittenError({ details: d.xDeliveryError })}`;
+        }
+        const uncertain = d.status === "unverified" || (d.status === "failed" && isUncertainDelivery(d));
+        return `${deliveryTargetLabel(d, memberNames)}：${friendlyDeliveryReason(d.reason!, uncertain)}`;
+      });
+    if (reasons.length === 0) return null;
+    return (
+      <div className="sn-card-reasons">
+        {reasons.map((reason, idx) => (
+          <div key={idx} className="written-delivery-reason">
+            <span>{reason}</span>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  if (block.type === "system-batch") {
+    const { items, latest, foldGroup, classification, day } = block;
+    const isIdle = foldGroup === "idle-routine";
+    const isTask = classification.variant === "scheduled-task";
+    const entries: Tier1DrawerEntry[] = items.map((item) => ({
+      id: item.msg.id,
+      msgId: item.msg.id,
+      ts: item.msg.ts,
+      seq: item.msg.seq,
+      text: normalizeText(item.msg.text),
+      extra: renderDeliveryReasons(item.deliveries),
+    }));
+
+    return (
+      <SystemNoticeTier1Strip
+        scrollAnchorId={latest.msg.id}
+        day={day}
+        subtype={`group-${foldGroup}-batch`}
+        styleVariant={isIdle ? "warn-hint" : isTask ? "schedule" : "default"}
+        icon={isIdle ? "dot-warn" : isTask ? "clock" : "dot"}
+        badge={
+          isTask
+            ? { label: t("written.sn.badge.scheduledTask", "定时任务"), tone: "info" }
+            : isIdle
+              ? { label: t("written.sn.badge.idleRoutine", "空闲提醒"), tone: "warn" }
+              : undefined
+        }
+        summary={
+          isIdle
+            ? t("written.sn.groupIdleFoldTitle", "已收纳 {count} 条常规空闲提醒", { count: items.length })
+            : t("written.sn.groupWakeFoldTitle", "已收纳 {count} 条定时巡检 / 定时唤醒", { count: items.length })
+        }
+        ts={latest.msg.ts}
+        seqLabel={`#${latest.msg.seq}`}
+        highlighted={quoteFlashed}
+        drawer={{
+          entries,
+          collapsedLabel: t("written.sn.viewDetail", "展开明细"),
+          expandedLabel: t("written.sn.hideDetail", "收起明细"),
+          wholeStripInteractive: true,
+          numbered: true,
+        }}
+        markdown={markdown}
+      />
+    );
+  }
+
+  const { row, classification, day } = block;
+  const { msg, deliveries } = row;
+  const displayText = normalizeText(msg.text);
+  const docRefs = extractDocRefs(msg.text, knownDocNames);
+  const deliveryReasons = renderDeliveryReasons(deliveries);
+  const docChips =
+    docRefs.length > 0 ? (
+      <div className="written-doc-chips">
+        {docRefs.map((docName) => (
+          <button
+            key={docName}
+            type="button"
+            className={knownDocNames.has(docName) ? "written-doc-chip" : "written-doc-chip is-unindexed"}
+            title={`在右侧栏阅读 docs/${docName}`}
+            onClick={() => onOpenDoc(docName)}
+          >
+            <span className="written-doc-chip-icon">
+              <Icon name="doc" />
+            </span>
+            <span className="written-doc-chip-label">{docName}</span>
+          </button>
+        ))}
+      </div>
+    ) : null;
+
+  // Tier 1 · Single low-noise group strip (G1 scheduled-wake / G2 idle-routine)
+  if (classification.tier === 1) {
+    const isIdle = classification.subtype === "idle-routine";
+    const isTask = classification.variant === "scheduled-task";
+    const needsDetail = Array.from(msg.text.trim()).length > 72 || msg.text.includes("\n");
+    return (
+      <SystemNoticeTier1Strip
+        msgId={msg.id}
+        day={day}
+        subtype={`group-${classification.subtype}`}
+        styleVariant={isIdle ? "warn-hint" : isTask ? "schedule" : "default"}
+        icon={isIdle ? "dot-warn" : isTask ? "clock" : "dot"}
+        badge={
+          isTask
+            ? { label: t("written.sn.badge.scheduledTask", "定时任务"), tone: "info" }
+            : isIdle
+              ? { label: t("written.sn.badge.idleRoutine", "空闲提醒"), tone: "warn" }
+              : undefined
+        }
+        summary={
+          needsDetail ? (
+            truncateSingleLine(msg.text, 68)
+          ) : (
+            <MarkdownContent
+              text={displayText}
+              variant="chat"
+              className="sn-t1-inline-md"
+              onDocLink={onOpenDoc}
+              onFileLink={onFileLink}
+              onExternalLink={onExternalLink}
+              appendText={appendText}
+            />
+          )
+        }
+        ts={msg.ts}
+        seqLabel={`#${msg.seq}`}
+        highlighted={quoteFlashed}
+        drawer={
+          needsDetail
+            ? {
+                entries: [{ id: `${msg.id}:detail`, ts: msg.ts, text: displayText }],
+                collapsedLabel: t("written.sn.viewDetail", "展开明细"),
+                expandedLabel: t("written.sn.hideDetail", "收起明细"),
+                wholeStripInteractive: isTask,
+              }
+            : undefined
+        }
+        markdown={markdown}
+        footerExtra={deliveryReasons}
+      />
+    );
+  }
+
+  // Tier 2 · Group handoff / lifecycle light card (Fixed width min(100%, 40rem))
+  if (classification.tier === 2) {
+    const isHandoff = classification.variant === "handoff";
+    const isRestored = /已(?:自动)?切回原身份|原身份.+已恢复|当前身份额度已恢复/.test(msg.text);
+    const isRotated = /^成员会话已换代\s*·/.test(msg.text.trim());
+    const source = isHandoff
+      ? isRotated
+        ? t("written.sn.group.sessionRotated", "成员会话换代交接")
+        : isRestored
+          ? t("written.sn.group.originRestored", "原身份额度恢复")
+          : t("written.sn.group.fallbackSwitch", "成员候补切换通知")
+      : /自动收口/.test(msg.text)
+        ? t("written.sn.group.lifecycle", "项目组生命周期通知")
+        : /^组队方案：/.test(msg.text.trim())
+          ? t("written.sec.chat.teamPlan", "组队方案")
+          : t("written.sn.group.collabNotice", "项目组协作通知");
+    const badge = isHandoff
+      ? {
+          label: isRotated
+            ? t("written.sn.badge.sessionRotated", "会话换代")
+            : isRestored
+              ? t("written.sn.badge.originRestored", "身份恢复")
+              : t("written.sn.badge.autoFallback", "自动候补"),
+          tone: "info" as const,
+        }
+      : /自动收口/.test(msg.text)
+        ? { label: t("written.sn.badge.autoClose", "自动收口"), tone: "gold" as const }
+        : undefined;
+
+    return (
+      <SystemNoticeTier2Card
+        msgId={msg.id}
+        day={day}
+        variant={isHandoff ? "handoff" : "collab"}
+        subtype={`group-${classification.subtype}`}
+        source={source}
+        badge={badge}
+        ts={msg.ts}
+        seqLabel={`#${msg.seq}`}
+        bodyText={displayText}
+        collapsible={isLongNoticeBody(msg.text)}
+        highlighted={quoteFlashed}
+        markdown={markdown}
+      >
+        {docChips}
+        {deliveryReasons}
+      </SystemNoticeTier2Card>
+    );
+  }
+
+  // Tier 3 · Group stall / sandbox / delivery alert card (NEVER folded)
+  if (classification.tier === 3) {
+    const level: "warn" | "error" = classification.variant === "warn" ? "warn" : "error";
+    const isSandbox = classification.sandboxDenied;
+    const badge = isSandbox
+      ? t("written.sn.badge.sandboxDenied", "沙箱边界拦截")
+      : level === "warn"
+        ? t("written.sn.badge.stalledWarn", "严重停滞告警")
+        : /暂无可用备选身份/.test(msg.text)
+          ? t("written.sn.badge.noFallbackHalt", "无候补已暂停")
+          : t("written.sn.badge.deliveryError", "投递异常");
+    const title = isSandbox
+      ? t("written.sn.group.sandboxTitle", "写入路径被工作区沙箱拦截")
+      : level === "warn"
+        ? t("written.sn.group.stalledTitle", "成员停滞 / 投递滞留提醒")
+        : /暂无可用备选身份/.test(msg.text)
+          ? t("written.sn.group.noFallbackTitle", "额度耗尽且无可用候补")
+          : t("written.sn.group.deliveryErrorTitle", "群消息投递失败");
+
+    return (
+      <SystemNoticeTier3AlertCard
+        msgId={msg.id}
+        day={day}
+        level={level}
+        subtype={`group-${classification.subtype}`}
+        badge={badge}
+        title={title}
+        ts={msg.ts}
+        seqLabel={`#${msg.seq}`}
+        bodyText={displayText}
+        highlighted={quoteFlashed}
+        showNeverFoldTag
+        onOpenWorkspaceSettings={isSandbox ? onOpenWorkspaceSettings : undefined}
+        markdown={markdown}
+      >
+        {docChips}
+        {deliveryReasons}
+      </SystemNoticeTier3AlertCard>
+    );
+  }
+
+  // Tier 4 · Group rejected / cancelled quiet dashed strip
+  const isCancelled = /已取消/.test(msg.text);
+  return (
+    <SystemNoticeTier4QuietStrip
+      msgId={msg.id}
+      day={day}
+      subtype={`group-${classification.subtype}`}
+      badge={isCancelled ? t("written.sn.badge.cancelled", "已取消") : t("written.sec.chat.actionStatusRejected", "已拒绝")}
+      ts={msg.ts}
+      seqLabel={`#${msg.seq}`}
+      bodyText={displayText}
+      highlighted={quoteFlashed}
+      markdown={markdown}
+      footerExtra={deliveryReasons}
+    />
+  );
+});
+
 const UnreportedTurnCard = memo(function UnreportedTurnCard({
   turn, memberLabel, expanded, onToggle, onOpenDoc, onFileLink, onExternalLink, onOpenMemberContext,
 }: {
@@ -908,7 +1231,7 @@ export function ChatTimeline({
     [steeringKey],
   );
 
-  const { allMessages, visibleMessages, hiddenSystemCount, rowItems, effectiveLimit } = useMemo(() => {
+  const { allMessages, visibleMessages, hiddenSystemCount, rowItems, renderBlocks, effectiveLimit } = useMemo(() => {
     const msgs: ChatMessage[] = [];
     const byId = new Map<string, ReplyPreview>();
     const latestDelivery = new Map<string, DeliveryEvent>();
@@ -947,7 +1270,9 @@ export function ChatTimeline({
       queuedPositionByKey.set(`${row.messageId}\0${row.to}`, row.position);
     }
 
-    const visibleMsgs = hideSystemNotices ? activeMsgs.filter((m) => !isGroupSystemNotice(m)) : activeMsgs;
+    const visibleMsgs = hideSystemNotices
+      ? activeMsgs.filter((m) => !isGroupSystemNotice(m, byMsg.get(m.id)))
+      : activeMsgs;
     const hiddenSysCount = activeMsgs.length - visibleMsgs.length;
 
     const saved = readChatScrollAnchor(sessionKey);
@@ -1025,11 +1350,14 @@ export function ChatTimeline({
       };
     });
 
+    const blocks = segmentGroupTimelineItems(rows);
+
     return {
       allMessages: activeMsgs,
       visibleMessages: visibleMsgs,
       hiddenSystemCount: hiddenSysCount,
       rowItems: rows,
+      renderBlocks: blocks,
       effectiveLimit: nextLimit,
     };
   }, [chat?.events, chat?.replyPreviews, chat?.activeDeliveries, chat?.queuedDeliveries, hideSystemNotices, locale, renderLimit, sessionKey]);
@@ -1045,8 +1373,8 @@ export function ChatTimeline({
     const windowFloorSeq = prevHiddenSeq !== undefined
       ? (allMessages.find((m) => m.seq > prevHiddenSeq)?.seq ?? rowItems[0]?.msg.seq)
       : allMessages[0]?.seq;
-    return bucketUnreportedTurns(rowItems.map((r) => r.msg.seq), unreportedTurns, canLoadOlder, windowFloorSeq);
-  }, [allMessages, visibleMessages, hiddenLocalCount, rowItems, unreportedTurns, canLoadOlder]);
+    return bucketUnreportedTurns(renderBlocks.map((b) => b.maxSeq), unreportedTurns, canLoadOlder, windowFloorSeq);
+  }, [allMessages, visibleMessages, hiddenLocalCount, rowItems, renderBlocks, unreportedTurns, canLoadOlder]);
   const anchor = useChatScrollAnchor({
     sessionKey,
     scrollRef,
@@ -1251,7 +1579,29 @@ export function ChatTimeline({
         ) : (
           <>
             {turnBuckets.leading.map(renderUnreportedTurn)}
-            {rowItems.map((item, idx) => {
+            {renderBlocks.map((block, idx) => {
+              const trailingTurns = turnBuckets.afterRow.get(idx);
+              if (block.type !== "row") {
+                return (
+                  <div key={block.key} style={{ display: "contents" }}>
+                    <GroupSystemNoticeBlock
+                      block={block}
+                      memberNames={memberNames}
+                      secretaryNames={stableSecretaryNames}
+                      primarySecretaryId={group.secretaryId}
+                      coSecretaryIds={coSecretaryIds}
+                      knownDocNames={knownDocNames}
+                      quoteFlashed={Boolean(quoteFlashedId && block.ids.includes(quoteFlashedId))}
+                      onOpenDoc={onOpenDoc}
+                      onFileLink={onFileLink}
+                      onExternalLink={onExternalLink}
+                      onOpenWorkspaceSettings={onOpenWorkspaceSettings}
+                    />
+                    {trailingTurns?.map(renderUnreportedTurn)}
+                  </div>
+                );
+              }
+              const item = block.row;
               const secId = item.msg.from === "secretary" ? item.msg.xSecretary?.id : undefined;
               const secretaryRoleLabel =
                 secId && coSecretaryIds.length > 0
@@ -1261,7 +1611,6 @@ export function ChatTimeline({
                       ? "副秘书"
                       : undefined
                   : undefined;
-              const trailingTurns = turnBuckets.afterRow.get(idx);
               const rowAvatarSrc = resolveGroupMessageAvatar({
                 msg: item.msg,
                 identities,

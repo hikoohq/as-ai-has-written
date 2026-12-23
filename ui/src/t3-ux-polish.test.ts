@@ -212,11 +212,23 @@ describe("T3-A/B/C/D: permanent action receipts, recent handled approvals, unive
     assert.ok(failed.className.includes("wsp-sys-action-failed"));
     assert.equal(failed.badge?.tone, "action-failed");
 
-    for (const kind of ["escalation", "team-plan", "group-reply"] as const) {
+    for (const kind of ["team-plan", "group-reply"] as const) {
       const res = resolveSecretarySystemPresentation({ role: "system", kind, text: "collab notice" });
       assert.equal(res.tone, "collab", kind);
       assert.ok(res.className.includes("wsp-sys-collab"), kind);
     }
+
+    const escalation = resolveSecretarySystemPresentation({ role: "system", kind: "escalation", text: "超时空闲提醒" });
+    assert.equal(escalation.tone, "alert-low");
+    assert.ok(escalation.className.includes("wsp-sys-alert-low"));
+
+    const turnFailed = resolveSecretarySystemPresentation({ role: "system", kind: "turn-failed", text: "回合执行失败" });
+    assert.equal(turnFailed.tone, "alert-error");
+    assert.ok(turnFailed.className.includes("wsp-sys-alert-error"));
+
+    const scheduledTask = resolveSecretarySystemPresentation({ role: "system", kind: "scheduled-task", text: "每日巡检汇总" });
+    assert.equal(scheduledTask.tone, "patrol");
+    assert.ok(scheduledTask.className.includes("wsp-sys-patrol"));
 
     const quotaLow = resolveSecretarySystemPresentation({
       role: "system",

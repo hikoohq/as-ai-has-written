@@ -19,6 +19,7 @@ import { MAX_STEPS, readProgress, writeProgressPatch } from './progress.js';
 import { GatewayQuota, quotaBucketLabel } from './quota.js';
 import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_SCHEDULE_RULE, pair, SECRETARY_DISPATCH_ONLY_RULE,
   SECRETARY_TOOL_DISCOVERY_RULE, type Message } from './rules.js';
+import { SecretaryFallback } from './secretary-fallback.js';
 import { SecretarySlot } from './secretary-session.js';
 import { readSecretaryIdentity, secretaryDisplayName, secretaryIdentityFingerprint, SecretaryItemStore, SecretaryStore,
   type PersistedTurn, type SecretaryChatEntry, type SecretaryMessage, type SecretarySummary } from './secretary-store.js';
@@ -743,6 +744,174 @@ test('secretary.get keeps the full home response and reads only chat on older pa
   await assert.rejects(f.secretary<Page>('missing', 'get', { beforeSeq: 1 }), { details: { code: 'SECRETARY_NOT_FOUND' } });
 });
 
+test('secretary.get returns local chat within 150 ms while each runtime probe is stalled', async t => {
+  const probes = ['adapters', 'commands', 'context', 'quota', 'fallback'] as const;
+  for (const probe of probes) await t.test(probe, async t => {
+    const f = await fixture(t, { writer: { approvalMode: 'manual', permissions: { groupOperations: false },
+      soul: 'Saved soul', memory: 'Saved memory' } });
+    const home = dirname(f.dir), item = new SecretaryItemStore(new SecretaryStore(home), 'writer', logger);
+    await writeResource(home, 'identity', 'worker', { name: 'Worker', harness: 'test-cli', model: 'fixture-model' });
+    const reply = await item.withWriteLock(() => item.appendChat({ role: 'secretary', text: 'Latest saved reply' }));
+    const quota = { scope: 'harness', scopeId: 'test-cli', state: 'ok', source: 'harness-event', checkedAt: stamp, remaining: 80 } as const;
+    const localQuota = { ...quota, remaining: 75 };
+    const fallbackStatus = { active: true, origin: { identity: 'replacement' } };
+    const release = deferred(), stalled = t.mock.fn(() => release.promise);
+    const slowTimer = setTimeout(release.resolve, 11_000);
+    const waitIf = (key: typeof probe) => key === probe ? stalled() : undefined;
+    const adapter = { targetId: 'test-cli', displayName: 'Fixture engine' };
+    const adapters = t.mock.method(Members.prototype, 'adapters', async () => { await waitIf('adapters'); return [adapter]; });
+    const commands = SecretarySlot.prototype.nativeCommands, context = SecretaryFallback.prototype.context;
+    t.mock.method(SecretarySlot.prototype, 'nativeCommands', async function (this: SecretarySlot, ...args: Parameters<typeof commands>) {
+      await waitIf('commands');
+      return commands.apply(this, args);
+    });
+    t.mock.method(SecretaryFallback.prototype, 'context', async function (this: SecretaryFallback, ...args: Parameters<typeof context>) {
+      await waitIf('context');
+      return context.apply(this, args);
+    });
+    t.mock.method(GatewayQuota.prototype, 'resolveModelBuckets', async () => { await waitIf('quota'); return ['codex']; });
+    t.mock.method(GatewayQuota.prototype, 'getScopeForBuckets',
+      (...[, buckets]: Parameters<GatewayQuota['getScopeForBuckets']>) => buckets ? quota : localQuota);
+    t.mock.method(SecretaryFallback.prototype, 'status', async () => { await waitIf('fallback'); return fallbackStatus; });
+    const changes = t.mock.method(GroupStore.prototype, 'changed');
+    const notifications = () => changes.mock.calls.filter(({ arguments: [, details] }) =>
+      details?.secretaryChanged && details.secretaryId === 'writer').length;
+
+    const start = performance.now();
+    const reads = Promise.all([f.state('writer'), f.state('writer')]);
+    let limitTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const fast = await Promise.race([reads, new Promise<never>((_, reject) => {
+        limitTimer = setTimeout(() => reject(new Error('Local chat did not return within 150 ms')), 150);
+      })]);
+      clearTimeout(limitTimer);
+      const elapsed = performance.now() - start;
+      assert.ok(elapsed < 150);
+      t.diagnostic(`Two local responses in ${elapsed.toFixed(1)} ms with ${probe} still pending`);
+      assert.equal(stalled.mock.callCount(), 1);
+      for (const state of fast) {
+        assert.deepEqual([state.chat, state.soul, state.memory, state.approvalMode, state.permissions.groupOperations],
+          [[reply], 'Saved soul', 'Saved memory', 'manual', false]);
+        assert.deepEqual([state.nativeCommands, state.fallbackStatus, state.quotaScope, state.quota, state.pendingSetup],
+          [undefined, undefined, { scope: 'harness', id: 'test-cli' }, localQuota, false]);
+      }
+      assert.equal(notifications(), 0);
+      release.resolve();
+      await until(() => notifications() > 0);
+      for (const state of await Promise.all([f.state('writer'), f.state('writer')])) {
+        assert.deepEqual([state.nativeCommands?.displayName, state.fallbackStatus, state.quota, state.quotaBuckets],
+          [adapter.displayName, fallbackStatus, quota, ['codex']]);
+      }
+      assert.deepEqual([adapters.mock.callCount(), notifications()], [1, 1]);
+    } finally {
+      clearTimeout(limitTimer);
+      clearTimeout(slowTimer);
+      release.resolve();
+      await reads.catch(() => undefined);
+    }
+  });
+});
+
+test('secretary runtime metadata invalidates after configure and a fallback round trip inside its fresh window', async t => {
+  const f = await fixture(t, { writer: { fallbackIdentities: ['replacement'] } });
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  let displayName = 'Original engine';
+  t.mock.method(Members.prototype, 'adapters', async () => [{ targetId: 'test-cli', displayName }]);
+  assert.equal((await f.state('writer')).nativeCommands?.displayName, 'Original engine');
+
+  displayName = 'Reconfigured engine';
+  await f.secretary('writer', 'configure', { name: 'New display name' });
+  const configured = await f.state('writer');
+  assert.deepEqual([configured.config.identity, configured.config.name, configured.nativeCommands?.displayName],
+    ['worker', 'New display name', displayName]);
+
+  await f.secretary('writer', 'fallback.apply', { identityId: 'replacement' });
+  await f.secretary('writer', 'fallback.restore');
+  displayName = 'Restored engine';
+  const restored = await f.state('writer');
+  assert.deepEqual([restored.config.identity, restored.config.fallbackOrigin, restored.nativeCommands?.displayName],
+    ['worker', undefined, displayName]);
+});
+
+test('secretary runtime probe preserves a same-binding snapshot, suppresses equal updates and can retry after its safety timeout', async t => {
+  const f = await fixture(t, { writer: {} });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const commands = SecretarySlot.prototype.nativeCommands;
+  let gate: ReturnType<typeof deferred<void>> | undefined, displayName = 'Original engine';
+  const probes = t.mock.method(SecretarySlot.prototype, 'nativeCommands',
+    async function (this: SecretarySlot, ...args: Parameters<typeof commands>) {
+      const name = displayName;
+      await gate?.promise;
+      return { ...await commands.apply(this, args), displayName: name };
+    });
+  const changes = t.mock.method(GroupStore.prototype, 'changed');
+  const notifications = () => changes.mock.calls.filter(({ arguments: [, details] }) => details?.secretaryChanged).length;
+  const timers = t.mock.method(globalThis, 'setTimeout');
+  const first = (await f.state('writer')).nativeCommands;
+  assert.equal(first?.displayName, displayName);
+  now += 1_499;
+  assert.deepEqual((await f.state('writer')).nativeCommands, first);
+  assert.equal(probes.mock.callCount(), 1);
+
+  const equal = gate = deferred();
+  const hung = deferred();
+  const watchdog = setTimeout(() => { equal.resolve(); hung.resolve(); }, 3_000);
+  try {
+    now += 1;
+    assert.deepEqual((await f.state('writer')).nativeCommands, first);
+    assert.equal(probes.mock.callCount(), 2);
+    equal.resolve();
+    assert.deepEqual((await f.state('writer')).nativeCommands, first);
+    assert.equal(notifications(), 0);
+
+    now += 1_500;
+    gate = hung;
+    displayName = 'Expired engine';
+    assert.deepEqual((await f.state('writer')).nativeCommands, first);
+    const deadline = timers.mock.calls.filter(call => call.arguments[1] === 15_000).at(-1);
+    assert.ok(deadline);
+    assert.equal(deadline.result?.hasRef(), false);
+    deadline.arguments[0]();
+    await setImmediate();
+    gate = undefined;
+    displayName = 'Current engine';
+    assert.equal((await f.state('writer')).nativeCommands?.displayName, displayName);
+    hung.resolve();
+    assert.equal((await f.state('writer')).nativeCommands?.displayName, displayName);
+    assert.deepEqual([probes.mock.callCount(), notifications()], [4, 0]);
+  } finally {
+    clearTimeout(watchdog);
+    equal.resolve();
+    hung.resolve();
+  }
+});
+
+test('secretary ignores a late runtime probe after its binding changes', async t => {
+  const f = await fixture(t, { writer: {} });
+  const release = deferred();
+  const watchdog = setTimeout(release.resolve, 3_000);
+  const commands = SecretarySlot.prototype.nativeCommands;
+  t.mock.method(SecretarySlot.prototype, 'nativeCommands', async function (this: SecretarySlot, ...args: Parameters<typeof commands>) {
+    if (args[0].identity === 'worker') await release.promise;
+    return { ...await commands.apply(this, args), displayName: args[0].identity };
+  });
+  const changes = t.mock.method(GroupStore.prototype, 'changed');
+  try {
+    assert.equal((await f.state('writer')).nativeCommands, undefined);
+    await f.secretary('writer', 'configure', { identity: 'replacement' });
+    const changed = changes.mock.callCount();
+    assert.equal((await f.state('writer')).nativeCommands?.displayName, 'replacement');
+    release.resolve();
+    assert.equal((await f.state('writer')).nativeCommands?.displayName, 'replacement');
+    assert.equal(changes.mock.callCount(), changed);
+  } finally {
+    clearTimeout(watchdog);
+    release.resolve();
+  }
+});
+
 test('secretary reads bypass a single background status probe and publish material changes', { timeout: 5_000 }, async t => {
   const f = await fixture(t, { writer: {} });
   let now = Date.now();
@@ -897,13 +1066,16 @@ test('incomplete binding scans leave primary and co-managed groups visible after
 });
 
 test('groups.list prewarms secretary bindings and writes and data events invalidate cached reads', async t => {
-  const listeners = new Map<string, (payload: unknown) => void>(), plugin = createAsAiHasWrittenPlugin();
+  const listeners = new Map<string, Set<(payload: unknown) => void>>(), plugin = createAsAiHasWrittenPlugin();
+  const emit = (topic: string, payload: unknown) => listeners.get(topic)?.forEach(listener => listener(payload));
   const f = await fixture(t, { writer: {}, helper: {} }, undefined, {
     ...plugin,
     activate: context => plugin.activate({ ...context, host: { ...context.host, onEvent(topic, listener) {
       if (topic !== 'opendata.changed' && topic !== 'hikoo.library-of-ai.changed') return context.host.onEvent(topic, listener);
-      listeners.set(topic, listener);
-      return () => { listeners.delete(topic); };
+      const handlers = listeners.get(topic) ?? new Set();
+      handlers.add(listener);
+      listeners.set(topic, handlers);
+      return () => { handlers.delete(listener); };
     } } }),
   });
   const workspaceIds = Array.from({ length: 89 }, (_, i) => 'workspace-' + String(i + 1).padStart(2, '0'));
@@ -919,22 +1091,22 @@ test('groups.list prewarms secretary bindings and writes and data events invalid
   const snapshot = () => f.state('writer');
   const [warm, repeated] = await Promise.all([snapshot(), snapshot()]);
   assert.deepEqual([warm.managedGroupIds, repeated.coManagedGroupIds, repeated.nativeCommands?.displayName, adapters.mock.callCount()],
-    [['main', ...workspaceIds], [], 'Original engine', adapterReads + 2]);
+    [['main', ...workspaceIds], [], 'Original engine', adapterReads + 1]);
 
   adapterName = 'Updated engine';
-  listeners.get('opendata.changed')!({ kind: 'identity' });
-  listeners.get('opendata.changed')!({ kind: 'user-tags', resourceKind: 'workspace' });
-  listeners.get('hikoo.library-of-ai.changed')!({ workspaceId: 'main', filesChanged: true });
+  emit('opendata.changed', { kind: 'identity' });
+  emit('opendata.changed', { kind: 'user-tags', resourceKind: 'workspace' });
+  emit('hikoo.library-of-ai.changed', { workspaceId: 'main', filesChanged: true });
   const afterFiles = await snapshot();
   assert.deepEqual([afterFiles.managedGroupIds, afterFiles.nativeCommands?.displayName],
     [['main', ...workspaceIds], 'Updated engine']);
-  listeners.get('opendata.changed')!({ kind: 'workspace' });
+  emit('opendata.changed', { kind: 'workspace' });
   const updated = await snapshot();
   assert.deepEqual([updated.managedGroupIds, updated.coManagedGroupIds, updated.nativeCommands?.displayName],
     [workspaceIds, ['main'], 'Updated engine']);
 
   await writeGroup(f.root, primary);
-  listeners.get('hikoo.library-of-ai.changed')!({ workspaceId: 'main', workspaceChanged: true });
+  emit('hikoo.library-of-ai.changed', { workspaceId: 'main', workspaceChanged: true });
   assert.deepEqual((await snapshot()).managedGroupIds, ['main', ...workspaceIds]);
   await f.rpc('groups.update', { workspaceId: 'main', group: secondary });
   assert.deepEqual((await snapshot()).coManagedGroupIds, ['main']);

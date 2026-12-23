@@ -125,6 +125,48 @@ export function evictSecretarySnapshot(secretaryId: string): void {
   secretarySnapshotCache.delete(secretaryId);
 }
 
+export function appendMessageToSecretarySnapshot(
+  secretaryId: string,
+  message: SecretaryMessage,
+): SecretaryViewSnapshot | null {
+  const hit = secretarySnapshotCache.get(secretaryId);
+  if (!hit) return null;
+  const byId = new Map<string, SecretaryMessage>();
+  for (const item of hit.state.chat) {
+    if (item.seq === message.seq && item.id !== message.id) continue;
+    byId.set(item.id, item);
+  }
+  byId.set(message.id, message);
+  const merged = [...byId.values()].sort((a, b) => a.seq - b.seq);
+  const nextOldestSeq =
+    hit.oldestSeq !== null
+      ? Math.min(hit.oldestSeq, merged[0]?.seq ?? hit.oldestSeq)
+      : (merged[0]?.seq ?? null);
+  return writeSecretarySnapshot(secretaryId, {
+    state: hit.state,
+    chatMessages: merged,
+    hasMore: hit.hasMore,
+    oldestSeq: nextOldestSeq,
+  });
+}
+
+export function shouldSurfaceSecretarySyncError(opts: {
+  silent: boolean;
+  hasFreshState: boolean;
+  catalogLastCompletedSeq?: number;
+  lastDisplayedSeq?: number;
+}): boolean {
+  if (!opts.silent) return true;
+  if (!opts.hasFreshState) return true;
+  if (
+    typeof opts.catalogLastCompletedSeq === "number" &&
+    opts.catalogLastCompletedSeq > (opts.lastDisplayedSeq ?? 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function pruneSecretarySnapshots(validIds: ReadonlySet<string>): void {
   for (const key of Array.from(secretarySnapshotCache.keys())) {
     if (!validIds.has(key)) secretarySnapshotCache.delete(key);

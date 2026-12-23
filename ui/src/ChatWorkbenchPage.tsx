@@ -822,6 +822,7 @@ export function ChatWorkbenchPage({
             <SecretaryView
               key={selectedSecretary.id}
               secretaryId={selectedSecretary.id}
+              catalogLastCompletedSeq={selectedSecretary.lastCompletedSeq}
               groups={catalog.groups}
               listPrefs={catalog.listPrefs}
               identities={standardIdentities}

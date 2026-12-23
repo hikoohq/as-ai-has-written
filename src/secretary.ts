@@ -7,7 +7,7 @@ import {
   alreadyExists, conflict, failedPrecondition, forbidden, invalidArgument, isQuotaWindowShortLabel, isVortexError, MARKET_MARKER, notFound, summarizeSecretarySoul,
   type ChannelAttachment, type ChatImageAttachment, type HarnessAccountsListResult, type NativeSessionCandidates, type HarnessTurnEvent,
   type HistorianFeatureMode, type PluginLogger,
-  type TerminalMode, type TerminalTuiExitedEvent, type UnifiedQuotaSnapshot, type UserTagsStoreFile,
+  type QuotaScopeRef, type TerminalMode, type TerminalTuiExitedEvent, type UnifiedQuotaSnapshot, type UserTagsStoreFile,
 } from '@hikoo-core/ai-law-contracts';
 import { configDigest, issueCodes, legacyPermissionIdentity, normalizeUserTags, readCatalog, readGroup, readMarketAdoptedIds, readUserTagsFile,
   resolveEffectivePermissionMode, resolveIdentity, resolveResourceUserTags, resolveSessionRoute, resolveWorkspaceExtraWritePaths,
@@ -41,7 +41,7 @@ import {
   secretaryDisplayName, secretaryMarketGovernanceSchema, secretaryNameOf, secretaryPrimaryIdentity,
   secretarySelfSettingsSchema, secretarySettingsSchema, SecretaryStore,
   type PersistedTurn, type RegisterDeleteRollback, type SecretaryApproval, type SecretaryConfig, type SecretaryGroupBindings,
-  type SecretaryDeliveryMode, type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySettings, type SecretarySummary,
+  type SecretaryDeliveryMode, type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySessionInfo, type SecretarySettings, type SecretarySummary,
 } from './secretary-store.js';
 import { decideSecretaryApproval, notifyPendingApproval, runSecretaryTool, savePendingApproval, type SecretaryToolsDeps } from './secretary-tools.js';
 import { enabledMembers, hasGroupSecretary, type Project } from './store.js';
@@ -56,7 +56,53 @@ export type {
 type GroupBinding = Pick<Project['group'], 'secretaryId' | 'coSecretaryIds'> & { workspaceId: string };
 type AdapterList = Awaited<ReturnType<Chat['delivery']['members']['adapters']>>;
 type StopOptions = { deferStop?: AfterSecretaryReceipt };
+type SecretarySessionView = ReturnType<SecretarySlot['sessionInfoSnapshot']>;
+type RuntimeProbeMeta = {
+  nativeCommands: Awaited<ReturnType<SecretarySlot['nativeCommands']>> | undefined;
+  pendingSetup: boolean;
+  quotaScope: QuotaScopeRef | undefined;
+  quota: UnifiedQuotaSnapshot | undefined;
+  quotaBuckets: readonly string[] | undefined;
+  fallbackStatus: Awaited<ReturnType<SecretaryFallback['status']>>;
+};
+type RuntimeProbe = {
+  result: Promise<RuntimeProbeMeta | undefined>;
+  timedOut?: Promise<RuntimeProbeMeta>;
+};
+type RuntimeBinding = {
+  fingerprint: string;
+  cached?: { meta: RuntimeProbeMeta; settledAt: number };
+  probeInFlight?: RuntimeProbe;
+};
+const RUNTIME_PROBE_BUDGET_MS = 60;
+const RUNTIME_PROBE_TIMEOUT_MS = 15_000;
+const RUNTIME_META_TTL_MS = 1_500;
+const runtimeTimedOut = Symbol('runtime probe timed out');
 const patrolCooldownMs = 60 * 60_000;
+
+function bindingFingerprint(config: SecretaryConfig, session: SecretarySessionInfo) {
+  return configDigest([config.enabled, config.identity, config.harness, config.cwd, config.permissionMode,
+    config.fallback, config.fallbackOrigin, config.fallbackIdentities, config.fallbackRun, session.sessionId, session.targetId]);
+}
+
+function runtimeDeadline<T>(work: Promise<T>, delay: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<typeof runtimeTimedOut>(resolve => {
+    timer = setTimeout(() => resolve(runtimeTimedOut), delay);
+    timer.unref?.();
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
+// Configuration and automatic fallback both save through this registry.
+class RuntimeProbeRegistry extends SecretaryStore {
+  constructor(home: string, private readonly invalidate: (id: string) => void) { super(home); }
+
+  override async saveConfig(config: SecretaryConfig) {
+    await super.saveConfig(config);
+    this.invalidate(config.id);
+  }
+}
 
 const missing = (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; };
 const secretaryMarketExclusions = ['memory', 'harness', 'approvalMode', 'permissions', 'permissionMode'] as const;
@@ -103,6 +149,8 @@ function secretaryPendingSetup(config: SecretaryConfig, catalog: Catalog, contex
 export class Secretary {
   private readonly registry: SecretaryStore;
   private readonly slots = new Map<string, SecretarySlot>();
+  private readonly runtimeMetaCache = new Map<string, RuntimeBinding>();
+  private readonly stopRuntimeInvalidation: () => void;
   private readonly attachQueue = new SerialQueue();
   private readonly patrolTimers = new Map<string, NodeJS.Timeout>();
   private readonly lastPatrol = new Map<string, { digest: string; sentAt: number }>();
@@ -126,13 +174,22 @@ export class Secretary {
       registerRollback: RegisterDeleteRollback) => Promise<UnboundChannelAccount[]>,
     private readonly quota?: GatewayQuota, private readonly historianMode?: HistorianFeatureMode, private readonly now = () => Date.now(),
     private readonly onSessionProblem?: (secretaryId: string, active: boolean) => void) {
-    this.registry = new SecretaryStore(chat.store.home);
+    this.registry = new RuntimeProbeRegistry(chat.store.home, id => this.runtimeMetaCache.delete(id));
+    this.stopRuntimeInvalidation = this.store.host.onEvent('opendata.changed', payload => {
+      const kind = (payload as { kind?: string } | undefined)?.kind;
+      if (!kind || kind === 'identity' || kind === 'harness' || kind === 'gateway') this.runtimeMetaCache.clear();
+    });
   }
 
   private get store() { return this.chat.store; }
 
   attachFallback(quota: GatewayQuota, queue: KeyedSerialQueue) {
-    return this.fallback = new SecretaryFallback(this.registry, id => this.slot(id), this.chat.delivery, quota, queue);
+    const fallback = this.fallback = new SecretaryFallback(this.registry, id => this.slot(id), this.chat.delivery, quota, queue);
+    return {
+      act: fallback.act.bind(fallback),
+      close: () => fallback.close(),
+      quotaChanged: () => { this.runtimeMetaCache.clear(); fallback.quotaChanged(); },
+    };
   }
 
   private slot(id: string) {
@@ -301,39 +358,112 @@ export class Secretary {
 
   async get(id: string, limit = 80) {
     const { config, isChief } = await this.registry.requireProfile(id), slot = this.slot(id);
-    const { info: session, rawStatus } = slot.sessionInfoSnapshot();
+    const observation = slot.sessionInfoSnapshot(), { info: session } = observation;
     slot.scheduleStatusRefresh();
+    const bindingCatalog = this.bindingCatalog();
     const [{ chat: rows, hasMore, approvals: storedApprovals, recentApprovals }, soul, memory, { managedGroupIds, coManagedGroupIds },
-      tags, catalog, adopted, adapters, queue] = await Promise.all([
+      tags, catalog, adopted, queue, { nativeCommands, pendingSetup, quotaScope, quota, quotaBuckets, fallbackStatus }] = await Promise.all([
       slot.item.readPage(Math.min(limit, 200), Infinity),
       slot.item.readMarkdown('SOUL.md'), slot.item.readMarkdown('MEMORY.md'), this.store.secretaryGroupBindings(id),
-      readUserTagsFile(this.store.home), this.bindingCatalog(), readMarketAdoptedIds(this.store.home),
-      this.chat.delivery.members.adapters().catch(() => undefined),
-      slot.queueState(),
+      readUserTagsFile(this.store.home), bindingCatalog, readMarketAdoptedIds(this.store.home), slot.queueState(),
+      this.runtimeMeta(slot, config, observation, bindingCatalog),
     ]);
     const approvals = storedApprovals.filter(row => isSecretaryApprovalVisible(row, this.historianMode));
-    const [chat, nativeCommands, fallback] = await Promise.all([
-      this.chatWithMediaPaths(slot, rows),
-      slot.nativeCommands(config, { catalog, status: rawStatus, targetId: session.targetId, adapters: adapters ?? [] }).catch(() => undefined),
-      adapters && this.fallbackContext([config], catalog, adapters),
-    ]);
+    const chat = await this.chatWithMediaPaths(slot, rows);
     const liveTurn = slot.liveTurnSnapshot(session.sessionId, chat);
     const tuiHistory = slot.historySupplement(session.recordId ?? config.sessionRecordId);
     const approvalMode = resolveApprovalMode(config), autonomousGroupControl = approvalMode === 'auto-all';
     const permissions = resolveSecretaryPermissions(config);
-    const projection = this.quota && await scopedQuota(this.quota, config, catalog, slot.quotaSession(config));
-    const { scope: quotaScope, snapshot: quota, buckets: quotaBuckets } = projection ?? {};
-    const fallbackStatus = fallback && await this.fallback?.status(config, slot, fallback);
     const legacyPermissionMode = config.permissionMode === undefined ? legacyBindingPermissionMode(config, catalog.resources) : undefined;
     return { config: { ...config, dispatchOnly: resolveSecretaryDispatchOnly(config),
       patrolIntervalMinutes: config.patrolIntervalMinutes ?? 0, approvalMode, autonomousGroupControl, permissions },
-      isChief, approvalMode, autonomousGroupControl, permissions, pendingSetup: secretaryPendingSetup(config, catalog, fallback),
+      isChief, approvalMode, autonomousGroupControl, permissions, pendingSetup,
       ...(legacyPermissionMode !== undefined && { legacyPermissionMode }),
       session, soul, memory, chat, hasMore, oldestSeq: chat[0]?.seq ?? null, approvals, recentApprovals, pendingApprovals: pendingApprovalCount(approvals), ...queue,
       ...(nativeCommands && { nativeCommands }), ...(tuiHistory && { tuiHistory }),
       managedGroupIds, coManagedGroupIds, fromMarket: Boolean(config[MARKET_MARKER] || adopted.secretary.has(id)), ...profileLabels(config, tags), nodeId: 'local' as const,
       ...(liveTurn ? { liveTurn } : {}), ...(quotaScope && { quotaScope }), ...(quota && { quota }),
       ...(quotaBuckets && { quotaBuckets }), ...(fallbackStatus && { fallbackStatus }) };
+  }
+
+  private localRuntimeMeta(slot: SecretarySlot, config: SecretaryConfig, catalog: Catalog): RuntimeProbeMeta {
+    const quotaScope = quotaScopeOf(config, catalog, slot.quotaSession(config));
+    return { nativeCommands: undefined, pendingSetup: secretaryPendingSetup(config, catalog), quotaScope,
+      quota: quotaScope ? this.quota?.getScopeForBuckets(quotaScope, undefined) : undefined,
+      quotaBuckets: undefined, fallbackStatus: undefined };
+  }
+
+  private async withRuntimeCommands(meta: RuntimeProbeMeta, slot: SecretarySlot, config: SecretaryConfig,
+    status: SecretarySessionView['rawStatus']): Promise<RuntimeProbeMeta> {
+    if (!meta.nativeCommands || !status) return meta;
+    const cwd = config.cwd || join(slot.item.dir, 'workspace');
+    return { ...meta, nativeCommands: await this.chat.delivery.members.privateCommands.withStatus(meta.nativeCommands, cwd, status, 'read-only') };
+  }
+
+  private async probeRuntimeMeta(slot: SecretarySlot, config: SecretaryConfig, catalog: Catalog, { info, rawStatus }: SecretarySessionView): Promise<RuntimeProbeMeta> {
+    const adapters = this.chat.delivery.members.adapters().catch(() => undefined);
+    const context = adapters.then(list => list && this.fallbackContext([config], catalog, list));
+    const [nativeCommands, fallback, projection, fallbackStatus] = await Promise.all([
+      adapters.then(list => slot.nativeCommands(config, { catalog, status: rawStatus, targetId: info.targetId, adapters: list ?? [] }).catch(() => undefined)),
+      context, this.quota && scopedQuota(this.quota, config, catalog, slot.quotaSession(config)),
+      context.then(value => value && this.fallback?.status(config, slot, value)),
+    ]);
+    return { nativeCommands, pendingSetup: secretaryPendingSetup(config, catalog, fallback),
+      quotaScope: projection?.scope, quota: projection?.snapshot, quotaBuckets: projection?.buckets, fallbackStatus };
+  }
+
+  private startRuntimeProbe(slot: SecretarySlot, config: SecretaryConfig, catalog: Catalog,
+    observation: SecretarySessionView, binding: RuntimeBinding): RuntimeProbe {
+    const isCurrent = () => !this.disposed && !slot.isDisposed && this.runtimeMetaCache.get(slot.id) === binding;
+    const read = this.probeRuntimeMeta(slot, config, catalog, observation).then(async meta => ({
+      meta, current: isCurrent() ? (await this.registry.readConfigs()).find(item => item.id === slot.id) : undefined,
+    }));
+    const flight: RuntimeProbe = {
+      result: runtimeDeadline(read, RUNTIME_PROBE_TIMEOUT_MS).then(async result => {
+        if (result === runtimeTimedOut) return;
+        const { meta, current } = result;
+        if (current && isCurrent()) {
+          const shown = flight.timedOut && await flight.timedOut;
+          const live = slot.sessionInfoSnapshot();
+          const updated = await this.withRuntimeCommands(meta, slot, current, live.rawStatus);
+          if (isCurrent() && bindingFingerprint(current, slot.sessionInfoSnapshot().info) === binding.fingerprint) {
+            binding.cached = { meta: updated, settledAt: this.now() };
+            if (shown && !isDeepStrictEqual(shown, updated)) slot.changed();
+          }
+        }
+        // The original reader keeps its own observation, even if a newer binding has taken over.
+        return meta;
+      }).catch(error => {
+        if (isCurrent()) this.logger.warn('Could not refresh secretary runtime metadata.', { secretaryId: slot.id, message: String(error) });
+        return undefined;
+      }).finally(() => { binding.probeInFlight = undefined; }),
+    };
+    return flight;
+  }
+
+  private async runtimeMeta(slot: SecretarySlot, config: SecretaryConfig, observation: SecretarySessionView,
+    bindingCatalog: Promise<Catalog>): Promise<RuntimeProbeMeta> {
+    const fingerprint = bindingFingerprint(config, observation.info);
+    let binding = this.runtimeMetaCache.get(slot.id);
+    if (!this.disposed && binding?.fingerprint !== fingerprint) {
+      binding = { fingerprint };
+      this.runtimeMetaCache.set(slot.id, binding);
+    }
+    const catalog = await bindingCatalog;
+    if (!binding || this.runtimeMetaCache.get(slot.id) !== binding) return this.localRuntimeMeta(slot, config, catalog);
+    const { cached } = binding, { rawStatus } = observation;
+    if (cached && this.now() - cached.settledAt < RUNTIME_META_TTL_MS)
+      return this.withRuntimeCommands(cached.meta, slot, config, rawStatus);
+
+    const flight = binding.probeInFlight ??= this.startRuntimeProbe(slot, config, catalog, observation, binding);
+    const meta = await runtimeDeadline(flight.result, RUNTIME_PROBE_BUDGET_MS);
+    if (meta && meta !== runtimeTimedOut)
+      return this.withRuntimeCommands(meta, slot, config, rawStatus);
+
+    const current = this.runtimeMetaCache.get(slot.id) === binding ? binding.cached?.meta : undefined;
+    const shown = this.withRuntimeCommands(current ?? this.localRuntimeMeta(slot, config, catalog), slot, config, rawStatus);
+    if (meta === runtimeTimedOut) flight.timedOut ??= shown;
+    return shown;
   }
 
   async getPage(id: string, limit = 80, before = Infinity) {
@@ -358,6 +488,7 @@ export class Secretary {
 
   async notifyQuotaAlert(snapshot: UnifiedQuotaSnapshot, { level, windowKey, resetsAt, clearedAtMs = 0 }: QuotaAlertMeta): Promise<boolean> {
     if (this.disposed) return false;
+    this.runtimeMetaCache.clear();
     const sampledSlots = new Map(this.slots);
     const { scope, scopeId, bucket: scopeBucket } = snapshot;
     const primary = snapshot.windows?.find(window => window.key === windowKey);
@@ -672,7 +803,10 @@ export class Secretary {
       }
       if (affectedSecretaries.length) {
         await this.registry.saveConfigs(items.map(config => usesLegacy(config) ? { ...config, permissionMode: legacy.permissionMode } : config), chiefSecretaryId);
-        for (const { id } of affectedSecretaries) this.slot(id).changed();
+        for (const { id } of affectedSecretaries) {
+          this.runtimeMetaCache.delete(id);
+          this.slot(id).changed();
+        }
       }
     });
   }
@@ -880,8 +1014,12 @@ export class Secretary {
       const { items, chiefSecretaryId } = await this.registry.readRegistry();
       if (!items.some(item => item.id === id)) throw notFound('秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
       await this.registry.saveConfigs(items, id);
+      this.runtimeMetaCache.delete(id);
       if (chiefSecretaryId !== id) {
-        if (chiefSecretaryId) this.slot(chiefSecretaryId).markSandboxChanged();
+        if (chiefSecretaryId) {
+          this.runtimeMetaCache.delete(chiefSecretaryId);
+          this.slot(chiefSecretaryId).markSandboxChanged();
+        }
         this.slot(id).markSandboxChanged();
       }
       return { chiefSecretaryId: id };
@@ -934,6 +1072,8 @@ export class Secretary {
         cancelledTurns = archiveData ? await this.registry.archiveItem(id, registerRollback) : await slot.item.readPendingTurns();
         // An active legacy channel owner may be implicit. Complete the local disk changes before replacing it.
         await this.registry.saveConfigs(items.filter(item => item.id !== id), nextChiefId);
+        this.runtimeMetaCache.delete(id);
+        if (deletingChief && nextChiefId) this.runtimeMetaCache.delete(nextChiefId);
         registerRollback('registry', () => this.registry.saveConfigs(items, chiefSecretaryId));
         await clearBindings({ registerRollback, notify });
         unboundChannels = await this.unbindChannelBindings?.(id, items, nextChiefId, registerRollback) ?? [];
@@ -1299,6 +1439,8 @@ export class Secretary {
 
   async dispose() {
     this.disposed = true;
+    this.stopRuntimeInvalidation();
+    this.runtimeMetaCache.clear();
     for (const id of this.patrolTimers.keys()) this.stopPatrol(id);
     const stopping = Promise.all([...this.slots.values()].map(slot => slot.dispose()));
     const cleaning = Promise.all([...this.pendingCleanups].map(cleanup => cleanup()));

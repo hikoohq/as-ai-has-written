@@ -4241,6 +4241,9 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.sec.chat.actionStatusApproved": { "zh-CN": "已批准执行", en: "Approved & Run" },
   "written.sec.chat.actionStatusRejected": { "zh-CN": "已拒绝", en: "Rejected" },
   "written.sec.chat.actionStatusFailed": { "zh-CN": "执行失败", en: "Failed" },
+  "written.sec.chat.syncing": { "zh-CN": "同步中…", en: "Syncing…" },
+  "written.sec.chat.syncBehindTitle": { "zh-CN": "有新消息待同步，拉取失败", en: "New messages failed to sync" },
+  "written.sec.chat.syncFailedTitle": { "zh-CN": "同步最新消息失败", en: "Failed to sync latest messages" },
   "written.sec.chat.recoveryTag": { "zh-CN": "运行时交接", en: "Runtime Handoff" },
   "written.sec.chat.disabledHint": {
     "zh-CN": "该秘书当前已停用；历史记录与项目组绑定已保留，可随时启用。",

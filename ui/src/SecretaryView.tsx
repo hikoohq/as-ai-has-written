@@ -75,6 +75,7 @@ import {
 } from "./quota-auto-refresh.js";
 import { resolveFullQuotaSnapshotForProjected } from "./identity-options.js";
 import {
+  appendMessageToSecretarySnapshot,
   evictSecretarySnapshot,
   isSecretaryRotating,
   MAX_ANCHOR_BACKFILL_PAGES,
@@ -82,6 +83,7 @@ import {
   readSecretarySnapshot,
   SECRETARY_PAGE_LIMIT,
   setSecretaryRotating,
+  shouldSurfaceSecretarySyncError,
   subscribeSecretaryRotating,
   writeSecretarySnapshot,
   type SecretaryViewSnapshot,
@@ -122,6 +124,7 @@ function nextFrame(): Promise<void> {
 
 export interface SecretaryViewProps {
   secretaryId: string;
+  catalogLastCompletedSeq?: number;
   groups: GroupSummary[];
   /** Sidebar list preferences (pinned / archived) used by the global archive check. */
   listPrefs?: Pick<ListPrefs, "pinned" | "archived"> | null;
@@ -144,7 +147,7 @@ export interface SecretaryViewProps {
 }
 
 export function SecretaryView({
-  secretaryId, groups, listPrefs, identities, forwardTargets, refreshSignal, visible = true,
+  secretaryId, catalogLastCompletedSeq, groups, listPrefs, identities, forwardTargets, refreshSignal, visible = true,
   handoffRequest, onHandoffHandled,
   onBack, onRefreshList, onOpenWorkspace, onOpenSecretaryConfig, onStatus, onAtBottomChange, onSessionDeleted,
 }: SecretaryViewProps) {
@@ -163,6 +166,8 @@ export function SecretaryView({
     initialSnapshot ? secretaryId : null,
   );
   const [hasFreshState, setHasFreshState] = useState(false);
+  const [syncingSnapshot, setSyncingSnapshot] = useState(() => Boolean(initialSnapshot));
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [chatMessages, setChatMessages] = useState<SecretaryMessage[]>(
     () => initialSnapshot?.state.chat ?? [],
   );
@@ -225,6 +230,10 @@ export function SecretaryView({
   const notFoundReportedRef = useRef<string | null>(null);
   const stateRef = useRef<SecretaryStateResponse | null>(state);
   const loadedSecretaryIdRef = useRef<string | null>(loadedSecretaryId);
+  const hasFreshStateRef = useRef(false);
+  const canPersistSnapshotRef = useRef(false);
+  const catalogLastCompletedSeqRef = useRef<number | undefined>(catalogLastCompletedSeq);
+  catalogLastCompletedSeqRef.current = catalogLastCompletedSeq;
   const chatMessagesRef = useRef<SecretaryMessage[]>(chatMessages);
   const hasMoreRef = useRef<boolean>(hasMore);
   const restoringAnchorRef = useRef<boolean>(restoringAnchor);
@@ -335,6 +344,7 @@ export function SecretaryView({
       if (
         !deletedRef.current &&
         !disconnectedRef.current &&
+        canPersistSnapshotRef.current &&
         loadedSecretaryIdRef.current === curId &&
         stateRef.current
       ) {
@@ -416,12 +426,17 @@ export function SecretaryView({
       liveTurnBuf.cancel();
       evictSecretarySnapshot(secretaryId);
       loadedSecretaryIdRef.current = null;
+      hasFreshStateRef.current = false;
+      canPersistSnapshotRef.current = false;
       stateRef.current = null;
       chatMessagesRef.current = [];
       hasMoreRef.current = false;
       oldestSeqRef.current = null;
       restoringAnchorRef.current = false;
       setLoadedSecretaryId(null);
+      setHasFreshState(false);
+      setSyncingSnapshot(false);
+      setSyncError(null);
       setState(null);
       setChatMessages([]);
       setHasMore(false);
@@ -482,6 +497,15 @@ export function SecretaryView({
       pendingMetricsRef.current.clear();
       const tracker = createInFlightTurnBuffer(!liveTurnBuf.current);
       inFlightRef.current = tracker;
+      const lastDisplayedSeqBefore = chatMessagesRef.current[chatMessagesRef.current.length - 1]?.seq ?? 0;
+      const showSyncing =
+        stateRef.current !== null &&
+        (!hasFreshStateRef.current ||
+          !opts.silent ||
+          (typeof catalogLastCompletedSeqRef.current === "number" &&
+            catalogLastCompletedSeqRef.current > lastDisplayedSeqBefore));
+      if (showSyncing) setSyncingSnapshot(true);
+      if (!opts.silent) setSyncError(null);
       try {
         const next = await bridge.invoke<SecretaryStateResponse>("secretary.get", { secretaryId, limit: PAGE_LIMIT });
         if (!mountedRef.current || seq !== loadSeqRef.current) return {};
@@ -546,6 +570,8 @@ export function SecretaryView({
         });
 
         loadedSecretaryIdRef.current = secretaryId;
+        hasFreshStateRef.current = true;
+        canPersistSnapshotRef.current = true;
         stateRef.current = nextState;
         chatMessagesRef.current = nextChatResult.messages;
         hasMoreRef.current = nextChatResult.hasMore;
@@ -553,6 +579,8 @@ export function SecretaryView({
 
         setLoadedSecretaryId(secretaryId);
         setHasFreshState(true);
+        setSyncingSnapshot(false);
+        setSyncError(null);
         setState(nextState);
         setLoadError(null);
         if (next.session.state === "idle" || next.session.state === "running") setLoginRequired(false);
@@ -660,6 +688,7 @@ export function SecretaryView({
       } catch (err) {
         if (mountedRef.current && seq === loadSeqRef.current) {
           inFlightRef.current = null;
+          setSyncingSnapshot(false);
           if (isSecretaryNotFoundError(err)) {
             handleSecretaryDeleted(true);
             return {};
@@ -668,9 +697,21 @@ export function SecretaryView({
             restoringAnchorRef.current = false;
             setRestoringAnchor(false);
           }
-          if (!opts.silent) {
+          const lastDisplayedSeq = chatMessagesRef.current[chatMessagesRef.current.length - 1]?.seq ?? 0;
+          if (
+            shouldSurfaceSecretarySyncError({
+              silent: opts.silent,
+              hasFreshState: hasFreshStateRef.current,
+              catalogLastCompletedSeq: catalogLastCompletedSeqRef.current,
+              lastDisplayedSeq,
+            })
+          ) {
             const msg = formatVortexError(err);
-            setLoadError(msg);
+            if (stateRef.current) {
+              setSyncError(msg);
+            } else {
+              setLoadError(msg);
+            }
             onStatus(msg, true);
           }
         }
@@ -1220,6 +1261,11 @@ export function SecretaryView({
         ...(commandMode ? { commandMode } : {}),
         ...(!isSlashExec && busyMode ? { busyMode } : {}),
       });
+      if (res?.message) {
+        appendMessageToSecretarySnapshot(sentSecId, res.message);
+      } else if (res?.commandResult) {
+        evictSecretarySnapshot(sentSecId);
+      }
       if (!mountedRef.current) return true;
       setLoginRequired(false);
       // Merge the real persisted user/system message directly into the timeline before background refresh,
@@ -1227,6 +1273,7 @@ export function SecretaryView({
       if (res?.message && secretaryIdRef.current === sentSecId) {
         const merged = mergeSequencedPages(chatMessagesRef.current, [res.message]);
         chatMessagesRef.current = merged;
+        canPersistSnapshotRef.current = true;
         if (oldestSeqRef.current === null || res.message.seq < oldestSeqRef.current) {
           oldestSeqRef.current = merged[0]?.seq ?? res.message.seq;
           setOldestSeq(oldestSeqRef.current);
@@ -1957,6 +2004,11 @@ export function SecretaryView({
           ) : (
             <>
               <StatusBadge tone={tone}>{label}</StatusBadge>
+              {syncingSnapshot && !syncError && (
+                <StatusBadge tone="waiting" plain data-secretary-syncing="true">
+                  {t("written.sec.chat.syncing", "同步中…")}
+                </StatusBadge>
+              )}
               {fallbackStatus?.active && (
                 <span
                   className={`written-ctx-fallback-pill${fallbackStatus.originRecovered ? " is-recovered" : ""}`}
@@ -2016,8 +2068,32 @@ export function SecretaryView({
         />
       )}
 
-      {!tuiStatus && (isRotating || !config.enabled || hasConflict || needsLogin || hasSessionError) && (
+      {!tuiStatus && (isRotating || !config.enabled || hasConflict || needsLogin || hasSessionError || Boolean(syncError)) && (
         <div className="written-notices">
+          {syncError && (
+            <div data-secretary-sync-error="true">
+              <Notice
+                tone="error"
+                title={
+                  typeof catalogLastCompletedSeq === "number" &&
+                  catalogLastCompletedSeq > (chatMessages[chatMessages.length - 1]?.seq ?? 0)
+                    ? t("written.sec.chat.syncBehindTitle", "有新消息待同步，拉取失败")
+                    : t("written.sec.chat.syncFailedTitle", "同步最新消息失败")
+                }
+                text={syncError}
+                actions={
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="retry-secretary-sync"
+                    onClick={() => void refresh({ silent: false })}
+                  >
+                    {t("written.action.retry", "重试")}
+                  </Button>
+                }
+              />
+            </div>
+          )}
           {isRotating && (
             <div data-secretary-rotating="true">
               <Notice

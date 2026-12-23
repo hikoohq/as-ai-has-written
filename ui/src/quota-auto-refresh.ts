@@ -338,6 +338,82 @@ export function shouldApplySecretaryQuotaUpdate(input: {
   );
 }
 
+export function resolveLatestCheckedAt(
+  ...candidates: readonly (string | null | undefined)[]
+): string | null {
+  let latestMs = -Infinity;
+  let latestIso: string | null = null;
+  for (const raw of candidates) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) {
+      if (latestIso === null) latestIso = raw;
+      continue;
+    }
+    if (ms > latestMs) {
+      latestMs = ms;
+      latestIso = raw;
+    }
+  }
+  return latestIso;
+}
+
+export function buildPrevQuotaCheckedAtMap(input: {
+  descriptors?: readonly Pick<WorkspaceAutoQuotaDescriptor, "key" | "checkedAt">[];
+  statuses?: ReadonlyMap<string, Pick<MemberStatusItem, "quota" | "quotaScope" | "gatewayId">>;
+  quotaMap?: QuotaSnapshotMap;
+}): Map<string, string | null> {
+  const out = new Map<string, string | null>();
+  const record = (key: string, checkedAt: string | null | undefined) => {
+    if (!key) return;
+    const merged = resolveLatestCheckedAt(out.get(key), checkedAt);
+    out.set(key, merged);
+  };
+  for (const [key, snap] of input.quotaMap ?? []) {
+    record(key, snap?.checkedAt);
+  }
+  for (const item of input.statuses?.values() ?? []) {
+    const q = item.quota;
+    if (q) {
+      record(quotaScopeKey({ scope: q.scope, id: q.scopeId, ...(q.bucket ? { bucket: q.bucket } : {}) }), q.checkedAt);
+    }
+    if (item.quotaScope) {
+      record(quotaScopeKey(item.quotaScope), q?.checkedAt ?? null);
+    } else if (item.gatewayId) {
+      record(`gateway:${item.gatewayId}`, q?.checkedAt ?? null);
+    }
+  }
+  for (const desc of input.descriptors ?? []) {
+    record(desc.key, desc.checkedAt);
+  }
+  return out;
+}
+
+export function hasPriorCacheForWorkspaceRefresh(
+  snapshots: readonly (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[] | undefined,
+  prevCheckedAtByKey: ReadonlyMap<string, string | null>,
+  fallbackHasPriorCache: boolean,
+): boolean {
+  if (!Array.isArray(snapshots) || snapshots.length === 0) return fallbackHasPriorCache;
+  for (const snap of snapshots) {
+    if ("stale" in snap && snap.stale === true) return true;
+    const key =
+      "scope" in snap && snap.scope && snap.scopeId
+        ? quotaScopeKey({
+            scope: snap.scope,
+            id: snap.scopeId,
+            ...("bucket" in snap && typeof snap.bucket === "string" ? { bucket: snap.bucket } : {}),
+          })
+        : "gatewayId" in snap && snap.gatewayId
+          ? `gateway:${snap.gatewayId}`
+          : null;
+    if (key && typeof prevCheckedAtByKey.get(key) === "string" && prevCheckedAtByKey.get(key)!.trim()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function selectRefreshedWorkspaceQuotaKeys(
   snapshots: readonly (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[] | undefined,
   prevCheckedAtByKey: ReadonlyMap<string, string | null>,

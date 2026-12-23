@@ -70,6 +70,7 @@ import {
   formatQuotaRefreshFeedback,
   hasAnyPriorQuotaCache,
   projectIncomingQuotaForIdentity,
+  resolveLatestCheckedAt,
   resolveSecretaryAutoQuotaDescriptor,
   shouldApplySecretaryQuotaUpdate,
 } from "./quota-auto-refresh.js";
@@ -1556,7 +1557,6 @@ export function SecretaryView({
         onStatus(`已结束「${secretaryName}」TUI 接管并交回后台托管。`);
       } else if (action === "refresh-quota") {
         const curState = stateRef.current;
-        const prevCheckedAt = curState?.quota?.checkedAt ?? null;
         const scope = curState?.quotaScope
           ? {
               scope: curState.quotaScope.scope,
@@ -1579,11 +1579,18 @@ export function SecretaryView({
               : (quotaMap.get(scopeKey) ??
                 quotaMap.get(`${scope.scope}:${scope.id}`) ??
                 (curState?.quota?.state !== "unsupported" ? curState?.quota : undefined));
+          const prevCheckedAt = resolveLatestCheckedAt(
+            curState?.quota?.checkedAt,
+            prevCacheSnapshot?.checkedAt,
+          );
           const hasPriorCache = hasAnyPriorQuotaCache(
-            new Map([[scopeKey, prevCacheSnapshot?.checkedAt ?? null]]),
+            new Map([[scopeKey, prevCheckedAt]]),
           );
           const res = await bridge.invoke<QuotaGetResult>(req.method, req.params);
           const snap = res?.snapshot ?? null;
+          if (snap) {
+            mergeQuotaSnapshots?.([snap]);
+          }
           const fresh = isFreshValidQuotaSnapshot(snap, prevCheckedAt);
           if (fresh) {
             autoQuota.markRefreshed(quotaScopeKey(scope));

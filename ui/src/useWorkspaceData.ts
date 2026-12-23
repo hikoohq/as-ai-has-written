@@ -18,9 +18,11 @@ import { formatLifecycleChangeFeedback, type GroupSetLifecycleResult } from "./g
 import { formatWrittenError as formatVortexError } from "./written-errors.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import {
+  buildPrevQuotaCheckedAtMap,
   collectWorkspaceAutoQuotaDescriptors,
   formatQuotaRefreshFeedback,
   hasAnyPriorQuotaCache,
+  hasPriorCacheForWorkspaceRefresh,
   isIncomingQuotaNotOlder,
   projectIncomingQuotaForIdentity,
   selectRefreshedWorkspaceQuotaKeys,
@@ -1006,17 +1008,20 @@ export function useWorkspaceData({
       const seq = wsLoadSeqRef.current;
       const task: Promise<void> = (async () => {
         try {
-          const prevCheckedAtByKey = new Map<string, string | null>();
-          for (const desc of collectWorkspaceAutoQuotaDescriptors({
+          const descriptors = collectWorkspaceAutoQuotaDescriptors({
             group,
             statuses,
             identities,
             adapterCapabilities,
             quotaMap,
-          })) {
-            prevCheckedAtByKey.set(desc.key, desc.checkedAt);
-          }
-          const hasPriorCache = hasAnyPriorQuotaCache(prevCheckedAtByKey);
+          });
+          const prevCheckedAtByKey = buildPrevQuotaCheckedAtMap({
+            descriptors,
+            statuses,
+            quotaMap,
+          });
+          const descriptorCheckedAt = new Map(descriptors.map((desc) => [desc.key, desc.checkedAt]));
+          const fallbackHasPriorCache = hasAnyPriorQuotaCache(descriptorCheckedAt);
           const res = await bridge.invoke<{ snapshots?: (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[] }>(
             "members.quota.refresh",
             {
@@ -1037,6 +1042,11 @@ export function useWorkspaceData({
           await loadStatuses();
           if (seq !== wsLoadSeqRef.current) return;
           const total = Array.isArray(res?.snapshots) ? res.snapshots.length : 0;
+          const hasPriorCache = hasPriorCacheForWorkspaceRefresh(
+            res?.snapshots,
+            prevCheckedAtByKey,
+            fallbackHasPriorCache,
+          );
           const feedback = formatQuotaRefreshFeedback({ target: "members", totalSnapshots: total, freshCount, hasPriorCache });
           onStatus(feedback.text, feedback.error);
           toast.push({ tone: feedback.error ? "warn" : "ok", text: feedback.text });

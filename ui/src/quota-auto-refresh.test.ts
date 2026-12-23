@@ -16,10 +16,13 @@ import type {
 } from "./types.js";
 import type { QuotaSnapshotMap } from "./identity-options.js";
 import {
+  buildPrevQuotaCheckedAtMap,
   collectUsageOverviewAutoQuotaTargets,
   collectWorkspaceAutoQuotaDescriptors,
   formatQuotaRefreshFeedback,
   hasAnyPriorQuotaCache,
+  hasPriorCacheForWorkspaceRefresh,
+  resolveLatestCheckedAt,
   resolveQuotaRefreshOutcome,
   resolveSecretaryAutoQuotaDescriptor,
   resolveUsageRowQuotaSnapshot,
@@ -516,5 +519,37 @@ describe("quota refresh feedback cache-aware copy (TODO #AE)", () => {
       assert.equal(src.includes("hasAnyPriorQuotaCache"), true, `${name} must check prior cache before claiming it was kept`);
       assert.equal(src.includes("formatQuotaRefreshFeedback"), true, `${name} must use shared cache-aware feedback`);
     }
+  });
+
+  it("seeds previous checkedAt from quotaMap & statuses so unchanged pool/cached scopes never falsely report refreshed", () => {
+    const t0 = "2026-12-16T00:00:00.000Z";
+    const t1 = "2026-12-16T00:05:00.000Z";
+    const quotaMap: QuotaSnapshotMap = new Map([
+      ["account:acc-pool-2", makeSnap("account", "acc-pool-2", { checkedAt: t0 })],
+    ]);
+    const prevMap = buildPrevQuotaCheckedAtMap({
+      descriptors: [{ key: "account:acc-pool-1", checkedAt: t0 }],
+      statuses: new Map([
+        ["m1", { quota: makeSnap("account", "acc-pool-1", { checkedAt: t0 }) }],
+      ]),
+      quotaMap,
+    });
+    const unchangedReturned = [makeSnap("account", "acc-pool-2", { checkedAt: t0 })];
+    assert.deepEqual(selectRefreshedWorkspaceQuotaKeys(unchangedReturned, prevMap), []);
+    assert.equal(hasPriorCacheForWorkspaceRefresh(unchangedReturned, prevMap, false), true);
+    const feedback = formatQuotaRefreshFeedback({
+      target: "members",
+      totalSnapshots: unchangedReturned.length,
+      freshCount: 0,
+      hasPriorCache: true,
+    });
+    assert.equal(feedback.outcome, "kept-cache");
+    assert.equal(feedback.error, true);
+
+    const freshReturned = [makeSnap("account", "acc-pool-2", { checkedAt: t1 })];
+    assert.deepEqual(selectRefreshedWorkspaceQuotaKeys(freshReturned, prevMap), ["account:acc-pool-2"]);
+
+    assert.equal(resolveLatestCheckedAt(null, undefined, t0, t1), t1);
+    assert.equal(resolveLatestCheckedAt(undefined, null), null);
   });
 });

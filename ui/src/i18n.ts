@@ -1784,6 +1784,10 @@ const WRITTEN_MESSAGES: MessageBundle = {
     en: "Couldn't fetch the latest quota; kept the last cached record.",
   },
   "written.quota.refreshMembersDone": { "zh-CN": "已刷新成员额度。", en: "Member quotas refreshed." },
+  "written.quota.refreshMembersPartial": {
+    "zh-CN": "成员额度刷新部分完成：{fresh} 项成功，{rest} 项未更新。",
+    en: "Member quota refresh partially completed: {fresh} updated, {rest} unchanged.",
+  },
   "written.quota.refreshMembersNone": { "zh-CN": "当前没有可查询的成员额度。", en: "No member quotas available to check." },
   "written.quota.refreshSecretaryDone": { "zh-CN": "已刷新秘书额度。", en: "Secretary quota refreshed." },
   "written.memberModal.conflictOverwrite": {

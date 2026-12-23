@@ -16,10 +16,13 @@ import type {
 } from "./types.js";
 import type { QuotaSnapshotMap } from "./identity-options.js";
 import {
+  buildPrevQuotaCheckedAtMap,
   collectUsageOverviewAutoQuotaTargets,
   collectWorkspaceAutoQuotaDescriptors,
   formatQuotaRefreshFeedback,
   hasAnyPriorQuotaCache,
+  hasPriorCacheForWorkspaceRefresh,
+  resolveLatestCheckedAt,
   resolveQuotaRefreshOutcome,
   resolveSecretaryAutoQuotaDescriptor,
   resolveUsageRowQuotaSnapshot,
@@ -426,11 +429,11 @@ describe("quota refresh feedback cache-aware copy (TODO #AE)", () => {
       assert.equal(cached.error, true);
       assert.equal(cached.text, "未取得最新额度，已保留上次缓存。");
 
-      // Fresh data: success with no error tone
+      // Fresh data: full success with no error tone
       const fresh = formatQuotaRefreshFeedback({
         target: "members",
         totalSnapshots: 2,
-        freshCount: 1,
+        freshCount: 2,
         hasPriorCache: false,
       });
       assert.equal(fresh.outcome, "refreshed");
@@ -444,6 +447,26 @@ describe("quota refresh feedback cache-aware copy (TODO #AE)", () => {
       });
       assert.equal(freshSec.outcome, "refreshed");
       assert.equal(freshSec.text, "已刷新秘书额度。");
+
+      // Partial success: must report partial warn notice rather than claiming full refresh
+      const partial2 = formatQuotaRefreshFeedback({
+        target: "members",
+        totalSnapshots: 2,
+        freshCount: 1,
+        hasPriorCache: false,
+      });
+      assert.equal(partial2.outcome, "partial");
+      assert.equal(partial2.error, true);
+      assert.equal(partial2.text, "成员额度刷新部分完成：1 项成功，1 项未更新。");
+      const partial3 = formatQuotaRefreshFeedback({
+        target: "members",
+        totalSnapshots: 3,
+        freshCount: 1,
+        hasPriorCache: true,
+      });
+      assert.equal(partial3.outcome, "partial");
+      assert.equal(partial3.error, true);
+      assert.equal(partial3.text, "成员额度刷新部分完成：1 项成功，2 项未更新。");
 
       // Zero queryable snapshots for members keeps the dedicated empty message
       const emptyMembers = formatQuotaRefreshFeedback({
@@ -482,6 +505,16 @@ describe("quota refresh feedback cache-aware copy (TODO #AE)", () => {
       });
       assert.equal(enEmpty.outcome, "no-cache");
       assert.equal(enEmpty.text, "No quota record available yet. Start a conversation or try again later.");
+      const enPartial = formatQuotaRefreshFeedback({
+        target: "members",
+        totalSnapshots: 3,
+        freshCount: 1,
+        hasPriorCache: true,
+      });
+      assert.equal(enPartial.outcome, "partial");
+      assert.equal(enPartial.error, true);
+      assert.equal(/[\u4e00-\u9fff]/.test(enPartial.text), false);
+      assert.equal(enPartial.text, "Member quota refresh partially completed: 1 updated, 2 unchanged.");
     } finally {
       i18n.set(prevLocale);
     }
@@ -501,7 +534,8 @@ describe("quota refresh feedback cache-aware copy (TODO #AE)", () => {
     assert.equal(resolveQuotaRefreshOutcome({ totalSnapshots: 0, freshCount: 0, hasPriorCache: true }), "empty");
     assert.equal(resolveQuotaRefreshOutcome({ totalSnapshots: 3, freshCount: 0, hasPriorCache: false }), "no-cache");
     assert.equal(resolveQuotaRefreshOutcome({ totalSnapshots: 3, freshCount: 0, hasPriorCache: true }), "kept-cache");
-    assert.equal(resolveQuotaRefreshOutcome({ totalSnapshots: 3, freshCount: 1, hasPriorCache: false }), "refreshed");
+    assert.equal(resolveQuotaRefreshOutcome({ totalSnapshots: 3, freshCount: 1, hasPriorCache: false }), "partial");
+    assert.equal(resolveQuotaRefreshOutcome({ totalSnapshots: 3, freshCount: 3, hasPriorCache: false }), "refreshed");
   });
 
   it("wires both workspace and secretary manual refresh callbacks through cache-aware feedback (no unconditional cache claim)", async () => {
@@ -516,5 +550,37 @@ describe("quota refresh feedback cache-aware copy (TODO #AE)", () => {
       assert.equal(src.includes("hasAnyPriorQuotaCache"), true, `${name} must check prior cache before claiming it was kept`);
       assert.equal(src.includes("formatQuotaRefreshFeedback"), true, `${name} must use shared cache-aware feedback`);
     }
+  });
+
+  it("seeds previous checkedAt from quotaMap & statuses so unchanged pool/cached scopes never falsely report refreshed", () => {
+    const t0 = "2026-12-16T00:00:00.000Z";
+    const t1 = "2026-12-16T00:05:00.000Z";
+    const quotaMap: QuotaSnapshotMap = new Map([
+      ["account:acc-pool-2", makeSnap("account", "acc-pool-2", { checkedAt: t0 })],
+    ]);
+    const prevMap = buildPrevQuotaCheckedAtMap({
+      descriptors: [{ key: "account:acc-pool-1", checkedAt: t0 }],
+      statuses: new Map([
+        ["m1", { quota: makeSnap("account", "acc-pool-1", { checkedAt: t0 }) }],
+      ]),
+      quotaMap,
+    });
+    const unchangedReturned = [makeSnap("account", "acc-pool-2", { checkedAt: t0 })];
+    assert.deepEqual(selectRefreshedWorkspaceQuotaKeys(unchangedReturned, prevMap), []);
+    assert.equal(hasPriorCacheForWorkspaceRefresh(unchangedReturned, prevMap, false), true);
+    const feedback = formatQuotaRefreshFeedback({
+      target: "members",
+      totalSnapshots: unchangedReturned.length,
+      freshCount: 0,
+      hasPriorCache: true,
+    });
+    assert.equal(feedback.outcome, "kept-cache");
+    assert.equal(feedback.error, true);
+
+    const freshReturned = [makeSnap("account", "acc-pool-2", { checkedAt: t1 })];
+    assert.deepEqual(selectRefreshedWorkspaceQuotaKeys(freshReturned, prevMap), ["account:acc-pool-2"]);
+
+    assert.equal(resolveLatestCheckedAt(null, undefined, t0, t1), t1);
+    assert.equal(resolveLatestCheckedAt(undefined, null), null);
   });
 });

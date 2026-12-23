@@ -6,29 +6,37 @@ import { HOST_MCP_BY_SCOPE, type CoreIdentityItem } from '@hikoo-core/ai-law-con
 import { readCursors, readGroup, readSessionIndex, writeCursors, writeGroup, writeResource, writeSessionIndex } from '@hikoo-core/ai-scroll-spec';
 import { capabilityStub, deferred, fixtureContext, fixtureMcp, fixturePlugin, group, groupFixture } from '../testing/groups.js';
 
-async function setup(t: TestContext) {
+const testHarness = { id: 'test-cli', targetId: 'test-cli' };
+
+async function setup(t: TestContext, otherHarness = testHarness) {
   const f = await groupFixture(t);
   const worker = { ...group.members[1], harness: undefined, identity: 'backup', fallbackOrigin: { identity: 'original' },
     fallbackRun: { tried: ['backup'] }, fallbackIdentities: ['backup', 'other'] };
   await writeGroup(f.root, { ...group, members: [group.members[0], worker, group.members[2]] });
-  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'harness', testHarness.id, { ...testHarness, entryPath: process.execPath });
+  if (otherHarness !== testHarness)
+    await writeResource(f.home, 'harness', otherHarness.id, { ...otherHarness, entryPath: process.execPath });
   for (const id of ['original', 'backup', 'other']) {
-    await writeResource(f.home, 'identity', id, { name: id, harness: 'test-cli',
+    await writeResource(f.home, 'identity', id, { name: id, harness: id === 'other' ? otherHarness.id : testHarness.id,
       ...(id === 'original' ? { permissionMode: 'read-only' } : id === 'other' ? { permissionMode: 'full-access' } : {}) });
   }
-  const fixtureIdentity = (id: string): CoreIdentityItem => ({ id, ref: { identity: id }, name: id, default: false,
-    harnessId: 'test-cli', targetId: 'test-cli', userTags: [], fromMarket: false, marketCategories: [], issues: [],
-    model: 'fixture-model', reasoningEffort: 'high', systemPrompt: 'private-fixture',
-    document: { token: 'private-fixture', entryPath: '/private/fixture' } });
+  const fixtureIdentity = (id: string): CoreIdentityItem => {
+    const harness = id === 'other' ? otherHarness : testHarness;
+    return { id, ref: { identity: id }, name: id, default: false, harnessId: harness.id, targetId: harness.targetId,
+      userTags: [], fromMarket: false, marketCategories: [], issues: [],
+      model: 'fixture-model', reasoningEffort: 'high', systemPrompt: 'private-fixture',
+      document: { token: 'private-fixture', entryPath: '/private/fixture' } };
+  };
   const identityStates = ['original', 'backup', 'other'].map(fixtureIdentity);
   const state = { available: true, installed: true };
   const host = f.store.host, original = host.callCapability.bind(host);
+  const harnesses = otherHarness === testHarness ? [testHarness] : [testHarness, otherHarness];
   host.callCapability = capabilityStub((method, params, capability, pluginId) => {
     if (method === 'identities.list') return { identities: identityStates, issues: [] };
-    if (method === 'harnesses.list') return { harnesses: [{ id: 'test-cli', name: 'Fixture CLI', targetId: 'test-cli',
-      available: state.available, granted: state.available, entryPath: '/private/fixture' }] };
-    if (method === 'harness.listAdapters') return state.installed ? [{ targetId: 'test-cli',
-      capabilities: { launch: true, mcp: true, steer: true, openTui: true } }] : [];
+    if (method === 'harnesses.list') return { harnesses: harnesses.map(harness => ({ ...harness, name: 'Fixture CLI',
+      available: state.available, granted: state.available, entryPath: '/private/fixture' })) };
+    if (method === 'harness.listAdapters') return state.installed ? harnesses.map(harness => ({ targetId: harness.targetId,
+      capabilities: { launch: true, mcp: harness === testHarness, steer: true, openTui: true } })) : [];
     return original(capability, method, params, pluginId ? { pluginId } : undefined);
   });
   return { ...f, state, worker, configure: (identity: string, extra = {}, by = 'lead', memberId = 'worker') =>
@@ -82,6 +90,65 @@ test('identity rebind rejects unauthorized, unavailable, and busy targets before
   await assert.rejects(f.configure('other'), { code: 'BUSY', details: { code: 'MEMBER_TURN_BUSY', memberId: 'worker' } });
   assert.deepEqual(await readGroup(f.root), before);
   assert.equal(f.states.get('worker'), 'running');
+});
+
+for (const state of ['stopped', 'idle'] as const) {
+  test(`rebind rejects MCP-incompatible targets while the member is ${state}`, async t => {
+    const f = await setup(t, { id: 'alternate', targetId: 'no-mcp-cli' });
+    await writeResource(f.home, 'mcp', 'notes', { name: 'Notes', targetId: 'notes-server', command: 'notes-fixture' });
+    await writeResource(f.home, 'combination', 'notes-tools', { name: 'Notes tools', items: [{ kind: 'mcp', id: 'notes' }] });
+    await writeGroup(f.root, { ...(await readGroup(f.root))!, sharedTools: [{ kind: 'combination', id: 'notes-tools' }] });
+    if (state === 'idle') f.states.set('worker', state);
+    const before = await readGroup(f.root);
+    const index = await readSessionIndex(f.root, 'worker');
+    const session = await f.members.find(f.workspaceId, 'worker');
+    const rebind = t.mock.method(f.members, 'rebind');
+
+    await assert.rejects(f.configure('other'), { code: 'NOT_SUPPORTED',
+      details: { code: 'ADAPTER_MCP_UNSUPPORTED', targetId: 'no-mcp-cli', tools: ['notes-server'] } });
+
+    assert.deepEqual(await readGroup(f.root), before);
+    assert.deepEqual(await readSessionIndex(f.root, 'worker'), index);
+    assert.equal(f.members.currentSessionId(f.workspaceId, 'worker'), session?.id);
+    assert.equal(rebind.mock.callCount(), 0);
+  });
+}
+
+test('rebind can retry a post-write project read failure and checks ownership before closing', async t => {
+  const f = await setup(t), input = { workspaceId: f.workspaceId, memberId: 'worker' };
+  f.states.set('worker', 'idle');
+  f.states.set('reader', 'idle');
+  const readFailure = new Error('Could not read the project after saving the binding.');
+  const rebind = f.members.rebind.bind(f.members);
+  t.mock.method(f.members, 'rebind', (...args: Parameters<typeof rebind>) => {
+    t.mock.method(f.store, 'project', async () => { throw readFailure; }, { times: 1 });
+    return rebind(...args);
+  }, { times: 1 });
+
+  let owner = 'reader';
+  const close = t.mock.fn((id: string) => f.states.delete(id));
+  const open = t.mock.fn(() => f.open('replacement'));
+  const host = f.store.host, original = host.callCapability.bind(host);
+  t.mock.method(host, 'callCapability', capabilityStub((method, params, capability, pluginId) => {
+    if (method === 'sessions.activeInWorkspace') return [{ memberId: owner, recordId: 'worker', cwd: f.root }];
+    if (method === 'harness.closeSession') return close(String(params.sessionId));
+    if (method === 'sessions.openMember') return open();
+    return original(capability, method, params, pluginId ? { pluginId } : undefined);
+  }));
+
+  await assert.rejects(f.configure('other'), readFailure);
+  assert.equal((await readGroup(f.root))?.members[1].identity, 'other');
+  await assert.rejects(f.members.start(input), {
+    code: 'FAILED_PRECONDITION', message: 'Could not verify the active session belongs to this member.',
+  });
+  assert.equal(close.mock.callCount(), 0);
+  assert.equal(open.mock.callCount(), 0);
+
+  owner = 'worker';
+  assert.equal((await f.members.start(input)).id, 'replacement');
+  assert.deepEqual(close.mock.calls.map(call => call.arguments[0]), ['worker']);
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(f.states.get('reader'), 'idle');
 });
 
 test('rebind checks for turns that start during validation and for TUI takeover', async t => {

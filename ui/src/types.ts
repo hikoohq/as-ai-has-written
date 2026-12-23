@@ -68,6 +68,10 @@ import type {
   AskUserScope,
   ChannelAccountItem,
   ChannelListing as ChannelPluginGroup,
+  CliGroup,
+  CliGroupLayoutNode,
+  CliGroupPane,
+  CliGroupPaneKind,
   CreateGroupDraft as CreateGroupApprovalPlan,
   Delivery as RawDeliveryEvent,
   DocSummary as DocItem,
@@ -118,6 +122,7 @@ import type {
   SecretaryApproval,
   SecretaryApprovalMode,
   SecretaryAuthor,
+  SidebarSortableSectionId,
   SecretaryChannelSource,
   SecretaryConfig as RawSecretaryConfig,
   SecretaryMediaAttachment,
@@ -297,50 +302,25 @@ export {
   type TeamPlanMemberSpec,
   type ToolSelection,
   type VendorRouteRule,
+  type CliGroup,
+  type CliGroupLayoutNode,
+  type CliGroupPane,
+  type CliGroupPaneKind,
+  type SidebarSortableSectionId,
 };
 
-export type SidebarSortableSectionId = "secretary" | "group" | "relay" | "cli";
-export type ListPrefs = RawListPrefs & {
+export type ListPrefs = Omit<RawListPrefs, "sectionOrder"> & {
   sectionOrder?: SidebarSortableSectionId[];
 };
 
-export type CliGroupPaneKind = "shell" | "tui";
-export interface CliGroupPane {
-  id: string;
-  kind: CliGroupPaneKind;
-  title?: string;
-  cwd: string;
-  identityRef?: CoreIdentityRef;
-  workspaceIsolation?: boolean;
-  worktreePath?: string;
-  worktreeBranch?: string;
-  lastNativeSessionId?: string;
-  lastRecordId?: string;
-  lastTerminalId?: string;
+export interface CliGroupSaveOptions {
+  requireExisting?: boolean;
 }
 
-export type CliGroupLayoutNode =
-  | { type: "leaf"; paneId: string }
-  | {
-      type: "split";
-      id: string;
-      direction: "horizontal" | "vertical";
-      ratio: number;
-      first: CliGroupLayoutNode;
-      second: CliGroupLayoutNode;
-    };
-
-export interface CliGroup {
-  id: string;
-  name: string;
-  defaultCwd?: string;
-  workspaceId?: string;
-  layout: CliGroupLayoutNode;
-  panes: CliGroupPane[];
-  activePaneId?: string;
-  zoomedPaneId?: string;
-  createdAt: string;
-  updatedAt: string;
+export interface CliGroupSaveResult {
+  group: CliGroup | null;
+  cliGroups?: CliGroup[];
+  skippedDeleted?: boolean;
 }
 
 export interface CliGroupGitInspectResult {

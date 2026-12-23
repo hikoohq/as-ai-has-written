@@ -8,13 +8,20 @@ import {
   MAX_CLI_GROUP_PANES,
   QUICK_CLI_GROUP_ID,
   appendPaneToGroup,
+  applyCliPaneLaunchResult,
   buildPresetLayout,
+  canLaunchCliPaneExternally,
   clampCliSplitRatio,
   collectLayoutPaneIds,
   consumeCliNavDedupe,
+  createCliGroupOperationCoordinator,
   cycleLayoutPaneId,
   deriveCliPaneRuntime,
+  launchCliPaneSession,
+  layoutContainsPane,
+  reconcileCliPaneEdit,
   removePaneFromGroup,
+  resolveOnboardingCliLaunchRef,
   resolveTargetCliGroupForExternalLaunch,
   splitLayoutPane,
   stripCliNavParamsFromHash,
@@ -210,6 +217,22 @@ describe("v0.1.6 CLI group runtime state, external routing & nav dedupe", () => 
       makeSession("t-err", { status: "exited", exitCode: 1 }),
     ]);
     assert.deepEqual(sectionSum, { runningPanes: 2, awaitingPanes: 1, errorExitPanes: 1 });
+
+    // B13: Pure idle running pane stays standby (runningCount=1, activeCount=0, visualState="standby")
+    const idleGroup = makeGroup("g-idle", [makePane("p-idle", { lastTerminalId: "t-idle" })]);
+    const idleSum = summarizeCliGroupRuntime(idleGroup, [makeSession("t-idle", { activity: "idle" })]);
+    assert.equal(idleSum.runningCount, 1);
+    assert.equal(idleSum.activeCount, 0);
+    assert.equal(idleSum.visualState, "standby");
+
+    // B13: Sole pane abnormal exit surfaces attention/error
+    const soleErrSum = summarizeCliGroupRuntime(idleGroup, [
+      makeSession("t-idle", { status: "exited", activity: "exited", exitCode: 1 }),
+    ]);
+    assert.equal(soleErrSum.runningCount, 0);
+    assert.equal(soleErrSum.errorExitCount, 1);
+    assert.equal(soleErrSum.visualState, "attention");
+    assert.equal(soleErrSum.alertKind, "error");
   });
 
   test("routes external CLI launches to existing pane, same-cwd group, or quick-terminals while skipping archived/full groups", () => {
@@ -275,16 +298,208 @@ describe("v0.1.6 CLI group runtime state, external routing & nav dedupe", () => 
     );
   });
 
-  test("new CLI group CSS & TSX keep 0 hardcoded #hex, 0 transition:all, 0 bare z-index, and 0 native select/confirm", () => {
+  test("new CLI group CSS & TSX keep 0 hardcoded #hex, 0 transition:all, 0 bare z-index, 0 native select/confirm, and clean rework invariants", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const uiSrcDir = existsSync(join(here, "CliGroupWorkspaceView.tsx")) ? here : resolve(here, "../../../ui/src");
     const cssRaw = readFileSync(resolve(uiSrcDir, "styles/cli-groups.css"), "utf8");
     const css = cssRaw.replace(/\/\*[\s\S]*?\*\//g, "");
+    const sidebarCss = readFileSync(resolve(uiSrcDir, "styles/sidebar-list.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
     const tsx = readFileSync(resolve(uiSrcDir, "CliGroupWorkspaceView.tsx"), "utf8");
+    const listTsx = readFileSync(resolve(uiSrcDir, "GroupListPane.tsx"), "utf8");
     assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, "cli-groups.css must not hardcode #hex colors");
     assert.doesNotMatch(css, /transition\s*:\s*all\b/i, "cli-groups.css must not use transition: all");
     assert.doesNotMatch(css, /z-index\s*:\s*\d+/i, "cli-groups.css must not use bare numeric z-index");
+    assert.doesNotMatch(sidebarCss, /#[0-9a-fA-F]{3,8}\b/, "sidebar-list.css must not hardcode #hex colors");
+    assert.doesNotMatch(sidebarCss, /transition\s*:\s*all\b/i, "sidebar-list.css must not use transition: all");
     assert.doesNotMatch(tsx, /<select\b/i, "CliGroupWorkspaceView.tsx must not use native <select>");
     assert.doesNotMatch(tsx, /window\.confirm\s*\(/, "CliGroupWorkspaceView.tsx must use ConfirmDialog, not window.confirm");
+    assert.doesNotMatch(tsx, /locations\.terminalApps/, "Bear B5: must not probe locations.terminalApps on group switch");
+    assert.doesNotMatch(tsx, /clig-footer/, "Bear B3: permanent clig-footer must stay removed");
+    assert.doesNotMatch(tsx, /lastSessionTag|shortNativeId/, "Bear B3: bare native session ID badge must stay removed");
+    assert.doesNotMatch(tsx, /仅建骨架/, "H3: engineering jargon 仅建骨架 must stay removed");
+    assert.doesNotMatch(listTsx, /title="更多操作"/, "M2: GroupListPane must localize more-actions title");
+    assert.doesNotMatch(listTsx, /aria-label=\{`更多操作：/, "M2: GroupListPane must localize more-actions aria-label");
+  });
+});
+
+describe("v0.1.6 Wave 1 rework regressions (B04/B07/B08/B11/B12/B15)", () => {
+  test("B04: serializes concurrent pane appends, fences delete during slow launch, and prevents duplicate pane launches", async () => {
+    const coord = createCliGroupOperationCoordinator();
+    let latest = makeGroup("g1", [makePane("p1")]);
+
+    await Promise.all([
+      coord.runSerial("group:g1", async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        const next = appendPaneToGroup(latest, makePane("pa"), { splitId: "sa" });
+        assert.ok(next);
+        latest = next;
+      }),
+      coord.runSerial("group:g1", async () => {
+        const next = appendPaneToGroup(latest, makePane("pb"), { splitId: "sb" });
+        assert.ok(next);
+        latest = next;
+      }),
+    ]);
+    assert.deepEqual(
+      latest.panes.map((p) => p.id),
+      ["p1", "pa", "pb"],
+    );
+
+    // Delete during slow launch marks generation stale
+    const gen = coord.getDeleteGeneration("g1");
+    assert.equal(coord.isStale("g1", gen), false);
+    coord.markDeleted("g1");
+    assert.equal(coord.isStale("g1", gen), true);
+
+    // Duplicate launch on same pane is rejected until released
+    assert.equal(coord.tryAcquirePaneLaunch("g1", "p1"), true);
+    assert.equal(coord.tryAcquirePaneLaunch("g1", "p1"), false);
+    coord.releasePaneLaunch("g1", "p1");
+    assert.equal(coord.tryAcquirePaneLaunch("g1", "p1"), true);
+    coord.releasePaneLaunch("g1", "p1");
+  });
+
+  test("B07: clears stale worktree refs on cwd change and clears resume metadata on identity/kind/cwd change or fresh launch", () => {
+    const existing = makePane("p1", {
+      kind: "tui",
+      cwd: "/repo/a",
+      identityRef: { identity: "id-a" },
+      worktreePath: "/repo/a/.hikoo/wt/p1",
+      worktreeBranch: "feat/a",
+      lastNativeSessionId: "sess-old",
+      lastRecordId: "rec-old",
+      lastTerminalId: "term-old",
+    });
+
+    // Changing cwd drops stale worktree + resume IDs
+    const moved = reconcileCliPaneEdit(existing, {
+      id: "p1",
+      kind: "tui",
+      cwd: "/repo/b",
+      identityRef: { identity: "id-a" },
+      workspaceIsolation: false,
+    });
+    assert.equal(moved.worktreePath, undefined);
+    assert.equal(moved.worktreeBranch, undefined);
+    assert.equal(moved.lastNativeSessionId, undefined);
+    assert.equal(moved.lastRecordId, undefined);
+    assert.equal(moved.lastTerminalId, undefined);
+
+    // Changing identity on same cwd keeps worktree but clears resume IDs
+    const rebound = reconcileCliPaneEdit(existing, {
+      id: "p1",
+      kind: "tui",
+      cwd: "/repo/a",
+      identityRef: { identity: "id-b" },
+      workspaceIsolation: false,
+    });
+    assert.equal(rebound.worktreePath, "/repo/a/.hikoo/wt/p1");
+    assert.equal(rebound.worktreeBranch, "feat/a");
+    assert.equal(rebound.lastNativeSessionId, undefined);
+    assert.equal(rebound.lastRecordId, undefined);
+
+    // Explicitly unchecking worktree detaches reference & clears resume IDs (effective cwd changed)
+    const detached = reconcileCliPaneEdit(existing, {
+      id: "p1",
+      kind: "tui",
+      cwd: "/repo/a",
+      identityRef: { identity: "id-a" },
+      workspaceIsolation: false,
+      clearWorktree: true,
+    });
+    assert.equal(detached.worktreePath, undefined);
+    assert.equal(detached.worktreeBranch, undefined);
+    assert.equal(detached.lastNativeSessionId, undefined);
+
+    // Fresh launch (resume=false) without returned nativeSessionId clears stale nativeSessionId/recordId
+    const freshLaunched = applyCliPaneLaunchResult(
+      existing,
+      { terminalId: "term-new" },
+      { resume: false },
+    );
+    assert.equal(freshLaunched.lastTerminalId, "term-new");
+    assert.equal(freshLaunched.lastNativeSessionId, undefined);
+    assert.equal(freshLaunched.lastRecordId, undefined);
+  });
+
+  test("B08 + B11: refuses external Shell launch when workspaceIsolation=true and routes Windows launches externally", async () => {
+    const isolatedShell = makePane("p-iso", { kind: "shell", cwd: "/repo/a", workspaceIsolation: true });
+    assert.deepEqual(canLaunchCliPaneExternally(isolatedShell), {
+      allowed: false,
+      reason: "shell-isolation-unsupported",
+    });
+
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const bridge = {
+      async invoke<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+        calls.push({ method, params });
+        return {} as T;
+      },
+    };
+
+    // B08: isolated Shell on Windows / forceExternal MUST throw and NEVER call terminal.openExternal or terminal.open
+    await assert.rejects(
+      launchCliPaneSession({
+        bridge,
+        embeddedSupported: false,
+        groupId: "g1",
+        pane: isolatedShell,
+        isolationUnsupportedMessage: "ISOLATION_UNSUPPORTED",
+        missingIdentityMessage: "MISSING_ID",
+      }),
+      /ISOLATION_UNSUPPORTED/,
+    );
+    assert.equal(calls.length, 0);
+
+    // B11: non-isolated Shell & TUI on Windows (embeddedSupported=false) route strictly to external RPCs
+    const plainShell = makePane("p-sh", { kind: "shell", cwd: "/repo/a", workspaceIsolation: false });
+    const tuiPane = makePane("p-ai", { kind: "tui", cwd: "/repo/a", identityRef: { harness: "codex" }, workspaceIsolation: false });
+    await launchCliPaneSession({
+      bridge,
+      embeddedSupported: false,
+      groupId: "g1",
+      pane: plainShell,
+      isolationUnsupportedMessage: "ISOLATION_UNSUPPORTED",
+      missingIdentityMessage: "MISSING_ID",
+    });
+    await launchCliPaneSession({
+      bridge,
+      embeddedSupported: false,
+      groupId: "g1",
+      pane: tuiPane,
+      isolationUnsupportedMessage: "ISOLATION_UNSUPPORTED",
+      missingIdentityMessage: "MISSING_ID",
+    });
+    assert.deepEqual(
+      calls.map((c) => c.method),
+      ["terminal.openExternal", "sessions.openTuiExternal"],
+    );
+  });
+
+  test("B12 + B15: locates zoomed pane in nested tree and prioritizes exact default harness over saved identities", () => {
+    const layout = buildPresetLayout("grid-4", ["p1", "p2", "p3", "p4"]);
+    assert.equal(layoutContainsPane(layout, "p3"), true);
+    assert.equal(layoutContainsPane(layout, "missing"), false);
+
+    // B15: saved custom identity with same harnessId listed BEFORE default harness must NOT hijack onboarding selectedHarnessId
+    const resolved = resolveOnboardingCliLaunchRef("codex", [
+      {
+        id: "identity:custom-codex",
+        ref: { identity: "custom-codex" },
+        name: "My Custom Codex",
+        harnessId: "codex",
+        targetId: "codex",
+        issues: [],
+      },
+      {
+        id: "harness:codex",
+        ref: { harness: "codex" },
+        name: "Codex (Default)",
+        harnessId: "codex",
+        targetId: "codex",
+        issues: [],
+      },
+    ]);
+    assert.deepEqual(resolved, { harness: "codex" });
   });
 });

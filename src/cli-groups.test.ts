@@ -5,7 +5,7 @@ import { test, type TestContext } from 'node:test';
 import { notFound } from '@hikoo-core/ai-law-contracts';
 import { createWorkspace } from '@hikoo-core/ai-scroll-spec';
 import { runSafeGit } from '@hikoo-core/ai-tide-core';
-import { capabilityStub, fixtureContext, fixturePlugin, groupFixture } from '../testing/groups.js';
+import { capabilityStub, deferred, fixtureContext, fixturePlugin, groupFixture } from '../testing/groups.js';
 
 const sections = ['secretary', 'group', 'relay', 'cli'];
 const quickGroup = {
@@ -81,6 +81,31 @@ test('CLI groups save concurrently, reject invalid layouts, and delete their sid
   assert.deepEqual(await rpc('cliGroups.delete', { groupId: 'quick-terminals' }), { deleted: false, cliGroups: [after[1]] });
 });
 
+test('CLI group update skips a group deleted during an in-flight launch', async t => {
+  const { data, rpc, reload } = await setup(t);
+  const { group } = await rpc<{ group: typeof quickGroup }>('cliGroups.save', { group: quickGroup });
+  const { group: remaining } = await rpc<{ group: typeof quickGroup }>('cliGroups.save', {
+    group: { ...quickGroup, id: 'remaining' },
+  });
+  const launch = deferred();
+  const saving = launch.promise.then(() => rpc('cliGroups.save', {
+    group: { ...group, name: 'Late launch' }, requireExisting: true,
+  }));
+  await rpc('cliGroups.delete', { groupId: group.id });
+  const file = join(data, 'cli-groups.json'), afterDelete = await readFile(file, 'utf8');
+  launch.resolve();
+  assert.deepEqual(await saving, { group: null, cliGroups: [remaining], skippedDeleted: true });
+  assert.equal(await readFile(file, 'utf8'), afterDelete);
+  await reload();
+  assert.deepEqual(await rpc('cliGroups.list'), { cliGroups: [remaining] });
+
+  await rpc('cliGroups.save', { group: quickGroup });
+  const updated = await rpc<{ group: typeof quickGroup }>('cliGroups.save', {
+    group: { ...quickGroup, name: 'Updated' }, requireExisting: true,
+  });
+  assert.equal(updated.group.name, 'Updated');
+});
+
 test('groups.list still shows the workbench when the CLI groups file cannot be read', async t => {
   const { data, rpc } = await setup(t);
   await writeFile(join(data, 'cli-groups.json'), 'invalid JSON');
@@ -128,7 +153,7 @@ test('standalone CLI worktrees keep their group and pane paths, reject aliases, 
   assert.equal(await readFile(join(path, 'nested directory', 'file.txt'), 'utf8'), 'workspace data');
   assert.equal((await runSafeGit(path, ['branch', '--show-current'])).trim(), args.branch);
   assert.equal((await runSafeGit(repo, ['branch', '--show-current'])).trim(), 'main');
-  await assert.rejects(create({ ...args, branch: 'another' }), { code: 'FAILED_PRECONDITION', details: { code: 'WORKTREE_DIR_EXISTS', path } });
+  await assert.rejects(create({ ...args, branch: 'another' }), { code: 'INVALID_ARGUMENT', details: { code: 'WORKTREE_DIR_EXISTS', path } });
 
   const outside = join(base, 'outside');
   await mkdir(outside);

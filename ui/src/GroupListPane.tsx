@@ -246,6 +246,7 @@ function CollapsibleSection({
     onMoveUp: () => void;
     onMoveDown: () => void;
     onDragStart: (e: DragEvent<HTMLElement>) => void;
+    onDragEnter: (e: DragEvent<HTMLElement>) => void;
     onDragOver: (e: DragEvent<HTMLElement>) => void;
     onDragLeave: () => void;
     onDrop: (e: DragEvent<HTMLElement>) => void;
@@ -262,6 +263,7 @@ function CollapsibleSection({
       data-dragging={sortable?.dragging ? "true" : undefined}
       data-drop-target={sortable?.dropTarget ? "true" : undefined}
       aria-label={ariaLabel}
+      onDragEnter={sortable?.onDragEnter}
       onDragOver={sortable?.onDragOver}
       onDragLeave={sortable?.onDragLeave}
       onDrop={sortable?.onDrop}
@@ -273,34 +275,35 @@ function CollapsibleSection({
               className="wsl-section-drag-grip"
               draggable
               title={t("written.sidebar.dragSectionTip", "拖拽调整分区顺序，或点击上下箭头调序")}
-              aria-hidden="true"
               onDragStart={sortable.onDragStart}
               onDragEnd={sortable.onDragEnd}
             >
               ⋮⋮
             </span>
-            <button
-              type="button"
-              className="wsl-section-move-btn"
-              data-wsl-move="up"
-              disabled={!sortable.canMoveUp}
-              title={t("written.sidebar.moveSectionUp", "上移分区")}
-              aria-label={`${title} ${t("written.sidebar.moveSectionUp", "上移分区")}`}
-              onClick={sortable.onMoveUp}
-            >
-              ↑
-            </button>
-            <button
-              type="button"
-              className="wsl-section-move-btn"
-              data-wsl-move="down"
-              disabled={!sortable.canMoveDown}
-              title={t("written.sidebar.moveSectionDown", "下移分区")}
-              aria-label={`${title} ${t("written.sidebar.moveSectionDown", "下移分区")}`}
-              onClick={sortable.onMoveDown}
-            >
-              ↓
-            </button>
+            <span className="wsl-section-move-btns">
+              <button
+                type="button"
+                className="wsl-section-move-btn"
+                data-wsl-move="up"
+                disabled={!sortable.canMoveUp}
+                title={t("written.sidebar.moveSectionUp", "上移分区")}
+                aria-label={`${title} ${t("written.sidebar.moveSectionUp", "上移分区")}`}
+                onClick={sortable.onMoveUp}
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                className="wsl-section-move-btn"
+                data-wsl-move="down"
+                disabled={!sortable.canMoveDown}
+                title={t("written.sidebar.moveSectionDown", "下移分区")}
+                aria-label={`${title} ${t("written.sidebar.moveSectionDown", "下移分区")}`}
+                onClick={sortable.onMoveDown}
+              >
+                ↓
+              </button>
+            </span>
           </div>
         )}
         <button
@@ -566,8 +569,8 @@ const SessionRow = memo(function SessionRow({
           type="button"
           className="wsl-icon-btn"
           disabled={busy}
-          title="更多操作"
-          aria-label={`更多操作：${entry.title}`}
+          title={t("written.sidebar.moreActions", "更多操作")}
+          aria-label={t("written.sidebar.moreActionsFor", "更多操作：{title}", { title: entry.title })}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           onClick={(event) => {
@@ -632,6 +635,7 @@ export function SessionListPane({
   const [manualSectionCollapse, setManualSectionCollapse] =
     useState<SidebarSectionCollapseOverride | null>(null);
   const [draggingSection, setDraggingSection] = useState<SidebarSortableSectionId | null>(null);
+  const draggingSectionRef = useRef<SidebarSortableSectionId | null>(null);
   const [dropTargetSection, setDropTargetSection] = useState<SidebarSortableSectionId | null>(null);
   const [collapsedRelayWorkspaces, setCollapsedRelayWorkspaces] = useState<ReadonlySet<string>>(() =>
     readCollapsedRelayWorkspaces(),
@@ -1330,9 +1334,17 @@ export function SessionListPane({
     };
   }, [allEntries]);
 
+  const cliSectionGroups = useMemo(() => {
+    if (hasQuery) {
+      const visibleIds = new Set(cliItems.map((item) => item.dataCliId).filter(Boolean));
+      return cliGroups.filter((g) => visibleIds.has(g.id));
+    }
+    return cliGroups.filter((g) => !archivedSet.has(cliGroupListKey(g.id)));
+  }, [archivedSet, cliGroups, cliItems, hasQuery]);
+
   const cliSectionSummary = useMemo(
-    () => summarizeCliSectionRuntime(cliGroups, cliSessions),
-    [cliGroups, cliSessions],
+    () => summarizeCliSectionRuntime(cliSectionGroups, cliSessions),
+    [cliSectionGroups, cliSessions],
   );
 
   const sortableOrder = useMemo(
@@ -1650,13 +1662,49 @@ export function SessionListPane({
     );
   }
 
+  const parseSortableSectionId = (raw: string | null | undefined): SidebarSortableSectionId | null => {
+    const clean = raw?.trim();
+    if (clean === "secretary" || clean === "group" || clean === "relay" || clean === "cli") return clean;
+    return null;
+  };
+
+  const readDraggedSection = (e: DragEvent<HTMLElement>): SidebarSortableSectionId | null => {
+    if (draggingSectionRef.current) return draggingSectionRef.current;
+    try {
+      const dt = e.dataTransfer;
+      if (!dt) return null;
+      return (
+        parseSortableSectionId(dt.getData("application/x-hikoo-section")) ??
+        parseSortableSectionId(dt.getData("text/plain"))
+      );
+    } catch {
+      return null;
+    }
+  };
+
+  const hasSectionDragPayload = (e: DragEvent<HTMLElement>): boolean => {
+    if (draggingSectionRef.current) return true;
+    const types = e.dataTransfer?.types;
+    if (!types) return false;
+    const list = Array.from(types);
+    return list.includes("application/x-hikoo-section") || list.includes("text/plain");
+  };
+
   const buildSortableProps = (section: SidebarSortableSectionId, idx: number) => {
     if (hasQuery || !onReorderSections) return undefined;
+    const handleDragOverOrEnter = (e: DragEvent<HTMLElement>) => {
+      const source = readDraggedSection(e);
+      if (source === section) return;
+      if (!source && !hasSectionDragPayload(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      if (dropTargetSection !== section) setDropTargetSection(section);
+    };
     return {
       canMoveUp: idx > 0,
       canMoveDown: idx < sortableOrder.length - 1,
       dragging: draggingSection === section,
-      dropTarget: dropTargetSection === section && draggingSection !== null && draggingSection !== section,
+      dropTarget: dropTargetSection === section && draggingSection !== section,
       onMoveUp: () => {
         const next = moveSidebarSection(sortableOrder, section, -1);
         if (next.some((id, i) => id !== sortableOrder[i])) onReorderSections(next);
@@ -1666,22 +1714,25 @@ export function SessionListPane({
         if (next.some((id, i) => id !== sortableOrder[i])) onReorderSections(next);
       },
       onDragStart: (e: DragEvent<HTMLElement>) => {
-        setDraggingSection(section);
-        e.dataTransfer.effectAllowed = "move";
-        e.dataTransfer.setData("text/plain", section);
+        draggingSectionRef.current = section;
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("application/x-hikoo-section", section);
+          e.dataTransfer.setData("text/plain", section);
+        }
+        window.requestAnimationFrame(() => {
+          if (draggingSectionRef.current === section) setDraggingSection(section);
+        });
       },
-      onDragOver: (e: DragEvent<HTMLElement>) => {
-        if (!draggingSection || draggingSection === section) return;
-        e.preventDefault();
-        e.dataTransfer.dropEffect = "move";
-        if (dropTargetSection !== section) setDropTargetSection(section);
-      },
+      onDragEnter: handleDragOverOrEnter,
+      onDragOver: handleDragOverOrEnter,
       onDragLeave: () => {
         if (dropTargetSection === section) setDropTargetSection(null);
       },
       onDrop: (e: DragEvent<HTMLElement>) => {
         e.preventDefault();
-        const source = draggingSection;
+        const source = readDraggedSection(e);
+        draggingSectionRef.current = null;
         setDraggingSection(null);
         setDropTargetSection(null);
         if (!source || source === section) return;
@@ -1689,25 +1740,50 @@ export function SessionListPane({
         if (next.some((id, i) => id !== sortableOrder[i])) onReorderSections(next);
       },
       onDragEnd: () => {
+        draggingSectionRef.current = null;
         setDraggingSection(null);
         setDropTargetSection(null);
       },
     };
   };
 
-  const cliHeaderPill =
-    cliSectionSummary.errorExitPanes > 0
-      ? { text: t("written.sidebar.cliErrorBadge", "异常退出"), tone: "error" as const }
-      : cliSectionSummary.awaitingPanes > 0
-        ? { text: t("written.sidebar.cliAttentionBadge", "待输入"), tone: "warn" as const }
-        : cliSectionSummary.runningPanes > 0
-          ? {
-              text: t("written.sidebar.cliRunningPill", "{count} 运行", {
-                count: cliSectionSummary.runningPanes,
-              }),
-              tone: "working" as const,
-            }
-          : undefined;
+  // M5 + B13: Never let one group's error/awaiting state hide running count of sibling groups.
+  const cliHeaderPill = (() => {
+    const { runningPanes, awaitingPanes, errorExitPanes } = cliSectionSummary;
+    if (errorExitPanes > 0 && runningPanes > 0) {
+      return {
+        text: t("written.sidebar.cliRunningErrorPill", "{running} 运行 · {err} 异常", {
+          running: runningPanes,
+          err: errorExitPanes,
+        }),
+        tone: "error" as const,
+      };
+    }
+    if (errorExitPanes > 0) {
+      return { text: t("written.sidebar.cliErrorBadge", "异常退出"), tone: "error" as const };
+    }
+    if (awaitingPanes > 0 && runningPanes > 0) {
+      return {
+        text: t("written.sidebar.cliRunningAttentionPill", "{running} 运行 · {wait} 待输入", {
+          running: runningPanes,
+          wait: awaitingPanes,
+        }),
+        tone: "warn" as const,
+      };
+    }
+    if (awaitingPanes > 0) {
+      return { text: t("written.sidebar.cliAttentionBadge", "待输入"), tone: "warn" as const };
+    }
+    if (runningPanes > 0) {
+      return {
+        text: t("written.sidebar.cliRunningPill", "{count} 运行", {
+          count: runningPanes,
+        }),
+        tone: "working" as const,
+      };
+    }
+    return undefined;
+  })();
 
   const renderSortableSection = (section: SidebarSortableSectionId, idx: number) => {
     const sortable = buildSortableProps(section, idx);
@@ -2087,7 +2163,11 @@ export function SessionListPane({
       <SidebarFloatingMenu
         open={Boolean(menuState && activeMenuEntry)}
         anchorEl={menuState?.anchorEl ?? null}
-        ariaLabel={activeMenuEntry ? `${activeMenuEntry.title} 更多操作` : "更多操作"}
+        ariaLabel={
+          activeMenuEntry
+            ? t("written.sidebar.moreActionsFor", "更多操作：{title}", { title: activeMenuEntry.title })
+            : t("written.sidebar.moreActions", "更多操作")
+        }
         actions={activeMenuEntry?.menuActions ?? []}
         onClose={() => setMenuState(null)}
       />

@@ -1,14 +1,20 @@
-import type {
-  CoreIdentityRef,
-  TerminalActivityState,
-  TerminalSessionInfo,
+import {
+  supportsTuiLaunch,
+  type CoreIdentityRef,
+  type OpenTuiResult,
+  type TerminalActivityState,
+  type TerminalSessionInfo,
 } from "@hikoo-core/ai-law-contracts";
 import type { SessionVisualState } from "./relay-workspace-tree.js";
-import type {
-  CliGroup,
-  CliGroupLayoutNode,
-  CliGroupPane,
-  MainSectionNavPayload,
+import {
+  encodeSecretaryIdentityKey,
+  type AdapterCapabilitiesMap,
+  type CliGroup,
+  type CliGroupLayoutNode,
+  type CliGroupPane,
+  type CliGroupPaneKind,
+  type MainSectionNavPayload,
+  type StandardIdentityItem,
 } from "./types.js";
 
 export const MAX_CLI_GROUP_PANES = 8;
@@ -46,8 +52,9 @@ export function collectLayoutPaneIds(node: CliGroupLayoutNode, out: string[] = [
   return out;
 }
 
-export function countLayoutPanes(node: CliGroupLayoutNode): number {
-  return collectLayoutPaneIds(node).length;
+export function layoutContainsPane(node: CliGroupLayoutNode, paneId: string): boolean {
+  if (node.type === "leaf") return node.paneId === paneId;
+  return layoutContainsPane(node.first, paneId) || layoutContainsPane(node.second, paneId);
 }
 
 export function splitLayoutPane(
@@ -412,7 +419,7 @@ export function summarizeCliGroupRuntime(
       alertKind: "warn",
     };
   }
-  if (runningCount > 0) {
+  if (activeCount > 0) {
     return {
       paneCount: group.panes.length,
       runningCount,
@@ -553,4 +560,288 @@ export function buildCliPaneIdentityRef(
   if (meta?.identityId) return { identity: meta.identityId };
   if (meta?.harnessId) return { harness: meta.harnessId };
   return undefined;
+}
+
+/** B08: Plain Shell panes with workspaceIsolation=true cannot preserve sandbox isolation in external terminal apps. */
+export function canLaunchCliPaneExternally(
+  pane: Pick<CliGroupPane, "kind" | "workspaceIsolation">,
+): { allowed: true } | { allowed: false; reason: "shell-isolation-unsupported" } {
+  if (pane.kind === "shell" && pane.workspaceIsolation === true) {
+    return { allowed: false, reason: "shell-isolation-unsupported" };
+  }
+  return { allowed: true };
+}
+
+/** B07: Reconcile pane config edits — drop stale worktree refs on cwd ownership change and clear resume metadata on kind/identity/cwd change. */
+export function reconcileCliPaneEdit(
+  existing: CliGroupPane | undefined,
+  patch: {
+    id: string;
+    kind: CliGroupPaneKind;
+    title?: string;
+    cwd: string;
+    identityRef?: CoreIdentityRef;
+    workspaceIsolation: boolean;
+    newWorktree?: { path: string; branch: string };
+    clearWorktree?: boolean;
+  },
+): CliGroupPane {
+  const nextCwd = patch.cwd.trim();
+  const prevCwd = existing?.cwd?.trim() ?? "";
+  const cwdChanged = existing ? normalizeCwdKey(nextCwd) !== normalizeCwdKey(prevCwd) : false;
+
+  let worktreePath: string | undefined;
+  let worktreeBranch: string | undefined;
+  if (patch.newWorktree) {
+    worktreePath = patch.newWorktree.path.trim() || undefined;
+    worktreeBranch = patch.newWorktree.branch.trim() || undefined;
+  } else if (!cwdChanged && !patch.clearWorktree) {
+    worktreePath = existing?.worktreePath?.trim() || undefined;
+    worktreeBranch = existing?.worktreeBranch?.trim() || undefined;
+  }
+
+  const prevEffectiveCwd = normalizeCwdKey(existing?.worktreePath || existing?.cwd);
+  const nextEffectiveCwd = normalizeCwdKey(worktreePath || nextCwd);
+  const prevIdentityKey = encodeSecretaryIdentityKey(existing?.identityRef);
+  const nextIdentityKey = patch.kind === "tui" ? encodeSecretaryIdentityKey(patch.identityRef) : "";
+  const resumeInvalidated =
+    patch.kind !== "tui" ||
+    existing?.kind !== patch.kind ||
+    prevIdentityKey !== nextIdentityKey ||
+    prevEffectiveCwd !== nextEffectiveCwd;
+
+  const out: CliGroupPane = {
+    id: patch.id,
+    kind: patch.kind,
+    cwd: nextCwd,
+    workspaceIsolation: Boolean(patch.workspaceIsolation),
+  };
+  if (patch.title?.trim()) out.title = patch.title.trim();
+  if (patch.kind === "tui" && patch.identityRef) out.identityRef = patch.identityRef;
+  if (worktreePath) out.worktreePath = worktreePath;
+  if (worktreeBranch) out.worktreeBranch = worktreeBranch;
+  if (!resumeInvalidated) {
+    if (existing?.lastNativeSessionId?.trim()) out.lastNativeSessionId = existing.lastNativeSessionId.trim();
+    if (existing?.lastRecordId?.trim()) out.lastRecordId = existing.lastRecordId.trim();
+  }
+  return out;
+}
+
+/** B15: Onboarding write-code with selectedHarnessId prioritizes the exact default harness over saved custom identities. */
+export function resolveOnboardingCliLaunchRef(
+  selectedHarnessId: string | undefined,
+  standardIdentities: readonly StandardIdentityItem[],
+  adapterCapabilities?: AdapterCapabilitiesMap,
+): CoreIdentityRef | undefined {
+  const target = selectedHarnessId?.trim();
+  if (!target) return undefined;
+  const isTuiEligible = (item: StandardIdentityItem) =>
+    !item.targetId || !adapterCapabilities?.[item.targetId] || supportsTuiLaunch(adapterCapabilities[item.targetId]);
+  const exactDefault = standardIdentities.find(
+    (item) =>
+      !item.ref?.identity &&
+      (item.ref?.harness === target || item.harnessId === target) &&
+      isTuiEligible(item),
+  );
+  if (exactDefault?.ref?.harness) return { harness: exactDefault.ref.harness };
+  return { harness: target };
+}
+
+/** B07: Apply launch results onto a pane; fresh launches (resume=false) never inherit stale nativeSessionId/recordId. */
+export function applyCliPaneLaunchResult(
+  pane: CliGroupPane,
+  result: { terminalId: string; nativeSessionId?: string; recordId?: string },
+  options: { resume: boolean },
+): CliGroupPane {
+  const nextNativeSessionId = result.nativeSessionId?.trim()
+    ? result.nativeSessionId.trim()
+    : options.resume
+      ? pane.lastNativeSessionId
+      : undefined;
+  const nextRecordId = result.recordId?.trim()
+    ? result.recordId.trim()
+    : options.resume
+      ? pane.lastRecordId
+      : undefined;
+  const next: CliGroupPane = {
+    ...pane,
+    lastTerminalId: result.terminalId,
+  };
+  if (nextNativeSessionId) next.lastNativeSessionId = nextNativeSessionId;
+  else delete next.lastNativeSessionId;
+  if (nextRecordId) next.lastRecordId = nextRecordId;
+  else delete next.lastRecordId;
+  return next;
+}
+
+export interface CliPaneBridgeLike {
+  invoke<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
+}
+
+export type CliPaneLaunchOutcome =
+  | {
+      mode: "embedded";
+      session: TerminalSessionInfo;
+      nativeSessionId?: string;
+      recordId?: string;
+    }
+  | {
+      mode: "external";
+    };
+
+/** Shared pane launch pipeline (Bear B4 + B07 + B08 + B11) used across create, workspace start, and onboarding write-code. */
+export async function launchCliPaneSession(options: {
+  bridge: CliPaneBridgeLike;
+  embeddedSupported: boolean;
+  groupId: string;
+  pane: CliGroupPane;
+  fallbackCwd?: string;
+  resume?: boolean;
+  canResume?: boolean;
+  liveSession?: TerminalSessionInfo;
+  forceExternal?: boolean;
+  isolationUnsupportedMessage: string;
+  missingIdentityMessage: string;
+}): Promise<CliPaneLaunchOutcome> {
+  const {
+    bridge,
+    embeddedSupported,
+    groupId,
+    pane,
+    fallbackCwd,
+    resume = false,
+    canResume = resume,
+    liveSession,
+    forceExternal = false,
+    isolationUnsupportedMessage,
+    missingIdentityMessage,
+  } = options;
+  const effectiveCwd = pane.worktreePath?.trim() || pane.cwd.trim() || fallbackCwd?.trim() || "";
+  const ref =
+    pane.kind === "tui" && pane.identityRef
+      ? pane.identityRef.identity?.trim()
+        ? { identity: pane.identityRef.identity.trim() }
+        : pane.identityRef.harness?.trim()
+          ? { harness: pane.identityRef.harness.trim() }
+          : undefined
+      : undefined;
+
+  const useExternal = forceExternal || !embeddedSupported;
+  if (useExternal) {
+    const check = canLaunchCliPaneExternally(pane);
+    if (!check.allowed) {
+      throw new Error(isolationUnsupportedMessage);
+    }
+    if (pane.kind === "tui" && ref) {
+      if (liveSession && liveSession.status === "running") {
+        await bridge.invoke("sessions.openTuiExternal", {
+          terminalId: liveSession.terminalId,
+          terminalApp: "auto",
+          workspaceIsolation: Boolean(pane.workspaceIsolation),
+        });
+      } else {
+        await bridge.invoke("sessions.openTuiExternal", {
+          ...ref,
+          cwd: effectiveCwd,
+          ...(resume && canResume && pane.lastNativeSessionId ? { nativeSessionId: pane.lastNativeSessionId } : {}),
+          workspaceIsolation: Boolean(pane.workspaceIsolation),
+          terminalApp: "auto",
+        });
+      }
+      return { mode: "external" };
+    }
+    if (pane.kind === "tui") {
+      throw new Error(missingIdentityMessage);
+    }
+    await bridge.invoke(
+      "terminal.openExternal",
+      liveSession && liveSession.status === "running"
+        ? { terminalId: liveSession.terminalId }
+        : { cwd: effectiveCwd || undefined },
+    );
+    return { mode: "external" };
+  }
+
+  if (pane.kind === "tui") {
+    if (!ref) throw new Error(missingIdentityMessage);
+    const res = await bridge.invoke<OpenTuiResult>("sessions.openTui", {
+      surface: "workbench",
+      ...ref,
+      cwd: effectiveCwd,
+      ...(resume && pane.lastNativeSessionId ? { nativeSessionId: pane.lastNativeSessionId } : {}),
+      workspaceIsolation: Boolean(pane.workspaceIsolation),
+      cliGroupId: groupId,
+      cliPaneId: pane.id,
+    });
+    return {
+      mode: "embedded",
+      session: res.session,
+      nativeSessionId: res.nativeSessionId ?? undefined,
+      recordId: res.session.meta?.recordId,
+    };
+  }
+
+  const res = await bridge.invoke<{ session: TerminalSessionInfo }>("terminal.open", {
+    surface: "workbench",
+    ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+    ...(pane.title?.trim() ? { title: pane.title.trim() } : {}),
+    workspaceIsolation: Boolean(pane.workspaceIsolation),
+    cliGroupId: groupId,
+    cliPaneId: pane.id,
+  });
+  return {
+    mode: "embedded",
+    session: res.session,
+  };
+}
+
+/** B04: Serializes per-group mutations & external nav appends, prevents duplicate pane launches, and fences deletes against late saves. */
+export interface CliGroupOperationCoordinator {
+  runSerial<T>(key: string, task: () => Promise<T>): Promise<T>;
+  getDeleteGeneration(groupId: string): number;
+  markDeleted(groupId: string): void;
+  isStale(groupId: string, generation: number): boolean;
+  tryAcquirePaneLaunch(groupId: string, paneId: string): boolean;
+  releasePaneLaunch(groupId: string, paneId: string): void;
+  isPaneLaunching(groupId: string, paneId: string): boolean;
+}
+
+export function createCliGroupOperationCoordinator(): CliGroupOperationCoordinator {
+  const queues = new Map<string, Promise<unknown>>();
+  const deleteGenerations = new Map<string, number>();
+  const activeLaunches = new Set<string>();
+  const paneKey = (groupId: string, paneId: string) => `${groupId}\0${paneId}`;
+
+  return {
+    runSerial<T>(key: string, task: () => Promise<T>): Promise<T> {
+      const prev = queues.get(key) ?? Promise.resolve();
+      const next = prev.catch(() => undefined).then(task);
+      const tracked = next.finally(() => {
+        if (queues.get(key) === tracked) queues.delete(key);
+      });
+      queues.set(key, tracked);
+      return next;
+    },
+    getDeleteGeneration(groupId: string): number {
+      return deleteGenerations.get(groupId) ?? 0;
+    },
+    markDeleted(groupId: string): void {
+      deleteGenerations.set(groupId, (deleteGenerations.get(groupId) ?? 0) + 1);
+    },
+    isStale(groupId: string, generation: number): boolean {
+      return (deleteGenerations.get(groupId) ?? 0) !== generation;
+    },
+    tryAcquirePaneLaunch(groupId: string, paneId: string): boolean {
+      const k = paneKey(groupId, paneId);
+      if (activeLaunches.has(k)) return false;
+      activeLaunches.add(k);
+      return true;
+    },
+    releasePaneLaunch(groupId: string, paneId: string): void {
+      activeLaunches.delete(paneKey(groupId, paneId));
+    },
+    isPaneLaunching(groupId: string, paneId: string): boolean {
+      return activeLaunches.has(paneKey(groupId, paneId));
+    },
+  };
 }

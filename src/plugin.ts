@@ -938,7 +938,7 @@ export const createAsAiHasWrittenPlugin = (
       },
     }),
     'cliGroups.list': ownUi({ handler: async () => ({ cliGroups: await cliGroups.list() }) }),
-    'cliGroups.save': ownUi({ input: cliGroupSaveInput, handler: ({ group }) => cliGroups.save(group) }),
+    'cliGroups.save': ownUi({ input: cliGroupSaveInput, handler: ({ group, requireExisting }) => cliGroups.save(group, requireExisting) }),
     'cliGroups.delete': ownUi({ input: cliGroupDeleteInput, handler: ({ groupId }) => cliGroups.delete(groupId) }),
     'cliGroups.inspectGitCwd': ownUi({ input: cliGroupInspectInput, handler: ({ cwd }) => cliGroups.inspectGitCwd(cwd) }),
     'cliGroups.createPaneWorktree': ownUi({ input: cliGroupWorktreeInput, handler: input => cliGroups.createPaneWorktree(input) }),

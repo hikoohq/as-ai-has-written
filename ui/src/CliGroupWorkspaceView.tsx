@@ -13,9 +13,6 @@ import {
   supportsTuiLaunch,
   supportsTuiResume,
   type CoreIdentityRef,
-  type OpenTuiResult,
-  type TerminalAppsResult,
-  type TerminalExitEvent,
   type TerminalSessionInfo,
 } from "@hikoo-core/ai-law-contracts";
 import {
@@ -41,24 +38,30 @@ import {
   DEFAULT_CLI_SPLIT_RATIO,
   MAX_CLI_GROUP_PANES,
   appendPaneToGroup,
+  applyCliPaneLaunchResult,
   buildPresetLayout,
   clampCliSplitRatio,
-  collectLayoutPaneIds,
   cycleLayoutPaneId,
   deriveCliPaneRuntime,
+  launchCliPaneSession,
+  layoutContainsPane,
   makeCliId,
   matchSessionForPane,
+  normalizeCwdKey,
   presetPaneCount,
+  reconcileCliPaneEdit,
   removePaneFromGroup,
   shortCwdLabel,
   summarizeCliGroupRuntime,
   updateLayoutSplitRatio,
   type CliGroupLayoutPreset,
+  type CliGroupOperationCoordinator,
 } from "./cli-group-layout.js";
 import {
   Icon,
+  decodeSecretaryIdentityKey,
+  encodeSecretaryIdentityKey,
   resolveMemberIdentity,
-  shortNativeId,
   type AdapterCapabilitiesMap,
   type CliGroup,
   type CliGroupCreateWorktreeResult,
@@ -69,6 +72,24 @@ import {
   type StandardIdentityItem,
   type WorkspaceItem,
 } from "./types.js";
+
+function SplitRightIcon() {
+  return (
+    <svg className="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+      <rect x="2" y="2.5" width="12" height="11" rx="1.6" />
+      <line x1="8" y1="2.5" x2="8" y2="13.5" />
+    </svg>
+  );
+}
+
+function SplitDownIcon() {
+  return (
+    <svg className="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+      <rect x="2" y="2.5" width="12" height="11" rx="1.6" />
+      <line x1="2" y1="8" x2="14" y2="8" />
+    </svg>
+  );
+}
 
 function isAbsolutePathLike(value: string): boolean {
   const s = value.trim();
@@ -121,17 +142,18 @@ export function sanitizeCliGroupForSave(group: CliGroup): CliGroup {
   return out;
 }
 
-function encodeIdentityOptionId(ref?: CoreIdentityRef): string {
-  if (!ref) return "";
-  if (ref.identity) return `identity:${ref.identity}`;
-  if (ref.harness) return `harness:${ref.harness}`;
-  return "";
+function decodeIdentityOptionId(value: string): CoreIdentityRef | undefined {
+  const decoded = decodeSecretaryIdentityKey(value);
+  if (decoded.identity) return { identity: decoded.identity };
+  if (decoded.harness) return { harness: decoded.harness };
+  return undefined;
 }
 
-function decodeIdentityOptionId(value: string): CoreIdentityRef | undefined {
-  if (value.startsWith("identity:") && value.length > 9) return { identity: value.slice(9) };
-  if (value.startsWith("harness:") && value.length > 8) return { harness: value.slice(8) };
-  return undefined;
+function isTerminalMissingError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; details?: { code?: unknown }; message?: unknown };
+  if (rec.code === "NOT_FOUND" || rec.details?.code === "TERMINAL_NOT_FOUND") return true;
+  return typeof rec.message === "string" && /not found/i.test(rec.message);
 }
 
 function toPickerOptions(
@@ -217,9 +239,16 @@ export function CliGroupCreateDialog({
   const [identityId, setIdentityId] = useState("");
   const [workspaceIsolation, setWorkspaceIsolation] = useState(false);
   const [saving, setSaving] = useState(false);
+  const wasOpenRef = useRef(false);
 
+  // B14: Initialize dialog draft strictly on open edge; background catalog refreshes never reset form or saving lock.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     setName("");
     setCwd(defaultWorkspaceCwd(workspaces));
     setPreset("columns-2");
@@ -255,7 +284,7 @@ export function CliGroupCreateDialog({
       panes.map((p) => p.id),
     );
     const fallbackName = shortCwdLabel(trimmedCwd) || t("written.cli.quickGroupName", "快速终端组");
-    const nextGroup = sanitizeCliGroupForSave({
+    const nextGroup: CliGroup = {
       id: groupId,
       name: name.trim() || fallbackName,
       defaultCwd: trimmedCwd,
@@ -264,7 +293,7 @@ export function CliGroupCreateDialog({
       activePaneId: panes[0]!.id,
       createdAt: now,
       updatedAt: now,
-    });
+    };
     setSaving(true);
     try {
       await onCreate(nextGroup, autoLaunch);
@@ -384,7 +413,7 @@ export function CliGroupCreateDialog({
             {t("written.action.cancel", "取消")}
           </Button>
           <Button onClick={() => void handleSubmit(false)} disabled={saving}>
-            {t("written.cli.createOnly", "仅建骨架")}
+            {t("written.cli.createOnly", "先不启动")}
           </Button>
           <Button variant="primary" busy={saving} onClick={() => void handleSubmit(true)}>
             {t("written.cli.createAndLaunch", "创建并启动")}
@@ -398,7 +427,7 @@ export function CliGroupCreateDialog({
 /* ---------- Add / Split / Configure Pane Dialog ---------------------------- */
 
 interface PaneModalRequest {
-  mode: "split" | "configure";
+  mode: "add" | "split" | "configure";
   targetPaneId: string;
   direction?: "horizontal" | "vertical";
   initialPane?: CliGroupPane;
@@ -424,6 +453,7 @@ function CliPaneConfigDialog({
     identityRef?: CoreIdentityRef;
     workspaceIsolation: boolean;
     createWorktree: boolean;
+    clearWorktree: boolean;
     worktreeBranch?: string;
     launchNow: boolean;
   }) => Promise<void>;
@@ -432,7 +462,7 @@ function CliPaneConfigDialog({
   const bridge = useUiBridge();
   const toast = usePaperToast();
 
-  const tuiOptions = useMemo(
+  const baseTuiOptions = useMemo(
     () => toPickerOptions(identities, adapterCapabilities),
     [identities, adapterCapabilities],
   );
@@ -445,22 +475,60 @@ function CliPaneConfigDialog({
   const [createWorktree, setCreateWorktree] = useState(false);
   const [worktreeBranch, setWorktreeBranch] = useState("");
   const [saving, setSaving] = useState(false);
+  const initializedRequestRef = useRef<PaneModalRequest | null>(null);
 
+  const tuiOptions = useMemo<PickerIdentityOption[]>(() => {
+    const basePane = request?.initialPane;
+    const encoded = encodeSecretaryIdentityKey(basePane?.identityRef);
+    if (!encoded || baseTuiOptions.some((opt) => opt.id === encoded)) return baseTuiOptions;
+    const fallbackName =
+      basePane?.title?.trim() ||
+      basePane?.identityRef?.identity ||
+      basePane?.identityRef?.harness ||
+      encoded;
+    return [
+      {
+        id: encoded,
+        name: fallbackName,
+        harness: basePane?.identityRef?.harness,
+      },
+      ...baseTuiOptions,
+    ];
+  }, [baseTuiOptions, request?.initialPane]);
+
+  // B14 + H3: Initialize only when opening modal or switching target pane; preserve existing worktree & identity state.
   useEffect(() => {
-    if (!request) return;
+    if (!request) {
+      initializedRequestRef.current = null;
+      return;
+    }
+    if (initializedRequestRef.current === request) return;
+    initializedRequestRef.current = request;
     const basePane = request.initialPane;
     const nextKind: CliGroupPaneKind =
-      basePane?.kind ?? (tuiOptions.length > 0 ? "tui" : "shell");
+      basePane?.kind ?? (baseTuiOptions.length > 0 ? "tui" : "shell");
+    const encoded = encodeSecretaryIdentityKey(basePane?.identityRef);
+    const matchedOption =
+      (encoded && baseTuiOptions.find((opt) => opt.id === encoded)?.id) ||
+      (basePane?.identityRef?.harness &&
+        baseTuiOptions.find(
+          (opt) =>
+            !opt.id.startsWith("identity:") &&
+            (opt.id === `harness:${basePane.identityRef?.harness}` || opt.harness === basePane.identityRef?.harness),
+        )?.id) ||
+      encoded ||
+      baseTuiOptions[0]?.id ||
+      "";
     setKind(nextKind);
     setTitle(basePane?.title ?? "");
     setCwd(basePane?.cwd || group.defaultCwd || "");
-    setIdentityId(encodeIdentityOptionId(basePane?.identityRef) || tuiOptions[0]?.id || "");
+    setIdentityId(matchedOption);
     setWorkspaceIsolation(Boolean(basePane?.workspaceIsolation));
-    setCreateWorktree(false);
-    setWorktreeBranch("");
+    setCreateWorktree(Boolean(basePane?.worktreePath));
+    setWorktreeBranch(basePane?.worktreeBranch ?? "");
     setGitInfo(null);
     setSaving(false);
-  }, [request, group.defaultCwd, tuiOptions]);
+  }, [request, group.defaultCwd, baseTuiOptions]);
 
   useEffect(() => {
     if (!request || !bridge) return;
@@ -486,6 +554,22 @@ function CliPaneConfigDialog({
     };
   }, [bridge, cwd, request]);
 
+  const existingWorktreePath =
+    request?.mode === "configure" ? request.initialPane?.worktreePath?.trim() || undefined : undefined;
+  const existingWorktreeBranch =
+    request?.mode === "configure" ? request.initialPane?.worktreeBranch?.trim() || undefined : undefined;
+  const existingBaseCwd =
+    request?.mode === "configure" ? request.initialPane?.cwd?.trim() || "" : "";
+  const cwdChangedFromExisting = Boolean(
+    existingWorktreePath && normalizeCwdKey(cwd) !== normalizeCwdKey(existingBaseCwd),
+  );
+  const keepingExistingWorktree = Boolean(
+    existingWorktreePath &&
+      createWorktree &&
+      !cwdChangedFromExisting &&
+      (worktreeBranch.trim() === "" || worktreeBranch.trim() === (existingWorktreeBranch ?? "")),
+  );
+
   const handleConfirm = async (launchNow: boolean) => {
     if (!request || saving) return;
     const trimmedCwd = cwd.trim();
@@ -500,13 +584,16 @@ function CliPaneConfigDialog({
     }
     setSaving(true);
     try {
+      const shouldCreateWorktree = Boolean(gitInfo?.isGitRepo && createWorktree && !keepingExistingWorktree);
+      const shouldClearWorktree = Boolean(existingWorktreePath && !createWorktree);
       await onConfirm({
         kind,
         title: title.trim() || undefined,
         cwd: trimmedCwd,
         identityRef: ref,
         workspaceIsolation,
-        createWorktree: Boolean(gitInfo?.isGitRepo && createWorktree),
+        createWorktree: shouldCreateWorktree,
+        clearWorktree: shouldClearWorktree,
         worktreeBranch: worktreeBranch.trim() || undefined,
         launchNow,
       });
@@ -521,9 +608,23 @@ function CliPaneConfigDialog({
   const dialogTitle =
     request?.mode === "configure"
       ? t("written.cli.configurePane", "配置窗格")
-      : request?.direction === "vertical"
-        ? t("written.cli.splitDown", "向下拆格")
-        : t("written.cli.splitRight", "向右拆格");
+      : request?.mode === "add"
+        ? t("written.cli.addPane", "新增窗格")
+        : request?.direction === "vertical"
+          ? t("written.cli.splitDown", "向下拆格")
+          : t("written.cli.splitRight", "向右拆格");
+
+  const secondaryActionLabel =
+    request?.mode === "configure"
+      ? t("written.cli.saveOnly", "仅保存")
+      : t("written.cli.createOnly", "先不启动");
+
+  const primaryActionLabel =
+    request?.mode === "configure"
+      ? t("written.cli.saveAndLaunch", "保存并启动")
+      : request?.mode === "add"
+        ? t("written.cli.addAndLaunch", "新增并启动")
+        : t("written.cli.splitAndLaunch", "拆格并启动");
 
   return (
     <LightDialog
@@ -534,7 +635,7 @@ function CliPaneConfigDialog({
       title={dialogTitle}
     >
       <div className="clig-dialog-form">
-        <Field label={t("written.cli.firstPaneKind", "窗格类型")}>
+        <Field label={t("written.cli.paneKindLabel", "窗格类型")}>
           <div className="clig-seg-row">
             <button
               type="button"
@@ -572,7 +673,7 @@ function CliPaneConfigDialog({
           </Field>
         )}
 
-        <Field label={t("written.cli.defaultCwdLabel", "工作目录")}>
+        <Field label={t("written.cli.paneCwdLabel", "工作目录")}>
           <DirectoryPickerField
             value={cwd}
             onChange={setCwd}
@@ -593,7 +694,7 @@ function CliPaneConfigDialog({
           />
         </Field>
 
-        {gitInfo?.isGitRepo && (
+        {(gitInfo?.isGitRepo || Boolean(existingWorktreePath)) && (
           <div>
             <label className="clig-check-row">
               <input
@@ -605,10 +706,21 @@ function CliPaneConfigDialog({
               <span>
                 {t("written.cli.worktreeToggle", "为这格单独建一个 Worktree（防同仓多 AI 并行覆盖）")}
                 <div className="clig-check-hint">
-                  {t("written.cli.worktreeRepoHint", "检测到 Git 仓库：{repo}（当前分支 {branch}）", {
-                    repo: gitInfo.repoName || shortCwdLabel(gitInfo.gitRoot),
-                    branch: gitInfo.currentBranch || "HEAD",
-                  })}
+                  {keepingExistingWorktree
+                    ? t(
+                        "written.cli.worktreeExistingHint",
+                        "当前已绑定独立 Worktree（分支 {branch}）；取消勾选将改回原目录（不删除磁盘文件）",
+                        { branch: existingWorktreeBranch || "HEAD" },
+                      )
+                    : gitInfo?.isGitRepo
+                      ? t("written.cli.worktreeRepoHint", "检测到 Git 仓库：{repo}（当前分支 {branch}）", {
+                          repo: gitInfo.repoName || shortCwdLabel(gitInfo.gitRoot),
+                          branch: gitInfo.currentBranch || "HEAD",
+                        })
+                      : t(
+                          "written.cli.worktreeDetachedHint",
+                          "取消勾选将解除旧 Worktree 引用（不删除磁盘文件）",
+                        )}
                 </div>
               </span>
             </label>
@@ -642,10 +754,10 @@ function CliPaneConfigDialog({
             {t("written.action.cancel", "取消")}
           </Button>
           <Button onClick={() => void handleConfirm(false)} disabled={saving}>
-            {t("written.cli.createOnly", "仅保存")}
+            {secondaryActionLabel}
           </Button>
           <Button variant="primary" busy={saving} onClick={() => void handleConfirm(true)}>
-            {t("written.cli.createAndLaunch", "保存并启动")}
+            {primaryActionLabel}
           </Button>
         </div>
       </div>
@@ -661,8 +773,10 @@ export interface CliGroupWorkspaceViewProps {
   identities: readonly StandardIdentityItem[];
   adapterCapabilities?: AdapterCapabilitiesMap;
   visible: boolean;
+  coordinator: CliGroupOperationCoordinator;
+  focusPaneRequest?: { groupId: string; paneId: string; seq: number } | null;
   onBack?: () => void;
-  onSaveGroup: (next: CliGroup) => Promise<CliGroup | null>;
+  onMutateGroup: (groupId: string, mutator: (latest: CliGroup) => CliGroup | null) => Promise<CliGroup | null>;
   onDeleteGroup: (group: CliGroup) => void;
   onRenameGroup: (group: CliGroup) => void;
   onSessionStarted: (session: TerminalSessionInfo) => void;
@@ -676,8 +790,10 @@ export function CliGroupWorkspaceView({
   identities,
   adapterCapabilities,
   visible,
+  coordinator,
+  focusPaneRequest,
   onBack,
-  onSaveGroup,
+  onMutateGroup,
   onDeleteGroup,
   onRenameGroup,
   onSessionStarted,
@@ -688,20 +804,30 @@ export function CliGroupWorkspaceView({
   const bridge = useUiBridge();
   const toast = usePaperToast();
 
+  // Bear B5: synchronous platform capability check (no per-switch terminal-app probe IPC).
+  const embeddedSupported = supportsEmbeddedTerminal(bridge?.platform);
+
+  // Bear B1 + B06: activePaneId & zoomedPaneId are local viewport state (zero disk write / updatedAt jump on click).
+  const [activePaneIdState, setActivePaneIdState] = useState<string>(
+    () =>
+      (group.activePaneId && group.panes.some((p) => p.id === group.activePaneId)
+        ? group.activePaneId
+        : group.panes[0]?.id) ?? "",
+  );
+  const [zoomedPaneIdState, setZoomedPaneIdState] = useState<string | undefined>(undefined);
+  const [focusNonce, setFocusNonce] = useState(0);
   const [draftLayout, setDraftLayout] = useState<CliGroupLayoutNode>(group.layout);
   const [draggingSplitId, setDraggingSplitId] = useState<string | null>(null);
   const [paneModal, setPaneModal] = useState<PaneModalRequest | null>(null);
   const [launchingPaneIds, setLaunchingPaneIds] = useState<ReadonlySet<string>>(() => new Set());
   const [launchingAll, setLaunchingAll] = useState(false);
   const [closePaneConfirm, setClosePaneConfirm] = useState<{ pane: CliGroupPane; session: TerminalSessionInfo } | null>(null);
-  const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() => {
-    const plat = typeof navigator !== "undefined" ? navigator.platform.toLowerCase() : "";
-    if (plat.includes("win")) return false;
-    return supportsEmbeddedTerminal(plat.includes("mac") ? "darwin" : "linux");
-  });
 
+  const workspaceRef = useRef<HTMLElement | null>(null);
   const groupRef = useRef(group);
   groupRef.current = group;
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
   const draftLayoutRef = useRef(draftLayout);
   draftLayoutRef.current = draftLayout;
 
@@ -710,22 +836,6 @@ export function CliGroupWorkspaceView({
       setDraftLayout(group.layout);
     }
   }, [group.layout, draggingSplitId]);
-
-  useEffect(() => {
-    if (!bridge) return;
-    let cancelled = false;
-    void bridge
-      .invoke<TerminalAppsResult>("locations.terminalApps", {})
-      .then((res) => {
-        if (!cancelled && typeof res?.embeddedSupported === "boolean") {
-          setEmbeddedSupported(res.embeddedSupported);
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [bridge]);
 
   const paneById = useMemo(() => new Map(group.panes.map((p) => [p.id, p])), [group.panes]);
   const sessionByPaneId = useMemo(() => {
@@ -736,6 +846,8 @@ export function CliGroupWorkspaceView({
     }
     return map;
   }, [group.id, group.panes, sessions]);
+  const sessionByPaneIdRef = useRef(sessionByPaneId);
+  sessionByPaneIdRef.current = sessionByPaneId;
 
   const runtimeSummary = useMemo(
     () => summarizeCliGroupRuntime(group, sessions),
@@ -743,18 +855,46 @@ export function CliGroupWorkspaceView({
   );
 
   const activePaneId =
-    (group.activePaneId && paneById.has(group.activePaneId) ? group.activePaneId : group.panes[0]?.id) ?? "";
+    (activePaneIdState && paneById.has(activePaneIdState) ? activePaneIdState : group.panes[0]?.id) ?? "";
   const zoomedPaneId =
-    group.zoomedPaneId && paneById.has(group.zoomedPaneId) ? group.zoomedPaneId : undefined;
+    zoomedPaneIdState && paneById.has(zoomedPaneIdState) ? zoomedPaneIdState : undefined;
+  const activePaneIdRef = useRef(activePaneId);
+  activePaneIdRef.current = activePaneId;
+  const zoomedPaneIdRef = useRef(zoomedPaneId);
+  zoomedPaneIdRef.current = zoomedPaneId;
   const canAddPane = group.panes.length < MAX_CLI_GROUP_PANES;
 
-  const persistGroup = useCallback(
-    async (next: CliGroup): Promise<CliGroup | null> => {
-      const sanitized = sanitizeCliGroupForSave(next);
-      return onSaveGroup(sanitized);
-    },
-    [onSaveGroup],
-  );
+  const lastFocusSeqRef = useRef(0);
+  useEffect(() => {
+    if (!focusPaneRequest || focusPaneRequest.seq <= lastFocusSeqRef.current) return;
+    if (!paneById.has(focusPaneRequest.paneId)) return;
+    lastFocusSeqRef.current = focusPaneRequest.seq;
+    setActivePaneIdState(focusPaneRequest.paneId);
+    setZoomedPaneIdState((prev) => (prev ? focusPaneRequest.paneId : undefined));
+    setFocusNonce((n) => n + 1);
+  }, [focusPaneRequest, paneById]);
+
+  const focusPaneLocally = useCallback((paneId: string, opts?: { updateZoom?: boolean }) => {
+    setActivePaneIdState(paneId);
+    if (opts?.updateZoom) {
+      setZoomedPaneIdState((prev) => (prev ? paneId : undefined));
+    }
+    setFocusNonce((n) => n + 1);
+  }, []);
+
+  // B06: Synchronously focus the active pane's xterm textarea on pane switch/zoom/focusNonce (zero rAF lag).
+  useEffect(() => {
+    if (!visible || !activePaneId) return;
+    const root = workspaceRef.current;
+    if (!root) return;
+    const panes = root.querySelectorAll<HTMLElement>("[data-pane-id]");
+    for (const el of panes) {
+      if (el.dataset.paneId !== activePaneId) continue;
+      const ta = el.querySelector<HTMLElement>(".xterm-helper-textarea");
+      ta?.focus({ preventScroll: true });
+      break;
+    }
+  }, [visible, activePaneId, focusNonce]);
 
   const resolvePaneLabel = useCallback(
     (pane: CliGroupPane) => {
@@ -762,9 +902,9 @@ export function CliGroupWorkspaceView({
       if (pane.kind === "tui" && pane.identityRef) {
         const matched = resolveMemberIdentity(pane.identityRef, identities);
         if (matched?.name) return matched.name;
-        return pane.identityRef.identity || pane.identityRef.harness || "AI CLI";
+        return pane.identityRef.identity || pane.identityRef.harness || t("written.cli.kindTuiShort", "AI CLI");
       }
-      return shortCwdLabel(pane.worktreePath || pane.cwd) || "Shell";
+      return shortCwdLabel(pane.cwd || pane.worktreePath) || t("written.cli.kindShellShort", "终端");
     },
     [identities],
   );
@@ -780,64 +920,85 @@ export function CliGroupWorkspaceView({
     [adapterCapabilities, identities],
   );
 
+  const isolationUnsupportedMsg = t(
+    "written.cli.externalShellIsolationUnsupported",
+    "已启用工作区写边界沙箱的普通终端无法在外部系统终端中保持隔离，请取消勾选沙箱或在内置终端中启动。",
+  );
+
   const startPane = useCallback(
-    async (pane: CliGroupPane, options?: { resume?: boolean; latestGroup?: CliGroup }): Promise<CliGroup | null> => {
+    async (pane: CliGroupPane, options?: { resume?: boolean }): Promise<CliGroup | null> => {
       if (!bridge) return null;
-      const effectiveCwd = pane.worktreePath?.trim() || pane.cwd.trim() || groupRef.current.defaultCwd?.trim() || "";
+      const groupId = groupRef.current.id;
+      const deleteGen = coordinator.getDeleteGeneration(groupId);
+      if (!coordinator.tryAcquirePaneLaunch(groupId, pane.id)) return null;
+      const prevSession = sessionByPaneIdRef.current.get(pane.id);
+      const prevExitedId = prevSession?.status === "exited" ? prevSession.terminalId : undefined;
+      const resume = Boolean(options?.resume);
+
       setLaunchingPaneIds((prev) => new Set(prev).add(pane.id));
       try {
-        let openedSession: TerminalSessionInfo;
-        let nextNativeSessionId = pane.lastNativeSessionId;
-        let nextRecordId = pane.lastRecordId;
-        if (pane.kind === "tui" && pane.identityRef) {
-          const ref = cleanIdentityRef(pane.identityRef);
-          if (!ref) throw new Error(t("written.cli.identityLabel", "选择 AI 身份"));
-          const res = await bridge.invoke<OpenTuiResult>("sessions.openTui", {
-            surface: "workbench",
-            ...ref,
-            cwd: effectiveCwd,
-            ...(options?.resume && pane.lastNativeSessionId ? { nativeSessionId: pane.lastNativeSessionId } : {}),
-            workspaceIsolation: Boolean(pane.workspaceIsolation),
-            cliGroupId: groupRef.current.id,
-            cliPaneId: pane.id,
+        const outcome = await launchCliPaneSession({
+          bridge,
+          embeddedSupported,
+          groupId,
+          pane,
+          fallbackCwd: groupRef.current.defaultCwd,
+          resume,
+          canResume: paneCanResume(pane),
+          isolationUnsupportedMessage: isolationUnsupportedMsg,
+          missingIdentityMessage: t("written.cli.identityLabel", "选择 AI 身份"),
+        });
+        if (outcome.mode === "external") {
+          toast.push({
+            tone: "ok",
+            text: t("written.cli.popOutExternal", "已在外部终端打开"),
           });
-          openedSession = res.session;
-          if (res.nativeSessionId) nextNativeSessionId = res.nativeSessionId;
-          if (res.session.meta?.recordId) nextRecordId = res.session.meta.recordId;
-        } else {
-          const res = await bridge.invoke<{ session: TerminalSessionInfo }>("terminal.open", {
-            surface: "workbench",
-            ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
-            ...(pane.title?.trim() ? { title: pane.title.trim() } : {}),
-            workspaceIsolation: Boolean(pane.workspaceIsolation),
-            cliGroupId: groupRef.current.id,
-            cliPaneId: pane.id,
-          });
-          openedSession = res.session;
+          return groupRef.current;
         }
-        onSessionStarted(openedSession);
-        const base = options?.latestGroup ?? groupRef.current;
-        const nextGroup: CliGroup = {
-          ...base,
-          activePaneId: pane.id,
-          panes: base.panes.map((p) =>
-            p.id === pane.id
-              ? {
-                  ...p,
-                  lastTerminalId: openedSession.terminalId,
-                  ...(nextNativeSessionId ? { lastNativeSessionId: nextNativeSessionId } : {}),
-                  ...(nextRecordId ? { lastRecordId: nextRecordId } : {}),
-                }
-              : p,
-          ),
-        };
-        return await persistGroup(nextGroup);
+        if (coordinator.isStale(groupId, deleteGen)) {
+          await bridge.invoke("terminal.kill", { terminalId: outcome.session.terminalId }).catch(() => undefined);
+          onSessionKilled(outcome.session.terminalId);
+          return null;
+        }
+        onSessionStarted(outcome.session);
+        const committed = await onMutateGroup(groupId, (latest) => {
+          if (!latest.panes.some((p) => p.id === pane.id)) return null;
+          return {
+            ...latest,
+            panes: latest.panes.map((p) =>
+              p.id === pane.id
+                ? applyCliPaneLaunchResult(
+                    p,
+                    {
+                      terminalId: outcome.session.terminalId,
+                      nativeSessionId: outcome.nativeSessionId,
+                      recordId: outcome.recordId,
+                    },
+                    { resume },
+                  )
+                : p,
+            ),
+          };
+        });
+        if (!committed) {
+          await bridge.invoke("terminal.kill", { terminalId: outcome.session.terminalId }).catch(() => undefined);
+          onSessionKilled(outcome.session.terminalId);
+          return null;
+        }
+        focusPaneLocally(pane.id);
+        // B10: release previously exited daemon buffer after replacement launch succeeds.
+        if (prevExitedId && prevExitedId !== outcome.session.terminalId) {
+          await bridge.invoke("terminal.kill", { terminalId: prevExitedId }).catch(() => undefined);
+          onSessionKilled(prevExitedId);
+        }
+        return committed;
       } catch (err) {
         const msg = formatVortexError(err);
         onStatus(msg, true);
         toast.push({ tone: "error", text: msg });
         return null;
       } finally {
+        coordinator.releasePaneLaunch(groupId, pane.id);
         setLaunchingPaneIds((prev) => {
           if (!prev.has(pane.id)) return prev;
           const next = new Set(prev);
@@ -846,38 +1007,39 @@ export function CliGroupWorkspaceView({
         });
       }
     },
-    [bridge, onSessionStarted, onStatus, persistGroup, toast],
+    [
+      bridge,
+      coordinator,
+      embeddedSupported,
+      focusPaneLocally,
+      isolationUnsupportedMsg,
+      onMutateGroup,
+      onSessionKilled,
+      onSessionStarted,
+      onStatus,
+      paneCanResume,
+      toast,
+    ],
   );
 
   const openPaneExternally = useCallback(
     async (pane: CliGroupPane) => {
       if (!bridge) return;
-      const liveSession = sessionByPaneId.get(pane.id);
-      const effectiveCwd = pane.worktreePath?.trim() || pane.cwd.trim() || group.defaultCwd?.trim() || "";
+      const liveSession = sessionByPaneIdRef.current.get(pane.id);
       try {
-        if (pane.kind === "tui" && pane.identityRef) {
-          const ref = cleanIdentityRef(pane.identityRef);
-          if (liveSession && liveSession.status === "running") {
-            await bridge.invoke("sessions.openTuiExternal", {
-              terminalId: liveSession.terminalId,
-              terminalApp: "auto",
-              workspaceIsolation: Boolean(pane.workspaceIsolation),
-            });
-          } else if (ref) {
-            await bridge.invoke("sessions.openTuiExternal", {
-              ...ref,
-              cwd: effectiveCwd,
-              ...(pane.lastNativeSessionId && paneCanResume(pane) ? { nativeSessionId: pane.lastNativeSessionId } : {}),
-              workspaceIsolation: Boolean(pane.workspaceIsolation),
-              terminalApp: "auto",
-            });
-          }
-        } else {
-          await bridge.invoke(
-            "terminal.openExternal",
-            liveSession ? { terminalId: liveSession.terminalId } : { cwd: effectiveCwd || undefined },
-          );
-        }
+        await launchCliPaneSession({
+          bridge,
+          embeddedSupported,
+          groupId: groupRef.current.id,
+          pane,
+          fallbackCwd: groupRef.current.defaultCwd,
+          resume: paneCanResume(pane),
+          canResume: paneCanResume(pane),
+          liveSession,
+          forceExternal: true,
+          isolationUnsupportedMessage: isolationUnsupportedMsg,
+          missingIdentityMessage: t("written.cli.identityLabel", "选择 AI 身份"),
+        });
         toast.push({
           tone: "ok",
           text: t("written.cli.popOutExternal", "已在外部终端打开"),
@@ -888,98 +1050,103 @@ export function CliGroupWorkspaceView({
         toast.push({ tone: "error", text: msg });
       }
     },
-    [bridge, group.defaultCwd, onStatus, paneCanResume, sessionByPaneId, toast],
+    [bridge, embeddedSupported, isolationUnsupportedMsg, onStatus, paneCanResume, toast],
   );
 
   const handleLaunchAll = useCallback(async () => {
     if (launchingAll || !bridge) return;
     setLaunchingAll(true);
+    const groupId = groupRef.current.id;
+    const deleteGen = coordinator.getDeleteGeneration(groupId);
     try {
+      const panesSnapshot = [...groupRef.current.panes];
       if (!embeddedSupported) {
-        for (const pane of groupRef.current.panes) {
+        for (const pane of panesSnapshot) {
+          if (coordinator.isStale(groupId, deleteGen)) return;
           await openPaneExternally(pane);
         }
         return;
       }
-      let current = groupRef.current;
-      for (const pane of current.panes) {
-        const live = matchSessionForPane(current.id, pane, sessions);
+      for (const pane of panesSnapshot) {
+        if (coordinator.isStale(groupId, deleteGen)) return;
+        const latestPane = groupRef.current.panes.find((p) => p.id === pane.id);
+        if (!latestPane) continue;
+        const live = matchSessionForPane(groupId, latestPane, sessionsRef.current);
         if (live && live.status === "running") continue;
-        const saved = await startPane(pane, {
-          resume: paneCanResume(pane),
-          latestGroup: current,
+        await startPane(latestPane, {
+          resume: paneCanResume(latestPane),
         });
-        if (saved) current = saved;
       }
     } finally {
       setLaunchingAll(false);
     }
-  }, [bridge, embeddedSupported, launchingAll, openPaneExternally, paneCanResume, sessions, startPane]);
+  }, [bridge, coordinator, embeddedSupported, launchingAll, openPaneExternally, paneCanResume, startPane]);
 
   const handleSelectPane = useCallback(
     (paneId: string) => {
-      if (groupRef.current.activePaneId === paneId) return;
-      void persistGroup({ ...groupRef.current, activePaneId: paneId });
+      focusPaneLocally(paneId);
     },
-    [persistGroup],
+    [focusPaneLocally],
   );
 
-  const handleToggleZoom = useCallback(
-    (paneId?: string) => {
-      const current = groupRef.current;
-      const target = paneId || current.activePaneId || current.panes[0]?.id;
-      if (!target) return;
-      const nextZoom = current.zoomedPaneId === target ? undefined : target;
-      void persistGroup({
-        ...current,
-        activePaneId: target,
-        zoomedPaneId: nextZoom,
-      });
-    },
-    [persistGroup],
-  );
+  const handleToggleZoom = useCallback((paneId?: string) => {
+    const current = groupRef.current;
+    const target = paneId || activePaneIdRef.current || current.panes[0]?.id;
+    if (!target) return;
+    setActivePaneIdState(target);
+    setZoomedPaneIdState((prev) => (prev === target ? undefined : target));
+    setFocusNonce((n) => n + 1);
+  }, []);
 
   const executeClosePane = useCallback(
     async (pane: CliGroupPane, session?: TerminalSessionInfo) => {
-      if (session && session.status === "running" && bridge) {
+      // B10: release both running AND exited daemon sessions; keep pane intact if killing a running session fails.
+      if (session && bridge) {
         try {
           await bridge.invoke("terminal.kill", { terminalId: session.terminalId });
           onSessionKilled(session.terminalId);
         } catch (err) {
-          toast.push({ tone: "error", text: formatVortexError(err) });
-          return;
+          if (isTerminalMissingError(err)) {
+            onSessionKilled(session.terminalId);
+          } else if (session.status === "running") {
+            toast.push({ tone: "error", text: formatVortexError(err) });
+            return;
+          } else {
+            toast.push({ tone: "error", text: formatVortexError(err) });
+            return;
+          }
         }
       }
-      const current = groupRef.current;
-      if (current.panes.length <= 1) {
-        // Keep single-pane group skeleton intact rather than leaving a 0-pane invalid group
-        const resetPane: CliGroupPane = {
-          ...pane,
-          lastTerminalId: undefined,
-        };
-        await persistGroup({
-          ...current,
-          panes: [resetPane],
-          zoomedPaneId: undefined,
-        });
-        return;
-      }
-      const next = removePaneFromGroup(current, pane.id);
-      if (next) await persistGroup(next);
+      const groupId = groupRef.current.id;
+      await onMutateGroup(groupId, (current) => {
+        if (current.panes.length <= 1) {
+          const only = current.panes[0];
+          if (!only) return null;
+          const resetPane: CliGroupPane = { ...only };
+          delete resetPane.lastTerminalId;
+          return {
+            ...current,
+            panes: [resetPane],
+            zoomedPaneId: undefined,
+          };
+        }
+        return removePaneFromGroup(current, pane.id);
+      });
+      setZoomedPaneIdState((prev) => (prev === pane.id ? undefined : prev));
     },
-    [bridge, onSessionKilled, persistGroup, toast],
+    [bridge, onMutateGroup, onSessionKilled, toast],
   );
 
   const requestClosePane = useCallback(
     (pane: CliGroupPane) => {
-      const live = sessionByPaneId.get(pane.id);
+      const live = sessionByPaneIdRef.current.get(pane.id);
       if (live && live.status === "running") {
         setClosePaneConfirm({ pane, session: live });
         return;
       }
       void executeClosePane(pane, live);
     },
-    [executeClosePane, sessionByPaneId],
+    [executeClosePane],
   );
 
   const handleApplyPreset = useCallback(
@@ -987,32 +1154,35 @@ export function CliGroupWorkspaceView({
       const current = groupRef.current;
       const needed = presetPaneCount(preset);
       if (preset === "single" && current.panes.length > 1) {
-        handleToggleZoom(activePaneId);
+        handleToggleZoom(activePaneIdRef.current);
         return;
       }
-      let nextPanes = current.panes;
-      if (nextPanes.length < needed) {
-        const baseCwd = current.defaultCwd || current.panes[0]?.cwd || "/";
-        const extras: CliGroupPane[] = Array.from({ length: needed - nextPanes.length }, () => ({
-          id: makeCliId("pane"),
-          kind: "shell",
-          cwd: baseCwd,
-          workspaceIsolation: false,
-        }));
-        nextPanes = [...nextPanes, ...extras].slice(0, MAX_CLI_GROUP_PANES);
-      }
-      const layout = buildPresetLayout(
-        preset,
-        nextPanes.map((p) => p.id),
-      );
-      await persistGroup({
-        ...current,
-        panes: nextPanes,
-        layout,
-        zoomedPaneId: undefined,
+      setZoomedPaneIdState(undefined);
+      await onMutateGroup(current.id, (latest) => {
+        let nextPanes = latest.panes;
+        if (nextPanes.length < needed) {
+          const baseCwd = latest.defaultCwd || latest.panes[0]?.cwd || "/";
+          const extras: CliGroupPane[] = Array.from({ length: needed - nextPanes.length }, () => ({
+            id: makeCliId("pane"),
+            kind: "shell",
+            cwd: baseCwd,
+            workspaceIsolation: false,
+          }));
+          nextPanes = [...nextPanes, ...extras].slice(0, MAX_CLI_GROUP_PANES);
+        }
+        const layout = buildPresetLayout(
+          preset,
+          nextPanes.map((p) => p.id),
+        );
+        return {
+          ...latest,
+          panes: nextPanes,
+          layout,
+          zoomedPaneId: undefined,
+        };
       });
     },
-    [activePaneId, handleToggleZoom, persistGroup],
+    [handleToggleZoom, onMutateGroup],
   );
 
   const handleModalConfirm = useCallback(
@@ -1023,59 +1193,65 @@ export function CliGroupWorkspaceView({
       identityRef?: CoreIdentityRef;
       workspaceIsolation: boolean;
       createWorktree: boolean;
+      clearWorktree: boolean;
       worktreeBranch?: string;
       launchNow: boolean;
     }) => {
       if (!paneModal) return;
-      const current = groupRef.current;
+      const groupId = groupRef.current.id;
       const paneId = paneModal.mode === "configure" ? paneModal.targetPaneId : makeCliId("pane");
-      let worktreePath: string | undefined;
-      let worktreeBranch: string | undefined;
+      let newWorktree: { path: string; branch: string } | undefined;
       if (input.createWorktree && bridge) {
         const wt = await bridge.invoke<CliGroupCreateWorktreeResult>("cliGroups.createPaneWorktree", {
           cwd: input.cwd,
-          groupId: current.id,
+          groupId,
           paneId,
           ...(input.worktreeBranch ? { branch: input.worktreeBranch } : {}),
         });
-        worktreePath = wt.path;
-        worktreeBranch = wt.branch;
+        newWorktree = { path: wt.path, branch: wt.branch };
       }
-      let nextGroup: CliGroup | null = null;
-      let targetPane: CliGroupPane;
-      if (paneModal.mode === "configure") {
-        const existing = current.panes.find((p) => p.id === paneId);
-        targetPane = {
-          ...(existing ?? { id: paneId, kind: input.kind, cwd: input.cwd }),
-          kind: input.kind,
-          title: input.title,
-          cwd: input.cwd,
-          identityRef: input.kind === "tui" ? input.identityRef : undefined,
-          workspaceIsolation: input.workspaceIsolation,
-          ...(worktreePath ? { worktreePath, worktreeBranch } : {}),
-          lastTerminalId: undefined,
-        };
-        nextGroup = {
-          ...current,
-          activePaneId: paneId,
-          panes: current.panes.map((p) => (p.id === paneId ? targetPane : p)),
-        };
-      } else {
-        targetPane = {
+
+      let resolvedPane: CliGroupPane | null = null;
+      let maxPanesHit = false;
+      const saved = await onMutateGroup(groupId, (current) => {
+        if (paneModal.mode === "configure") {
+          const existing = current.panes.find((p) => p.id === paneId);
+          if (!existing) return null;
+          resolvedPane = reconcileCliPaneEdit(existing, {
+            id: paneId,
+            kind: input.kind,
+            title: input.title,
+            cwd: input.cwd,
+            identityRef: input.identityRef,
+            workspaceIsolation: input.workspaceIsolation,
+            newWorktree,
+            clearWorktree: input.clearWorktree,
+          });
+          return {
+            ...current,
+            panes: current.panes.map((p) => (p.id === paneId ? resolvedPane! : p)),
+          };
+        }
+        resolvedPane = reconcileCliPaneEdit(undefined, {
           id: paneId,
           kind: input.kind,
           title: input.title,
           cwd: input.cwd,
-          identityRef: input.kind === "tui" ? input.identityRef : undefined,
+          identityRef: input.identityRef,
           workspaceIsolation: input.workspaceIsolation,
-          ...(worktreePath ? { worktreePath, worktreeBranch } : {}),
-        };
-        nextGroup = appendPaneToGroup(current, targetPane, {
+          newWorktree,
+        });
+        const nextGroup = appendPaneToGroup(current, resolvedPane, {
           targetPaneId: paneModal.targetPaneId,
           direction: paneModal.direction,
         });
-      }
-      if (!nextGroup) {
+        if (!nextGroup) {
+          maxPanesHit = true;
+          return null;
+        }
+        return nextGroup;
+      });
+      if (maxPanesHit) {
         toast.push({
           tone: "warn",
           text: t("written.cli.maxPanesReached", "单个 CLI 组最多容纳 {max} 个窗格，避免窄屏挤压变形。", {
@@ -1084,23 +1260,21 @@ export function CliGroupWorkspaceView({
         });
         return;
       }
-      const saved = await persistGroup(nextGroup);
-      if (saved && input.launchNow) {
-        if (embeddedSupported) {
-          await startPane(targetPane, { latestGroup: saved });
-        } else {
-          await openPaneExternally(targetPane);
-        }
+      if (!saved || !resolvedPane) return;
+      setZoomedPaneIdState(undefined);
+      focusPaneLocally((resolvedPane as CliGroupPane).id);
+      if (input.launchNow) {
+        await startPane(resolvedPane, { resume: false });
       }
     },
-    [bridge, embeddedSupported, openPaneExternally, paneModal, persistGroup, startPane, toast],
+    [bridge, focusPaneLocally, onMutateGroup, paneModal, startPane, toast],
   );
 
   const handleHostShortcut = useCallback(
     (action: TerminalHostShortcutAction): boolean => {
       if (!visible) return false;
       const current = groupRef.current;
-      const focusId = current.activePaneId || current.panes[0]?.id;
+      const focusId = activePaneIdRef.current || current.panes[0]?.id;
       if (action === "zoom") {
         handleToggleZoom(focusId);
         return true;
@@ -1130,18 +1304,14 @@ export function CliGroupWorkspaceView({
           focusId,
           action === "focus-prev" ? -1 : 1,
         );
-        if (nextId && nextId !== focusId) {
-          void persistGroup({
-            ...current,
-            activePaneId: nextId,
-            ...(current.zoomedPaneId ? { zoomedPaneId: nextId } : {}),
-          });
+        if (nextId) {
+          focusPaneLocally(nextId, { updateZoom: true });
         }
         return true;
       }
       return false;
     },
-    [handleToggleZoom, persistGroup, toast, visible],
+    [focusPaneLocally, handleToggleZoom, toast, visible],
   );
 
   const handleContainerKeyDown = useCallback(
@@ -1185,22 +1355,23 @@ export function CliGroupWorkspaceView({
         gutter.removeEventListener("pointerup", onUp);
         gutter.removeEventListener("pointercancel", onUp);
         setDraggingSplitId(null);
-        void persistGroup({ ...groupRef.current, layout: draftLayoutRef.current });
+        const committedLayout = draftLayoutRef.current;
+        void onMutateGroup(groupRef.current.id, (latest) => ({ ...latest, layout: committedLayout }));
       };
       gutter.addEventListener("pointermove", onMove);
       gutter.addEventListener("pointerup", onUp);
       gutter.addEventListener("pointercancel", onUp);
     },
-    [persistGroup],
+    [onMutateGroup],
   );
 
   const resetSplitRatio = useCallback(
     (splitId: string) => {
       const next = updateLayoutSplitRatio(draftLayoutRef.current, splitId, DEFAULT_CLI_SPLIT_RATIO);
       setDraftLayout(next);
-      void persistGroup({ ...groupRef.current, layout: next });
+      void onMutateGroup(groupRef.current.id, (latest) => ({ ...latest, layout: next }));
     },
-    [persistGroup],
+    [onMutateGroup],
   );
 
   const renderPane = (pane: CliGroupPane, hiddenByZoom: boolean) => {
@@ -1212,10 +1383,10 @@ export function CliGroupWorkspaceView({
     const isLaunching = launchingPaneIds.has(pane.id);
     const canResume = paneCanResume(pane);
     const paneVisible = visible && !hiddenByZoom;
-
-    const handlePaneExit = (_ev: TerminalExitEvent) => {
-      // Keep pane in place so error output remains visible with rerun/close controls
-    };
+    const showTextActivityBadge =
+      badge.activity === "awaiting-input" ||
+      badge.activity === "exited" ||
+      badge.activity === "starting";
 
     return (
       <article
@@ -1239,14 +1410,18 @@ export function CliGroupWorkspaceView({
             <span className="clig-pane-title" title={label}>
               {label}
             </span>
-            <span className="clig-pane-badge" data-tone={badge.tone}>
-              {paneActivityLabel(badge.activity)}
-            </span>
+            {showTextActivityBadge && (
+              <span className="clig-pane-badge" data-tone={badge.tone}>
+                {paneActivityLabel(badge.activity)}
+              </span>
+            )}
             {pane.kind === "shell" && (
-              <span className="clig-pane-badge">Shell</span>
+              <span className="clig-pane-badge clig-pane-kind-badge">
+                {t("written.cli.kindShellShort", "终端")}
+              </span>
             )}
             {pane.worktreeBranch && (
-              <span className="clig-pane-branch" title={pane.worktreePath || pane.worktreeBranch}>
+              <span className="clig-pane-branch" title={pane.worktreeBranch}>
                 <Icon name="branch" className="icon" />
                 <span>{pane.worktreeBranch}</span>
               </span>
@@ -1263,31 +1438,37 @@ export function CliGroupWorkspaceView({
               disabled={!canAddPane}
               title={
                 canAddPane
-                  ? t("written.cli.splitRight", "向右拆格")
+                  ? t("written.cli.splitRightTip", "向右拆格 (⌘/Ctrl+Alt+D)")
                   : t("written.cli.maxPanesReached", "单个 CLI 组最多容纳 {max} 个窗格，避免窄屏挤压变形。", {
                       max: MAX_CLI_GROUP_PANES,
                     })
               }
-              aria-label={t("written.cli.splitRight", "向右拆格")}
+              aria-label={t("written.cli.splitRightTip", "向右拆格 (⌘/Ctrl+Alt+D)")}
               onClick={(e) => {
                 e.stopPropagation();
                 setPaneModal({ mode: "split", targetPaneId: pane.id, direction: "horizontal" });
               }}
             >
-              <Icon name="plus" />
+              <SplitRightIcon />
             </button>
             <button
               type="button"
               className="clig-pane-icon-btn"
               disabled={!canAddPane}
-              title={t("written.cli.splitDown", "向下拆格")}
-              aria-label={t("written.cli.splitDown", "向下拆格")}
+              title={
+                canAddPane
+                  ? t("written.cli.splitDownTip", "向下拆格 (⌘/Ctrl+Alt+Shift+D)")
+                  : t("written.cli.maxPanesReached", "单个 CLI 组最多容纳 {max} 个窗格，避免窄屏挤压变形。", {
+                      max: MAX_CLI_GROUP_PANES,
+                    })
+              }
+              aria-label={t("written.cli.splitDownTip", "向下拆格 (⌘/Ctrl+Alt+Shift+D)")}
               onClick={(e) => {
                 e.stopPropagation();
                 setPaneModal({ mode: "split", targetPaneId: pane.id, direction: "vertical" });
               }}
             >
-              <Icon name="chevron-down" />
+              <SplitDownIcon />
             </button>
             <button
               type="button"
@@ -1344,10 +1525,11 @@ export function CliGroupWorkspaceView({
                 terminalId={session.terminalId}
                 title={label}
                 visible={paneVisible}
+                focused={isActive}
+                focusNonce={isActive ? focusNonce : 0}
                 hideHeader
                 scrollback={2000}
                 onHostShortcut={handleHostShortcut}
-                onExit={handlePaneExit}
                 className="clig-pane-term"
               />
               {badge.isExited && (
@@ -1388,14 +1570,19 @@ export function CliGroupWorkspaceView({
             <div className="clig-skeleton">
               <div className="clig-skeleton-meta">
                 <div className="clig-skeleton-title">{label}</div>
-                <div className="clig-skeleton-cwd">{pane.worktreePath || pane.cwd}</div>
-                {pane.lastNativeSessionId && (
-                  <span className="clig-pane-badge">
-                    {t("written.cli.lastSessionTag", "上次会话 {id}", {
-                      id: shortNativeId(pane.lastNativeSessionId),
-                    })}
-                  </span>
+                {pane.worktreeBranch && (
+                  <div className="clig-skeleton-branch" title={pane.worktreeBranch}>
+                    <Icon name="branch" className="icon" />
+                    <span>
+                      {t("written.cli.worktreeBranchBadge", "Worktree · {branch}", {
+                        branch: pane.worktreeBranch,
+                      })}
+                    </span>
+                  </div>
                 )}
+                <div className="clig-skeleton-cwd" title={pane.cwd}>
+                  {shortCwdLabel(pane.cwd) || pane.cwd}
+                </div>
               </div>
               <div className="clig-skeleton-actions">
                 {canResume && (
@@ -1436,25 +1623,35 @@ export function CliGroupWorkspaceView({
     );
   };
 
+  // B12: Always keep the exact split tree mounted across Zoom toggles so xterm instances never unmount/remount.
   const renderSplitTree = (node: CliGroupLayoutNode): ReactNode => {
     if (node.type === "leaf") {
       const pane = paneById.get(node.paneId);
       if (!pane) return null;
-      return renderPane(pane, false);
+      return renderPane(pane, Boolean(zoomedPaneId && zoomedPaneId !== pane.id));
     }
     const firstPercent = `${(node.ratio * 100).toFixed(2)}%`;
     const secondPercent = `${((1 - node.ratio) * 100).toFixed(2)}%`;
+    const firstHasZoomed = Boolean(zoomedPaneId && layoutContainsPane(node.first, zoomedPaneId));
+    const secondHasZoomed = Boolean(zoomedPaneId && layoutContainsPane(node.second, zoomedPaneId));
     return (
       <div
         key={node.id}
         className={`clig-split clig-split--${node.direction}`}
         data-split-id={node.id}
+        data-zoom-active={zoomedPaneId ? "true" : undefined}
       >
-        <div className="clig-split-branch" style={{ flexBasis: firstPercent, flexGrow: node.ratio, flexShrink: 1 }}>
+        <div
+          className="clig-split-branch"
+          data-has-zoomed={firstHasZoomed ? "true" : undefined}
+          data-zoom-hidden={zoomedPaneId && !firstHasZoomed ? "true" : undefined}
+          style={{ flexBasis: firstPercent, flexGrow: node.ratio, flexShrink: 1 }}
+        >
           {renderSplitTree(node.first)}
         </div>
         <div
           className={`clig-gutter clig-gutter--${node.direction}`}
+          data-zoom-hidden={zoomedPaneId ? "true" : undefined}
           role="separator"
           aria-orientation={node.direction === "horizontal" ? "vertical" : "horizontal"}
           data-dragging={draggingSplitId === node.id ? "true" : undefined}
@@ -1462,25 +1659,44 @@ export function CliGroupWorkspaceView({
           onPointerDown={(e) => startSplitDrag(e, node.id, node.direction)}
           onDoubleClick={() => resetSplitRatio(node.id)}
         />
-        <div className="clig-split-branch" style={{ flexBasis: secondPercent, flexGrow: 1 - node.ratio, flexShrink: 1 }}>
+        <div
+          className="clig-split-branch"
+          data-has-zoomed={secondHasZoomed ? "true" : undefined}
+          data-zoom-hidden={zoomedPaneId && !secondHasZoomed ? "true" : undefined}
+          style={{ flexBasis: secondPercent, flexGrow: 1 - node.ratio, flexShrink: 1 }}
+        >
           {renderSplitTree(node.second)}
         </div>
       </div>
     );
   };
 
-  const orderedPaneIds = useMemo(() => collectLayoutPaneIds(draftLayout), [draftLayout]);
   const statusPillTone =
     runtimeSummary.errorExitCount > 0
       ? "error"
       : runtimeSummary.awaitingCount > 0
         ? "warn"
-        : runtimeSummary.runningCount > 0
+        : runtimeSummary.activeCount > 0
           ? "working"
-          : "idle";
+          : runtimeSummary.runningCount > 0
+            ? "ok"
+            : "idle";
+
+  const activePresetId: CliGroupLayoutPreset | null = zoomedPaneId
+    ? "single"
+    : group.panes.length === 1
+      ? "single"
+      : group.panes.length === 2 && draftLayout.type === "split"
+        ? draftLayout.direction === "horizontal"
+          ? "columns-2"
+          : "rows-2"
+        : group.panes.length === 4
+          ? "grid-4"
+          : null;
 
   return (
     <section
+      ref={workspaceRef}
       className="clig-workspace"
       data-cli-group-id={group.id}
       onKeyDown={handleContainerKeyDown}
@@ -1498,7 +1714,15 @@ export function CliGroupWorkspaceView({
               <h2 className="clig-title" title={group.name}>
                 {group.name}
               </h2>
-              <span className="clig-status-pill" data-tone={statusPillTone}>
+              <span
+                className="clig-status-pill"
+                data-tone={statusPillTone}
+                title={t(
+                  "written.cli.shortcutTooltip",
+                  "共 {total} / {max} 个窗格 · 快捷键：⌘/Ctrl+Alt+Enter 放大、⌘/Ctrl+Alt+D/Shift+D 拆格、⌘/Ctrl+Alt+[/] 切格",
+                  { total: group.panes.length, max: MAX_CLI_GROUP_PANES },
+                )}
+              >
                 {t("written.sidebar.cliSummaryRunning", "{running}/{total} 格运行中", {
                   running: runtimeSummary.runningCount,
                   total: group.panes.length,
@@ -1508,7 +1732,7 @@ export function CliGroupWorkspaceView({
             {group.defaultCwd && (
               <span className="clig-cwd-pill" title={group.defaultCwd}>
                 <Icon name="folder" className="icon" />
-                <span>{group.defaultCwd}</span>
+                <span>{shortCwdLabel(group.defaultCwd) || group.defaultCwd}</span>
               </span>
             )}
           </div>
@@ -1529,12 +1753,7 @@ export function CliGroupWorkspaceView({
                   key={presetId}
                   type="button"
                   className="clig-preset-btn"
-                  data-active={
-                    (presetId === "single" && (group.panes.length === 1 || Boolean(zoomedPaneId))) ||
-                    (presetId === "grid-4" && group.panes.length === 4 && !zoomedPaneId)
-                      ? "true"
-                      : undefined
-                  }
+                  data-active={activePresetId === presetId ? "true" : undefined}
                   onClick={() => void handleApplyPreset(presetId)}
                 >
                   {label}
@@ -1564,14 +1783,14 @@ export function CliGroupWorkspaceView({
             disabled={!canAddPane}
             title={
               canAddPane
-                ? t("written.cli.addPane", "新增窗格")
+                ? t("written.cli.addPaneTip", "新增窗格 (⌘/Ctrl+Alt+D)")
                 : t("written.cli.maxPanesReached", "单个 CLI 组最多容纳 {max} 个窗格，避免窄屏挤压变形。", {
                     max: MAX_CLI_GROUP_PANES,
                   })
             }
             onClick={() =>
               setPaneModal({
-                mode: "split",
+                mode: "add",
                 targetPaneId: activePaneId || group.panes[0]!.id,
                 direction: "horizontal",
               })
@@ -1605,7 +1824,7 @@ export function CliGroupWorkspaceView({
 
       {embeddedSupported && zoomedPaneId && (
         <div className="clig-zoom-banner" role="status">
-          <span>{t("written.cli.zoomBanner", "当前已放大单格，其余窗格后台保活不重绘")}</span>
+          <span>{t("written.cli.zoomBanner", "已放大当前窗格，其余窗格仍在后台运行")}</span>
           <Button size="small" variant="quiet" onClick={() => handleToggleZoom(zoomedPaneId)}>
             <Icon name="minimize" />
             <span>{t("written.cli.zoomOut", "还原原布局")}</span>
@@ -1623,7 +1842,7 @@ export function CliGroupWorkspaceView({
               <div className="clig-check-hint">
                 {t(
                   "written.cli.windowsBannerText",
-                  "Windows 暂不提供内置 PTY；你可以单格或一键整组在系统外部终端中启动以下窗格。",
+                  "Windows 暂不提供内置终端；你可以单格或一键整组在系统外部终端中启动以下窗格。",
                 )}
               </div>
             </div>
@@ -1639,16 +1858,20 @@ export function CliGroupWorkspaceView({
                   <Icon name="terminal" />
                   <span className="clig-pane-title">{resolvePaneLabel(pane)}</span>
                   <span className="clig-pane-badge">
-                    {pane.kind === "shell" ? "Shell" : "AI CLI"}
+                    {pane.kind === "shell"
+                      ? t("written.cli.kindShellShort", "终端")
+                      : t("written.cli.kindTuiShort", "AI CLI")}
                   </span>
                 </div>
-                <div className="clig-skeleton-cwd">{pane.worktreePath || pane.cwd}</div>
                 {pane.worktreeBranch && (
-                  <span className="clig-pane-branch">
+                  <span className="clig-pane-branch" title={pane.worktreeBranch}>
                     <Icon name="branch" className="icon" />
                     <span>{pane.worktreeBranch}</span>
                   </span>
                 )}
+                <div className="clig-skeleton-cwd" title={pane.cwd}>
+                  {shortCwdLabel(pane.cwd) || pane.cwd}
+                </div>
                 <div className="clig-skeleton-actions">
                   <Button size="small" variant="primary" onClick={() => void openPaneExternally(pane)}>
                     <Icon name="external" />
@@ -1670,31 +1893,10 @@ export function CliGroupWorkspaceView({
         </div>
       ) : (
         <div className="clig-canvas-scroll">
-          <div className="clig-canvas-stage">
-            {zoomedPaneId ? (
-              <>
-                {orderedPaneIds.map((pid) => {
-                  const pane = paneById.get(pid);
-                  if (!pane) return null;
-                  return renderPane(pane, pid !== zoomedPaneId);
-                })}
-              </>
-            ) : (
-              renderSplitTree(draftLayout)
-            )}
+          <div className="clig-canvas-stage" data-zoomed={zoomedPaneId ? "true" : undefined}>
+            {renderSplitTree(draftLayout)}
           </div>
         </div>
-      )}
-
-      {embeddedSupported && (
-        <footer className="clig-footer">
-          <span>
-            {t("written.cli.shortcutHint", "快捷键：⌘/Ctrl+Alt+Enter 放大 · D/⇧D 拆格 · [/] 切格")}
-          </span>
-          <span>
-            {group.panes.length} / {MAX_CLI_GROUP_PANES}
-          </span>
-        </footer>
       )}
 
       <CliPaneConfigDialog

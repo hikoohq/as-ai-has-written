@@ -5088,9 +5088,11 @@ const WRITTEN_MESSAGES: MessageBundle = {
 
   // Sidebar 4-section sorting & CLI Groups
   "written.sidebar.searchPhAll": {
-    "zh-CN": "搜索项目组、秘书、接力线程、CLI 组…",
-    en: "Search groups, secretaries, relays, CLI groups…",
+    "zh-CN": "搜索会话、秘书、CLI 组…",
+    en: "Search chats, relays, CLI groups…",
   },
+  "written.sidebar.moreActions": { "zh-CN": "更多操作", en: "More actions" },
+  "written.sidebar.moreActionsFor": { "zh-CN": "更多操作：{title}", en: "More actions: {title}" },
   "written.sidebar.sectionCli": { "zh-CN": "CLI 组", en: "CLI Groups" },
   "written.sidebar.sectionCliAria": { "zh-CN": "CLI 组列表", en: "CLI groups list" },
   "written.sidebar.ctaNewCli": { "zh-CN": "新建 CLI 组", en: "New CLI Group" },
@@ -5105,6 +5107,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
     en: "Drag to reorder sections or use up/down buttons",
   },
   "written.sidebar.cliRunningPill": { "zh-CN": "{count} 运行", en: "{count} running" },
+  "written.sidebar.cliRunningErrorPill": { "zh-CN": "{running} 运行 · {err} 异常", en: "{running} run · {err} err" },
+  "written.sidebar.cliRunningAttentionPill": { "zh-CN": "{running} 运行 · {wait} 待输入", en: "{running} run · {wait} input" },
   "written.sidebar.cliAttentionBadge": { "zh-CN": "待输入", en: "Input" },
   "written.sidebar.cliErrorBadge": { "zh-CN": "异常退出", en: "Exited" },
   "written.sidebar.cliSummaryRunning": {
@@ -5136,25 +5140,36 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.cli.presetRows2": { "zh-CN": "上下双屏", en: "2 Rows" },
   "written.cli.presetGrid4": { "zh-CN": "四宫格", en: "2×2 Grid" },
   "written.cli.firstPaneKind": { "zh-CN": "首格类型", en: "First Pane Type" },
+  "written.cli.paneKindLabel": { "zh-CN": "窗格类型", en: "Pane Type" },
+  "written.cli.paneCwdLabel": { "zh-CN": "工作目录", en: "Working Directory" },
   "written.cli.kindShell": { "zh-CN": "普通终端 (Shell)", en: "Plain Shell" },
+  "written.cli.kindShellShort": { "zh-CN": "终端", en: "Shell" },
   "written.cli.kindTui": { "zh-CN": "AI 身份 CLI", en: "AI Identity CLI" },
+  "written.cli.kindTuiShort": { "zh-CN": "AI CLI", en: "AI CLI" },
   "written.cli.createAndLaunch": { "zh-CN": "创建并启动", en: "Create & Launch" },
-  "written.cli.createOnly": { "zh-CN": "仅建骨架", en: "Create Skeleton" },
+  "written.cli.createOnly": { "zh-CN": "先不启动", en: "Create Without Starting" },
+  "written.cli.saveOnly": { "zh-CN": "仅保存", en: "Save Changes" },
+  "written.cli.saveAndLaunch": { "zh-CN": "保存并启动", en: "Save & Launch" },
+  "written.cli.addAndLaunch": { "zh-CN": "新增并启动", en: "Add & Launch" },
+  "written.cli.splitAndLaunch": { "zh-CN": "拆格并启动", en: "Split & Launch" },
   "written.cli.launchAll": { "zh-CN": "全组拉起", en: "Launch All" },
   "written.cli.launchAllTip": {
     "zh-CN": "启动组内所有未运行的窗格（AI 格有上次会话时自动续接）",
     en: "Start all stopped panes (resumes previous AI sessions when supported)",
   },
   "written.cli.addPane": { "zh-CN": "新增窗格", en: "Add Pane" },
+  "written.cli.addPaneTip": { "zh-CN": "新增窗格 (⌘/Ctrl+Alt+D)", en: "Add Pane (⌘/Ctrl+Alt+D)" },
   "written.cli.maxPanesReached": {
     "zh-CN": "单个 CLI 组最多容纳 {max} 个窗格，避免窄屏挤压变形。",
     en: "A CLI group supports up to {max} panes to keep terminals readable.",
   },
   "written.cli.splitRight": { "zh-CN": "向右拆格", en: "Split Right" },
+  "written.cli.splitRightTip": { "zh-CN": "向右拆格 (⌘/Ctrl+Alt+D)", en: "Split Right (⌘/Ctrl+Alt+D)" },
   "written.cli.splitDown": { "zh-CN": "向下拆格", en: "Split Down" },
+  "written.cli.splitDownTip": { "zh-CN": "向下拆格 (⌘/Ctrl+Alt+Shift+D)", en: "Split Down (⌘/Ctrl+Alt+Shift+D)" },
   "written.cli.zoomIn": { "zh-CN": "放大此格 (⌘/Ctrl+Alt+Enter)", en: "Zoom Pane (⌘/Ctrl+Alt+Enter)" },
   "written.cli.zoomOut": { "zh-CN": "还原原布局 (⌘/Ctrl+Alt+Enter)", en: "Restore Layout (⌘/Ctrl+Alt+Enter)" },
-  "written.cli.zoomBanner": { "zh-CN": "当前已放大单格，其余窗格后台保活不重绘", en: "Pane zoomed — sibling panes stay alive in background" },
+  "written.cli.zoomBanner": { "zh-CN": "已放大当前窗格，其余窗格仍在后台运行", en: "Pane zoomed — sibling panes keep running in background" },
   "written.cli.popOutExternal": { "zh-CN": "迁出到外部终端", en: "Open in External Terminal" },
   "written.cli.closePane": { "zh-CN": "关掉这格", en: "Close Pane" },
   "written.cli.rerunPane": { "zh-CN": "一键重跑", en: "Rerun" },
@@ -5163,7 +5178,7 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.cli.configurePane": { "zh-CN": "配置窗格", en: "Configure Pane" },
   "written.cli.stateStarting": { "zh-CN": "启动中", en: "Starting" },
   "written.cli.stateActive": { "zh-CN": "活跃输出中", en: "Active" },
-  "written.cli.stateIdle": { "zh-CN": "静默待命", en: "Idle" },
+  "written.cli.stateIdle": { "zh-CN": "静默待命", en: "Ready" },
   "written.cli.stateAwaiting": { "zh-CN": "疑似等待输入", en: "Awaiting Input" },
   "written.cli.stateExited": { "zh-CN": "已退出", en: "Exited" },
   "written.cli.stateStopped": { "zh-CN": "未启动", en: "Stopped" },
@@ -5181,6 +5196,18 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.cli.worktreeBranchPh": {
     "zh-CN": "可选分支名（留空自动生成）",
     en: "Optional branch name (auto-generated if blank)",
+  },
+  "written.cli.worktreeBranchBadge": {
+    "zh-CN": "Worktree · {branch}",
+    en: "Worktree · {branch}",
+  },
+  "written.cli.worktreeExistingHint": {
+    "zh-CN": "当前已绑定独立 Worktree（分支 {branch}）；取消勾选将改回原目录（不删除磁盘文件）",
+    en: "Using isolated Worktree (branch {branch}); unchecking switches back to the base directory without deleting files",
+  },
+  "written.cli.worktreeDetachedHint": {
+    "zh-CN": "取消勾选将解除旧 Worktree 引用（不删除磁盘文件）",
+    en: "Unchecking detaches the old Worktree reference without deleting files on disk",
   },
   "written.cli.worktreeRepoHint": {
     "zh-CN": "检测到 Git 仓库：{repo}（当前分支 {branch}）",
@@ -5200,31 +5227,48 @@ const WRITTEN_MESSAGES: MessageBundle = {
   },
   "written.cli.confirmClosePaneBtn": { "zh-CN": "终止并关闭", en: "Terminate & Close" },
   "written.cli.confirmDeleteGroupTitle": { "zh-CN": "删除 CLI 组「{name}」？", en: "Delete CLI Group “{name}”?" },
+  "written.cli.confirmDeleteGroupRunningOne": {
+    "zh-CN": "组内仍有 1 个运行中的终端窗格。删除将先终止该进程并移除组布局配置（不会删除本地代码文件）。",
+    en: "1 pane is still running. Deleting will terminate it and remove the group layout (local files are untouched).",
+  },
   "written.cli.confirmDeleteGroupRunning": {
     "zh-CN": "组内仍有 {count} 个运行中的终端窗格。删除将先终止这些进程并移除组布局配置（不会删除本地代码文件）。",
-    en: "{count} pane(s) are still running. Deleting will terminate them and remove the group layout (local files are untouched).",
+    en: "{count} panes are still running. Deleting will terminate them and remove the group layout (local files are untouched).",
   },
   "written.cli.confirmDeleteGroupIdle": {
     "zh-CN": "将移除该 CLI 组的分屏布局与元数据（不会删除本地代码文件）。",
     en: "This removes the CLI group layout and metadata (local files are untouched).",
   },
   "written.cli.renameTitle": { "zh-CN": "重命名 CLI 组", en: "Rename CLI Group" },
-  "written.cli.shortcutHint": {
-    "zh-CN": "快捷键：⌘/Ctrl+Alt+Enter 放大 · D/⇧D 拆格 · [/] 切格",
-    en: "Shortcuts: ⌘/Ctrl+Alt+Enter zoom · D/⇧D split · [/] cycle panes",
+  "written.cli.renamePlaceholder": { "zh-CN": "输入新的 CLI 组名称", en: "Enter a new CLI group name" },
+  "written.cli.renameRequiredErr": { "zh-CN": "请输入 CLI 组名称。", en: "Please enter a CLI group name." },
+  "written.cli.shortcutTooltip": {
+    "zh-CN": "共 {total} / {max} 个窗格 · 快捷键：⌘/Ctrl+Alt+Enter 放大、⌘/Ctrl+Alt+D/Shift+D 拆格、⌘/Ctrl+Alt+[/] 切格",
+    en: "{total} / {max} panes · Shortcuts: ⌘/Ctrl+Alt+Enter zoom, ⌘/Ctrl+Alt+D/Shift+D split, ⌘/Ctrl+Alt+[/] switch panes",
+  },
+  "written.cli.externalShellIsolationUnsupported": {
+    "zh-CN": "已启用工作区写边界沙箱的普通终端无法在外部系统终端中保持隔离，请取消勾选沙箱或在内置终端中启动。",
+    en: "Plain shell panes with workspace write sandbox cannot preserve isolation in an external terminal app. Turn off sandbox or launch in the built-in terminal.",
+  },
+  "written.cli.externalTerminalLookupFailed": {
+    "zh-CN": "无法读取终端运行状态，请稍后重试。",
+    en: "Could not read running terminal sessions. Please try again.",
+  },
+  "written.cli.externalTerminalGone": {
+    "zh-CN": "该终端会话已结束或已关闭。",
+    en: "That terminal session has already exited or been closed.",
   },
   "written.cli.windowsBannerTitle": {
     "zh-CN": "当前平台使用外部终端模式",
     en: "External Terminal Mode on This Platform",
   },
   "written.cli.windowsBannerText": {
-    "zh-CN": "Windows 暂不提供内置 PTY；你可以单格或一键整组在系统外部终端中启动以下窗格。",
-    en: "Built-in PTY is not yet available on Windows. Launch individual panes or the whole group in your system terminal below.",
+    "zh-CN": "Windows 暂不提供内置终端；你可以单格或一键整组在系统外部终端中启动以下窗格。",
+    en: "Built-in terminal is not yet available on Windows. Launch individual panes or the whole group in your system terminal below.",
   },
   "written.cli.windowsLaunchAll": { "zh-CN": "一键整组唤起外部终端", en: "Launch Whole Group Externally" },
   "written.cli.windowsLaunchOne": { "zh-CN": "外部终端打开", en: "Open Externally" },
   "written.cli.resetRatioTip": { "zh-CN": "拖拽调整分屏比例，双击还原 50/50", en: "Drag to resize split, double-click to reset 50/50" },
-  "written.cli.lastSessionTag": { "zh-CN": "上次会话 {id}", en: "Last session {id}" },
   "written.cli.emptyCta": { "zh-CN": "新建 CLI 组", en: "New CLI Group" },
 };
 

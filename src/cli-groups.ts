@@ -88,7 +88,7 @@ const storedGroups = z.object({
 });
 
 export type CliGroupInput = Omit<CliGroup, 'createdAt' | 'updatedAt'> & Partial<Pick<CliGroup, 'createdAt' | 'updatedAt'>>;
-export const cliGroupSaveInput = z.strictObject({ group: inputGroup });
+export const cliGroupSaveInput = z.strictObject({ group: inputGroup, requireExisting: z.boolean().optional() });
 export const cliGroupDeleteInput = z.strictObject({ groupId: hikooIdSchema });
 export const cliGroupInspectInput = z.strictObject({ cwd: nonEmptyStringSchema });
 export const cliGroupWorktreeInput = cliGroupInspectInput.extend({
@@ -128,7 +128,7 @@ async function reuseWorktree(path: string, source: GitDirectory, branch: string)
   if (!info) return false;
   const existing = info.isDirectory() && await gitDirectory(path);
   if (existing && existing.gitRoot === path && existing.commonDir === source.commonDir && existing.currentBranch === branch) return true;
-  throw failedPrecondition('CLI worktree target already exists.', { code: 'WORKTREE_DIR_EXISTS', path });
+  throw invalidArgument('CLI worktree target already exists.', { code: 'WORKTREE_DIR_EXISTS', path });
 }
 
 export class CliGroupsStore {
@@ -152,10 +152,11 @@ export class CliGroupsStore {
     return writeJsonAtomic(this.file, { specVersion: '1', cliGroups }, { mode: 0o600 });
   }
 
-  save({ createdAt: _createdAt, updatedAt: _updatedAt, ...input }: z.output<typeof inputGroup>) {
+  save({ createdAt: _createdAt, updatedAt: _updatedAt, ...input }: z.output<typeof inputGroup>, requireExisting = false) {
     return this.queue.run(async () => {
       const cliGroups = await this.readUnlocked();
       const index = cliGroups.findIndex(group => group.id === input.id);
+      if (requireExisting && index === -1) return { group: null, cliGroups, skippedDeleted: true as const };
       const now = new Date().toISOString();
       const group: CliGroup = { ...input, createdAt: cliGroups[index]?.createdAt ?? now, updatedAt: now };
       if (index === -1) cliGroups.push(group);

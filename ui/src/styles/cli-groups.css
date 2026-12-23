@@ -5,6 +5,8 @@
 .clig-workspace {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
   height: 100%;
   min-height: 0;
   min-width: 0;
@@ -80,14 +82,20 @@
   font-variant-numeric: tabular-nums;
   background: var(--sp-surface-2);
   color: var(--sp-ink-2);
-  border: 1px solid var(--sp-line);
+  border: 1px solid color-mix(in srgb, var(--sp-line) 68%, transparent);
   flex: none;
+}
+
+.clig-status-pill[data-tone="ok"] {
+  background: color-mix(in srgb, var(--sp-ok) 12%, var(--sp-surface));
+  color: var(--sp-ok);
+  border-color: color-mix(in srgb, var(--sp-ok) 28%, transparent);
 }
 
 .clig-status-pill[data-tone="working"] {
   background: color-mix(in srgb, var(--sp-accent) 12%, var(--sp-surface));
   color: var(--sp-accent);
-  border-color: color-mix(in srgb, var(--sp-accent) 30%, transparent);
+  border-color: color-mix(in srgb, var(--sp-accent) 28%, transparent);
 }
 
 .clig-status-pill[data-tone="warn"] {
@@ -108,13 +116,17 @@
   align-items: center;
   gap: 6px;
   flex: none;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .clig-preset-strip {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
   padding: 2px;
+  max-width: 100%;
   border-radius: var(--sp-radius-m);
   background: var(--sp-surface-2);
   border: 1px solid var(--sp-line);
@@ -206,11 +218,31 @@
 }
 
 .clig-split--horizontal > .clig-split-branch {
-  min-width: 260px;
+  min-width: 240px;
 }
 
 .clig-split--vertical > .clig-split-branch {
   min-height: 160px;
+}
+
+/* B12: Zoom hides sibling branches in-place without changing React tree shape or unmounting xterm instances. */
+.clig-canvas-stage[data-zoomed="true"] .clig-split-branch[data-has-zoomed="true"] {
+  flex: 1 1 100% !important;
+  min-width: 0;
+  min-height: 0;
+}
+
+.clig-canvas-stage[data-zoomed="true"] .clig-split-branch[data-zoom-hidden="true"],
+.clig-canvas-stage[data-zoomed="true"] .clig-gutter[data-zoom-hidden="true"] {
+  position: absolute;
+  width: 0;
+  height: 0;
+  min-width: 0;
+  min-height: 0;
+  flex: 0 0 0 !important;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .clig-gutter {
@@ -262,7 +294,8 @@
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
-  min-width: 260px;
+  width: 100%;
+  min-width: 240px;
   min-height: 160px;
   border: 1px solid var(--sp-line);
   border-radius: var(--sp-radius-m);
@@ -344,9 +377,21 @@
   font-size: var(--sp-text-data-small);
   font-weight: 600;
   color: var(--sp-ink);
+  min-width: 44px;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@container sld-detail (max-width: 720px) {
+  .clig-pane-kind-badge {
+    display: none;
+  }
+
+  .clig-pane-branch {
+    max-width: 96px;
+  }
 }
 
 .clig-pane-badge {
@@ -512,30 +557,33 @@
   color: var(--sp-ink);
 }
 
+.clig-skeleton-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--sp-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--sp-accent) 28%, var(--sp-line));
+  background: color-mix(in srgb, var(--sp-accent) 9%, var(--sp-surface));
+  color: var(--sp-ink);
+  font-family: var(--sp-font-mono);
+  font-size: var(--sp-text-data-tiny);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .clig-skeleton-cwd {
   font-family: var(--sp-font-mono);
   font-size: var(--sp-text-data-tiny);
   color: var(--sp-ink-2);
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .clig-skeleton-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-}
-
-.clig-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 14px;
-  border-top: 1px solid var(--sp-line);
-  background: var(--sp-surface);
-  font-size: var(--sp-text-data-tiny);
-  color: var(--sp-ink-2);
-  flex: none;
 }
 
 /* Windows external-terminal fallback cards */
@@ -609,17 +657,6 @@
   font-weight: 600;
 }
 
-.clig-cwd-input-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.clig-cwd-input-row input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
 .clig-check-row {
   display: flex;
   align-items: flex-start;
@@ -643,16 +680,115 @@
   padding-top: 4px;
 }
 
-@media (max-width: 640px) {
+/* H2 + M1: 390px mobile & narrow detail container protection — stack horizontal splits vertically, wrap header & pane toolbar cleanly with 0 overlap or clipping. */
+@container sld-detail (max-width: 560px) {
   .clig-header {
     padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .clig-header-left {
+    flex: 1 1 100%;
+  }
+
+  .clig-header-actions {
+    width: 100%;
+    justify-content: flex-start;
   }
 
   .clig-canvas-scroll {
     padding: 6px;
   }
 
-  .clig-footer {
+  .clig-canvas-stage:not([data-zoomed="true"]) .clig-split--horizontal {
+    flex-direction: column;
+    gap: 8px;
+    height: auto;
+  }
+
+  .clig-canvas-stage:not([data-zoomed="true"]) .clig-split--horizontal > .clig-split-branch {
+    width: 100%;
+    min-width: 0;
+    flex: 0 0 auto !important;
+    min-height: 220px;
+  }
+
+  .clig-canvas-stage:not([data-zoomed="true"]) .clig-split--horizontal > .clig-gutter--horizontal {
     display: none;
+  }
+
+  .clig-pane {
+    width: 100%;
+    min-width: 0;
+    min-height: 210px;
+  }
+
+  .clig-pane-head {
+    flex-wrap: wrap;
+    gap: 4px 6px;
+  }
+
+  .clig-pane-head-left {
+    flex: 1 1 140px;
+  }
+
+  .clig-pane-actions {
+    margin-left: auto;
+  }
+}
+
+@media (max-width: 640px) {
+  .clig-header {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .clig-header-left {
+    flex: 1 1 100%;
+  }
+
+  .clig-header-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .clig-canvas-scroll {
+    padding: 6px;
+  }
+
+  .clig-canvas-stage:not([data-zoomed="true"]) .clig-split--horizontal {
+    flex-direction: column;
+    gap: 8px;
+    height: auto;
+  }
+
+  .clig-canvas-stage:not([data-zoomed="true"]) .clig-split--horizontal > .clig-split-branch {
+    width: 100%;
+    min-width: 0;
+    flex: 0 0 auto !important;
+    min-height: 220px;
+  }
+
+  .clig-canvas-stage:not([data-zoomed="true"]) .clig-split--horizontal > .clig-gutter--horizontal {
+    display: none;
+  }
+
+  .clig-pane {
+    width: 100%;
+    min-width: 0;
+    min-height: 210px;
+  }
+
+  .clig-pane-head {
+    flex-wrap: wrap;
+    gap: 4px 6px;
+  }
+
+  .clig-pane-head-left {
+    flex: 1 1 140px;
+  }
+
+  .clig-pane-actions {
+    margin-left: auto;
   }
 }

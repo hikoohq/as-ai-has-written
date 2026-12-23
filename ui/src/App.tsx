@@ -330,16 +330,18 @@ export function App() {
       return null;
     })(),
   );
-  const [cliGroupsNavRequest, setCliGroupsNavRequest] = useState<CliGroupsNavRequest | null>(() => {
+  const [cliGroupsNavQueue, setCliGroupsNavQueue] = useState<CliGroupsNavRequest[]>(() => {
     const initialNav = parseNavFromHash(window.location.hash);
-    if (initialNav.tab !== "cli-groups" && initialNav.action !== "write-code") return null;
-    return {
-      seq: 1,
-      ...(initialNav.itemId ? { terminalId: initialNav.itemId } : {}),
-      ...(initialNav.cwd ? { cwd: initialNav.cwd } : {}),
-      ...(initialNav.selectedHarnessId ? { selectedHarnessId: initialNav.selectedHarnessId } : {}),
-      ...(initialNav.action ? { action: initialNav.action } : {}),
-    };
+    if (initialNav.tab !== "cli-groups" && initialNav.action !== "write-code") return [];
+    return [
+      {
+        seq: 1,
+        ...(initialNav.itemId ? { terminalId: initialNav.itemId } : {}),
+        ...(initialNav.cwd ? { cwd: initialNav.cwd } : {}),
+        ...(initialNav.selectedHarnessId ? { selectedHarnessId: initialNav.selectedHarnessId } : {}),
+        ...(initialNav.action ? { action: initialNav.action } : {}),
+      },
+    ];
   });
   const lastCliNavRef = useRef<CliNavDedupeRecord | null>(
     (() => {
@@ -650,13 +652,14 @@ export function App() {
         lastCliNavRef.current = dedupe.record;
         if (!dedupe.accepted) return;
         setChatRevealSeq((n) => n + 1);
-        setCliGroupsNavRequest({
+        const nextReq: CliGroupsNavRequest = {
           seq: ++navSeqRef.current,
           ...(payload.itemId ? { terminalId: payload.itemId } : {}),
           ...(payload.cwd ? { cwd: payload.cwd } : {}),
           ...(isValidHikooId(payload.selectedHarnessId) ? { selectedHarnessId: payload.selectedHarnessId } : {}),
           ...(payload.action ? { action: payload.action } : {}),
-        });
+        };
+        setCliGroupsNavQueue((prev) => [...prev, nextReq]);
         void refreshCatalogRef.current?.();
       } else if (payload.tab === "relay") {
         if (payload.workspaceId && payload.itemId) {
@@ -1847,9 +1850,12 @@ export function App() {
                     secretarySignal={secretarySignal}
                     relaySignal={relaySignal}
                     cliSessions={cliSessions}
-                    cliGroupsNavRequest={cliGroupsNavRequest}
+                    cliGroupsNavRequest={cliGroupsNavQueue[0] ?? null}
                     onCliGroupsNavHandled={(seq) => {
-                      setCliGroupsNavRequest((prev) => (prev?.seq === seq ? null : prev));
+                      setCliGroupsNavQueue((prev) => prev.filter((item) => item.seq !== seq));
+                    }}
+                    onCliGroupsReplace={(nextGroups) => {
+                      setCatalog((prev) => ({ ...prev, cliGroups: nextGroups }));
                     }}
                     onCliSessionStarted={handleCliSessionStarted}
                     onCliSessionKilled={handleCliSessionKilled}

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { relative } from 'node:path';
-import { alreadyExists, busy, conflict, failedPrecondition, forbidden, fromJsonRpcError, invalidArgument, isVortexError, notFound,
+import { alreadyExists, busy, conflict, failedPrecondition, forbidden, fromJsonRpcError, invalidArgument, isVortexError, notFound, notSupported,
   toJsonRpcError, VortexError, type CoreIdentityItem, type HarnessCapabilities, type IdentitiesListResult, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, resolveEffectivePermissionMode, resolveIdentity, writeGroup, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
@@ -880,10 +880,18 @@ export class Chat {
             const unavailable = await unavailableFallbackBindings(this.store.host, identities, harnesses);
             const adapterTargets = new Set(adapters.map(adapter => adapter.targetId));
             const { harness } = resolveIdentity(catalog.resources, ref, {}, true);
+            const selectedTools = memberTools(group, member);
             const listedIdentity = ref.harness !== undefined || identities.some(row => row.ref.identity === identity && row.harnessId === harness?.id);
             if (!listedIdentity || !harness || !harnesses.some(row => row.id === harness.id && row.targetId === harness.targetId) ||
-                !resolveChainUsability(member, catalog, adapterTargets, unavailable, memberTools(group, member)).currentAvailable) {
+                !resolveChainUsability(member, catalog, adapterTargets, unavailable, selectedTools).currentAvailable) {
               throw failedPrecondition('所选身份或引擎不可用。');
+            }
+            if (adapters.find(row => row.targetId === harness.targetId)?.capabilities?.mcp !== true) {
+              const { tools } = resolveIdentity(catalog.resources, ref, { tools: selectedTools });
+              const mcpTools = tools.flatMap(({ tool }) => tool.kind === 'mcp' ? [tool.targetId] : []);
+              if (mcpTools.length) throw notSupported(`引擎 ${harness.targetId} 不支持 MCP 服务。`, {
+                code: 'ADAPTER_MCP_UNSUPPORTED', targetId: harness.targetId, tools: mcpTools,
+              });
             }
           } : undefined,
         stageBindings: !reassign && patch.permissionMode === undefined ? undefined : async (project, group, catalog) => {

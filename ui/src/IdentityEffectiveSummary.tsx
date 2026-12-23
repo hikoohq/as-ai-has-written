@@ -49,11 +49,11 @@ export function IdentityEffectiveSummary({
   onViewIdentity,
 }: IdentityEffectiveSummaryProps) {
   useUiLocale();
-  const { identityDetailsLoading, ensureIdentityDetails } = useWrittenIdentityContext();
+  const { identityDetailsLoading, identityDetailsError, ensureIdentityDetails } = useWrittenIdentityContext();
   const needsHeavyDetail = Boolean(identity && identity.resolvedTools === undefined && identity.systemPrompt === undefined);
   useEffect(() => {
-    if (needsHeavyDetail) void ensureIdentityDetails?.();
-  }, [needsHeavyDetail, ensureIdentityDetails]);
+    if (needsHeavyDetail && !identityDetailsError) void ensureIdentityDetails?.();
+  }, [needsHeavyDetail, identityDetailsError, ensureIdentityDetails]);
   if (!identity) return null;
 
   const rawHarnessId = identity.targetId || identity.harnessId;
@@ -71,6 +71,7 @@ export function IdentityEffectiveSummary({
   const promptText = identity.systemPrompt?.trim() ?? "";
   const builtInTools = showTools ? (identity.resolvedTools ?? []) : [];
   const detailLoading = Boolean(identityDetailsLoading && needsHeavyDetail);
+  const detailFailed = Boolean(!detailLoading && identityDetailsError && needsHeavyDetail);
 
   return (
     <div className="written-id-summary" aria-label={t("written.idSummary.aria", "所选身份生效属性摘要")}>
@@ -123,6 +124,20 @@ export function IdentityEffectiveSummary({
             <span className="written-id-summary-muted" role="status">
               {t("written.idSummary.toolsLoading", "正在加载身份工具与提示词…")}
             </span>
+          ) : detailFailed ? (
+            <span className="written-id-summary-muted" role="alert" data-identity-details-error="true">
+              {t("written.idSummary.detailsError", "身份工具与提示词加载失败（状态未知）")}
+              {ensureIdentityDetails && (
+                <button
+                  type="button"
+                  className="written-id-summary-jump"
+                  data-action="retry-identity-details"
+                  onClick={() => void ensureIdentityDetails({ force: true })}
+                >
+                  {t("written.idSummary.detailsRetry", "重试")}
+                </button>
+              )}
+            </span>
           ) : builtInTools.length === 0 ? (
             <span className="written-id-summary-muted">{t("written.idSummary.toolsNone", "无额外自带工具")}</span>
           ) : (
@@ -145,6 +160,24 @@ export function IdentityEffectiveSummary({
           <span className="written-id-summary-muted">
             {t("written.idSummary.promptLoading", "正在加载身份系统提示词…")}
           </span>
+        </div>
+      )}
+
+      {!showTools && detailFailed && (
+        <div className="written-id-summary-tools" role="alert" data-identity-details-error="true">
+          <span className="written-id-summary-muted">
+            {t("written.idSummary.detailsError", "身份工具与提示词加载失败（状态未知）")}
+          </span>
+          {ensureIdentityDetails && (
+            <button
+              type="button"
+              className="written-id-summary-jump"
+              data-action="retry-identity-details"
+              onClick={() => void ensureIdentityDetails({ force: true })}
+            >
+              {t("written.idSummary.detailsRetry", "重试")}
+            </button>
+          )}
         </div>
       )}
 

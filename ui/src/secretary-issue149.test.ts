@@ -1,8 +1,5 @@
 import * as assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import { beforeEach, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   appendMessageToSecretarySnapshot,
   clearSecretarySnapshots,
@@ -38,10 +35,10 @@ function makeState(id: string, chat: SecretaryMessage[]): SecretaryStateResponse
   };
 }
 
-describe("Issue #149: secretary snapshot anti-overwrite, non-silent sync failure, and cross-unmount send sync", () => {
+describe("Issue #149: secretary snapshot helpers & sync-error policy", () => {
   beforeEach(() => clearSecretarySnapshots());
 
-  it("Counterexample 1: unmount while stale snapshot refresh is still in flight never overwrites cache; remount gets fresh messages", () => {
+  it("Counterexample 1: appendMessageToSecretarySnapshot advances cached timeline without losing newer seq", () => {
     const initialChat = [msg(1), msg(2)];
     writeSecretarySnapshot("sec-1", {
       state: makeState("sec-1", initialChat),
@@ -50,23 +47,12 @@ describe("Issue #149: secretary snapshot anti-overwrite, non-silent sync failure
       oldestSeq: 1,
     });
 
-    // Simulate cache advancing to seq 3 while an earlier view mounted with stale seq 1..2 has not yet received fresh secretary.get.
     appendMessageToSecretarySnapshot("sec-1", msg(3, "user"));
-    const beforeUnmount = readSecretarySnapshot("sec-1");
+    const updated = readSecretarySnapshot("sec-1");
     assert.deepEqual(
-      beforeUnmount?.state.chat.map((m) => m.seq),
+      updated?.state.chat.map((m) => m.seq),
       [1, 2, 3],
     );
-
-    // Verify SecretaryView unmount effect explicitly gates writeSecretarySnapshot behind canPersistSnapshotRef.current.
-    const here = dirname(fileURLToPath(import.meta.url));
-    const uiSrcDir = resolve(here, here.includes(".test-dist") ? "../../../ui/src" : ".");
-    const secViewSrc = readFileSync(resolve(uiSrcDir, "SecretaryView.tsx"), "utf8");
-    assert.match(
-      secViewSrc,
-      /!deletedRef\.current\s*&&\s*!disconnectedRef\.current\s*&&\s*canPersistSnapshotRef\.current\s*&&\s*loadedSecretaryIdRef\.current === curId/,
-    );
-    assert.match(secViewSrc, /canPersistSnapshotRef\.current = true;/);
   });
 
   it("Counterexample 2: stale snapshot refresh failure never swallows errors silently (including behind-catalog lastCompletedSeq)", () => {
@@ -113,20 +99,9 @@ describe("Issue #149: secretary snapshot anti-overwrite, non-silent sync failure
       }),
       false,
     );
-
-    // Verify SecretaryView surfaces syncError in .written-notices with an explicit retry button while preserving messages.
-    const here = dirname(fileURLToPath(import.meta.url));
-    const uiSrcDir = resolve(here, here.includes(".test-dist") ? "../../../ui/src" : ".");
-    const secViewSrc = readFileSync(resolve(uiSrcDir, "SecretaryView.tsx"), "utf8");
-    const workbenchSrc = readFileSync(resolve(uiSrcDir, "ChatWorkbenchPage.tsx"), "utf8");
-    assert.match(secViewSrc, /shouldSurfaceSecretarySyncError\(/);
-    assert.match(secViewSrc, /data-secretary-sync-error="true"/);
-    assert.match(secViewSrc, /data-action="retry-secretary-sync"/);
-    assert.match(secViewSrc, /data-secretary-syncing="true"/);
-    assert.match(workbenchSrc, /catalogLastCompletedSeq=\{selectedSecretary\.lastCompletedSeq\}/);
   });
 
-  it("Counterexample 3: appendMessageToSecretarySnapshot merges persisted message across unmount, preserves 80-message cap, and commandResult without message evicts stale snapshot", () => {
+  it("Counterexample 3: appendMessageToSecretarySnapshot merges persisted message, preserves 80-message cap, and evict clears cache", () => {
     const initialChat = [msg(1), msg(2)];
     writeSecretarySnapshot("sec-send", {
       state: makeState("sec-send", initialChat),
@@ -167,14 +142,5 @@ describe("Issue #149: secretary snapshot anti-overwrite, non-silent sync failure
     // Evicting on commandResult without res.message clears stale snapshot.
     evictSecretarySnapshot("sec-send");
     assert.equal(readSecretarySnapshot("sec-send"), null);
-
-    // Verify SecretaryView updates/evicts snapshot BEFORE checking !mountedRef.current in handleSend.
-    const here = dirname(fileURLToPath(import.meta.url));
-    const uiSrcDir = resolve(here, here.includes(".test-dist") ? "../../../ui/src" : ".");
-    const secViewSrc = readFileSync(resolve(uiSrcDir, "SecretaryView.tsx"), "utf8");
-    const appendIdx = secViewSrc.indexOf("appendMessageToSecretarySnapshot(sentSecId, res.message)");
-    const evictIdx = secViewSrc.indexOf("evictSecretarySnapshot(sentSecId)");
-    const unmountGuardIdx = secViewSrc.indexOf("if (!mountedRef.current) return true;");
-    assert.ok(appendIdx > 0 && evictIdx > appendIdx && unmountGuardIdx > evictIdx);
   });
 });

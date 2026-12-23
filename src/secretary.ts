@@ -67,6 +67,7 @@ type RuntimeProbeMeta = {
 };
 type RuntimeProbe = {
   result: Promise<RuntimeProbeMeta | undefined>;
+  rawStatus: SecretarySessionView['rawStatus'];
   timedOut?: Promise<RuntimeProbeMeta>;
 };
 type RuntimeBinding = {
@@ -94,13 +95,12 @@ function runtimeDeadline<T>(work: Promise<T>, delay: number) {
   return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
 }
 
-// Configuration and automatic fallback both save through this registry.
 class RuntimeProbeRegistry extends SecretaryStore {
-  constructor(home: string, private readonly invalidate: (id: string) => void) { super(home); }
+  constructor(home: string, private readonly invalidate: () => void) { super(home); }
 
-  override async saveConfig(config: SecretaryConfig) {
-    await super.saveConfig(config);
-    this.invalidate(config.id);
+  override async saveConfigs(items: SecretaryConfig[], chiefSecretaryId?: string) {
+    await super.saveConfigs(items, chiefSecretaryId);
+    this.invalidate();
   }
 }
 
@@ -174,7 +174,7 @@ export class Secretary {
       registerRollback: RegisterDeleteRollback) => Promise<UnboundChannelAccount[]>,
     private readonly quota?: GatewayQuota, private readonly historianMode?: HistorianFeatureMode, private readonly now = () => Date.now(),
     private readonly onSessionProblem?: (secretaryId: string, active: boolean) => void) {
-    this.registry = new RuntimeProbeRegistry(chat.store.home, id => this.runtimeMetaCache.delete(id));
+    this.registry = new RuntimeProbeRegistry(chat.store.home, () => this.runtimeMetaCache.clear());
     this.stopRuntimeInvalidation = this.store.host.onEvent('opendata.changed', payload => {
       const kind = (payload as { kind?: string } | undefined)?.kind;
       if (!kind || kind === 'identity' || kind === 'harness' || kind === 'gateway') this.runtimeMetaCache.clear();
@@ -416,16 +416,16 @@ export class Secretary {
     observation: SecretarySessionView, binding: RuntimeBinding): RuntimeProbe {
     const isCurrent = () => !this.disposed && !slot.isDisposed && this.runtimeMetaCache.get(slot.id) === binding;
     const read = this.probeRuntimeMeta(slot, config, catalog, observation).then(async meta => ({
-      meta, current: isCurrent() ? (await this.registry.readConfigs()).find(item => item.id === slot.id) : undefined,
+      meta, current: flight.timedOut && isCurrent() ? (await this.registry.readConfigs()).find(item => item.id === slot.id) : config,
     }));
     const flight: RuntimeProbe = {
+      rawStatus: observation.rawStatus,
       result: runtimeDeadline(read, RUNTIME_PROBE_TIMEOUT_MS).then(async result => {
         if (result === runtimeTimedOut) return;
         const { meta, current } = result;
         if (current && isCurrent()) {
           const shown = flight.timedOut && await flight.timedOut;
-          const live = slot.sessionInfoSnapshot();
-          const updated = await this.withRuntimeCommands(meta, slot, current, live.rawStatus);
+          const updated = shown ? await this.withRuntimeCommands(meta, slot, current, slot.sessionInfoSnapshot().rawStatus) : meta;
           if (isCurrent() && bindingFingerprint(current, slot.sessionInfoSnapshot().info) === binding.fingerprint) {
             binding.cached = { meta: updated, settledAt: this.now() };
             if (shown && !isDeepStrictEqual(shown, updated)) slot.changed();
@@ -457,8 +457,10 @@ export class Secretary {
 
     const flight = binding.probeInFlight ??= this.startRuntimeProbe(slot, config, catalog, observation, binding);
     const meta = await runtimeDeadline(flight.result, RUNTIME_PROBE_BUDGET_MS);
-    if (meta && meta !== runtimeTimedOut)
+    if (meta && meta !== runtimeTimedOut) {
+      if (rawStatus?.state === flight.rawStatus?.state && rawStatus?.availableCommands === flight.rawStatus?.availableCommands) return meta;
       return this.withRuntimeCommands(meta, slot, config, rawStatus);
+    }
 
     const current = this.runtimeMetaCache.get(slot.id) === binding ? binding.cached?.meta : undefined;
     const shown = this.withRuntimeCommands(current ?? this.localRuntimeMeta(slot, config, catalog), slot, config, rawStatus);
@@ -803,10 +805,7 @@ export class Secretary {
       }
       if (affectedSecretaries.length) {
         await this.registry.saveConfigs(items.map(config => usesLegacy(config) ? { ...config, permissionMode: legacy.permissionMode } : config), chiefSecretaryId);
-        for (const { id } of affectedSecretaries) {
-          this.runtimeMetaCache.delete(id);
-          this.slot(id).changed();
-        }
+        for (const { id } of affectedSecretaries) this.slot(id).changed();
       }
     });
   }
@@ -1014,12 +1013,8 @@ export class Secretary {
       const { items, chiefSecretaryId } = await this.registry.readRegistry();
       if (!items.some(item => item.id === id)) throw notFound('秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
       await this.registry.saveConfigs(items, id);
-      this.runtimeMetaCache.delete(id);
       if (chiefSecretaryId !== id) {
-        if (chiefSecretaryId) {
-          this.runtimeMetaCache.delete(chiefSecretaryId);
-          this.slot(chiefSecretaryId).markSandboxChanged();
-        }
+        if (chiefSecretaryId) this.slot(chiefSecretaryId).markSandboxChanged();
         this.slot(id).markSandboxChanged();
       }
       return { chiefSecretaryId: id };
@@ -1072,8 +1067,6 @@ export class Secretary {
         cancelledTurns = archiveData ? await this.registry.archiveItem(id, registerRollback) : await slot.item.readPendingTurns();
         // An active legacy channel owner may be implicit. Complete the local disk changes before replacing it.
         await this.registry.saveConfigs(items.filter(item => item.id !== id), nextChiefId);
-        this.runtimeMetaCache.delete(id);
-        if (deletingChief && nextChiefId) this.runtimeMetaCache.delete(nextChiefId);
         registerRollback('registry', () => this.registry.saveConfigs(items, chiefSecretaryId));
         await clearBindings({ registerRollback, notify });
         unboundChannels = await this.unbindChannelBindings?.(id, items, nextChiefId, registerRollback) ?? [];

@@ -136,6 +136,12 @@ describe("Item 3: as-ai-has-written frontend load & event noise reduction", () =
     assert.equal(cleared[0]?.systemPrompt, undefined);
     assert.deepEqual(cleared[0]?.resolvedTools, []);
 
+    // BULL/B-07 & BEAR/B-8: invalidation clears the heavy-detail map so subsequent lightweight catalog rows
+    // do NOT inherit stale systemPrompt/resolvedTools from an invalidated generation.
+    const invalidated = mergeIdentityDetails([idA, idB, harnessDefault], new Map());
+    assert.equal(invalidated[0]?.systemPrompt, undefined);
+    assert.equal(invalidated[0]?.resolvedTools, undefined);
+
     // Invalidation kinds:
     for (const kind of [undefined, "identity", "harness", "skill", "mcp", "combination"]) {
       assert.equal(isIdentityDetailOpenDataKind(kind), true, String(kind));

@@ -338,6 +338,7 @@ export function App() {
   });
   const [identityDetailMap, setIdentityDetailMap] = useState<ReadonlyMap<string, IdentityHeavyDetail>>(() => new Map());
   const [identityDetailsLoading, setIdentityDetailsLoading] = useState(false);
+  const [identityDetailsError, setIdentityDetailsError] = useState(false);
   const identityDetailLoadedRef = useRef(false);
   const identityDetailSeqRef = useRef(0);
   const identityDetailInFlightRef = useRef<Promise<void> | null>(null);
@@ -1164,15 +1165,18 @@ export function App() {
       }
       const seq = ++identityDetailSeqRef.current;
       setIdentityDetailsLoading(true);
+      setIdentityDetailsError(false);
       const task = (async () => {
         try {
           const res = await bridge.invoke<IdentityHeavyDetailResponse>("groups.identities.detail", {});
           if (seq !== identityDetailSeqRef.current) return;
           identityDetailLoadedRef.current = true;
+          setIdentityDetailsError(false);
           setIdentityDetailMap(indexIdentityHeavyDetails(res?.identities));
         } catch {
           if (seq === identityDetailSeqRef.current) {
             identityDetailLoadedRef.current = false;
+            setIdentityDetailsError(true);
           }
         } finally {
           if (identityDetailSeqRef.current === seq) {
@@ -1187,24 +1191,22 @@ export function App() {
     [bridge],
   );
 
-  const invalidateIdentityDetails = useCallback(
-    (refetchIfNeeded: boolean) => {
-      identityDetailSeqRef.current += 1;
-      identityDetailLoadedRef.current = false;
-      identityDetailInFlightRef.current = null;
-      setIdentityDetailsLoading(false);
-      if (
-        refetchIfNeeded &&
-        viewVisibleRef.current &&
-        (activeSectionRef.current === "groups" ||
-          activeSectionRef.current === "secretary" ||
-          activeSectionRef.current === "templates")
-      ) {
-        void ensureIdentityDetails({ force: true });
-      }
-    },
-    [ensureIdentityDetails],
-  );
+  const invalidateIdentityDetails = useCallback(() => {
+    identityDetailSeqRef.current += 1;
+    identityDetailLoadedRef.current = false;
+    identityDetailInFlightRef.current = null;
+    setIdentityDetailMap(new Map());
+    setIdentityDetailsError(false);
+    setIdentityDetailsLoading(false);
+    if (
+      viewVisibleRef.current &&
+      (activeSectionRef.current === "groups" ||
+        activeSectionRef.current === "secretary" ||
+        activeSectionRef.current === "templates")
+    ) {
+      void ensureIdentityDetails({ force: true });
+    }
+  }, [ensureIdentityDetails]);
 
   useEffect(() => {
     if (!viewVisible) return;
@@ -1447,7 +1449,7 @@ export function App() {
   useUiEvent<{ kind?: string }>("opendata.changed", (payload) => {
     if (payload?.kind && !CATALOG_OPENDATA_KINDS.has(payload.kind)) return;
     if (isIdentityDetailOpenDataKind(payload?.kind)) {
-      invalidateIdentityDetails(true);
+      invalidateIdentityDetails();
     }
     const quotaAffected = isQuotaRelevantOpenDataKind(payload?.kind);
     const updateRelay = parseRelaySelection(chatSelectedIdRef.current) &&
@@ -1463,7 +1465,7 @@ export function App() {
   });
 
   useUiEvent("throne.reconnected", () => {
-    invalidateIdentityDetails(true);
+    invalidateIdentityDetails();
     const hasActiveWorkspace = Boolean(
       chatSelectedIdRef.current && !parseSecretaryId(chatSelectedIdRef.current) && !parseRelaySelection(chatSelectedIdRef.current),
     );
@@ -1733,7 +1735,7 @@ export function App() {
         ? prev
         : { ...prev, identities: [...prev.identities, { ...created, ref: { identity: created.id }, issues: [] }] },
     );
-    invalidateIdentityDetails(true);
+    invalidateIdentityDetails();
     deriveModal.onPicked?.(created);
   }, [deriveModal, invalidateIdentityDetails]);
   const applyQuotaSnapshots = useCallback(
@@ -1749,6 +1751,7 @@ export function App() {
       adapterCapabilities: enrichedCatalog.adapterCapabilities,
       identities: enrichedCatalog.identities,
       identityDetailsLoading,
+      identityDetailsError,
       ensureIdentityDetails,
       openQuickDerive,
       openScanHarness,
@@ -1760,6 +1763,7 @@ export function App() {
       enrichedCatalog.adapterCapabilities,
       enrichedCatalog.identities,
       identityDetailsLoading,
+      identityDetailsError,
       ensureIdentityDetails,
       openQuickDerive,
       openScanHarness,

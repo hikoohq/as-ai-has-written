@@ -231,7 +231,7 @@ export function SecretaryView({
   const stateRef = useRef<SecretaryStateResponse | null>(state);
   const loadedSecretaryIdRef = useRef<string | null>(loadedSecretaryId);
   const hasFreshStateRef = useRef(false);
-  const canPersistSnapshotRef = useRef(false);
+  const minCommittedSeqRef = useRef(0);
   const catalogLastCompletedSeqRef = useRef<number | undefined>(catalogLastCompletedSeq);
   catalogLastCompletedSeqRef.current = catalogLastCompletedSeq;
   const chatMessagesRef = useRef<SecretaryMessage[]>(chatMessages);
@@ -344,7 +344,7 @@ export function SecretaryView({
       if (
         !deletedRef.current &&
         !disconnectedRef.current &&
-        canPersistSnapshotRef.current &&
+        hasFreshStateRef.current &&
         loadedSecretaryIdRef.current === curId &&
         stateRef.current
       ) {
@@ -369,6 +369,7 @@ export function SecretaryView({
     usageBadgeSeqRef.current += 1;
     notFoundReportedRef.current = null;
     deletedRef.current = false;
+    minCommittedSeqRef.current = 0;
     return () => {
       backfillTokenRef.current++;
       liveTurnBuf.cancel();
@@ -427,7 +428,7 @@ export function SecretaryView({
       evictSecretarySnapshot(secretaryId);
       loadedSecretaryIdRef.current = null;
       hasFreshStateRef.current = false;
-      canPersistSnapshotRef.current = false;
+      minCommittedSeqRef.current = 0;
       stateRef.current = null;
       chatMessagesRef.current = [];
       hasMoreRef.current = false;
@@ -568,14 +569,25 @@ export function SecretaryView({
           incomingOldestSeq: next.oldestSeq,
           preserveLoadedOlder: isSameLoadedSecretary,
         });
+        const incomingMaxSeq = nextChatResult.messages[nextChatResult.messages.length - 1]?.seq ?? 0;
+        const sameSession = !prevSessionId || prevSessionId === nextState.session.sessionId;
+        let finalMessages = nextChatResult.messages;
+        if (isSameLoadedSecretary && sameSession && minCommittedSeqRef.current > incomingMaxSeq) {
+          const newerLocal = chatMessagesRef.current.filter((m) => m.seq > incomingMaxSeq);
+          if (newerLocal.length > 0) {
+            finalMessages = mergeSequencedPages(finalMessages, newerLocal);
+          }
+        }
+        if (incomingMaxSeq >= minCommittedSeqRef.current) {
+          minCommittedSeqRef.current = incomingMaxSeq;
+        }
 
         loadedSecretaryIdRef.current = secretaryId;
         hasFreshStateRef.current = true;
-        canPersistSnapshotRef.current = true;
         stateRef.current = nextState;
-        chatMessagesRef.current = nextChatResult.messages;
+        chatMessagesRef.current = finalMessages;
         hasMoreRef.current = nextChatResult.hasMore;
-        oldestSeqRef.current = nextChatResult.oldestSeq;
+        oldestSeqRef.current = finalMessages[0]?.seq ?? nextChatResult.oldestSeq;
 
         setLoadedSecretaryId(secretaryId);
         setHasFreshState(true);
@@ -589,16 +601,16 @@ export function SecretaryView({
         const baseLiveTurn = next.liveTurn ?? (!sessionChanged && nextRunning ? liveTurnBuf.current ?? undefined : undefined);
         const reconciled = reconcileLiveTurnSnapshot(baseLiveTurn, sessionChanged ? null : liveTurnBuf.current, tracker);
         liveTurnBuf.flush(reconciled);
-        setChatMessages(nextChatResult.messages);
+        setChatMessages(finalMessages);
         setHasMore(nextChatResult.hasMore);
-        setOldestSeq(nextChatResult.oldestSeq);
+        setOldestSeq(oldestSeqRef.current);
 
         const savedAnchor = readChatScrollAnchor(`secretary:${secretaryId}`);
         writeSecretarySnapshot(secretaryId, {
           state: nextState,
-          chatMessages: nextChatResult.messages,
+          chatMessages: finalMessages,
           hasMore: nextChatResult.hasMore,
-          oldestSeq: nextChatResult.oldestSeq,
+          oldestSeq: oldestSeqRef.current,
           anchorId: savedAnchor && !savedAnchor.atBottom ? savedAnchor.anchorId : undefined,
         });
 
@@ -1263,8 +1275,19 @@ export function SecretaryView({
       });
       if (res?.message) {
         appendMessageToSecretarySnapshot(sentSecId, res.message);
+        if (secretaryIdRef.current === sentSecId) {
+          // Invalidate any pre-send in-flight secretary.get so an older read cannot roll back the timeline.
+          loadSeqRef.current += 1;
+          minCommittedSeqRef.current = Math.max(minCommittedSeqRef.current, res.message.seq);
+        }
       } else if (res?.commandResult) {
         evictSecretarySnapshot(sentSecId);
+        if (secretaryIdRef.current === sentSecId) {
+          // Invalidate pre-command reads and revoke unmount snapshot write-back until fresh post-command state settles.
+          loadSeqRef.current += 1;
+          hasFreshStateRef.current = false;
+          minCommittedSeqRef.current = 0;
+        }
       }
       if (!mountedRef.current) return true;
       setLoginRequired(false);
@@ -1273,12 +1296,13 @@ export function SecretaryView({
       if (res?.message && secretaryIdRef.current === sentSecId) {
         const merged = mergeSequencedPages(chatMessagesRef.current, [res.message]);
         chatMessagesRef.current = merged;
-        canPersistSnapshotRef.current = true;
         if (oldestSeqRef.current === null || res.message.seq < oldestSeqRef.current) {
           oldestSeqRef.current = merged[0]?.seq ?? res.message.seq;
           setOldestSeq(oldestSeqRef.current);
         }
         setChatMessages(merged);
+      } else if (res?.commandResult && secretaryIdRef.current === sentSecId) {
+        setHasFreshState(false);
       }
       if (res?.commandResult) {
         const cr = res.commandResult;

@@ -21,7 +21,7 @@
     "check:boundaries": "node ./node_modules/@hikoo-core/ai-tide-core/scripts/check-boundaries.mjs",
     "clean": "rm -rf dist .test-dist ui/app.js ui/styles.css",
     "pack:release": "pnpm run build && node ./node_modules/@hikoo-core/ai-tide-core/scripts/pack-release.mjs",
-    "test": "tsc -p tsconfig.test.json && node --test .test-dist/src/*.test.js .test-dist/ui/src/*.test.js",
+    "test": "tsc -p tsconfig.test.json && node --test .test-dist/src/*.test.js .test-dist/ui/src/*.test.js ui/tests/SecretaryIssue149.test.mjs",
     "verify": "tsc -p tsconfig.json && node ./node_modules/@hikoo-core/ai-tide-core/scripts/check-repo-health.mjs && pnpm run typecheck && pnpm run check:boundaries && pnpm test"
   },
   "engines": {

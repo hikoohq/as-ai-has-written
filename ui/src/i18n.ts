@@ -218,6 +218,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.idSummary.cwd": { "zh-CN": "生效工作目录", en: "Working Dir" },
   "written.idSummary.tools": { "zh-CN": "身份自带工具", en: "Identity Tools" },
   "written.idSummary.toolsLoading": { "zh-CN": "正在加载身份工具与提示词…", en: "Loading identity tools & prompt…" },
+  "written.idSummary.detailsError": { "zh-CN": "身份工具与提示词加载失败（状态未知）", en: "Failed to load identity tools & prompt (status unknown)" },
+  "written.idSummary.detailsRetry": { "zh-CN": "重试", en: "Retry" },
   "written.idSummary.promptLoading": { "zh-CN": "正在加载身份系统提示词…", en: "Loading identity system prompt…" },
   "written.idSummary.toolsNone": { "zh-CN": "无额外自带工具", en: "None" },
   "written.idSummary.toolsSrc": { "zh-CN": "身份自带", en: "Identity" },

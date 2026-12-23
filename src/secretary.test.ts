@@ -15,6 +15,7 @@ import { Members } from './members.js';
 import { createAsAiHasWrittenPlugin } from './plugin.js';
 import { OrgChartService, orgChartPath } from './org-chart.js';
 import { IdleWatcher } from './idle-watch.js';
+import { PrivateCommands } from './private-commands.js';
 import { MAX_STEPS, readProgress, writeProgressPatch } from './progress.js';
 import { GatewayQuota, quotaBucketLabel } from './quota.js';
 import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_SCHEDULE_RULE, pair, SECRETARY_DISPATCH_ONLY_RULE,
@@ -832,6 +833,40 @@ test('secretary runtime metadata invalidates after configure and a fallback roun
   const restored = await f.state('writer');
   assert.deepEqual([restored.config.identity, restored.config.fallbackOrigin, restored.nativeCommands?.displayName],
     ['worker', undefined, displayName]);
+});
+
+test('a fast secretary runtime probe uses its command result without rereading the registry', async t => {
+  const f = await fixture(t, { writer: {} }), { session } = await f.start('writer');
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const current: HarnessNativeCommand = { name: 'current-command', dispatch: 'prompt' };
+  const updated: HarnessNativeCommand = { name: 'updated-command', dispatch: 'prompt' };
+  f.emit(session.sessionId, { type: 'commands', commands: [current] });
+  const registry = t.mock.method(SecretaryStore.prototype, 'readConfigs');
+  const commands = t.mock.method(PrivateCommands.prototype, 'withStatus');
+  assert.deepEqual((await f.state('writer')).nativeCommands?.dynamicCommands, [current]);
+  const reads = registry.mock.callCount(), projections = commands.mock.callCount();
+  t.diagnostic(`fast probe registry rereads: ${reads}; command projections: ${projections}`);
+  assert.deepEqual([reads, projections], [0, 1]);
+
+  f.emit(session.sessionId, { type: 'commands', commands: [updated] });
+  assert.deepEqual((await f.state('writer')).nativeCommands?.dynamicCommands, [updated]);
+  assert.deepEqual([registry.mock.callCount(), commands.mock.callCount()], [0, 2]);
+});
+
+test('bulk secretary registry saves invalidate warmed metadata immediately', async t => {
+  const f = await fixture(t, { writer: {}, deputy: {} }), now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  let displayName = 'Warm engine';
+  t.mock.method(Members.prototype, 'adapters', async () => [{ targetId: 'test-cli', displayName }]);
+  const read = async () => Promise.all(['writer', 'deputy'].map(async id => {
+    const state = await f.state(id);
+    return [state.isChief, state.nativeCommands?.displayName];
+  }));
+  assert.deepEqual(await read(), [[true, displayName], [false, displayName]]);
+  displayName = 'Engine after handoff';
+  await f.secretary('deputy', 'setChief');
+  assert.deepEqual(await read(), [[false, displayName], [true, displayName]]);
 });
 
 test('secretary runtime probe preserves a same-binding snapshot, suppresses equal updates and can retry after its safety timeout', async t => {

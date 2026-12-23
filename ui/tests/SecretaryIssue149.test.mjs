@@ -483,4 +483,142 @@ describe("Issue #149 real SecretaryView component mount/unmount/retry/send count
       globalThis.document = prevDocument;
     }
   });
+
+  it("BULL/B-01: pre-send in-flight secretary.get resolving after send receipt does NOT regress cached [1,2,3] back to [1,2]", async () => {
+    try {
+      let getCall = 0;
+      const staleGet2 = createDeferred();
+      const postSendGet3 = createDeferred();
+      const sendDef = createDeferred();
+
+      mod.__setBridge({
+        invoke: async (method) => {
+          if (method === "secretary.get") {
+            getCall += 1;
+            if (getCall === 1) return makeState("sec-1", [makeMsg(1), makeMsg(2)]);
+            if (getCall === 2) return staleGet2.promise;
+            return postSendGet3.promise;
+          }
+          if (method === "secretary.chat.send") return sendDef.promise;
+          if (method === "secretary.usage.get") return { secretaryId: "sec-1", cumulative: { totals: { totalTokens: 0, requests: 0 } } };
+          return {};
+        },
+      });
+
+      // 1. Initial fresh load [1,2].
+      renderView();
+      await new Promise((r) => setTimeout(r, 15));
+      renderView();
+      assert.deepEqual(mod.readSecretarySnapshot("sec-1").state.chat.map((m) => m.seq), [1, 2]);
+
+      // 2. Trigger a background refresh (get #2 hangs) and then send a new message (seq 3).
+      renderView({ refreshSignal: 1 });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(getCall, 2);
+
+      const sendPromise = mod.__getChatListProps().onSend(undefined, undefined, "seq 3 prompt");
+      sendDef.resolve({ messageId: "m-3", seq: 3, message: makeMsg(3, "user") });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(mod.readSecretarySnapshot("sec-1").state.chat.map((m) => m.seq), [1, 2, 3]);
+
+      // 3. Stale get #2 (started BEFORE send receipt) now resolves with [1,2] while post-send get #3 is still in flight!
+      staleGet2.resolve(makeState("sec-1", [makeMsg(1), makeMsg(2)]));
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(
+        mod.readSecretarySnapshot("sec-1").state.chat.map((m) => m.seq),
+        [1, 2, 3],
+        "stale pre-send secretary.get must NOT roll cache back to [1,2]",
+      );
+
+      // 4. Unmount before post-send get #3 returns -> cache MUST still preserve [1,2,3], and remount Frame 1 shows [1,2,3].
+      mod.__unmount();
+      postSendGet3.resolve(makeState("sec-1", [makeMsg(1), makeMsg(2), makeMsg(3, "user")]));
+      await sendPromise;
+      assert.deepEqual(mod.readSecretarySnapshot("sec-1").state.chat.map((m) => m.seq), [1, 2, 3]);
+
+      renderView();
+      assert.deepEqual(mod.__getChatListProps().messages.map((m) => m.seq), [1, 2, 3]);
+    } finally {
+      mod.__unmount();
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  });
+
+  it("BULL/B-01 (/handoff) & BEAR/B-4: /handoff revokes unmount snapshot write-back; sending before fresh load then unmounting never overwrites cache with stale stateRef", async () => {
+    try {
+      // Part A: Fresh [1,2], then /handoff returns commandResult (no message), immediately unmount before post-handoff get resolves.
+      let getCall = 0;
+      const postHandoffGet = createDeferred();
+      const handoffSend = createDeferred();
+      mod.__setBridge({
+        invoke: async (method) => {
+          if (method === "secretary.get") {
+            getCall += 1;
+            if (getCall === 1) return makeState("sec-1", [makeMsg(1), makeMsg(2)]);
+            return postHandoffGet.promise;
+          }
+          if (method === "secretary.chat.send") return handoffSend.promise;
+          if (method === "secretary.usage.get") return { secretaryId: "sec-1", cumulative: { totals: { totalTokens: 0, requests: 0 } } };
+          return {};
+        },
+      });
+      renderView();
+      await new Promise((r) => setTimeout(r, 15));
+      renderView();
+      assert.deepEqual(mod.readSecretarySnapshot("sec-1").state.chat.map((m) => m.seq), [1, 2]);
+
+      const handoffPromise = mod.__getChatListProps().onSend(undefined, "slash", "/handoff");
+      handoffSend.resolve({ commandResult: { kind: "handoff", command: "/handoff", notice: "ok" } });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(mod.readSecretarySnapshot("sec-1"), null, "/handoff must evict cached snapshot");
+
+      // Unmount while post-handoff secretary.get is still pending -> MUST NOT write back pre-handoff [1,2]!
+      mod.__unmount();
+      postHandoffGet.resolve(makeState("sec-1", []));
+      await handoffPromise;
+      assert.equal(mod.readSecretarySnapshot("sec-1"), null, "unmount after /handoff eviction must NOT restore stale [1,2] snapshot");
+
+      // Part B (BEAR/B-4): Hydrated from stale snapshot [1,2] with initial get still pending; send seq 3 while mounted then unmount!
+      mod.writeSecretarySnapshot("sec-1", {
+        state: makeState("sec-1", [makeMsg(1), makeMsg(2)]),
+        chatMessages: [makeMsg(1), makeMsg(2)],
+        hasMore: false,
+        oldestSeq: 1,
+      });
+      const pendingInitGet = createDeferred();
+      const pendingPostSendGet = createDeferred();
+      let b4GetCalls = 0;
+      const sendB4 = createDeferred();
+      mod.__setBridge({
+        invoke: async (method) => {
+          if (method === "secretary.get") {
+            b4GetCalls += 1;
+            return b4GetCalls === 1 ? pendingInitGet.promise : pendingPostSendGet.promise;
+          }
+          if (method === "secretary.chat.send") return sendB4.promise;
+          if (method === "secretary.usage.get") return { secretaryId: "sec-1", cumulative: { totals: { totalTokens: 0, requests: 0 } } };
+          return {};
+        },
+      });
+      renderView();
+      const b4SendPromise = mod.__getChatListProps().onSend(undefined, undefined, "send while stale");
+      sendB4.resolve({ messageId: "m-3", seq: 3, message: makeMsg(3, "user") });
+      await new Promise((r) => setTimeout(r, 15));
+      // Unmount BEFORE fresh secretary.get settles: unmount must NOT write stale stateRef ([1,2]) back over cached [1,2,3]!
+      mod.__unmount();
+      pendingInitGet.resolve(makeState("sec-1", [makeMsg(1), makeMsg(2)]));
+      pendingPostSendGet.resolve(makeState("sec-1", [makeMsg(1), makeMsg(2), makeMsg(3, "user")]));
+      await b4SendPromise;
+      assert.deepEqual(
+        mod.readSecretarySnapshot("sec-1").state.chat.map((m) => m.seq),
+        [1, 2, 3],
+        "unmount before fresh load after send must preserve [1,2,3] and never overwrite with stale stateRef",
+      );
+    } finally {
+      mod.__unmount();
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  });
 });

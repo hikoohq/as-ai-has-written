@@ -103,6 +103,7 @@ export interface WrittenIdentityContextValue {
   adapterCapabilities?: AdapterCapabilitiesMap;
   identities?: readonly IdentityOption[];
   identityDetailsLoading?: boolean;
+  identityDetailsError?: boolean;
   ensureIdentityDetails?: (opts?: { force?: boolean }) => Promise<void>;
   openQuickDerive: (onPicked: (created: DerivedIdentityResult) => void) => void;
   openScanHarness: (onTrusted: ScanHarnessTrustedHandler) => void;

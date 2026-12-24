@@ -189,6 +189,29 @@ function extractSectionHtml(html: string, sectionId: string): string {
   return nextSection >= 0 ? html.slice(start, nextSection) : html.slice(start);
 }
 
+function extractCssBlocksBySelector(css: string, selectors: readonly string[]): string {
+  const blocks: string[] = [];
+  let cursor = 0;
+  while (cursor < css.length) {
+    const open = css.indexOf("{", cursor);
+    if (open < 0) break;
+    const prelude = css.slice(cursor, open).trim();
+    let depth = 1;
+    let i = open + 1;
+    while (i < css.length && depth > 0) {
+      if (css[i] === "{") depth += 1;
+      else if (css[i] === "}") depth -= 1;
+      i += 1;
+    }
+    const block = css.slice(cursor, i);
+    if (selectors.some((sel) => prelude.includes(sel) || block.includes(sel))) {
+      blocks.push(block);
+    }
+    cursor = i;
+  }
+  return blocks.join("\n");
+}
+
 describe("Wave 1 External Dispatch 5th section, source badges & 3-tier sidebar hierarchy", () => {
   it("keeps empty External Dispatch collapsed by default without a create button and splits external vs manual threads mutually exclusively", async () => {
     const ui = await loadUi();
@@ -276,23 +299,63 @@ describe("Wave 1 External Dispatch 5th section, source badges & 3-tier sidebar h
     }
   });
 
-  it("renders English locale cleanly for external section and distinguishes external vs human user messages in RelayTimeline", async () => {
+  it("renders English locale cleanly (including accessible action titles/aria-labels) and distinguishes external vs human bubbles without duplicate badges", async () => {
     const ui = await loadUi();
     const prev = ui.i18n.get();
     try {
       ui.i18n.set("en");
       const extThread = makeRelayThread({
         id: "t-en",
+        workspaceName: "Sandbox",
         title: "Audit API Contract",
         status: "active",
+        activeTurnId: "turn-en",
+        currentIdentityRef: undefined,
         externalSource: { kind: "external-mcp", clientName: "Claude Code" },
       });
-      const enSidebar = renderSidebar(ui, makePaneProps({ relayThreads: [extThread] }), new Map());
-      const enExtSection = extractSectionHtml(enSidebar, "external");
+      const untitledArchived = makeRelayThread({
+        id: "t-en-arch",
+        workspaceName: "Sandbox",
+        title: "",
+        status: "idle",
+        currentIdentityRef: undefined,
+        externalSource: { kind: "external-mcp", clientName: "Claude Desktop" },
+      });
+      const pinnedKey = ui.relayListKey("ws-indep", "t-en");
+      const archivedKey = ui.relayListKey("ws-indep", "t-en-arch");
+
+      // M09: check active external row stop action, pinned badge, untitled fallback, and unarchive action in English.
+      const enActiveSidebar = renderSidebar(ui, makePaneProps({ relayThreads: [extThread] }), new Map());
+      const enExtSection = extractSectionHtml(enActiveSidebar, "external");
       assert.match(enExtSection, /External Dispatch/);
       assert.match(enExtSection, /Claude Code/);
-      assert.doesNotMatch(enExtSection, /外部派发|暂无外部/);
+      assert.match(enExtSection, /title="Stop current turn"/);
+      assert.match(enExtSection, /aria-label="Stop current turn"/);
+      assert.doesNotMatch(enExtSection, /[\u4e00-\u9fff]/, "English external section must not leak Chinese text or aria labels");
 
+      const enPinnedArchivedSidebar = renderSidebar(
+        ui,
+        makePaneProps({
+          relayThreads: [extThread, untitledArchived],
+          listPrefs: {
+            pinned: [pinnedKey],
+            archived: [archivedKey],
+            sectionOrder: ["secretary", "group", "relay", "cli", "external"],
+          },
+        }),
+        new Map(),
+      );
+      const enPinned = extractSectionHtml(enPinnedArchivedSidebar, "pinned");
+      const enArchived = extractSectionHtml(enPinnedArchivedSidebar, "archived");
+      assert.match(enPinned, /title="Pinned"/);
+      assert.match(enPinned, /aria-label="Pinned"/);
+      assert.match(enArchived, /Untitled Relay/);
+      assert.match(enArchived, /title="Unarchive"/);
+      assert.match(enArchived, /aria-label="Unarchive"/);
+      assert.doesNotMatch(enPinned, /[\u4e00-\u9fff]/);
+      assert.doesNotMatch(enArchived, /[\u4e00-\u9fff]/);
+
+      // UX-01 + B6: external bubbles have distinct class/styling; omitted clientName does not repeat "External" badge.
       const events: RelayEvent[] = [
         {
           seq: 1,
@@ -364,19 +427,33 @@ describe("Wave 1 External Dispatch 5th section, source badges & 3-tier sidebar h
           onStop: async () => {},
         }),
       );
-      assert.match(timelineHtml, /Claude Desktop/);
-      assert.match(timelineHtml, /External Client/);
-      assert.match(timelineHtml, />External</);
-      assert.match(timelineHtml, />Me</);
+      const articles = timelineHtml.match(/<article\b[\s\S]*?<\/article>/g) ?? [];
+      assert.equal(articles.length, 3, "expected 3 rendered user messages");
+      // Event 1: named external client -> distinct external class + Claude Desktop + External badge.
+      assert.match(articles[0]!, /relay-msg-external-user/);
+      assert.match(articles[0]!, /relay-external-user-bubble/);
+      assert.match(articles[0]!, /relay-ext-author/);
+      assert.match(articles[0]!, /Claude Desktop/);
+      assert.match(articles[0]!, />External</);
+      // Event 2: unnamed external client -> distinct external class + External Client, NO duplicate External badge.
+      assert.match(articles[1]!, /relay-msg-external-user/);
+      assert.match(articles[1]!, /External Client/);
+      assert.doesNotMatch(articles[1]!, />External</, "omitted clientName must not repeat External badge");
+      // Event 3: human follow-up -> standard user bubble, NOT external-styled.
+      assert.doesNotMatch(articles[2]!, /relay-msg-external-user/);
+      assert.doesNotMatch(articles[2]!, /relay-external-user-bubble/);
+      assert.match(articles[2]!, />Me</);
       assert.doesNotMatch(timelineHtml, /外部客户端|外部派发/);
     } finally {
       ui.i18n.set(prev);
     }
   });
 
-  it("enforces 3-tier sidebar visual rules and static CSS discipline (0 hex, 0 transition:all, hover sort, tree lines, dual reduced-motion)", async () => {
+  it("enforces 3-tier sidebar visual rules, UX-03/04/05 invariants, and CSS selector-block discipline", async () => {
+    const { createCompletionUnreadTracker } = await import("./completion-unread.js");
     const sidebarCss = await readFile(join(uiSrcDir, "styles", "sidebar-list.css"), "utf8");
     const mainCss = await readFile(join(uiSrcDir, "styles.css"), "utf8");
+    const appSrc = await readFile(join(uiSrcDir, "App.tsx"), "utf8");
 
     assert.doesNotMatch(sidebarCss, /#[0-9a-fA-F]{3,8}\b/, "sidebar-list.css must not hardcode hex colors");
     assert.doesNotMatch(sidebarCss, /transition\s*:\s*all\b/i, "sidebar-list.css must not use transition: all");
@@ -387,10 +464,62 @@ describe("Wave 1 External Dispatch 5th section, source badges & 3-tier sidebar h
     assert.match(sidebarCss, /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.wsl-section-reorder/);
     assert.match(sidebarCss, /:root\[data-sp-reduced-motion="true"\][\s\S]*\.wsl-section-reorder/);
 
-    const extChipIdx = mainCss.indexOf(".relay-external-chip");
-    assert.ok(extChipIdx >= 0, "styles.css must define .relay-external-chip");
-    const extChipSlice = mainCss.slice(extChipIdx, extChipIdx + 600);
-    assert.doesNotMatch(extChipSlice, /#[0-9a-fA-F]{3,8}\b/);
-    assert.doesNotMatch(extChipSlice, /transition\s*:\s*all\b/i);
+    // UX-04: .wsl-section-reorder uses right-edge overlay inside .wsl-section-main without max-width clipping.
+    const reorderCss = extractCssBlocksBySelector(sidebarCss, [".wsl-section-main", ".wsl-section-reorder"]);
+    assert.ok(reorderCss.length > 0);
+    assert.doesNotMatch(reorderCss, /max-width:\s*0\b/, "reorder controls must not animate max-width:0 and shift titles");
+    assert.doesNotMatch(reorderCss, /overflow:\s*hidden\b/, "reorder controls must not clip arrows via overflow:hidden");
+
+    // B6 + UX-01 + UX-05: selector-block extraction (no magic byte slices) verifies external & narrow-header CSS.
+    const extAndHeaderCss = extractCssBlocksBySelector(mainCss, [
+      ".relay-external-chip",
+      ".relay-msg-external-user",
+      ".relay-external-user-bubble",
+      ".relay-ext-author",
+      ".relay-identity-status-group",
+      ".relay-narrow-policy-chip",
+    ]);
+    assert.ok(extAndHeaderCss.includes(".relay-external-chip"));
+    assert.ok(extAndHeaderCss.includes(".relay-external-user-bubble"));
+    assert.ok(extAndHeaderCss.includes(".relay-identity-status-group"));
+    assert.ok(extAndHeaderCss.includes(".relay-narrow-policy-chip"));
+    assert.doesNotMatch(extAndHeaderCss, /#[0-9a-fA-F]{3,8}\b/, "new relay CSS must not hardcode hex colors");
+    assert.doesNotMatch(extAndHeaderCss, /transition\s*:\s*all\b/i, "new relay CSS must not use transition: all");
+
+    // UX-03: occluded window (documentHidden: true) -> live external thread arrives unread -> explicit user selection
+    // clears documentHidden & read cursor immediately, and subsequent follow-up replies stay read.
+    const tracker = createCompletionUnreadTracker({
+      storage: null,
+      initialContext: { viewVisible: true, activeSection: "chat", selectedId: null, documentHidden: true, detailVisible: true },
+    });
+    tracker.syncCatalog({ relayThreads: [{ workspaceId: "ws-1", id: "old", lastCompletedSeq: 2 }] }, { loaded: true });
+    let snap = tracker.syncCatalog(
+      {
+        relayThreads: [
+          { workspaceId: "ws-1", id: "old", lastCompletedSeq: 2 },
+          { workspaceId: "ws-1", id: "live-ext", lastCompletedSeq: 2 },
+        ],
+      },
+      { loaded: true },
+    );
+    assert.equal(snap.unreadKeys.has("relay:ws-1:live-ext"), true);
+    snap = tracker.selectSession("__relay__:ws-1:live-ext", {
+      viewVisible: true,
+      activeSection: "chat",
+      detailVisible: true,
+      documentHidden: false,
+    });
+    assert.equal(snap.unreadKeys.has("relay:ws-1:live-ext"), false);
+    snap = tracker.syncCatalog(
+      {
+        relayThreads: [
+          { workspaceId: "ws-1", id: "old", lastCompletedSeq: 2 },
+          { workspaceId: "ws-1", id: "live-ext", lastCompletedSeq: 4 },
+        ],
+      },
+      { loaded: true },
+    );
+    assert.equal(snap.unreadKeys.has("relay:ws-1:live-ext"), false, "follow-up reply in opened external thread must stay read");
+    assert.match(appSrc, /const effectiveHidden = viewVisibleRef\.current \? false : Boolean\(documentHiddenRef\.current\)/);
   });
 });

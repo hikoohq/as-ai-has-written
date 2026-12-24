@@ -14,7 +14,8 @@ import { externalTaskStatus } from './external-mcp.js';
 import { asAiHasWrittenPlugin } from './plugin.js';
 import { RelayService } from './relay-runner.js';
 import { RelayStore } from './relay-store.js';
-import type { RelayThreadDetailResponse, RelayThreadMeta } from './relay-types.js';
+import type { RelayScope, RelayThreadDetailResponse, RelayThreadMeta } from './relay-types.js';
+import { USER_QUEUE_CANCELLED } from './rules.js';
 import { deferred, secretaryFixture } from '../testing/groups.js';
 
 const askTopic = PLUGIN_ID + '.askUser.changed';
@@ -34,11 +35,17 @@ function fixtureTools(rpc: Awaited<ReturnType<typeof secretaryFixture>>['rpc']) 
   };
 }
 
-function loopback(events: EventEmitter): PluginModule {
+function loopback(events: EventEmitter, intercept?: (method: string, params: Document) => unknown): PluginModule {
   return {
     ...asAiHasWrittenPlugin,
     activate: context => asAiHasWrittenPlugin.activate({ ...context, host: {
       ...context.host,
+      async callCapability<T>(capability: string, method: string, params: Document = {}, options?: { pluginId?: string }) {
+        const result = await intercept?.(method, params);
+        if (result !== undefined) return result as T;
+        if (capability === 'hikoo.core' && method === 'externalMcp.connectionAlive') return true as T;
+        return context.host.callCapability<T>(capability, method, params, options);
+      },
       emitEvent(topic, payload) {
         context.host.emitEvent(topic, payload);
         events.emit(topic, payload);
@@ -114,6 +121,199 @@ test('external MCP checks caller access and the live opt-in, and persists only e
   assert.deepEqual(reloaded.meta.externalSource, saved.meta.externalSource);
   await setEnabled(home, false);
   await assert.rejects(call('off-again', 'get_task', { workspaceId: 'independent', threadId: task.threadId }), disabled);
+});
+
+test('external policy changes commit with the user journal row and survive index write faults', { timeout: 10_000 }, async t => {
+  const f = await secretaryFixture(t, {}, undefined, loopback(new EventEmitter()));
+  const home = dirname(f.dir), workspaceId = 'independent', call = fixtureTools(f.rpc);
+  const root = await realpath(await f.workspace(workspaceId, { grouped: false }));
+  await setEnabled(home, true);
+  const first = await call<{ threadId: string }>('first', 'dispatch_task', {
+    workspaceId, identityId: 'worker', prompt: 'First turn', permissionMode: 'edits', workspaceIsolation: true, wait: true,
+  });
+  const ref = { workspaceId, threadId: first.threadId }, paths = relayThreadPaths(root, ref.threadId);
+  const before = await readFile(paths.meta, 'utf8');
+  const initialCloses = f.called('harness.closeSession').length;
+  const append = RelayStore.prototype.append;
+  const appendFault = t.mock.method(RelayStore.prototype, 'append', function (this: RelayStore, ...args: Parameters<typeof append>) {
+    if (args[1].type === 'user') throw new Error('fixture user append failed');
+    return append.apply(this, args);
+  });
+  const changedPolicy = { ...ref, permissionMode: 'full-access', workspaceIsolation: false };
+  await assert.rejects(call('pre-commit', 'dispatch_task', { ...changedPolicy, prompt: 'Uncommitted' }), /fixture user append failed/);
+  assert.equal(await readFile(paths.meta, 'utf8'), before);
+  assert.equal(f.called('harness.closeSession').length, initialCloses);
+  assert.doesNotMatch(await readFile(paths.events, 'utf8'), /Uncommitted/);
+  appendFault.mock.restore();
+
+  const save = RelayStore.prototype.saveMeta;
+  const indexFault = t.mock.method(RelayStore.prototype, 'saveMeta', function (this: RelayStore, state: Parameters<typeof save>[0]) {
+    if (state.meta.id === ref.threadId) return Promise.reject(new Error('fixture index write failed'));
+    return save.call(this, state);
+  });
+  const accepted = await call<{ accepted: boolean; queued: boolean; userSeq: number }>('post-commit', 'dispatch_task', {
+    ...changedPolicy, prompt: 'Committed despite index fault',
+  });
+  assert.deepEqual([accepted.accepted, accepted.queued], [true, true]);
+  assert.equal(await readFile(paths.meta, 'utf8'), before);
+  assert.equal(f.called('harness.closeSession').length, initialCloses + 1);
+  const saved = await new RelayStore().load({ ...ref, root });
+  assert.deepEqual([saved.meta.permissionMode, saved.meta.workspaceIsolation, saved.meta.queuedUserSeqs],
+    ['full-access', false, [accepted.userSeq]]);
+  assert.match(await readFile(paths.events, 'utf8'), /Committed despite index fault/);
+  indexFault.mock.restore();
+  await f.rpc('relay.get', ref);
+  await call('finish', 'wait_task', { ...ref, timeoutSeconds: 5 });
+  const detail = await f.rpc<RelayThreadDetailResponse>('relay.get', ref);
+  assert.equal(detail.events.filter(event => event.type === 'user' && event.text === 'Committed despite index fault').length, 1);
+  assert.equal(Object.hasOwn(detail.events.find(event => event.seq === accepted.userSeq)!, 'policy'), false);
+  assert.equal(f.called('sessions.resume').at(-1)?.permissionMode, 'full-access');
+  assert.deepEqual(f.called('sessions.resume').at(-1)?.sandbox, { scope: 'none' });
+});
+
+test('cancelling an external dispatch during locked validation removes its unused thread', { timeout: 10_000 }, async t => {
+  const entered = deferred(), release = deferred();
+  let validations = 0;
+  const f = await secretaryFixture(t, {}, undefined, loopback(new EventEmitter(), async (method, params) => {
+    if (method === 'identities.list' && params.includeSystemPrompt && ++validations === 2) {
+      entered.resolve();
+      await release.promise;
+    }
+  }));
+  const call = fixtureTools(f.rpc), workspaceId = 'independent';
+  const root = await realpath(await f.workspace(workspaceId, { grouped: false }));
+  const store = new RelayStore();
+  await setEnabled(dirname(f.dir), true);
+  const dispatch = assert.rejects(call('before-submit', 'dispatch_task', {
+    workspaceId, identityId: 'worker', prompt: 'This must never run', wait: true,
+  }), /请求已取消/);
+  await entered.promise;
+  try {
+    assert.equal((await store.threadIds(root)).length, 1);
+    assert.deepEqual(await f.rpc('externalMcp.cancel', { requestId: 'before-submit' }, cli), { cancelled: true });
+  } finally { release.resolve(); }
+  await dispatch;
+  assert.deepEqual(await store.threadIds(root), []);
+  assert.equal(f.called('harness.send').length, 0);
+});
+
+test('stop rejects a follow-up already waiting for the thread lock and reload resumes old queues without a read', { timeout: 10_000 }, async t => {
+  const events = new EventEmitter(), originalSent = deferred(), resumed = deferred<Document>();
+  let recoveredSends = 0;
+  const f = await secretaryFixture(t, {}, undefined, loopback(events, (method, params) => {
+    if (method === 'harness.send' && params.text === 'Hold original') {
+      originalSent.resolve();
+      return { accepted: true, complete: false };
+    }
+    if (method === 'harness.send' && String(params.text).endsWith('Old queued message')) {
+      recoveredSends++;
+      resumed.resolve(params);
+      return { accepted: true, complete: true, text: 'Recovered reply' };
+    }
+  }));
+  const call = fixtureTools(f.rpc), workspaceId = 'independent';
+  const root = await realpath(await f.workspace(workspaceId, { grouped: false }));
+  await setEnabled(dirname(f.dir), true);
+  const original = await call<{ threadId: string }>('original', 'dispatch_task', { workspaceId, identityId: 'worker', prompt: 'Hold original' });
+  await originalSent.promise;
+  const ref = { workspaceId, threadId: original.threadId }, scope = { ...ref, root };
+  const stopOwnsLock = deferred(), allowStop = deferred(), followQueued = deferred();
+  const load = RelayStore.prototype.load, withThread = RelayStore.prototype.withThread;
+  let stopping = false;
+  const holdLoad = t.mock.method(RelayStore.prototype, 'load', async function (this: RelayStore, ...args: Parameters<typeof load>) {
+    if (!stopping && args[0].threadId === ref.threadId) {
+      stopping = true;
+      stopOwnsLock.resolve();
+      await allowStop.promise;
+    }
+    return load.apply(this, args);
+  });
+  const watchLock = t.mock.method(RelayStore.prototype, 'withThread', function (this: RelayStore, thread: RelayScope, work: () => Promise<unknown>) {
+    const result = withThread.call(this, thread, work);
+    if (stopping && thread.threadId === ref.threadId) followQueued.resolve();
+    return result;
+  });
+  const stopped = call('stop', 'stop_task', ref);
+  await stopOwnsLock.promise;
+  const rejected = assert.rejects(call('follow-during-stop', 'dispatch_task', { ...ref, prompt: 'Do not strand me' }), { code: 'BUSY' });
+  await followQueued.promise;
+  allowStop.resolve();
+  await rejected;
+  assert.deepEqual(await stopped, { ...ref, stopped: true, status: 'idle' });
+  holdLoad.mock.restore();
+  watchLock.mock.restore();
+  const disk = new RelayStore(), state = await disk.load(scope);
+  assert.equal((await disk.events(state.paths)).some(event => event.type === 'user' && event.text === 'Do not strand me'), false);
+  const messageId = 'queued-from-before-reload';
+  const orphan = await disk.append(state, { type: 'user', messageId, text: 'Old queued message',
+    targetIdentityRef: { identity: 'worker' }, queued: {} });
+  state.meta.status = 'active';
+  state.meta.activeTurnId = 'interrupted-turn';
+  await disk.saveMeta(state);
+
+  const { id: archivedId } = await f.rpc<RelayThreadMeta>('relay.create', { workspaceId, identityRef: { identity: 'worker' } });
+  const archivedRef = { workspaceId, threadId: archivedId };
+  const archived = await disk.load({ ...archivedRef, root });
+  const archivedUser = await disk.append(archived, { type: 'user', messageId: 'old-archived-turn', text: 'Keep archived',
+    targetIdentityRef: { identity: 'worker' }, queued: {} });
+  archived.meta.status = 'archived';
+  await disk.saveMeta(archived);
+  const archivedRecovered = deferred();
+  const onChanged = (event: { threadId?: string; relayChanged?: boolean }) => {
+    if (event.relayChanged && event.threadId === archivedId) archivedRecovered.resolve();
+  };
+  events.on(changedTopic, onChanged);
+  t.after(() => { events.off(changedTopic, onChanged); });
+
+  await f.reload();
+  assert.equal((await resumed.promise).messageId, messageId);
+  const { timedOut, ...snapshot } = await call<{ status: string; queuedCount: number; latestReply: string;
+    latestReplyAnchorSeq: number; timedOut: boolean }>(
+    'recovered', 'wait_task', { ...ref, timeoutSeconds: 5 });
+  assert.equal(timedOut, false);
+  assert.deepEqual([snapshot.status, snapshot.queuedCount, snapshot.latestReply, snapshot.latestReplyAnchorSeq],
+    ['idle', 0, 'Recovered reply', orphan.seq]);
+  const indexed = JSON.parse(await readFile(state.paths.meta, 'utf8'));
+  assert.deepEqual([indexed.status, indexed.activeTurnId, indexed.queuedUserSeqs], ['idle', undefined, undefined]);
+  assert.equal(recoveredSends, 1);
+  const recoveredEvents = await readFile(state.paths.events, 'utf8');
+  assert.deepEqual(await call('read-only', 'get_task', ref), snapshot);
+  assert.equal(await readFile(state.paths.events, 'utf8'), recoveredEvents);
+  await archivedRecovered.promise;
+  const interruption = (await disk.events(archived.paths)).at(-1);
+  assert.ok(interruption?.type === 'error');
+  assert.deepEqual([interruption.cancelledUserSeq, interruption.code], [archivedUser.seq, USER_QUEUE_CANCELLED]);
+  const archivedSnapshot = await call<{ status: string; queuedCount: number }>('archived', 'get_task', archivedRef);
+  assert.deepEqual([archivedSnapshot.status, archivedSnapshot.queuedCount], ['archived', 0]);
+  assert.equal(f.called('harness.send').length, 0, 'the archived turn was not delivered');
+});
+
+test('task snapshots keep the full latest reply and compact the recent event timeline', async t => {
+  const f = await secretaryFixture(t, {}, undefined, loopback(new EventEmitter()));
+  const workspaceId = 'independent', root = await realpath(await f.workspace(workspaceId, { grouped: false }));
+  const identityRef = { identity: 'worker' };
+  await setEnabled(dirname(f.dir), true);
+  const meta = await f.rpc<RelayThreadMeta>('relay.create', { workspaceId, identityRef });
+  const ref = { workspaceId, threadId: meta.id }, disk = new RelayStore();
+  const state = await disk.load({ ...ref, root });
+  for (let i = 0; i < 11; i++) await disk.append(state, { type: 'user', text: 'Earlier ' + i });
+  const prompt = '😀'.repeat(300) + 'end of long prompt';
+  const user = await disk.append(state, { type: 'user', text: prompt, targetIdentityRef: identityRef, messageId: 'last-user',
+    attachments: [{ id: 'fixture-private-attachment', mimeType: 'image/png', bytes: 20 }] });
+  const reply = 'Reply content '.repeat(300) + 'end of full reply';
+  const assistant = await disk.append(state, { type: 'assistant', text: reply, thinking: 'private reasoning fixture',
+    identityRef, displayName: 'Worker', syncMode: 'reuse', anchorSeq: user.seq, changedFiles: ['fixture.txt'] });
+  const snapshot = await fixtureTools(f.rpc)<{ latestReply: string; latestReplyAnchorSeq: number; recentEvents: Array<{
+    seq: number; ts: string; type: string; preview: string; displayName?: string; anchorSeq?: number; }>; changedFiles: string[] }>(
+    'compact', 'wait_task', { ...ref, timeoutSeconds: 1 });
+  assert.deepEqual([snapshot.latestReply, snapshot.latestReplyAnchorSeq, snapshot.changedFiles], [reply, user.seq, ['fixture.txt']]);
+  const { recentEvents } = snapshot;
+  assert.equal(recentEvents.length, 10);
+  assert.equal(recentEvents[0].seq, assistant.seq - 9);
+  assert.deepEqual(recentEvents.at(-2)?.preview, '😀'.repeat(160) + '…');
+  assert.deepEqual(recentEvents.at(-1), { seq: assistant.seq, ts: assistant.ts, type: 'assistant', identityRef,
+    displayName: 'Worker', anchorSeq: user.seq, preview: Array.from(reply).slice(0, 160).join('') + '…' });
+  assert.doesNotMatch(JSON.stringify(recentEvents), /private reasoning fixture|fixture-private-attachment|end of full reply|end of long prompt/);
 });
 
 test('queued tasks stay active and waiters release subscriptions during a snapshot or socket loss', async t => {
@@ -201,7 +401,7 @@ test('queued tasks stay active and waiters release subscriptions during a snapsh
   release.resolve(queued);
 });
 
-test('the frozen daemon and bundled external stdio exercise all seven tools with the Written worker', { timeout: 60_000 }, async t => {
+test('the real daemon and bundled external stdio exercise all seven tools with the Written worker', { timeout: 60_000 }, async t => {
   const runtime = new URL('../../../vortex-of-ai/packages/ai-throne-runtime/', import.meta.url);
   const { startThroneDaemon, ThroneClient } = await import(new URL('dist/index.js', runtime).href);
   const { packRelease, bundledFakeAdapter, writePluginFixture, setTestEnv } =
@@ -225,17 +425,33 @@ test('the frozen daemon and bundled external stdio exercise all seven tools with
   });
 
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-  const waiterTopic = PLUGIN_ID + '.fixtureWaiters';
+  const waiterTopic = PLUGIN_ID + '.fixtureWaiters', handoffTopic = PLUGIN_ID + '.fixtureHandoff';
   const release = await packRelease(root, PLUGIN_ID, '0.1.6', privateKey, 'groups', `async context => {
     const { asAiHasWrittenPlugin } = await import(${JSON.stringify(new URL('./plugin.js', import.meta.url).href)});
     let waiters = 0;
     const count = (delta) => context.host.emitEvent(${JSON.stringify(waiterTopic)}, waiters += delta);
-    return asAiHasWrittenPlugin.activate({ ...context, host: { ...context.host, onEvent(topic, listener) {
+    const instance = await asAiHasWrittenPlugin.activate({ ...context, host: { ...context.host, onEvent(topic, listener) {
       const off = context.host.onEvent(topic, listener);
       if (topic !== ${JSON.stringify(askTopic)}) return off;
       count(1);
       return () => { off(); count(-1); };
     } } });
+    const report = (stage, message) => context.host.emitEvent(${JSON.stringify(handoffTopic)}, { stage, message });
+    const off = context.host.onEvent("throne.cli.disconnected", ({ callerId }) => {
+      if (callerId === "cli/mcp-handoff-fixture") report("closed");
+    });
+    let resume;
+    return { ...instance, async dispose() { off(); await instance.dispose?.(); }, methods: {
+      ...instance.methods,
+      "fixture.resumeHandoff": () => resume?.(),
+      "externalMcp.call": async (params, caller) => {
+        const forward = () => instance.methods["externalMcp.call"](params, caller);
+        if (params.requestId !== "close-before-worker") return forward();
+        await new Promise(resolve => { resume = resolve; report("entered"); });
+        try { const result = await forward(); report("finished"); return result; }
+        catch (error) { report("finished", error.message); throw error; }
+      },
+    } };
   }`, ['groups', 'avatar'], 'composite');
   const cliAdapter = await bundledFakeAdapter(root, `
     const { Client } = await import(${JSON.stringify(clientModule)});
@@ -287,7 +503,7 @@ test('the frozen daemon and bundled external stdio exercise all seven tools with
   await writeResource(home, 'identity', 'worker', { name: 'Worker', harness: 'local' });
   await writeResource(home, 'identity', 'desktop-worker', { name: 'Desktop worker', harness: 'desktop' });
   for (const id of ['independent', 'second', 'project']) {
-    const path = join(root, id);
+    const path = join(root, 'Workspace ' + id);
     await mkdir(path);
     await createWorkspace(home, { id, name: id, rootPath: path, repos: [] });
     if (id === 'project') await writeGroup(path, { specVersion: '1', name: 'Team', leadMemberId: 'lead', rules: '',
@@ -303,8 +519,16 @@ test('the frozen daemon and bundled external stdio exercise all seven tools with
   const shell = await ThroneClient.connect({ home, role: 'shell', autoSpawn: false });
   opened.push(shell);
   const capabilityEvents = new EventEmitter();
+  const waiterCounts: unknown[] = [];
   shell.onEvent((topic: string, payload: unknown) => {
-    if (topic === waiterTopic) capabilityEvents.emit('waiters:' + payload);
+    if (topic === waiterTopic) {
+      waiterCounts.push(payload);
+      capabilityEvents.emit('waiters:' + payload);
+    }
+    if (topic === handoffTopic) {
+      const { stage, message } = payload as { stage: string; message?: string };
+      capabilityEvents.emit(handoffTopic + ':' + stage, message);
+    }
     const event = payload as { relayChanged?: boolean; workspaceId?: string; threadId?: string } | undefined;
     if (topic === changedTopic && event?.relayChanged)
       capabilityEvents.emit(changedTopic + ':' + event.workspaceId + ':' + event.threadId, event);
@@ -348,14 +572,24 @@ test('the frozen daemon and bundled external stdio exercise all seven tools with
     ['independent', false, true], ['project', true, false], ['second', false, true],
   ]);
 
-  type TaskRef = { workspaceId: string; threadId: string; status: string; turnId: string; queued: boolean };
+  type TaskRef = { workspaceId: string; threadId: string; status: string; turnId: string; userSeq: number; queued: boolean };
   type Snapshot = { status: string; latestReply: string; changedFiles: string[]; pendingApproval: { id: string };
-    timedOut: boolean; workspaceIsolation: boolean; permissionMode: string; queuedCount: number };
+    timedOut: boolean; workspaceIsolation: boolean; permissionMode: string; queuedCount: number; latestReplyAnchorSeq: number };
   // The real runtime executes a deterministic adapter, with no workspace sandbox needed for these fixture turns.
   const dispatch = (workspaceId: string, task: string, options: Document = {}) => tool<TaskRef>('dispatch_task', {
     workspaceId, identityId: 'worker', prompt: 'fixture:' + task, clientName: 'Claude Code', workspaceIsolation: false, ...options,
   });
   await assert.rejects(dispatch('project', 'bound'), hasCode('WORKSPACE_BOUND_TO_GROUP'));
+  for (const [name, args, code, message] of [
+    ['get_task', { workspaceId: 'independent', threadId: 'missing-thread' }, 'NOT_FOUND', '接力线程不存在。'],
+    ['get_task', { workspaceId: 'missing-workspace', threadId: 'missing-thread' }, 'WORKSPACE_NOT_FOUND', 'Workspace not found.'],
+    ['dispatch_task', { workspaceId: 'independent', identityId: 'missing-identity', prompt: 'Reject this' }, 'NOT_FOUND', '未找到接力身份。'],
+  ] as const) {
+    await assert.rejects(tool(name, args), error => {
+      assert.ok(error instanceof Error && error.message.endsWith(message), String(error));
+      return hasCode(code)(error);
+    });
+  }
   const ref = ({ workspaceId, threadId }: TaskRef) => ({ workspaceId, threadId });
   const wait = (task: TaskRef) => tool<Snapshot>('wait_task', { ...ref(task), timeoutSeconds: 10 });
   const [a, b] = await Promise.all([dispatch('independent', 'first'), dispatch('second', 'second', { identityId: 'local' })]);
@@ -369,6 +603,8 @@ test('the frozen daemon and bundled external stdio exercise all seven tools with
   });
   assert.equal(follow.threadId, a.threadId);
   assert.equal(follow.latestReply, 'reply:follow');
+  assert.equal(follow.latestReplyAnchorSeq, follow.userSeq);
+  assert.match(follow.turnId, /^[a-f0-9-]{36}$/);
   const result = await tool<Snapshot>('get_task', ref(a));
   assert.deepEqual([result.permissionMode, result.workspaceIsolation, result.latestReply], ['full-access', false, 'reply:follow']);
   const listed = await tool<{ tasks: TaskRef[] }>('list_tasks', { externalOnly: true });
@@ -379,6 +615,33 @@ test('the frozen daemon and bundled external stdio exercise all seven tools with
   assert.equal(queued.queued, true);
   assert.equal((await tool<Snapshot>('get_task', ref(hold))).queuedCount, 1);
   await assert.rejects(dispatch('independent', 'unwanted', { threadId: a.threadId, permissionMode: 'edits' }), hasCode('BUSY'));
+
+  const untilHandoff = (stage: string) => once(capabilityEvents, handoffTopic + ':' + stage, { signal: AbortSignal.timeout(10_000) });
+  const raw = await ThroneClient.connect({ home, role: 'cli', clientId: 'cli/mcp-handoff-fixture', autoSpawn: false });
+  opened.push(raw);
+  const enteredHandoff = untilHandoff('entered');
+  const lostHandoff = assert.rejects(raw.call(PLUGIN_ID, 'externalMcp.call', {
+    requestId: 'close-before-worker', tool: 'wait_task', arguments: { ...ref(hold), timeoutSeconds: 1 },
+  }), /closed/i);
+  await enteredHandoff;
+  const beforeHandoff = waiterCounts.length, closedHandoff = untilHandoff('closed');
+  raw.close();
+  await Promise.all([closedHandoff, lostHandoff]);
+  const finishedHandoff = untilHandoff('finished');
+  await shell.call(PLUGIN_ID, 'fixture.resumeHandoff', {});
+  assert.deepEqual(await finishedHandoff, ['外部 MCP 连接已断开。']);
+  assert.deepEqual(waiterCounts.slice(beforeHandoff), []);
+
+  const waitingDispatch = untilCount(1), cancelDispatch = new AbortController();
+  const submittedDispatch = assert.rejects(mcp.callTool({ name: 'dispatch_task', arguments: {
+    ...ref(hold), prompt: 'fixture:accepted-before-cancel', wait: true,
+  } }, undefined, { signal: cancelDispatch.signal }), /fixture cancelled dispatch wait/);
+  await waitingDispatch;
+  const releasedDispatch = untilCount(0);
+  cancelDispatch.abort(new Error('fixture cancelled dispatch wait'));
+  await Promise.all([submittedDispatch, releasedDispatch]);
+  assert.equal((await tool<Snapshot>('get_task', ref(hold))).queuedCount, 2);
+
   const listening = untilCount(1), cancellation = new AbortController();
   const cancelled = assert.rejects(mcp.callTool({ name: 'wait_task', arguments: ref(hold) }, undefined, { signal: cancellation.signal }),
     /fixture stopped waiting/);
@@ -414,6 +677,19 @@ test('the frozen daemon and bundled external stdio exercise all seven tools with
   assert.deepEqual((await changed)[0], { ...ref(a), relayChanged: true });
   const completed = await wait(a);
   assert.deepEqual([completed.status, completed.latestReply, completed.pendingApproval], ['idle', 'reply:ask', null]);
+
+  await dispatch('independent', 'hold', { threadId: a.threadId });
+  const waitingForQueue = untilCount(1);
+  const waitingQueued = tool<TaskRef & Snapshot>('dispatch_task', {
+    ...ref(a), prompt: 'fixture:cancel-this-queued-turn', wait: true, timeoutSeconds: 5,
+  });
+  await waitingForQueue;
+  await tool('stop_task', ref(a));
+  const stoppedQueued = await waitingQueued;
+  assert.match(stoppedQueued.turnId, /^[a-f0-9-]{36}$/);
+  assert.equal(stoppedQueued.latestReply, 'reply:ask');
+  assert.equal(stoppedQueued.latestReplyAnchorSeq, approved.userSeq);
+  assert.ok(stoppedQueued.userSeq > stoppedQueued.latestReplyAnchorSeq);
   await setEnabled(home, false);
   await assert.rejects(mcp.listTools(), hasCode('EXTERNAL_MCP_DISABLED'));
   await assert.rejects(tool('list_tasks', {}), hasCode('EXTERNAL_MCP_DISABLED'));

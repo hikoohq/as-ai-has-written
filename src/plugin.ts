@@ -1669,6 +1669,8 @@ export const createAsAiHasWrittenPlugin = (
     void Promise.all([members.onTerminalExit(event), secretary.onTerminalExit(event), relay.onTerminalExit(event)]).catch(error =>
       context.logger.error('Could not hand back the TUI session.', { message: String(error) }));
   });
+  void relay.recoverInterruptedThreads().catch(error =>
+    context.logger.error('Could not reconcile interrupted relay threads.', { message: String(error) }));
   void quota.syncAll().then(() => resumeDeliveries());
   void secretary.bootAutoStart().catch(error => context.logger.error('Could not start secretaries.', { message: String(error) }))
     .then(() => scheduledTasks.bootstrap()).catch(error => context.logger.error('Could not restore scheduled tasks.', { message: String(error) }));

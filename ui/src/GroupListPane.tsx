@@ -39,6 +39,7 @@ import {
   DEFAULT_SIDEBAR_OPEN_SECTIONS,
   findSelectedSidebarSection,
   isSidebarSectionExpanded,
+  isSortableSidebarSectionId,
   moveSidebarSection,
   normalizeSidebarSectionOrder,
   prefersReducedMotion,
@@ -312,60 +313,62 @@ function CollapsibleSection({
       onDrop={sortable?.onDrop}
     >
       <div className="wsl-section-head">
-        {sortable && (
-          <div className="wsl-section-reorder">
-            <span
-              className="wsl-section-drag-grip"
-              draggable
-              title={t("written.sidebar.dragSectionTip", "拖拽调整分区顺序，或点击上下箭头调序")}
-              onDragStart={sortable.onDragStart}
-              onDragEnd={sortable.onDragEnd}
-            >
-              ⋮⋮
-            </span>
-            <span className="wsl-section-move-btns">
-              <button
-                type="button"
-                className="wsl-section-move-btn"
-                data-wsl-move="up"
-                disabled={!sortable.canMoveUp}
-                title={t("written.sidebar.moveSectionUp", "上移分区")}
-                aria-label={`${title} ${t("written.sidebar.moveSectionUp", "上移分区")}`}
-                onClick={sortable.onMoveUp}
+        <div className="wsl-section-main">
+          <button
+            type="button"
+            className="wsl-section-toggle"
+            aria-expanded={open}
+            onClick={onToggle}
+          >
+            <AccordionChevron />
+            {pinGlyph && <Icon name="pin" className="icon wsl-section-pin-glyph" />}
+            {!pinGlyph && sectionIcon && <Icon name={sectionIcon} className="icon wsl-section-icon" />}
+            <span className="wsl-section-label" title={title}>{title}</span>
+            <span className="wsl-section-count">{count}</span>
+            {statusPill && (
+              <span className="wsl-section-status-pill" data-tone={statusPill.tone}>
+                {statusPill.text}
+              </span>
+            )}
+          </button>
+          {sortable && (
+            <div className="wsl-section-reorder">
+              <span
+                className="wsl-section-drag-grip"
+                draggable
+                title={t("written.sidebar.dragSectionTip", "拖拽调整分区顺序，或点击上下箭头调序")}
+                onDragStart={sortable.onDragStart}
+                onDragEnd={sortable.onDragEnd}
               >
-                ↑
-              </button>
-              <button
-                type="button"
-                className="wsl-section-move-btn"
-                data-wsl-move="down"
-                disabled={!sortable.canMoveDown}
-                title={t("written.sidebar.moveSectionDown", "下移分区")}
-                aria-label={`${title} ${t("written.sidebar.moveSectionDown", "下移分区")}`}
-                onClick={sortable.onMoveDown}
-              >
-                ↓
-              </button>
-            </span>
-          </div>
-        )}
-        <button
-          type="button"
-          className="wsl-section-toggle"
-          aria-expanded={open}
-          onClick={onToggle}
-        >
-          <AccordionChevron />
-          {pinGlyph && <Icon name="pin" className="icon wsl-section-pin-glyph" />}
-          {!pinGlyph && sectionIcon && <Icon name={sectionIcon} className="icon wsl-section-icon" />}
-          <span className="wsl-section-label" title={title}>{title}</span>
-          <span className="wsl-section-count">{count}</span>
-          {statusPill && (
-            <span className="wsl-section-status-pill" data-tone={statusPill.tone}>
-              {statusPill.text}
-            </span>
+                ⋮⋮
+              </span>
+              <span className="wsl-section-move-btns">
+                <button
+                  type="button"
+                  className="wsl-section-move-btn"
+                  data-wsl-move="up"
+                  disabled={!sortable.canMoveUp}
+                  title={t("written.sidebar.moveSectionUp", "上移分区")}
+                  aria-label={`${title} ${t("written.sidebar.moveSectionUp", "上移分区")}`}
+                  onClick={sortable.onMoveUp}
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  className="wsl-section-move-btn"
+                  data-wsl-move="down"
+                  disabled={!sortable.canMoveDown}
+                  title={t("written.sidebar.moveSectionDown", "下移分区")}
+                  aria-label={`${title} ${t("written.sidebar.moveSectionDown", "下移分区")}`}
+                  onClick={sortable.onMoveDown}
+                >
+                  ↓
+                </button>
+              </span>
+            </div>
           )}
-        </button>
+        </div>
         {action && <div className="wsl-section-action">{action}</div>}
       </div>
       <div className="wsl-section-body" inert={!open}>
@@ -516,7 +519,11 @@ const SessionRow = memo(function SessionRow({
                   {entry.title}
                 </span>
                 {entry.pinned && (
-                  <span className="wsl-pin-badge" title="已置顶" aria-label="已置顶">
+                  <span
+                    className="wsl-pin-badge"
+                    title={t("written.sidebar.pinned", "已置顶")}
+                    aria-label={t("written.sidebar.pinned", "已置顶")}
+                  >
                     <Icon name="pin" />
                   </span>
                 )}
@@ -594,7 +601,11 @@ const SessionRow = memo(function SessionRow({
                 {entry.title}
               </span>
               {entry.pinned && (
-                <span className="wsl-pin-badge" title="已置顶" aria-label="已置顶">
+                <span
+                  className="wsl-pin-badge"
+                  title={t("written.sidebar.pinned", "已置顶")}
+                  aria-label={t("written.sidebar.pinned", "已置顶")}
+                >
                   <Icon name="pin" />
                 </span>
               )}
@@ -785,10 +796,6 @@ export function SessionListPane({
   const secretaryNames = useMemo(
     () => new Map(secretaries.map((s) => [s.id, secretaryDisplayName(s, identities)])),
     [secretaries, identities],
-  );
-  const identityNames = useMemo(
-    () => new Map(identities.map((i) => [i.id, i.name])),
-    [identities],
   );
   const identityById = useMemo(
     () => new Map(identities.map((i) => [i.id, i])),
@@ -1000,7 +1007,7 @@ export function SessionListPane({
       const currentKey = encodeSecretaryIdentityKey(thread.currentIdentityRef);
       const matchedIdentity = currentKey ? identityById.get(currentKey) : undefined;
       const identityLabel = currentKey
-        ? (identityNames.get(currentKey) ?? currentKey.replace(/^(identity|harness):/, ""))
+        ? (matchedIdentity?.name ?? currentKey.replace(/^(identity|harness):/, ""))
         : "";
       const workspaceName = thread.workspaceName?.trim() || t("written.relay.defaultWorkspace", "工作区");
       const externalLabel = isExternal
@@ -1008,7 +1015,7 @@ export function SessionListPane({
         : "";
       let quotaLabel = "";
       if (isExternal && matchedIdentity) {
-        const opt = toIdentityOption(matchedIdentity, quotaMap, undefined, quotaAccounts, nowMs);
+        const opt = toIdentityOption(matchedIdentity, quotaMap, undefined, quotaAccounts);
         const pill = formatMemberQuotaPill(opt.quota, opt.quotaFullSnapshot);
         if (pill?.compactLabel) quotaLabel = pill.compactLabel;
       }
@@ -1021,7 +1028,7 @@ export function SessionListPane({
             workspaceName,
             includeWorkspaceName: pinned || archived,
           });
-      const title = thread.title?.trim() || "未命名接力";
+      const title = thread.title?.trim() || t("written.relay.untitled", "未命名接力");
 
       if (hasQuery) {
         const hay = [
@@ -1038,34 +1045,34 @@ export function SessionListPane({
       }
 
       const quickAction = archived
-        ? { icon: "unarchive", label: "取消归档", onClick: () => onToggleArchive(key, false) }
+        ? { icon: "unarchive", label: t("written.sidebar.unarchive", "取消归档"), onClick: () => onToggleArchive(key, false) }
         : canStopMainTurn
-          ? { icon: "stop", label: "停止当前回合", onClick: () => onRelayStop(thread) }
+          ? { icon: "stop", label: t("written.sidebar.stopCurrentTurn", "停止当前回合"), onClick: () => onRelayStop(thread) }
           : undefined;
 
       const menuActions: SidebarMenuAction[] = [
         {
           id: "pin",
-          label: pinned ? "取消置顶" : "置顶",
+          label: pinned ? t("written.sidebar.unpin", "取消置顶") : t("written.sidebar.pin", "置顶"),
           icon: "pin",
           onSelect: () => onTogglePin(key, !pinned),
         },
         {
           id: "rename",
-          label: "重命名",
+          label: t("written.action.rename", "重命名"),
           icon: "edit",
           onSelect: () => onRelayRename(thread),
         },
         {
           id: "archive",
-          label: archived ? "取消归档" : "归档",
+          label: archived ? t("written.sidebar.unarchive", "取消归档") : t("written.sidebar.archive", "归档"),
           icon: archived ? "unarchive" : "archive",
           dividerBefore: true,
           onSelect: () => onToggleArchive(key, !archived),
         },
         {
           id: "delete",
-          label: "删除",
+          label: t("written.action.delete", "删除"),
           icon: "trash",
           danger: true,
           disabled: isWorking,
@@ -1560,11 +1567,9 @@ export function SessionListPane({
     pinnedSet,
     archivedSet,
     secretaryNames,
-    identityNames,
     identityById,
     quotaMap,
     quotaAccounts,
-    nowMs,
     alertByWorkspace,
     activeGroupsBySecretary,
     hasQuery,
@@ -2066,16 +2071,7 @@ export function SessionListPane({
 
   const parseSortableSectionId = (raw: string | null | undefined): SidebarSortableSectionId | null => {
     const clean = raw?.trim();
-    if (
-      clean === "secretary" ||
-      clean === "group" ||
-      clean === "relay" ||
-      clean === "cli" ||
-      clean === "external"
-    ) {
-      return clean;
-    }
-    return null;
+    return clean && isSortableSidebarSectionId(clean) ? clean : null;
   };
 
   const readDraggedSection = (e: DragEvent<HTMLElement>): SidebarSortableSectionId | null => {

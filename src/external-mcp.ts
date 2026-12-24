@@ -9,7 +9,7 @@ import type { ListPrefsStore } from './list-prefs.js';
 import type { Members } from './members.js';
 import { bucketedTargetsFromAdapters, scopedQuota, type GatewayQuota } from './quota.js';
 import type { RelayService } from './relay-runner.js';
-import { relayHasActiveWork, type RelayExternalSource, type RelayThreadMeta, type RelayThreadRef } from './relay-types.js';
+import { relayHasActiveWork, type RelayEvent, type RelayExternalSource, type RelayThreadMeta, type RelayThreadRef } from './relay-types.js';
 import { workspaceBoundToGroup, type GroupStore } from './store.js';
 
 export const externalMcpCaller = (caller: RpcCallContext | undefined) =>
@@ -29,6 +29,33 @@ const currentIdentity = (ref?: CoreIdentityRef) => ref?.identity ? { id: ref.ide
 const requestKey = (caller: RpcCallContext, requestId: string) => JSON.stringify([
   caller.callerKind, caller.callerId, caller.connectionId ?? caller.terminalPeer?.connectionId, requestId,
 ]);
+
+function preview(text?: string) {
+  if (!text) return;
+  const limit = 160;
+  const chars = Array.from(text.slice(0, limit * 2 + 1));
+  return chars.length > limit ? chars.slice(0, limit).join('') + '…' : text;
+}
+
+function summarizeEvent(event: RelayEvent) {
+  const base = { seq: event.seq, ts: event.ts, type: event.type };
+  switch (event.type) {
+    case 'user':
+      return { ...base, messageId: event.messageId, targetIdentityRef: event.targetIdentityRef, preview: preview(event.text) };
+    case 'assistant':
+      return { ...base, identityRef: event.identityRef, displayName: event.displayName, anchorSeq: event.anchorSeq, preview: preview(event.text) };
+    case 'handoff':
+      return { ...base, fromIdentityRef: event.fromIdentityRef, toIdentityRef: event.toIdentityRef,
+        syncMode: event.syncMode, anchorSeq: event.anchorSeq, preview: preview(event.summary ?? event.note) };
+    case 'subagent-start':
+    case 'subagent-done':
+      return { ...base, identityRef: event.identityRef, displayName: event.displayName, status: event.status,
+        subagentId: event.subagentId, preview: preview(event.summary ?? event.error) };
+    case 'error':
+      return { ...base, identityRef: event.identityRef, code: event.code, cancelledUserSeq: event.cancelledUserSeq,
+        preview: preview(event.message) };
+  }
+}
 
 export function externalTaskStatus(meta: Pick<RelayThreadMeta, 'status' | 'activeTurnId' | 'queuedUserSeqs'>,
   waitingApproval: boolean, archived = false): ExternalTaskStatus {
@@ -72,6 +99,11 @@ export class ExternalMcpService {
     this.pending.set(key, { cliConnectionId: caller.callerKind === 'cli' ? caller.connectionId : undefined, controller });
     try {
       await this.requireEnabled();
+      signal.throwIfAborted();
+      if (caller.callerKind === 'cli' && (!caller.connectionId ||
+        !await this.store.host.callCapability<boolean>('hikoo.core', 'externalMcp.connectionAlive',
+          { callerId: caller.callerId, connectionId: caller.connectionId })))
+        throw conflict('外部 MCP 连接已断开。');
       signal.throwIfAborted();
       const result = await this.run(parseExternalMcpTool(tool, args === undefined ? {} : args), signal);
       return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
@@ -180,17 +212,19 @@ export class ExternalMcpService {
         workspaceId, title, identityRef, permissionMode: permissionMode ?? 'full-access', workspaceIsolation: workspaceIsolation ?? true,
       }, source);
       const threadId = input.threadId ?? created!.id;
-      const submission = await this.relay.send({ workspaceId, threadId, identityRef, text: prompt, commandMode: 'text' },
-        { source, ...(input.threadId && { permissionMode, workspaceIsolation }) }).catch(async error => {
+      const submission = await this.relay.send({ workspaceId, threadId, identityRef, text: prompt },
+        { source, signal, ...(input.threadId && { permissionMode, workspaceIsolation }) }).catch(async error => {
         if (created) await this.relay.discardUnsubmittedThread(created);
         throw error;
       });
-      const { meta, turnId } = submission;
+      const { meta, turnId, userEvent, queued } = submission;
       const ref = { workspaceId, threadId };
-      return { accepted: true as const, ...ref, turnId, status: externalTaskStatus(meta, Boolean(this.pendingApproval(ref))),
-        queued: 'queued' in submission && submission.queued === true };
+      return { accepted: true as const, ...ref, turnId, userSeq: userEvent.seq, status: externalTaskStatus(meta, Boolean(this.pendingApproval(ref))),
+        queued: queued === true };
     });
-    return input.wait ? this.wait(accepted, input.timeoutSeconds, signal) : accepted;
+    if (!input.wait) return accepted;
+    const snapshot = await this.wait(accepted, input.timeoutSeconds, signal);
+    return { ...snapshot, turnId: accepted.turnId, userSeq: accepted.userSeq };
   }
 
   private pendingApproval(ref: RelayThreadRef) {
@@ -212,9 +246,10 @@ export class ExternalMcpService {
       permissionMode: meta.permissionMode ?? 'full-access', workspaceIsolation: meta.workspaceIsolation ?? null,
       externalSource: meta.externalSource ?? null, currentIdentity: currentIdentity(meta.currentIdentityRef),
       queuedCount: meta.queuedUserSeqs?.length ?? 0, lastSeq: meta.lastSeq, lastCompletedSeq: meta.lastCompletedSeq ?? null,
-      latestReply: reply?.text ?? null, changedFiles: reply?.changedFiles ?? [], tools: reply?.tools ?? [], pendingApproval,
+      latestReply: reply?.text ?? null, latestReplyAnchorSeq: reply?.anchorSeq ?? null,
+      changedFiles: reply?.changedFiles ?? [], tools: reply?.tools ?? [], pendingApproval,
       latestError: error && error.type === 'error' ? { code: error.code, message: error.message } : null,
-      recentEvents: events, updatedAt: meta.updatedAt,
+      recentEvents: events.slice(-10).map(summarizeEvent), updatedAt: meta.updatedAt,
     };
   }
 

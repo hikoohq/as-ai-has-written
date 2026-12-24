@@ -356,10 +356,10 @@ const externalTools = {
     if (identityId && harnessId) ctx.addIssue({ code: 'custom', path: ['harnessId'], message: 'Choose either identityId or harnessId.' });
     if (!threadId && !identityId && !harnessId)
       ctx.addIssue({ code: 'custom', path: ['identityId'], message: 'A new task requires identityId or harnessId.' });
-  }), 'Dispatch a task to an independent workspace or continue a relay thread. Set wait to wait for completion or a question.'),
+  }), 'Dispatch to an independent workspace or continue a relay thread. Set wait to wait for the thread to become idle or ask a question. The snapshot shows the latest thread reply, including while the submitted turn is queued. Compare userSeq with latestReplyAnchorSeq to identify its reply.'),
   get_task: mcpTool(externalThread, 'Read the current task status, reply, and pending question.', { readOnlyHint: true }),
   wait_task: mcpTool(externalThread.extend({ timeoutSeconds: externalTimeout }),
-    'Wait for the task to finish or ask a question, up to timeoutSeconds.', { readOnlyHint: true }),
+    'Wait for the relay thread to become idle or ask a question, up to timeoutSeconds. Returns the latest thread snapshot, including while turns are queued. Compare latestReplyAnchorSeq with the userSeq from dispatch_task to identify which turn replied.', { readOnlyHint: true }),
   list_tasks: mcpTool(z.strictObject({
     workspaceId: hikooIdSchema.optional(), externalOnly: z.boolean().optional(), includeArchived: z.boolean().optional(),
     limit: z.number().int().min(1).max(100).optional(),

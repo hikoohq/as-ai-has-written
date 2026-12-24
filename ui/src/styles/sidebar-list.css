@@ -51,6 +51,14 @@
   padding: 2px 3px 4px;
 }
 
+.written-chat-workbench .wsl-section-main {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .written-chat-workbench .wsl-section-toggle {
   appearance: none;
   display: inline-flex;
@@ -210,26 +218,31 @@
 .written-chat-workbench .wsl-section-reorder {
   display: inline-flex;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
   flex: none;
-  transition:
-    max-width 150ms var(--sp-ease-out-fast),
-    opacity 130ms var(--sp-ease-out-fast);
+  padding: 1px 3px;
+  border-radius: var(--sp-radius-s);
+  transition: opacity 130ms var(--sp-ease-out-fast);
 }
 
-/* Desktop hover/focus reveal: hide sort grip + ↑/↓ controls until header hover/focus/drag (zero display:none so keyboard Tab stays reachable). */
+/* Desktop hover/focus reveal: positioned right-edge overlay inside .wsl-section-main so section titles never shift and ↓ never clips while Tab focus stays reachable. */
 @media (hover: hover) {
   .written-chat-workbench .wsl-section-reorder {
-    max-width: 0;
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-end: 2px;
+    transform: translateY(-50%);
+    background: color-mix(in srgb, var(--sp-paper-sunken, var(--sp-paper)) 94%, transparent);
+    box-shadow: -8px 0 8px -4px color-mix(in srgb, var(--sp-paper-sunken, var(--sp-paper)) 92%, transparent);
     opacity: 0;
-    overflow: hidden;
+    pointer-events: none;
   }
 
   .written-chat-workbench .wsl-section-head:hover .wsl-section-reorder,
   .written-chat-workbench .wsl-section-head:focus-within .wsl-section-reorder,
   .written-chat-workbench .wsl-section[data-dragging="true"] .wsl-section-reorder {
-    max-width: 60px;
     opacity: 1;
+    pointer-events: auto;
   }
 }
 

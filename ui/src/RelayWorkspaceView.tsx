@@ -1844,29 +1844,48 @@ export function RelayWorkspaceView({
                   </span>
                 </span>
               )}
-              {participantItems.length > 0 && (
-                <span
-                  className="relay-participants"
-                  title={t("written.relay.header.participantsTitle", "参与身份：{names}", {
-                    names: participantItems.map((p) => p.name).join("、"),
-                  })}
-                >
-                  {participantItems.slice(0, 4).map((p) => (
-                    <AvatarBadge key={p.key} src={p.avatar} name={p.name} size="xs" tone="gold" />
-                  ))}
-                  {participantItems.length > 4 && (
-                    <span className="relay-participants-more">+{participantItems.length - 4}</span>
-                  )}
+              <span className="relay-identity-status-group">
+                {participantItems.length > 0 && (
+                  <span
+                    className="relay-participants"
+                    title={t("written.relay.header.participantsTitle", "参与身份：{names}", {
+                      names: participantItems.map((p) => p.name).join("、"),
+                    })}
+                  >
+                    {participantItems.slice(0, 4).map((p) => (
+                      <AvatarBadge key={p.key} src={p.avatar} name={p.name} size="xs" tone="gold" />
+                    ))}
+                    {participantItems.length > 4 && (
+                      <span className="relay-participants-more">+{participantItems.length - 4}</span>
+                    )}
+                  </span>
+                )}
+                <StatusBadge tone={activity.badgeTone}>{activity.badgeLabel}</StatusBadge>
+                <MemberTelemetryChip
+                  metrics={headerTelemetry.metrics}
+                  activeIdentity={headerTelemetry.activeIdentity}
+                  overrideModel={headerTelemetry.overrideModel}
+                  overrideEffort={headerTelemetry.overrideEffort}
+                  variant="header"
+                />
+              </span>
+              <span
+                className={`relay-narrow-policy-chip${isolationEnabled ? " is-isolated" : ""}`}
+                title={`${permissionSelectTitle} · ${
+                  isolationEnabled
+                    ? t("written.relay.isolation.pillOn", "工作区隔离")
+                    : t("written.relay.isolation.pillOff", "未隔离")
+                }`}
+              >
+                <span className="relay-isolation-dot" aria-hidden="true" />
+                <span>
+                  {permissionOptions.find((opt) => opt.value === threadPermissionMode)?.label ?? threadPermissionMode}
+                  {" · "}
+                  {isolationEnabled
+                    ? t("written.relay.isolation.pillOn", "工作区隔离")
+                    : t("written.relay.isolation.pillOff", "未隔离")}
                 </span>
-              )}
-              <StatusBadge tone={activity.badgeTone}>{activity.badgeLabel}</StatusBadge>
-              <MemberTelemetryChip
-                metrics={headerTelemetry.metrics}
-                activeIdentity={headerTelemetry.activeIdentity}
-                overrideModel={headerTelemetry.overrideModel}
-                overrideEffort={headerTelemetry.overrideEffort}
-                variant="header"
-              />
+              </span>
               <span
                 className={`relay-permission-select-wrap${permissionDisabled ? " is-disabled" : ""}`}
                 title={permissionSelectTitle}

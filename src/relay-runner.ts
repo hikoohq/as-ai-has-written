@@ -71,7 +71,9 @@ type RelayTakeover = { scope: RelayScope; participant: RelayParticipantSession; 
 type OverridePatch = Pick<RelayInput<'send'>, keyof RelayIdentityOverride>;
 type RelayExternalDispatch = Pick<RelayInput<'updatePolicy'>, 'permissionMode' | 'workspaceIsolation'> & {
   source: RelayExternalSource;
+  signal: AbortSignal;
 };
+type RelayUserSubmission = { accepted: true; turnId: string; meta: RelayThreadMeta; userEvent: RelayEvent; queued?: true };
 
 function normalizeOverride(input: OverridePatch | null | undefined): RelayIdentityOverride | undefined {
   const { model, reasoningEffort, contextWindowTokens } = input ?? {};
@@ -208,14 +210,38 @@ export class RelayService {
     return this.askUser.ask(askScope(scope), recordId, input);
   }
 
-  private async location(workspaceId: string, options?: { requireUnarchived?: boolean }) {
+  private async location(workspaceId: string, options?: { requireUnarchived?: boolean; readOnly?: boolean }) {
     if (this.disposed) throw failedPrecondition('接力工作台已停止。');
     const location = await this.members.store.location(workspaceId);
     if (options?.requireUnarchived && location.workspace.archived)
       throw failedPrecondition('请先恢复已归档的工作区。');
-    await this.disk.reconcileOrphans(location.root, workspaceId);
+    if (!options?.readOnly) await this.disk.reconcileOrphans(location.root, workspaceId);
     return location;
   }
+
+  async recoverInterruptedThreads() {
+    const { resources } = await readCatalog(this.members.store.home, ['workspace']);
+    const recover = async (workspaceId: string) => {
+      if (this.disposed) return;
+      const { root, workspace } = await this.members.store.location(workspaceId);
+      for (const scope of await this.disk.reconcileOrphans(root, workspaceId)) {
+        await this.disk.withThread(scope, async () => {
+          if (this.disposed) return;
+          const state = await this.disk.load(scope);
+          if (state.meta.queuedUserSeqs?.length) {
+            if (workspace.archived || state.meta.status === 'archived' || await readGroup(root))
+              await this.cancelQueuedTurns(state, 'restart');
+            else if (await this.startQueuedTurn(scope, state)) return;
+          }
+          this.changed(scope);
+        });
+      }
+    };
+    await Promise.all(resources.map(({ id }) => recover(id).catch(error => {
+      if (!isVortexError(error) || error.details?.code !== 'WORKSPACE_NOT_FOUND') this.log(error);
+    })));
+  }
+
   private async scope({ workspaceId, threadId }: RelayThreadRef): Promise<RelayScope> {
     return { workspaceId, threadId, root: (await this.location(workspaceId)).root };
   }
@@ -320,7 +346,7 @@ export class RelayService {
   }
 
   async get(p: RelayInput<'get'>, { readOnly = false } = {}): Promise<RelayThreadDetailResponse> {
-    const { workspace, root } = await this.location(p.workspaceId);
+    const { workspace, root } = await this.location(p.workspaceId, { readOnly });
     const scope = { workspaceId: p.workspaceId, threadId: p.threadId, root };
     const { meta, events, subagents, queuedEvents } = await this.disk.withThread(scope, async () => {
       const state = await this.disk.load(scope);
@@ -522,16 +548,21 @@ export class RelayService {
     }
   }
 
+  send(p: RelayInput<'send'>, external: RelayExternalDispatch): Promise<RelayUserSubmission>;
+  send(p: RelayInput<'send'>): Promise<RelayUserSubmission | Awaited<ReturnType<RelayService['runPrivateCommand']>>>;
   async send(p: RelayInput<'send'>, external?: RelayExternalDispatch) {
     const scope = await this.scope(p), { root } = scope, key = threadKey(scope);
-    const command = privateSendCommand(p.text ?? '', p.commandMode);
+    const commandMode = external ? 'text' : p.commandMode;
+    const command = privateSendCommand(p.text ?? '', commandMode);
     const submission = await this.disk.withThread(scope, async () => {
+      external?.signal.throwIfAborted();
       this.members.store.requireGroupAvailable(scope.workspaceId);
       if ((await this.members.store.location(scope.workspaceId)).workspace.archived) throw failedPrecondition('请先恢复已归档的工作区。');
       this.requireNoCommand(key);
       const state = await this.disk.load(scope), { meta } = state;
       if (this.disposed || meta.status === 'archived' || this.takeovers.has(key))
         throw failedPrecondition('当前接力线程无法开始新回合。');
+      if (this.activeTurns.get(key)?.stopping) throw busy('接力正在停止当前回合，请稍后重试。');
       if (command && (meta.status !== 'idle' || this.activeTurns.has(key) || meta.queuedUserSeqs?.length))
         throw busy('请先结束当前接力回合。');
       const ref = p.identityRef ?? meta.currentIdentityRef;
@@ -550,20 +581,22 @@ export class RelayService {
       const attachments = await bindChatImages(this.members.host, { root, parent: state.paths.dir }, p.attachments);
       this.members.store.requireGroupAvailable(scope.workspaceId);
       const { text, ...flags } = chatBody(p.text, quotes, attachments?.length);
-      if (external) {
-        const { permissionMode, workspaceIsolation } = external;
-        if ((permissionMode !== undefined && permissionMode !== relayPermissionMode(meta)) ||
-            (workspaceIsolation !== undefined && workspaceIsolation !== meta.workspaceIsolation))
-          await this.applyPolicy(scope, state, { permissionMode, workspaceIsolation });
-      }
+      const { permissionMode, workspaceIsolation } = external ?? {};
+      const policy = (permissionMode !== undefined && permissionMode !== relayPermissionMode(meta)) ||
+        (workspaceIsolation !== undefined && workspaceIsolation !== meta.workspaceIsolation)
+        ? { permissionMode, workspaceIsolation } : undefined;
+      if (policy && (relayHasActiveWork(meta) || this.activeTurns.has(key)))
+        throw busy('请先结束当前接力回合。');
       const user = await this.disk.append(state, {
         type: 'user', messageId: turnId, text, targetIdentityRef: ref, ...flags, ...(quotes && { quotes }), ...(attachments && { attachments }),
         ...(external && { externalSource: external.source }),
-        queued: { ...(override && { override }), ...(p.commandMode === 'text' && { literalText: true }) },
-      });
+        queued: { ...(override && { override }), ...(commandMode === 'text' && { literalText: true }) },
+      }, undefined, { signal: external?.signal, policy });
+      const held = policy && this.sessions.get(key);
+      if (held) await this.closeForSwitch(key, held);
       const started = await this.startQueuedTurn(scope, state, user).catch(error => this.log(error));
       if (started !== turnId) this.changed(scope);
-      return { accepted: true, turnId, meta: state.meta, userEvent: user, ...(started !== turnId && { queued: true as const }) };
+      return { accepted: true as const, turnId, meta: state.meta, userEvent: user, ...(started !== turnId && { queued: true as const }) };
     });
     if (!submission.command) return submission;
     try {
@@ -606,9 +639,11 @@ export class RelayService {
     return id;
   }
 
-  private async cancelQueuedTurns(state: RelayThreadState) {
+  private async cancelQueuedTurns(state: RelayThreadState, reason?: 'restart') {
     for (const seq of state.meta.queuedUserSeqs ?? [])
-      await this.disk.append(state, { type: 'error', message: '已取消排队中的接力消息。', cancelledUserSeq: seq });
+      await this.disk.append(state, { type: 'error', cancelledUserSeq: seq, ...(reason === 'restart'
+        ? { code: USER_QUEUE_CANCELLED, message: '接力工作台重启，当前工作区或线程无法续接，排队中的消息已中断。' }
+        : { message: '已取消排队中的接力消息。' }) });
   }
 
   async promoteQueued(p: RelayInput<'promoteQueued'>) {

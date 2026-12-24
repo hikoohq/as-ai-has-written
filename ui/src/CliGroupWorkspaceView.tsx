@@ -1406,6 +1406,9 @@ export function CliGroupWorkspaceView({
           onSessionKilled(outcome.session.terminalId);
           return null;
         }
+        // #171: Register the launched session immediately before awaiting cliGroups.save so
+        // fast terminal.exit events arriving mid-save are never dropped or overwritten.
+        onSessionStarted(outcome.session);
         let staleLaunchConfig = false;
         const committed = await onMutateGroup(groupId, (latest) => {
           const latestPane = latest.panes.find((p) => p.id === pane.id);
@@ -1435,7 +1438,6 @@ export function CliGroupWorkspaceView({
           onSessionKilled(outcome.session.terminalId);
           return null;
         }
-        onSessionStarted(outcome.session);
         focusPaneLocally(pane.id);
         // B10: release previously exited daemon buffer after replacement launch succeeds.
         if (prevExitedId && prevExitedId !== outcome.session.terminalId) {

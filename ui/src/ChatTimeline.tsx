@@ -331,8 +331,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
             };
           }
           const uncertain = d.status === "unverified" || (d.status === "failed" && isUncertainDelivery(d));
+          const rawReason = d.reason === "SCHEDULED_TASK" && d.xDeliveryError?.code ? d.xDeliveryError.code : d.reason!;
           return {
-            text: `${deliveryTargetLabel(d, memberNames)}：${friendlyDeliveryReason(d.reason!, uncertain)}`,
+            text: `${deliveryTargetLabel(d, memberNames)}：${friendlyDeliveryReason(rawReason, uncertain)}`,
             sandboxDenied: false,
           };
         }),
@@ -785,7 +786,8 @@ const GroupSystemNoticeBlock = memo(function GroupSystemNoticeBlock({
           return `${deliveryTargetLabel(d, memberNames)}：${formatWrittenError({ details: d.xDeliveryError })}`;
         }
         const uncertain = d.status === "unverified" || (d.status === "failed" && isUncertainDelivery(d));
-        return `${deliveryTargetLabel(d, memberNames)}：${friendlyDeliveryReason(d.reason!, uncertain)}`;
+        const rawReason = d.reason === "SCHEDULED_TASK" && d.xDeliveryError?.code ? d.xDeliveryError.code : d.reason!;
+        return `${deliveryTargetLabel(d, memberNames)}：${friendlyDeliveryReason(rawReason, uncertain)}`;
       });
     if (reasons.length === 0) return null;
     return (
@@ -1005,7 +1007,6 @@ const GroupSystemNoticeBlock = memo(function GroupSystemNoticeBlock({
         seqLabel={`#${msg.seq}`}
         bodyText={displayText}
         highlighted={quoteFlashed}
-        showNeverFoldTag
         onOpenWorkspaceSettings={isSandbox ? onOpenWorkspaceSettings : undefined}
         markdown={markdown}
       >
@@ -1324,6 +1325,7 @@ export function ChatTimeline({
   const progressive = useProgressiveChatWindow({
     sessionKey,
     totalCount: baseTimeline.visibleMessages.length,
+    oldestItemKey: baseTimeline.visibleMessages[0]?.id ?? null,
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Math.max(steadyRenderLimit, baseTimeline.minAnchorRequired),
     minRequiredCount: baseTimeline.minAnchorRequired,

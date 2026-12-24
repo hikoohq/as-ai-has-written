@@ -875,7 +875,29 @@ export function ChatWorkbenchPage({
 
       const paneId = makeCliId("pane");
       const targetGroupId = resolution.groupId;
+      const coordinator = cliCoordinatorRef.current;
+      const existedBeforeLaunch = resolution.kind === "append-group";
+      const targetDeleteGen = coordinator.getDeleteGeneration(targetGroupId);
+      const wasTargetGroupDeleted = () =>
+        existedBeforeLaunch &&
+        (coordinator.isStale(targetGroupId, targetDeleteGen) ||
+          !cliGroupsRef.current.some((g) => g.id === targetGroupId));
+      const releaseOrphanTerminal = async (terminalId: string) => {
+        try {
+          await bridge.invoke("terminal.kill", { terminalId });
+          onCliSessionKilled?.(terminalId);
+        } catch (err) {
+          if (isCliTerminalMissingError(err)) {
+            onCliSessionKilled?.(terminalId);
+            return;
+          }
+          const msg = formatVortexError(err);
+          onStatus(msg, true);
+          toast.push({ tone: "error", text: msg });
+        }
+      };
       let newPane: CliGroupPane;
+      let launchedTerminalId: string | null = null;
 
       if (matchedSession) {
         const ref = buildCliPaneIdentityRef(matchedSession.meta);
@@ -922,6 +944,11 @@ export function ChatWorkbenchPage({
             missingIdentityMessage: t("written.cli.identityLabel", "选择 AI 身份"),
           });
           if (outcome.mode === "embedded") {
+            if (wasTargetGroupDeleted()) {
+              await releaseOrphanTerminal(outcome.session.terminalId);
+              return;
+            }
+            launchedTerminalId = outcome.session.terminalId;
             onCliSessionStarted?.(outcome.session);
             finalPane = applyCliPaneLaunchResult(
               draftPane,
@@ -934,8 +961,10 @@ export function ChatWorkbenchPage({
             );
           }
         } catch (err) {
+          if (wasTargetGroupDeleted()) return;
           toast.push({ tone: "error", text: formatVortexError(err) });
         }
+        if (wasTargetGroupDeleted()) return;
         newPane = finalPane;
       }
 
@@ -950,6 +979,13 @@ export function ChatWorkbenchPage({
             seq: ++cliFocusSeqRef.current,
           });
           openCliGroupWithReveal(saved.id);
+          return;
+        }
+        // #171: Never fall through to handleSaveCliGroup and resurrect a CLI group that was deleted while awaiting launch/mutation.
+        if (wasTargetGroupDeleted()) {
+          if (launchedTerminalId) {
+            await releaseOrphanTerminal(launchedTerminalId);
+          }
           return;
         }
       }

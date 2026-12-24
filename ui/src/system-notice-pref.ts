@@ -93,6 +93,7 @@ const DELIVERY_REASON_LABELS: Readonly<Record<string, string>> = {
   TIMEOUT: "等待回执超时，无法确认是否已送达，请先核实成员会话后再决定是否重发",
   DELIVERY_UNVERIFIED: "无法确认是否已送达，请先核实成员会话后再决定是否重发",
   MEMBER_DISABLED: "该成员已停用，未执行投递",
+  SCHEDULED_TASK: "定时任务投递失败",
   QUOTA_EXHAUSTED: "该成员当前额度已耗尽，请更换身份或等待额度恢复",
   LOGIN_REQUIRED: "该成员尚未完成登录认证，请先前往「身份」完成登录",
   CONNECTION_REFUSED: "本机服务未响应，未能建立连接，请检查对应应用状态后重试",

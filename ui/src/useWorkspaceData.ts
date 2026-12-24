@@ -204,35 +204,51 @@ export function useWorkspaceData({
   const loadOlderChat = useCallback(async () => {
     if (!bridge || loadingOlderRef.current) return;
     const current = chatRef.current;
-    const beforeSeq = current?.oldestSeq ?? current?.events[0]?.seq;
-    if (!current?.hasMore || !beforeSeq) return;
+    const initialBeforeSeq = current?.oldestSeq ?? current?.events[0]?.seq;
+    if (!current?.hasMore || !initialBeforeSeq) return;
     const seq = wsLoadSeqRef.current;
     loadingOlderRef.current = true;
     setLoadingOlderChat(true);
     try {
-      const older = await bridge.invoke<ChatListResponse>("chat.list", {
-        workspaceId,
-        beforeSeq,
-        limit: 100,
-      });
-      if (seq !== wsLoadSeqRef.current) return;
-      const latest = chatRef.current;
-      if (!latest) return;
-      const seen = new Set(latest.events.map((e) => e.seq));
-      const prepend = older.events.filter((e) => !seen.has(e.seq));
-      const next: ChatListResponse = {
-        ...latest,
-        events: prepend.length ? [...prepend, ...latest.events] : latest.events,
-        hasMore: Boolean(older.hasMore),
-        oldestSeq: older.oldestSeq ?? latest.oldestSeq,
-        totalMessages: older.totalMessages ?? latest.totalMessages,
-        replyPreviews: latest.replyPreviews || older.replyPreviews
-          ? { ...(older.replyPreviews ?? {}), ...(latest.replyPreviews ?? {}) }
-          : undefined,
-        unreportedTurns: older.unreportedTurns ?? latest.unreportedTurns,
-      };
-      chatRef.current = next;
-      setChat(next);
+      let beforeSeq = initialBeforeSeq;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const older = await bridge.invoke<ChatListResponse>("chat.list", {
+          workspaceId,
+          beforeSeq,
+          limit: 100,
+        });
+        if (seq !== wsLoadSeqRef.current) return;
+        const latest = chatRef.current;
+        if (!latest) return;
+        const currentOldest = latest.oldestSeq ?? latest.events[0]?.seq;
+        if (currentOldest !== beforeSeq) {
+          // Concurrent full refresh shifted the window cursor (e.g. [101..200] -> [201..300]).
+          // Discard mismatched older page so we never stitch a gap and drop the middle page.
+          if (attempt === 0 && latest.hasMore && currentOldest) {
+            beforeSeq = currentOldest;
+            continue;
+          }
+          return;
+        }
+        // #172 B03: Preserve cross-page delivery/ack receipts whose seq >= currentOldest while merging sorted & deduped.
+        const merged = mergeChatEventsBySeq(older.events, latest.events);
+        const oldestOlderMsgSeq = older.events.find((e) => e.type === "message")?.seq ?? older.events[0]?.seq;
+        const nextOldest = older.oldestSeq ?? oldestOlderMsgSeq ?? latest.oldestSeq;
+        const next: ChatListResponse = {
+          ...latest,
+          events: merged.events,
+          hasMore: Boolean(older.hasMore),
+          oldestSeq: nextOldest,
+          totalMessages: older.totalMessages ?? latest.totalMessages,
+          replyPreviews: latest.replyPreviews || older.replyPreviews
+            ? { ...(older.replyPreviews ?? {}), ...(latest.replyPreviews ?? {}) }
+            : undefined,
+          unreportedTurns: older.unreportedTurns ?? latest.unreportedTurns,
+        };
+        chatRef.current = next;
+        setChat(next);
+        return;
+      }
     } catch (err) {
       if (seq === wsLoadSeqRef.current) onStatus(formatVortexError(err), true);
     } finally {
@@ -1030,13 +1046,18 @@ export function useWorkspaceData({
           });
           const descriptorCheckedAt = new Map(descriptors.map((desc) => [desc.key, desc.checkedAt]));
           const fallbackHasPriorCache = hasAnyPriorQuotaCache(descriptorCheckedAt);
-          const res = await bridge.invoke<{ snapshots?: (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[] }>(
+          const res = await bridge.invoke<{
+            snapshots?: (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[];
+            attemptedKeys?: string[];
+            failedKeys?: string[];
+          }>(
             "members.quota.refresh",
             {
               workspaceId,
               ...(memberId ? { memberId } : {}),
             },
           );
+          const attemptedKeys = Array.isArray(res?.attemptedKeys) ? res.attemptedKeys : null;
           let freshCount = 0;
           if (Array.isArray(res?.snapshots) && res.snapshots.length > 0) {
             mergeQuotaSnapshots?.(res.snapshots);
@@ -1049,13 +1070,23 @@ export function useWorkspaceData({
           if (seq !== wsLoadSeqRef.current) return;
           await loadStatuses();
           if (seq !== wsLoadSeqRef.current) return;
-          const total = Array.isArray(res?.snapshots) ? res.snapshots.length : 0;
+          const total = attemptedKeys
+            ? attemptedKeys.length
+            : Array.isArray(res?.snapshots)
+              ? res.snapshots.length
+              : 0;
           const hasPriorCache = hasPriorCacheForWorkspaceRefresh(
             res?.snapshots,
             prevCheckedAtByKey,
             fallbackHasPriorCache,
+            attemptedKeys ?? undefined,
           );
-          const feedback = formatQuotaRefreshFeedback({ target: "members", totalSnapshots: total, freshCount, hasPriorCache });
+          const feedback = formatQuotaRefreshFeedback({
+            target: "members",
+            totalSnapshots: total,
+            freshCount,
+            hasPriorCache,
+          });
           onStatus(feedback.text, feedback.error);
           toast.push({ tone: feedback.error ? "warn" : "ok", text: feedback.text });
         } catch (err) {

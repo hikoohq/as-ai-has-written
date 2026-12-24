@@ -582,5 +582,24 @@ describe("quota refresh feedback cache-aware copy (TODO #AE)", () => {
 
     assert.equal(resolveLatestCheckedAt(null, undefined, t0, t1), t1);
     assert.equal(resolveLatestCheckedAt(undefined, null), null);
+
+    // #170 W1-2c: attemptedKeys & failedCount prevent false all-green and avoid cross-scope cache leakage
+    assert.equal(
+      hasPriorCacheForWorkspaceRefresh([], prevMap, true, ["account:acc-uncached"]),
+      false,
+      "must check attemptedKeys against prevMap instead of falling back to unrelated member cache",
+    );
+    assert.equal(
+      hasPriorCacheForWorkspaceRefresh([], prevMap, false, ["account:acc-pool-2"]),
+      true,
+    );
+    const failedOutcome = formatQuotaRefreshFeedback({
+      target: "members",
+      totalSnapshots: 3,
+      freshCount: 1,
+      hasPriorCache: false,
+    });
+    assert.equal(failedOutcome.outcome, "partial");
+    assert.equal(failedOutcome.error, true);
   });
 });

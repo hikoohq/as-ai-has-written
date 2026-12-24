@@ -10,6 +10,10 @@ import {
   appendPaneToGroup,
   applyCliPaneConfigureEdit,
   applyCliPaneLaunchResult,
+  applyCliSessionExitToList,
+  applyCliSessionKilledToList,
+  applyCliSessionStartedToList,
+  applyCliSessionStateToList,
   buildPresetLayout,
   canLaunchCliPaneExternally,
   clampCliSplitRatio,
@@ -23,6 +27,7 @@ import {
   layoutContainsPane,
   matchSessionForPane,
   reconcileCliPaneEdit,
+  reconcileCliSessionsFromList,
   removePaneFromGroup,
   resolveCliPaneHarnessSummary,
   resolveOnboardingCliLaunchRef,
@@ -33,6 +38,7 @@ import {
   summarizeCliSectionRuntime,
   updateLayoutSplitRatio,
   willCliPaneEditChangeRuntime,
+  type CliTerminalExitLedger,
 } from "./cli-group-layout.js";
 import {
   DEFAULT_SORTABLE_SIDEBAR_SECTIONS,
@@ -885,5 +891,125 @@ describe("v0.1.6 CLI group Harness experience, running reconfig safety & Zoom fo
     assert.equal(driftedSummary.configToolCount, 1);
     assert.equal(driftedSummary.toolCount, 0);
     assert.equal(driftedSummary.toolsDrifted, true);
+  });
+
+  test("W1-3b (#171): exit ledger prevents late terminal.open or slow terminal.list from regressing exited/removed terminals to running", () => {
+    const ledger: CliTerminalExitLedger = new Map();
+    let sessions: TerminalSessionInfo[] = [];
+
+    // 1. terminal.exit arrives BEFORE terminal.open RPC resolves
+    sessions = applyCliSessionExitToList(
+      sessions,
+      {
+        terminalId: "term-fast-exit",
+        workbench: true,
+        exitCode: 1,
+        signal: null,
+        exitedAt: "2026-12-24T10:00:01.000Z",
+      },
+      ledger,
+    );
+    sessions = applyCliSessionStartedToList(
+      sessions,
+      makeSession("term-fast-exit", { status: "running", activity: "active" }),
+      ledger,
+    );
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0]!.status, "exited");
+    assert.equal(sessions[0]!.activity, "exited");
+    assert.equal(sessions[0]!.exitCode, 1);
+
+    // Late terminal.state for an already-exited terminal must not regress activity
+    sessions = applyCliSessionStateToList(
+      sessions,
+      { terminalId: "term-fast-exit", workbench: true, activity: "active", lastOutputAt: "2026-12-24T10:00:02.000Z" },
+      ledger,
+    );
+    assert.equal(sessions[0]!.activity, "exited");
+
+    // 2. terminal.exit with removed=true arriving before terminal.open ignores the late running snapshot
+    sessions = applyCliSessionExitToList(
+      sessions,
+      { terminalId: "term-removed", workbench: true, exitCode: null, signal: null, removed: true, exitedAt: "2026-12-24T10:00:02.000Z" },
+      ledger,
+    );
+    sessions = applyCliSessionStartedToList(
+      sessions,
+      makeSession("term-removed", { status: "running" }),
+      ledger,
+    );
+    assert.equal(sessions.some((s) => s.terminalId === "term-removed"), false);
+
+    // 3. Slow terminal.list snapshot returning stale `running` for exited/killed terminals while a new terminal opened in flight
+    sessions = applyCliSessionStartedToList(
+      sessions,
+      makeSession("term-fresh", { status: "running", activity: "active" }),
+      ledger,
+    );
+    sessions = applyCliSessionKilledToList(sessions, "term-killed", ledger);
+    const reconciled = reconcileCliSessionsFromList(
+      sessions,
+      [
+        makeSession("term-fast-exit", { status: "running", activity: "idle" }),
+        makeSession("term-killed", { status: "running", activity: "idle" }),
+      ],
+      ledger,
+      true,
+    );
+    const fastExitRow = reconciled.find((s) => s.terminalId === "term-fast-exit");
+    assert.equal(fastExitRow?.status, "exited", "stale terminal.list must not regress exited terminal to running");
+    assert.equal(fastExitRow?.exitCode, 1);
+    assert.equal(reconciled.some((s) => s.terminalId === "term-killed"), false, "stale terminal.list must not resurrect killed terminal");
+    assert.equal(reconciled.some((s) => s.terminalId === "term-fresh"), true, "in-flight newly opened terminal must be preserved");
+  });
+
+  test("W1-3b B10 & B2: slow terminal.list does not regress awaiting-input/lastOutputAt on running session, keeps reconcile pure, and prunes vanished non-removed exits", async () => {
+    const mod = await import("./cli-group-layout.js");
+    const ledger: CliTerminalExitLedger = new Map();
+    const olderAt = "2026-12-24T10:00:00.000Z";
+    const newerAt = "2026-12-24T10:01:00.000Z";
+    let sessions: TerminalSessionInfo[] = [
+      makeSession("term-wait", { status: "running", activity: "active", lastOutputAt: olderAt }),
+      makeSession("term-other", { status: "running", activity: "idle", lastOutputAt: olderAt }),
+    ];
+
+    // Live terminal.state advances term-wait to awaiting-input with newer lastOutputAt while terminal.list is in flight
+    sessions = applyCliSessionStateToList(
+      sessions,
+      { terminalId: "term-wait", workbench: true, activity: "awaiting-input", lastOutputAt: newerAt },
+      ledger,
+    );
+    assert.equal(sessions[0]!.activity, "awaiting-input");
+
+    // Slow terminal.list returns older active snapshot for term-wait, plus valid update for term-other
+    const reconciled = reconcileCliSessionsFromList(
+      sessions,
+      [
+        makeSession("term-wait", { status: "running", activity: "active", lastOutputAt: olderAt }),
+        makeSession("term-other", { status: "running", activity: "active", lastOutputAt: newerAt }),
+      ],
+      ledger,
+      true,
+    );
+    const waitRow = reconciled.find((s) => s.terminalId === "term-wait");
+    const otherRow = reconciled.find((s) => s.terminalId === "term-other");
+    assert.equal(waitRow?.activity, "awaiting-input", "B10: slow terminal.list must not regress awaiting-input back to active");
+    assert.equal(waitRow?.lastOutputAt, newerAt, "B10: slow terminal.list must not regress lastOutputAt");
+    assert.equal(otherRow?.activity, "active", "B10: untouched sessions must still adopt incoming updates");
+
+    // B2: reconcileCliSessionsFromList must remain pure (never mutate ledger inside React updater)
+    ledger.set("term-vanished-exit", {
+      terminalId: "term-vanished-exit",
+      workbench: true,
+      exitCode: 0,
+      signal: null,
+      exitedAt: newerAt,
+    });
+    const beforeSize = ledger.size;
+    reconcileCliSessionsFromList([], [], ledger, false);
+    assert.equal(ledger.size, beforeSize, "B2: reconcileCliSessionsFromList must be pure and not mutate exitLedger");
+    assert.equal(typeof mod.pruneCliExitLedger, "function", "B2: pruneCliExitLedger helper must handle external cleanup");
+    mod.pruneCliExitLedger(ledger, []);
+    assert.equal(ledger.has("term-vanished-exit"), false, "B2: vanished non-removed exited entry must be pruned");
   });
 });

@@ -4,7 +4,9 @@ import {
   type CoreIdentityResolvedTool,
   type OpenTuiResult,
   type TerminalActivityState,
+  type TerminalExitEvent,
   type TerminalSessionInfo,
+  type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
 import type { SessionVisualState } from "./relay-workspace-tree.js";
 import {
@@ -1151,4 +1153,211 @@ export function resolveCliPaneHarnessSummary(options: {
     toolsDrifted,
     needsIdentityDetails,
   };
+}
+
+export type CliTerminalExitLedger = Map<string, TerminalExitEvent>;
+
+function mergeExitedIntoSession(
+  session: TerminalSessionInfo,
+  exit: TerminalExitEvent,
+): TerminalSessionInfo {
+  return {
+    ...session,
+    status: "exited",
+    activity: "exited",
+    exitCode: exit.exitCode,
+    signal: exit.signal,
+    exitedAt: exit.exitedAt,
+  };
+}
+
+export function recordCliSessionExit(exitLedger: CliTerminalExitLedger, ev: TerminalExitEvent): void {
+  if (!ev?.terminalId || ev.workbench !== true) return;
+  exitLedger.set(ev.terminalId, ev);
+}
+
+export function recordCliSessionKilled(exitLedger: CliTerminalExitLedger, terminalId: string): void {
+  if (!terminalId) return;
+  exitLedger.set(terminalId, {
+    terminalId,
+    workbench: true,
+    exitCode: null,
+    signal: null,
+    removed: true,
+    exitedAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * #171 B2: External ledger pruning called outside React state updaters once a clean
+ * `terminal.list` snapshot arrives with no in-flight mutations. Reclaims both confirmed
+ * exited terminals and vanished (removed or background-reaped) terminal entries.
+ */
+export function pruneCliExitLedger(
+  exitLedger: CliTerminalExitLedger,
+  incoming: readonly TerminalSessionInfo[],
+): void {
+  const incomingById = new Map(incoming.map((s) => [s.terminalId, s]));
+  for (const [id] of exitLedger.entries()) {
+    const row = incomingById.get(id);
+    if (!row || row.status === "exited") {
+      exitLedger.delete(id);
+    }
+  }
+}
+
+/**
+ * #171: Applies a launched/opened workbench terminal session without ever regressing a terminal
+ * that already recorded an `exited` or `removed` terminal.exit event in `exitLedger` or state.
+ */
+export function applyCliSessionStartedToList(
+  prev: readonly TerminalSessionInfo[],
+  session: TerminalSessionInfo,
+  exitLedger: ReadonlyMap<string, TerminalExitEvent>,
+): TerminalSessionInfo[] {
+  if (session.meta?.workbench !== true) return prev as TerminalSessionInfo[];
+  const recordedExit = exitLedger.get(session.terminalId);
+  if (recordedExit?.removed === true) {
+    return prev.filter((s) => s.terminalId !== session.terminalId);
+  }
+  const idx = prev.findIndex((s) => s.terminalId === session.terminalId);
+  const existing = idx >= 0 ? prev[idx]! : undefined;
+  let effective = recordedExit ? mergeExitedIntoSession(session, recordedExit) : session;
+  if (existing?.status === "exited" && effective.status !== "exited") {
+    effective = {
+      ...effective,
+      status: "exited",
+      activity: "exited",
+      exitCode: existing.exitCode,
+      signal: existing.signal,
+      exitedAt: existing.exitedAt,
+    };
+  }
+  if (idx < 0) return [...prev, effective];
+  const next = prev.slice();
+  next[idx] = effective;
+  return next;
+}
+
+export function applyCliSessionStateToList(
+  prev: readonly TerminalSessionInfo[],
+  ev: TerminalStateEvent,
+  exitLedger: ReadonlyMap<string, TerminalExitEvent>,
+): TerminalSessionInfo[] {
+  if (!ev?.terminalId || ev.workbench !== true) return prev as TerminalSessionInfo[];
+  if (exitLedger.has(ev.terminalId)) return prev as TerminalSessionInfo[];
+  const idx = prev.findIndex((s) => s.terminalId === ev.terminalId);
+  if (idx < 0) return prev as TerminalSessionInfo[];
+  const cur = prev[idx]!;
+  if (cur.status === "exited") return prev as TerminalSessionInfo[];
+  if (cur.activity === ev.activity && cur.lastOutputAt === ev.lastOutputAt) return prev as TerminalSessionInfo[];
+  const next = prev.slice();
+  next[idx] = {
+    ...cur,
+    activity: ev.activity,
+    ...(ev.lastOutputAt ? { lastOutputAt: ev.lastOutputAt } : {}),
+  };
+  return next;
+}
+
+export function applyCliSessionExitToList(
+  prev: readonly TerminalSessionInfo[],
+  ev: TerminalExitEvent,
+  exitLedger?: CliTerminalExitLedger,
+): TerminalSessionInfo[] {
+  if (!ev?.terminalId || ev.workbench !== true) return prev as TerminalSessionInfo[];
+  if (exitLedger) recordCliSessionExit(exitLedger, ev);
+  if (ev.removed === true) {
+    return prev.filter((s) => s.terminalId !== ev.terminalId);
+  }
+  const idx = prev.findIndex((s) => s.terminalId === ev.terminalId);
+  if (idx < 0) return prev as TerminalSessionInfo[];
+  const next = prev.slice();
+  next[idx] = mergeExitedIntoSession(prev[idx]!, ev);
+  return next;
+}
+
+export function applyCliSessionKilledToList(
+  prev: readonly TerminalSessionInfo[],
+  terminalId: string,
+  exitLedger?: CliTerminalExitLedger,
+): TerminalSessionInfo[] {
+  if (!terminalId) return prev as TerminalSessionInfo[];
+  if (exitLedger) recordCliSessionKilled(exitLedger, terminalId);
+  return prev.filter((s) => s.terminalId !== terminalId);
+}
+
+/**
+ * #171 B10 & B2: Pure reconciler for a `terminal.list` snapshot against local mutations &
+ * `exitLedger`. Never mutates `exitLedger`, never regresses exited/removed terminals to `running`,
+ * never regresses a newer running `activity`/`lastOutputAt` (e.g. `awaiting-input`) back to an
+ * older snapshot while mutations were in flight, and preserves sessions opened in flight.
+ */
+export function reconcileCliSessionsFromList(
+  prev: readonly TerminalSessionInfo[],
+  incoming: readonly TerminalSessionInfo[],
+  exitLedger: ReadonlyMap<string, TerminalExitEvent>,
+  mutatedInFlight: boolean,
+  stateMutatedIds?: ReadonlySet<string>,
+): TerminalSessionInfo[] {
+  const prevById = new Map(prev.map((s) => [s.terminalId, s]));
+  const incomingIds = new Set<string>();
+  const out: TerminalSessionInfo[] = [];
+
+  for (const s of incoming) {
+    incomingIds.add(s.terminalId);
+    const recordedExit = exitLedger.get(s.terminalId);
+    if (recordedExit?.removed === true) continue;
+    if (recordedExit && s.status !== "exited") {
+      out.push(mergeExitedIntoSession(s, recordedExit));
+      continue;
+    }
+    const existing = prevById.get(s.terminalId);
+    if (mutatedInFlight && existing?.status === "exited" && s.status !== "exited") {
+      out.push({
+        ...s,
+        status: "exited",
+        activity: "exited",
+        exitCode: existing.exitCode,
+        signal: existing.signal,
+        exitedAt: existing.exitedAt,
+      });
+      continue;
+    }
+    if (mutatedInFlight && existing && existing.status === "running" && s.status === "running") {
+      const prevOutMs = existing.lastOutputAt ? Date.parse(existing.lastOutputAt) : NaN;
+      const inOutMs = s.lastOutputAt ? Date.parse(s.lastOutputAt) : NaN;
+      const incomingStrictlyNewer =
+        Number.isFinite(inOutMs) && Number.isFinite(prevOutMs) && inOutMs > prevOutMs;
+      const existingStrictlyNewer =
+        Number.isFinite(prevOutMs) && (!Number.isFinite(inOutMs) || prevOutMs > inOutMs);
+      const keepLocalActivity =
+        !incomingStrictlyNewer &&
+        (stateMutatedIds?.has(s.terminalId) ||
+          existingStrictlyNewer ||
+          (!stateMutatedIds &&
+            existing.activity === "awaiting-input" &&
+            s.activity !== "awaiting-input" &&
+            (!Number.isFinite(inOutMs) || prevOutMs >= inOutMs)));
+      if (keepLocalActivity) {
+        out.push({
+          ...s,
+          activity: existing.activity,
+          ...(existing.lastOutputAt ? { lastOutputAt: existing.lastOutputAt } : {}),
+        });
+        continue;
+      }
+    }
+    out.push(s);
+  }
+
+  if (mutatedInFlight) {
+    for (const existing of prev) {
+      if (incomingIds.has(existing.terminalId)) continue;
+      if (exitLedger.get(existing.terminalId)?.removed === true) continue;
+      out.push(existing);
+    }
+  }
+
+  return out;
 }

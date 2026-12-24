@@ -31,7 +31,15 @@ import {
 import { t } from "./i18n.js";
 import { ChatWorkbenchPage } from "./ChatWorkbenchPage.js";
 import {
+  applyCliSessionExitToList,
+  applyCliSessionKilledToList,
+  applyCliSessionStartedToList,
+  applyCliSessionStateToList,
   consumeCliNavDedupe,
+  pruneCliExitLedger,
+  reconcileCliSessionsFromList,
+  recordCliSessionExit,
+  recordCliSessionKilled,
   stripCliNavParamsFromHash,
   type CliNavDedupeRecord,
 } from "./cli-group-layout.js";
@@ -1188,29 +1196,52 @@ export function App() {
     setMountedSections((prev) => (prev.has(activeSection) ? prev : new Set(prev).add(activeSection)));
   }, [activeSection]);
 
+  const cliExitLedgerRef = useRef<Map<string, TerminalExitEvent>>(new Map());
+  const cliStateEpochByIdRef = useRef<Map<string, number>>(new Map());
+  const cliListSeqRef = useRef(0);
+  const cliMutationEpochRef = useRef(0);
+
   const refreshCliSessions = useCallback(() => {
     if (!bridge) return;
+    const reqSeq = ++cliListSeqRef.current;
+    const startEpoch = cliMutationEpochRef.current;
     void bridge
       .invoke<{ sessions?: TerminalSessionInfo[] }>("terminal.list", { scope: "workbench" })
       .then((res) => {
-        if (Array.isArray(res?.sessions)) setCliSessions(res.sessions);
+        if (reqSeq !== cliListSeqRef.current) return;
+        if (!Array.isArray(res?.sessions)) return;
+        const mutatedInFlight = cliMutationEpochRef.current !== startEpoch;
+        const exitLedgerSnapshot = new Map(cliExitLedgerRef.current);
+        let stateMutatedIds: Set<string> | undefined;
+        if (mutatedInFlight) {
+          stateMutatedIds = new Set<string>();
+          for (const [id, epoch] of cliStateEpochByIdRef.current.entries()) {
+            if (epoch > startEpoch) stateMutatedIds.add(id);
+          }
+        } else {
+          pruneCliExitLedger(cliExitLedgerRef.current, res.sessions);
+          cliStateEpochByIdRef.current.clear();
+        }
+        setCliSessions((prev) =>
+          reconcileCliSessionsFromList(prev, res.sessions!, exitLedgerSnapshot, mutatedInFlight, stateMutatedIds),
+        );
       })
       .catch(() => undefined);
   }, [bridge]);
 
   const handleCliSessionStarted = useCallback((session: TerminalSessionInfo) => {
     if (session.meta?.workbench !== true) return;
-    setCliSessions((prev) => {
-      const idx = prev.findIndex((s) => s.terminalId === session.terminalId);
-      if (idx < 0) return [...prev, session];
-      const next = prev.slice();
-      next[idx] = session;
-      return next;
-    });
+    cliMutationEpochRef.current += 1;
+    const exitLedgerSnapshot = new Map(cliExitLedgerRef.current);
+    setCliSessions((prev) => applyCliSessionStartedToList(prev, session, exitLedgerSnapshot));
   }, []);
 
   const handleCliSessionKilled = useCallback((terminalId: string) => {
-    setCliSessions((prev) => prev.filter((s) => s.terminalId !== terminalId));
+    if (!terminalId) return;
+    recordCliSessionKilled(cliExitLedgerRef.current, terminalId);
+    cliStateEpochByIdRef.current.delete(terminalId);
+    cliMutationEpochRef.current += 1;
+    setCliSessions((prev) => applyCliSessionKilledToList(prev, terminalId));
   }, []);
 
   useEffect(() => {
@@ -1218,46 +1249,24 @@ export function App() {
   }, [refreshCliSessions]);
 
   useUiEvent<TerminalOpenedEvent>("terminal.opened", (ev) => {
-    if (!ev?.session || ev.session.meta?.workbench !== true) return;
+    if (!ev?.session) return;
     handleCliSessionStarted(ev.session);
   });
 
   useUiEvent<TerminalStateEvent>("terminal.state", (ev) => {
     if (!ev?.terminalId || ev.workbench !== true) return;
-    setCliSessions((prev) => {
-      const idx = prev.findIndex((s) => s.terminalId === ev.terminalId);
-      if (idx < 0) return prev;
-      const cur = prev[idx]!;
-      if (cur.activity === ev.activity && cur.lastOutputAt === ev.lastOutputAt) return prev;
-      const next = prev.slice();
-      next[idx] = {
-        ...cur,
-        activity: ev.activity,
-        ...(ev.lastOutputAt ? { lastOutputAt: ev.lastOutputAt } : {}),
-      };
-      return next;
-    });
+    const epoch = ++cliMutationEpochRef.current;
+    cliStateEpochByIdRef.current.set(ev.terminalId, epoch);
+    const exitLedgerSnapshot = new Map(cliExitLedgerRef.current);
+    setCliSessions((prev) => applyCliSessionStateToList(prev, ev, exitLedgerSnapshot));
   });
 
   useUiEvent<TerminalExitEvent>("terminal.exit", (ev) => {
     if (!ev?.terminalId || ev.workbench !== true) return;
-    setCliSessions((prev) => {
-      if (ev.removed === true) {
-        return prev.filter((s) => s.terminalId !== ev.terminalId);
-      }
-      const idx = prev.findIndex((s) => s.terminalId === ev.terminalId);
-      if (idx < 0) return prev;
-      const next = prev.slice();
-      next[idx] = {
-        ...prev[idx]!,
-        status: "exited",
-        activity: "exited",
-        exitCode: ev.exitCode,
-        signal: ev.signal,
-        exitedAt: ev.exitedAt,
-      };
-      return next;
-    });
+    recordCliSessionExit(cliExitLedgerRef.current, ev);
+    cliStateEpochByIdRef.current.delete(ev.terminalId);
+    cliMutationEpochRef.current += 1;
+    setCliSessions((prev) => applyCliSessionExitToList(prev, ev));
   });
 
   useEffect(() => {

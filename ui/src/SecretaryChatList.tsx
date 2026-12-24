@@ -714,7 +714,6 @@ const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
         bodyText={bodyText}
         highlighted={quoteFlashed}
         goto={goto}
-        showNeverFoldTag
         markdown={markdown}
       >
         {mediaChildren}
@@ -1042,6 +1041,7 @@ export function SecretaryChatList({
   const progressive = useProgressiveChatWindow({
     sessionKey,
     totalCount: orderedMessages.length,
+    oldestItemKey: orderedMessages[0]?.id ?? null,
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Infinity,
     minRequiredCount,

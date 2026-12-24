@@ -1719,6 +1719,193 @@ test('members.status exposes quotaScope and members.quota.refresh covers gateway
   await assert.rejects(rpc('members.quota.refresh', { workspaceId: f.workspaceId, memberId: 'missing' }), { details: { code: 'MEMBER_NOT_FOUND' } });
 });
 
+test('W1-2c members.quota.refresh reports attempted and failed keys without dropping other lanes', async t => {
+  const f = await groupFixture(t, { ...group, members: [
+    { id: 'lead', name: 'Lead', harness: 'test-cli', role: '' },
+    { id: 'peer', name: 'Peer', harness: 'test-cli', role: '' },
+    { id: 'account', name: 'Account', identity: 'managed', role: '' },
+    { id: 'gw', name: 'Gateway', identity: 'metered', role: '' },
+  ] });
+  f.gateway.installed = true;
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'identity', 'managed', { harness: 'test-cli', accountId: 'work' });
+  await writeResource(f.home, 'identity', 'metered', { harness: 'test-cli', gateway: 'budget' });
+
+  const previous = '2026-12-06T12:00:00.000Z', current = '2026-12-06T12:05:00.000Z';
+  const gatewaySnapshot = { gatewayId: 'budget', state: 'ok', checkedAt: previous, source: 'adapter-query' };
+  let gateway: 'refresh' | 'reject' | 'omit' = 'refresh';
+  let account: 'reject' | 'refresh' | 'empty' = 'reject';
+  let auth = true;
+  stubCapabilities(t, f, {
+    'gateways.quota.get': ({ refresh }) => {
+      if (!refresh) return { snapshots: [gatewaySnapshot] };
+      if (gateway === 'reject') throw unavailable('Gateway query failed.');
+      return { snapshots: gateway === 'omit' ? [] : [{ ...gatewaySnapshot, checkedAt: current }] };
+    },
+    'quota.refresh': ({ scope, scopeId }) => {
+      if (scope === 'account' && account === 'reject') throw unavailable('Account query failed.');
+      if (scope === 'account' && account === 'empty') return { snapshot: null };
+      return { snapshot: { scope, scopeId, checkedAt: current, source: 'adapter-query', ...(scope === 'account'
+        ? { state: 'ok' }
+        : auth ? { state: 'unknown', errorKind: 'auth' } : { state: 'ok', stale: true, errorKind: 'transient' }) } };
+    },
+  });
+  const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin-quota-outcomes')));
+  const refresh = () => rpc<{
+    snapshots: Array<{ scope: string; scopeId: string; checkedAt: string; errorKind?: string }>;
+    attemptedKeys: string[];
+    failedKeys: string[];
+  }>('members.quota.refresh', { workspaceId: f.workspaceId });
+  const attempted = ['account:work', 'gateway:budget', 'harness:test-cli'];
+
+  await t.test('one fresh reading, one rejected call and one auth error', async () => {
+    const result = await refresh();
+    assert.deepEqual(result.snapshots.map(({ scope, scopeId, checkedAt, errorKind }) => [scope, scopeId, checkedAt, errorKind]), [
+      ['gateway', 'budget', current, undefined], ['harness', 'test-cli', current, 'auth'],
+    ]);
+    assert.deepEqual(result.attemptedKeys?.sort(), attempted);
+    assert.deepEqual(result.failedKeys?.sort(), ['account:work', 'harness:test-cli']);
+  });
+
+  await t.test('gateway rejection leaves the successful core result and stale fallback', async () => {
+    gateway = 'reject'; account = 'refresh'; auth = false;
+    const result = await refresh();
+    assert.deepEqual(result.snapshots.map(({ scope, scopeId }) => `${scope}:${scopeId}`).sort(), ['account:work', 'harness:test-cli']);
+    assert.deepEqual(result.attemptedKeys?.sort(), attempted);
+    assert.deepEqual(result.failedKeys, ['gateway:budget']);
+  });
+
+  await t.test('missing gateway and null core snapshots count as failures', async () => {
+    gateway = 'omit'; account = 'empty';
+    const result = await refresh();
+    assert.deepEqual(result.snapshots.map(({ scope, scopeId }) => `${scope}:${scopeId}`), ['harness:test-cli']);
+    assert.deepEqual(result.attemptedKeys?.sort(), attempted);
+    assert.deepEqual(result.failedKeys?.sort(), ['account:work', 'gateway:budget']);
+  });
+});
+
+test('B05 gateway refresh keeps a newer quota event and reports its outcome', { timeout: 5000 }, async t => {
+  const scope = { scope: 'gateway', id: 'g1' } as const;
+  const older: GatewayQuotaSnapshot = {
+    gatewayId: scope.id, state: 'ok', source: 'adapter-query', checkedAt: '2026-12-24T01:00:00.000Z',
+  };
+  const checkedAt = '2026-12-24T01:10:00.000Z';
+  const scenarios = [
+    { name: 'manual refresh leaves newer exhaustion in force', auto: false,
+      latest: { ...older, checkedAt, state: 'exhausted' }, failedKeys: [] },
+    { name: 'automatic refresh includes the newer auth error in failedKeys', auto: true,
+      latest: { ...older, checkedAt, state: 'unknown', errorKind: 'auth' }, failedKeys: ['gateway:g1'] },
+  ];
+  for (const { name, auto, latest, failedKeys } of scenarios) await t.test(name, async t => {
+    const f = await groupFixture(t);
+    const quota = f.delivery.quota!;
+    f.gateway.installed = true;
+    const entered = deferred(), reply = deferred<{ snapshots: GatewayQuotaSnapshot[] }>();
+    stubCapabilities(t, f, { 'gateways.quota.get': params => {
+      assert.deepEqual(params, { ids: [scope.id], refresh: true, ...(auto && { auto: true }) });
+      entered.resolve();
+      return reply.promise;
+    } });
+    const resume = t.mock.method(f.chat, 'resumeDeferredLeadStarts', () => {});
+    t.mock.method(f.delivery, 'kick', () => {});
+
+    const refresh = quota.refreshScopes([scope], { auto });
+    await entered.promise;
+    f.emit('hikoo.gate-of-ai.quota.changed', { gatewayId: scope.id, snapshot: latest });
+    reply.resolve({ snapshots: [older] });
+
+    const adopted = { ...latest, scope: scope.scope, scopeId: scope.id };
+    assert.deepEqual({
+      result: await refresh,
+      cached: quota.getScope(scope),
+      blocked: quota.isScopeExhausted(scope),
+      resumed: resume.mock.callCount(),
+    }, {
+      result: { snapshots: [adopted], attemptedKeys: ['gateway:g1'], failedKeys },
+      cached: adopted,
+      blocked: latest.state === 'exhausted',
+      resumed: 0,
+    });
+  });
+});
+
+test('B05 mixed refresh reports final gateway and core snapshots and retains missing replies', { timeout: 5000 }, async t => {
+  const f = await groupFixture(t), quota = f.delivery.quota!;
+  const gateway = { scope: 'gateway', id: 'g1' } as const;
+  const omitted = { scope: 'gateway', id: 'omitted' } as const;
+  const account = { scope: 'account', id: 'work' } as const;
+  const rejected = { scope: 'account', id: 'offline' } as const;
+  const previous = '2026-12-24T01:00:00.000Z', current = '2026-12-24T01:10:00.000Z';
+  const gatewayReport: GatewayQuotaSnapshot = { gatewayId: gateway.id, checkedAt: previous, state: 'ok', source: 'adapter-query' };
+  const coreReport = { scope: account.scope, scopeId: account.id, checkedAt: previous, state: 'ok', source: 'adapter-query' } as const;
+  const gatewayAuth = { ...gatewayReport, checkedAt: current, state: 'unknown', errorKind: 'auth' } as const;
+  const coreAuth = { ...coreReport, checkedAt: current, state: 'unknown', errorKind: 'auth' } as const;
+  const applied = deferred(), reply = deferred<{ snapshot: typeof coreReport }>();
+  f.gateway.installed = true;
+  const topic = 'hikoo.gate-of-ai.quota.changed';
+  f.emit(topic, { gatewayId: omitted.id, snapshot: { ...gatewayReport, gatewayId: omitted.id } });
+  f.emit(CORE_QUOTA_CHANGED_EVENT, { scope: rejected.scope, scopeId: rejected.id, snapshot: { ...coreReport, scopeId: rejected.id } });
+  quota.setChangeHandler(() => {
+    if (quota.getScope(gateway)?.checkedAt === previous) applied.resolve();
+  });
+  stubCapabilities(t, f, {
+    'gateways.quota.get': () => ({ snapshots: [gatewayReport] }),
+    'quota.refresh': ({ scopeId }) => {
+      if (scopeId === rejected.id) throw unavailable('Account query failed.');
+      return reply.promise;
+    },
+  });
+
+  const refresh = quota.refreshScopes([gateway, omitted, account, rejected], { auto: true });
+  await applied.promise;
+  f.emit(topic, { gatewayId: gateway.id, snapshot: gatewayAuth });
+  f.emit(CORE_QUOTA_CHANGED_EVENT, { scope: account.scope, scopeId: account.id, snapshot: coreAuth });
+  reply.resolve({ snapshot: coreReport });
+
+  const keys = ['gateway:g1', 'gateway:omitted', 'account:work', 'account:offline'];
+  assert.deepEqual(await refresh, {
+    snapshots: [{ ...gatewayAuth, scope: gateway.scope, scopeId: gateway.id }, coreAuth],
+    attemptedKeys: keys,
+    failedKeys: keys,
+  });
+  assert.deepEqual(quota.getScope(account), coreAuth);
+});
+
+test('B05 equal-time refresh accepts auth and requires a newer reading for recovery', async t => {
+  const f = await groupFixture(t), quota = f.delivery.quota!;
+  const scope = { scope: 'gateway', id: 'g1' } as const;
+  const ok: GatewayQuotaSnapshot = { gatewayId: scope.id, state: 'ok', checkedAt: '2026-12-24T01:00:00.000Z', source: 'adapter-query' };
+  const exhaustedAt = '2026-12-24T01:10:00.000Z', recoveredAt = '2026-12-24T01:20:00.000Z';
+  let report = ok;
+  f.gateway.installed = true;
+  stubCapabilities(t, f, { 'gateways.quota.get': () => ({ snapshots: [report] }) });
+  const resume = t.mock.method(f.chat, 'resumeDeferredLeadStarts', () => {});
+  t.mock.method(f.delivery, 'kick', () => {});
+  const refresh = (change: Partial<GatewayQuotaSnapshot>, auto = false) => {
+    report = { ...ok, ...change };
+    return quota.refreshScopes([scope], { auto });
+  };
+
+  await refresh({});
+  const auth = await refresh({ state: 'unknown', errorKind: 'auth' }, true);
+  assert.deepEqual([auth.snapshots[0]?.errorKind, auth.failedKeys], ['auth', ['gateway:g1']]);
+  assert.deepEqual(await refresh({}), auth);
+
+  const exhausted = await refresh({ state: 'exhausted', checkedAt: exhaustedAt });
+  assert.equal(exhausted.snapshots[0]?.state, 'exhausted');
+  assert.deepEqual(await refresh({ checkedAt: exhaustedAt }), exhausted);
+  assert.deepEqual(await refresh({ checkedAt: 'invalid' }, true), exhausted);
+  assert.equal(quota.isScopeExhausted(scope), true);
+  assert.equal(resume.mock.callCount(), 0);
+
+  const recovered = await refresh({ checkedAt: recoveredAt }, true);
+  assert.deepEqual([recovered.snapshots[0]?.state, recovered.failedKeys], ['ok', []]);
+  assert.equal(quota.isScopeExhausted(scope), false);
+  assert.equal(resume.mock.callCount(), 1);
+  assert.deepEqual(await refresh({ checkedAt: recoveredAt }), recovered);
+  assert.equal(resume.mock.callCount(), 1);
+});
+
 test('members.quota.refresh probes a waiting account pool without starting a session', async t => {
   const pool = { id: 'pool', name: 'Pool', identity: 'pooled', role: '' };
   const f = await groupFixture(t, null);

@@ -94,6 +94,66 @@ describe("Batch C #C10 identity quota isolation and #C4 display helpers", () => 
     assert.equal(map.get("account:acc-race")?.remaining, 100);
   });
 
+  it("B07: allows same-checkedAt authoritative degradation (ok -> auth/exhausted) while blocking equal-checkedAt recovery regression", async () => {
+    const { formatSidebarQuotaPill } = await import("./quota-alert-model.js");
+    const ts = "2026-12-24T01:00:00.000Z";
+    let map = mergeQuotaSnapshot(
+      new Map(),
+      "gateway",
+      "g1",
+      { scope: "gateway", scopeId: "g1", state: "ok", remaining: 12.5, unit: "usd", source: "adapter-query", checkedAt: ts },
+    );
+    // Gate deterministic auth error reuses last successful checkedAt -> must replace ok so sidebar shows auth error, never stale $12.50 ok
+    map = mergeQuotaSnapshot(
+      map,
+      "gateway",
+      "g1",
+      { scope: "gateway", scopeId: "g1", state: "unknown", errorKind: "auth", message: "401 expired", source: "adapter-query", checkedAt: ts },
+    );
+    assert.equal(map.get("gateway:g1")?.errorKind, "auth", "B07: equal-checkedAt deterministic auth error must replace ok");
+    const opt = toIdentityOption({ id: "m-gw", name: "GW", gateway: "g1" }, map);
+    const pill = formatSidebarQuotaPill(opt.quota, opt.quotaFullSnapshot);
+    assert.equal(pill?.level, "auth", "B07: sidebar pill must show auth level instead of stale ok balance");
+
+    // Equal-checkedAt stale transient or late ok must NEVER downgrade deterministic auth error
+    map = mergeQuotaSnapshot(
+      map,
+      "gateway",
+      "g1",
+      { scope: "gateway", scopeId: "g1", state: "ok", remaining: 12.5, unit: "usd", stale: true, errorKind: "transient", source: "adapter-query", checkedAt: ts },
+    );
+    assert.equal(map.get("gateway:g1")?.errorKind, "auth", "B07: equal-checkedAt stale transient must not replace deterministic auth");
+    map = mergeQuotaSnapshot(
+      map,
+      "gateway",
+      "g1",
+      { scope: "gateway", scopeId: "g1", state: "ok", remaining: 12.5, unit: "usd", source: "adapter-query", checkedAt: ts },
+    );
+    assert.equal(map.get("gateway:g1")?.errorKind, "auth", "B07: late equal-checkedAt ok must not overwrite auth");
+
+    // Equal-checkedAt ok -> exhausted is allowed; exhausted -> ok is rejected
+    let exMap = mergeQuotaSnapshot(
+      new Map(),
+      "gateway",
+      "g2",
+      { scope: "gateway", scopeId: "g2", state: "ok", remaining: 10, unit: "usd", source: "adapter-query", checkedAt: ts },
+    );
+    exMap = mergeQuotaSnapshot(
+      exMap,
+      "gateway",
+      "g2",
+      { scope: "gateway", scopeId: "g2", state: "exhausted", remaining: 0, unit: "usd", source: "adapter-query", checkedAt: ts },
+    );
+    assert.equal(exMap.get("gateway:g2")?.state, "exhausted");
+    exMap = mergeQuotaSnapshot(
+      exMap,
+      "gateway",
+      "g2",
+      { scope: "gateway", scopeId: "g2", state: "ok", remaining: 10, unit: "usd", source: "adapter-query", checkedAt: ts },
+    );
+    assert.equal(exMap.get("gateway:g2")?.state, "exhausted");
+  });
+
   it("maps templates deep-link tabs cleanly including legacy cloudstone -> market", () => {
     assert.deepEqual(resolveTemplatesTabNav("cloudstone"), { tab: "market" });
     assert.deepEqual(resolveTemplatesTabNav("market"), { tab: "market" });

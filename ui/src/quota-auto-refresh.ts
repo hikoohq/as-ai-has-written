@@ -393,7 +393,21 @@ export function hasPriorCacheForWorkspaceRefresh(
   snapshots: readonly (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[] | undefined,
   prevCheckedAtByKey: ReadonlyMap<string, string | null>,
   fallbackHasPriorCache: boolean,
+  attemptedKeys?: readonly string[],
 ): boolean {
+  if (Array.isArray(attemptedKeys) && attemptedKeys.length > 0) {
+    for (const key of attemptedKeys) {
+      if (typeof prevCheckedAtByKey.get(key) === "string" && prevCheckedAtByKey.get(key)!.trim()) {
+        return true;
+      }
+    }
+    if (Array.isArray(snapshots)) {
+      for (const snap of snapshots) {
+        if ("stale" in snap && snap.stale === true) return true;
+      }
+    }
+    return false;
+  }
   if (!Array.isArray(snapshots) || snapshots.length === 0) return fallbackHasPriorCache;
   for (const snap of snapshots) {
     if ("stale" in snap && snap.stale === true) return true;

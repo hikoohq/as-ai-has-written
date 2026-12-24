@@ -323,6 +323,39 @@ describe("v0.1.6 4-Tier System Notice Classification, Auto-Folding & Failure Bre
     assert.equal(g5NoFallback?.tier, 3);
     assert.equal(g5NoFallback?.variant, "error");
 
+    // #172 W1-4c: scheduled task with unrecovered failed delivery elevates to Tier 3 error (neverFold, not lowNoiseHideable)
+    const g5ScheduledFailed = classifyGroupSystemNotice(
+      { from: "system", text: "【Hikoo 定时任务】请 @backend 巡检" },
+      [{ to: "backend", reason: "SCHEDULED_TASK", status: "failed", xDeliveryError: { code: "MEMBER_DISABLED" } }],
+    );
+    assert.equal(g5ScheduledFailed?.tier, 3);
+    assert.equal(g5ScheduledFailed?.variant, "error");
+    assert.equal(g5ScheduledFailed?.subtype, "delivery-error");
+    assert.equal(g5ScheduledFailed?.neverFold, true);
+    assert.equal(g5ScheduledFailed?.lowNoiseHideable, false);
+    assert.equal(g5ScheduledFailed?.sandboxDenied, false);
+
+    // #172 W1-4c: bare status === "failed" without xDeliveryError also elevates scheduled wake to Tier 3
+    const g5ScheduledBareFailed = classifyGroupSystemNotice(
+      { from: "system", text: "定时巡检唤醒 · 例行检查" },
+      [{ to: "lead", reason: "SCHEDULED_TASK", status: "failed" }],
+    );
+    assert.equal(g5ScheduledBareFailed?.tier, 3);
+    assert.equal(g5ScheduledBareFailed?.variant, "error");
+    assert.equal(g5ScheduledBareFailed?.neverFold, true);
+    assert.equal(g5ScheduledBareFailed?.lowNoiseHideable, false);
+
+    // #172 W1-4c: earlier failed delivery later recovered for the same target stays Tier 1
+    const g1Recovered = classifyGroupSystemNotice(
+      { from: "system", text: "【Hikoo 定时任务】请 @backend 巡检" },
+      [
+        { to: "backend", reason: "SCHEDULED_TASK", status: "failed", xDeliveryError: { code: "MEMBER_DISABLED" } },
+        { to: "backend", reason: "SCHEDULED_TASK", status: "delivered" },
+      ],
+    );
+    assert.equal(g1Recovered?.tier, 1);
+    assert.equal(g1Recovered?.lowNoiseHideable, true);
+
     // G5b: rejected / cancelled boundary or team-plan
     for (const text of ["用户已拒绝权限申请", "已取消边界权限申请 · 端口 9222", "组队方案已拒绝"]) {
       const g5b = classifyGroupSystemNotice({ from: "system", text });
@@ -349,7 +382,6 @@ describe("v0.1.6 4-Tier System Notice Classification, Auto-Folding & Failure Bre
     const keys: Array<[string, Record<string, string | number> | undefined]> = [
       ["written.sn.viewDetail", undefined],
       ["written.sn.hideDetail", undefined],
-      ["written.sn.neverFold", undefined],
       ["written.sn.subSummaryWrap", { text: "Create ×2" }],
       ["written.sn.autoFoldTitle", { count: 8 }],
       ["written.sn.scheduledFoldTitle", { count: 3 }],
@@ -392,6 +424,11 @@ describe("v0.1.6 4-Tier System Notice Classification, Auto-Folding & Failure Bre
     try {
       for (const locale of ["zh-CN", "en"] as const) {
         i18n.set(locale);
+        assert.equal(
+          t("written.sn.neverFold", "__REMOVED__"),
+          "__REMOVED__",
+          `W1-8: written.sn.neverFold must be completely removed in ${locale}`,
+        );
         for (const [key, vars] of keys) {
           const val = t(key, "__MISSING__", vars);
           assert.notEqual(val, "__MISSING__", `${locale} missing i18n key ${key}`);
@@ -418,11 +455,35 @@ describe("v0.1.6 4-Tier System Notice Classification, Auto-Folding & Failure Bre
     const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(stripped), false, "Hardcoded hex found in system-notices.css");
     assert.equal(/transition\s*:\s*[^;]*\ball\b/i.test(stripped), false, "transition: all found in system-notices.css");
+    // W1-8: zero .sn-never-fold-tag CSS and zero Demo spec-term remnants in SystemNoticeCards.tsx
+    assert.equal(/sn-never-fold-tag/.test(stripped), false, "W1-8: .sn-never-fold-tag CSS must be removed");
+    const cardsSrc = readFileSync(join(UI_SRC_DIR, "SystemNoticeCards.tsx"), "utf8");
+    assert.equal(/showNeverFoldTag|sn-never-fold-tag|绝不折叠|Never folded/.test(cardsSrc), false, "W1-8: SystemNoticeCards.tsx must contain zero neverFoldTag/demo spec terms");
     assert.ok(stripped.includes("--sn-card-width: 40rem"), "Missing --sn-card-width: 40rem token");
     assert.ok(stripped.includes("width: min(100%, var(--sn-card-width, 40rem))"), "Missing fixed card width rule");
     assert.ok(stripped.includes("min-width: 0"), "Missing min-width: 0 overflow guard");
     assert.ok(stripped.includes("@media (hover: hover) and (pointer: fine)"), "Missing fine-pointer hover guard");
     assert.ok(stripped.includes("@media (prefers-reduced-motion: reduce)"), "Missing OS reduced-motion guard");
     assert.ok(stripped.includes(':root[data-sp-reduced-motion="true"]'), "Missing app reduced-motion guard");
+  });
+
+  it("UX-2: SCHEDULED_TASK delivery reason never leaks raw enum string in zh-CN or en", async () => {
+    const { formatFriendlyDeliveryReason } = await import("./system-notice-pref.js");
+    const { friendlyDeliveryReason } = await import("./types.js");
+    const prevLocale = i18n.get();
+    try {
+      const pureLabel = formatFriendlyDeliveryReason("SCHEDULED_TASK");
+      assert.notEqual(pureLabel, "SCHEDULED_TASK");
+      assert.ok(pureLabel.length > 0);
+      i18n.set("zh-CN");
+      const zhLabel = friendlyDeliveryReason("SCHEDULED_TASK");
+      assert.doesNotMatch(zhLabel, /SCHEDULED_TASK/);
+      i18n.set("en");
+      const enLabel = friendlyDeliveryReason("SCHEDULED_TASK");
+      assert.doesNotMatch(enLabel, /SCHEDULED_TASK/);
+      assert.notEqual(enLabel, zhLabel);
+    } finally {
+      i18n.set(prevLocale);
+    }
   });
 });

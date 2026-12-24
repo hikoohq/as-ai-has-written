@@ -6,10 +6,11 @@ import type { GroupStore } from './store.js';
 
 export { LIST_PREFS_SECTION_IDS, type ListPrefs, type SidebarSortableSectionId } from './contract.js';
 
+const LIST_PREFS_ITEM_KINDS = ['secretary', 'group', 'relay', 'cli'] as const;
 const listKey = z.string().refine(key => {
   const [kind, ...ids] = key.split(':');
   return ids.length === (kind === 'relay' ? 2 : 1)
-    && LIST_PREFS_SECTION_IDS.some(section => section === kind)
+    && LIST_PREFS_ITEM_KINDS.some(itemKind => itemKind === kind)
     && ids.every(isValidHikooId);
 }, 'Invalid list preference key.');
 

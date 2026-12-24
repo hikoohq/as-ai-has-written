@@ -737,7 +737,12 @@ export function RelayWorkspaceView({
     const seq = Number.parseInt(m[1], 10);
     const ev = detailRef.current?.events.find((row) => row.seq === seq);
     if (!ev) return null;
-    if (ev.type === "user") return { seq: ev.seq, author: t("written.relay.me", "我") };
+    if (ev.type === "user") {
+      const author = ev.externalSource
+        ? ev.externalSource.clientName?.trim() || t("written.relay.externalClientFallback", "外部客户端")
+        : t("written.relay.me", "我");
+      return { seq: ev.seq, author };
+    }
     if (ev.type === "assistant") return { seq: ev.seq, author: ev.displayName };
     return null;
   }, []);
@@ -1825,29 +1830,63 @@ export function RelayWorkspaceView({
                 <Icon name="branch" className="icon relay-chip-icon" />
                 <span>{detail.workspaceName ?? workspaceId}</span>
               </button>
-              {participantItems.length > 0 && (
+              {meta.externalSource && (
                 <span
-                  className="relay-participants"
-                  title={t("written.relay.header.participantsTitle", "参与身份：{names}", {
-                    names: participantItems.map((p) => p.name).join("、"),
-                  })}
+                  className="relay-external-chip"
+                  data-external-source={meta.externalSource.clientName?.trim() || "external-mcp"}
                 >
-                  {participantItems.slice(0, 4).map((p) => (
-                    <AvatarBadge key={p.key} src={p.avatar} name={p.name} size="xs" tone="gold" />
-                  ))}
-                  {participantItems.length > 4 && (
-                    <span className="relay-participants-more">+{participantItems.length - 4}</span>
-                  )}
+                  <Icon name="external" />
+                  <span>
+                    {meta.externalSource.clientName?.trim()
+                      ? t("written.relay.externalFromBadge", "外部 · {client}", {
+                          client: meta.externalSource.clientName.trim(),
+                        })
+                      : t("written.relay.externalBadge", "外部派发")}
+                  </span>
                 </span>
               )}
-              <StatusBadge tone={activity.badgeTone}>{activity.badgeLabel}</StatusBadge>
-              <MemberTelemetryChip
-                metrics={headerTelemetry.metrics}
-                activeIdentity={headerTelemetry.activeIdentity}
-                overrideModel={headerTelemetry.overrideModel}
-                overrideEffort={headerTelemetry.overrideEffort}
-                variant="header"
-              />
+              <span className="relay-identity-status-group">
+                {participantItems.length > 0 && (
+                  <span
+                    className="relay-participants"
+                    title={t("written.relay.header.participantsTitle", "参与身份：{names}", {
+                      names: participantItems.map((p) => p.name).join("、"),
+                    })}
+                  >
+                    {participantItems.slice(0, 4).map((p) => (
+                      <AvatarBadge key={p.key} src={p.avatar} name={p.name} size="xs" tone="gold" />
+                    ))}
+                    {participantItems.length > 4 && (
+                      <span className="relay-participants-more">+{participantItems.length - 4}</span>
+                    )}
+                  </span>
+                )}
+                <StatusBadge tone={activity.badgeTone}>{activity.badgeLabel}</StatusBadge>
+                <MemberTelemetryChip
+                  metrics={headerTelemetry.metrics}
+                  activeIdentity={headerTelemetry.activeIdentity}
+                  overrideModel={headerTelemetry.overrideModel}
+                  overrideEffort={headerTelemetry.overrideEffort}
+                  variant="header"
+                />
+              </span>
+              <span
+                className={`relay-narrow-policy-chip${isolationEnabled ? " is-isolated" : ""}`}
+                title={`${permissionSelectTitle} · ${
+                  isolationEnabled
+                    ? t("written.relay.isolation.pillOn", "工作区隔离")
+                    : t("written.relay.isolation.pillOff", "未隔离")
+                }`}
+              >
+                <span className="relay-isolation-dot" aria-hidden="true" />
+                <span>
+                  {permissionOptions.find((opt) => opt.value === threadPermissionMode)?.label ?? threadPermissionMode}
+                  {" · "}
+                  {isolationEnabled
+                    ? t("written.relay.isolation.pillOn", "工作区隔离")
+                    : t("written.relay.isolation.pillOff", "未隔离")}
+                </span>
+              </span>
               <span
                 className={`relay-permission-select-wrap${permissionDisabled ? " is-disabled" : ""}`}
                 title={permissionSelectTitle}

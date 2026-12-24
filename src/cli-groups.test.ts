@@ -7,7 +7,7 @@ import { createWorkspace } from '@hikoo-core/ai-scroll-spec';
 import { runSafeGit } from '@hikoo-core/ai-tide-core';
 import { capabilityStub, deferred, fixtureContext, fixturePlugin, groupFixture } from '../testing/groups.js';
 
-const sections = ['secretary', 'group', 'relay', 'cli'];
+const sections = ['secretary', 'group', 'relay', 'cli', 'external'];
 const quickGroup = {
   id: 'quick-terminals', name: 'Quick terminals',
   layout: { type: 'leaf', paneId: 'shell' }, panes: [{ id: 'shell', kind: 'shell', cwd: '/' }],
@@ -30,10 +30,15 @@ test('a legacy list-prefs file retains its keys and gets a complete section orde
   assert.deepEqual(await read(), { pinned: ['group:team'], archived: ['secretary:old'], sectionOrder: sections });
 
   await writeFile(file, JSON.stringify({ ...legacy, sectionOrder: ['cli', 'unknown', 'cli', 'relay'] }));
-  assert.deepEqual(await read(), { pinned: ['group:team'], archived: ['secretary:old'], sectionOrder: ['cli', 'relay', 'secretary', 'group'] });
-  const reordered = ['relay', 'cli', 'group', 'secretary'];
+  assert.deepEqual(await read(), { pinned: ['group:team'], archived: ['secretary:old'], sectionOrder: ['cli', 'relay', 'secretary', 'group', 'external'] });
+  const oldOrder = ['cli', 'relay', 'secretary', 'group'];
+  await writeFile(file, JSON.stringify({ ...legacy, sectionOrder: oldOrder }));
+  assert.deepEqual(await read(), { pinned: ['group:team'], archived: ['secretary:old'], sectionOrder: [...oldOrder, 'external'] });
+  await assert.rejects(rpc('listPrefs.setSectionOrder', { sectionOrder: oldOrder }), { code: 'INVALID_ARGUMENT' });
+  const reordered = ['relay', 'external', 'cli', 'group', 'secretary'];
   await rpc('listPrefs.setSectionOrder', { sectionOrder: reordered });
-  await assert.rejects(rpc('listPrefs.setSectionOrder', { sectionOrder: ['cli', 'cli', 'group', 'secretary'] }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(rpc('listPrefs.setSectionOrder', { sectionOrder: ['cli', 'cli', 'group', 'secretary', 'external'] }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(rpc('listPrefs.set', { key: 'external:invalid', pinned: true }), { code: 'INVALID_ARGUMENT' });
   await rpc('listPrefs.set', { key: 'cli:quick-terminals', pinned: true });
   await reload();
   assert.deepEqual(await read(), { pinned: ['group:team', 'cli:quick-terminals'], archived: ['secretary:old'], sectionOrder: reordered });

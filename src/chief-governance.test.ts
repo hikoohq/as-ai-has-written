@@ -408,10 +408,10 @@ test('sidebar batch archive needs approval and rejects active sessions before ch
   const archive = () => invoke('listPrefs.archiveCompleted');
   assert.equal((await approve(f, 'chief', pending(await archive()))).status, 'failed');
   const prefs = () => f.rpc<{ listPrefs: { pinned: string[]; archived: string[] } }>('groups.list').then(result => result.listPrefs);
-  assert.deepEqual(await prefs(), { pinned: [key], archived: [], sectionOrder: ['secretary', 'group', 'relay', 'cli'] });
+  assert.deepEqual(await prefs(), { pinned: [key], archived: [], sectionOrder: ['secretary', 'group', 'relay', 'cli', 'external'] });
   active = false;
   assert.equal((await approve(f, 'chief', pending(await archive()))).status, 'approved');
-  assert.deepEqual(await prefs(), { pinned: [], archived: [key], sectionOrder: ['secretary', 'group', 'relay', 'cli'] });
+  assert.deepEqual(await prefs(), { pinned: [], archived: [key], sectionOrder: ['secretary', 'group', 'relay', 'cli', 'external'] });
 });
 
 test('chief relay sends require high approval only when they carry identity overrides', async t => {

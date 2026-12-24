@@ -7,6 +7,7 @@ import { optionalSingleLine, progressPatchSchema, progressToolSchema, singleLine
 import { hasQuoteNotes, messageQuotesSchema } from './quotes.js';
 import { chatImagesSchema } from './attachments.js';
 import { askUserToolSchema } from './ask-user.js';
+import { relayExternalClientName } from './relay-types.js';
 import { parseFallbackIdentityHints } from './market-identity-match.js';
 import { SECRETARY_MENTION_PREFIX } from './rules.js';
 import { SECRETARY_PERMISSION_DOMAINS } from './secretary-permissions.js';
@@ -17,7 +18,7 @@ export type { AskUserAnswerEntry, AskUserPendingItem, AskUserQuestion, AskUserSc
 export type { WorkspaceCleanupSummary, WorkspaceInspectTargetsResult, WorkspaceOwnership, WorkspaceTargetMode } from '@hikoo-core/ai-law-contracts';
 
 export const PLUGIN_ID = 'hikoo.as-ai-has-written';
-export const LIST_PREFS_SECTION_IDS = ['secretary', 'group', 'relay', 'cli'] as const;
+export const LIST_PREFS_SECTION_IDS = ['secretary', 'group', 'relay', 'cli', 'external'] as const;
 export type SidebarSortableSectionId = (typeof LIST_PREFS_SECTION_IDS)[number];
 export type ListPrefs = { pinned: string[]; archived: string[]; sectionOrder: SidebarSortableSectionId[] };
 export type GroupActiveMemberState = 'running' | 'starting' | 'error' | 'exited' | 'unknown';
@@ -339,6 +340,51 @@ export function parseRelayTool(tool: unknown, input: unknown) {
   return parseWithSchema(askUserToolSchema, input, tool);
 }
 
+const externalThread = z.strictObject({ workspaceId: hikooIdSchema, threadId: hikooIdSchema });
+const externalTimeout = z.number().int().min(1).max(300).optional();
+const externalTools = {
+  list_identities: mcpTool(noArgs, 'List identities and standalone harnesses available to external clients.', { readOnlyHint: true }),
+  list_workspaces: mcpTool(z.strictObject({ includeArchived: z.boolean().optional() }),
+    'List workspaces and indicate which independent workspaces accept dispatch.', { readOnlyHint: true }),
+  dispatch_task: mcpTool(z.strictObject({
+    workspaceId: hikooIdSchema, prompt: z.string().max(32_000).refine(prompt => Boolean(prompt.trim()), 'prompt is required.'),
+    identityId: hikooIdSchema.optional(), harnessId: hikooIdSchema.optional(), threadId: hikooIdSchema.optional(),
+    title: z.string().trim().max(120).optional(), clientName: relayExternalClientName,
+    permissionMode: z.enum(EXECUTION_PERMISSION_MODES).optional(), workspaceIsolation: z.boolean().optional(),
+    wait: z.boolean().optional(), timeoutSeconds: externalTimeout,
+  }).superRefine(({ identityId, harnessId, threadId }, ctx) => {
+    if (identityId && harnessId) ctx.addIssue({ code: 'custom', path: ['harnessId'], message: 'Choose either identityId or harnessId.' });
+    if (!threadId && !identityId && !harnessId)
+      ctx.addIssue({ code: 'custom', path: ['identityId'], message: 'A new task requires identityId or harnessId.' });
+  }), 'Dispatch to an independent workspace or continue a relay thread. Set wait to wait for the thread to become idle or ask a question. The snapshot shows the latest thread reply, including while the submitted turn is queued. Compare userSeq with latestReplyAnchorSeq to identify its reply.'),
+  get_task: mcpTool(externalThread, 'Read the current task status, reply, and pending question.', { readOnlyHint: true }),
+  wait_task: mcpTool(externalThread.extend({ timeoutSeconds: externalTimeout }),
+    'Wait for the relay thread to become idle or ask a question, up to timeoutSeconds. Returns the latest thread snapshot, including while turns are queued. Compare latestReplyAnchorSeq with the userSeq from dispatch_task to identify which turn replied.', { readOnlyHint: true }),
+  list_tasks: mcpTool(z.strictObject({
+    workspaceId: hikooIdSchema.optional(), externalOnly: z.boolean().optional(), includeArchived: z.boolean().optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  }), 'List relay tasks ordered by most recent update.', { readOnlyHint: true }),
+  stop_task: mcpTool(externalThread, 'Stop the active turn and clear queued turns for the task.', { idempotentHint: true }),
+};
+
+export const EXTERNAL_MCP_TOOLS = exportTools(externalTools);
+type ExternalToolName = keyof typeof externalTools;
+export type ExternalToolInput<Name extends ExternalToolName> = z.output<(typeof externalTools)[Name]['schema']>;
+type ExternalToolCall = { [Name in ExternalToolName]: { name: Name; input: ExternalToolInput<Name> } }[ExternalToolName];
+
+export function parseExternalMcpTool(tool: string, input: unknown): ExternalToolCall {
+  if (!Object.hasOwn(externalTools, tool)) throw invalidArgument('Unknown external MCP tool.');
+  const name = tool as ExternalToolName;
+  return { name, input: parseWithSchema<unknown>(externalTools[name].schema, input, name) } as ExternalToolCall;
+}
+
+const externalRequestId = nonEmptyStringSchema.max(120);
+export const externalMcpInputs = {
+  tools: noArgs,
+  call: z.strictObject({ tool: nonEmptyStringSchema, arguments: z.unknown().optional(), requestId: externalRequestId }),
+  cancel: z.strictObject({ requestId: externalRequestId }),
+};
+
 export const SECRETARY_TOOLS = exportTools(secretaryTools);
 type SecretaryToolName = keyof typeof secretaryTools;
 export type SecretaryToolInput<Name extends SecretaryToolName> = z.output<(typeof secretaryTools)[Name]['schema']>;
@@ -518,7 +564,7 @@ export type {
   AuthorSnapshot, SecretaryApprovalMode, SecretaryConfig, SecretarySessionInfo, SecretarySummary, SecretaryMessage, SecretaryChannelSource, CreateGroupDraft, SecretaryApproval, GovernedActionDraft,
 } from './secretary-store.js';
 export type {
-  RelayCheckpoint, RelayCheckpointSource, RelayIdentityOverride, RelayParticipantSession, RelayThreadMeta, RelayThreadSummary, RelaySyncMode, RelaySubagentStatus,
+  RelayCheckpoint, RelayCheckpointSource, RelayExternalSource, RelayIdentityOverride, RelayParticipantSession, RelayThreadMeta, RelayThreadSummary, RelaySyncMode, RelaySubagentStatus,
   RelayEventTool, RelayEvent, RelaySubagentRun, RelayThreadDetailResponse, RelayCommandReceipt,
 } from './relay-types.js';
 export type { MessageQuote } from './quotes.js';

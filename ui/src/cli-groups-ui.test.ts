@@ -97,23 +97,29 @@ function makeSession(terminalId: string, overrides: Partial<TerminalSessionInfo>
   };
 }
 
-describe("v0.1.6 sidebar 4-section custom ordering", () => {
-  test("normalizes missing, partial, duplicate, or invalid legacy sectionOrder safely", () => {
+describe("v0.1.6 sidebar 5-section custom ordering", () => {
+  test("normalizes missing, partial, duplicate, legacy 4-section, or invalid sectionOrder safely", () => {
     assert.deepEqual(normalizeSidebarSectionOrder(undefined), DEFAULT_SORTABLE_SIDEBAR_SECTIONS);
-    assert.deepEqual(normalizeSidebarSectionOrder([]), ["secretary", "group", "relay", "cli"]);
+    assert.deepEqual(normalizeSidebarSectionOrder([]), ["secretary", "group", "relay", "cli", "external"]);
+    assert.deepEqual(
+      normalizeSidebarSectionOrder(["cli", "relay", "secretary", "group"]),
+      ["cli", "relay", "secretary", "group", "external"],
+    );
     assert.deepEqual(
       normalizeSidebarSectionOrder(["cli", "unknown", "cli", "group"]),
-      ["cli", "group", "secretary", "relay"],
+      ["cli", "group", "secretary", "relay", "external"],
     );
   });
 
   test("moves and drag-reorders sections while clamping out-of-bounds moves", () => {
-    const start = ["secretary", "group", "relay", "cli"] as const;
-    assert.deepEqual(moveSidebarSection(start, "secretary", -1), ["secretary", "group", "relay", "cli"]);
-    assert.deepEqual(moveSidebarSection(start, "cli", 1), ["secretary", "group", "relay", "cli"]);
-    assert.deepEqual(moveSidebarSection(start, "cli", -1), ["secretary", "group", "cli", "relay"]);
-    assert.deepEqual(reorderSidebarSections(start, "cli", "secretary"), ["cli", "secretary", "group", "relay"]);
-    assert.deepEqual(reorderSidebarSections(start, "group", "group"), ["secretary", "group", "relay", "cli"]);
+    const start = ["secretary", "group", "relay", "cli", "external"] as const;
+    assert.deepEqual(moveSidebarSection(start, "secretary", -1), ["secretary", "group", "relay", "cli", "external"]);
+    assert.deepEqual(moveSidebarSection(start, "external", 1), ["secretary", "group", "relay", "cli", "external"]);
+    assert.deepEqual(moveSidebarSection(start, "external", -1), ["secretary", "group", "relay", "external", "cli"]);
+    assert.deepEqual(moveSidebarSection(start, "cli", -1), ["secretary", "group", "cli", "relay", "external"]);
+    assert.deepEqual(reorderSidebarSections(start, "cli", "secretary"), ["cli", "secretary", "group", "relay", "external"]);
+    assert.deepEqual(reorderSidebarSections(start, "external", "secretary"), ["external", "secretary", "group", "relay", "cli"]);
+    assert.deepEqual(reorderSidebarSections(start, "group", "group"), ["secretary", "group", "relay", "cli", "external"]);
   });
 
   test("resolves __cli__ selection into cli, pinned, or archived buckets", () => {

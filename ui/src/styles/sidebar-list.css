@@ -14,11 +14,11 @@
   width: 100%;
   min-width: 0;
   overflow-x: hidden;
-  padding: 2px 6px 12px;
-  gap: 6px;
+  padding: 4px 6px 14px;
+  gap: 10px;
 }
 
-/* ---- Lightweight Collapsible Sections (0fr <-> 1fr, symmetric chevron) -- */
+/* ---- Tier 1: Collapsible Section Headers (Clear Separation + Hover Sort) -- */
 
 .written-chat-workbench .wsl-section {
   display: flex;
@@ -27,8 +27,8 @@
 }
 
 .written-chat-workbench .wsl-section + .wsl-section {
-  padding-top: 4px;
-  border-top: 1px solid var(--sp-line);
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--sp-line-strong) 72%, transparent);
 }
 
 .written-chat-workbench .wsl-section--pinned {
@@ -36,8 +36,8 @@
 }
 
 .written-chat-workbench .wsl-section--archived {
-  margin-top: 4px;
-  padding-top: 6px;
+  margin-top: 6px;
+  padding-top: 10px;
   border-top: 1px dashed var(--sp-line-strong);
 }
 
@@ -48,25 +48,33 @@
   justify-content: space-between;
   gap: 4px;
   min-width: 0;
-  padding: 2px 4px;
+  padding: 2px 3px 4px;
+}
+
+.written-chat-workbench .wsl-section-main {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .written-chat-workbench .wsl-section-toggle {
   appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 26px;
-  padding: 2px 4px;
+  min-height: 28px;
+  padding: 3px 5px;
   border: 0;
   border-radius: var(--sp-radius-s);
   background: transparent;
-  color: var(--sp-ink-2);
-  font-size: var(--sp-text-data-tiny);
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  color: color-mix(in srgb, var(--sp-ink) 88%, var(--sp-ink-2));
+  font-size: var(--sp-text-data-small);
+  font-weight: 700;
+  letter-spacing: 0.015em;
   text-align: left;
   cursor: pointer;
   transition:
@@ -103,6 +111,19 @@
   color: var(--sp-gold);
 }
 
+.written-chat-workbench .wsl-section-icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--sp-ink-3);
+  transition: color 130ms var(--sp-ease-out-fast);
+}
+
+.written-chat-workbench .wsl-section-toggle:hover .wsl-section-icon,
+.written-chat-workbench .wsl-section[data-has-selected="true"] .wsl-section-icon {
+  color: var(--sp-ink-2);
+}
+
 .written-chat-workbench .wsl-section-label {
   min-width: 0;
   overflow: hidden;
@@ -112,12 +133,37 @@
 
 .written-chat-workbench .wsl-section-count {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--sp-radius-pill);
+  background: color-mix(in srgb, var(--sp-ink) 6%, transparent);
   color: var(--sp-ink-2);
   font-family: var(--sp-font-mono);
   font-size: var(--sp-text-data-tiny);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  opacity: 0.85;
+  line-height: 1;
+}
+
+:root[data-sp-theme="night"] .written-chat-workbench .wsl-section-count {
+  background: color-mix(in srgb, var(--sp-ink) 10%, transparent);
+}
+
+.written-chat-workbench .wsl-section--external[data-empty="true"] .wsl-section-toggle {
+  color: var(--sp-ink-3);
+  font-weight: 600;
+}
+
+.written-chat-workbench .wsl-external-empty {
+  margin: 0;
+  padding: 4px 10px 6px 26px;
+  color: var(--sp-ink-3);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.45;
 }
 
 .written-chat-workbench .wsl-section-chevron {
@@ -158,7 +204,7 @@
   color: var(--sp-gold);
 }
 
-/* ---- Sortable 4-section drag handle & explicit up/down controls --------- */
+/* ---- Sortable 5-section drag handle & explicit up/down controls --------- */
 
 .written-chat-workbench .wsl-section[data-drop-target="true"] {
   border-top: 2px solid var(--sp-accent);
@@ -172,15 +218,32 @@
 .written-chat-workbench .wsl-section-reorder {
   display: inline-flex;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
   flex: none;
-  opacity: 0.55;
+  padding: 1px 3px;
+  border-radius: var(--sp-radius-s);
   transition: opacity 130ms var(--sp-ease-out-fast);
 }
 
-.written-chat-workbench .wsl-section-head:hover .wsl-section-reorder,
-.written-chat-workbench .wsl-section-head:focus-within .wsl-section-reorder {
-  opacity: 1;
+/* Desktop hover/focus reveal: positioned right-edge overlay inside .wsl-section-main so section titles never shift and ↓ never clips while Tab focus stays reachable. */
+@media (hover: hover) {
+  .written-chat-workbench .wsl-section-reorder {
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-end: 2px;
+    transform: translateY(-50%);
+    background: color-mix(in srgb, var(--sp-paper-sunken, var(--sp-paper)) 94%, transparent);
+    box-shadow: -8px 0 8px -4px color-mix(in srgb, var(--sp-paper-sunken, var(--sp-paper)) 92%, transparent);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .written-chat-workbench .wsl-section-head:hover .wsl-section-reorder,
+  .written-chat-workbench .wsl-section-head:focus-within .wsl-section-reorder,
+  .written-chat-workbench .wsl-section[data-dragging="true"] .wsl-section-reorder {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 .written-chat-workbench .wsl-section-drag-grip {
@@ -189,10 +252,14 @@
   justify-content: center;
   width: 14px;
   height: 22px;
-  color: var(--sp-ink-2);
+  color: var(--sp-ink-3);
   cursor: grab;
   flex: none;
   user-select: none;
+}
+
+.written-chat-workbench .wsl-section-drag-grip:hover {
+  color: var(--sp-ink);
 }
 
 .written-chat-workbench .wsl-section-drag-grip:active {
@@ -204,24 +271,6 @@
   align-items: center;
   gap: 1px;
   flex: none;
-}
-
-/* Bear B2 + M1: on pointer/hover desktops collapse low-frequency ↑/↓ buttons until hover/focus-within (keep Tab-focusable, zero display:none); touch keeps them always visible. */
-@media (hover: hover) {
-  .written-chat-workbench .wsl-section-move-btns {
-    max-width: 0;
-    opacity: 0;
-    overflow: hidden;
-    transition:
-      max-width 150ms var(--sp-ease-out-fast),
-      opacity 130ms var(--sp-ease-out-fast);
-  }
-
-  .written-chat-workbench .wsl-section-head:hover .wsl-section-move-btns,
-  .written-chat-workbench .wsl-section-head:focus-within .wsl-section-move-btns {
-    max-width: 44px;
-    opacity: 1;
-  }
 }
 
 .written-chat-workbench .wsl-section-move-btn {
@@ -658,22 +707,33 @@
   width: 1px;
   border-radius: 1px;
   background: var(--sp-line-strong);
-  opacity: 0.62;
+  opacity: 0.72;
   pointer-events: none;
   transition: background-color 140ms var(--sp-ease-out-fast), opacity 140ms var(--sp-ease-out-fast);
 }
 
-.written-chat-workbench .wsl-ws-group[data-has-selected="true"] > .wsl-ws-body .wsl-ws-children::before {
-  background: color-mix(in srgb, var(--sp-selected-bar) 42%, var(--sp-line-strong));
-  opacity: 0.88;
+.written-chat-workbench .wsl-ws-group[data-has-selected="true"] > .wsl-ws-body .wsl-ws-children::before,
+.written-chat-workbench .wsl-expandable-item[data-has-selected="true"] > .wsl-row-subbody .wsl-sublist::before {
+  background: color-mix(in srgb, var(--sp-selected-bar) 48%, var(--sp-line-strong));
+  opacity: 0.92;
 }
 
-:root[data-sp-theme="night"] .written-chat-workbench .wsl-ws-group[data-has-selected="true"] > .wsl-ws-body .wsl-ws-children::before {
-  background: color-mix(in srgb, var(--sp-gold) 44%, var(--sp-line-strong));
+:root[data-sp-theme="night"] .written-chat-workbench .wsl-ws-group[data-has-selected="true"] > .wsl-ws-body .wsl-ws-children::before,
+:root[data-sp-theme="night"] .written-chat-workbench .wsl-expandable-item[data-has-selected="true"] > .wsl-row-subbody .wsl-sublist::before {
+  background: color-mix(in srgb, var(--sp-gold) 48%, var(--sp-line-strong));
 }
 
 .written-chat-workbench .wsl-row--nested .wsl-row-main {
-  padding: 6px 8px;
+  padding: 5px 8px;
+}
+
+.written-chat-workbench .wsl-row--nested .wsl-title {
+  font-size: var(--sp-text-data-small);
+  font-weight: 500;
+}
+
+.written-chat-workbench .wsl-row--nested[data-selected="true"] .wsl-title {
+  font-weight: 600;
 }
 
 .written-chat-workbench .wsl-row--nested .wsl-actions {
@@ -744,6 +804,10 @@
   gap: 1px;
 }
 
+.written-chat-workbench .wsl-sublist::before {
+  left: 12.5px;
+}
+
 .written-chat-workbench .wsl-subrow-item {
   display: flex;
   min-width: 0;
@@ -756,12 +820,12 @@
   gap: 6px;
   width: 100%;
   min-width: 0;
-  min-height: 26px;
-  padding: 3px 7px;
+  min-height: 24px;
+  padding: 2px 7px;
   border: 0;
   border-radius: var(--sp-radius-s);
   background: transparent;
-  color: var(--sp-ink-2);
+  color: var(--sp-ink-3);
   font: inherit;
   font-size: var(--sp-text-data-tiny);
   line-height: 1.35;
@@ -825,25 +889,21 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--sp-ink);
+  color: var(--sp-ink-2);
   font-weight: 500;
 }
 
 .written-chat-workbench .wsl-subrow[data-tone="idle"] .wsl-subrow-name {
-  color: var(--sp-ink-2);
+  color: var(--sp-ink-3);
   font-weight: 400;
 }
 
 .written-chat-workbench .wsl-subrow-tag {
   flex: none;
   white-space: nowrap;
-  padding: 0 5px;
-  border-radius: var(--sp-radius-pill);
-  background: var(--sp-surface-2);
-  border: 1px solid color-mix(in srgb, var(--sp-line) 75%, transparent);
-  color: var(--sp-ink-2);
+  color: var(--sp-ink-3);
   font-size: 10.5px;
-  line-height: 1.45;
+  line-height: 1.4;
 }
 
 .written-chat-workbench .wsl-subrow-quota {
@@ -920,6 +980,9 @@
 @container sld-list (max-width: 268px) {
   .written-chat-workbench .wsl-sublist {
     padding-left: 14px;
+  }
+  .written-chat-workbench .wsl-sublist::before {
+    left: 7px;
   }
   .written-chat-workbench .wsl-subrow-tag {
     padding: 0 4px;
@@ -1003,22 +1066,23 @@
 }
 
 .written-chat-workbench .wsl-row[data-selected="true"] {
-  background: var(--sp-raised-hover);
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--sp-selected-bar) 48%, var(--sp-line-strong)),
-    0 1px 3px rgba(47, 41, 35, 0.1);
+  background: var(--sp-selected);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sp-selected-bar) 26%, transparent);
 }
 
 :root[data-sp-theme="night"] .written-chat-workbench .wsl-row[data-selected="true"] {
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--sp-selected-bar) 56%, var(--sp-line-strong)),
-    0 2px 6px rgba(0, 3, 16, 0.36);
+  background: var(--sp-selected);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sp-gold) 30%, transparent);
 }
 
 .written-chat-workbench .wsl-row[data-selected="true"]::before {
   background: var(--sp-selected-bar);
-  top: 3px;
-  bottom: 3px;
+  top: 4px;
+  bottom: 4px;
+}
+
+:root[data-sp-theme="night"] .written-chat-workbench .wsl-row[data-selected="true"]::before {
+  background: var(--sp-gold);
 }
 
 .written-chat-workbench .wsl-row-main {
@@ -1158,7 +1222,7 @@
   white-space: nowrap;
   color: var(--sp-ink);
   font-size: var(--sp-text-data);
-  font-weight: 500;
+  font-weight: 600;
   line-height: 1.4;
 }
 
@@ -1467,7 +1531,7 @@
   }
 }
 
-/* ---- Line 2: Focus Summary (No Technical ID Noise) ---------------------- */
+/* ---- Line 2: Focus Summary (Tier 2 De-Noised Plain Meta) ---------------- */
 
 .written-chat-workbench .wsl-line2 {
   display: flex;
@@ -1475,9 +1539,24 @@
   gap: 5px;
   min-width: 0;
   padding-left: 18px;
-  color: var(--sp-ink-2);
+  color: var(--sp-ink-3);
   font-size: var(--sp-text-data-tiny);
   line-height: 1.4;
+}
+
+:root[data-sp-theme="night"] .written-chat-workbench .wsl-line2 {
+  color: color-mix(in srgb, var(--sp-ink-2) 86%, transparent);
+}
+
+.written-chat-workbench .wsl-media-body .written-telemetry-chip {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--sp-ink-3);
+}
+
+:root[data-sp-theme="night"] .written-chat-workbench .wsl-media-body .written-telemetry-chip {
+  color: color-mix(in srgb, var(--sp-ink-2) 84%, transparent);
 }
 
 .written-chat-workbench .wsl-summary {
@@ -1792,6 +1871,8 @@
   .written-chat-workbench .wsl-section-body,
   .written-chat-workbench .wsl-section-toggle,
   .written-chat-workbench .wsl-section-chevron,
+  .written-chat-workbench .wsl-section-icon,
+  .written-chat-workbench .wsl-section-reorder,
   .written-chat-workbench .wsl-section-action .sp-button,
   .written-chat-workbench .wsl-cta-row,
   .written-chat-workbench .wsl-ws-head,
@@ -1826,6 +1907,8 @@
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-section-body,
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-section-toggle,
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-section-chevron,
+:root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-section-icon,
+:root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-section-reorder,
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-section-action .sp-button,
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-cta-row,
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-ws-head,

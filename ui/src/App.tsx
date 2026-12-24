@@ -461,6 +461,8 @@ export function App() {
   const activeSectionRef = useRef<MainAppSection>(activeSection);
   activeSectionRef.current = activeSection;
   const viewVisibleRef = useRef(viewVisible);
+  const documentHiddenRef = useRef(documentHidden);
+  documentHiddenRef.current = documentHidden;
   const chatDetailVisibleRef = useRef(chatDetailVisible);
   chatDetailVisibleRef.current = chatDetailVisible;
   const chatSelectedIdRef = useRef<string | null>(chatSelectedId);
@@ -536,11 +538,17 @@ export function App() {
       chatDetailVisibleRef.current = true;
       setChatDetailVisible(true);
     }
+    // Explicit user click inside the visible chat view proves active viewing even on occluded macOS/CDP windows (UX-03).
+    const effectiveHidden = viewVisibleRef.current ? false : Boolean(documentHiddenRef.current);
+    if (viewVisibleRef.current && documentHiddenRef.current) {
+      documentHiddenRef.current = false;
+      setDocumentHidden(false);
+    }
     unreadTrackerRef.current?.selectSession(nextId, {
       viewVisible: viewVisibleRef.current,
       activeSection: activeSectionRef.current,
       detailVisible: nextDetailVisible,
-      documentHidden: typeof document !== "undefined" ? Boolean(document.hidden) : false,
+      documentHidden: effectiveHidden,
     });
   }, []);
 
@@ -1329,6 +1337,7 @@ export function App() {
   useEffect(() => {
     const onVisibility = () => {
       const hidden = Boolean(document.hidden);
+      documentHiddenRef.current = hidden;
       setDocumentHidden(hidden);
       if (
         shouldRefreshCatalogOnDocumentVisible({
@@ -1342,9 +1351,19 @@ export function App() {
         void refreshCatalogRef.current?.();
       }
     };
+    const onUserInteraction = () => {
+      if (viewVisibleRef.current && documentHiddenRef.current) {
+        documentHiddenRef.current = false;
+        setDocumentHidden(false);
+      }
+    };
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pointerdown", onUserInteraction, { capture: true, passive: true });
+    window.addEventListener("keydown", onUserInteraction, { capture: true, passive: true });
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pointerdown", onUserInteraction, true);
+      window.removeEventListener("keydown", onUserInteraction, true);
     };
   }, []);
 

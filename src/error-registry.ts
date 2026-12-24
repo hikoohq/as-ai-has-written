@@ -78,6 +78,7 @@ export const PLUGIN_ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   { code: 'TOOL_CONFLICT', ref: 'AW-1646', categories: ['INVALID_ARGUMENT'], retryable: false },
   { code: 'TOOL_NOT_FOUND', ref: 'AW-1652', categories: ['NOT_FOUND'], retryable: false },
   { code: 'USER_QUEUE_CANCELLED', ref: 'AW-1800', categories: ['CONFLICT'], retryable: false },
+  { code: 'EXTERNAL_MCP_DISABLED', ref: 'AW-1850', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'WORKSPACE_ACTIVE_SESSIONS', ref: 'AW-1661', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'WORKSPACE_BOUND_TO_GROUP', ref: 'AW-1673', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'WORKSPACE_HAS_RELAY_THREADS', ref: 'AW-1687', categories: ['FAILED_PRECONDITION'], retryable: false },

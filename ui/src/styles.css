@@ -259,6 +259,9 @@ body {
   .written-detail-bar .relay-isolation-meta-btn {
     display: none;
   }
+  .written-detail-bar .relay-narrow-policy-chip {
+    display: inline-flex;
+  }
 }
 
 /* Keep PaperCard titles readable (never crushed to 4-5 letters by avatar + status + badge)
@@ -5640,6 +5643,108 @@ b .written-mention-inline {
 .relay-sync-chip {
   border-style: dashed;
   color: var(--sp-ink-3);
+}
+
+.relay-external-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--sp-tone-info-border, var(--sp-line-strong));
+  background: var(--sp-tone-info-soft, var(--sp-paper-deep));
+  color: var(--sp-tone-info-ink, var(--sp-ink-2));
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  line-height: 1.5;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.relay-external-chip > .icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.relay-identity-status-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.relay-narrow-policy-chip {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 8px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 999px;
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.relay-narrow-policy-chip > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.relay-narrow-policy-chip.is-isolated {
+  border-color: var(--sp-tone-ok-border);
+  background: var(--sp-tone-ok-soft);
+  color: var(--sp-tone-ok-ink);
+  font-weight: 600;
+}
+
+.relay-narrow-policy-chip.is-isolated .relay-isolation-dot {
+  background: var(--sp-tone-ok);
+}
+
+.relay-ext-author {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--sp-tone-info-ink, var(--sp-ink-2));
+  font-weight: 600;
+}
+
+.relay-ext-author-icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.spt-root .spt-message.is-user.relay-msg-external-user {
+  --spt-self-ink: var(--sp-ink);
+  --spt-self-bubble: var(--sp-tone-info-soft, var(--sp-paper-raised));
+}
+
+.spt-root .spt-message.is-user.relay-msg-external-user .spt-bubble.relay-external-user-bubble {
+  border: 1px solid var(--sp-tone-info-border, var(--sp-line-strong));
+  border-inline-start: 3px solid var(--sp-tone-info, var(--sp-accent));
+  background: var(--sp-tone-info-soft, var(--sp-paper-raised));
+  color: var(--sp-ink);
+  border-radius: 0.42rem 1rem 1rem 1rem;
+}
+
+.spt-root[data-spt-layout="editorial"] .spt-message.is-user.relay-msg-external-user .spt-bubble.relay-external-user-bubble {
+  border-inline-start: 3px solid var(--sp-tone-info, var(--sp-accent));
+  background: var(--sp-tone-info-soft, var(--sp-paper-raised));
+  color: var(--sp-ink);
 }
 
 .relay-handoff-divider {

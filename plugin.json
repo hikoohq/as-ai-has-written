@@ -36,6 +36,9 @@
         "evaluation.groups.inspect",
         "evaluation.localSubjects.list",
         "relay.importHandoff",
+        "externalMcp.tools",
+        "externalMcp.call",
+        "externalMcp.cancel",
         "hostMcp.catalog"
       ]
     },

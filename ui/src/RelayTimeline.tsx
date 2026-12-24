@@ -127,17 +127,36 @@ const RelayUserRow = memo(function RelayUserRow({
   ctx: RelayRowContext;
 }) {
   useUiLocale();
-  const author = t("written.relay.me", "我");
+  const isExternal = Boolean(ev.externalSource);
+  const clientName = ev.externalSource?.clientName?.trim() || "";
+  const authorText = isExternal
+    ? clientName || t("written.relay.externalClientFallback", "外部客户端")
+    : t("written.relay.me", "我");
+  const authorNode = isExternal ? (
+    <span className="relay-ext-author">
+      <Icon name="external" className="icon relay-ext-author-icon" />
+      <span>{authorText}</span>
+    </span>
+  ) : (
+    authorText
+  );
   return (
     <TranscriptMessage
       role="user"
       day={day}
       dataMsgId={`seq:${ev.seq}`}
+      className={isExternal ? "relay-msg-external-user" : undefined}
+      bubbleClassName={isExternal ? "relay-external-user-bubble" : undefined}
       quoteFlashed={quoteFlashed}
       actionsOpen={actionsOpen}
-      author={author}
+      author={authorNode}
       meta={
         <>
+          {isExternal && clientName && (
+            <StatusBadge tone="info" plain>
+              {t("written.relay.externalBadge", "外部派发")}
+            </StatusBadge>
+          )}
           {replying ? (
             <StatusBadge tone="working" plain>
               {t("written.queue.replyingBadge", "正在回复")}
@@ -156,7 +175,7 @@ const RelayUserRow = memo(function RelayUserRow({
         ev.quotes?.length ? <TranscriptQuoteList quotes={ev.quotes} onJump={ctx.onJumpToQuote} /> : undefined
       }
       actions={
-        <RowActions seq={ev.seq} author={author} text={ev.text} quotes={ev.quotes} quoteOnly={ev.xQuoteOnly} ctx={ctx} />
+        <RowActions seq={ev.seq} author={authorText} text={ev.text} quotes={ev.quotes} quoteOnly={ev.xQuoteOnly} ctx={ctx} />
       }
     >
       {!(ev.xQuoteOnly && ev.quotes?.length) && !(ev.xAttachmentOnly && ev.attachments?.length) && (

@@ -314,6 +314,13 @@ export function resolveIdentityQuotaScope(
   return harnessId ? { scope: "harness", id: harnessId } : null;
 }
 
+function quotaSnapshotDegradationRank(snapshot: UnifiedQuotaSnapshot): number {
+  if (snapshot.errorKind && !snapshot.stale && snapshot.errorKind !== "transient") return 3;
+  if (snapshot.state === "exhausted") return 2;
+  if (snapshot.stale || snapshot.errorKind === "transient") return 1;
+  return 0;
+}
+
 export function mergeQuotaSnapshot(
   prev: QuotaSnapshotMap,
   scope: string | undefined,
@@ -333,7 +340,18 @@ export function mergeQuotaSnapshot(
   if (existing) {
     const prevMs = Date.parse(existing.checkedAt);
     const nextMs = Date.parse(unified.checkedAt);
-    if (Number.isFinite(prevMs) && (!Number.isFinite(nextMs) || nextMs <= prevMs)) return prev;
+    if (Number.isFinite(prevMs)) {
+      if (!Number.isFinite(nextMs) || nextMs < prevMs) return prev;
+      if (nextMs === prevMs) {
+        // #170: allow one-way authoritative degradation on equal checkedAt
+        // (deterministic error > exhausted > stale/transient > ok/low), never late ok regression.
+        const prevRank = quotaSnapshotDegradationRank(existing);
+        const nextRank = quotaSnapshotDegradationRank(unified);
+        const allowEqualTs =
+          nextRank > prevRank || (nextRank === 3 && prevRank === 3 && unified.errorKind !== existing.errorKind);
+        if (!allowEqualTs) return prev;
+      }
+    }
   }
   const next = new Map(prev);
   next.set(key, unified);

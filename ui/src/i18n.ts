@@ -3990,6 +3990,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.channels.field.secretaryMissingShort": { "zh-CN": "已移除的秘书", en: "Removed secretary" },
 
   // Wave C1: Persistent quota pill, role-first tier cards, stateless memory mode, busy send, collaboration
+  "written.delivery.reasonScheduledTask": { "zh-CN": "定时任务投递失败", en: "Scheduled task delivery failed" },
+  "written.delivery.reasonMemberDisabled": { "zh-CN": "该成员已停用，未执行投递", en: "Member is disabled; delivery skipped" },
   "written.quota.memberRemPct": { "zh-CN": "剩 {pct}%", en: "{pct}% left" },
   "written.quota.memberRemBalance": { "zh-CN": "剩 {value}", en: "{value} left" },
   "written.fallback.chain.tierLabel": { "zh-CN": "身份降级梯队", en: "Identity Fallback Tier" },

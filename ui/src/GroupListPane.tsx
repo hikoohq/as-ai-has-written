@@ -28,7 +28,7 @@ import {
   type QuotaPoolAccountSummary,
   type QuotaSnapshotMap,
 } from "./identity-options.js";
-import { formatMemberQuotaPill } from "./quota-alert-model.js";
+import { formatSidebarQuotaPill } from "./quota-alert-model.js";
 import {
   compareSidebarEntries,
   describeCollapsedWorkspaceStatus,
@@ -87,7 +87,6 @@ import {
   secretarySelection,
   type CliGroup,
   type GroupSummary,
-  type HarnessSessionMetrics,
   type IdleAlertItem,
   type ListPrefs,
   type RelayThreadSummary,
@@ -127,7 +126,7 @@ function resolveSidebarQuotaBadge(
 ): SidebarQuotaBadge | undefined {
   if (!source) return undefined;
   const option = toIdentityOption(source, quotaMap, undefined, quotaAccounts);
-  const pill = formatMemberQuotaPill(option.quota, option.quotaFullSnapshot);
+  const pill = formatSidebarQuotaPill(option.quota, option.quotaFullSnapshot);
   if (!pill) return undefined;
   return {
     text: pill.compactLabel,

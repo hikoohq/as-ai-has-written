@@ -230,13 +230,13 @@ export function useWorkspaceData({
           }
           return;
         }
-        const seen = new Set(latest.events.map((e) => e.seq));
-        const prepend = older.events.filter((e) => !seen.has(e.seq) && e.seq < currentOldest);
-        const nextOldest =
-          older.oldestSeq ?? (prepend.length > 0 ? prepend[0]!.seq : latest.oldestSeq);
+        // #172 B03: Preserve cross-page delivery/ack receipts whose seq >= currentOldest while merging sorted & deduped.
+        const merged = mergeChatEventsBySeq(older.events, latest.events);
+        const oldestOlderMsgSeq = older.events.find((e) => e.type === "message")?.seq ?? older.events[0]?.seq;
+        const nextOldest = older.oldestSeq ?? oldestOlderMsgSeq ?? latest.oldestSeq;
         const next: ChatListResponse = {
           ...latest,
-          events: prepend.length ? [...prepend, ...latest.events] : latest.events,
+          events: merged.events,
           hasMore: Boolean(older.hasMore),
           oldestSeq: nextOldest,
           totalMessages: older.totalMessages ?? latest.totalMessages,
@@ -1058,13 +1058,10 @@ export function useWorkspaceData({
             },
           );
           const attemptedKeys = Array.isArray(res?.attemptedKeys) ? res.attemptedKeys : null;
-          const failedKeySet = new Set(Array.isArray(res?.failedKeys) ? res.failedKeys : []);
           let freshCount = 0;
           if (Array.isArray(res?.snapshots) && res.snapshots.length > 0) {
             mergeQuotaSnapshots?.(res.snapshots);
-            const refreshedKeys = selectRefreshedWorkspaceQuotaKeys(res.snapshots, prevCheckedAtByKey).filter(
-              (refreshedKey) => !failedKeySet.has(refreshedKey),
-            );
+            const refreshedKeys = selectRefreshedWorkspaceQuotaKeys(res.snapshots, prevCheckedAtByKey);
             freshCount = refreshedKeys.length;
             for (const refreshedKey of refreshedKeys) {
               autoQuota.markRefreshed(refreshedKey);
@@ -1088,7 +1085,6 @@ export function useWorkspaceData({
             target: "members",
             totalSnapshots: total,
             freshCount,
-            failedCount: failedKeySet.size,
             hasPriorCache,
           });
           onStatus(feedback.text, feedback.error);

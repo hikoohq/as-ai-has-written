@@ -1494,6 +1494,13 @@ export function labelForSecretaryState(state: string, busy = false): string {
 }
 
 export function friendlyDeliveryReason(reason: string, uncertain = false): string {
+  const trimmed = reason.trim();
+  if (trimmed === "SCHEDULED_TASK") {
+    return t("written.delivery.reasonScheduledTask", "定时任务投递失败");
+  }
+  if (trimmed === "MEMBER_DISABLED") {
+    return t("written.delivery.reasonMemberDisabled", "该成员已停用，未执行投递");
+  }
   return formatFriendlyDeliveryReason(reason, uncertain);
 }
 

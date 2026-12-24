@@ -180,13 +180,11 @@ export interface QuotaRefreshBatchResult {
   failedKeys: string[];
 }
 
-function quotaRefreshResult(attemptedKeys: string[], snapshots: UnifiedQuotaSnapshot[]): QuotaRefreshBatchResult {
-  const returned = new Map(snapshots.map(snapshot => [scopeKey(snapshotScope(snapshot)), snapshot]));
-  const failedKeys = attemptedKeys.filter(key => {
-    const snapshot = returned.get(key);
-    return !snapshot || Boolean(snapshot.errorKind && !snapshot.stale);
-  });
-  return { snapshots, attemptedKeys, failedKeys };
+function isOutdatedQuotaRefresh(current: UnifiedQuotaSnapshot, incoming: UnifiedQuotaSnapshot) {
+  const currentMs = Date.parse(current.checkedAt), incomingMs = Date.parse(incoming.checkedAt);
+  if (Number.isFinite(currentMs) && (!Number.isFinite(incomingMs) || incomingMs < currentMs)) return true;
+  if (incomingMs !== currentMs || incoming.stale || incoming.errorKind || incoming.state === 'exhausted') return false;
+  return isBlockingExhaustion(current) || Boolean(current.errorKind && current.errorKind !== 'transient' && !current.stale);
 }
 
 export type QuotaAlertMeta = { level: QuotaAlertLevel; windowKey: string; resetsAt?: string; clearedAtMs?: number };
@@ -547,32 +545,42 @@ export class GatewayQuota {
 
   async syncAll() { await Promise.all([this.syncGateways(), this.syncCore()]); }
 
+  private applyRefreshedSnapshots(snapshots: UnifiedQuotaSnapshot[], payload: unknown, notify = false) {
+    let changed = notify, recovered = false;
+    for (const snapshot of snapshots) {
+      const current = this.snapshots.get(scopeKey(snapshotScope(snapshot)));
+      if (current && (isOutdatedQuotaRefresh(current, snapshot) || isDeepStrictEqual(current, snapshot))) continue;
+      if (this.update(snapshot) && !snapshot.stale && !snapshot.errorKind) recovered = true;
+      changed = true;
+    }
+    if (changed) this.changed(payload);
+    if (recovered) this.resumeDeliveries();
+  }
+
+  private quotaRefreshResult(attemptedKeys: string[], replies: UnifiedQuotaSnapshot[]): QuotaRefreshBatchResult {
+    const replied = new Set(replies.map(snapshot => scopeKey(snapshotScope(snapshot))));
+    const snapshots: UnifiedQuotaSnapshot[] = [], failedKeys: string[] = [];
+    for (const key of attemptedKeys) {
+      const snapshot = replied.has(key) ? this.snapshots.get(key) : undefined;
+      if (snapshot) snapshots.push(snapshot);
+      if (!snapshot || (snapshot.errorKind && !snapshot.stale)) failedKeys.push(key);
+    }
+    return { snapshots, attemptedKeys, failedKeys };
+  }
+
   async refreshIds(rawIds: string[], { auto }: { auto?: boolean } = {}): Promise<QuotaRefreshBatchResult> {
     const ids = [...new Set(rawIds.filter(isValidHikooId))].slice(0, 200);
-    if (!ids.length || !this.hasProvider()) return quotaRefreshResult([], []);
+    if (!ids.length || !this.hasProvider()) return this.quotaRefreshResult([], []);
     const attemptedKeys = ids.map(id => scopeKey({ scope: 'gateway', id }));
     const clearedVersion = this.clearedGatewayVersion;
     const response = await this.query({ ids, refresh: true, ...(auto && { auto: true }) }).catch(() => undefined);
     if (this.disposed || clearedVersion !== this.clearedGatewayVersion || !Array.isArray(response?.snapshots))
-      return quotaRefreshResult(attemptedKeys, []);
+      return this.quotaRefreshResult(attemptedKeys, []);
     const requested = new Set(ids);
     const snapshots: UnifiedQuotaSnapshot[] = response.snapshots
       .filter(report => requested.has(report?.gatewayId)).map(gatewaySnapshot).filter(validSnapshot);
-    const result = quotaRefreshResult(attemptedKeys, snapshots);
-    let recovered = false;
-    let changed = !auto;
-    for (const [index, snapshot] of snapshots.entries()) {
-      const previous = this.snapshots.get(scopeKey(snapshotScope(snapshot)));
-      if (auto && previous && (Date.parse(previous.checkedAt) > Date.parse(snapshot.checkedAt) || isDeepStrictEqual(previous, snapshot))) {
-        snapshots[index] = previous;
-        continue;
-      }
-      if (this.update(snapshot)) recovered = true;
-      changed = true;
-    }
-    if (changed) this.changed({ ids });
-    if (recovered) this.resumeDeliveries();
-    return result;
+    this.applyRefreshedSnapshots(snapshots, { ids }, !auto);
+    return this.quotaRefreshResult(attemptedKeys, snapshots);
   }
 
   async refreshScopes(rawScopes: readonly QuotaScopeRef[], { auto }: { auto?: boolean } = {}): Promise<QuotaRefreshBatchResult> {
@@ -600,26 +608,11 @@ export class GatewayQuota {
       })),
     ]);
     const coreSnapshots = coreResults.filter((snapshot): snapshot is UnifiedQuotaSnapshot => snapshot !== undefined);
-    if (!this.disposed && coreSnapshots.length) {
-      let recovered = false;
-      let changed = false;
-      for (const snapshot of coreSnapshots) {
-        const existing = this.snapshots.get(scopeKey(snapshotScope(snapshot)));
-        const prevMs = existing ? Date.parse(existing.checkedAt) : NaN;
-        const nextMs = Date.parse(snapshot.checkedAt);
-        if (Number.isFinite(prevMs) && (!Number.isFinite(nextMs) || nextMs < prevMs)) continue;
-        if (!isDeepStrictEqual(existing, snapshot)) changed = true;
-        if (this.update(snapshot)) recovered = true;
-      }
-      if (changed) this.changed({ scopes: coreSnapshots.map(snapshotScope) });
-      if (recovered) this.resumeDeliveries();
-    }
-    const coreResult = quotaRefreshResult([...coreScopes.keys()], coreSnapshots);
-    return {
-      snapshots: [...gatewayResult.snapshots, ...coreResult.snapshots],
-      attemptedKeys: [...gatewayResult.attemptedKeys, ...coreResult.attemptedKeys],
-      failedKeys: [...gatewayResult.failedKeys, ...coreResult.failedKeys],
-    };
+    if (!this.disposed) this.applyRefreshedSnapshots(coreSnapshots, { scopes: coreSnapshots.map(snapshotScope) });
+    return this.quotaRefreshResult(
+      [...gatewayResult.attemptedKeys, ...coreScopes.keys()],
+      [...gatewayResult.snapshots, ...coreSnapshots],
+    );
   }
 
   private clearGateways() {

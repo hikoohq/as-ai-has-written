@@ -34,7 +34,7 @@ export function NoticeSvgIcon({
   kind,
   className = "sn-icon",
 }: {
-  kind: "check" | "clock" | "collab" | "handoff" | "warn" | "error" | "slash" | "arrow" | "shield";
+  kind: "check" | "clock" | "collab" | "handoff" | "warn" | "error" | "slash" | "arrow";
   className?: string;
 }) {
   switch (kind) {
@@ -90,14 +90,6 @@ export function NoticeSvgIcon({
       return (
         <svg className={className} viewBox="0 0 16 16" aria-hidden="true">
           <path d="M5 3.5l5 4.5-5 4.5" />
-        </svg>
-      );
-    case "shield":
-      return (
-        <svg className={className} viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M8 2.2l5 2v3.7c0 3.1-2.1 5.3-5 6.1-2.9-.8-5-3-5-6.1V4.2z" />
-          <path d="M8 5.6v2.8" />
-          <circle cx="8" cy="10.4" r="0.55" fill="currentColor" stroke="none" />
         </svg>
       );
   }

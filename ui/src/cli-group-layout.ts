@@ -1171,6 +1171,41 @@ function mergeExitedIntoSession(
   };
 }
 
+export function recordCliSessionExit(exitLedger: CliTerminalExitLedger, ev: TerminalExitEvent): void {
+  if (!ev?.terminalId || ev.workbench !== true) return;
+  exitLedger.set(ev.terminalId, ev);
+}
+
+export function recordCliSessionKilled(exitLedger: CliTerminalExitLedger, terminalId: string): void {
+  if (!terminalId) return;
+  exitLedger.set(terminalId, {
+    terminalId,
+    workbench: true,
+    exitCode: null,
+    signal: null,
+    removed: true,
+    exitedAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * #171 B2: External ledger pruning called outside React state updaters once a clean
+ * `terminal.list` snapshot arrives with no in-flight mutations. Reclaims both confirmed
+ * exited terminals and vanished (removed or background-reaped) terminal entries.
+ */
+export function pruneCliExitLedger(
+  exitLedger: CliTerminalExitLedger,
+  incoming: readonly TerminalSessionInfo[],
+): void {
+  const incomingById = new Map(incoming.map((s) => [s.terminalId, s]));
+  for (const [id] of exitLedger.entries()) {
+    const row = incomingById.get(id);
+    if (!row || row.status === "exited") {
+      exitLedger.delete(id);
+    }
+  }
+}
+
 /**
  * #171: Applies a launched/opened workbench terminal session without ever regressing a terminal
  * that already recorded an `exited` or `removed` terminal.exit event in `exitLedger` or state.
@@ -1228,10 +1263,10 @@ export function applyCliSessionStateToList(
 export function applyCliSessionExitToList(
   prev: readonly TerminalSessionInfo[],
   ev: TerminalExitEvent,
-  exitLedger: CliTerminalExitLedger,
+  exitLedger?: CliTerminalExitLedger,
 ): TerminalSessionInfo[] {
   if (!ev?.terminalId || ev.workbench !== true) return prev as TerminalSessionInfo[];
-  exitLedger.set(ev.terminalId, ev);
+  if (exitLedger) recordCliSessionExit(exitLedger, ev);
   if (ev.removed === true) {
     return prev.filter((s) => s.terminalId !== ev.terminalId);
   }
@@ -1245,30 +1280,25 @@ export function applyCliSessionExitToList(
 export function applyCliSessionKilledToList(
   prev: readonly TerminalSessionInfo[],
   terminalId: string,
-  exitLedger: CliTerminalExitLedger,
+  exitLedger?: CliTerminalExitLedger,
 ): TerminalSessionInfo[] {
   if (!terminalId) return prev as TerminalSessionInfo[];
-  exitLedger.set(terminalId, {
-    terminalId,
-    workbench: true,
-    exitCode: null,
-    signal: null,
-    removed: true,
-    exitedAt: new Date().toISOString(),
-  });
+  if (exitLedger) recordCliSessionKilled(exitLedger, terminalId);
   return prev.filter((s) => s.terminalId !== terminalId);
 }
 
 /**
- * #171: Reconciles a `terminal.list` snapshot against local mutations & `exitLedger` so a slow
- * `terminal.list` response never regresses an exited/removed terminal back to `running` or drops
- * a session that opened while the list request was in flight.
+ * #171 B10 & B2: Pure reconciler for a `terminal.list` snapshot against local mutations &
+ * `exitLedger`. Never mutates `exitLedger`, never regresses exited/removed terminals to `running`,
+ * never regresses a newer running `activity`/`lastOutputAt` (e.g. `awaiting-input`) back to an
+ * older snapshot while mutations were in flight, and preserves sessions opened in flight.
  */
 export function reconcileCliSessionsFromList(
   prev: readonly TerminalSessionInfo[],
   incoming: readonly TerminalSessionInfo[],
-  exitLedger: CliTerminalExitLedger,
+  exitLedger: ReadonlyMap<string, TerminalExitEvent>,
   mutatedInFlight: boolean,
+  stateMutatedIds?: ReadonlySet<string>,
 ): TerminalSessionInfo[] {
   const prevById = new Map(prev.map((s) => [s.terminalId, s]));
   const incomingIds = new Set<string>();
@@ -1294,10 +1324,31 @@ export function reconcileCliSessionsFromList(
       });
       continue;
     }
-    out.push(s);
-    if (recordedExit && s.status === "exited" && !mutatedInFlight) {
-      exitLedger.delete(s.terminalId);
+    if (mutatedInFlight && existing && existing.status === "running" && s.status === "running") {
+      const prevOutMs = existing.lastOutputAt ? Date.parse(existing.lastOutputAt) : NaN;
+      const inOutMs = s.lastOutputAt ? Date.parse(s.lastOutputAt) : NaN;
+      const incomingStrictlyNewer =
+        Number.isFinite(inOutMs) && Number.isFinite(prevOutMs) && inOutMs > prevOutMs;
+      const existingStrictlyNewer =
+        Number.isFinite(prevOutMs) && (!Number.isFinite(inOutMs) || prevOutMs > inOutMs);
+      const keepLocalActivity =
+        !incomingStrictlyNewer &&
+        (stateMutatedIds?.has(s.terminalId) ||
+          existingStrictlyNewer ||
+          (!stateMutatedIds &&
+            existing.activity === "awaiting-input" &&
+            s.activity !== "awaiting-input" &&
+            (!Number.isFinite(inOutMs) || prevOutMs >= inOutMs)));
+      if (keepLocalActivity) {
+        out.push({
+          ...s,
+          activity: existing.activity,
+          ...(existing.lastOutputAt ? { lastOutputAt: existing.lastOutputAt } : {}),
+        });
+        continue;
+      }
     }
+    out.push(s);
   }
 
   if (mutatedInFlight) {
@@ -1305,12 +1356,6 @@ export function reconcileCliSessionsFromList(
       if (incomingIds.has(existing.terminalId)) continue;
       if (exitLedger.get(existing.terminalId)?.removed === true) continue;
       out.push(existing);
-    }
-  } else {
-    for (const [id, exit] of exitLedger.entries()) {
-      if (exit.removed === true && !incomingIds.has(id)) {
-        exitLedger.delete(id);
-      }
     }
   }
 

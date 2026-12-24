@@ -1042,7 +1042,6 @@ export function SecretaryChatList({
     sessionKey,
     totalCount: orderedMessages.length,
     oldestItemKey: orderedMessages[0]?.id ?? null,
-    newestItemKey: orderedMessages[orderedMessages.length - 1]?.id ?? null,
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Infinity,
     minRequiredCount,

@@ -464,11 +464,10 @@ export type QuotaRefreshOutcome = "refreshed" | "partial" | "kept-cache" | "no-c
 export function resolveQuotaRefreshOutcome(input: {
   totalSnapshots: number;
   freshCount: number;
-  failedCount?: number;
   hasPriorCache: boolean;
 }): QuotaRefreshOutcome {
   if (input.totalSnapshots === 0) return "empty";
-  if (input.freshCount >= input.totalSnapshots && (input.failedCount ?? 0) === 0) return "refreshed";
+  if (input.freshCount >= input.totalSnapshots) return "refreshed";
   if (input.freshCount > 0) return "partial";
   return input.hasPriorCache ? "kept-cache" : "no-cache";
 }
@@ -485,7 +484,6 @@ export function formatQuotaRefreshFeedback(input: {
   target: "members" | "secretary";
   totalSnapshots: number;
   freshCount: number;
-  failedCount?: number;
   hasPriorCache: boolean;
 }): { text: string; error: boolean; outcome: QuotaRefreshOutcome } {
   const outcome = resolveQuotaRefreshOutcome(input);
@@ -500,7 +498,7 @@ export function formatQuotaRefreshFeedback(input: {
     };
   }
   if (outcome === "partial") {
-    const rest = Math.max(input.failedCount ?? 0, Math.max(0, input.totalSnapshots - input.freshCount));
+    const rest = Math.max(0, input.totalSnapshots - input.freshCount);
     return {
       outcome,
       error: true,

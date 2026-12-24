@@ -2248,7 +2248,8 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
 
         const qLow = subQuotaOf("m-low");
         assert.equal(qLow?.getAttribute("data-tone"), "low");
-        assert.match(qLow?.textContent ?? "", /12%/);
+        assert.match(qLow?.textContent ?? "", /剩 12%|12% left/, "UX-4: left-sidebar low quota must use unified remaining format without mixed-language window prefix");
+        assert.doesNotMatch(qLow?.textContent ?? "", /^7d /);
 
         const qBal = subQuotaOf("m-bal");
         assert.equal(qBal?.getAttribute("data-tone"), "ok");
@@ -2289,21 +2290,33 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
   });
 
   it("W1-4b (#172) regression: useProgressiveChatWindow keeps tail window on large top history prepend and expands under EXPAND_STEP_CHARS calling onBeforeExpand each frame", async () => {
+    const { computeNextProgressiveStep } = await import("./useProgressiveChatWindow.js");
+    // B06: single-step budget must check remaining budget before admitting next item (39,000 + 39,000 = 78,000 > 40,000 -> admit 1)
+    assert.equal(
+      computeNextProgressiveStep(100, 200, 45, () => 39_000),
+      101,
+      "B06: must not overshoot EXPAND_STEP_CHARS by admitting a second 39,000-char item",
+    );
+    // Single item larger than budget still guarantees forward progress (+1)
+    assert.equal(computeNextProgressiveStep(100, 200, 45, () => 80_000), 101);
+
     await withFakeDom(async ({ container, raf, createRoot }) => {
       let latestVisible = 0;
       let beforeExpandCalls = 0;
+      const expandFnRefs: Array<(n: number) => void> = [];
 
-      function Probe(props: { items: Array<{ id: string; len: number }> }) {
+      function Probe(props: { items: Array<{ id: string; len: number }>; minRequiredCount?: number }) {
         const res = useProgressiveChatWindow({
           sessionKey: "group:prepend-172",
           totalCount: props.items.length,
           oldestItemKey: props.items[0]?.id ?? null,
-          newestItemKey: props.items[props.items.length - 1]?.id ?? null,
           steadyCount: Number.POSITIVE_INFINITY,
+          minRequiredCount: props.minRequiredCount ?? 0,
           itemChars: (index) => props.items[props.items.length - 1 - index]!.len,
           onBeforeExpand: () => { beforeExpandCalls += 1; },
         });
         latestVisible = res.visibleCount;
+        expandFnRefs.push(res.expandToCount);
         return null;
       }
 
@@ -2315,23 +2328,25 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         });
         assert.equal(latestVisible, 10, "initial 10 short items hydrate immediately");
 
-        // Live tail append on hydrated conversation appears immediately without waiting for rAF
+        // Live tail append on hydrated conversation appears immediately without waiting for rAF and keeps expandToCount stable (B1)
+        const expandBeforeAppend = expandFnRefs.at(-1);
         const withLiveTail = [...initialItems, { id: "m-111", len: 500 }];
         await React.act(async () => {
           root.render(React.createElement(Probe, { items: withLiveTail }));
         });
         assert.equal(latestVisible, 11, "live tail append must appear immediately");
+        assert.equal(expandFnRefs.at(-1), expandBeforeAppend, "B1: live tail append must not recreate expandToCount");
 
-        // Prepend 100 large historical messages (10,000 chars each = 1,000,000 chars) at the top
+        // Prepend 100 large historical messages (10,000 chars each) WITH non-bottom saved anchor preload (minRequiredCount = 11 + 10 = 21) -> B06 must NOT jump to 21 synchronously before rAF!
         const olderItems = Array.from({ length: 100 }, (_, i) => ({ id: `m-${1 + i}`, len: 10_000 }));
         const prepended = [...olderItems, ...withLiveTail];
         await React.act(async () => {
-          root.render(React.createElement(Probe, { items: prepended }));
+          root.render(React.createElement(Probe, { items: prepended, minRequiredCount: 21 }));
         });
         assert.equal(
           latestVisible,
           11,
-          "#172: prepending 100 large history items must NOT synchronously jump visibleCount to 111 in one frame",
+          "B06/#172: prepending 100 large history items with non-bottom anchor preload must NOT jump synchronously before rAF",
         );
 
         // First animation frame expands by <= EXPAND_STEP_CHARS (4 * 10,000 = 40,000 chars) and calls onBeforeExpand
@@ -2346,6 +2361,142 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         });
         assert.equal(beforeExpandCalls, 2, "onBeforeExpand must fire before frame 2 expansion");
         assert.equal(latestVisible, 19, "frame 2 must add at most 4 items (40,000 chars budget)");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("W1-4a/4c B03 regression: loadOlderChat preserves cross-page delivery failure and ack receipts whose seq >= currentOldest so scheduled failure stays Tier 3", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { useWorkspaceData }, { classifyGroupSystemNotice }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./useWorkspaceData.js"),
+      import("./system-notice-tiers.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const groupObj = {
+        specVersion: "1" as const,
+        name: "Receipt Team",
+        leadMemberId: "lead",
+        rules: "",
+        members: [{ id: "lead", name: "Lead", role: "lead", harness: "codex-cli" }],
+      };
+      const initialPage = Array.from({ length: 100 }, (_, i) => {
+        const seq = i === 0 ? 2 : i + 4;
+        return {
+          type: "message" as const,
+          seq,
+          ts: "2026-12-24T00:00:00.000Z",
+          id: `m-${seq}`,
+          text: `msg ${seq}`,
+          from: "user",
+          mentions: [],
+          rootUserMessageId: `m-${seq}`,
+        };
+      });
+      const olderPageWithReceipts = [
+        {
+          type: "message" as const,
+          seq: 1,
+          ts: "2026-12-24T00:00:00.000Z",
+          id: "m-sched-1",
+          text: "@backend 【Hikoo 定时任务】cron-check\n\n检查状态",
+          from: "system",
+          mentions: ["backend"],
+          rootUserMessageId: "m-sched-1",
+        },
+        {
+          type: "delivery" as const,
+          seq: 3,
+          ts: "2026-12-24T00:00:01.000Z",
+          messageId: "m-sched-1",
+          to: "backend",
+          status: "failed" as const,
+          reason: "SCHEDULED_TASK",
+          xDeliveryError: { code: "MEMBER_DISABLED" },
+        },
+        {
+          type: "ack" as const,
+          seq: 4,
+          ts: "2026-12-24T00:00:02.000Z",
+          messageId: "m-sched-1",
+          from: "lead",
+        },
+      ];
+
+      const bridge = createFakeBridge(async (method, rawParams) => {
+        const params = (rawParams ?? {}) as Record<string, unknown>;
+        if (method === "groups.get") return { workspaceId: "ws-b03", group: groupObj, rootPath: "/ws/b03" };
+        if (method === "members.status") return { statuses: [] };
+        if (method === "progress.get") return { progress: null };
+        if (method === "docs.list") return { docs: [] };
+        if (method === "chat.list") {
+          if (typeof params.beforeSeq === "number") {
+            return {
+              group: groupObj,
+              events: olderPageWithReceipts,
+              cursors: {},
+              sending: [],
+              steering: [],
+              hasMore: false,
+              oldestSeq: 1,
+            };
+          }
+          return {
+            group: groupObj,
+            events: initialPage,
+            cursors: {},
+            sending: [],
+            steering: [],
+            hasMore: true,
+            oldestSeq: 2,
+          };
+        }
+        return {};
+      });
+
+      const summary: GroupSummary = { workspaceId: "ws-b03", name: "Receipt Team", rootPath: "/ws/b03", members: 1 };
+      const stableNoop = () => {};
+      const stableAsync = async () => {};
+      let hookState: ReturnType<typeof useWorkspaceData> | null = null;
+      function Probe() {
+        hookState = useWorkspaceData({
+          summary,
+          visible: true,
+          chatSignal: 0,
+          groupChangedSignal: 0,
+          docsSignal: 0,
+          progressSignal: 0,
+          statusSignal: 0,
+          onRefreshCatalog: stableAsync,
+          onStatus: stableNoop,
+          onNotice: stableNoop,
+        });
+        return null;
+      }
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, { children: React.createElement(Probe) }),
+            }),
+          );
+        });
+        await React.act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+        await React.act(async () => { await hookState!.loadOlderChat(); });
+
+        const events = hookState!.chat?.events ?? [];
+        assert.equal(events.length, 103, "B03: must keep older message plus cross-page failed delivery (seq=3) and ack (seq=4)");
+        assert.ok(events.some((e) => e.seq === 3 && e.type === "delivery"), "B03: cross-page delivery failure receipt must survive");
+        assert.ok(events.some((e) => e.seq === 4 && e.type === "ack"), "B03: cross-page ack receipt must survive");
+        const schedMsg = events.find((e) => e.type === "message" && e.id === "m-sched-1") as { from: string; text: string };
+        const schedDeliveries = events.filter((e) => e.type === "delivery" && e.messageId === "m-sched-1");
+        const cls = classifyGroupSystemNotice(schedMsg, schedDeliveries as never);
+        assert.equal(cls?.tier, 3, "B03: scheduled message with cross-page failure receipt must remain Tier 3");
       } finally {
         await React.act(async () => { root.unmount(); });
       }
@@ -2542,6 +2693,8 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
       const openGate = new Promise((resolve) => { releaseOpen = resolve; });
       const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
       const killedIds: string[] = [];
+      const statusCalls: Array<{ text: string; isError: boolean }> = [];
+      let killFailError: Error | null = null;
       let cliGroupsState: CliGroup[] = [existingGroup];
 
       const bridge = Object.assign(
@@ -2561,7 +2714,16 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
             cliGroupsState = [...cliGroupsState.filter((x) => x.id !== g.id), g];
             return { group: g, cliGroups: cliGroupsState };
           }
-          if (method === "terminal.kill") return { ok: true };
+          if (method === "terminal.kill") {
+            // Mirror vortex-of-ai TerminalService strictObject({ terminalId, attachId?, signal? })
+            const allowedKeys = new Set(["terminalId", "attachId", "signal"]);
+            const unknownKey = Object.keys(params).find((k) => !allowedKeys.has(k));
+            if (unknownKey) {
+              throw new Error(`INVALID_ARGUMENT terminal.kill: Unrecognized key: "${unknownKey}"`);
+            }
+            if (killFailError) throw killFailError;
+            return { killed: true };
+          }
           return {};
         }),
         { platform: "darwin" },
@@ -2611,7 +2773,7 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
                 sectionEpoch: 1,
                 onNavigateSection: noop,
                 onRefreshCatalog: stableRefreshCatalog,
-                onStatus: noop,
+                onStatus: (text: string, isError?: boolean) => { statusCalls.push({ text, isError: Boolean(isError) }); },
               }),
             }),
           }),
@@ -2664,16 +2826,64 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
           "#171: must NOT call cliGroups.save to resurrect deleted CLI group",
         );
         assert.equal(cliGroupsState.length, 0, "#171: deleted CLI group must remain deleted");
-        assert.ok(
-          rpcCalls.some(
-            (c) =>
-              c.method === "terminal.kill" &&
-              c.params.terminalId === "term-orphan-171" &&
-              c.params.remove === true,
-          ),
-          "#171: orphan terminal must be killed with remove:true when target group was deleted during launch",
+        const killCalls = rpcCalls.filter((c) => c.method === "terminal.kill");
+        assert.equal(killCalls.length, 1, "B02: orphan terminal must invoke terminal.kill once");
+        assert.deepEqual(
+          killCalls[0]!.params,
+          { terminalId: "term-orphan-171" },
+          "#171: terminal.kill must pass strictly { terminalId } without unknown key `remove`",
         );
-        assert.ok(killedIds.includes("term-orphan-171"));
+        assert.deepEqual(killedIds, ["term-orphan-171"]);
+
+        // B02 negative control: non-missing terminal.kill error must NOT silently call onCliSessionKilled and must surface error status
+        rpcCalls.length = 0;
+        killedIds.length = 0;
+        statusCalls.length = 0;
+        cliGroupsState = [existingGroup];
+        killFailError = new Error("INTERNAL: PTY busy");
+        let releaseOpen2!: (val: unknown) => void;
+        const openGate2 = new Promise((resolve) => { releaseOpen2 = resolve; });
+        const origInvoke = bridge.invoke;
+        bridge.invoke = (async (method: string, rawParams?: unknown) => {
+          if (method === "terminal.open") {
+            rpcCalls.push({ method, params: (rawParams ?? {}) as Record<string, unknown> });
+            return openGate2;
+          }
+          return origInvoke(method, rawParams as Record<string, unknown> | undefined);
+        }) as typeof bridge.invoke;
+        await React.act(async () => {
+          renderPage(root, cliGroupsState, { seq: 2, action: "write-code", cwd: "/repo/171" });
+        });
+        await React.act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+        const delBtn2 = findElements(container, (el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === "删除")[0];
+        assert.ok(delBtn2);
+        await React.act(async () => { dispatchClick(delBtn2); });
+        const confirmBtn2 = findElements(
+          doc.body,
+          (el) => el.tagName === "BUTTON" && el.classList.contains("sp-button--danger"),
+        )[0];
+        assert.ok(confirmBtn2);
+        await React.act(async () => { dispatchClick(confirmBtn2); });
+        await React.act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+        await React.act(async () => {
+          releaseOpen2({
+            session: {
+              terminalId: "term-orphan-busy",
+              kind: "shell",
+              title: "Shell",
+              cwd: "/repo/171",
+              cols: 80,
+              rows: 24,
+              status: "running",
+              activity: "idle",
+              createdAt: nowIso,
+              meta: { workbench: true, cliGroupId: "cli-target" },
+            },
+          });
+          await new Promise((r) => setTimeout(r, 30));
+        });
+        assert.deepEqual(killedIds, [], "B02: non-missing terminal.kill error must NOT silently hide running session");
+        assert.ok(statusCalls.some((s) => s.isError && /PTY busy/.test(s.text)), "B02: real kill failure must be surfaced");
       } finally {
         await React.act(async () => { root.unmount(); });
       }

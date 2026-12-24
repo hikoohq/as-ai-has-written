@@ -36,7 +36,10 @@ import {
   applyCliSessionStartedToList,
   applyCliSessionStateToList,
   consumeCliNavDedupe,
+  pruneCliExitLedger,
   reconcileCliSessionsFromList,
+  recordCliSessionExit,
+  recordCliSessionKilled,
   stripCliNavParamsFromHash,
   type CliNavDedupeRecord,
 } from "./cli-group-layout.js";
@@ -1194,6 +1197,7 @@ export function App() {
   }, [activeSection]);
 
   const cliExitLedgerRef = useRef<Map<string, TerminalExitEvent>>(new Map());
+  const cliStateEpochByIdRef = useRef<Map<string, number>>(new Map());
   const cliListSeqRef = useRef(0);
   const cliMutationEpochRef = useRef(0);
 
@@ -1207,8 +1211,19 @@ export function App() {
         if (reqSeq !== cliListSeqRef.current) return;
         if (!Array.isArray(res?.sessions)) return;
         const mutatedInFlight = cliMutationEpochRef.current !== startEpoch;
+        const exitLedgerSnapshot = new Map(cliExitLedgerRef.current);
+        let stateMutatedIds: Set<string> | undefined;
+        if (mutatedInFlight) {
+          stateMutatedIds = new Set<string>();
+          for (const [id, epoch] of cliStateEpochByIdRef.current.entries()) {
+            if (epoch > startEpoch) stateMutatedIds.add(id);
+          }
+        } else {
+          pruneCliExitLedger(cliExitLedgerRef.current, res.sessions);
+          cliStateEpochByIdRef.current.clear();
+        }
         setCliSessions((prev) =>
-          reconcileCliSessionsFromList(prev, res.sessions!, cliExitLedgerRef.current, mutatedInFlight),
+          reconcileCliSessionsFromList(prev, res.sessions!, exitLedgerSnapshot, mutatedInFlight, stateMutatedIds),
         );
       })
       .catch(() => undefined);
@@ -1217,12 +1232,16 @@ export function App() {
   const handleCliSessionStarted = useCallback((session: TerminalSessionInfo) => {
     if (session.meta?.workbench !== true) return;
     cliMutationEpochRef.current += 1;
-    setCliSessions((prev) => applyCliSessionStartedToList(prev, session, cliExitLedgerRef.current));
+    const exitLedgerSnapshot = new Map(cliExitLedgerRef.current);
+    setCliSessions((prev) => applyCliSessionStartedToList(prev, session, exitLedgerSnapshot));
   }, []);
 
   const handleCliSessionKilled = useCallback((terminalId: string) => {
+    if (!terminalId) return;
+    recordCliSessionKilled(cliExitLedgerRef.current, terminalId);
+    cliStateEpochByIdRef.current.delete(terminalId);
     cliMutationEpochRef.current += 1;
-    setCliSessions((prev) => applyCliSessionKilledToList(prev, terminalId, cliExitLedgerRef.current));
+    setCliSessions((prev) => applyCliSessionKilledToList(prev, terminalId));
   }, []);
 
   useEffect(() => {
@@ -1230,20 +1249,24 @@ export function App() {
   }, [refreshCliSessions]);
 
   useUiEvent<TerminalOpenedEvent>("terminal.opened", (ev) => {
-    if (!ev?.session || ev.session.meta?.workbench !== true) return;
+    if (!ev?.session) return;
     handleCliSessionStarted(ev.session);
   });
 
   useUiEvent<TerminalStateEvent>("terminal.state", (ev) => {
     if (!ev?.terminalId || ev.workbench !== true) return;
-    cliMutationEpochRef.current += 1;
-    setCliSessions((prev) => applyCliSessionStateToList(prev, ev, cliExitLedgerRef.current));
+    const epoch = ++cliMutationEpochRef.current;
+    cliStateEpochByIdRef.current.set(ev.terminalId, epoch);
+    const exitLedgerSnapshot = new Map(cliExitLedgerRef.current);
+    setCliSessions((prev) => applyCliSessionStateToList(prev, ev, exitLedgerSnapshot));
   });
 
   useUiEvent<TerminalExitEvent>("terminal.exit", (ev) => {
     if (!ev?.terminalId || ev.workbench !== true) return;
+    recordCliSessionExit(cliExitLedgerRef.current, ev);
+    cliStateEpochByIdRef.current.delete(ev.terminalId);
     cliMutationEpochRef.current += 1;
-    setCliSessions((prev) => applyCliSessionExitToList(prev, ev, cliExitLedgerRef.current));
+    setCliSessions((prev) => applyCliSessionExitToList(prev, ev));
   });
 
   useEffect(() => {

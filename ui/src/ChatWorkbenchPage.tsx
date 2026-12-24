@@ -876,14 +876,26 @@ export function ChatWorkbenchPage({
       const paneId = makeCliId("pane");
       const targetGroupId = resolution.groupId;
       const coordinator = cliCoordinatorRef.current;
-      const existedBeforeLaunch =
-        resolution.kind === "append-group" ||
-        cliGroupsRef.current.some((g) => g.id === targetGroupId);
+      const existedBeforeLaunch = resolution.kind === "append-group";
       const targetDeleteGen = coordinator.getDeleteGeneration(targetGroupId);
       const wasTargetGroupDeleted = () =>
         existedBeforeLaunch &&
         (coordinator.isStale(targetGroupId, targetDeleteGen) ||
           !cliGroupsRef.current.some((g) => g.id === targetGroupId));
+      const releaseOrphanTerminal = async (terminalId: string) => {
+        try {
+          await bridge.invoke("terminal.kill", { terminalId });
+          onCliSessionKilled?.(terminalId);
+        } catch (err) {
+          if (isCliTerminalMissingError(err)) {
+            onCliSessionKilled?.(terminalId);
+            return;
+          }
+          const msg = formatVortexError(err);
+          onStatus(msg, true);
+          toast.push({ tone: "error", text: msg });
+        }
+      };
       let newPane: CliGroupPane;
       let launchedTerminalId: string | null = null;
 
@@ -933,10 +945,7 @@ export function ChatWorkbenchPage({
           });
           if (outcome.mode === "embedded") {
             if (wasTargetGroupDeleted()) {
-              await bridge
-                .invoke("terminal.kill", { terminalId: outcome.session.terminalId, remove: true })
-                .catch(() => undefined);
-              onCliSessionKilled?.(outcome.session.terminalId);
+              await releaseOrphanTerminal(outcome.session.terminalId);
               return;
             }
             launchedTerminalId = outcome.session.terminalId;
@@ -955,15 +964,7 @@ export function ChatWorkbenchPage({
           if (wasTargetGroupDeleted()) return;
           toast.push({ tone: "error", text: formatVortexError(err) });
         }
-        if (wasTargetGroupDeleted()) {
-          if (launchedTerminalId) {
-            await bridge
-              .invoke("terminal.kill", { terminalId: launchedTerminalId, remove: true })
-              .catch(() => undefined);
-            onCliSessionKilled?.(launchedTerminalId);
-          }
-          return;
-        }
+        if (wasTargetGroupDeleted()) return;
         newPane = finalPane;
       }
 
@@ -983,10 +984,7 @@ export function ChatWorkbenchPage({
         // #171: Never fall through to handleSaveCliGroup and resurrect a CLI group that was deleted while awaiting launch/mutation.
         if (wasTargetGroupDeleted()) {
           if (launchedTerminalId) {
-            await bridge
-              .invoke("terminal.kill", { terminalId: launchedTerminalId, remove: true })
-              .catch(() => undefined);
-            onCliSessionKilled?.(launchedTerminalId);
+            await releaseOrphanTerminal(launchedTerminalId);
           }
           return;
         }

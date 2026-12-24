@@ -597,7 +597,6 @@ describe("quota refresh feedback cache-aware copy (TODO #AE)", () => {
       target: "members",
       totalSnapshots: 3,
       freshCount: 1,
-      failedCount: 2,
       hasPriorCache: false,
     });
     assert.equal(failedOutcome.outcome, "partial");

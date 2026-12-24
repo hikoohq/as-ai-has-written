@@ -362,6 +362,31 @@ export function formatMemberQuotaPill(
   };
 }
 
+/**
+ * W1-9 / UX-4: Left-sidebar concise remaining-quota pill with unified localized formatting
+ * across `ok` and `low` (`剩 82%` / `剩 12%` in zh-CN, `82% left` / `12% left` in en),
+ * avoiding mixed-language window prefixes like `7d 12%` while preserving `tooltip` details.
+ */
+export function formatSidebarQuotaPill(
+  quota?: UnifiedQuotaSnapshot | null,
+  fullSnapshot?: UnifiedQuotaSnapshot | null,
+  nowMs = Date.now(),
+): MemberQuotaPillData | null {
+  const pill = formatMemberQuotaPill(quota, fullSnapshot, nowMs);
+  if (!pill || pill.level !== "low" || !quota) return pill;
+  const { primaryWin, primaryRemPct, primaryWinAbsText, balanceText } = resolvePrimaryQuotaMetric(quota);
+  const primaryUsedPct = primaryWin ? windowUsagePercent(primaryWin) : undefined;
+  if (isPaidCreditsQuotaFallback(quota, primaryUsedPct ?? null)) return pill;
+  const absValue = primaryWinAbsText ?? balanceText;
+  const label =
+    primaryRemPct !== undefined
+      ? t("written.quota.memberRemPct", "剩 {pct}%", { pct: primaryRemPct })
+      : absValue
+        ? t("written.quota.memberRemBalance", "剩 {value}", { value: absValue })
+        : pill.compactLabel;
+  return { ...pill, compactLabel: label };
+}
+
 export function formatQuotaAlertSummary(
   quota: UnifiedQuotaSnapshot,
   fullSnapshot?: UnifiedQuotaSnapshot | null,

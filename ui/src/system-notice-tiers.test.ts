@@ -466,4 +466,24 @@ describe("v0.1.6 4-Tier System Notice Classification, Auto-Folding & Failure Bre
     assert.ok(stripped.includes("@media (prefers-reduced-motion: reduce)"), "Missing OS reduced-motion guard");
     assert.ok(stripped.includes(':root[data-sp-reduced-motion="true"]'), "Missing app reduced-motion guard");
   });
+
+  it("UX-2: SCHEDULED_TASK delivery reason never leaks raw enum string in zh-CN or en", async () => {
+    const { formatFriendlyDeliveryReason } = await import("./system-notice-pref.js");
+    const { friendlyDeliveryReason } = await import("./types.js");
+    const prevLocale = i18n.get();
+    try {
+      const pureLabel = formatFriendlyDeliveryReason("SCHEDULED_TASK");
+      assert.notEqual(pureLabel, "SCHEDULED_TASK");
+      assert.ok(pureLabel.length > 0);
+      i18n.set("zh-CN");
+      const zhLabel = friendlyDeliveryReason("SCHEDULED_TASK");
+      assert.doesNotMatch(zhLabel, /SCHEDULED_TASK/);
+      i18n.set("en");
+      const enLabel = friendlyDeliveryReason("SCHEDULED_TASK");
+      assert.doesNotMatch(enLabel, /SCHEDULED_TASK/);
+      assert.notEqual(enLabel, zhLabel);
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
 });

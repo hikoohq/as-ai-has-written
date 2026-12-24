@@ -836,10 +836,6 @@
 
 .written-chat-workbench .wsl-subrow-tag {
   flex: none;
-  flex-shrink: 0;
-  max-width: 84px;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   padding: 0 5px;
   border-radius: var(--sp-radius-pill);
@@ -852,7 +848,6 @@
 
 .written-chat-workbench .wsl-subrow-quota {
   flex: none;
-  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   padding: 0 5px;
@@ -910,10 +905,6 @@
   margin-top: 1px;
 }
 
-.written-chat-workbench .wsl-sec-meta .wsl-subrow-tag {
-  max-width: 112px;
-}
-
 @media (hover: none), (pointer: coarse) {
   .written-chat-workbench .wsl-row-chevron-btn {
     width: 28px;
@@ -931,7 +922,8 @@
     padding-left: 14px;
   }
   .written-chat-workbench .wsl-subrow-tag {
-    max-width: 58px;
+    padding: 0 4px;
+    font-size: 10px;
   }
   .written-chat-workbench .wsl-subrow-quota {
     padding: 0 4px;

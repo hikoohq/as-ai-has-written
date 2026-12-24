@@ -1011,8 +1011,8 @@ export const createAsAiHasWrittenPlugin = (
       handler: async () => {
         const result = await context.host.callCapability<HarnessAccountsListResult>(
           'hikoo.core', 'harnessAccounts.list', {},
-        ).catch(() => undefined);
-        return { accounts: (result?.accounts ?? []).map(({ id, targetId, label, enabled, lastAuthState, priority, quota }) =>
+        );
+        return { accounts: result.accounts.map(({ id, targetId, label, enabled, lastAuthState, priority, quota }) =>
           ({ id, targetId, label, enabled, lastAuthState, ...(priority !== undefined && { priority }), ...(quota !== undefined && { quota }) })) };
       },
     }),

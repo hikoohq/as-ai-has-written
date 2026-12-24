@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CORE_QUOTA_CHANGED_EVENT,
+  HARNESS_ACCOUNTS_CHANGED_EVENT,
+  type GatewayQuotaSnapshot,
   type QuotaChangedEvent,
   type QuotaListResult,
   type UnifiedQuotaSnapshot,
@@ -27,6 +29,10 @@ import {
   resolveUsageRowQuotaSnapshot,
   type UsageQuotaAccountSummary,
 } from "./quota-auto-refresh.js";
+import {
+  applyQuotaAccountsFromRefresh,
+  isExplicitGatewayInvalidation,
+} from "./identity-options.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 
 export interface UsageFocusRequest {
@@ -96,6 +102,9 @@ export function UsageOverviewPage({
   const [accounts, setAccounts] = useState<UsageQuotaAccountSummary[]>([]);
   const wasActiveRef = useRef(active);
   const lastFocusSeqRef = useRef(focusRequest?.seq ?? 0);
+  const quotaEventClockRef = useRef(0);
+  const quotaScopeEventSeqRef = useRef<Map<string, number>>(new Map());
+  const accountsFetchSeqRef = useRef(0);
 
   useEffect(() => {
     const prevActive = wasActiveRef.current;
@@ -108,39 +117,59 @@ export function UsageOverviewPage({
     }
   }, [active, focusRequest?.seq]);
 
+  const protectedScopesSince = useCallback((sinceSeq: number) => {
+    const out = new Set<string>();
+    for (const [key, seq] of quotaScopeEventSeqRef.current) {
+      if (seq > sinceSeq) out.add(key);
+    }
+    return out;
+  }, []);
+
   useEffect(() => {
     if (!active || !bridge) return;
     let alive = true;
+    const reqFetchSeq = ++accountsFetchSeqRef.current;
+    const reqEventSeq = quotaEventClockRef.current;
+    const isProtected = (protectedKeys: ReadonlySet<string>, scope: string, scopeId: string, bucket?: string) =>
+      protectedKeys.has(`${scope}:${scopeId}`) ||
+      Boolean(bucket?.trim() && protectedKeys.has(`${scope}:${scopeId}:${bucket.trim()}`));
     void bridge
       .invoke<{ accounts?: UsageQuotaAccountSummary[] }>("usage.quotaAccounts", {})
       .then((res) => {
-        if (!alive) return;
+        if (!alive || reqFetchSeq !== accountsFetchSeqRef.current) return;
         const list = res?.accounts ?? [];
-        setAccounts(list);
+        const protectedKeys = protectedScopesSince(reqEventSeq);
+        setAccounts((prev) => applyQuotaAccountsFromRefresh(prev, list, protectedKeys));
         const snaps = list
-          .map((acc) => acc.quota)
-          .filter((s): s is UnifiedQuotaSnapshot => Boolean(s));
+          .filter((acc) => !isProtected(protectedKeys, "account", acc.id) && acc.lastAuthState !== "logged-out" && Boolean(acc.quota))
+          .map((acc) => acc.quota!);
         if (snaps.length > 0) mergeQuotaSnapshots?.(snaps);
       })
       .catch(() => undefined);
     void bridge
       .invoke<QuotaListResult>("quota.list", {})
       .then((res) => {
-        if (!alive || !res?.items?.length) return;
-        mergeQuotaSnapshots?.(res.items);
+        if (!alive || reqFetchSeq !== accountsFetchSeqRef.current || !res?.items?.length) return;
+        const protectedKeys = protectedScopesSince(reqEventSeq);
+        const safeItems = res.items.filter((s) => !isProtected(protectedKeys, s.scope, s.scopeId, s.bucket));
+        if (safeItems.length > 0) mergeQuotaSnapshots?.(safeItems);
       })
       .catch(() => undefined);
     void bridge
       .invoke<QuotaListResult>("quota.list", { scope: "gateway" })
       .then((res) => {
-        if (!alive || !res?.items?.length) return;
-        mergeQuotaSnapshots?.(res.items);
+        if (!alive || reqFetchSeq !== accountsFetchSeqRef.current || !res?.items?.length) return;
+        const protectedKeys = protectedScopesSince(reqEventSeq);
+        const safeItems = res.items.filter(
+          (s) => !isExplicitGatewayInvalidation(s) && !isProtected(protectedKeys, "gateway", s.scopeId, s.bucket),
+        );
+        if (safeItems.length > 0) mergeQuotaSnapshots?.(safeItems);
       })
       .catch(() => undefined);
     return () => {
       alive = false;
     };
-  }, [active, bridge, mergeQuotaSnapshots]);
+  }, [active, bridge, mergeQuotaSnapshots, protectedScopesSince]);
 
   const accountsById = useMemo(() => {
     const map = new Map<string, UsageQuotaAccountSummary>();
@@ -161,8 +190,16 @@ export function UsageOverviewPage({
   }, [identities]);
 
   useUiEvent<Partial<QuotaChangedEvent>>(CORE_QUOTA_CHANGED_EVENT, (payload) => {
-    if (payload?.scope !== "account" || !payload.scopeId) return;
-    const accountId = payload.scopeId;
+    const scope = payload?.scope;
+    const scopeId = payload?.scopeId;
+    if (scope && scopeId) {
+      const evSeq = ++quotaEventClockRef.current;
+      const snap = payload?.snapshot;
+      const bucket = (payload?.bucket ?? (snap && "bucket" in snap ? snap.bucket : undefined))?.trim();
+      quotaScopeEventSeqRef.current.set(bucket ? `${scope}:${scopeId}:${bucket}` : `${scope}:${scopeId}`, evSeq);
+    }
+    if (scope !== "account" || !scopeId) return;
+    const accountId = scopeId;
     if (payload.snapshot === null) {
       setAccounts((prev) =>
         prev.some((acc) => acc.id === accountId && acc.quota)
@@ -178,6 +215,16 @@ export function UsageOverviewPage({
         ? prev.map((acc) => (acc.id === accountId ? { ...acc, quota: snap } : acc))
         : prev,
     );
+  });
+
+  useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, () => {
+    accountsFetchSeqRef.current += 1;
+  });
+
+  useUiEvent<{ gatewayId?: string; snapshot?: GatewayQuotaSnapshot | null }>("hikoo.gate-of-ai.quota.changed", (payload) => {
+    if (payload?.gatewayId) {
+      quotaScopeEventSeqRef.current.set(`gateway:${payload.gatewayId}`, ++quotaEventClockRef.current);
+    }
   });
 
   const renderRowExtra = useCallback(

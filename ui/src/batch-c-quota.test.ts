@@ -7,7 +7,10 @@ import type { GatewayQuotaSnapshot, UnifiedQuotaSnapshot } from "@hikoo-core/ai-
 import { i18n, stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
 import {
+  applyGatewayQuotaEvent,
+  applyQuotaAccountsFromRefresh,
   hasMemberQuotaScope,
+  isExplicitGatewayInvalidation,
   mergeQuotaSnapshot,
   mergeQuotaSnapshots,
   reconcileQuotaMapFromRefresh,
@@ -780,5 +783,108 @@ describe("Batch C #C10 identity quota isolation and #C4 display helpers", () => 
     assert.match(appSrc, /snapshot === null/, "CA-05: App.tsx must handle null snapshot clear events");
     assert.match(appSrc, /removeQuotaSnapshot\(/, "CA-05: App.tsx must clear quotaMap via removeQuotaSnapshot");
     assert.match(appSrc, /reconcileQuotaMapFromRefresh\(/, "CA-05/CA-06: App.tsx must reconcile quotaMap on refresh");
+  });
+
+  it("B06 + B09 + B10: guards out-of-order refresh against post-logout clear, keeps core snapshots when accounts RPC rejects, and clears invalidated gateways without wiping on []", () => {
+    const accSnap72 = snap("account", "acc-1", "ok", 72, "2026-12-24T12:00:00.000Z");
+    const gwSnap42: UnifiedQuotaSnapshot = {
+      scope: "gateway",
+      scopeId: "gw-1",
+      state: "ok",
+      remaining: 42.5,
+      unit: "usd",
+      source: "adapter-query",
+      checkedAt: "2026-12-24T12:00:00.000Z",
+    };
+
+    // 1. B06: Mid-flight clear/live event protects scope from stale refresh refill (both quotaMap and quotaAccounts)
+    const afterClear = removeQuotaSnapshot(
+      mergeQuotaSnapshots(new Map(), [accSnap72, gwSnap42]),
+      "account",
+      "acc-1",
+    );
+    const protectedKeys = new Set(["account:acc-1"]);
+    const staleAccounts: QuotaPoolAccountSummary[] = [
+      { id: "acc-1", targetId: "codex", lastAuthState: "logged-in", quota: accSnap72 },
+    ];
+    const afterStaleRefresh = reconcileQuotaMapFromRefresh(afterClear, {
+      coreItems: [accSnap72],
+      gatewayItems: [gwSnap42],
+      accounts: staleAccounts,
+      protectedScopeKeys: protectedKeys,
+    });
+    assert.equal(afterStaleRefresh.has("account:acc-1"), false, "B06: stale refresh must not restore cleared account snapshot");
+    const guardedAccounts = applyQuotaAccountsFromRefresh(
+      [{ id: "acc-1", targetId: "codex", lastAuthState: "logged-in", quota: null }],
+      staleAccounts,
+      protectedKeys,
+    );
+    assert.equal(guardedAccounts[0]?.quota, null, "B06: stale accounts response must not restore cleared account quota");
+
+    // 2. B09 (frontend): when accounts RPC fails (accounts: undefined), core snapshots stay intact; genuine empty accounts: [] clears removed accounts
+    const withCoreOnly = reconcileQuotaMapFromRefresh(new Map(), {
+      coreItems: [accSnap72],
+      gatewayItems: [gwSnap42],
+      accounts: undefined,
+    });
+    assert.equal(withCoreOnly.get("account:acc-1")?.remaining, 72, "B09: rejected accounts RPC (undefined) must preserve fulfilled core snapshots");
+    const withGenuineEmptyAccounts = reconcileQuotaMapFromRefresh(withCoreOnly, {
+      coreItems: [],
+      accounts: [],
+    });
+    assert.equal(withGenuineEmptyAccounts.has("account:acc-1"), false, "B09: genuine empty accounts list must still prune removed accounts");
+
+    // 3. B10: Gate explicit invalidation (unknown/unsupported + checkedAt === "") clears stale $42.50 on both live event and reconnect list, while [] does NOT clear and newer live event stays protected
+    const invalidatedGw: GatewayQuotaSnapshot = {
+      gatewayId: "gw-1",
+      state: "unknown",
+      source: "adapter-query",
+      checkedAt: "",
+    };
+    const invalidatedUnified: UnifiedQuotaSnapshot = {
+      scope: "gateway",
+      scopeId: "gw-1",
+      state: "unsupported",
+      source: "adapter-query",
+      checkedAt: "",
+    };
+    assert.equal(isExplicitGatewayInvalidation(invalidatedGw), true);
+    assert.equal(isExplicitGatewayInvalidation(invalidatedUnified), true);
+    assert.equal(isExplicitGatewayInvalidation(gwSnap42), false);
+
+    // Live gateway invalidation event clears $42.50
+    const afterLiveInvalidation = applyGatewayQuotaEvent(withCoreOnly, "gw-1", invalidatedGw);
+    assert.equal(afterLiveInvalidation.has("gateway:gw-1"), false, "B10: live gateway invalidation event must clear stale $42.50");
+    assert.equal(toIdentityOption({ id: "i-gw", name: "GW", gateway: "gw-1" }, afterLiveInvalidation).quotaState, undefined);
+
+    // Reconnect list containing explicit invalidation clears $42.50
+    const afterReconnectInvalidation = reconcileQuotaMapFromRefresh(withCoreOnly, {
+      gatewayItems: [invalidatedUnified],
+    });
+    assert.equal(afterReconnectInvalidation.has("gateway:gw-1"), false, "B10: reconnect gateway list invalidation must clear stale $42.50");
+
+    // Empty gateway list [] (e.g. Gate query failure) must NOT wipe existing gateway balances
+    const afterEmptyGwList = reconcileQuotaMapFromRefresh(withCoreOnly, {
+      gatewayItems: [],
+    });
+    assert.equal(afterEmptyGwList.get("gateway:gw-1")?.remaining, 42.5, "B10: empty gatewayItems [] must not wipe cached gateway balances");
+
+    // Reconnect stale invalidation must NOT overwrite a newer live gateway event in protectedScopeKeys
+    const gwSnapNew: UnifiedQuotaSnapshot = { ...gwSnap42, remaining: 99, checkedAt: "2026-12-24T12:05:00.000Z" };
+    const afterLiveNew = applyGatewayQuotaEvent(afterLiveInvalidation, "gw-1", gwSnapNew);
+    const afterStaleReconnect = reconcileQuotaMapFromRefresh(afterLiveNew, {
+      gatewayItems: [invalidatedUnified],
+      protectedScopeKeys: new Set(["gateway:gw-1"]),
+    });
+    assert.equal(afterStaleReconnect.get("gateway:gw-1")?.remaining, 99, "B10: protected newer live gateway event must beat stale reconnect invalidation");
+
+    // Source-wiring assertions for App.tsx & UsageOverviewPage.tsx B06/B10 sequence guards
+    const here = dirname(fileURLToPath(import.meta.url));
+    const uiSrcDir = existsSync(join(here, "App.tsx")) ? here : resolve(here, "../../../ui/src");
+    const appSrc = readFileSync(join(uiSrcDir, "App.tsx"), "utf8");
+    const usageSrc = readFileSync(join(uiSrcDir, "UsageOverviewPage.tsx"), "utf8");
+    assert.match(appSrc, /reqRefreshSeq !== quotaRefreshSeqRef\.current/, "B06: App.tsx must drop superseded in-flight refreshQuotaState");
+    assert.match(appSrc, /applyGatewayQuotaEvent\(/, "B10: App.tsx must route gate-of-ai quota events through applyGatewayQuotaEvent");
+    assert.match(usageSrc, /reqFetchSeq !== accountsFetchSeqRef\.current/, "B06: UsageOverviewPage must guard stale async list responses");
   });
 });

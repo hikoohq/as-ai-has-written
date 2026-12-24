@@ -1605,10 +1605,11 @@ test('usage.quotaAccounts exposes unbound accounts through the owning window wit
     { id: 'disabled', targetId: 'test-cli', label: 'Disabled account', enabled: false, lastAuthState: 'logged-out', quota: null },
   ];
   let available = true;
+  let accounts = summaries;
   const calls = stubCapabilities(t, f, {
     'harnessAccounts.list': () => {
       if (!available) throw unavailable('Core is offline');
-      return { accounts: summaries.map(row => ({ ...row, usedBy: [], rank: 1, accountLabel: 'Private profile label' })) };
+      return { accounts: accounts.map(row => ({ ...row, usedBy: [], rank: 1, accountLabel: 'Private profile label' })) };
     },
   });
   const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin-usage-quota')));
@@ -1620,6 +1621,9 @@ test('usage.quotaAccounts exposes unbound accounts through the owning window wit
     .filter(([, method]) => method === 'harnessAccounts.list'),
   [['hikoo.core', 'harnessAccounts.list', {}]]);
   available = false;
+  await assert.rejects(rpc('usage.quotaAccounts'), { code: 'UNAVAILABLE' });
+  available = true;
+  accounts = [];
   assert.deepEqual(await rpc('usage.quotaAccounts'), { accounts: [] });
 });
 

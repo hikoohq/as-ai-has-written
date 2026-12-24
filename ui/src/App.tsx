@@ -130,7 +130,12 @@ import {
   type QuotaSnapshotMap,
   type ScanHarnessTrustedHandler,
 } from "./v21-widgets.js";
-import { reconcileQuotaMapFromRefresh, removeQuotaSnapshot } from "./identity-options.js";
+import {
+  applyGatewayQuotaEvent,
+  applyQuotaAccountsFromRefresh,
+  reconcileQuotaMapFromRefresh,
+  removeQuotaSnapshot,
+} from "./identity-options.js";
 import { formatDirectFailureToast } from "./written-errors.js";
 import { createCatalogQuotaGate, isQuotaRelevantOpenDataKind } from "./catalog-quota-gate.js";
 import {
@@ -422,6 +427,10 @@ export function App() {
   );
   const [quotaMap, setQuotaMap] = useState<QuotaSnapshotMap>(() => new Map());
   const [quotaAccounts, setQuotaAccounts] = useState<readonly import("./v21-widgets.js").QuotaPoolAccountSummary[]>([]);
+  const quotaRefreshSeqRef = useRef(0);
+  const quotaEventClockRef = useRef(0);
+  const quotaScopeEventSeqRef = useRef<Map<string, number>>(new Map());
+  const accountClearSeqRef = useRef(0);
   const [deriveModal, setDeriveModal] = useState<{ open: boolean; onPicked: ((c: DerivedIdentityResult) => void) | null }>({ open: false, onPicked: null });
   const [deriveRefresh, setDeriveRefresh] = useState<{ seq: number; preferredHarnessId: string | null }>({
     seq: 0,
@@ -872,14 +881,24 @@ export function App() {
       quotaGateRef.current.markDirty();
       return;
     }
+    const reqRefreshSeq = ++quotaRefreshSeqRef.current;
+    const reqEventSeq = quotaEventClockRef.current;
+    const reqAccountClearSeq = accountClearSeqRef.current;
     void Promise.allSettled([
       bridge.invoke<QuotaListResult>("quota.list", {}),
       bridge.invoke<QuotaListResult>("quota.list", { scope: "gateway" }),
       bridge.invoke<{ accounts?: import("./v21-widgets.js").QuotaPoolAccountSummary[] }>("usage.quotaAccounts", {}),
     ]).then(([quotaRes, gatewayQuotaRes, accountsRes]) => {
+      if (reqRefreshSeq !== quotaRefreshSeqRef.current) {
+        return;
+      }
       if (!viewVisibleRef.current) {
         quotaGateRef.current.markDirty();
         return;
+      }
+      const protectedScopeKeys = new Set<string>();
+      for (const [key, evSeq] of quotaScopeEventSeqRef.current) {
+        if (evSeq > reqEventSeq) protectedScopeKeys.add(key);
       }
       const coreItems =
         quotaRes.status === "fulfilled"
@@ -900,7 +919,7 @@ export function App() {
             : []
           : undefined;
       if (accounts !== undefined) {
-        setQuotaAccounts(accounts);
+        setQuotaAccounts((prev) => applyQuotaAccountsFromRefresh(prev, accounts, protectedScopeKeys));
       }
       if (coreItems !== undefined || gatewayItems !== undefined || accounts !== undefined) {
         setQuotaMap((prev) =>
@@ -908,13 +927,16 @@ export function App() {
             ...(coreItems !== undefined ? { coreItems } : {}),
             ...(gatewayItems !== undefined ? { gatewayItems } : {}),
             ...(accounts !== undefined ? { accounts } : {}),
+            ...(protectedScopeKeys.size > 0 ? { protectedScopeKeys } : {}),
           }),
         );
       }
+      const accountClearedMidFlight = accountClearSeqRef.current > reqAccountClearSeq;
       if (
         quotaRes.status === "fulfilled" &&
         gatewayQuotaRes.status === "fulfilled" &&
-        accountsRes.status === "fulfilled"
+        accountsRes.status === "fulfilled" &&
+        !accountClearedMidFlight
       ) {
         quotaGateRef.current.onQuotaRefreshDispatched();
       } else {
@@ -1696,11 +1718,20 @@ export function App() {
   });
 
   useUiEvent<Partial<QuotaChangedEvent>>(CORE_QUOTA_CHANGED_EVENT, (payload) => {
+    const scope = payload?.scope;
+    const scopeId = payload?.scopeId;
     const snapshot = payload?.snapshot;
+    if (scope && scopeId) {
+      const evSeq = ++quotaEventClockRef.current;
+      const bucket = (payload?.bucket ?? (snapshot && "bucket" in snapshot ? snapshot.bucket : undefined))?.trim();
+      const key = bucket ? `${scope}:${scopeId}:${bucket}` : `${scope}:${scopeId}`;
+      quotaScopeEventSeqRef.current.set(key, evSeq);
+    }
     if (snapshot === null) {
-      setQuotaMap((prev) => removeQuotaSnapshot(prev, payload?.scope, payload?.scopeId, payload?.bucket));
-      if (payload?.scope === "account" && payload.scopeId) {
-        const clearedId = payload.scopeId;
+      setQuotaMap((prev) => removeQuotaSnapshot(prev, scope, scopeId, payload?.bucket));
+      if (scope === "account" && scopeId) {
+        accountClearSeqRef.current = quotaEventClockRef.current;
+        const clearedId = scopeId;
         setQuotaAccounts((prev) =>
           prev.some((acc) => acc.id === clearedId && acc.quota)
             ? prev.map((acc) => (acc.id === clearedId ? { ...acc, quota: null } : acc))
@@ -1710,10 +1741,11 @@ export function App() {
       return;
     }
     if (!snapshot) return;
-    setQuotaMap((prev) => mergeQuotaSnapshot(prev, payload?.scope, payload?.scopeId, snapshot));
+    setQuotaMap((prev) => mergeQuotaSnapshot(prev, scope, scopeId, snapshot));
   });
 
   useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, () => {
+    quotaRefreshSeqRef.current += 1;
     if (!viewVisibleRef.current) {
       quotaGateRef.current.markDirty();
       return;
@@ -1721,8 +1753,12 @@ export function App() {
     refreshQuotaState();
   });
 
-  useUiEvent<{ gatewayId?: string; snapshot?: GatewayQuotaSnapshot }>("hikoo.gate-of-ai.quota.changed", (payload) => {
-    setQuotaMap((prev) => mergeQuotaSnapshot(prev, "gateway", payload?.gatewayId, payload?.snapshot));
+  useUiEvent<{ gatewayId?: string; snapshot?: GatewayQuotaSnapshot | null }>("hikoo.gate-of-ai.quota.changed", (payload) => {
+    if (payload?.gatewayId) {
+      const evSeq = ++quotaEventClockRef.current;
+      quotaScopeEventSeqRef.current.set(`gateway:${payload.gatewayId}`, evSeq);
+    }
+    setQuotaMap((prev) => applyGatewayQuotaEvent(prev, payload?.gatewayId, payload?.snapshot));
   });
 
   const memberNamesByWorkspaceRef = useRef<Map<string, ReadonlyMap<string, string>>>(new Map());

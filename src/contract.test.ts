@@ -1,7 +1,7 @@
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { isVortexError } from '@hikoo-core/ai-law-contracts';
-import { GROUP_TOOLS, parseGroupTool, RELAY_TOOLS, SECRETARY_TOOLS } from './contract.js';
+import { EXTERNAL_MCP_TOOLS, GROUP_TOOLS, parseExternalMcpTool, parseGroupTool, RELAY_TOOLS, SECRETARY_TOOLS } from './contract.js';
 
 function assertInvalidManageWorktree(input: unknown, expectedPaths?: readonly string[]) {
   assert.throws(
@@ -29,6 +29,7 @@ test('all exported MCP tools expose top-level object inputSchema without union w
     ['GROUP_TOOLS', GROUP_TOOLS],
     ['SECRETARY_TOOLS', SECRETARY_TOOLS],
     ['RELAY_TOOLS', RELAY_TOOLS],
+    ['EXTERNAL_MCP_TOOLS', EXTERNAL_MCP_TOOLS],
   ] as const;
 
   let total = 0;
@@ -46,7 +47,7 @@ test('all exported MCP tools expose top-level object inputSchema without union w
       );
     }
   }
-  assert.equal(total, GROUP_TOOLS.length + SECRETARY_TOOLS.length + RELAY_TOOLS.length);
+  assert.equal(total, GROUP_TOOLS.length + SECRETARY_TOOLS.length + RELAY_TOOLS.length + EXTERNAL_MCP_TOOLS.length);
 
   const worktree = GROUP_TOOLS.find(tool => tool.name === 'manage_worktree');
   assert.ok(worktree);
@@ -57,6 +58,18 @@ test('all exported MCP tools expose top-level object inputSchema without union w
   const actionSchema = worktree.inputSchema.properties?.action;
   assert.ok(actionSchema && typeof actionSchema === 'object' && !Array.isArray(actionSchema));
   assert.deepEqual(actionSchema.enum, ['list', 'create', 'remove']);
+});
+
+test('external MCP exposes seven strict tool objects and requires an unambiguous new-task identity', () => {
+  assert.deepEqual(EXTERNAL_MCP_TOOLS.map(({ name }) => name),
+    ['list_identities', 'list_workspaces', 'dispatch_task', 'get_task', 'wait_task', 'list_tasks', 'stop_task']);
+  for (const { inputSchema } of EXTERNAL_MCP_TOOLS) assert.equal(inputSchema.additionalProperties, false);
+  const task = { workspaceId: 'independent', prompt: 'Review this workspace.' };
+  for (const patch of [{}, { harnessId: 'cli', identityId: 'developer' }, { harnessId: 'cli', extra: true }])
+    assert.throws(() => parseExternalMcpTool('dispatch_task', { ...task, ...patch }), { code: 'INVALID_ARGUMENT' });
+  assert.deepEqual(parseExternalMcpTool('dispatch_task', { ...task, threadId: 'existing' }).input, { ...task, threadId: 'existing' });
+  assert.throws(() => parseExternalMcpTool('wait_task', { workspaceId: 'independent', threadId: 'existing', timeoutSeconds: 301 }),
+    { code: 'INVALID_ARGUMENT' });
 });
 
 test('manage_worktree validates list, create and remove inputs strictly', () => {

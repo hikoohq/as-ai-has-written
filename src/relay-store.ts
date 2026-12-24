@@ -4,7 +4,8 @@ import { failedPrecondition, isExecutionPermissionMode, isValidHikooId, notFound
 import { relayThreadPaths, workspacePaths } from '@hikoo-core/ai-scroll-spec';
 import { SerialQueue, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { jsonlRows, withJsonlFile } from './jsonl.js';
-import { identityKey, type RelayEvent, type RelayEventInput, type RelayScope, type RelaySubagentRun, type RelaySubagentStatus, type RelayThreadMeta } from './relay-types.js';
+import { identityKey, relayExternalClientName, type RelayEvent, type RelayEventInput, type RelayExternalSource, type RelayScope,
+  type RelaySubagentRun, type RelaySubagentStatus, type RelayThreadMeta } from './relay-types.js';
 
 const absent = (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; };
 const now = () => new Date().toISOString();
@@ -30,12 +31,24 @@ async function directory(path: string, create: boolean) {
 
 const readJson = (file: string) => withJsonlFile(file, async handle => JSON.parse(await handle.readFile('utf8')) as unknown);
 
+function storedExternalSource(value: unknown): RelayExternalSource | undefined {
+  if (!value || typeof value !== 'object' || !('kind' in value) || value.kind !== 'external-mcp') return;
+  const clientName = relayExternalClientName.safeParse('clientName' in value ? value.clientName : undefined);
+  return { kind: 'external-mcp', ...(clientName.success && clientName.data && { clientName: clientName.data }) };
+}
+
 async function* newestRelayEvents(handle: FileHandle, size: number) {
   for await (const line of jsonlRows(handle, size)) {
     if (!line.terminated) continue;
     let row: RelayEvent;
     try { row = JSON.parse(line.text); } catch { continue; }
-    if (Number.isSafeInteger(row?.seq) && typeof row.ts === 'string') yield row;
+    if (!Number.isSafeInteger(row?.seq) || typeof row.ts !== 'string') continue;
+    if (row.type === 'user' && Object.hasOwn(row, 'externalSource')) {
+      const { externalSource, ...event } = row;
+      const source = storedExternalSource(externalSource);
+      row = source ? { ...event, externalSource: source } : event;
+    }
+    yield row;
   }
 }
 
@@ -65,8 +78,11 @@ function isCompletedRelayTurn(event: RelayEventInput) {
     (event.type === 'subagent-done' && (event.status === 'completed' || event.status === 'failed'));
 }
 
-function updateQueuedUsers(meta: RelayThreadMeta, event: RelayEvent) {
-  if (event.type === 'user' && event.queued) (meta.queuedUserSeqs ??= []).push(event.seq);
+function indexUserEvent(meta: RelayThreadMeta, event: RelayEvent) {
+  if (event.type === 'user') {
+    if (event.queued) (meta.queuedUserSeqs ??= []).push(event.seq);
+    if (event.externalSource) meta.externalSource ??= event.externalSource;
+  }
   if (event.type === 'error' && event.cancelledUserSeq !== undefined) {
     meta.queuedUserSeqs = meta.queuedUserSeqs?.filter(seq => seq !== event.cancelledUserSeq);
     if (!meta.queuedUserSeqs?.length) delete meta.queuedUserSeqs;
@@ -104,10 +120,12 @@ export class RelayStore {
     const saved = raw as (RelayThreadMeta & { subagentPolicy?: unknown }) | undefined;
     if (saved?.specVersion !== '1' || saved.id !== scope.threadId || saved.workspaceId !== scope.workspaceId)
       throw notFound('接力线程不存在。');
-    const { subagentPolicy: _legacyPolicy, permissionMode, ...rest } = saved;
+    const { subagentPolicy: _legacyPolicy, permissionMode, externalSource, ...rest } = saved;
+    const source = storedExternalSource(externalSource);
     const meta: RelayThreadMeta = {
       ...rest,
       permissionMode: isExecutionPermissionMode(permissionMode) ? permissionMode : 'full-access',
+      ...(source && { externalSource: source }),
     };
     return { paths, meta };
   }
@@ -139,7 +157,7 @@ export class RelayStore {
           readCompletion = true;
         }
       }
-      for (const event of unapplied.reverse()) updateQueuedUsers(meta, event);
+      for (const event of unapplied.reverse()) indexUserEvent(meta, event);
     });
     const items = Array.isArray(ledger) ? ledger : (ledger as { items?: unknown } | null | undefined)?.items;
     const state: RelayThreadState = { paths, meta, subagents: [], ...(ledger !== undefined && !Array.isArray(items) && { unreadableSubagents: true }) };
@@ -223,7 +241,7 @@ export class RelayStore {
     } finally { await file.close(); }
     state.meta.lastSeq = row.seq;
     state.meta.updatedAt = row.ts;
-    updateQueuedUsers(state.meta, row);
+    indexUserEvent(state.meta, row);
     if (isCompletedRelayTurn(row)) {
       state.meta.lastCompletedSeq = row.seq;
       state.meta.lastCompletedAt = row.ts;

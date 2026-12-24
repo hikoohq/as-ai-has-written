@@ -56,7 +56,8 @@ import { sameExceptHandlers } from "./reuse-unchanged.js";
 import { useStableCallback } from "./useStableCallback.js";
 import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import type { FallbackAvatarSource, FallbackStatusSnapshot } from "./member-fallback.js";
-import { AvatarBadge } from "./v21-widgets.js";
+import { formatMemberQuotaPill } from "./QuotaAlertPill.js";
+import { AvatarBadge, toIdentityOption, useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   cliGroupListKey,
   cliGroupSelection,
@@ -160,6 +161,7 @@ interface SidebarEntry {
   dataCliId?: string;
   workspaceId?: string;
   workspaceName?: string;
+  isExternal?: boolean;
 }
 
 type RelaySidebarEntry = SidebarEntry & {
@@ -252,12 +254,14 @@ function CollapsibleSection({
   sectionId,
   open,
   hasSelected = false,
+  empty = false,
   onToggle,
   title,
   count,
   statusPill,
   extraClass = "",
   pinGlyph = false,
+  sectionIcon,
   action,
   ariaLabel,
   sortable,
@@ -266,12 +270,14 @@ function CollapsibleSection({
   sectionId: SidebarSectionId;
   open: boolean;
   hasSelected?: boolean;
+  empty?: boolean;
   onToggle: () => void;
   title: string;
   count: number;
   statusPill?: { text: string; tone?: "working" | "warn" | "error" };
   extraClass?: string;
   pinGlyph?: boolean;
+  sectionIcon?: string;
   action?: ReactNode;
   ariaLabel: string;
   sortable?: {
@@ -295,6 +301,7 @@ function CollapsibleSection({
       className={`wsl-section${extraClass ? ` ${extraClass}` : ""}`}
       data-section={sectionId}
       data-open={open ? "true" : "false"}
+      data-empty={empty ? "true" : undefined}
       data-has-selected={hasSelected ? "true" : undefined}
       data-dragging={sortable?.dragging ? "true" : undefined}
       data-drop-target={sortable?.dropTarget ? "true" : undefined}
@@ -350,6 +357,7 @@ function CollapsibleSection({
         >
           <AccordionChevron />
           {pinGlyph && <Icon name="pin" className="icon wsl-section-pin-glyph" />}
+          {!pinGlyph && sectionIcon && <Icon name={sectionIcon} className="icon wsl-section-icon" />}
           <span className="wsl-section-label" title={title}>{title}</span>
           <span className="wsl-section-count">{count}</span>
           {statusPill && (
@@ -738,11 +746,13 @@ export function SessionListPane({
   onCliGroupDelete,
 }: SessionListPaneProps) {
   const locale = useUiLocale();
+  const { quotaMap, quotaAccounts } = useWrittenIdentityContext();
   const wsPanelIdPrefix = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [openSections, setOpenSections] = useState<SidebarOpenSections>(() => ({
     ...DEFAULT_SIDEBAR_OPEN_SECTIONS,
   }));
+  const [externalEmptyExpanded, setExternalEmptyExpanded] = useState(false);
   const [manualSectionCollapse, setManualSectionCollapse] =
     useState<SidebarSectionCollapseOverride | null>(null);
   const [draggingSection, setDraggingSection] = useState<SidebarSortableSectionId | null>(null);
@@ -780,6 +790,10 @@ export function SessionListPane({
     () => new Map(identities.map((i) => [i.id, i.name])),
     [identities],
   );
+  const identityById = useMemo(
+    () => new Map(identities.map((i) => [i.id, i])),
+    [identities],
+  );
   const alertByWorkspace = useMemo(() => {
     const map = new Map<string, IdleAlertItem>();
     for (const alert of idleAlerts) {
@@ -804,6 +818,7 @@ export function SessionListPane({
   const hasQuery = query.length > 0;
   const rotatingSecretaries = useSyncExternalStore(
     subscribeSecretaryRotating,
+    getSecretaryRotatingSnapshot,
     getSecretaryRotatingSnapshot,
   );
 
@@ -965,26 +980,60 @@ export function SessionListPane({
       const key = relayListKey(thread.workspaceId, thread.id);
       const archived = archivedSet.has(key);
       const pinned = !archived && pinnedSet.has(key);
+      const isExternal = Boolean(thread.externalSource);
+      const waitingApproval = Boolean(thread.waitingApproval);
       const isWorking =
         thread.status === "active" ||
         Boolean(thread.activeTurnId);
       const canStopMainTurn =
         thread.stoppable ?? (thread.status === "active" || Boolean(thread.activeTurnId));
-      const state: SessionVisualState = isWorking ? "working" : "standby";
+      const state: SessionVisualState = waitingApproval
+        ? "attention"
+        : isWorking
+          ? "working"
+          : "standby";
+      const alertKind: "error" | "warn" | undefined = waitingApproval ? "warn" : undefined;
+      const alertBadge = waitingApproval
+        ? t("written.sidebar.externalWaitingApproval", "待审批")
+        : undefined;
+      const summaryTone: "error" | "warn" | undefined = waitingApproval ? "warn" : undefined;
       const currentKey = encodeSecretaryIdentityKey(thread.currentIdentityRef);
+      const matchedIdentity = currentKey ? identityById.get(currentKey) : undefined;
       const identityLabel = currentKey
         ? (identityNames.get(currentKey) ?? currentKey.replace(/^(identity|harness):/, ""))
         : "";
       const workspaceName = thread.workspaceName?.trim() || t("written.relay.defaultWorkspace", "工作区");
-      const summary = formatRelayRowSummary({
-        identityLabel,
-        workspaceName,
-        includeWorkspaceName: pinned || archived,
-      });
+      const externalLabel = isExternal
+        ? (thread.externalSource?.clientName?.trim() || t("written.relay.externalBadge", "外部派发"))
+        : "";
+      let quotaLabel = "";
+      if (isExternal && matchedIdentity) {
+        const opt = toIdentityOption(matchedIdentity, quotaMap, undefined, quotaAccounts, nowMs);
+        const pill = formatMemberQuotaPill(opt.quota, opt.quotaFullSnapshot);
+        if (pill?.compactLabel) quotaLabel = pill.compactLabel;
+      }
+      const summary = isExternal
+        ? [externalLabel, identityLabel, quotaLabel, pinned || archived ? workspaceName : ""]
+            .filter(Boolean)
+            .join(" · ")
+        : formatRelayRowSummary({
+            identityLabel,
+            workspaceName,
+            includeWorkspaceName: pinned || archived,
+          });
       const title = thread.title?.trim() || "未命名接力";
 
       if (hasQuery) {
-        const hay = [title, thread.workspaceName ?? "", identityLabel, summary].join(" ").toLowerCase();
+        const hay = [
+          title,
+          thread.workspaceName ?? "",
+          identityLabel,
+          externalLabel,
+          isExternal ? t("written.relay.externalBadge", "外部派发") : "",
+          summary,
+        ]
+          .join(" ")
+          .toLowerCase();
         if (!hay.includes(query)) continue;
       }
 
@@ -1029,8 +1078,11 @@ export function SessionListPane({
         kind: "relay",
         selectionId: relaySelection(thread.workspaceId, thread.id),
         state,
+        alertKind,
+        alertBadge,
         title,
         summary,
+        summaryTone,
         activeSince: thread.activeSince,
         lastActivityAt: thread.updatedAt,
         sortTs: Math.max(parseTs(thread.updatedAt), parseTs(thread.activeSince)),
@@ -1041,6 +1093,7 @@ export function SessionListPane({
         onSelect: () => onSelectRelay(thread.workspaceId, thread.id),
         workspaceId: thread.workspaceId,
         workspaceName,
+        isExternal,
         dataRelayId: `${thread.workspaceId}:${thread.id}`,
       });
     }
@@ -1508,6 +1561,10 @@ export function SessionListPane({
     archivedSet,
     secretaryNames,
     identityNames,
+    identityById,
+    quotaMap,
+    quotaAccounts,
+    nowMs,
     alertByWorkspace,
     activeGroupsBySecretary,
     hasQuery,
@@ -1554,11 +1611,12 @@ export function SessionListPane({
     }
   }, [menuState, entryByKey]);
 
-  const { pinnedItems, archivedItems, secretaryItems, relayItems, groupItems, cliItems } = useMemo(() => {
+  const { pinnedItems, archivedItems, secretaryItems, relayItems, externalItems, groupItems, cliItems } = useMemo(() => {
     const pinned: SidebarEntry[] = [];
     const archived: SidebarEntry[] = [];
     const sec: SidebarEntry[] = [];
     const rel: RelaySidebarEntry[] = [];
+    const ext: RelaySidebarEntry[] = [];
     const grp: SidebarEntry[] = [];
     const cli: SidebarEntry[] = [];
     for (const entry of allEntries) {
@@ -1567,17 +1625,20 @@ export function SessionListPane({
       else if (entry.kind === "secretary") sec.push(entry);
       else if (entry.kind === "cli") cli.push(entry);
       else if (entry.kind === "relay") {
-        rel.push({
+        const relayEntry: RelaySidebarEntry = {
           ...entry,
           workspaceId: entry.workspaceId ?? "",
           workspaceName: entry.workspaceName ?? "工作区",
-        });
+        };
+        if (entry.isExternal) ext.push(relayEntry);
+        else rel.push(relayEntry);
       } else grp.push(entry);
     }
     pinned.sort(compareSidebarEntries);
     archived.sort(compareSidebarEntries);
     sec.sort(compareSidebarEntries);
     rel.sort(compareSidebarEntries);
+    ext.sort(compareSidebarEntries);
     grp.sort(compareSidebarEntries);
     cli.sort(compareSidebarEntries);
     return {
@@ -1585,10 +1646,20 @@ export function SessionListPane({
       archivedItems: archived,
       secretaryItems: sec,
       relayItems: rel,
+      externalItems: ext,
       groupItems: grp,
       cliItems: cli,
     };
   }, [allEntries]);
+
+  const manualRelayCount = useMemo(
+    () => relayThreads.filter((thread) => !thread.externalSource).length,
+    [relayThreads],
+  );
+  const externalThreadCount = useMemo(
+    () => relayThreads.filter((thread) => Boolean(thread.externalSource)).length,
+    [relayThreads],
+  );
 
   const cliSectionGroups = useMemo(() => {
     if (hasQuery) {
@@ -1626,9 +1697,10 @@ export function SessionListPane({
         relay: relayItems,
         group: groupItems,
         cli: cliItems,
+        external: externalItems,
         archived: archivedItems,
       }),
-    [selectedId, pinnedItems, secretaryItems, relayItems, groupItems, cliItems, archivedItems],
+    [selectedId, pinnedItems, secretaryItems, relayItems, groupItems, cliItems, externalItems, archivedItems],
   );
 
   useEffect(() => {
@@ -1684,6 +1756,18 @@ export function SessionListPane({
         revealSeq,
         manualCollapseOverride: manualSectionCollapse,
       }),
+      external:
+        externalItems.length === 0 && !hasQuery
+          ? externalEmptyExpanded
+          : isSidebarSectionExpanded({
+              section: "external",
+              openSections,
+              hasQuery,
+              hasSelectedEntry: selectedSection === "external",
+              selectedId,
+              revealSeq,
+              manualCollapseOverride: manualSectionCollapse,
+            }),
       archived: isSidebarSectionExpanded({
         section: "archived",
         openSections,
@@ -1694,7 +1778,7 @@ export function SessionListPane({
         manualCollapseOverride: manualSectionCollapse,
       }),
     }),
-    [openSections, hasQuery, selectedSection, selectedId, revealSeq, manualSectionCollapse],
+    [openSections, hasQuery, selectedSection, selectedId, revealSeq, manualSectionCollapse, externalItems.length, externalEmptyExpanded],
   );
 
   const selectedRelayWorkspaceId = useMemo(() => {
@@ -1815,6 +1899,7 @@ export function SessionListPane({
     if (!hasQuery || groupItems.length > 0) nextRenderedOpen.group = sectionOpen.group;
     if (!hasQuery || relayItems.length > 0) nextRenderedOpen.relay = sectionOpen.relay;
     if (!hasQuery || cliItems.length > 0) nextRenderedOpen.cli = sectionOpen.cli;
+    if (!hasQuery || externalItems.length > 0) nextRenderedOpen.external = sectionOpen.external;
     if (archivedItems.length > 0) nextRenderedOpen.archived = sectionOpen.archived;
     prevRenderedOpenRef.current = nextRenderedOpen;
 
@@ -1839,6 +1924,7 @@ export function SessionListPane({
     relayItems.length,
     groupItems.length,
     cliItems.length,
+    externalItems.length,
     archivedItems.length,
     relayWorkspaceGroups,
     collapsedRelayWorkspaces,
@@ -1851,6 +1937,10 @@ export function SessionListPane({
   const toggleSection = useCallback(
     (section: SidebarSectionId) => {
       if (hasQuery) return;
+      if (section === "external" && externalItems.length === 0) {
+        setExternalEmptyExpanded((prev) => !prev);
+        return;
+      }
       const result = toggleSidebarSectionCollapse({
         section,
         currentlyExpanded: sectionOpen[section],
@@ -1863,7 +1953,7 @@ export function SessionListPane({
       setOpenSections(result.openSections);
       setManualSectionCollapse(result.manualCollapseOverride);
     },
-    [hasQuery, sectionOpen, openSections, selectedSection, selectedId, revealSeq, manualSectionCollapse],
+    [hasQuery, externalItems.length, sectionOpen, openSections, selectedSection, selectedId, revealSeq, manualSectionCollapse],
   );
 
   const handleToggleRelayWorkspace = useCallback(
@@ -1976,7 +2066,15 @@ export function SessionListPane({
 
   const parseSortableSectionId = (raw: string | null | undefined): SidebarSortableSectionId | null => {
     const clean = raw?.trim();
-    if (clean === "secretary" || clean === "group" || clean === "relay" || clean === "cli") return clean;
+    if (
+      clean === "secretary" ||
+      clean === "group" ||
+      clean === "relay" ||
+      clean === "cli" ||
+      clean === "external"
+    ) {
+      return clean;
+    }
     return null;
   };
 
@@ -2097,6 +2195,28 @@ export function SessionListPane({
     return undefined;
   })();
 
+  const externalHeaderPill = (() => {
+    let waitingCount = 0;
+    let workingCount = 0;
+    for (const item of externalItems) {
+      if (item.state === "attention") waitingCount += 1;
+      else if (item.state === "working") workingCount += 1;
+    }
+    if (waitingCount > 0) {
+      return {
+        text: t("written.sidebar.externalApprovalPill", "{count} 待审批", { count: waitingCount }),
+        tone: "warn" as const,
+      };
+    }
+    if (workingCount > 0) {
+      return {
+        text: t("written.sidebar.externalRunningPill", "{count} 运行", { count: workingCount }),
+        tone: "working" as const,
+      };
+    }
+    return undefined;
+  })();
+
   const renderSortableSection = (section: SidebarSortableSectionId, idx: number) => {
     const sortable = buildSortableProps(section, idx);
     if (section === "secretary") {
@@ -2110,6 +2230,7 @@ export function SessionListPane({
           onToggle={() => toggleSection("secretary")}
           title={t("written.sidebar.sectionSecretary", "秘书")}
           count={secretaryItems.length}
+          sectionIcon="secretary"
           ariaLabel={t("written.sidebar.sectionSecretaryAria", "秘书列表")}
           sortable={sortable}
           action={
@@ -2173,6 +2294,7 @@ export function SessionListPane({
           onToggle={() => toggleSection("group")}
           title={t("written.sidebar.sectionGroups", "项目组")}
           count={groupItems.length}
+          sectionIcon="users"
           ariaLabel={t("written.sidebar.sectionGroupsAria", "项目组列表")}
           sortable={sortable}
           action={
@@ -2252,6 +2374,7 @@ export function SessionListPane({
           onToggle={() => toggleSection("relay")}
           title={t("written.sidebar.sectionRelay", "多身份工作台")}
           count={relayItems.length}
+          sectionIcon="branch"
           ariaLabel={t("written.sidebar.sectionRelayAria", "多身份接力线程列表")}
           sortable={sortable}
           action={
@@ -2269,7 +2392,7 @@ export function SessionListPane({
             </Button>
           }
         >
-          {relayThreads.length === 0 ? (
+          {manualRelayCount === 0 ? (
             <button
               type="button"
               className="wsl-cta-row"
@@ -2383,55 +2506,89 @@ export function SessionListPane({
       );
     }
 
-    // section === "cli"
-    if (hasQuery && cliItems.length === 0) return null;
+    if (section === "cli") {
+      if (hasQuery && cliItems.length === 0) return null;
+      return (
+        <CollapsibleSection
+          key="cli"
+          sectionId="cli"
+          open={sectionOpen.cli}
+          hasSelected={selectedSection === "cli"}
+          onToggle={() => toggleSection("cli")}
+          title={t("written.sidebar.sectionCli", "CLI 组")}
+          count={cliItems.length}
+          sectionIcon="terminal"
+          statusPill={cliHeaderPill}
+          ariaLabel={t("written.sidebar.sectionCliAria", "CLI 组列表")}
+          sortable={sortable}
+          action={
+            onCreateCliGroup && (
+              <Button
+                size="small"
+                variant="quiet"
+                className="wsl-section-add-btn"
+                data-wsl-action="new-cli"
+                title={t("written.sidebar.ctaNewCli", "新建 CLI 组")}
+                aria-label={t("written.sidebar.ctaNewCli", "新建 CLI 组")}
+                onClick={onCreateCliGroup}
+              >
+                <Icon name="plus" />
+                <span>{t("written.sidebar.newShort", "新建")}</span>
+              </Button>
+            )
+          }
+        >
+          {cliGroups.length === 0 ? (
+            onCreateCliGroup ? (
+              <button
+                type="button"
+                className="wsl-cta-row"
+                data-wsl-cta="new-cli"
+                onClick={onCreateCliGroup}
+              >
+                <Icon name="plus" />
+                <span className="wsl-cta-copy">{t("written.sidebar.ctaNewCli", "新建 CLI 组")}</span>
+              </button>
+            ) : null
+          ) : cliItems.length === 0 ? (
+            <p className="wsl-empty-hint">
+              {t("written.sidebar.allCliMoved", "全部 CLI 组已在置顶或已归档中")}
+            </p>
+          ) : (
+            cliItems.map((entry) => renderRow(entry))
+          )}
+        </CollapsibleSection>
+      );
+    }
+
+    // section === "external"
+    if (hasQuery && externalItems.length === 0) return null;
     return (
       <CollapsibleSection
-        key="cli"
-        sectionId="cli"
-        open={sectionOpen.cli}
-        hasSelected={selectedSection === "cli"}
-        onToggle={() => toggleSection("cli")}
-        title={t("written.sidebar.sectionCli", "CLI 组")}
-        count={cliItems.length}
-        statusPill={cliHeaderPill}
-        ariaLabel={t("written.sidebar.sectionCliAria", "CLI 组列表")}
+        key="external"
+        sectionId="external"
+        open={sectionOpen.external}
+        hasSelected={selectedSection === "external"}
+        empty={externalItems.length === 0}
+        onToggle={() => toggleSection("external")}
+        title={t("written.sidebar.sectionExternal", "外部派发")}
+        count={externalItems.length}
+        sectionIcon="external"
+        statusPill={externalHeaderPill}
+        extraClass="wsl-section--external"
+        ariaLabel={t("written.sidebar.sectionExternalAria", "外部派发任务列表")}
         sortable={sortable}
-        action={
-          onCreateCliGroup && (
-            <Button
-              size="small"
-              variant="quiet"
-              className="wsl-section-add-btn"
-              data-wsl-action="new-cli"
-              title={t("written.sidebar.ctaNewCli", "新建 CLI 组")}
-              aria-label={t("written.sidebar.ctaNewCli", "新建 CLI 组")}
-              onClick={onCreateCliGroup}
-            >
-              <Icon name="plus" />
-              <span>{t("written.sidebar.newShort", "新建")}</span>
-            </Button>
-          )
-        }
       >
-        {cliGroups.length === 0 ? (
-          onCreateCliGroup ? (
-            <button
-              type="button"
-              className="wsl-cta-row"
-              data-wsl-cta="new-cli"
-              onClick={onCreateCliGroup}
-            >
-              <Icon name="plus" />
-              <span className="wsl-cta-copy">{t("written.sidebar.ctaNewCli", "新建 CLI 组")}</span>
-            </button>
-          ) : null
-        ) : cliItems.length === 0 ? (
-          <p className="wsl-empty-hint">
-            {t("written.sidebar.allCliMoved", "全部 CLI 组已在置顶或已归档中")}
+        {externalThreadCount === 0 ? (
+          <p className="wsl-external-empty">
+            {t("written.sidebar.externalEmpty", "暂无外部客户端派发任务")}
+          </p>
+        ) : externalItems.length === 0 ? (
+          <p className="wsl-external-empty">
+            {t("written.sidebar.allExternalMoved", "全部外部派发任务已在置顶或已归档中")}
           </p>
         ) : (
-          cliItems.map((entry) => renderRow(entry))
+          externalItems.map((entry) => renderRow(entry))
         )}
       </CollapsibleSection>
     );

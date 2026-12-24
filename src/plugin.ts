@@ -9,7 +9,7 @@ import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
 import { groupImageScope, imageReadInput, imageUploadInput, readImage, uploadImage, type AttachmentScope } from './attachments.js';
 import { AskUserCoordinator, askUserInputs } from './ask-user.js';
-import { ECHOES_PLUGIN_ID, GROUP_TOOLS, groupUsageRangeSchema, initialTaskSchema, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS, startModeSchema,
+import { ECHOES_PLUGIN_ID, GROUP_TOOLS, externalMcpInputs, groupUsageRangeSchema, initialTaskSchema, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS, startModeSchema,
   setupWorkspaceSchema, workspaceInspectTargetsSchema, type WorkspaceCleanupSummary, type WorkspaceInspectTargetsResult } from './contract.js';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
 import { createStoreQueue, GroupStore, hasGroupSecretary, id, isActiveGroup, text, workspaceBoundToGroup, type InactiveGroupSaved, type ProjectGroup } from './store.js';
@@ -45,6 +45,7 @@ import { listSecretaryGroups } from './secretary-tools.js';
 import { chiefSecretaryRequired } from './secretary-permissions.js';
 import { callEchoes, memberContextInputSchema, readMemberContextView } from './context.js';
 import { LiveTurnTracker } from './live-turns.js';
+import { ExternalMcpService, externalMcpCaller } from './external-mcp.js';
 import { RelayService } from './relay-runner.js';
 import { relayInputs } from './relay-types.js';
 import { ChannelBridge, channelBindingInputSchema, channelBridgeAccess, channelBridgeInboundInputSchema, type ChannelAccountItem } from './channel-bridge.js';
@@ -452,7 +453,13 @@ export const createAsAiHasWrittenPlugin = (
     return result;
   });
   const liveTurns = new LiveTurnTracker();
-  const askUser = new AskUserCoordinator(scope => kit.events.emit('askUser.changed', { scope }));
+  const askUser = new AskUserCoordinator(scope => {
+    kit.events.emit('askUser.changed', { scope });
+    if (scope.startsWith('relay:')) {
+      const [, workspaceId, threadId] = scope.split(':');
+      kit.events.emit('changed', { workspaceId, threadId, relayChanged: true });
+    }
+  });
   const resumeDeliveries = (recovery?: Parameters<DeliveryQueue['all']>[0]) => {
     void delivery.all(recovery).catch(error => context.logger.error('Could not resume queued deliveries.', { message: String(error) }));
   };
@@ -482,6 +489,7 @@ export const createAsAiHasWrittenPlugin = (
     if (catalogChanged) groupList = undefined;
     kit.events.emit('changed', { workspaceId, threadId, relayChanged: true });
   }, quota);
+  const externalMcp = new ExternalMcpService(store, listPrefs, members, quota, relay, askUser, kit.events);
   const historian = new HistorianService(store, context.logger, payload => kit.events.emit('changed', payload), historianMode);
   const evalDistiller = new EvalScenarioDistiller(store.home, context.host);
   const evaluationEnabled = isEvaluationFeatureEnabled(evaluationMode);
@@ -1385,6 +1393,18 @@ export const createAsAiHasWrittenPlugin = (
       access: echoesOrOwnUi,
       input: relayInputs.importHandoff, handler: p => relay.importHandoff(p),
     }),
+    'externalMcp.tools': rpcMethod({
+      access: externalMcpCaller, capability: 'groups', input: externalMcpInputs.tools,
+      handler: () => externalMcp.tools(),
+    }),
+    'externalMcp.call': rpcMethod({
+      access: externalMcpCaller, capability: 'groups', input: externalMcpInputs.call,
+      handler: (p, caller) => externalMcp.call(p, caller!),
+    }),
+    'externalMcp.cancel': rpcMethod({
+      access: externalMcpCaller, capability: 'groups', input: externalMcpInputs.cancel,
+      handler: ({ requestId }, caller) => externalMcp.cancel(requestId, caller!),
+    }),
     'hostMcp.catalog': rpcMethod({
       capability: 'groups',
       access: caller => caller?.callerKind === 'host' ||
@@ -1466,7 +1486,8 @@ export const createAsAiHasWrittenPlugin = (
   };
   secretary.attachLocalActionCaller(async (action, params, actor) => {
     const { domain, method } = action, { secretaryId, author } = actor;
-    if (alwaysBlockedSecretaryMethods.has(method) || method.startsWith('secretary.approvals.') || method.startsWith('hostMcp.') || method.startsWith('askUser.') ||
+    if (alwaysBlockedSecretaryMethods.has(method) || method.startsWith('secretary.approvals.') ||
+        method.startsWith('hostMcp.') || method.startsWith('externalMcp.') || method.startsWith('askUser.') ||
         !Object.hasOwn(methods, method)) throw secretaryActionDenied(method);
     if (!actor.isChief && (action.scope === 'chief' || method.startsWith('secretary.') && !isSecretaryDirectoryMethod(method)))
       throw chiefSecretaryRequired(action.action);
@@ -1668,6 +1689,7 @@ export const createAsAiHasWrittenPlugin = (
   kit.onDispose(() => quota.dispose());
   kit.onDispose(() => fallback.close());
   kit.onDispose(() => askUser.dispose());
+  kit.onDispose(() => externalMcp.dispose());
 
   return { methods };
 });

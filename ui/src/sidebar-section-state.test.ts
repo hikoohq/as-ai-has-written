@@ -10,16 +10,25 @@ import {
 } from "./sidebar-section-state.js";
 
 describe("sidebar section auto-expand & manual collapse override", () => {
-  test("orders sidebar sections as pinned -> secretary -> group -> relay -> cli -> archived", () => {
-    assert.deepEqual(SIDEBAR_SECTION_ORDER, ["pinned", "secretary", "group", "relay", "cli", "archived"]);
+  test("orders sidebar sections as pinned -> secretary -> group -> relay -> cli -> external -> archived", () => {
+    assert.deepEqual(SIDEBAR_SECTION_ORDER, [
+      "pinned",
+      "secretary",
+      "group",
+      "relay",
+      "cli",
+      "external",
+      "archived",
+    ]);
   });
 
-  test("resolves the mutually exclusive section containing selectedId", () => {
+  test("resolves the mutually exclusive section containing selectedId including external", () => {
     const buckets = {
       pinned: [{ selectionId: "ws-pin" }],
       secretary: [{ selectionId: "__secretary__:sec-1" }],
       relay: [{ selectionId: "__relay__:ws-r:t-1" }],
       group: [{ selectionId: "ws-active" }],
+      external: [{ selectionId: "__relay__:ws-ext:t-ext" }],
       archived: [
         { selectionId: "ws-arch-1" },
         { selectionId: "__secretary__:sec-arch" },
@@ -33,6 +42,7 @@ describe("sidebar section auto-expand & manual collapse override", () => {
     assert.equal(findSelectedSidebarSection("__secretary__:sec-1", buckets), "secretary");
     assert.equal(findSelectedSidebarSection("__relay__:ws-r:t-1", buckets), "relay");
     assert.equal(findSelectedSidebarSection("ws-active", buckets), "group");
+    assert.equal(findSelectedSidebarSection("__relay__:ws-ext:t-ext", buckets), "external");
     assert.equal(findSelectedSidebarSection("ws-arch-1", buckets), "archived");
     assert.equal(findSelectedSidebarSection("__secretary__:sec-arch", buckets), "archived");
     assert.equal(findSelectedSidebarSection("__relay__:ws-arch:t-arch", buckets), "archived");
@@ -199,5 +209,43 @@ describe("sidebar section auto-expand & manual collapse override", () => {
 
     // Explicit re-enter reveal jump for same selection -> clear override
     assert.equal(reconcileSectionCollapseOverride(override, "ws-arch-1", "archived", 2), null);
+  });
+
+  test("auto-expands and manually collapses the external dispatch section cleanly", () => {
+    assert.equal(DEFAULT_SIDEBAR_OPEN_SECTIONS.external, true);
+    const collapsed = toggleSidebarSectionCollapse({
+      section: "external",
+      currentlyExpanded: true,
+      openSections: DEFAULT_SIDEBAR_OPEN_SECTIONS,
+      hasSelectedEntry: true,
+      selectedId: "__relay__:ws-ext:t-ext",
+      revealSeq: 1,
+      manualCollapseOverride: null,
+    });
+    assert.equal(collapsed.openSections.external, false);
+    assert.equal(
+      isSidebarSectionExpanded({
+        section: "external",
+        openSections: collapsed.openSections,
+        hasQuery: false,
+        hasSelectedEntry: true,
+        selectedId: "__relay__:ws-ext:t-ext",
+        revealSeq: 1,
+        manualCollapseOverride: collapsed.manualCollapseOverride,
+      }),
+      false,
+    );
+    assert.equal(
+      isSidebarSectionExpanded({
+        section: "external",
+        openSections: collapsed.openSections,
+        hasQuery: false,
+        hasSelectedEntry: true,
+        selectedId: "__relay__:ws-ext:t-ext",
+        revealSeq: 2,
+        manualCollapseOverride: collapsed.manualCollapseOverride,
+      }),
+      true,
+    );
   });
 });

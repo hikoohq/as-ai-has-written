@@ -127,7 +127,10 @@ const RelayUserRow = memo(function RelayUserRow({
   ctx: RelayRowContext;
 }) {
   useUiLocale();
-  const author = t("written.relay.me", "我");
+  const isExternal = Boolean(ev.externalSource);
+  const author = isExternal
+    ? ev.externalSource?.clientName?.trim() || t("written.relay.externalClientFallback", "外部客户端")
+    : t("written.relay.me", "我");
   return (
     <TranscriptMessage
       role="user"
@@ -138,6 +141,11 @@ const RelayUserRow = memo(function RelayUserRow({
       author={author}
       meta={
         <>
+          {isExternal && (
+            <StatusBadge tone="info" plain>
+              {t("written.relay.externalBadge", "外部派发")}
+            </StatusBadge>
+          )}
           {replying ? (
             <StatusBadge tone="working" plain>
               {t("written.queue.replyingBadge", "正在回复")}

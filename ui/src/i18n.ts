@@ -5111,6 +5111,22 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.sidebar.moreActionsFor": { "zh-CN": "更多操作：{title}", en: "More actions: {title}" },
   "written.sidebar.sectionCli": { "zh-CN": "CLI 组", en: "CLI Groups" },
   "written.sidebar.sectionCliAria": { "zh-CN": "CLI 组列表", en: "CLI groups list" },
+  "written.sidebar.sectionExternal": { "zh-CN": "外部派发", en: "External Dispatch" },
+  "written.sidebar.sectionExternalAria": { "zh-CN": "外部派发任务列表", en: "External dispatched tasks list" },
+  "written.sidebar.externalEmpty": {
+    "zh-CN": "暂无外部客户端派发任务",
+    en: "No tasks from external clients yet",
+  },
+  "written.sidebar.allExternalMoved": {
+    "zh-CN": "全部外部派发任务已在置顶或已归档中",
+    en: "All external tasks are in Pinned or Archived",
+  },
+  "written.sidebar.externalWaitingApproval": { "zh-CN": "待审批", en: "Approval" },
+  "written.sidebar.externalRunningPill": { "zh-CN": "{count} 运行", en: "{count} running" },
+  "written.sidebar.externalApprovalPill": { "zh-CN": "{count} 待审批", en: "{count} pending" },
+  "written.relay.externalBadge": { "zh-CN": "外部派发", en: "External" },
+  "written.relay.externalFromBadge": { "zh-CN": "外部 · {client}", en: "External · {client}" },
+  "written.relay.externalClientFallback": { "zh-CN": "外部客户端", en: "External Client" },
   "written.sidebar.ctaNewCli": { "zh-CN": "新建 CLI 组", en: "New CLI Group" },
   "written.sidebar.allCliMoved": {
     "zh-CN": "全部 CLI 组已在置顶或已归档中",

@@ -22,8 +22,8 @@ import { buildRelayContext, planRelaySync, relayContextHistory, relayReply } fro
 import { INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, NO_BLOCKING_SCHEDULE_RULE, USER_QUEUE_CANCELLED } from './rules.js';
 import { RelayStore, type RelayThreadState } from './relay-store.js';
 import { removeWorkspaceWorktree } from './worktree-fallback.js';
-import { identityKey, threadKey,
-  type RelayCheckpoint, type RelayCommandReceipt, type RelayEvent, type RelayIdentityOverride, type RelayInput, type RelayParticipantSession, type RelayScope, type RelaySession,
+import { identityKey, relayHasActiveWork, threadKey,
+  type RelayCheckpoint, type RelayCommandReceipt, type RelayEvent, type RelayExternalSource, type RelayIdentityOverride, type RelayInput, type RelayParticipantSession, type RelayScope, type RelaySession,
   type RelaySyncMode, type RelayThreadDetailResponse, type RelayThreadMeta,
   type RelayThreadRef, type RelayThreadSummary } from './relay-types.js';
 
@@ -69,6 +69,9 @@ type RelayTakeover = { scope: RelayScope; participant: RelayParticipantSession; 
   held?: HeldSession; history: TuiHistory };
 
 type OverridePatch = Pick<RelayInput<'send'>, keyof RelayIdentityOverride>;
+type RelayExternalDispatch = Pick<RelayInput<'updatePolicy'>, 'permissionMode' | 'workspaceIsolation'> & {
+  source: RelayExternalSource;
+};
 
 function normalizeOverride(input: OverridePatch | null | undefined): RelayIdentityOverride | undefined {
   const { model, reasoningEffort, contextWindowTokens } = input ?? {};
@@ -247,12 +250,18 @@ export class RelayService {
             if (error?.code !== 'NOT_FOUND' && !(error instanceof SyntaxError)) throw error;
           });
           if (!state) return;
-          const { id, title, status, permissionMode, activeTurnId, lastSeq, lastCompletedSeq, lastCompletedAt,
-            currentIdentityRef, participantSessions, createdAt, updatedAt } = state.meta;
+          const { id, title, permissionMode, workspaceIsolation, activeTurnId, lastSeq, lastCompletedSeq, lastCompletedAt,
+            currentIdentityRef, externalSource, participantSessions, createdAt, updatedAt } = state.meta;
+          const status = state.meta.status === 'archived' ? 'archived' : relayHasActiveWork(state.meta) ? 'active' : 'idle';
           const key = threadKey(scope), turn = this.activeTurns.get(key);
           const activeSince = status === 'active' ? turn?.startedAt ?? updatedAt : undefined;
+          const waitingApproval = this.askUser.list({ scope: askScope(scope) }).items.length > 0;
           return { id, workspaceId: workspace.id, workspaceName: workspace.name, title, status, permissionMode, activeTurnId, lastSeq,
             ...(lastCompletedSeq !== undefined && { lastCompletedSeq, lastCompletedAt }),
+            ...(workspaceIsolation !== undefined && { workspaceIsolation }),
+            ...(workspace.archived && { workspaceArchived: true }),
+            ...(externalSource && { externalSource }),
+            ...(waitingApproval && { waitingApproval }),
             currentIdentityRef, participantKeys: Object.keys(participantSessions), createdAt, updatedAt,
             ...(activeSince && { activeSince }), stoppable: Boolean(turn) };
         });
@@ -267,7 +276,9 @@ export class RelayService {
     return rows.flat().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
   }
 
-  private async newThread(p: RelayInput<'create'>, sourceEchoKey?: string, seedText?: string) {
+  private async newThread(p: RelayInput<'create'>, { sourceEchoKey, seedText, externalSource }: {
+    sourceEchoKey?: string; seedText?: string; externalSource?: RelayExternalSource;
+  } = {}) {
     const { root } = await this.location(p.workspaceId, { requireUnarchived: true }), id = randomUUID(), ts = stamp();
     if (await readGroup(root)) {
       throw failedPrecondition('该工作区已绑定项目组，多身份工作台仅可使用独立工作区，请改选或新建独立工作区。', {
@@ -279,28 +290,47 @@ export class RelayService {
     const scope = { root, threadId: id, workspaceId: p.workspaceId };
     const meta: RelayThreadMeta = { specVersion: '1', id, workspaceId: p.workspaceId, title: p.title || '多身份接力',
       status: 'idle', permissionMode: p.permissionMode ?? 'full-access', lastSeq: 0, currentIdentityRef: p.identityRef,
-      participantSessions: {}, sourceEchoKey, workspaceIsolation: p.workspaceIsolation, createdAt: ts, updatedAt: ts };
+      participantSessions: {}, sourceEchoKey, workspaceIsolation: p.workspaceIsolation, createdAt: ts, updatedAt: ts,
+      ...(externalSource && { externalSource }) };
     await this.disk.create(scope, meta, seedText);
     this.changed(scope, true);
     return meta;
   }
-  create(p: RelayInput<'create'>) { return this.newThread(p); }
+  create(p: RelayInput<'create'>, externalSource?: RelayExternalSource) {
+    return this.newThread(p, { externalSource });
+  }
+
+  async discardUnsubmittedThread(meta: RelayThreadMeta) {
+    try {
+      const scope = await this.scope({ workspaceId: meta.workspaceId, threadId: meta.id });
+      await this.disk.withThread(scope, async () => {
+        const state = await this.disk.load(scope);
+        if (state.meta.lastSeq === 0 && state.meta.updatedAt === meta.updatedAt) {
+          await this.disk.remove(state);
+          this.changed(scope, true);
+        }
+      });
+    } catch (error) { this.log(error); }
+  }
+
   async importHandoff(p: RelayInput<'importHandoff'>) {
     const title = p.title || Array.from(p.sourceSummary?.replace(/\s+/g, ' ').trim() ?? '').slice(0, 120).join('');
-    const meta = await this.newThread({ ...p, title }, p.sourceEchoKey, p.seedText);
+    const meta = await this.newThread({ ...p, title }, { sourceEchoKey: p.sourceEchoKey, seedText: p.seedText });
     return { workspaceId: meta.workspaceId, threadId: meta.id, meta };
   }
 
-  async get(p: RelayInput<'get'>): Promise<RelayThreadDetailResponse> {
+  async get(p: RelayInput<'get'>, { readOnly = false } = {}): Promise<RelayThreadDetailResponse> {
     const { workspace, root } = await this.location(p.workspaceId);
     const scope = { workspaceId: p.workspaceId, threadId: p.threadId, root };
     const { meta, events, subagents, queuedEvents } = await this.disk.withThread(scope, async () => {
       const state = await this.disk.load(scope);
-      if (!workspace.archived) await this.startQueuedTurn(scope, state).catch(error => this.log(error));
+      if (!readOnly && !workspace.archived) await this.startQueuedTurn(scope, state).catch(error => this.log(error));
       const { meta, paths, subagents } = state;
       const events = await this.disk.events(paths, p.limit ?? 500);
-      return { meta, events, subagents, queuedEvents: await this.disk.queuedEvents(paths, meta.queuedUserSeqs) };
+      return { meta, events, subagents, queuedEvents: readOnly ? [] : await this.disk.queuedEvents(paths, meta.queuedUserSeqs) };
     });
+    const detail = { meta, workspaceName: workspace.name, workspaceRootPath: root, events, subagents };
+    if (readOnly) return { ...detail, ...(workspace.archived && { workspaceArchived: true }) };
     const key = threadKey(scope), ref = meta.currentIdentityRef;
     const held = this.sessions.get(key);
     const session = ref && held?.identityKey === identityKey(ref) ? held.session : undefined;
@@ -320,8 +350,7 @@ export class RelayService {
       await this.members.privateCommands.snapshot(targetId, root, status,
         resolveSessionRoute(identity).mode === 'native', adapters).catch(() => undefined);
     const liveTurn = this.live.snapshot(activeSessionId, turn && { messageId: turn.id, seq: turn.anchorSeq }).liveTurn;
-    return { meta, workspaceName: workspace.name, workspaceRootPath: root,
-      events, subagents, activeSessionId,
+    return { ...detail, activeSessionId,
       queuedTurns: queuedEvents.map(({ messageId, seq, text }, index) =>
         ({ messageId: messageId ?? String(seq), seq, position: index + 1, text, canInterrupt: !tui && !command && !turn?.stopping })),
       ...(summarizingFrom && { summarizingFrom }),
@@ -357,41 +386,42 @@ export class RelayService {
 
   async updatePolicy(p: RelayInput<'updatePolicy'>) {
     const scope = await this.scope(p);
-    return this.disk.withThread(scope, async () => {
-      const state = await this.disk.load(scope), { meta } = state;
-      const key = threadKey(scope);
-      this.requireNoCommand(key);
-      if (this.takeovers.has(key)) throw busy('请先退出接力 TUI。');
-      const active = meta.status === 'active' || this.activeTurns.has(key) || Boolean(meta.queuedUserSeqs?.length);
-      if ((p.currentIdentityRef || p.permissionMode !== undefined || p.workspaceIsolation !== undefined) && active)
+    return this.disk.withThread(scope, async () => this.applyPolicy(scope, await this.disk.load(scope), p));
+  }
+
+  private async applyPolicy(scope: RelayScope, state: RelayThreadState, p: Omit<RelayInput<'updatePolicy'>, keyof RelayThreadRef>) {
+    const { meta } = state, key = threadKey(scope);
+    this.requireNoCommand(key);
+    if (this.takeovers.has(key)) throw busy('请先退出接力 TUI。');
+    const active = relayHasActiveWork(meta) || this.activeTurns.has(key);
+    if ((p.currentIdentityRef || p.permissionMode !== undefined || p.workspaceIsolation !== undefined) && active)
+      throw busy('请先结束当前接力回合。');
+    const selected = p.currentIdentityRef && await this.requireInteractiveBinding(p.currentIdentityRef);
+    if (p.identityOverride) {
+      const ref = p.identityOverride.identityRef ?? p.currentIdentityRef ?? meta.currentIdentityRef;
+      if (!ref) throw failedPrecondition('请先为接力选择一个身份。');
+      if (active && meta.currentIdentityRef && identityKey(ref) === identityKey(meta.currentIdentityRef))
         throw busy('请先结束当前接力回合。');
-      const selected = p.currentIdentityRef && await this.requireInteractiveBinding(p.currentIdentityRef);
-      if (p.identityOverride) {
-        const ref = p.identityOverride.identityRef ?? p.currentIdentityRef ?? meta.currentIdentityRef;
-        if (!ref) throw failedPrecondition('请先为接力选择一个身份。');
-        if (active && meta.currentIdentityRef && identityKey(ref) === identityKey(meta.currentIdentityRef))
-          throw busy('请先结束当前接力回合。');
-        const binding = selected && identityKey(ref) === identityKey(selected.identity.ref)
-          ? selected : await this.resolveBinding(ref);
-        if (normalizeOverride(p.identityOverride))
-          await this.members.requireInteractiveHarness(binding.identity.targetId, binding.adapters);
-        updateIdentityOverride(meta, ref, p.identityOverride, binding.capabilities);
-      }
-      const permissionChanged = p.permissionMode !== undefined && p.permissionMode !== relayPermissionMode(meta);
-      const sandboxChanged = p.workspaceIsolation !== undefined && p.workspaceIsolation !== (meta.workspaceIsolation ?? false);
-      if (p.title) meta.title = p.title;
-      if (p.currentIdentityRef) meta.currentIdentityRef = p.currentIdentityRef;
-      if (p.permissionMode !== undefined) meta.permissionMode = p.permissionMode;
-      if (p.workspaceIsolation !== undefined) meta.workspaceIsolation = p.workspaceIsolation;
-      meta.updatedAt = stamp();
-      await this.disk.saveMeta(state);
-      if (permissionChanged || sandboxChanged) {
-        const held = this.sessions.get(key);
-        if (held) await this.closeForSwitch(key, held);
-      }
-      this.changed(scope);
-      return meta;
-    });
+      const binding = selected && identityKey(ref) === identityKey(selected.identity.ref)
+        ? selected : await this.resolveBinding(ref);
+      if (normalizeOverride(p.identityOverride))
+        await this.members.requireInteractiveHarness(binding.identity.targetId, binding.adapters);
+      updateIdentityOverride(meta, ref, p.identityOverride, binding.capabilities);
+    }
+    const permissionChanged = p.permissionMode !== undefined && p.permissionMode !== relayPermissionMode(meta);
+    const sandboxChanged = p.workspaceIsolation !== undefined && p.workspaceIsolation !== meta.workspaceIsolation;
+    if (p.title) meta.title = p.title;
+    if (p.currentIdentityRef) meta.currentIdentityRef = p.currentIdentityRef;
+    if (p.permissionMode !== undefined) meta.permissionMode = p.permissionMode;
+    if (p.workspaceIsolation !== undefined) meta.workspaceIsolation = p.workspaceIsolation;
+    meta.updatedAt = stamp();
+    await this.disk.saveMeta(state);
+    if (permissionChanged || sandboxChanged) {
+      const held = this.sessions.get(key);
+      if (held) await this.closeForSwitch(key, held);
+    }
+    this.changed(scope);
+    return meta;
   }
 
   async delete(p: RelayInput<'delete'>) {
@@ -492,7 +522,7 @@ export class RelayService {
     }
   }
 
-  async send(p: RelayInput<'send'>) {
+  async send(p: RelayInput<'send'>, external?: RelayExternalDispatch) {
     const scope = await this.scope(p), { root } = scope, key = threadKey(scope);
     const command = privateSendCommand(p.text ?? '', p.commandMode);
     const submission = await this.disk.withThread(scope, async () => {
@@ -520,8 +550,15 @@ export class RelayService {
       const attachments = await bindChatImages(this.members.host, { root, parent: state.paths.dir }, p.attachments);
       this.members.store.requireGroupAvailable(scope.workspaceId);
       const { text, ...flags } = chatBody(p.text, quotes, attachments?.length);
+      if (external) {
+        const { permissionMode, workspaceIsolation } = external;
+        if ((permissionMode !== undefined && permissionMode !== relayPermissionMode(meta)) ||
+            (workspaceIsolation !== undefined && workspaceIsolation !== meta.workspaceIsolation))
+          await this.applyPolicy(scope, state, { permissionMode, workspaceIsolation });
+      }
       const user = await this.disk.append(state, {
         type: 'user', messageId: turnId, text, targetIdentityRef: ref, ...flags, ...(quotes && { quotes }), ...(attachments && { attachments }),
+        ...(external && { externalSource: external.source }),
         queued: { ...(override && { override }), ...(p.commandMode === 'text' && { literalText: true }) },
       });
       const started = await this.startQueuedTurn(scope, state, user).catch(error => this.log(error));

@@ -10,6 +10,7 @@ export const DEFAULT_SORTABLE_SIDEBAR_SECTIONS: readonly SidebarSortableSectionI
   "group",
   "relay",
   "cli",
+  "external",
 ];
 
 export const DEFAULT_SIDEBAR_OPEN_SECTIONS: Readonly<SidebarOpenSections> = {
@@ -18,6 +19,7 @@ export const DEFAULT_SIDEBAR_OPEN_SECTIONS: Readonly<SidebarOpenSections> = {
   group: true,
   relay: true,
   cli: true,
+  external: true,
   archived: false,
 };
 
@@ -33,6 +35,7 @@ export interface SidebarSectionBuckets {
   relay: readonly { selectionId: string }[];
   group: readonly { selectionId: string }[];
   cli?: readonly { selectionId: string }[];
+  external?: readonly { selectionId: string }[];
   archived: readonly { selectionId: string }[];
 }
 
@@ -52,16 +55,23 @@ export const SIDEBAR_SECTION_ORDER: readonly SidebarSectionId[] = [
   "group",
   "relay",
   "cli",
+  "external",
   "archived",
 ];
 
 export function isSortableSidebarSectionId(value: unknown): value is SidebarSortableSectionId {
-  return value === "secretary" || value === "group" || value === "relay" || value === "cli";
+  return (
+    value === "secretary" ||
+    value === "group" ||
+    value === "relay" ||
+    value === "cli" ||
+    value === "external"
+  );
 }
 
 /**
  * Normalizes a persisted or incoming sidebar section order into a complete,
- * duplicate-free permutation of the 4 sortable middle sections.
+ * duplicate-free permutation of the 5 sortable middle sections.
  */
 export function normalizeSidebarSectionOrder(
   order?: readonly string[] | null,

@@ -3,6 +3,7 @@ import { nonEmptyStringSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core
 import { chatImagesSchema } from './attachments.js';
 import type { LiveTurnSnapshot } from './live-turns.js';
 import type { PrivateNativeCommandsSnapshot } from './native-command-policy.js';
+import { optionalSingleLine } from './progress.js';
 import type { TuiHistorySupplement, TuiTakeoverStatus } from './tui-takeover.js';
 import { hasQuoteNotes, messageQuotesSchema, type MessageQuote } from './quotes.js';
 
@@ -45,6 +46,14 @@ export interface RelayCommandReceipt {
   recordId?: string;
   previousRecordId?: string;
 }
+export interface RelayExternalSource {
+  kind: 'external-mcp';
+  clientName?: string;
+}
+
+export const relayExternalClientName = optionalSingleLine('clientName', 80)
+  .refine(value => value === undefined || !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value), 'clientName must be a single line.');
+
 export interface RelayThreadMeta {
   specVersion: '1';
   id: string;
@@ -64,14 +73,17 @@ export interface RelayThreadMeta {
   identityOverrides?: Record<string, RelayIdentityOverride>;
   lastCommandReceipt?: RelayCommandReceipt;
   sourceEchoKey?: string;
+  externalSource?: RelayExternalSource;
   createdAt: string;
   updatedAt: string;
 }
 export interface RelayThreadSummary extends Pick<RelayThreadMeta,
   'id' | 'workspaceId' | 'title' | 'status' | 'permissionMode' | 'workspaceIsolation' | 'activeTurnId' | 'lastSeq' | 'lastCompletedSeq' | 'lastCompletedAt' |
-  'currentIdentityRef' | 'createdAt' | 'updatedAt'> {
+  'currentIdentityRef' | 'externalSource' | 'createdAt' | 'updatedAt'> {
   workspaceName?: string;
+  workspaceArchived?: true;
   activeSince?: string;
+  waitingApproval?: boolean;
   stoppable?: boolean;
   participantKeys: string[];
 }
@@ -82,6 +94,7 @@ export interface RelayEventTool { callId?: string; name: string; title?: string;
 type RelayEventData =
   | { type: 'user'; text: string; messageId?: string; targetIdentityRef?: CoreIdentityRef; quotes?: MessageQuote[]; xQuoteOnly?: true;
       attachments?: ChatImageAttachment[]; xAttachmentOnly?: true;
+      externalSource?: RelayExternalSource;
       queued?: { override?: RelayIdentityOverride; literalText?: true } }
   | { type: 'assistant'; identityRef: CoreIdentityRef; displayName: string; targetId?: string; model?: string; text: string;
       thinking?: string; tools?: RelayEventTool[]; changedFiles?: string[]; syncMode: RelaySyncMode; syncedDeltaCount?: number;
@@ -122,6 +135,7 @@ export interface RelaySubagentRun {
 export interface RelayThreadDetailResponse {
   meta: RelayThreadMeta;
   workspaceName?: string;
+  workspaceArchived?: true;
   workspaceRootPath: string;
   events: RelayEvent[];
   queuedTurns?: { messageId: string; seq: number; position: number; text: string; canInterrupt: boolean }[];
@@ -141,6 +155,8 @@ export type RelayThreadRef = { workspaceId: string; threadId: string };
 export type RelayScope = RelayThreadRef & { root: string };
 export const identityKey = (ref: CoreIdentityRef) => ref.identity ? 'identity:' + ref.identity : 'harness:' + ref.harness;
 export const threadKey = ({ workspaceId, threadId }: RelayThreadRef) => workspaceId + '/' + threadId;
+export const relayHasActiveWork = (meta: Pick<RelayThreadMeta, 'status' | 'activeTurnId' | 'queuedUserSeqs'>) =>
+  meta.status === 'active' || Boolean(meta.activeTurnId) || Boolean(meta.queuedUserSeqs?.length);
 
 const coreIdentityRefSchema = z.union([z.strictObject({ identity: hikooIdSchema }), z.strictObject({ harness: hikooIdSchema })]);
 const title = z.string().trim().max(120).optional();

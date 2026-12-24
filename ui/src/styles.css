@@ -5642,6 +5642,30 @@ b .written-mention-inline {
   color: var(--sp-ink-3);
 }
 
+.relay-external-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--sp-tone-info-border, var(--sp-line-strong));
+  background: var(--sp-tone-info-soft, var(--sp-paper-deep));
+  color: var(--sp-tone-info-ink, var(--sp-ink-2));
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  line-height: 1.5;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.relay-external-chip > .icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
 .relay-handoff-divider {
   display: flex;
   align-items: center;

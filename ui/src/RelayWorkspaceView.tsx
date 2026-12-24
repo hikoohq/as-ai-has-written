@@ -736,7 +736,12 @@ export function RelayWorkspaceView({
     const seq = Number.parseInt(m[1], 10);
     const ev = detailRef.current?.events.find((row) => row.seq === seq);
     if (!ev) return null;
-    if (ev.type === "user") return { seq: ev.seq, author: t("written.relay.me", "我") };
+    if (ev.type === "user") {
+      const author = ev.externalSource
+        ? ev.externalSource.clientName?.trim() || t("written.relay.externalClientFallback", "外部客户端")
+        : t("written.relay.me", "我");
+      return { seq: ev.seq, author };
+    }
     if (ev.type === "assistant") return { seq: ev.seq, author: ev.displayName };
     return null;
   }, []);
@@ -1824,6 +1829,21 @@ export function RelayWorkspaceView({
                 <Icon name="branch" className="icon relay-chip-icon" />
                 <span>{detail.workspaceName ?? workspaceId}</span>
               </button>
+              {meta.externalSource && (
+                <span
+                  className="relay-external-chip"
+                  data-external-source={meta.externalSource.clientName?.trim() || "external-mcp"}
+                >
+                  <Icon name="external" />
+                  <span>
+                    {meta.externalSource.clientName?.trim()
+                      ? t("written.relay.externalFromBadge", "外部 · {client}", {
+                          client: meta.externalSource.clientName.trim(),
+                        })
+                      : t("written.relay.externalBadge", "外部派发")}
+                  </span>
+                </span>
+              )}
               {participantItems.length > 0 && (
                 <span
                   className="relay-participants"

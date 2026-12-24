@@ -1,4 +1,5 @@
 import type { MessageQuote } from "./types.js";
+import { CHAT_JUMP_EVENT } from "./useChatScrollAnchor.js";
 
 export const MAX_DRAFT_QUOTES = 20;
 export const MAX_QUOTE_EXCERPT = 2000;
@@ -256,6 +257,7 @@ export function highlightQuotedTarget(
     timerRef.current = null;
   }
   clearTransientQuoteHighlight();
+  targetEl.dispatchEvent(new Event(CHAT_JUMP_EVENT, { bubbles: true }));
 
   const behavior: ScrollBehavior = isReducedMotionActive() ? "auto" : "smooth";
   let range: Range | null = null;

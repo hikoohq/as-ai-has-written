@@ -146,15 +146,16 @@ export const MessageActionsBar = memo(function MessageActionsBar({
               <Icon name="forward" />
             </button>
           </PaperTooltip>
-          <ForwardPopover
-            open={forwardOpen}
-            anchorEl={forwardBtnRef.current}
-            source={source}
-            targets={forwardTargets}
-            onClose={(restore) => setForward(false, restore)}
-            onStatus={onStatus}
-            onForwarded={onForwarded}
-          />
+          {forwardOpen && (
+            <ForwardPopover
+              anchorEl={forwardBtnRef.current}
+              source={source}
+              targets={forwardTargets}
+              onClose={(restore) => setForward(false, restore)}
+              onStatus={onStatus}
+              onForwarded={onForwarded}
+            />
+          )}
         </>
       )}
     </span>

@@ -1,35 +1,59 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 
 export const DEFAULT_CHAT_FIRST_PAINT_COUNT = 18;
 export const DEFAULT_CHAT_EXPAND_STEP = 45;
+/** Enough text to fill any window; long messages further up can wait for the next frames. */
+export const FIRST_PAINT_CHARS = 16_000;
+/** Text one frame can lay out without a visible pause, also on a slow machine. */
+export const EXPAND_STEP_CHARS = 40_000;
+/** Conversations with more text than this mount the rest only when the reader scrolls up to it. */
+export const AUTO_MOUNT_CHARS = 200_000;
+const PRELOAD_SCREENS = 2;
+
+/** Characters shown by the item at `index`, counted from the newest one. */
+export type ItemCharsFromEnd = (index: number) => number;
 
 export interface ProgressiveWindowCalcInput {
   totalCount: number;
   firstPaintCount?: number;
   minRequiredCount?: number;
+  itemChars?: ItemCharsFromEnd;
+}
+
+/** Stops before `count` once the items after `from` hold `maxChars`; always admits at least one item. */
+function limitByChars(from: number, count: number, maxChars: number, itemChars?: ItemCharsFromEnd): number {
+  if (!itemChars) return count;
+  let chars = 0;
+  for (let index = from; index < count; index += 1) {
+    chars += itemChars(index);
+    if (chars >= maxChars) return index + 1;
+  }
+  return count;
 }
 
 /**
  * Pure first-paint window calculator shared across Group chat, Secretary chat, and Relay chat.
- * Renders only the bottom `firstPaintCount` (default 18, within [15, 20]) items on frame 1
- * unless a saved non-bottom anchor or active turn requires a slightly larger initial window.
+ * Renders only the bottom `firstPaintCount` (default 18, within [15, 20]) items on frame 1, fewer
+ * when they are long, unless a saved non-bottom anchor or active turn requires a larger window.
  */
 export function computeInitialProgressiveCount(input: ProgressiveWindowCalcInput): number {
   const total = Math.max(0, Math.floor(input.totalCount));
   if (total === 0) return 0;
-  const firstPaint = Math.max(1, Math.floor(input.firstPaintCount ?? DEFAULT_CHAT_FIRST_PAINT_COUNT));
+  const firstPaint = Math.min(total, Math.max(1, Math.floor(input.firstPaintCount ?? DEFAULT_CHAT_FIRST_PAINT_COUNT)));
   const minReq = Math.max(0, Math.floor(input.minRequiredCount ?? 0));
-  return Math.min(total, Math.max(firstPaint, minReq));
+  return Math.min(total, Math.max(limitByChars(0, firstPaint, FIRST_PAINT_CHARS, input.itemChars), minReq));
 }
 
 export function computeNextProgressiveStep(
   currentCount: number,
   targetCount: number,
   step = DEFAULT_CHAT_EXPAND_STEP,
+  itemChars?: ItemCharsFromEnd,
 ): number {
   const safeTarget = Math.max(0, Math.floor(targetCount));
   const safeStep = Math.max(1, Math.floor(step));
-  return Math.min(safeTarget, Math.max(0, Math.floor(currentCount)) + safeStep);
+  const current = Math.max(0, Math.floor(currentCount));
+  return limitByChars(current, Math.min(safeTarget, current + safeStep), EXPAND_STEP_CHARS, itemChars);
 }
 
 export interface UseProgressiveChatWindowOptions {
@@ -49,6 +73,10 @@ export interface UseProgressiveChatWindowOptions {
   minRequiredCount?: number;
   /** Items added per animation frame while expanding toward `steadyCount` (default 45). */
   step?: number;
+  /** Lets long items count for more, so a frame never has to render dozens of long replies. */
+  itemChars?: ItemCharsFromEnd;
+  /** The scroller holding the items; without it every item mounts on its own, however long they are. */
+  scrollRef?: RefObject<HTMLElement | null>;
   /** Called synchronously right before scheduling a progressive expansion commit (e.g. scroll snapshot). */
   onBeforeExpand?: () => void;
 }
@@ -56,16 +84,22 @@ export interface UseProgressiveChatWindowOptions {
 export interface UseProgressiveChatWindowResult {
   /** Number of tail items to render on this commit. */
   visibleCount: number;
-  /** Immediately expand the visible window to at least `nextCount` (e.g. quote jump or load older). */
+  /** Immediately expand the visible window to at least `nextCount`. */
   expandToCount: (nextCount: number) => void;
+  /**
+   * Prepares scrolling to the item at `index` (0 = oldest): true when it is rendered with enough above
+   * it that arriving there does not mount more and interrupt the scroll, otherwise it renders next.
+   */
+  showItem: (index: number) => boolean;
 }
 
 /**
  * Progressive tail-window rendering hook for fast conversation switches.
  * - Frame 1 (synchronous in render when `sessionKey` changes): caps rendered items at `firstPaintCount`
  *   (default 18) so switching sessions never leaks the previous session's expanded limit.
- * - Subsequent frames (`requestAnimationFrame`): incrementally hydrates `+45` items/frame until
- *   reaching `steadyCount`; cancels immediately if the user switches away mid-hydration.
+ * - Subsequent frames (`requestAnimationFrame`): incrementally hydrates `+45` items/frame, fewer when
+ *   they are long, until reaching `steadyCount`; cancels immediately if the user switches away.
+ * - Past `AUTO_MOUNT_CHARS` it goes on only while the viewport is near the oldest rendered item.
  */
 export function useProgressiveChatWindow({
   sessionKey,
@@ -74,19 +108,23 @@ export function useProgressiveChatWindow({
   steadyCount,
   minRequiredCount = 0,
   step = DEFAULT_CHAT_EXPAND_STEP,
+  itemChars,
+  scrollRef,
   onBeforeExpand,
 }: UseProgressiveChatWindowOptions): UseProgressiveChatWindowResult {
   const onBeforeExpandRef = useRef(onBeforeExpand);
   onBeforeExpandRef.current = onBeforeExpand;
+  const itemCharsRef = useRef(itemChars);
+  itemCharsRef.current = itemChars;
 
   const [state, setState] = useState<{ key: string; count: number; hydrated: boolean }>(() => ({
     key: sessionKey,
-    count: computeInitialProgressiveCount({ totalCount, firstPaintCount, minRequiredCount }),
+    count: computeInitialProgressiveCount({ totalCount, firstPaintCount, minRequiredCount, itemChars }),
     hydrated: false,
   }));
 
   const isSameKey = state.key === sessionKey;
-  const initialCount = computeInitialProgressiveCount({ totalCount, firstPaintCount, minRequiredCount });
+  const initialCount = computeInitialProgressiveCount({ totalCount, firstPaintCount, minRequiredCount, itemChars });
   const finiteSteady = Number.isFinite(steadyCount);
   const targetCount = finiteSteady
     ? Math.min(totalCount, Math.max(Math.floor(steadyCount), initialCount))
@@ -113,46 +151,35 @@ export function useProgressiveChatWindow({
       return;
     }
 
-    // Sync state key after a session switch before scheduling progressive expansion.
-    if (!isSameKey) {
-      if (visibleCount >= targetCount) {
-        setState({ key: sessionKey, count: visibleCount, hydrated: !finiteSteady });
-        return;
-      }
-      const raf = window.requestAnimationFrame(() => {
-        onBeforeExpandRef.current?.();
-        const next = computeNextProgressiveStep(visibleCount, targetCount, step);
-        setState({
-          key: sessionKey,
-          count: next,
-          hydrated: !finiteSteady && next >= targetCount,
-        });
-      });
-      return () => window.cancelAnimationFrame(raf);
-    }
-
     if (visibleCount >= targetCount) {
-      if (!finiteSteady && !state.hydrated) {
-        setState({ key: sessionKey, count: visibleCount, hydrated: true });
+      if (!isSameKey || (!finiteSteady && !state.hydrated)) {
+        setState({ key: sessionKey, count: visibleCount, hydrated: !finiteSteady });
       }
       return;
     }
 
-    const raf = window.requestAnimationFrame(() => {
+    const expand = () => {
       onBeforeExpandRef.current?.();
-      const next = computeNextProgressiveStep(visibleCount, targetCount, step);
+      const next = computeNextProgressiveStep(visibleCount, targetCount, step, itemCharsRef.current);
       setState((prev) => {
-        if (prev.key !== sessionKey) return prev;
-        const merged = Math.max(prev.count, next);
-        return {
-          key: sessionKey,
-          count: merged,
-          hydrated: !finiteSteady && merged >= targetCount,
-        };
+        const count = prev.key === sessionKey ? Math.max(prev.count, next) : next;
+        return { key: sessionKey, count, hydrated: !finiteSteady && count >= targetCount };
       });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [sessionKey, isSameKey, totalCount, visibleCount, targetCount, finiteSteady, step, state.key, state.count, state.hydrated]);
+    };
+    const automatic = visibleCount < limitByChars(0, targetCount, AUTO_MOUNT_CHARS, itemCharsRef.current);
+    const el = automatic ? null : scrollRef?.current;
+    let raf = 0;
+    const request = () => {
+      if (raf || (el && el.scrollTop > PRELOAD_SCREENS * el.clientHeight)) return;
+      raf = window.requestAnimationFrame(expand);
+    };
+    request();
+    el?.addEventListener("scroll", request, { passive: true });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      el?.removeEventListener("scroll", request);
+    };
+  }, [sessionKey, isSameKey, totalCount, visibleCount, targetCount, finiteSteady, step, scrollRef, state.key, state.count, state.hydrated]);
 
   const expandToCount = useCallback(
     (nextCount: number) => {
@@ -170,8 +197,16 @@ export function useProgressiveChatWindow({
     [sessionKey, steadyCount, totalCount],
   );
 
-  return {
-    visibleCount,
-    expandToCount,
-  };
+  const showItem = useCallback(
+    (index: number) => {
+      const needed = computeNextProgressiveStep(totalCount - index, totalCount, step, itemCharsRef.current);
+      if (visibleCount >= needed) return true;
+      expandToCount(needed);
+      return false;
+    },
+    [totalCount, visibleCount, step, expandToCount],
+  );
+
+  // Callers list this object in hook dependencies, so it must not change on every render.
+  return useMemo(() => ({ visibleCount, expandToCount, showItem }), [visibleCount, expandToCount, showItem]);
 }

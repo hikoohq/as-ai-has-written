@@ -153,6 +153,7 @@ async function loadSecretaryViewHarness() {
           "export const useUiPreferences = () => stablePrefs;",
           "export const formatVortexError = (e) => (e instanceof Error ? e.message : String(e ?? ''));",
           "export const applyTurnEventToLiveTurn = (cur) => cur;",
+          "export const deepEqualSlice = (a, b) => JSON.stringify(a) === JSON.stringify(b);",
           "export const buildQuotaTooltipWindows = () => [];",
           "export const formatQuotaWindowLabel = () => '';",
           "export const isPaidCreditsQuotaFallback = () => false;",

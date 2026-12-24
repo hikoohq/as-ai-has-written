@@ -541,7 +541,8 @@ export interface WorkspaceFileEntry {
   name: string;
   relativePath: string;
   kind: "file" | "dir" | "symlink";
-  size: number;
+  /** Missing until the contents of a folder have been measured. */
+  size?: number;
   sizePartial?: boolean;
   mtime: string;
   hidden?: boolean;

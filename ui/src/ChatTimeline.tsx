@@ -84,6 +84,7 @@ import {
   DEFAULT_CHAT_FIRST_PAINT_COUNT,
   useProgressiveChatWindow,
 } from "./useProgressiveChatWindow.js";
+import { useStableCallback } from "./useStableCallback.js";
 import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
 import { formatWrittenError } from "./written-errors.js";
 import {
@@ -1326,6 +1327,8 @@ export function ChatTimeline({
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Math.max(steadyRenderLimit, baseTimeline.minAnchorRequired),
     minRequiredCount: baseTimeline.minAnchorRequired,
+    itemChars: (index) => baseTimeline.visibleMessages[baseTimeline.visibleMessages.length - 1 - index].text.length,
+    scrollRef,
     onBeforeExpand: () => {
       if (anchorRef.current && !anchorRef.current.atBottomRef.current) {
         anchorRef.current.beforePrepend();
@@ -1451,10 +1454,6 @@ export function ChatTimeline({
     () => new Map(allMessages.map((m) => [m.id, m])),
     [allMessages],
   );
-  const visibleMessageById = useMemo(
-    () => new Map(visibleMessages.map((m) => [m.id, m])),
-    [visibleMessages],
-  );
 
   const resolveSelectionMessage = useCallback(
     (messageId: string) => {
@@ -1469,95 +1468,70 @@ export function ChatTimeline({
     setOpenActionsMsgId((cur) => (open ? messageId : cur === messageId ? null : cur));
   }, []);
 
-  const jumpToMessage = useCallback((targetId: string) => {
-    const targetEl = findMessageElement(scrollRef.current, targetId);
-    if (!targetEl) return;
-    highlightQuotedTarget(
-      targetEl,
-      { messageId: targetId, excerpt: "", whole: true },
-      flashTimerRef,
-      setQuoteFlashedId,
-    );
-  }, []);
+  const jumpToQuote = useStableCallback((quote: MessageQuote) => {
+    const index = visibleMessages.findIndex((m) => m.id === quote.messageId);
+    if (index >= 0 && !progressive.showItem(index)) {
+      pendingJumpRef.current = { quote, stepsLeft: 1 };
+      return;
+    }
+    const existing = findMessageElement(scrollRef.current, quote.messageId);
+    if (existing) {
+      pendingJumpRef.current = null;
+      highlightQuotedTarget(existing, quote, flashTimerRef, setQuoteFlashedId);
+      return;
+    }
+    if (messageById.has(quote.messageId)) {
+      onStatus(t("written.chat.quoteHiddenSystem", "原消息属于当前已隐藏的系统提示，可点击顶栏恢复显示。"));
+      return;
+    }
+    if (chat?.hasMore && onLoadOlder && !loadingOlder) {
+      pendingJumpRef.current = { quote, stepsLeft: MAX_JUMP_LOAD_STEPS };
+      void onLoadOlder();
+      return;
+    }
+    onStatus("原消息已不在当前记录中。");
+  });
 
-  const jumpToQuote = useCallback(
-    (quote: MessageQuote) => {
-      const existing = findMessageElement(scrollRef.current, quote.messageId);
-      if (existing) {
-        pendingJumpRef.current = null;
-        highlightQuotedTarget(existing, quote, flashTimerRef, setQuoteFlashedId);
-        return;
-      }
-      if (visibleMessageById.has(quote.messageId)) {
-        pendingJumpRef.current = { quote, stepsLeft: 1 };
-        setLimitState({ key: sessionKey, limit: Math.max(steadyRenderLimit, visibleMessages.length) });
-        progressive.expandToCount(visibleMessages.length);
-        return;
-      }
-      if (messageById.has(quote.messageId)) {
-        onStatus(t("written.chat.quoteHiddenSystem", "原消息属于当前已隐藏的系统提示，可点击顶栏恢复显示。"));
-        return;
-      }
-      if (chat?.hasMore && onLoadOlder && !loadingOlder) {
-        pendingJumpRef.current = { quote, stepsLeft: MAX_JUMP_LOAD_STEPS };
-        const nextLimit = Math.max(steadyRenderLimit, visibleMessages.length) + 100;
-        setLimitState({ key: sessionKey, limit: nextLimit });
-        progressive.expandToCount(nextLimit);
-        void onLoadOlder();
-        return;
-      }
-      onStatus("原消息已不在当前记录中。");
-    },
-    [sessionKey, steadyRenderLimit, visibleMessages.length, visibleMessageById, chat?.hasMore, loadingOlder, messageById, onLoadOlder, onStatus, progressive],
+  const jumpToMessage = useCallback(
+    (targetId: string) => jumpToQuote({ messageId: targetId, excerpt: "", whole: true }),
+    [jumpToQuote],
   );
 
   useEffect(() => {
     const pending = pendingJumpRef.current;
     if (!pending || loadingOlder) return;
+    const index = visibleMessages.findIndex((m) => m.id === pending.quote.messageId);
+    if (index >= 0 && !progressive.showItem(index)) return;
     const found = findMessageElement(scrollRef.current, pending.quote.messageId);
     if (found) {
       pendingJumpRef.current = null;
       highlightQuotedTarget(found, pending.quote, flashTimerRef, setQuoteFlashedId);
       return;
     }
-    if (visibleMessageById.has(pending.quote.messageId)) {
-      if (rowItems.length < visibleMessages.length) {
-        setLimitState({ key: sessionKey, limit: Math.max(steadyRenderLimit, visibleMessages.length) });
-        progressive.expandToCount(visibleMessages.length);
-        return;
-      }
-    } else if (messageById.has(pending.quote.messageId)) {
+    if (index < 0 && messageById.has(pending.quote.messageId)) {
       pendingJumpRef.current = null;
       onStatus(t("written.chat.quoteHiddenSystem", "原消息属于当前已隐藏的系统提示，可点击顶栏恢复显示。"));
       return;
     }
     if (pending.stepsLeft > 1 && chat?.hasMore && onLoadOlder) {
       pendingJumpRef.current = { quote: pending.quote, stepsLeft: pending.stepsLeft - 1 };
-      const nextLimit = Math.max(steadyRenderLimit, visibleMessages.length) + 100;
-      setLimitState({ key: sessionKey, limit: nextLimit });
-      progressive.expandToCount(nextLimit);
       void onLoadOlder();
       return;
     }
     pendingJumpRef.current = null;
     onStatus("未找到对应原消息（可能已被清理或超出历史加载范围）。");
-  }, [rowItems.length, visibleMessages.length, visibleMessageById, sessionKey, steadyRenderLimit, loadingOlder, chat?.hasMore, messageById, onLoadOlder, onStatus, progressive]);
+  }, [rowItems.length, visibleMessages, loadingOlder, chat?.hasMore, messageById, onLoadOlder, onStatus, progressive]);
 
+  /** Raises the limit; the progressive window then mounts the added rows in batches. */
   const revealOlder = useCallback(() => {
-    anchor.beforePrepend();
+    const rendered = Math.max(rowItems.length, effectiveLimit);
     if (hiddenLocalCount > 0) {
-      const nextLimit = Math.max(steadyRenderLimit, effectiveLimit) + RENDER_STEP;
-      setLimitState({ key: sessionKey, limit: nextLimit });
-      progressive.expandToCount(nextLimit);
+      setLimitState({ key: sessionKey, limit: rendered + RENDER_STEP });
     } else if (chat?.hasMore && onLoadOlder && !loadingOlder) {
-      const nextLimit = Math.max(steadyRenderLimit, effectiveLimit) + 100;
-      setLimitState({ key: sessionKey, limit: nextLimit });
-      progressive.expandToCount(nextLimit);
-      void onLoadOlder().catch(() => anchor.cancelPrepend());
-    } else {
-      anchor.cancelPrepend();
+      setLimitState({ key: sessionKey, limit: rendered + 100 });
+      void onLoadOlder();
     }
-  }, [anchor, effectiveLimit, hiddenLocalCount, sessionKey, steadyRenderLimit, chat?.hasMore, onLoadOlder, loadingOlder, progressive]);
+  }, [rowItems.length, effectiveLimit, hiddenLocalCount, sessionKey, chat?.hasMore, onLoadOlder, loadingOlder]);
 
   useEffect(() => {
     if (prevSignalRef.current !== scrollSignal) {

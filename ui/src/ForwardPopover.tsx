@@ -43,8 +43,8 @@ type DestinationOption =
       disabled: boolean;
     };
 
+/** Mounted only while the popover is open, so closed message rows pay nothing for it. */
 export interface ForwardPopoverProps {
-  open: boolean;
   anchorEl: HTMLElement | null;
   source: ForwardSource;
   targets: ForwardTargets;
@@ -84,7 +84,6 @@ function buildForwardedText(source: ForwardSource, note: string): string {
 }
 
 export function ForwardPopover({
-  open,
   anchorEl,
   source,
   targets,
@@ -101,7 +100,7 @@ export function ForwardPopover({
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   const { anchorRef, popoverRef, place } = useFloatingPanel<HTMLElement, HTMLDivElement>({
-    open,
+    open: true,
     onClose,
     align: "end",
     offset: 6,
@@ -109,20 +108,13 @@ export function ForwardPopover({
   anchorRef.current = anchorEl;
 
   useEffect(() => {
-    if (open) place();
-  }, [open, anchorEl, place]);
+    place();
+  }, [anchorEl, place]);
 
   useEffect(() => {
-    if (!open) {
-      setQuery("");
-      setSelectedKey(null);
-      setNote("");
-      setSending(false);
-      return;
-    }
     const raf = window.requestAnimationFrame(() => searchRef.current?.focus());
     return () => window.cancelAnimationFrame(raf);
-  }, [open]);
+  }, []);
 
   const sections = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -216,8 +208,6 @@ export function ForwardPopover({
       setSending(false);
     }
   };
-
-  if (!open) return null;
 
   const renderGroup = (heading: string, rows: readonly DestinationOption[]) => {
     if (rows.length === 0) return null;

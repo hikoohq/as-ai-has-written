@@ -127,3 +127,18 @@ test("progressive chat window defaults to 18 items on frame 1 (within [15, 20]) 
   assert.equal(step1, 63);
   assert.equal(computeNextProgressiveStep(step1, 80), 80);
 });
+
+test("progressive chat window admits fewer items per frame when they are long", () => {
+  const long = () => 10_000;
+  // 16K characters fill any window: two 10K replies are enough for frame 1, four of them for each later frame.
+  assert.equal(computeInitialProgressiveCount({ totalCount: 80, itemChars: long }), 2);
+  assert.equal(computeNextProgressiveStep(2, 80, undefined, long), 6);
+  assert.equal(computeNextProgressiveStep(78, 80, undefined, long), 80);
+  // A single giant message still makes progress, and an anchor further up still gets its items at once.
+  assert.equal(computeNextProgressiveStep(3, 80, undefined, () => 1_000_000), 4);
+  assert.equal(computeInitialProgressiveCount({ totalCount: 80, minRequiredCount: 34, itemChars: long }), 34);
+  // Short messages keep the fixed steps, and only the items that are about to appear are measured.
+  assert.equal(computeInitialProgressiveCount({ totalCount: 80, itemChars: () => 50 }), 18);
+  assert.equal(computeNextProgressiveStep(18, 80, undefined, () => 50), 63);
+  assert.equal(computeInitialProgressiveCount({ totalCount: 3, itemChars: (index) => { assert.ok(index < 3); return 1; } }), 3);
+});

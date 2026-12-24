@@ -108,6 +108,7 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
 
   const listSeqRef = useRef(0);
   const readSeqRef = useRef(0);
+  /** Set as soon as loading starts, or the effect below would start a second scan meanwhile. */
   const loadedWsRef = useRef<string | null>(null);
   const lastFilesSignalSeqRef = useRef(filesSignal?.seq ?? 0);
   const staleFromSignalRef = useRef(false);
@@ -152,33 +153,38 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
     async (
       wsId: string,
       relativePath: string,
-      opts: { showHidden: boolean; onlyChanged: boolean },
+      opts: { showHidden: boolean; onlyChanged: boolean; refresh?: boolean },
     ): Promise<WorkspaceFilesListResponse | null> => {
       if (!bridge || !wsId) return null;
       const isRoot = relativePath === "";
       const seq = isRoot ? ++listSeqRef.current : listSeqRef.current;
       if (isRoot) {
+        loadedWsRef.current = wsId;
         setRootLoading(true);
         setRootError(null);
       } else {
         setLoadingDirs((prev) => ({ ...prev, [relativePath]: true }));
       }
-      try {
+      const list = async (shallow: boolean) => {
         const res = await bridge.invoke<WorkspaceFilesListResponse>("workspaceFiles.list", {
           workspaceId: wsId,
           ...(relativePath ? { relativePath } : {}),
           showHidden: opts.showHidden,
           onlyChanged: opts.onlyChanged,
+          ...(shallow ? { shallow } : {}),
         });
-        if (isRoot && seq !== listSeqRef.current) return null;
-        if (isRoot) {
-          loadedWsRef.current = wsId;
-          setRootData(res);
-          setDirEntries((prev) => ({ ...prev, "": res.entries }));
-        } else {
-          setDirEntries((prev) => ({ ...prev, [relativePath]: res.entries }));
-        }
+        if (wsId !== workspaceIdRef.current || (isRoot && seq !== listSeqRef.current)) return null;
+        if (isRoot) setRootData(res);
+        const entries = shallow
+          ? res.entries.map((entry) => (entry.kind === "dir" ? { ...entry, size: undefined } : entry))
+          : res.entries;
+        setDirEntries((prev) => ({ ...prev, [relativePath]: entries }));
         return res;
+      };
+      try {
+        // Folder sizes and the Git state need a scan of everything below, so the names show up first.
+        if (!opts.onlyChanged && !opts.refresh && !(await list(true))) return null;
+        return await list(false);
       } catch (err) {
         if (isRoot && seq !== listSeqRef.current) return null;
         const msg = formatFileError(err);
@@ -187,6 +193,7 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
             onStatus?.(msg, true);
             toast.push({ tone: "error", text: msg });
           } else {
+            loadedWsRef.current = null;
             setRootError(err);
           }
         } else {
@@ -218,12 +225,16 @@ export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
         !nextOnlyChanged && opts?.keepExpanded !== false
           ? Object.keys(expandedDirs).filter((k) => expandedDirs[k])
           : [];
-      const rootRes = await loadDirectory(workspaceId, "", { showHidden: nextShowHidden, onlyChanged: nextOnlyChanged });
+      const rootRes = await loadDirectory(workspaceId, "", {
+        showHidden: nextShowHidden,
+        onlyChanged: nextOnlyChanged,
+        refresh: true,
+      });
       if (!rootRes) return;
       if (expandedToReload.length > 0) {
         await Promise.all(
           expandedToReload.map((dir) =>
-            loadDirectory(workspaceId, dir, { showHidden: nextShowHidden, onlyChanged: false }),
+            loadDirectory(workspaceId, dir, { showHidden: nextShowHidden, onlyChanged: false, refresh: true }),
           ),
         );
       }

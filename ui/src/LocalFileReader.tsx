@@ -33,6 +33,9 @@ function fallbackFilename(rawPath: string): string {
   return parts[parts.length - 1] ?? rawPath;
 }
 
+/** Lines per block; the browser skips layout of blocks that are off screen. */
+const LINES_PER_BLOCK = 200;
+
 interface PlainTextLinesProps {
   content: string;
   lineRange: { start: number; end: number } | null;
@@ -64,21 +67,30 @@ const PlainTextLines = memo(function PlainTextLines({ content, lineRange, openSe
         role="region"
         aria-label="只读文本内容"
       >
-        {lines.map((line, index) => {
-          const lineNo = index + 1;
-          const highlighted = Boolean(
-            lineRange && lineNo >= lineRange.start && lineNo <= lineRange.end,
-          );
+        {Array.from({ length: Math.ceil(lines.length / LINES_PER_BLOCK) }, (_, block) => {
+          const start = block * LINES_PER_BLOCK;
+          const blockLines = lines.slice(start, start + LINES_PER_BLOCK);
           return (
             <div
-              key={lineNo}
-              data-line={lineNo}
-              className={`written-local-code-line${highlighted ? " is-highlighted" : ""}`}
+              key={block}
+              className="written-local-code-block"
+              style={{ containIntrinsicBlockSize: `calc(1lh * ${blockLines.length})` }}
             >
-              <span className="written-local-line-no" aria-hidden="true">
-                {lineNo}
-              </span>
-              <span className="written-local-line-text">{line || " "}</span>
+              {blockLines.map((line, index) => {
+                const lineNo = start + index + 1;
+                const highlighted = Boolean(
+                  lineRange && lineNo >= lineRange.start && lineNo <= lineRange.end,
+                );
+                return (
+                  <div
+                    key={lineNo}
+                    data-line={lineNo}
+                    className={`written-local-code-line${highlighted ? " is-highlighted" : ""}`}
+                  >
+                    {line || " "}
+                  </div>
+                );
+              })}
             </div>
           );
         })}

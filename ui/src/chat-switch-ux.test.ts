@@ -6,7 +6,8 @@ import React from "react";
 import type { Root } from "react-dom/client";
 import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
 import type { ChatMessage, CliGroup, CliGroupPane, GroupSummary, SecretaryMessage } from "./types.js";
-import { useProgressiveChatWindow } from "./useProgressiveChatWindow.js";
+import { useProgressiveChatWindow, type UseProgressiveChatWindowResult } from "./useProgressiveChatWindow.js";
+import type { UseChatScrollAnchorResult } from "./useChatScrollAnchor.js";
 
 let hooksRegistered = false;
 function ensureUnifiedReactAndTerminalStub(): void {
@@ -750,6 +751,289 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         assert.equal(observed.at(-1)?.visibleCount, 18);
         await React.act(async () => { latestExpand!(80); });
         assert.equal(observed.at(-1)?.visibleCount, 80);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("mounts a very long conversation up to a limit and goes on when the reader scrolls up or jumps", async () => {
+    await withFakeDom(async ({ doc, container, raf, createRoot }) => {
+      const scroller = doc.createElement("div");
+      scroller.clientHeight = 600;
+      scroller.scrollTop = 90_000;
+      const itemChars = () => 10_000;
+      let win: UseProgressiveChatWindowResult | null = null;
+      function Probe({ totalCount }: { totalCount: number }) {
+        win = useProgressiveChatWindow({
+          sessionKey: "relay:long",
+          totalCount,
+          steadyCount: Number.POSITIVE_INFINITY,
+          itemChars,
+          scrollRef: { current: scroller as unknown as HTMLElement },
+        });
+        return null;
+      }
+      const flushAll = async () => {
+        for (let i = 0; i < 40 && raf.pendingCount() > 0; i += 1) await React.act(async () => { raf.flushNextFrame(); });
+      };
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => { root.render(React.createElement(Probe, { totalCount: 100 })); });
+        await flushAll();
+        assert.equal(win!.visibleCount, 22, "200K characters mount on their own (2 at first, then 4 per frame)");
+
+        await React.act(async () => { scroller.dispatchEvent({ type: "scroll" }); });
+        assert.equal(raf.pendingCount(), 0, "far from the oldest row nothing more is mounted");
+
+        scroller.scrollTop = 800;
+        await React.act(async () => { scroller.dispatchEvent({ type: "scroll" }); });
+        await React.act(async () => { assert.equal(raf.flushNextFrame(), 1); });
+        assert.equal(win!.visibleCount, 26);
+
+        // Item 40 is the 60th from the end: it renders together with a batch above it, and is ready afterwards.
+        let ready = true;
+        await React.act(async () => { ready = win!.showItem(40); });
+        assert.equal(ready, false);
+        assert.equal(win!.visibleCount, 64);
+        assert.equal(win!.showItem(40), true);
+        assert.equal(win!.showItem(90), true);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("does not pull the page back to the bottom while a jump to a quoted message is under way", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const { CHAT_JUMP_EVENT, useChatScrollAnchor } = await import("./useChatScrollAnchor.js");
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const scroller = doc.createElement("div");
+      scroller.clientHeight = 600;
+      scroller.scrollHeight = 5000;
+      let anchor: UseChatScrollAnchorResult | null = null;
+      function Probe({ live }: { live: number }) {
+        anchor = useChatScrollAnchor({
+          sessionKey: "secretary:jump",
+          scrollRef: { current: scroller as unknown as HTMLDivElement },
+          itemKeys: ["a", "b"],
+          ready: true,
+          liveSignal: live,
+        });
+        return null;
+      }
+      const root = createRoot(container as unknown as Element);
+      const grow = async (live: number) => {
+        scroller.scrollHeight += 100;
+        await React.act(async () => { root.render(React.createElement(Probe, { live })); });
+      };
+      try {
+        await React.act(async () => { root.render(React.createElement(Probe, { live: 0 })); });
+        await grow(1);
+        assert.equal(scroller.scrollTop, 5100, "follows the newest text at the bottom");
+
+        await React.act(async () => { scroller.dispatchEvent({ type: CHAT_JUMP_EVENT }); });
+        // The smooth scroll has only moved one pixel when the next piece of the reply arrives.
+        scroller.scrollTop = 5100 - 600 - 1;
+        await React.act(async () => { anchor!.handleScroll(); });
+        await grow(2);
+        assert.equal(scroller.scrollTop, 4499);
+
+        await React.act(async () => { scroller.dispatchEvent({ type: "scrollend" }); });
+        assert.equal(anchor!.atBottomRef.current, false);
+        await React.act(async () => { anchor!.scrollToBottom(); });
+        await grow(3);
+        assert.equal(scroller.scrollTop, 5300, "the button brings following back");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("returns to the reading position while the page is still an inert cached preview", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const { useChatScrollAnchor } = await import("./useChatScrollAnchor.js");
+    await withFakeDom(async ({ doc, container, raf, createRoot }) => {
+      const stage = doc.createElement("div");
+      const scroller = doc.createElement("div");
+      const fold = doc.createElement("div");
+      stage.appendChild(scroller);
+      scroller.appendChild(fold);
+      scroller.scrollHeight = 4000;
+      const addRow = (id: string, parent: FakeElement, top: number) => {
+        const row = doc.createElement("article");
+        row.dataset.msgId = id;
+        parent.appendChild(row);
+        row.closest = () => (parent === fold ? fold : stage.inert ? stage : null);
+        row.getBoundingClientRect = () => {
+          const y = top - scroller.scrollTop;
+          return { top: y, bottom: y + 1000, left: 0, right: 0, width: 0, height: 1000, x: 0, y } as ReturnType<FakeElement["getBoundingClientRect"]>;
+        };
+        return row;
+      };
+      const rows = [addRow("folded", fold, 1000), addRow("a", scroller, 0), addRow("b", scroller, 1000), addRow("c", scroller, 2000)];
+      scroller.querySelectorAll = () => rows;
+      scroller.querySelector = () => rows[0];
+
+      let anchor: UseChatScrollAnchorResult | null = null;
+      function Probe({ session }: { session: string }) {
+        anchor = useChatScrollAnchor({
+          sessionKey: session,
+          scrollRef: { current: scroller as unknown as HTMLDivElement },
+          itemKeys: ["a", "b", "c"],
+          ready: true,
+        });
+        return null;
+      }
+      const root = createRoot(container as unknown as Element);
+      const show = (session: string) => React.act(async () => { root.render(React.createElement(Probe, { session })); });
+      try {
+        await show("group:read");
+        scroller.scrollTop = 1300;
+        await React.act(async () => { scroller.dispatchEvent({ type: "wheel", deltaY: -1 }); });
+        await React.act(async () => { anchor!.handleScroll(); });
+        await React.act(async () => { raf.flushNextFrame(); });
+        await show("group:other");
+
+        scroller.scrollTop = 0;
+        // An older message was loaded meanwhile, so only the message itself tells where to go.
+        for (const [i, row] of rows.slice(1).entries()) {
+          row.getBoundingClientRect = () => {
+            const y = 500 + i * 1000 - scroller.scrollTop;
+            return { top: y, bottom: y + 1000, left: 0, right: 0, width: 0, height: 1000, x: 0, y } as ReturnType<FakeElement["getBoundingClientRect"]>;
+          };
+        }
+        stage.inert = true;
+        await show("group:read");
+        assert.equal(scroller.scrollTop, 1800, "300 px into message b, not into the folded one");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("does not redraw a hidden section and brings it up to date when it is shown", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ useSurfaceScopeActive }, { SectionHost }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./SectionHost.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const drawn: string[] = [];
+      function Page({ value }: { value: number }) {
+        drawn.push(`${value}:${useSurfaceScopeActive() ? "shown" : "hidden"}`);
+        return null;
+      }
+      const root = createRoot(container as unknown as Element);
+      const show = (active: boolean, value: number, visible = true) => React.act(async () => {
+        root.render(React.createElement(SectionHost, { active, visible, children: React.createElement(Page, { value }) }));
+      });
+      try {
+        await show(true, 1);
+        await show(false, 2);
+        await show(false, 3);
+        await show(false, 4, false);
+        assert.deepEqual(drawn, ["1:shown", "2:hidden"]);
+        assert.equal(container.childNodes.length, 1);
+        await show(true, 5);
+        await show(true, 6, false);
+        assert.deepEqual(drawn.slice(2), ["5:shown", "6:hidden"]);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("reloads the open distill job when the list shows a state the page has not seen", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { HistorianJobsTab }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./HistorianJobsTab.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      let state = "running";
+      const asked: string[] = [];
+      const job = () => ({ jobId: "job-1", state, createdAt: "2026-12-23T00:00:00.000Z", updatedAt: "2026-12-23T00:00:00.000Z" });
+      const bridge = createFakeBridge(async (method) => {
+        asked.push(method);
+        return job();
+      });
+      const root = createRoot(container as unknown as Element);
+      const show = () => React.act(async () => {
+        root.render(React.createElement(UiBridgeProvider, {
+          bridge,
+          children: React.createElement(PaperToastProvider, {
+            children: React.createElement(HistorianJobsTab, {
+              jobs: [job()], workspaceNames: {}, config: null, onRefreshJobs: () => {}, onOpenDistillDrawer: () => {}, onDraftSaved: () => {}, onStatus: () => {},
+            } as unknown as React.ComponentProps<typeof HistorianJobsTab>),
+          }),
+        }));
+      });
+      const loads = () => asked.filter((method) => method === "historian.jobs.get").length;
+      try {
+        await show();
+        await show();
+        assert.equal(loads(), 1);
+        state = "failed";
+        await show();
+        assert.equal(loads(), 2);
+        await show();
+        assert.equal(loads(), 2);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("lists file names before folder sizes are known and drops what arrives for another workspace", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { WorkspaceFilesPanel }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./WorkspaceFilesPanel.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const pending: Array<{ key: string; finish: () => void }> = [];
+      const bridge = createFakeBridge((_method, params) => {
+        const p = params as { workspaceId: string; relativePath?: string; shallow?: boolean };
+        const at = p.relativePath ? `${p.relativePath}/` : "";
+        const name = `${p.workspaceId}-dir`;
+        const listing = {
+          workspaceId: p.workspaceId, rootPath: "/ws", relativePath: p.relativePath ?? "", hasDocsDir: false, hiddenCount: 0, repos: [],
+          entries: [{ name, relativePath: at + name, kind: "dir", size: p.shallow ? 0 : 2048, sizePartial: p.shallow, mtime: "2026-12-23T00:00:00.000Z" }],
+        };
+        return new Promise((resolve) => {
+          pending.push({ key: `${p.workspaceId}:${p.relativePath ?? ""}:${p.shallow ? "names" : "full"}`, finish: () => resolve(listing) });
+        });
+      });
+      const root = createRoot(container as unknown as Element);
+      const show = (workspaceId: string) => React.act(async () => {
+        root.render(React.createElement(UiBridgeProvider, {
+          bridge,
+          children: React.createElement(PaperToastProvider, { children: React.createElement(WorkspaceFilesPanel, { workspaceId, active: true }) }),
+        }));
+      });
+      const answer = async (key: string) => {
+        const index = pending.findIndex((call) => call.key === key);
+        assert.ok(index >= 0, `${key} was not asked, only ${pending.map((call) => call.key).join(", ")}`);
+        const [call] = pending.splice(index, 1);
+        await React.act(async () => { call.finish(); });
+      };
+      const rows = () => findElements(container, (el) => el.hasAttribute("data-file-path")).map((row) =>
+        [row.getAttribute("data-file-path"), findElements(row, (el) => el.classList.contains("written-file-size"))[0]!.textContent]);
+      try {
+        await show("a");
+        assert.deepEqual(pending.map((call) => call.key), ["a::names"], "the folder is listed once");
+        await answer("a::names");
+        assert.deepEqual(rows(), [["a-dir", "—"]]);
+        await answer("a::full");
+        assert.deepEqual(rows(), [["a-dir", "2.0 KB"]]);
+
+        await React.act(async () => { dispatchClick(findElements(container, (el) => el.classList.contains("written-file-main"))[0]!); });
+        await show("b");
+        await answer("a:a-dir:names");
+        await answer("b::names");
+        assert.deepEqual(rows(), [["b-dir", "—"]]);
+        assert.deepEqual(pending.map((call) => call.key), ["b::full"], "the folder of the other workspace is not measured any more");
       } finally {
         await React.act(async () => { root.unmount(); });
       }

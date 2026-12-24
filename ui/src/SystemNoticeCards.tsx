@@ -27,6 +27,9 @@ export type SystemNoticeIconKind =
   | "dot"
   | "dot-warn";
 
+/** More text than the three lines of a folded notice hold; the rest renders when it is opened. */
+const CLAMPED_PREVIEW_CHARS = 2_000;
+
 export function NoticeSvgIcon({
   kind,
   className = "sn-icon",
@@ -511,7 +514,7 @@ export const SystemNoticeTier2Card = memo(function SystemNoticeTier2Card({
         {bodyText.trim().length > 0 && (
           <div className={`sn-card-body${clamped ? " is-clamped" : ""}`}>
             <MarkdownContent
-              text={bodyText}
+              text={clamped ? bodyText.slice(0, CLAMPED_PREVIEW_CHARS) : bodyText}
               variant="chat"
               className="spt-text sn-md-card"
               onDocLink={markdown?.onDocLink}

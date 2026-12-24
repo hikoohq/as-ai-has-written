@@ -7,10 +7,13 @@ export { computeTailUnread, isTouchingChatBottom, NEAR_BOTTOM_PX, resolveVisible
 export const CHAT_SCROLL_STORAGE_KEY = "written.scroll-anchors.v1";
 export const CHAT_SCROLL_LRU_LIMIT = 50;
 export const SHOW_FAB_DISTANCE_PX = 160;
+/** Bubbles from a message that is about to be scrolled to, so following the newest message does not undo it. */
+export const CHAT_JUMP_EVENT = "written-chat-jump";
 
 const PERSIST_DEBOUNCE_MS = 150;
 const SETTLE_WINDOW_MS = 300;
 const PROGRAMMATIC_HOLD_MS = 100;
+const JUMP_HOLD_MS = 1500;
 
 export interface ChatScrollAnchorRecord {
   atBottom: boolean;
@@ -54,7 +57,6 @@ export interface UseChatScrollAnchorResult {
   isProgrammaticScroll: () => boolean;
   scrollToBottom: (opts?: { behavior?: "smooth" | "auto" }) => void;
   beforePrepend: () => void;
-  cancelPrepend: () => void;
 }
 
 const INTERACTIVE_END_SELECTOR = [
@@ -198,15 +200,26 @@ function clampScrollTop(el: HTMLElement, top: number): number {
   return Math.min(max, Math.max(0, top));
 }
 
+const ANCHOR_SELECTOR = "[data-msg-id], [data-scroll-anchor]";
+
+/**
+ * Messages inside a folded group have no position of their own. The whole page is inert as well while it
+ * shows a cached conversation, and the reading position must be restored right then.
+ */
+function isInsideFold(container: HTMLElement, el: HTMLElement): boolean {
+  const inert = el.closest("[inert]");
+  return inert !== null && container.contains(inert);
+}
+
 function collectAnchorNodes(
   container: HTMLElement,
   itemKeys: readonly string[],
 ): Array<{ id: string; el: HTMLElement }> {
-  const explicit = container.querySelectorAll<HTMLElement>("[data-msg-id], [data-scroll-anchor]");
+  const explicit = container.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR);
   if (explicit.length > 0) {
     const list: Array<{ id: string; el: HTMLElement }> = [];
     for (const el of explicit) {
-      if (el.closest("[inert]")) continue;
+      if (isInsideFold(container, el)) continue;
       const id = el.dataset.msgId || el.dataset.scrollAnchor;
       if (id) list.push({ id, el });
     }
@@ -223,6 +236,13 @@ function collectAnchorNodes(
     }
   }
   return [];
+}
+
+/** Asked on every streamed frame, so it must not walk all messages just to learn the first one. */
+function firstAnchorId(container: HTMLElement, itemKeys: readonly string[]): string | undefined {
+  const first = container.querySelector<HTMLElement>(ANCHOR_SELECTOR);
+  const id = first && !isInsideFold(container, first) ? first.dataset.msgId || first.dataset.scrollAnchor : undefined;
+  return id || collectAnchorNodes(container, itemKeys)[0]?.id;
 }
 
 function captureVisibleAnchor(
@@ -357,6 +377,7 @@ export function useChatScrollAnchor({
   const programmaticRef = useRef(false);
   const programmaticTimerRef = useRef<number | null>(null);
   const smoothToBottomRef = useRef(false);
+  const jumpingRef = useRef(false);
   const lastProgrammaticTopRef = useRef(0);
   const lastScrollTopRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
@@ -374,6 +395,7 @@ export function useChatScrollAnchor({
   }, []);
 
   const updateAtBottom = useCallback((next: boolean) => {
+    if (next && jumpingRef.current) return;
     atBottomRef.current = next;
     const key = sessionKeyRef.current;
     const prev = lastReportedAtBottomRef.current;
@@ -427,7 +449,7 @@ export function useChatScrollAnchor({
     const keys = itemKeysRef.current;
     const latestKey = keys.length > 0 ? keys[keys.length - 1] : undefined;
     const dist = distanceFromBottom(el);
-    const isAtBottom = dist <= 2 || (atBottomRef.current && dist <= NEAR_BOTTOM_PX);
+    const isAtBottom = !jumpingRef.current && (dist <= 2 || (atBottomRef.current && dist <= NEAR_BOTTOM_PX));
     atBottomRef.current = isAtBottom;
 
     if (isAtBottom) {
@@ -516,6 +538,7 @@ export function useChatScrollAnchor({
 
       cancelBottomSettle();
       cancelRestoreRaf();
+      jumpingRef.current = false;
       updateAtBottom(true);
       if (latestKey) lastSeenKeyRef.current = latestKey;
       setUnreadCount(0);
@@ -578,10 +601,6 @@ export function useChatScrollAnchor({
     cancelRestoreRaf();
     prependSnapshotRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
   }, [cancelBottomSettle, cancelRestoreRaf, scrollRef]);
-
-  const cancelPrepend = useCallback(() => {
-    prependSnapshotRef.current = null;
-  }, []);
 
   const isProgrammaticScroll = useCallback(
     () => programmaticRef.current || smoothToBottomRef.current || restoredKeyRef.current !== sessionKeyRef.current,
@@ -772,7 +791,7 @@ export function useChatScrollAnchor({
             applySavedAnchor(el, saved, itemKeysRef.current, true, allItemKeysRef.current);
           });
         }
-        headAnchorIdRef.current = collectAnchorNodes(el, itemKeysRef.current)[0]?.id;
+        headAnchorIdRef.current = firstAnchorId(el, itemKeysRef.current);
         const dist = distanceFromBottom(el);
         updateShowButton(dist > SHOW_FAB_DISTANCE_PX);
         setUnreadCount(
@@ -807,7 +826,7 @@ export function useChatScrollAnchor({
           el.scrollTop = scrollTop + delta;
         });
       }
-      headAnchorIdRef.current = collectAnchorNodes(el, itemKeys)[0]?.id;
+      headAnchorIdRef.current = firstAnchorId(el, itemKeys);
       return;
     }
 
@@ -825,7 +844,7 @@ export function useChatScrollAnchor({
         if (latestItemKey) lastSeenKeyRef.current = latestItemKey;
         updateShowButton(false);
         setUnreadCount(0);
-        headAnchorIdRef.current = collectAnchorNodes(el, itemKeys)[0]?.id;
+        headAnchorIdRef.current = firstAnchorId(el, itemKeys);
         restoredKeyRef.current = sessionKey;
         startBottomSettle(el);
       } else {
@@ -846,7 +865,7 @@ export function useChatScrollAnchor({
             computeTailUnread(itemKeys, lastSeenKeyRef.current, hasMoreOlderRef.current, allItemKeysRef.current),
           );
         }
-        headAnchorIdRef.current = collectAnchorNodes(el, itemKeys)[0]?.id;
+        headAnchorIdRef.current = firstAnchorId(el, itemKeys);
         restoredKeyRef.current = sessionKey;
         cancelRestoreRaf();
         restoreRafRef.current = window.requestAnimationFrame(() => {
@@ -872,7 +891,7 @@ export function useChatScrollAnchor({
     }
 
     // 3. Subsequent content updates (new messages / liveTurn deltas).
-    const firstRenderedId = collectAnchorNodes(el, itemKeys)[0]?.id;
+    const firstRenderedId = firstAnchorId(el, itemKeys);
     const prevHeadId = headAnchorIdRef.current;
     headAnchorIdRef.current = firstRenderedId;
     if (atBottomRef.current) {
@@ -1006,6 +1025,39 @@ export function useChatScrollAnchor({
     });
   }, [cancelBottomSettle, cancelRestoreRaf, captureSnapshot, scrollRef, updateShowButton]);
 
+  // A jump leaves the bottom slowly, so until it ends new content must not count as "still at the bottom".
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    let timer = 0;
+    const end = () => {
+      window.clearTimeout(timer);
+      if (!jumpingRef.current) return;
+      jumpingRef.current = false;
+      handleScroll();
+    };
+    const start = () => {
+      cancelBottomSettle();
+      cancelRestoreRaf();
+      smoothToBottomRef.current = false;
+      programmaticRef.current = false;
+      jumpingRef.current = true;
+      updateAtBottom(false);
+      // Rows mounted for the jump are no reason to go back to the previous reading position.
+      headAnchorIdRef.current = firstAnchorId(el, itemKeysRef.current);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(end, JUMP_HOLD_MS);
+    };
+    el.addEventListener(CHAT_JUMP_EVENT, start);
+    el.addEventListener("scrollend", end);
+    return () => {
+      window.clearTimeout(timer);
+      jumpingRef.current = false;
+      el.removeEventListener(CHAT_JUMP_EVENT, start);
+      el.removeEventListener("scrollend", end);
+    };
+  }, [scrollRef, sessionKey, ready, cancelBottomSettle, cancelRestoreRaf, handleScroll, updateAtBottom]);
+
   // View-scoped keyboard shortcuts (Cmd+Shift+ArrowDown / Ctrl+Shift+End, and non-input End).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1043,8 +1095,7 @@ export function useChatScrollAnchor({
       isProgrammaticScroll,
       scrollToBottom,
       beforePrepend,
-      cancelPrepend,
     }),
-    [showButton, unreadCount, handleScroll, isProgrammaticScroll, scrollToBottom, beforePrepend, cancelPrepend],
+    [showButton, unreadCount, handleScroll, isProgrammaticScroll, scrollToBottom, beforePrepend],
   );
 }

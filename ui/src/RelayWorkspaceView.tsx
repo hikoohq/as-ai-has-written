@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import {
   EXECUTION_PERMISSION_MODES,
   isExecutionPermissionMode,
@@ -10,18 +10,11 @@ import {
   ConfirmDialog,
   DetailBar,
   EmptyState,
-  MarkdownContent,
-  Notice,
   Select,
-  SessionTranscriptView,
   StatusBadge,
-  TranscriptMessage,
-  TranscriptQuoteList,
-  TranscriptStream,
   formatVortexError,
   permissionModeLabel,
   supportsTuiResume,
-  targetLabel,
   usePaperToast,
   useUiBridge,
   useUiEvent,
@@ -47,8 +40,7 @@ import {
   type InFlightTurnBuffer,
 } from "./live-context.js";
 import { MemberTelemetryChip, resolveRelayHeaderTelemetry } from "./MemberTelemetryChip.js";
-import { MessageActionsBar } from "./MessageActionsBar.js";
-import { resolveSequencedLiveTurnIndex, sortSequencedChatByAnchor } from "./live-turn-anchor.js";
+import { sortSequencedChatByAnchor } from "./live-turn-anchor.js";
 import { readQuoteDraft, readRelayDraft, saveQuoteDraft, saveRelayDraft } from "./composer-drafts.js";
 import {
   appendDraftQuote,
@@ -78,29 +70,20 @@ import {
   type RelayIdentityOverride,
   type RelayIdentityOverridePatch,
 } from "./relay-override-model.js";
-import { AttachImageButton, ChatAttachmentTray, ScopedAttachmentGallery, ScopedImageLightbox } from "./ChatAttachmentTray.js";
+import { AttachImageButton, ChatAttachmentTray, ScopedImageLightbox } from "./ChatAttachmentTray.js";
 import type { AttachmentScope } from "./attachment-cache.js";
 import { useChatAttachments } from "./useChatAttachments.js";
 import { t } from "./i18n.js";
 import { buildScopedPreviewId } from "./preview-helpers.js";
 import {
   buildRelayPermissionOptions,
-  classifyHandoffEvent,
   decodeRelayIdentityRefFromKey,
-  formatCheckpointAnchor,
-  formatCheckpointCardTitle,
-  formatCheckpointFocus,
-  formatHandoffDividerText,
   formatSummarizingHint,
-  formatSyncModeBrief,
-  indexRelaySubagents,
-  resolveHistoricalSubagentRun,
   resolveRelayActivityState,
   resolveRelayPermissionMode,
   shouldShowCommandReceipt,
-  shouldSuppressAssistantSyncChip,
 } from "./relay-presentation.js";
-import { RelaySubagentCard } from "./RelaySubagentCard.js";
+import { RelayTimeline, type RelayRowContext } from "./RelayTimeline.js";
 import { RightPreviewPane, type RightPreviewTarget } from "./RightPreviewPane.js";
 import { ScrollToBottomButton } from "./ScrollToBottomButton.js";
 import { SelectionQuoteBar } from "./SelectionQuoteBar.js";
@@ -125,6 +108,7 @@ import {
   DEFAULT_CHAT_FIRST_PAINT_COUNT,
   useProgressiveChatWindow,
 } from "./useProgressiveChatWindow.js";
+import { useStableCallback } from "./useStableCallback.js";
 import {
   AvatarBadge,
   IdentitySelect,
@@ -137,12 +121,11 @@ import {
 } from "./v21-widgets.js";
 import { formatWrittenError } from "./written-errors.js";
 import { createChatRefreshRunner } from "./chat-refresh.js";
+import { reuseUnchanged } from "./reuse-unchanged.js";
 import type { ChatPreviews } from "./chat-previews.js";
 import {
   decodeSecretaryIdentityKey,
   encodeSecretaryIdentityKey,
-  formatDay,
-  formatTime,
   Icon,
   isSendShortcutTriggered,
   resolveTuiCapabilities,
@@ -299,8 +282,6 @@ export function RelayWorkspaceView({
   const pendingJumpRef = useRef<MessageQuote | null>(null);
   const expandingJumpRef = useRef(false);
 
-  const subagentMap = useMemo(() => indexRelaySubagents(detail?.subagents), [detail?.subagents]);
-
   const cancelledUserSeqs = useMemo(() => {
     const set = new Set<number>();
     for (const ev of detail?.events ?? []) {
@@ -351,6 +332,11 @@ export function RelayWorkspaceView({
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Infinity,
     minRequiredCount: minRequiredEventCount,
+    itemChars: (index) => {
+      const ev = orderedEvents[orderedEvents.length - 1 - index];
+      return "text" in ev ? ev.text.length : 0;
+    },
+    scrollRef,
     onBeforeExpand: () => {
       if (!scrollAnchorRef.current.atBottomRef.current) {
         scrollAnchorRef.current.beforePrepend();
@@ -545,12 +531,20 @@ export function RelayWorkspaceView({
       inFlightRef.current = tracker;
       if (!opts.silent) setLoading(true);
       try {
-        const next = await bridge.invoke<RelayThreadDetailResponse>("relay.get", {
+        const res = await bridge.invoke<RelayThreadDetailResponse>("relay.get", {
           workspaceId,
           threadId,
           limit: eventLimitRef.current,
         });
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        const shown = detailRef.current ?? previews.relay(workspaceId, threadId);
+        const next: RelayThreadDetailResponse = shown
+          ? {
+              ...res,
+              events: reuseUnchanged(shown.events, res.events, (ev) => ev.seq),
+              subagents: reuseUnchanged(shown.subagents, res.subagents, (sub) => sub.id),
+            }
+          : res;
         inFlightRef.current = null;
         if (wasExpanding) expandingJumpRef.current = false;
         const prevSessionId = detailRef.current?.activeSessionId;
@@ -754,15 +748,12 @@ export function RelayWorkspaceView({
   useEffect(() => {
     const pending = pendingJumpRef.current;
     if (!pending || !detail || expandingJumpRef.current) return;
+    const index = orderedEvents.findIndex((ev) => `seq:${ev.seq}` === pending.messageId);
+    if (index >= 0 && !progressive.showItem(index)) return;
     const targetEl = findMessageElement(scrollRef.current, pending.messageId);
     if (targetEl) {
       pendingJumpRef.current = null;
       highlightQuotedTarget(targetEl, pending, flashTimerRef, setQuoteFlashedId);
-      return;
-    }
-    const inLoaded = orderedEvents.some((ev) => `seq:${ev.seq}` === pending.messageId);
-    if (inLoaded && renderedEvents.length < orderedEvents.length) {
-      progressive.expandToCount(orderedEvents.length);
       return;
     }
     if (eventLimitRef.current >= RELAY_MAX_EVENT_LIMIT) {
@@ -771,39 +762,70 @@ export function RelayWorkspaceView({
     }
   }, [detail, orderedEvents, renderedEvents.length, progressive, onStatus]);
 
-  const jumpToQuote = useCallback(
-    (quote: MessageQuote) => {
-      const targetEl = findMessageElement(scrollRef.current, quote.messageId);
-      if (targetEl) {
-        pendingJumpRef.current = null;
-        highlightQuotedTarget(targetEl, quote, flashTimerRef, setQuoteFlashedId);
-        return;
-      }
-      if (orderedEvents.some((ev) => `seq:${ev.seq}` === quote.messageId)) {
-        pendingJumpRef.current = quote;
-        progressive.expandToCount(orderedEvents.length);
-        return;
-      }
-      if (expandingJumpRef.current) {
-        pendingJumpRef.current = quote;
-        return;
-      }
-      const cur = detailRef.current;
-      const canExpand =
-        Boolean(cur) &&
-        eventLimitRef.current < RELAY_MAX_EVENT_LIMIT &&
-        (cur!.events.length < cur!.meta.lastSeq || (cur!.events[0]?.seq ?? 1) > 1);
-      if (canExpand) {
-        eventLimitRef.current = RELAY_MAX_EVENT_LIMIT;
-        pendingJumpRef.current = quote;
-        expandingJumpRef.current = true;
-        void refresh({ silent: true });
-        return;
-      }
+  const jumpToQuote = useStableCallback((quote: MessageQuote) => {
+    const index = orderedEvents.findIndex((ev) => `seq:${ev.seq}` === quote.messageId);
+    if (index >= 0 && !progressive.showItem(index)) {
+      pendingJumpRef.current = quote;
+      return;
+    }
+    const targetEl = findMessageElement(scrollRef.current, quote.messageId);
+    if (targetEl) {
       pendingJumpRef.current = null;
-      onStatus(t("written.relay.quote.notFound", "原消息已不在当前接力记录中。"));
-    },
-    [orderedEvents, progressive, onStatus, refresh],
+      highlightQuotedTarget(targetEl, quote, flashTimerRef, setQuoteFlashedId);
+      return;
+    }
+    if (expandingJumpRef.current) {
+      pendingJumpRef.current = quote;
+      return;
+    }
+    const cur = detailRef.current;
+    const canExpand =
+      Boolean(cur) &&
+      eventLimitRef.current < RELAY_MAX_EVENT_LIMIT &&
+      (cur!.events.length < cur!.meta.lastSeq || (cur!.events[0]?.seq ?? 1) > 1);
+    if (canExpand) {
+      eventLimitRef.current = RELAY_MAX_EVENT_LIMIT;
+      pendingJumpRef.current = quote;
+      expandingJumpRef.current = true;
+      void refresh({ silent: true });
+      return;
+    }
+    pendingJumpRef.current = null;
+    onStatus(t("written.relay.quote.notFound", "原消息已不在当前接力记录中。"));
+  });
+
+  const handleForwarded = useCallback(() => void onRefreshCatalog(), [onRefreshCatalog]);
+  const handleOpenWorkspaceBranches = useStableCallback((wsId: string) => onOpenWorkspace(wsId, "branches"));
+  const threadTitle = detail?.meta.title ?? "";
+  const rowContext = useMemo<RelayRowContext>(
+    () => ({
+      threadTitle,
+      canReply: !previewing,
+      attachmentScope,
+      forwardTargets,
+      onAddQuote: handleAddQuote,
+      onJumpToQuote: jumpToQuote,
+      onForwardOpenChange: handleForwardOpenChange,
+      onForwarded: handleForwarded,
+      onFileLink: handleOpenFileLink,
+      onExternalLink: handleOpenExternalLink,
+      onOpenLightbox: handleOpenLightbox,
+      onStatus,
+    }),
+    [
+      threadTitle,
+      previewing,
+      attachmentScope,
+      forwardTargets,
+      handleAddQuote,
+      jumpToQuote,
+      handleForwardOpenChange,
+      handleForwarded,
+      handleOpenFileLink,
+      handleOpenExternalLink,
+      handleOpenLightbox,
+      onStatus,
+    ],
   );
 
   const handleSend = async (commandMode?: PrivateCommandMode, overrideText?: string) => {
@@ -1214,7 +1236,7 @@ export function RelayWorkspaceView({
     onStatus,
   });
 
-  const handleStop = async () => {
+  const handleStop = useStableCallback(async () => {
     if (!bridge || !freshDetail || previewing || stopping) return;
     setStopping(true);
     try {
@@ -1232,7 +1254,7 @@ export function RelayWorkspaceView({
     } finally {
       if (mountedRef.current) setStopping(false);
     }
-  };
+  });
 
   const handleRenameThread = async (nextTitle: string) => {
     if (!bridge) return;
@@ -1558,6 +1580,12 @@ export function RelayWorkspaceView({
     });
   }, [detail, identityByKey]);
 
+  const activeTurnId = detail?.meta.activeTurnId;
+  const pendingLiveTurn = useMemo<SessionLiveTurn>(
+    () => ({ messageId: activeTurnId ?? "pending", role: "assistant", parts: [], status: "running" }),
+    [activeTurnId],
+  );
+
   if (!detail) {
     return (
       <div className="written-empty-center">
@@ -1581,7 +1609,7 @@ export function RelayWorkspaceView({
     );
   }
 
-  const { meta, events, subagents } = detail;
+  const { meta } = detail;
   const tuiStatus = detail.tui;
   const lastReceipt = shouldShowCommandReceipt(meta.lastCommandReceipt, dismissedReceiptId)
     ? meta.lastCommandReceipt ?? null
@@ -1616,41 +1644,27 @@ export function RelayWorkspaceView({
     ? meta.participantSessions?.[selectedIdentityKey]
     : undefined;
 
-  const renderedSubagentIds = new Set<string>();
-  let lastDay = "";
   const summarizingBarText = summarizingFrom
     ? formatSummarizingHint(summarizingFrom)
     : runningCommand
       ? formatRunningCommandLabel(runningCommand)
       : "";
-  const effectiveLiveTurn: SessionLiveTurn | null =
-    liveTurn ??
-    (isRunning && !summarizingFrom && !sending
-      ? { messageId: meta.activeTurnId ?? "pending", role: "assistant", parts: [], status: "running" }
-      : null);
+  const effectiveLiveTurn = liveTurn ?? (isRunning && !summarizingFrom && !sending ? pendingLiveTurn : null);
+  const canOpenDesktop =
+    effectiveNativeCommands?.openDesktop ??
+    Boolean(
+      relayTargetId &&
+        (deriveCatalog?.adapterCapabilities?.[relayTargetId]?.openDesktop ||
+          effectiveAdapterCapabilities?.[relayTargetId]?.openDesktop),
+    );
 
   const queuedTurns = detail.queuedTurns ?? [];
-  const queuedPosBySeq = new Map<number, number>();
-  for (const q of queuedTurns) queuedPosBySeq.set(q.seq, q.position);
   const pendingQueueItems: PendingQueueItem[] = queuedTurns.map((q) => ({
     key: String(q.seq),
     position: q.position,
     text: q.text,
     canInterrupt: q.canInterrupt,
   }));
-  const activeUserSeq = (() => {
-    if (!isRunning) return null;
-    const liveAnchor = (effectiveLiveTurn as { anchorSeq?: number } | null)?.anchorSeq;
-    if (typeof liveAnchor === "number" && !queuedPosBySeq.has(liveAnchor)) return liveAnchor;
-    const completedSeq = meta.lastCompletedSeq ?? 0;
-    for (let i = visibleEvents.length - 1; i >= 0; i -= 1) {
-      const ev = visibleEvents[i];
-      if (ev.type === "user" && !queuedPosBySeq.has(ev.seq) && ev.seq > completedSeq) {
-        return ev.seq;
-      }
-    }
-    return null;
-  })();
 
   const threadPermissionMode = resolveRelayPermissionMode(meta.permissionMode);
   const permissionOptions = buildRelayPermissionOptions();
@@ -1944,467 +1958,23 @@ export function RelayWorkspaceView({
           id="relay-scroll"
           onScroll={scrollAnchor.handleScroll}
         >
-        <TranscriptStream
-          id="relay-messages"
-          ariaLabel={t("written.relay.streamAria", "多身份接力对话流")}
-          className="written-transcript relay-transcript"
-        >
-          {visibleEvents.length === 0 && subagents.length === 0 && !effectiveLiveTurn ? (
-            <div className="relay-welcome">
-              <EmptyState
-                center
-                title={t("written.relay.welcome.title", "工作区多身份接力工作台")}
-                text={t(
-                  "written.relay.welcome.text",
-                  "在同一对话流中随时切换不同 AI 身份或原生引擎：同身份连发自动复用原生会话与缓存，跨身份切换自动通过统一检查点与增量原文衔接上下文，也可随时输入 /handoff [焦点] 生成交接检查点并开启纯净新会话。",
-                )}
-              />
-            </div>
-          ) : (
-            (() => {
-              const allPersistedEntries = visibleEvents.map((ev) => ({
-                seq: ev.seq,
-                id: ev.type === "user" && ev.messageId ? ev.messageId : undefined,
-              }));
-              const liveInsertIndex = resolveSequencedLiveTurnIndex(
-                renderedEvents,
-                effectiveLiveTurn,
-                (ev) => ({
-                  maxSeq: ev.seq,
-                  anchorSeq:
-                    ev.type === "assistant" || ev.type === "handoff"
-                      ? (ev as { anchorSeq?: number }).anchorSeq
-                      : undefined,
-                  ids: ev.type === "user" && ev.messageId ? [ev.messageId] : undefined,
-                }),
-                {
-                  allPersistedEntries,
-                  hasMore: Boolean(
-                    (events.length > 0 && events[0]!.seq > 1) ||
-                      renderedEvents.length < orderedEvents.length,
-                  ),
-                  submitting: sending,
-                  hasActiveRun: isRunning,
-                },
-              );
-              const liveHost = effectiveLiveTurn && liveInsertIndex >= 0 ? (
-                <div
-                  key="live-turn"
-                  className="written-sec-stream-host"
-                  id="relay-stream-box"
-                  data-live-turn-anchored="true"
-                >
-                  <SessionTranscriptView
-                    key={`relay-live:${threadId}`}
-                    mode="chat"
-                    messages={[]}
-                    liveTurn={effectiveLiveTurn}
-                    liveAvatar={
-                      <AvatarBadge
-                        src={selectedIdentity?.avatar}
-                        name={activeIdentityName}
-                        size="m"
-                        tone="gold"
-                        className="spt-avatar"
-                      />
-                    }
-                    roleLabels={{ assistant: activeIdentityName }}
-                    onOpenDesktop={
-                      (effectiveNativeCommands?.openDesktop ??
-                        (relayTargetId
-                          ? Boolean(
-                              deriveCatalog?.adapterCapabilities?.[relayTargetId]?.openDesktop ||
-                                effectiveAdapterCapabilities?.[relayTargetId]?.openDesktop,
-                            )
-                          : false))
-                        ? async () => {
-                            try {
-                              await handleOpenDesktop();
-                            } catch (err) {
-                              onStatus(formatVortexError(err), true);
-                            }
-                          }
-                        : undefined
-                    }
-                    onInterrupt={isRunning && !previewing ? handleStop : undefined}
-                  />
-                </div>
-              ) : null;
-              const rows: ReactNode[] = [];
-              let liveInserted = false;
-              for (let idx = 0; idx < renderedEvents.length; idx += 1) {
-                if (liveHost && !liveInserted && idx === liveInsertIndex) {
-                  rows.push(liveHost);
-                  liveInserted = true;
-                }
-                const ev = renderedEvents[idx];
-                const day = formatDay(ev.ts);
-                const showDay = Boolean(day && day !== lastDay);
-                if (day) lastDay = day;
-
-                if (ev.type === "user") {
-                  const msgId = `seq:${ev.seq}`;
-                  const meLabel = t("written.relay.me", "我");
-                  const isRowActive = activeUserSeq === ev.seq;
-                  const rowQueuePos = !isRowActive ? queuedPosBySeq.get(ev.seq) : undefined;
-                  rows.push(
-                    <TranscriptMessage
-                      key={ev.seq}
-                      role="user"
-                      day={showDay ? day : undefined}
-                      dataMsgId={msgId}
-                      quoteFlashed={quoteFlashedId === msgId}
-                      actionsOpen={openActionsMsgId === msgId}
-                      author={meLabel}
-                      meta={
-                        <>
-                          {isRowActive ? (
-                            <StatusBadge tone="working" plain>
-                              {t("written.queue.replyingBadge", "正在回复")}
-                            </StatusBadge>
-                          ) : rowQueuePos ? (
-                            <StatusBadge tone="waiting" plain>
-                              {t("written.queue.positionBadge", "排队中 #{n}", { n: rowQueuePos })}
-                            </StatusBadge>
-                          ) : null}
-                          <time className="spt-time" dateTime={ev.ts}>
-                            {formatTime(ev.ts)}
-                          </time>
-                        </>
-                      }
-                      beforeBody={
-                        ev.quotes?.length ? (
-                          <TranscriptQuoteList quotes={ev.quotes} onJump={jumpToQuote} />
-                        ) : undefined
-                      }
-                      actions={
-                        <MessageActionsBar
-                          source={{
-                            author: meLabel,
-                            originLabel: t("written.relay.originLabel", "接力「{title}」", { title: meta.title }),
-                            seq: ev.seq,
-                            text: ev.text,
-                            quotes: ev.quotes,
-                            quoteOnly: ev.xQuoteOnly,
-                          }}
-                          rawText={ev.text}
-                          forwardTargets={forwardTargets}
-                          canReply={!previewing}
-                          onReply={() =>
-                            handleAddQuote(
-                              {
-                                messageId: msgId,
-                                seq: ev.seq,
-                                author: meLabel,
-                                excerpt: ev.text,
-                                whole: true,
-                              },
-                              false,
-                            )
-                          }
-                          onForwardOpenChange={(open) => handleForwardOpenChange(msgId, open)}
-                          onForwarded={() => void onRefreshCatalog()}
-                          onStatus={onStatus}
-                        />
-                      }
-                    >
-                      {!(ev.xQuoteOnly && ev.quotes?.length) && !(ev.xAttachmentOnly && ev.attachments?.length) && (
-                        <MarkdownContent
-                          text={ev.text}
-                          variant="chat"
-                          className="spt-text"
-                          onFileLink={handleOpenFileLink}
-                          onExternalLink={handleOpenExternalLink}
-                        />
-                      )}
-                      {ev.attachments && ev.attachments.length > 0 && (
-                        <ScopedAttachmentGallery
-                          scope={attachmentScope}
-                          attachments={ev.attachments}
-                          onOpenLightbox={handleOpenLightbox}
-                        />
-                      )}
-                    </TranscriptMessage>,
-                  );
-                  continue;
-                }
-
-                if (ev.type === "handoff") {
-                  const handoffKind = classifyHandoffEvent(ev);
-                  if (handoffKind === "checkpoint" && ev.summary) {
-                    const throughSeq = ev.throughSeq ?? ev.seq;
-                    const cardTitle = formatCheckpointCardTitle(ev);
-                    const focusText = formatCheckpointFocus(ev.focus);
-                    const anchorText = formatCheckpointAnchor(throughSeq);
-                    const syncText = formatSyncModeBrief(ev.syncMode, ev.syncedDeltaCount);
-                    const fullSummaryTitle = focusText ? `${cardTitle} · ${focusText}` : cardTitle;
-                    rows.push(
-                      <Fragment key={ev.seq}>
-                        {showDay && (
-                          <div className="spt-day">
-                            <span className="spt-day-label">{day}</span>
-                          </div>
-                        )}
-                        <details
-                          className="relay-seed-card is-checkpoint"
-                          data-checkpoint-source={ev.source ?? "handoff"}
-                          data-scroll-anchor={`seq:${ev.seq}`}
-                        >
-                          <summary className="relay-seed-summary">
-                            <span className="relay-seed-main">
-                              <Icon name="branch" className="icon relay-checkpoint-icon" />
-                              <span className="relay-seed-title" title={fullSummaryTitle}>
-                                {cardTitle}
-                                {focusText && <span className="relay-checkpoint-focus-inline"> · {focusText}</span>}
-                              </span>
-                            </span>
-                            <span className="relay-seed-meta">
-                              {syncText && <span className="relay-checkpoint-sync">{syncText}</span>}
-                              <span className="relay-checkpoint-anchor">{anchorText}</span>
-                              <time className="relay-checkpoint-time" dateTime={ev.ts}>
-                                {formatTime(ev.ts)}
-                              </time>
-                            </span>
-                            <Icon name="chevron-down" className="icon relay-chevron relay-seed-chevron" />
-                          </summary>
-                          <div className="relay-seed-body relay-checkpoint-body sp-selectable">
-                            {focusText && <div className="relay-checkpoint-focus-full">{focusText}</div>}
-                            <MarkdownContent
-                              text={ev.summary}
-                              variant="chat"
-                              className="spt-text relay-md relay-checkpoint-md"
-                              onFileLink={handleOpenFileLink}
-                              onExternalLink={handleOpenExternalLink}
-                            />
-                          </div>
-                        </details>
-                      </Fragment>,
-                    );
-                    continue;
-                  }
-
-                  if (handoffKind === "seed") {
-                    rows.push(
-                      <Fragment key={ev.seq}>
-                        {showDay && (
-                          <div className="spt-day">
-                            <span className="spt-day-label">{day}</span>
-                          </div>
-                        )}
-                        <details className="relay-seed-card" data-scroll-anchor={`seq:${ev.seq}`}>
-                          <summary className="relay-seed-summary">
-                            <span className="relay-seed-title">
-                              {meta.sourceEchoKey
-                                ? t("written.relay.seed.titleEcho", "已预载历史上下文（来自历史会话）")
-                                : t("written.relay.seed.title", "已预载历史上下文")}
-                            </span>
-                            <span className="relay-seed-meta">
-                              {t("written.relay.seed.expandHint", "{time} · 点击展开原文", {
-                                time: formatTime(ev.ts),
-                              })}
-                            </span>
-                          </summary>
-                          <div className="relay-seed-body sp-selectable">{ev.note}</div>
-                        </details>
-                      </Fragment>,
-                    );
-                    continue;
-                  }
-
-                  rows.push(
-                    <Fragment key={ev.seq}>
-                      {showDay && (
-                        <div className="spt-day">
-                          <span className="spt-day-label">{day}</span>
-                        </div>
-                      )}
-                      <div className="relay-handoff-divider" role="separator" data-scroll-anchor={`seq:${ev.seq}`}>
-                        <span className="relay-handoff-pill">{formatHandoffDividerText(ev)}</span>
-                      </div>
-                    </Fragment>,
-                  );
-                  continue;
-                }
-
-                if (ev.type === "subagent-start" || ev.type === "subagent-done") {
-                  if (renderedSubagentIds.has(ev.subagentId)) continue;
-                  renderedSubagentIds.add(ev.subagentId);
-                  const resolvedSub = resolveHistoricalSubagentRun(
-                    ev.subagentId,
-                    subagentMap,
-                    events,
-                    workspaceId,
-                    threadId,
-                  );
-                  if (!resolvedSub) continue;
-                  rows.push(
-                    <Fragment key={`sub:${ev.subagentId}`}>
-                      {showDay && (
-                        <div className="spt-day">
-                          <span className="spt-day-label">{day}</span>
-                        </div>
-                      )}
-                      <RelaySubagentCard
-                        subagent={resolvedSub}
-                        identities={identities}
-                        onOpenWorkspaceBranches={(wsId) => onOpenWorkspace(wsId, "branches")}
-                        onFileLink={handleOpenFileLink}
-                        onExternalLink={handleOpenExternalLink}
-                      />
-                    </Fragment>,
-                  );
-                  continue;
-                }
-
-                if (ev.type === "error") {
-                  rows.push(
-                    <Fragment key={ev.seq}>
-                      {showDay && (
-                        <div className="spt-day">
-                          <span className="spt-day-label">{day}</span>
-                        </div>
-                      )}
-                      <div className="relay-error-row" data-scroll-anchor={`seq:${ev.seq}`}>
-                        <Notice tone="error" text={ev.message} />
-                      </div>
-                    </Fragment>,
-                  );
-                  continue;
-                }
-
-                if (ev.type !== "assistant") continue;
-                const msgId = `seq:${ev.seq}`;
-                const key = encodeSecretaryIdentityKey(ev.identityRef);
-                const info = identityByKey.get(key);
-                const suppressSyncChip = shouldSuppressAssistantSyncChip(renderedEvents, idx);
-                const syncChip = suppressSyncChip ? "" : formatSyncModeBrief(ev.syncMode, ev.syncedDeltaCount);
-                rows.push(
-                  <TranscriptMessage
-                    key={ev.seq}
-                    role="assistant"
-                    day={showDay ? day : undefined}
-                    dataMsgId={msgId}
-                    quoteFlashed={quoteFlashedId === msgId}
-                    actionsOpen={openActionsMsgId === msgId}
-                    avatar={
-                      <AvatarBadge
-                        src={info?.avatar}
-                        name={ev.displayName}
-                        size="m"
-                        tone="gold"
-                        className="spt-avatar"
-                      />
-                    }
-                    author={ev.displayName}
-                    bylineClassName="relay-byline"
-                    bubbleClassName="relay-assistant-bubble"
-                    meta={
-                      <>
-                        {ev.targetId && (
-                          <span className="relay-meta-chip" title={ev.targetId}>
-                            {targetLabel(ev.targetId)}
-                          </span>
-                        )}
-                        {ev.model && <span className="relay-meta-chip">{ev.model}</span>}
-                        {syncChip && <span className="relay-sync-chip">{syncChip}</span>}
-                        <time className="spt-time" dateTime={ev.ts}>
-                          {formatTime(ev.ts)}
-                        </time>
-                      </>
-                    }
-                    actions={
-                      <MessageActionsBar
-                        source={{
-                          author: ev.displayName,
-                          originLabel: t("written.relay.originLabel", "接力「{title}」", { title: meta.title }),
-                          seq: ev.seq,
-                          text: ev.text,
-                        }}
-                        rawText={ev.text}
-                        forwardTargets={forwardTargets}
-                        canReply={!previewing}
-                        onReply={() =>
-                          handleAddQuote(
-                            {
-                              messageId: msgId,
-                              seq: ev.seq,
-                              author: ev.displayName,
-                              excerpt: ev.text,
-                              whole: true,
-                            },
-                            false,
-                          )
-                        }
-                        onForwardOpenChange={(open) => handleForwardOpenChange(msgId, open)}
-                        onForwarded={() => void onRefreshCatalog()}
-                        onStatus={onStatus}
-                      />
-                    }
-                    beforeBody={
-                      ev.thinking ? (
-                        <details className="relay-thinking">
-                          <summary>{t("written.relay.thinking", "思考过程")}</summary>
-                          <div className="relay-thinking-body">{ev.thinking}</div>
-                        </details>
-                      ) : undefined
-                    }
-                    afterBody={
-                      (ev.tools && ev.tools.length > 0) ||
-                      (ev.changedFiles && ev.changedFiles.length > 0) ? (
-                        <>
-                          {ev.tools && ev.tools.length > 0 && (
-                            <div className="relay-tools-strip">
-                              {ev.tools.map((tool, toolIdx) => (
-                                <span key={`${tool.callId ?? tool.name}-${toolIdx}`} className="relay-meta-chip">
-                                  {tool.name}
-                                  {tool.title ? ` · ${tool.title}` : ""}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                          {ev.changedFiles && ev.changedFiles.length > 0 && (
-                            <div className="relay-files-list">
-                              {ev.changedFiles.map((file) => (
-                                <code key={file} className="relay-file-chip">
-                                  {file}
-                                </code>
-                              ))}
-                            </div>
-                          )}
-                        </>
-                      ) : undefined
-                    }
-                  >
-                    <MarkdownContent
-                      text={ev.text}
-                      variant="chat"
-                      className="spt-text relay-md"
-                      onFileLink={handleOpenFileLink}
-                      onExternalLink={handleOpenExternalLink}
-                    />
-                  </TranscriptMessage>,
-                );
-              }
-              if (liveHost && !liveInserted) {
-                rows.push(liveHost);
-              }
-              return rows;
-            })()
-          )}
-
-          {subagents
-            .filter((sub) => Boolean(sub && typeof sub.id === "string" && sub.id && !renderedSubagentIds.has(sub.id)))
-            .map((sub) => (
-              <RelaySubagentCard
-                key={`sub-tail:${sub.id}`}
-                subagent={sub}
-                identities={identities}
-                onOpenWorkspaceBranches={(wsId) => onOpenWorkspace(wsId, "branches")}
-                onFileLink={handleOpenFileLink}
-                onExternalLink={handleOpenExternalLink}
-              />
-            ))}
-        </TranscriptStream>
+        <RelayTimeline
+          detail={detail}
+          visibleEvents={visibleEvents}
+          renderedEvents={renderedEvents}
+          identities={identities}
+          liveTurn={effectiveLiveTurn}
+          liveName={activeIdentityName}
+          liveAvatarSrc={selectedIdentity?.avatar}
+          isRunning={isRunning}
+          sending={sending}
+          quoteFlashedId={quoteFlashedId}
+          openActionsMsgId={openActionsMsgId}
+          ctx={rowContext}
+          onOpenWorkspaceBranches={handleOpenWorkspaceBranches}
+          onOpenDesktop={canOpenDesktop ? handleOpenDesktop : undefined}
+          onStop={handleStop}
+        />
 
         <SelectionQuoteBar
           containerRef={scrollRef}

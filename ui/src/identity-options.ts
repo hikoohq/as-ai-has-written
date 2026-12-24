@@ -325,7 +325,7 @@ export function mergeQuotaSnapshot(
   prev: QuotaSnapshotMap,
   scope: string | undefined,
   scopeId: string | undefined,
-  snapshot: UnifiedQuotaSnapshot | GatewayQuotaSnapshot | undefined,
+  snapshot: UnifiedQuotaSnapshot | GatewayQuotaSnapshot | null | undefined,
 ): QuotaSnapshotMap {
   if (!snapshot || !scope || !scopeId || typeof snapshot.checkedAt !== "string") return prev;
   let unified: UnifiedQuotaSnapshot | null = null;
@@ -369,6 +369,89 @@ export function mergeQuotaSnapshots(
     const scopeId = "scopeId" in snapshot && snapshot.scopeId ? snapshot.scopeId : "gatewayId" in snapshot ? snapshot.gatewayId : undefined;
     return mergeQuotaSnapshot(acc, scope, scopeId, snapshot);
   }, prev);
+}
+
+export function removeQuotaSnapshot(
+  prev: QuotaSnapshotMap,
+  scope: string | undefined,
+  scopeId: string | undefined,
+  bucket?: string,
+): QuotaSnapshotMap {
+  if (!scope || !scopeId || prev.size === 0) return prev;
+  const trimmedBucket = bucket?.trim();
+  if (trimmedBucket) {
+    const key = quotaMapKey(scope, scopeId, trimmedBucket);
+    if (!prev.has(key)) return prev;
+    const next = new Map(prev);
+    next.delete(key);
+    return next;
+  }
+  const baseKey = quotaMapKey(scope, scopeId);
+  const bucketPrefix = `${baseKey}:`;
+  let removed = false;
+  for (const key of prev.keys()) {
+    if (key === baseKey || key.startsWith(bucketPrefix)) {
+      removed = true;
+      break;
+    }
+  }
+  if (!removed) return prev;
+  const next = new Map(prev);
+  for (const key of next.keys()) {
+    if (key === baseKey || key.startsWith(bucketPrefix)) next.delete(key);
+  }
+  return next;
+}
+
+export function reconcileQuotaMapFromRefresh(
+  prev: QuotaSnapshotMap,
+  input: {
+    coreItems?: readonly UnifiedQuotaSnapshot[];
+    gatewayItems?: readonly UnifiedQuotaSnapshot[];
+    accounts?: readonly QuotaPoolAccountSummary[];
+  },
+): QuotaSnapshotMap {
+  let next = prev;
+  if (input.coreItems !== undefined) {
+    const presentCoreKeys = new Set(
+      input.coreItems.map((snap) => quotaMapKey(snap.scope, snap.scopeId, snap.bucket)),
+    );
+    let pruned: Map<string, UnifiedQuotaSnapshot> | null = null;
+    for (const [key, snap] of next) {
+      if ((snap.scope === "account" || snap.scope === "harness") && !presentCoreKeys.has(key)) {
+        pruned ??= new Map(next);
+        pruned.delete(key);
+      }
+    }
+    if (pruned) next = pruned;
+    next = mergeQuotaSnapshots(next, input.coreItems);
+  }
+  if (input.accounts !== undefined) {
+    const knownAccountIds = new Set(input.accounts.map((acc) => acc.id));
+    for (const acc of input.accounts) {
+      if (acc.lastAuthState === "logged-out" || !acc.quota) {
+        next = removeQuotaSnapshot(next, "account", acc.id);
+      }
+    }
+    let prunedRemoved: Map<string, UnifiedQuotaSnapshot> | null = null;
+    for (const [key, snap] of next) {
+      if (snap.scope === "account" && !knownAccountIds.has(snap.scopeId)) {
+        prunedRemoved ??= new Map(next);
+        prunedRemoved.delete(key);
+      }
+    }
+    if (prunedRemoved) next = prunedRemoved;
+    const activeAccSnaps = input.accounts
+      .filter((acc) => acc.lastAuthState !== "logged-out" && Boolean(acc.quota))
+      .map((acc) => acc.quota!);
+    if (activeAccSnaps.length > 0) {
+      next = mergeQuotaSnapshots(next, activeAccSnaps);
+    }
+  }
+  if (input.gatewayItems !== undefined && input.gatewayItems.length > 0) {
+    next = mergeQuotaSnapshots(next, input.gatewayItems);
+  }
+  return next;
 }
 
 export function hasMemberQuotaScope(

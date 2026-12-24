@@ -330,6 +330,37 @@ describe("v0.1.6 CLI group runtime state, external routing & nav dedupe", () => 
     assert.doesNotMatch(tsx, /仅建骨架/, "H3: engineering jargon 仅建骨架 must stay removed");
     assert.doesNotMatch(listTsx, /title="更多操作"/, "M2: GroupListPane must localize more-actions title");
     assert.doesNotMatch(listTsx, /aria-label=\{`更多操作：/, "M2: GroupListPane must localize more-actions aria-label");
+
+    // WB-01: quad-split / narrow panes must allow vertical scrolling to reach skeleton actions without clipping
+    const splitBranchBlock = css.match(/\.clig-split-branch\s*\{([^}]*)\}/)?.[1] ?? "";
+    assert.doesNotMatch(
+      splitBranchBlock,
+      /overflow\s*:\s*hidden\b/i,
+      "WB-01: .clig-split-branch must not hard-clip split panes with overflow: hidden",
+    );
+    assert.match(
+      splitBranchBlock,
+      /overflow\s*:\s*auto\b/i,
+      "WB-01: .clig-split-branch must allow scrolling when nested splits exceed allocated space",
+    );
+    const skeletonBlock = css.match(/\.clig-skeleton\s*\{([^}]*)\}/)?.[1] ?? "";
+    assert.match(skeletonBlock, /min-height\s*:\s*0\b/i, "WB-01: .clig-skeleton must set min-height: 0");
+    assert.match(skeletonBlock, /overflow-y\s*:\s*auto\b/i, "WB-01: .clig-skeleton must set overflow-y: auto");
+    assert.doesNotMatch(
+      skeletonBlock,
+      /justify-content\s*:\s*center\b/i,
+      "WB-01: .clig-skeleton must avoid unsafe justify-content: center top-overflow clipping",
+    );
+    assert.match(
+      css,
+      /\.clig-skeleton\s*>\s*:first-child\s*\{[^}]*margin-top\s*:\s*auto/i,
+      "WB-01: .clig-skeleton should center via safe margin-top: auto on first child",
+    );
+    assert.match(
+      css,
+      /\.clig-skeleton\s*>\s*:last-child\s*\{[^}]*margin-bottom\s*:\s*auto/i,
+      "WB-01: .clig-skeleton should center via safe margin-bottom: auto on last child",
+    );
   });
 });
 

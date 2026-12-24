@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  type QuotaGetResult,
+  CORE_QUOTA_CHANGED_EVENT,
+  type QuotaChangedEvent,
   type QuotaListResult,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
@@ -9,10 +10,9 @@ import {
   QuotaInlineBadge,
   quotaToDisplaySnapshot,
   UsageDashboard,
-  useAutoQuotaRefresh,
   useUiBridge,
+  useUiEvent,
   useUiLocale,
-  type AutoQuotaRefreshTarget,
   type UnifiedUsageFilters,
   type UnifiedUsageLedgerResult,
   type UnifiedUsageNativeMeta,
@@ -24,7 +24,6 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
-  collectUsageOverviewAutoQuotaTargets,
   resolveUsageRowQuotaSnapshot,
   type UsageQuotaAccountSummary,
 } from "./quota-auto-refresh.js";
@@ -92,20 +91,11 @@ export function UsageOverviewPage({
 }: UsageOverviewPageProps) {
   useUiLocale();
   const bridge = useUiBridge();
-  const { quotaMap, adapterCapabilities, identities, mergeQuotaSnapshots } = useWrittenIdentityContext();
+  const { quotaMap, identities, mergeQuotaSnapshots } = useWrittenIdentityContext();
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [accounts, setAccounts] = useState<UsageQuotaAccountSummary[]>([]);
-  const [summary, setSummary] = useState<UnifiedUsageSummary | null>(null);
-  const mountedRef = useRef(true);
   const wasActiveRef = useRef(active);
   const lastFocusSeqRef = useRef(focusRequest?.seq ?? 0);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     const prevActive = wasActiveRef.current;
@@ -170,46 +160,24 @@ export function UsageOverviewPage({
     return map;
   }, [identities]);
 
-  const autoQuotaTargets = useMemo<AutoQuotaRefreshTarget[]>(() => {
-    if (!bridge) return [];
-    const descriptors = collectUsageOverviewAutoQuotaTargets({
-      accounts,
-      identities,
-      quotaMap,
-      adapterCapabilities,
-      summaryRows: summary?.rows,
-    });
-    return descriptors.map((desc) => ({
-      key: desc.key,
-      tier: desc.tier,
-      checkedAt: desc.checkedAt,
-      resetsAt: desc.resetsAt,
-      refresh: async () => {
-        const res = await bridge.invoke<QuotaGetResult>("quota.refresh", {
-          scope: desc.scope,
-          scopeId: desc.scopeId,
-          ...(desc.bucket ? { bucket: desc.bucket } : {}),
-          auto: true,
-        });
-        const snap = res?.snapshot ?? null;
-        if (mountedRef.current && snap) {
-          mergeQuotaSnapshots?.([snap]);
-          if (desc.scope === "account") {
-            setAccounts((prev) =>
-              prev.some((acc) => acc.id === desc.scopeId && (acc.quota?.checkedAt !== snap.checkedAt || acc.quota?.state !== snap.state))
-                ? prev.map((acc) => (acc.id === desc.scopeId ? { ...acc, quota: snap } : acc))
-                : prev,
-            );
-          }
-        }
-        return snap?.checkedAt ?? null;
-      },
-    }));
-  }, [accounts, adapterCapabilities, bridge, identities, mergeQuotaSnapshots, quotaMap, summary?.rows]);
-
-  useAutoQuotaRefresh({
-    active,
-    targets: autoQuotaTargets,
+  useUiEvent<Partial<QuotaChangedEvent>>(CORE_QUOTA_CHANGED_EVENT, (payload) => {
+    if (payload?.scope !== "account" || !payload.scopeId) return;
+    const accountId = payload.scopeId;
+    if (payload.snapshot === null) {
+      setAccounts((prev) =>
+        prev.some((acc) => acc.id === accountId && acc.quota)
+          ? prev.map((acc) => (acc.id === accountId ? { ...acc, quota: null } : acc))
+          : prev,
+      );
+      return;
+    }
+    const snap = payload.snapshot;
+    if (!snap) return;
+    setAccounts((prev) =>
+      prev.some((acc) => acc.id === accountId && (acc.quota?.checkedAt !== snap.checkedAt || acc.quota?.state !== snap.state))
+        ? prev.map((acc) => (acc.id === accountId ? { ...acc, quota: snap } : acc))
+        : prev,
+    );
   });
 
   const renderRowExtra = useCallback(
@@ -295,7 +263,6 @@ export function UsageOverviewPage({
           jumpSeq={focusRequest?.seq ?? 0}
           refreshSeq={refreshSeq}
           renderRowExtra={renderRowExtra}
-          onSummaryLoaded={setSummary}
           onStatus={onStatus}
         />
       </div>

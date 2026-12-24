@@ -130,6 +130,7 @@ import {
   type QuotaSnapshotMap,
   type ScanHarnessTrustedHandler,
 } from "./v21-widgets.js";
+import { reconcileQuotaMapFromRefresh, removeQuotaSnapshot } from "./identity-options.js";
 import { formatDirectFailureToast } from "./written-errors.js";
 import { createCatalogQuotaGate, isQuotaRelevantOpenDataKind } from "./catalog-quota-gate.js";
 import {
@@ -873,25 +874,48 @@ export function App() {
     }
     void Promise.allSettled([
       bridge.invoke<QuotaListResult>("quota.list", {}),
+      bridge.invoke<QuotaListResult>("quota.list", { scope: "gateway" }),
       bridge.invoke<{ accounts?: import("./v21-widgets.js").QuotaPoolAccountSummary[] }>("usage.quotaAccounts", {}),
-    ]).then(([quotaRes, accountsRes]) => {
+    ]).then(([quotaRes, gatewayQuotaRes, accountsRes]) => {
       if (!viewVisibleRef.current) {
         quotaGateRef.current.markDirty();
         return;
       }
-      if (quotaRes.status === "fulfilled" && quotaRes.value?.items?.length) {
-        const items = quotaRes.value.items;
-        setQuotaMap((prev) => items.reduce((acc, s) => mergeQuotaSnapshot(acc, s.scope, s.scopeId, s), prev));
+      const coreItems =
+        quotaRes.status === "fulfilled"
+          ? Array.isArray(quotaRes.value?.items)
+            ? quotaRes.value.items
+            : []
+          : undefined;
+      const gatewayItems =
+        gatewayQuotaRes.status === "fulfilled"
+          ? Array.isArray(gatewayQuotaRes.value?.items)
+            ? gatewayQuotaRes.value.items
+            : []
+          : undefined;
+      const accounts =
+        accountsRes.status === "fulfilled"
+          ? Array.isArray(accountsRes.value?.accounts)
+            ? accountsRes.value.accounts
+            : []
+          : undefined;
+      if (accounts !== undefined) {
+        setQuotaAccounts(accounts);
       }
-      if (accountsRes.status === "fulfilled") {
-        const rows = Array.isArray(accountsRes.value?.accounts) ? accountsRes.value.accounts : [];
-        setQuotaAccounts(rows);
-        const accSnaps = rows.map((r) => r.quota).filter((q): q is UnifiedQuotaSnapshot => Boolean(q));
-        if (accSnaps.length > 0) {
-          setQuotaMap((prev) => mergeQuotaSnapshots(prev, accSnaps));
-        }
+      if (coreItems !== undefined || gatewayItems !== undefined || accounts !== undefined) {
+        setQuotaMap((prev) =>
+          reconcileQuotaMapFromRefresh(prev, {
+            ...(coreItems !== undefined ? { coreItems } : {}),
+            ...(gatewayItems !== undefined ? { gatewayItems } : {}),
+            ...(accounts !== undefined ? { accounts } : {}),
+          }),
+        );
       }
-      if (quotaRes.status === "fulfilled" && accountsRes.status === "fulfilled") {
+      if (
+        quotaRes.status === "fulfilled" &&
+        gatewayQuotaRes.status === "fulfilled" &&
+        accountsRes.status === "fulfilled"
+      ) {
         quotaGateRef.current.onQuotaRefreshDispatched();
       } else {
         quotaGateRef.current.markDirty();
@@ -1672,7 +1696,21 @@ export function App() {
   });
 
   useUiEvent<Partial<QuotaChangedEvent>>(CORE_QUOTA_CHANGED_EVENT, (payload) => {
-    setQuotaMap((prev) => mergeQuotaSnapshot(prev, payload?.scope, payload?.scopeId, payload?.snapshot));
+    const snapshot = payload?.snapshot;
+    if (snapshot === null) {
+      setQuotaMap((prev) => removeQuotaSnapshot(prev, payload?.scope, payload?.scopeId, payload?.bucket));
+      if (payload?.scope === "account" && payload.scopeId) {
+        const clearedId = payload.scopeId;
+        setQuotaAccounts((prev) =>
+          prev.some((acc) => acc.id === clearedId && acc.quota)
+            ? prev.map((acc) => (acc.id === clearedId ? { ...acc, quota: null } : acc))
+            : prev,
+        );
+      }
+      return;
+    }
+    if (!snapshot) return;
+    setQuotaMap((prev) => mergeQuotaSnapshot(prev, payload?.scope, payload?.scopeId, snapshot));
   });
 
   useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, () => {

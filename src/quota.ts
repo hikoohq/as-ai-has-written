@@ -201,6 +201,7 @@ export class GatewayQuota {
   private readonly clearedAt = new Map<string, number>();
   private readonly resetTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly idVersions = new Map<string, number>();
+  private readonly clearVersions = new Map<string, number>();
   private readonly fullVersions: Record<SnapshotGroup, number> = { gateway: 0, core: 0 };
   private modelFamilyTargets: ReadonlySet<string> = new Set();
   private adaptersVersion = 0;
@@ -226,8 +227,11 @@ export class GatewayQuota {
       }),
       events.onTopic(CORE_QUOTA_CHANGED_EVENT, payload => {
         const { scope, scopeId, bucket, snapshot } = (payload as Partial<QuotaChangedEvent> | null) ?? {};
-        if ((scope === 'gateway' || scope === 'account' || scope === 'harness')
-          && validSnapshot(snapshot) && snapshot.scope === scope && snapshot.scopeId === scopeId && snapshot.bucket === bucket) this.consume(snapshot);
+        if ((scope !== 'gateway' && scope !== 'account' && scope !== 'harness') || !isValidHikooId(scopeId)
+          || (bucket !== undefined && !isValidQuotaBucket(bucket))) return;
+        if (snapshot === null) this.clearScope({ scope, id: scopeId, bucket });
+        else if (validSnapshot(snapshot) && snapshot.scope === scope && snapshot.scopeId === scopeId && snapshot.bucket === bucket)
+          this.consume(snapshot);
       }),
       events.onTopic('opendata.changed', payload => {
         const kind = (payload as { kind?: string } | null)?.kind;
@@ -301,12 +305,14 @@ export class GatewayQuota {
     return flight;
   }
 
-  private readAccounts() {
+  private readAccounts(): Promise<HarnessAccountsListResult['accounts'] | undefined> {
     if (this.accountsRead) return this.accountsRead;
     const read = this.host.callCapability<HarnessAccountsListResult>('hikoo.core', 'harnessAccounts.list', {}, { pluginId: 'vortex.core' })
       .then(result => Array.isArray(result?.accounts) ? result.accounts : undefined).catch(() => undefined)
       .then(accounts => {
-        if (!accounts && this.accountsRead === read) this.accountsRead = undefined;
+        if (this.disposed) return;
+        if (this.accountsRead !== read) return this.readAccounts();
+        if (!accounts) this.accountsRead = undefined;
         return accounts;
       });
     return this.accountsRead = read;
@@ -461,6 +467,25 @@ export class GatewayQuota {
     return this.setSnapshot(key, snapshot);
   }
 
+  private clearScope(ref: QuotaScopeRef) {
+    const { scope, id, bucket } = ref, key = scopeKey(ref);
+    this.clearVersions.set(key, ++this.seq);
+    if (scope === 'account') this.accountsRead = undefined;
+    let recovered = false;
+    for (const candidate of this.snapshots.keys()) {
+      if (candidate !== key && (bucket !== undefined || !candidate.startsWith(key + ':'))) continue;
+      if (this.setSnapshot(candidate)) recovered = true;
+      this.idVersions.delete(candidate);
+    }
+    this.changed({ scope, scopeId: id, ...(bucket && { bucket }), snapshot: null });
+    if (recovered) this.resumeDeliveries();
+  }
+
+  private clearedSince({ scope, scopeId: id, bucket }: UnifiedQuotaSnapshot, version: number) {
+    return (this.clearVersions.get(scopeKey({ scope, id })) ?? 0) > version
+      || (bucket !== undefined && (this.clearVersions.get(scopeKey({ scope, id, bucket })) ?? 0) > version);
+  }
+
   private consume(snapshot: UnifiedQuotaSnapshot, legacy?: { gatewayId: string }) {
     const recovered = this.update(snapshot);
     this.changed({ scope: snapshot.scope, scopeId: snapshot.scopeId, ...(snapshot.bucket && { bucket: snapshot.bucket }), ...legacy });
@@ -513,6 +538,7 @@ export class GatewayQuota {
     for (const key of new Set([...previous, ...incoming.keys()])) {
       if ((this.idVersions.get(key) ?? 0) > version) continue;
       const snapshot = incoming.get(key);
+      if (snapshot && this.clearedSince(snapshot, version)) continue;
       if (!isDeepStrictEqual(this.snapshots.get(key), snapshot)) changed = true;
       if (this.setSnapshot(key, snapshot, readAt)) recovered = true;
       if (!snapshot) this.idVersions.delete(key);
@@ -572,13 +598,14 @@ export class GatewayQuota {
     const ids = [...new Set(rawIds.filter(isValidHikooId))].slice(0, 200);
     if (!ids.length || !this.hasProvider()) return this.quotaRefreshResult([], []);
     const attemptedKeys = ids.map(id => scopeKey({ scope: 'gateway', id }));
-    const clearedVersion = this.clearedGatewayVersion;
+    const version = this.seq, clearedVersion = this.clearedGatewayVersion;
     const response = await this.query({ ids, refresh: true, ...(auto && { auto: true }) }).catch(() => undefined);
     if (this.disposed || clearedVersion !== this.clearedGatewayVersion || !Array.isArray(response?.snapshots))
       return this.quotaRefreshResult(attemptedKeys, []);
     const requested = new Set(ids);
     const snapshots: UnifiedQuotaSnapshot[] = response.snapshots
-      .filter(report => requested.has(report?.gatewayId)).map(gatewaySnapshot).filter(validSnapshot);
+      .filter(report => requested.has(report?.gatewayId)).map(gatewaySnapshot).filter(validSnapshot)
+      .filter(snapshot => !this.clearedSince(snapshot, version));
     this.applyRefreshedSnapshots(snapshots, { ids }, !auto);
     return this.quotaRefreshResult(attemptedKeys, snapshots);
   }
@@ -594,6 +621,7 @@ export class GatewayQuota {
         if (!coreScopes.has(key) && coreScopes.size < 200) coreScopes.set(key, scope);
       }
     }
+    const version = this.seq;
     const [gatewayResult, coreResults] = await Promise.all([
       this.refreshIds(gatewayIds, { auto }),
       Promise.all([...coreScopes].map(async ([key, scope]) => {
@@ -607,7 +635,8 @@ export class GatewayQuota {
         } catch { return undefined; }
       })),
     ]);
-    const coreSnapshots = coreResults.filter((snapshot): snapshot is UnifiedQuotaSnapshot => snapshot !== undefined);
+    const coreSnapshots = coreResults.filter((snapshot): snapshot is UnifiedQuotaSnapshot =>
+      snapshot !== undefined && !this.clearedSince(snapshot, version));
     if (!this.disposed) this.applyRefreshedSnapshots(coreSnapshots, { scopes: coreSnapshots.map(snapshotScope) });
     return this.quotaRefreshResult(
       [...gatewayResult.attemptedKeys, ...coreScopes.keys()],
@@ -635,6 +664,7 @@ export class GatewayQuota {
     this.resetTimers.clear();
     this.snapshots.clear();
     this.idVersions.clear();
+    this.clearVersions.clear();
     this.alertedCycles.clear();
     this.clearedAt.clear();
     this.modelBuckets.clear();

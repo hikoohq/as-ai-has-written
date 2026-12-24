@@ -37,8 +37,9 @@ describe("P6a: catalog refresh quota decoupling and visibility-gated invalidatio
         gate.markDirty();
         return;
       }
-      rpcLog.push("quota.list", "usage.quotaAccounts");
-      const [q, a] = await Promise.allSettled([
+      rpcLog.push("quota.list", "quota.list:gateway", "usage.quotaAccounts");
+      const [q, gw, a] = await Promise.allSettled([
+        Promise.resolve("ok"),
         Promise.resolve("ok"),
         failAccountsOnce ? Promise.reject(new Error("transient")) : Promise.resolve("ok"),
       ]);
@@ -47,7 +48,7 @@ describe("P6a: catalog refresh quota decoupling and visibility-gated invalidatio
         gate.markDirty();
         return;
       }
-      if (q.status === "fulfilled" && a.status === "fulfilled") {
+      if (q.status === "fulfilled" && gw.status === "fulfilled" && a.status === "fulfilled") {
         gate.onQuotaRefreshDispatched();
       } else {
         gate.markDirty();
@@ -83,9 +84,9 @@ describe("P6a: catalog refresh quota decoupling and visibility-gated invalidatio
       if (next && wasHidden) await refreshCatalog();
     };
 
-    // 1. Initial load refreshes catalog + quota once.
+    // 1. Initial load refreshes catalog + quota once (including persisted gateway balances for CA-06).
     await refreshCatalog();
-    assert.deepEqual(rpcLog, ["groups.list", "quota.list", "usage.quotaAccounts"]);
+    assert.deepEqual(rpcLog, ["groups.list", "quota.list", "quota.list:gateway", "usage.quotaAccounts"]);
     rpcLog.length = 0;
 
     // 2. Ordinary secretary/relay send callback (refreshCatalogVoid()) & non-quota opendata ONLY call groups.list (0 quota RPCs).
@@ -96,19 +97,19 @@ describe("P6a: catalog refresh quota decoupling and visibility-gated invalidatio
     assert.deepEqual(rpcLog, ["groups.list", "groups.list", "groups.list", "groups.list"]);
     rpcLog.length = 0;
 
-    // 3. Explicit manual refresh button (includeQuota: true) refreshes catalog + both quota RPCs.
+    // 3. Explicit manual refresh button (includeQuota: true) refreshes catalog + all three quota RPCs.
     await refreshCatalogVoid({ includeQuota: true });
-    assert.deepEqual(rpcLog, ["groups.list", "quota.list", "usage.quotaAccounts"]);
+    assert.deepEqual(rpcLog, ["groups.list", "quota.list", "quota.list:gateway", "usage.quotaAccounts"]);
     rpcLog.length = 0;
 
     // 4. T3-3: Failed quota RPC keeps gate dirty so next refresh retries instead of locking stale cache.
     failAccountsOnce = true;
     await onHarnessAccountsChanged();
-    assert.deepEqual(rpcLog, ["quota.list", "usage.quotaAccounts"]);
+    assert.deepEqual(rpcLog, ["quota.list", "quota.list:gateway", "usage.quotaAccounts"]);
     rpcLog.length = 0;
     assert.equal(gate.shouldRefreshQuota(false), true);
     await refreshCatalog();
-    assert.deepEqual(rpcLog, ["groups.list", "quota.list", "usage.quotaAccounts"]);
+    assert.deepEqual(rpcLog, ["groups.list", "quota.list", "quota.list:gateway", "usage.quotaAccounts"]);
     rpcLog.length = 0;
 
     // 5. T3-3: Hidden mid-flight catalog completion fires 0 quota RPCs and preserves dirty for next visible entry.
@@ -120,7 +121,7 @@ describe("P6a: catalog refresh quota decoupling and visibility-gated invalidatio
     assert.equal(gate.shouldRefreshQuota(false), true);
 
     await setVisible(true);
-    assert.deepEqual(rpcLog, ["groups.list", "quota.list", "usage.quotaAccounts"]);
+    assert.deepEqual(rpcLog, ["groups.list", "quota.list", "quota.list:gateway", "usage.quotaAccounts"]);
     rpcLog.length = 0;
 
     // 6. Returning visible with no quota invalidation fires 0 quota RPCs.
@@ -129,14 +130,19 @@ describe("P6a: catalog refresh quota decoupling and visibility-gated invalidatio
     assert.deepEqual(rpcLog, ["groups.list"]);
   });
 
-  it("wires App.tsx and explicit manual refresh buttons cleanly without forcing quota on ordinary callbacks (T3-2/T3-3)", () => {
+  it("wires App.tsx and explicit manual refresh buttons cleanly without forcing quota on ordinary callbacks (T3-2/T3-3/CA-06)", () => {
     const appSrc = readFileSync(join(UI_SRC_DIR, "App.tsx"), "utf8");
     assert.ok(appSrc.includes("const quotaGateRef = useRef(createCatalogQuotaGate());"));
     assert.ok(appSrc.includes("if (quotaGateRef.current.shouldRefreshQuota(includeQuota))"));
     assert.ok(appSrc.includes("if (viewVisibleRef.current) {\n                refreshQuotaState();\n              } else {\n                quotaGateRef.current.markDirty();\n              }"));
     assert.ok(appSrc.includes("const next = await refreshCatalog({ includeQuota: Boolean(options?.includeQuota) });"));
     assert.ok(appSrc.includes("Promise.allSettled(["));
-    assert.ok(appSrc.includes('if (quotaRes.status === "fulfilled" && accountsRes.status === "fulfilled")'));
+    assert.ok(appSrc.includes('bridge.invoke<QuotaListResult>("quota.list", { scope: "gateway" })'));
+    assert.ok(
+      appSrc.includes('quotaRes.status === "fulfilled" &&') &&
+        appSrc.includes('gatewayQuotaRes.status === "fulfilled" &&') &&
+        appSrc.includes('accountsRes.status === "fulfilled"'),
+    );
     assert.ok(appSrc.includes("quotaGateRef.current.onQuotaRefreshDispatched();"));
 
     const groupsPageSrc = readFileSync(join(UI_SRC_DIR, "GroupsConfigPage.tsx"), "utf8");

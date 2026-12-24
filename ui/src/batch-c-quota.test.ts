@@ -1,4 +1,7 @@
 import * as assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import type { GatewayQuotaSnapshot, UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import { i18n, stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
@@ -7,6 +10,8 @@ import {
   hasMemberQuotaScope,
   mergeQuotaSnapshot,
   mergeQuotaSnapshots,
+  reconcileQuotaMapFromRefresh,
+  removeQuotaSnapshot,
   resolveIdentityQuotaScope,
   resolveTemplatesTabNav,
   toIdentityOption,
@@ -701,5 +706,79 @@ describe("Batch C #C10 identity quota isolation and #C4 display helpers", () => 
     assert.equal(optBeforeExpiry.quotaState, "exhausted");
     const optAfterExpiry = toIdentityOption({ id: "exp-spark", name: "Spark", harnessId: "codex-exp", quotaBuckets: ["spark"] }, m1, undefined, undefined, nowMs);
     assert.equal(optAfterExpiry.quotaState, "ok");
+  });
+
+  it("CA-05 + CA-06 + QUOTA-AUTO: clears snapshots on null event/logout/removal, merges persisted gateway balances on cold start, and disables overlapping client auto-refresh timers", () => {
+    const base = mergeQuotaSnapshots(new Map(), [
+      snap("account", "acc-logout", "ok", 72, "2026-12-24T12:00:00.000Z"),
+      {
+        ...snap("harness", "agy", "ok", 80, "2026-12-24T12:00:00.000Z"),
+        bucket: "gemini",
+      },
+      {
+        ...snap("harness", "agy", "low", 10, "2026-12-24T12:00:00.000Z"),
+        bucket: "claude",
+      },
+      snap("account", "acc-stay", "ok", 95, "2026-12-24T12:00:00.000Z"),
+    ]);
+
+    // 1. CA-05: removeQuotaSnapshot removes exact bucket or entire scope + all sub-buckets
+    const singleBucketRemoved = removeQuotaSnapshot(base, "harness", "agy", "claude");
+    assert.equal(singleBucketRemoved.has("harness:agy:claude"), false);
+    assert.equal(singleBucketRemoved.has("harness:agy:gemini"), true);
+    const allBucketsRemoved = removeQuotaSnapshot(base, "harness", "agy");
+    assert.equal(allBucketsRemoved.has("harness:agy:gemini"), false);
+    assert.equal(allBucketsRemoved.has("harness:agy:claude"), false);
+    assert.equal(allBucketsRemoved.has("account:acc-stay"), true);
+    assert.equal(removeQuotaSnapshot(base, "account", "missing-id"), base);
+
+    // 2. CA-05 + CA-06: refresh reconciliation clears logged-out/removed accounts and absent core entries while merging persisted gateway balances
+    const persistedGateway: UnifiedQuotaSnapshot = {
+      scope: "gateway",
+      scopeId: "gw-cold",
+      state: "ok",
+      remaining: 42.5,
+      unit: "usd",
+      source: "adapter-query",
+      checkedAt: "2026-12-24T11:30:00.000Z",
+    };
+    const accountsAfterLogout: QuotaPoolAccountSummary[] = [
+      { id: "acc-logout", targetId: "codex", lastAuthState: "logged-out", quota: null },
+      { id: "acc-stay", targetId: "codex", lastAuthState: "logged-in", quota: snap("account", "acc-stay", "ok", 95, "2026-12-24T12:00:00.000Z") },
+    ];
+    const reconciled = reconcileQuotaMapFromRefresh(base, {
+      coreItems: [snap("account", "acc-stay", "ok", 95, "2026-12-24T12:00:00.000Z")],
+      gatewayItems: [persistedGateway],
+      accounts: accountsAfterLogout,
+    });
+    assert.equal(reconciled.has("account:acc-logout"), false, "CA-05: logged-out account must be cleared from quotaMap");
+    assert.equal(reconciled.has("harness:agy:gemini"), false, "CA-05: cleared harness bucket must be pruned from quotaMap");
+    assert.equal(reconciled.get("account:acc-stay")?.remaining, 95);
+    assert.equal(reconciled.get("gateway:gw-cold")?.remaining, 42.5, "CA-06: cold-start gateway persisted balance must merge into quotaMap");
+
+    const loggedOutOpt = toIdentityOption({ id: "id-out", name: "Logged Out", accountId: "acc-logout" }, reconciled, undefined, accountsAfterLogout);
+    assert.equal(loggedOutOpt.quota, undefined, "CA-05: sidebar identity must not display stale quota after logout");
+    assert.equal(loggedOutOpt.quotaText, undefined);
+
+    const coldGwOpt = toIdentityOption({ id: "id-gw", name: "Cold Gateway", gateway: "gw-cold" }, reconciled);
+    assert.equal(coldGwOpt.quotaState, "ok", "CA-06: inactive gateway identity shows persisted balance on cold start");
+    assert.match(coldGwOpt.quotaText ?? "", /42\.50/);
+
+    // Even when coreItems is empty ([]), stale accounts are still cleared
+    const emptied = reconcileQuotaMapFromRefresh(reconciled, { coreItems: [], accounts: [] });
+    assert.equal(emptied.has("account:acc-stay"), false, "CA-05: removed account must be cleared when coreItems/accounts are empty");
+    assert.equal(emptied.get("gateway:gw-cold")?.remaining, 42.5, "gateway balance stays intact when gatewayItems not replaced");
+
+    // 3. QUOTA-AUTO + CA-05 source wiring: no client-side useAutoQuotaRefresh loops in the 3 views; App.tsx handles null snapshot clearing
+    const here = dirname(fileURLToPath(import.meta.url));
+    const uiSrcDir = existsSync(join(here, "App.tsx")) ? here : resolve(here, "../../../ui/src");
+    for (const file of ["UsageOverviewPage.tsx", "useWorkspaceData.ts", "SecretaryView.tsx"]) {
+      const src = readFileSync(join(uiSrcDir, file), "utf8");
+      assert.doesNotMatch(src, /\buseAutoQuotaRefresh\b/, `QUOTA-AUTO: ${file} must rely on daemon background polling instead of mounting client useAutoQuotaRefresh`);
+    }
+    const appSrc = readFileSync(join(uiSrcDir, "App.tsx"), "utf8");
+    assert.match(appSrc, /snapshot === null/, "CA-05: App.tsx must handle null snapshot clear events");
+    assert.match(appSrc, /removeQuotaSnapshot\(/, "CA-05: App.tsx must clear quotaMap via removeQuotaSnapshot");
+    assert.match(appSrc, /reconcileQuotaMapFromRefresh\(/, "CA-05/CA-06: App.tsx must reconcile quotaMap on refresh");
   });
 });

@@ -3,8 +3,8 @@ import { clampChatImageLimit, quotaScopeKey, type QuotaGetResult } from "@hikoo-
 import { i18n, stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import {
   ActionMenu, Button, ConfirmDialog, DetailBar, EmptyState, Notice, Select, StatusBadge,
-  isFreshValidQuotaSnapshot, supportsTuiResume, useAutoQuotaRefresh, usePaperToast, useUiBridge, useUiEvent, useUiPreferences, formatVortexError,
-  type ActionMenuItem, type AutoQuotaRefreshTarget, type FileLinkTarget, type SessionLiveTurn,
+  isFreshValidQuotaSnapshot, supportsTuiResume, usePaperToast, useUiBridge, useUiEvent, useUiPreferences, formatVortexError,
+  type ActionMenuItem, type FileLinkTarget, type SessionLiveTurn,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { EmbeddedTerminalView } from "@hikoo-core/ai-weaver-ui/terminal";
 import {
@@ -69,10 +69,7 @@ import {
 import {
   formatQuotaRefreshFeedback,
   hasAnyPriorQuotaCache,
-  projectIncomingQuotaForIdentity,
   resolveLatestCheckedAt,
-  resolveSecretaryAutoQuotaDescriptor,
-  shouldApplySecretaryQuotaUpdate,
 } from "./quota-auto-refresh.js";
 import { resolveFullQuotaSnapshotForProjected } from "./identity-options.js";
 import {
@@ -1417,62 +1414,6 @@ export function SecretaryView({
     }
   };
 
-  const autoQuotaTargets = useMemo<AutoQuotaRefreshTarget[]>(() => {
-    if (!bridge || !state || loadedSecretaryId !== secretaryId) return [];
-    const desc = resolveSecretaryAutoQuotaDescriptor({ state, identities, adapterCapabilities });
-    if (!desc) return [];
-    return [
-      {
-        key: desc.key,
-        tier: desc.tier,
-        checkedAt: desc.checkedAt,
-        resetsAt: desc.resetsAt,
-        refresh: async () => {
-          const targetSecId = secretaryId;
-          const expectedScopeKey = desc.key;
-          const res = await bridge.invoke<QuotaGetResult>("quota.refresh", {
-            scope: desc.scope.scope,
-            scopeId: desc.scope.id,
-            ...(desc.scope.bucket ? { bucket: desc.scope.bucket } : {}),
-            auto: true,
-          });
-          const snap = res?.snapshot ?? null;
-          if (mountedRef.current && snap) {
-            mergeQuotaSnapshots?.([snap]);
-            if (secretaryIdRef.current === targetSecId) {
-              const nowMs = Date.now();
-              setState((prev) => {
-                if (
-                  !shouldApplySecretaryQuotaUpdate({
-                    prev,
-                    targetSecId,
-                    expectedScopeKey,
-                    incoming: snap,
-                    identities,
-                    nowMs,
-                  })
-                ) {
-                  return prev;
-                }
-                const matchedIdentity = resolveSecretaryIdentity(prev!.config, identities);
-                const projected = projectIncomingQuotaForIdentity(snap, matchedIdentity, nowMs);
-                const next = { ...prev!, quota: projected };
-                stateRef.current = next;
-                return next;
-              });
-            }
-          }
-          return snap?.checkedAt ?? null;
-        },
-      },
-    ];
-  }, [adapterCapabilities, bridge, identities, loadedSecretaryId, mergeQuotaSnapshots, secretaryId, state]);
-
-  const autoQuota = useAutoQuotaRefresh({
-    active: visible && Boolean(state) && loadedSecretaryId === secretaryId,
-    targets: autoQuotaTargets,
-  });
-
   const runHeaderAction = async (action: string) => {
     if (!bridge || busyAction) return;
     const isSessionAction = action !== "refresh" && action !== "refresh-quota";
@@ -1598,9 +1539,6 @@ export function SecretaryView({
             mergeQuotaSnapshots?.([snap]);
           }
           const fresh = isFreshValidQuotaSnapshot(snap, prevCheckedAt);
-          if (fresh) {
-            autoQuota.markRefreshed(quotaScopeKey(scope));
-          }
           await refresh({ silent: true });
           const feedback = formatQuotaRefreshFeedback({
             target: "secretary",

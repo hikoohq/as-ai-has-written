@@ -393,7 +393,21 @@ export function hasPriorCacheForWorkspaceRefresh(
   snapshots: readonly (UnifiedQuotaSnapshot | GatewayQuotaSnapshot)[] | undefined,
   prevCheckedAtByKey: ReadonlyMap<string, string | null>,
   fallbackHasPriorCache: boolean,
+  attemptedKeys?: readonly string[],
 ): boolean {
+  if (Array.isArray(attemptedKeys) && attemptedKeys.length > 0) {
+    for (const key of attemptedKeys) {
+      if (typeof prevCheckedAtByKey.get(key) === "string" && prevCheckedAtByKey.get(key)!.trim()) {
+        return true;
+      }
+    }
+    if (Array.isArray(snapshots)) {
+      for (const snap of snapshots) {
+        if ("stale" in snap && snap.stale === true) return true;
+      }
+    }
+    return false;
+  }
   if (!Array.isArray(snapshots) || snapshots.length === 0) return fallbackHasPriorCache;
   for (const snap of snapshots) {
     if ("stale" in snap && snap.stale === true) return true;
@@ -450,10 +464,11 @@ export type QuotaRefreshOutcome = "refreshed" | "partial" | "kept-cache" | "no-c
 export function resolveQuotaRefreshOutcome(input: {
   totalSnapshots: number;
   freshCount: number;
+  failedCount?: number;
   hasPriorCache: boolean;
 }): QuotaRefreshOutcome {
   if (input.totalSnapshots === 0) return "empty";
-  if (input.freshCount >= input.totalSnapshots) return "refreshed";
+  if (input.freshCount >= input.totalSnapshots && (input.failedCount ?? 0) === 0) return "refreshed";
   if (input.freshCount > 0) return "partial";
   return input.hasPriorCache ? "kept-cache" : "no-cache";
 }
@@ -470,6 +485,7 @@ export function formatQuotaRefreshFeedback(input: {
   target: "members" | "secretary";
   totalSnapshots: number;
   freshCount: number;
+  failedCount?: number;
   hasPriorCache: boolean;
 }): { text: string; error: boolean; outcome: QuotaRefreshOutcome } {
   const outcome = resolveQuotaRefreshOutcome(input);
@@ -484,7 +500,7 @@ export function formatQuotaRefreshFeedback(input: {
     };
   }
   if (outcome === "partial") {
-    const rest = Math.max(0, input.totalSnapshots - input.freshCount);
+    const rest = Math.max(input.failedCount ?? 0, Math.max(0, input.totalSnapshots - input.freshCount));
     return {
       outcome,
       error: true,

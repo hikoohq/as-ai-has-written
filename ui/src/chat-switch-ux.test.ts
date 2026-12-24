@@ -170,6 +170,10 @@ class FakeNode {
     return false;
   }
 
+  isEqualNode(other: FakeNode | null): boolean {
+    return other === this;
+  }
+
   get isConnected(): boolean {
     let cur: FakeNode | null = this;
     while (cur) {
@@ -593,6 +597,7 @@ function withFakeDom<T>(
     "Element",
     "HTMLElement",
     "Node",
+    "Text",
     "HTMLIFrameElement",
     "ResizeObserver",
     "IntersectionObserver",
@@ -622,6 +627,7 @@ function withFakeDom<T>(
     HTMLElement: FakeElement,
     Element: FakeElement,
     Node: FakeNode,
+    Text: FakeText,
     ResizeObserver: StubResizeObserver,
     IntersectionObserver: StubResizeObserver,
     MutationObserver: StubResizeObserver,
@@ -662,6 +668,7 @@ function withFakeDom<T>(
   g.Element = FakeElement;
   g.HTMLElement = FakeElement;
   g.Node = FakeNode;
+  g.Text = FakeText;
   g.HTMLIFrameElement = StubIFrame;
   g.ResizeObserver = StubResizeObserver;
   g.IntersectionObserver = StubResizeObserver;
@@ -1936,6 +1943,861 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
           "BULL-02: valid git cwd submitted before debounce must inspect and create worktree before killing & relaunching",
         );
         assert.equal(savedPanes[0]?.worktreePath, "/repo/new/.hikoo/wt/p1");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("W1-8 regression: SystemNoticeTier3AlertCard renders 0 .sn-never-fold-tag and omits empty .sn-card-foot when no actions exist", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const { SystemNoticeTier3AlertCard } = await import("./SystemNoticeCards.js");
+    await withFakeDom(async ({ container, createRoot }) => {
+      const root = createRoot(container as unknown as Element);
+      try {
+        // Without goto / onOpenWorkspaceSettings / footerExtra -> zero .sn-card-foot and zero .sn-never-fold-tag
+        await React.act(async () => {
+          root.render(
+            React.createElement(SystemNoticeTier3AlertCard, {
+              key: "plain",
+              msgId: "m-t3-plain",
+              level: "error",
+              subtype: "delivery-error",
+              badge: "投递失败",
+              title: "群消息投递失败",
+              ts: "2026-12-24T10:00:00.000Z",
+              bodyText: "目标成员已停用",
+            }),
+          );
+        });
+        assert.equal(findElements(container, (el) => el.classList.contains("sn-never-fold-tag")).length, 0);
+        assert.equal(findElements(container, (el) => el.classList.contains("sn-card-foot")).length, 0);
+        assert.doesNotMatch(container.textContent, /绝不折叠|Never folded/);
+
+        // With onOpenWorkspaceSettings -> .sn-card-foot renders action button, still zero .sn-never-fold-tag
+        await React.act(async () => {
+          root.render(
+            React.createElement(SystemNoticeTier3AlertCard, {
+              key: "act",
+              msgId: "m-t3-act",
+              level: "error",
+              subtype: "sandbox-denied",
+              badge: "沙箱边界拦截",
+              title: "工作区沙箱拦截",
+              ts: "2026-12-24T10:01:00.000Z",
+              bodyText: "拒绝写入越界路径",
+              onOpenWorkspaceSettings() {},
+            }),
+          );
+        });
+        assert.equal(findElements(container, (el) => el.classList.contains("sn-never-fold-tag")).length, 0);
+        assert.equal(findElements(container, (el) => el.classList.contains("sn-card-foot")).length, 1);
+        assert.equal(findElements(container, (el) => el.getAttribute("data-action") === "open-workspace-sandbox-settings").length, 1);
+        assert.doesNotMatch(container.textContent, /绝不折叠|Never folded/);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("W1-9 regression: SessionListPane shows remaining quota on group active subrows, CLI tui subrows, and secretary row with 0 extra RPCs and 0 left-sidebar context/effort", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ UiBridgeProvider }, { SessionListPane }, { WrittenIdentityContext }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./GroupListPane.js"),
+      import("./v21-widgets.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const rpcCalls: string[] = [];
+      const bridge = createFakeBridge(async (method) => {
+        rpcCalls.push(method);
+        return {};
+      });
+      const noop = () => {};
+      const nowIso = new Date().toISOString();
+      const quotaMap = new Map<string, import("@hikoo-core/ai-law-contracts").UnifiedQuotaSnapshot>([
+        [
+          "harness:codex-cli",
+          {
+            scope: "harness",
+            scopeId: "codex-cli",
+            state: "ok",
+            source: "adapter-query",
+            checkedAt: nowIso,
+            windows: [{ key: "5h", label: "5h", usedPercent: 18 }],
+          },
+        ],
+        [
+          "harness:claude-code",
+          {
+            scope: "harness",
+            scopeId: "claude-code",
+            state: "low",
+            source: "adapter-query",
+            checkedAt: nowIso,
+            windows: [{ key: "7d", label: "7d", usedPercent: 88 }],
+          },
+        ],
+        [
+          "gateway:gw-usd",
+          {
+            scope: "gateway",
+            scopeId: "gw-usd",
+            state: "ok",
+            source: "adapter-query",
+            checkedAt: nowIso,
+            remaining: 12.5,
+            unit: "usd",
+          },
+        ],
+        [
+          "harness:gemini-cli",
+          {
+            scope: "harness",
+            scopeId: "gemini-cli",
+            state: "exhausted",
+            source: "adapter-query",
+            checkedAt: nowIso,
+            windows: [{ key: "daily", label: "24h", usedPercent: 100 }],
+          },
+        ],
+        [
+          "account:acc-auth",
+          {
+            scope: "account",
+            scopeId: "acc-auth",
+            state: "unknown",
+            source: "adapter-query",
+            checkedAt: nowIso,
+            errorKind: "auth",
+          },
+        ],
+        [
+          "harness:local-unsup",
+          {
+            scope: "harness",
+            scopeId: "local-unsup",
+            state: "unsupported",
+            source: "adapter-query",
+            checkedAt: nowIso,
+          },
+        ],
+      ]);
+
+      const identities = [
+        { id: "harness:codex-cli", ref: { harness: "codex-cli" }, name: "Codex", default: true, targetId: "codex-cli", harnessId: "codex-cli", model: "gpt-5", reasoningEffort: "high", issues: [] },
+        { id: "harness:claude-code", ref: { harness: "claude-code" }, name: "Claude Code", default: true, targetId: "claude-code", harnessId: "claude-code", model: "claude-opus", reasoningEffort: "high", issues: [] },
+        { id: "identity:gw-member", ref: { identity: "gw-member" }, name: "Gateway Bot", targetId: "codex-cli", harnessId: "codex-cli", gateway: "gw-usd", issues: [] },
+        { id: "harness:gemini-cli", ref: { harness: "gemini-cli" }, name: "Gemini CLI", default: true, targetId: "gemini-cli", harnessId: "gemini-cli", issues: [] },
+        { id: "identity:auth-err", ref: { identity: "auth-err" }, name: "Auth Seat", targetId: "codex-cli", harnessId: "codex-cli", accountId: "acc-auth", issues: [] },
+        { id: "harness:local-unsup", ref: { harness: "local-unsup" }, name: "NoQuota", default: true, targetId: "local-unsup", harnessId: "local-unsup", issues: [] },
+      ];
+
+      const groups: GroupSummary[] = [
+        {
+          workspaceId: "ws-q",
+          name: "Quota Team",
+          rootPath: "/ws/q",
+          members: 5,
+          runningCount: 4,
+          errorCount: 1,
+          activeMembers: [
+            { memberId: "m-ok-pct", name: "PctSeat", state: "running", harness: "codex-cli" },
+            { memberId: "m-low", name: "LowSeat", state: "running", harness: "claude-code" },
+            { memberId: "m-bal", name: "BalSeat", state: "running", identity: "gw-member" },
+            { memberId: "m-exh", name: "ExhSeat", state: "error", harness: "gemini-cli" },
+            { memberId: "m-auth", name: "AuthSeat", state: "running", identity: "auth-err" },
+            { memberId: "m-none", name: "NoQuotaSeat", state: "running", harness: "local-unsup" },
+          ],
+        },
+      ];
+
+      const cliGroups: CliGroup[] = [
+        {
+          id: "cli-q",
+          name: "CLI Quota",
+          defaultCwd: "/repo/q",
+          layout: {
+            type: "split",
+            id: "s-q",
+            direction: "horizontal",
+            ratio: 0.5,
+            first: { type: "leaf", paneId: "p-tui" },
+            second: { type: "leaf", paneId: "p-shell" },
+          },
+          panes: [
+            { id: "p-tui", kind: "tui", title: "Codex TUI", cwd: "/repo/q", identityRef: { harness: "codex-cli" }, workspaceIsolation: false },
+            { id: "p-shell", kind: "shell", title: "Plain Shell", cwd: "/repo/q", workspaceIsolation: false },
+          ],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ];
+
+      const baseSecFields = {
+        isChief: false,
+        pendingSetup: false,
+        userTags: [] as string[],
+        hasSoul: false,
+        hasMemory: false,
+        channelCount: 0,
+        pendingApprovals: 0,
+        autoStart: false,
+        approvalMode: "manual" as const,
+        autonomousGroupControl: false,
+        permissions: {
+          selfAndPreferences: false,
+          groupOperations: false,
+          knowledgeAndArchive: false,
+          workspaceAndRepos: false,
+          aiInfraAndTooling: false,
+          channelsAndPlugins: false,
+        },
+      };
+      const secretaries: import("./types.js").SecretarySummary[] = [
+        {
+          ...baseSecFields,
+          id: "sec-1",
+          name: "Lead Secretary",
+          configured: true,
+          enabled: true,
+          state: "idle",
+          busy: false,
+          groupCount: 1,
+          harness: "codex-cli",
+          metrics: { contextPercent: 47, contextUsedTokens: 47000, contextWindowTokens: 100000, tokensPerSec: 32, model: "gpt-5" },
+        },
+        {
+          ...baseSecFields,
+          id: "sec-empty",
+          name: "Unconfigured Sec",
+          configured: false,
+          enabled: false,
+          state: "disabled",
+          busy: false,
+          groupCount: 0,
+        },
+      ];
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(WrittenIdentityContext.Provider, {
+                value: {
+                  quotaMap,
+                  quotaAccounts: [],
+                  identities,
+                  openQuickDerive: noop,
+                  openScanHarness: noop,
+                },
+                children: React.createElement(SessionListPane, {
+                  groups,
+                  secretaries,
+                  relayThreads: [],
+                  cliGroups,
+                  cliSessions: [],
+                  identities,
+                  idleAlerts: [],
+                  selectedId: "ws-q",
+                  search: "",
+                  visible: true,
+                  busyKeys: new Set<string>(),
+                  onSelectGroup: noop,
+                  onSelectSecretary: noop,
+                  onSelectRelay: noop,
+                  onManageSecretaries: noop,
+                  onCreateSecretary: noop,
+                  onCreateGroup: noop,
+                  onOpenSecretaryConfig: noop,
+                  onOpenGroupConfig: noop,
+                  onCreateRelay: noop,
+                  onTogglePin: noop,
+                  onToggleArchive: noop,
+                  onGroupLifecycle: noop,
+                  onGroupAssignTask: noop,
+                  onSecretaryQuickAction: noop,
+                  onRelayStop: noop,
+                  onRelayRename: noop,
+                  onRelayDelete: noop,
+                }),
+              }),
+            }),
+          );
+        });
+
+        // 0 extra RPCs triggered by sidebar rendering
+        assert.deepEqual(rpcCalls, [], "W1-9 must trigger 0 extra RPCs");
+
+        // Zero MemberTelemetryChip, context %, or reasoning effort anywhere in the left sidebar
+        assert.equal(findElements(container, (el) => el.classList.contains("member-telemetry-chip")).length, 0);
+        assert.doesNotMatch(container.textContent, /上下文|47%|tok\/s|\(high\)/);
+
+        const subQuotaOf = (subId: string) => {
+          const row = findElements(container, (el) => el.getAttribute("data-sub-id") === subId)[0];
+          assert.ok(row, `expected subrow ${subId}`);
+          return findElements(row, (el) => el.classList.contains("wsl-subrow-quota"))[0] ?? null;
+        };
+
+        // Group active member subrows: ok %, low, ok balance, exhausted, auth, unsupported -> null
+        const qPct = subQuotaOf("m-ok-pct");
+        assert.equal(qPct?.getAttribute("data-tone"), "ok");
+        assert.match(qPct?.textContent ?? "", /82%/);
+
+        const qLow = subQuotaOf("m-low");
+        assert.equal(qLow?.getAttribute("data-tone"), "low");
+        assert.match(qLow?.textContent ?? "", /12%/);
+
+        const qBal = subQuotaOf("m-bal");
+        assert.equal(qBal?.getAttribute("data-tone"), "ok");
+        assert.match(qBal?.textContent ?? "", /\$12\.50/);
+
+        const qExh = subQuotaOf("m-exh");
+        assert.equal(qExh?.getAttribute("data-tone"), "exhausted");
+        assert.match(qExh?.textContent ?? "", /耗尽|Exhausted/);
+
+        const qAuth = subQuotaOf("m-auth");
+        assert.equal(qAuth?.getAttribute("data-tone"), "auth");
+        assert.match(qAuth?.textContent ?? "", /凭据异常|Auth Error/);
+
+        assert.equal(subQuotaOf("m-none"), null, "unsupported quota must render zero placeholder node");
+
+        // CLI subrows: tui renders quota badge, plain shell renders zero quota badge
+        const qCliTui = subQuotaOf("p-tui");
+        assert.equal(qCliTui?.getAttribute("data-tone"), "ok");
+        assert.match(qCliTui?.textContent ?? "", /82%/);
+        assert.equal(subQuotaOf("p-shell"), null, "plain shell pane must never render quota badge");
+
+        // Secretary row: configured secretary renders concise client + quota line; unconfigured renders zero meta row
+        const secRow = findElements(container, (el) => el.getAttribute("data-sec-id") === "sec-1")[0];
+        assert.ok(secRow);
+        const secMeta = findElements(secRow, (el) => el.classList.contains("wsl-sec-meta"))[0];
+        assert.ok(secMeta, "configured secretary row must show concise client + quota meta row");
+        const secQuota = findElements(secMeta, (el) => el.classList.contains("wsl-subrow-quota"))[0];
+        assert.equal(secQuota?.getAttribute("data-tone"), "ok");
+        assert.match(secQuota?.textContent ?? "", /82%/);
+
+        const emptySecRow = findElements(container, (el) => el.getAttribute("data-sec-id") === "sec-empty")[0];
+        assert.ok(emptySecRow);
+        assert.equal(findElements(emptySecRow, (el) => el.classList.contains("wsl-sec-meta")).length, 0);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("W1-4b (#172) regression: useProgressiveChatWindow keeps tail window on large top history prepend and expands under EXPAND_STEP_CHARS calling onBeforeExpand each frame", async () => {
+    await withFakeDom(async ({ container, raf, createRoot }) => {
+      let latestVisible = 0;
+      let beforeExpandCalls = 0;
+
+      function Probe(props: { items: Array<{ id: string; len: number }> }) {
+        const res = useProgressiveChatWindow({
+          sessionKey: "group:prepend-172",
+          totalCount: props.items.length,
+          oldestItemKey: props.items[0]?.id ?? null,
+          newestItemKey: props.items[props.items.length - 1]?.id ?? null,
+          steadyCount: Number.POSITIVE_INFINITY,
+          itemChars: (index) => props.items[props.items.length - 1 - index]!.len,
+          onBeforeExpand: () => { beforeExpandCalls += 1; },
+        });
+        latestVisible = res.visibleCount;
+        return null;
+      }
+
+      const initialItems = Array.from({ length: 10 }, (_, i) => ({ id: `m-${101 + i}`, len: 500 }));
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          root.render(React.createElement(Probe, { items: initialItems }));
+        });
+        assert.equal(latestVisible, 10, "initial 10 short items hydrate immediately");
+
+        // Live tail append on hydrated conversation appears immediately without waiting for rAF
+        const withLiveTail = [...initialItems, { id: "m-111", len: 500 }];
+        await React.act(async () => {
+          root.render(React.createElement(Probe, { items: withLiveTail }));
+        });
+        assert.equal(latestVisible, 11, "live tail append must appear immediately");
+
+        // Prepend 100 large historical messages (10,000 chars each = 1,000,000 chars) at the top
+        const olderItems = Array.from({ length: 100 }, (_, i) => ({ id: `m-${1 + i}`, len: 10_000 }));
+        const prepended = [...olderItems, ...withLiveTail];
+        await React.act(async () => {
+          root.render(React.createElement(Probe, { items: prepended }));
+        });
+        assert.equal(
+          latestVisible,
+          11,
+          "#172: prepending 100 large history items must NOT synchronously jump visibleCount to 111 in one frame",
+        );
+
+        // First animation frame expands by <= EXPAND_STEP_CHARS (4 * 10,000 = 40,000 chars) and calls onBeforeExpand
+        await React.act(async () => {
+          assert.equal(raf.flushNextFrame(), 1);
+        });
+        assert.equal(beforeExpandCalls, 1, "onBeforeExpand must fire before frame 1 expansion");
+        assert.equal(latestVisible, 15, "frame 1 must add at most 4 items (40,000 chars budget)");
+
+        await React.act(async () => {
+          assert.equal(raf.flushNextFrame(), 1);
+        });
+        assert.equal(beforeExpandCalls, 2, "onBeforeExpand must fire before frame 2 expansion");
+        assert.equal(latestVisible, 19, "frame 2 must add at most 4 items (40,000 chars budget)");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("W1-4a (#172) regression: loadOlderChat discards cursor-mismatched page after concurrent full refresh and re-fetches from latest oldestSeq without dropping middle page", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { useWorkspaceData }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./useWorkspaceData.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const makeMsgs = (fromSeq: number, toSeq: number) =>
+        Array.from({ length: toSeq - fromSeq + 1 }, (_, i) => {
+          const seq = fromSeq + i;
+          return {
+            type: "message" as const,
+            seq,
+            ts: "2026-12-24T00:00:00.000Z",
+            id: `m-${seq}`,
+            text: `msg ${seq}`,
+            from: "user",
+            mentions: [],
+            rootUserMessageId: `m-${seq}`,
+          };
+        });
+      const groupObj = {
+        specVersion: "1" as const,
+        name: "Page Team",
+        leadMemberId: "lead",
+        rules: "",
+        members: [{ id: "lead", name: "Lead", role: "lead", harness: "codex-cli" }],
+      };
+
+      let releaseStaleOlder!: (val: unknown) => void;
+      const staleOlderGate = new Promise((resolve) => { releaseStaleOlder = resolve; });
+      const beforeSeqCalls: number[] = [];
+      let fullCalls = 0;
+
+      const bridge = createFakeBridge(async (method, rawParams) => {
+        const params = (rawParams ?? {}) as Record<string, unknown>;
+        if (method === "groups.get") {
+          return { workspaceId: "ws-172", group: groupObj, rootPath: "/ws/172" };
+        }
+        if (method === "members.status") return { statuses: [] };
+        if (method === "progress.get") return { progress: null };
+        if (method === "docs.list") return { docs: [] };
+        if (method === "chat.list") {
+          if (typeof params.beforeSeq === "number") {
+            beforeSeqCalls.push(params.beforeSeq);
+            if (params.beforeSeq === 101) {
+              return staleOlderGate;
+            }
+            if (params.beforeSeq === 201) {
+              return {
+                group: groupObj,
+                events: makeMsgs(101, 200),
+                cursors: {},
+                sending: [],
+                steering: [],
+                hasMore: true,
+                oldestSeq: 101,
+              };
+            }
+          }
+          fullCalls += 1;
+          if (fullCalls === 1) {
+            return {
+              group: groupObj,
+              events: makeMsgs(101, 200),
+              cursors: {},
+              sending: [],
+              steering: [],
+              hasMore: true,
+              oldestSeq: 101,
+            };
+          }
+          // Concurrent full refresh shifts window to [201..300]
+          return {
+            group: groupObj,
+            events: makeMsgs(201, 300),
+            cursors: {},
+            sending: [],
+            steering: [],
+            hasMore: true,
+            oldestSeq: 201,
+          };
+        }
+        return {};
+      });
+
+      const summary: GroupSummary = {
+        workspaceId: "ws-172",
+        name: "Page Team",
+        rootPath: "/ws/172",
+        members: 1,
+      };
+      const stableRefreshCatalog = async () => {};
+      const stableStatus = () => {};
+      const stableNotice = () => {};
+      let hookState: ReturnType<typeof useWorkspaceData> | null = null;
+      function Probe({ chatSignal }: { chatSignal: number }) {
+        hookState = useWorkspaceData({
+          summary,
+          visible: true,
+          chatSignal,
+          groupChangedSignal: 0,
+          docsSignal: 0,
+          progressSignal: 0,
+          statusSignal: 0,
+          onRefreshCatalog: stableRefreshCatalog,
+          onStatus: stableStatus,
+          onNotice: stableNotice,
+        });
+        return null;
+      }
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(Probe, { chatSignal: 0 }),
+              }),
+            }),
+          );
+        });
+        await React.act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+        assert.equal(hookState!.chat?.oldestSeq, 101);
+        assert.equal(hookState!.chat?.events.length, 100);
+
+        // Start loadOlderChat with beforeSeq=101 (hangs in flight)
+        let loadOlderPromise!: Promise<void>;
+        await React.act(async () => {
+          loadOlderPromise = hookState!.loadOlderChat();
+        });
+        assert.deepEqual(beforeSeqCalls, [101]);
+
+        // Trigger concurrent full refresh (shifts window to [201..300], oldestSeq=201)
+        await React.act(async () => {
+          await hookState!.refreshAll();
+        });
+        assert.equal(hookState!.chat?.oldestSeq, 201);
+
+        // Now resolve stale beforeSeq=101 response with [1..100]
+        await React.act(async () => {
+          releaseStaleOlder({
+            group: groupObj,
+            events: makeMsgs(1, 100),
+            cursors: {},
+            sending: [],
+            steering: [],
+            hasMore: false,
+            oldestSeq: 1,
+          });
+          await loadOlderPromise;
+        });
+
+        assert.deepEqual(beforeSeqCalls, [101, 201], "#172: must re-fetch with latest oldestSeq=201 after cursor mismatch");
+        const seqs = (hookState!.chat?.events ?? []).map((e) => e.seq);
+        assert.equal(seqs[0], 101);
+        assert.equal(seqs.at(-1), 300);
+        assert.equal(seqs.length, 200, "#172: middle page [101..200] must never be lost");
+        for (let i = 1; i < seqs.length; i += 1) {
+          assert.equal(seqs[i], seqs[i - 1]! + 1, "merged message sequence must be strictly contiguous");
+        }
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("W1-3a (#171) regression: external write-code into existing CLI group deleted during terminal.open does NOT resurrect group and kills orphan terminal", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { ChatWorkbenchPage }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./ChatWorkbenchPage.js"),
+    ]);
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const nowIso = "2026-12-24T00:00:00.000Z";
+      const existingGroup: CliGroup = {
+        id: "cli-target",
+        name: "Repo CLI",
+        defaultCwd: "/repo/171",
+        layout: { type: "leaf", paneId: "p-orig" },
+        panes: [{ id: "p-orig", kind: "shell", cwd: "/repo/171", workspaceIsolation: false }],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      let releaseOpen!: (val: unknown) => void;
+      const openGate = new Promise((resolve) => { releaseOpen = resolve; });
+      const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+      const killedIds: string[] = [];
+      let cliGroupsState: CliGroup[] = [existingGroup];
+
+      const bridge = Object.assign(
+        createFakeBridge(async (method, rawParams) => {
+          const params = (rawParams ?? {}) as Record<string, unknown>;
+          rpcCalls.push({ method, params });
+          if (method === "terminal.open") return openGate;
+          if (method === "cliGroups.delete") {
+            cliGroupsState = [];
+            return { deleted: true, cliGroups: [] };
+          }
+          if (method === "cliGroups.save") {
+            const g = params.group as CliGroup;
+            if (params.requireExisting && !cliGroupsState.some((x) => x.id === g.id)) {
+              return { skippedDeleted: true, cliGroups: cliGroupsState };
+            }
+            cliGroupsState = [...cliGroupsState.filter((x) => x.id !== g.id), g];
+            return { group: g, cliGroups: cliGroupsState };
+          }
+          if (method === "terminal.kill") return { ok: true };
+          return {};
+        }),
+        { platform: "darwin" },
+      );
+
+      const noop = () => {};
+      const stableRefreshCatalog = async () => {};
+      const stableOnCliGroupsReplace = (next: CliGroup[]) => { cliGroupsState = next; };
+      const stableOnCliSessionKilled = (id: string) => { killedIds.push(id); };
+      const emptyIdentities: import("./types.js").StandardIdentityItem[] = [];
+      const emptySessions: import("@hikoo-core/ai-law-contracts").TerminalSessionInfo[] = [];
+      const renderPage = (
+        root: Root,
+        groups: CliGroup[],
+        navReq: import("./types.js").CliGroupsNavRequest | null,
+      ) =>
+        root.render(
+          React.createElement(UiBridgeProvider, {
+            bridge,
+            children: React.createElement(PaperToastProvider, {
+              children: React.createElement(ChatWorkbenchPage, {
+                catalog: {
+                  groups: [],
+                  secretaries: [],
+                  relayThreads: [],
+                  cliGroups: groups,
+                  identities: [],
+                  issues: [],
+                  workspaces: [{ id: "ws-171", name: "Repo", rootPath: "/repo/171" }],
+                },
+                loaded: true,
+                selectedId: "__cli__:cli-target",
+                onSelectId: noop,
+                standardIdentities: emptyIdentities,
+                chatSignal: 0,
+                groupChangedSignal: 0,
+                docsSignal: 0,
+                progressSignal: 0,
+                statusSignal: 0,
+                secretarySignal: 0,
+                relaySignal: 0,
+                cliSessions: emptySessions,
+                cliGroupsNavRequest: navReq,
+                onCliGroupsReplace: stableOnCliGroupsReplace,
+                onCliSessionKilled: stableOnCliSessionKilled,
+                visible: true,
+                sectionEpoch: 1,
+                onNavigateSection: noop,
+                onRefreshCatalog: stableRefreshCatalog,
+                onStatus: noop,
+              }),
+            }),
+          }),
+        );
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        // Trigger external write-code targeting existingGroup (cwd=/repo/171) -> hangs in terminal.open
+        await React.act(async () => {
+          renderPage(root, cliGroupsState, { seq: 1, action: "write-code", cwd: "/repo/171" });
+        });
+        await React.act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+        assert.ok(rpcCalls.some((c) => c.method === "terminal.open"), "write-code must invoke terminal.open");
+
+        // While terminal.open is hanging, delete cli-target via CliGroupWorkspaceView delete button + confirm dialog
+        const delBtn = findElements(container, (el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === "删除")[0];
+        assert.ok(delBtn, "expected delete-group button in CliGroupWorkspaceView");
+        await React.act(async () => { dispatchClick(delBtn); });
+        const confirmBtn = findElements(
+          doc.body,
+          (el) => el.tagName === "BUTTON" && el.classList.contains("sp-button--danger"),
+        )[0];
+        assert.ok(confirmBtn, "expected danger confirm button in delete dialog");
+        await React.act(async () => { dispatchClick(confirmBtn); });
+        await React.act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+        assert.equal(cliGroupsState.length, 0, "cli-target must be deleted before terminal.open resolves");
+
+        // Now resolve terminal.open with orphan terminal
+        await React.act(async () => {
+          releaseOpen({
+            session: {
+              terminalId: "term-orphan-171",
+              kind: "shell",
+              title: "Shell",
+              cwd: "/repo/171",
+              cols: 80,
+              rows: 24,
+              status: "running",
+              activity: "idle",
+              createdAt: nowIso,
+              meta: { workbench: true, cliGroupId: "cli-target" },
+            },
+          });
+          await new Promise((r) => setTimeout(r, 30));
+        });
+
+        assert.equal(
+          rpcCalls.filter((c) => c.method === "cliGroups.save").length,
+          0,
+          "#171: must NOT call cliGroups.save to resurrect deleted CLI group",
+        );
+        assert.equal(cliGroupsState.length, 0, "#171: deleted CLI group must remain deleted");
+        assert.ok(
+          rpcCalls.some(
+            (c) =>
+              c.method === "terminal.kill" &&
+              c.params.terminalId === "term-orphan-171" &&
+              c.params.remove === true,
+          ),
+          "#171: orphan terminal must be killed with remove:true when target group was deleted during launch",
+        );
+        assert.ok(killedIds.includes("term-orphan-171"));
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("W1-2c (#170) regression: refreshQuota uses attemptedKeys & failedKeys denominator so 1 fresh + 1 thrown + 1 auth error reports partial failure instead of false all-green, and all-failed reports error instead of empty", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ PaperToastProvider, UiBridgeProvider }, { useWorkspaceData }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./useWorkspaceData.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const t0 = "2026-12-24T09:00:00.000Z";
+      const t1 = "2026-12-24T10:00:00.000Z";
+      const groupObj = {
+        specVersion: "1" as const,
+        name: "Quota 170 Team",
+        leadMemberId: "m1",
+        rules: "",
+        members: [
+          { id: "m1", name: "GW", role: "lead", harness: "codex-cli" },
+          { id: "m2", name: "ACC", role: "dev", harness: "codex-cli" },
+          { id: "m3", name: "HAR", role: "qa", harness: "claude-code" },
+        ],
+      };
+
+      let refreshMode: "partial-with-missing-and-auth" | "all-failed-empty-snapshots" = "partial-with-missing-and-auth";
+      const statusCalls: Array<{ text: string; error?: boolean }> = [];
+      const bridge = createFakeBridge(async (method) => {
+        if (method === "groups.get") return { workspaceId: "ws-170", group: groupObj, rootPath: "/ws/170" };
+        if (method === "chat.list") {
+          return { group: groupObj, events: [], cursors: {}, sending: [], steering: [], hasMore: false };
+        }
+        if (method === "members.status") {
+          return {
+            statuses: [
+              { memberId: "m1", state: "idle", quotaScope: { scope: "gateway", id: "gw-1" }, quota: { scope: "gateway", scopeId: "gw-1", state: "ok", source: "adapter-query", checkedAt: t0, remaining: 5, unit: "usd" } },
+              { memberId: "m2", state: "idle", quotaScope: { scope: "account", id: "acc-2" } },
+              { memberId: "m3", state: "idle", quotaScope: { scope: "harness", id: "h-3" } },
+            ],
+          };
+        }
+        if (method === "progress.get") return { progress: null };
+        if (method === "docs.list") return { docs: [] };
+        if (method === "members.quota.refresh") {
+          if (refreshMode === "partial-with-missing-and-auth") {
+            // 3 scopes attempted: gw-1 fresh ok, acc-2 threw (omitted from snapshots!), h-3 returned auth error!
+            return {
+              snapshots: [
+                { scope: "gateway", scopeId: "gw-1", state: "ok", source: "adapter-query", checkedAt: t1, remaining: 8, unit: "usd" },
+                { scope: "harness", scopeId: "h-3", state: "unknown", source: "adapter-query", checkedAt: t1, errorKind: "auth" },
+              ],
+              attemptedKeys: ["gateway:gw-1", "account:acc-2", "harness:h-3"],
+              failedKeys: ["account:acc-2", "harness:h-3"],
+            };
+          }
+          // All 3 attempted scopes failed and returned 0 snapshots
+          return {
+            snapshots: [],
+            attemptedKeys: ["gateway:gw-1", "account:acc-2", "harness:h-3"],
+            failedKeys: ["gateway:gw-1", "account:acc-2", "harness:h-3"],
+          };
+        }
+        return {};
+      });
+
+      const summary: GroupSummary = {
+        workspaceId: "ws-170",
+        name: "Quota 170 Team",
+        rootPath: "/ws/170",
+        members: 3,
+      };
+      const stableRefreshCatalog = async () => {};
+      const stableStatus = (text: string, error?: boolean) => { statusCalls.push({ text, error }); };
+      const stableNotice = () => {};
+      let hookState: ReturnType<typeof useWorkspaceData> | null = null;
+      function Probe() {
+        hookState = useWorkspaceData({
+          summary,
+          visible: true,
+          chatSignal: 0,
+          groupChangedSignal: 0,
+          docsSignal: 0,
+          progressSignal: 0,
+          statusSignal: 0,
+          onRefreshCatalog: stableRefreshCatalog,
+          onStatus: stableStatus,
+          onNotice: stableNotice,
+        });
+        return null;
+      }
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(Probe),
+              }),
+            }),
+          );
+        });
+        await React.act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+
+        // Case 1: 3 attempted (1 fresh, 1 omitted/thrown, 1 auth error) -> must report "1 项成功，2 项未更新" (error=true)!
+        statusCalls.length = 0;
+        refreshMode = "partial-with-missing-and-auth";
+        await React.act(async () => { await hookState!.refreshQuota(); });
+        assert.equal(statusCalls.at(-1)?.error, true, "partial failure must be error=true");
+        assert.match(
+          statusCalls.at(-1)?.text ?? "",
+          /1 项成功，2 项未更新|1 updated, 2 unchanged/,
+          `expected 1/3 partial feedback using attemptedKeys denominator, got: ${statusCalls.at(-1)?.text}`,
+        );
+
+        // Case 2: All 3 attempted scopes failed returning 0 snapshots -> must NOT report harmless "empty"!
+        statusCalls.length = 0;
+        refreshMode = "all-failed-empty-snapshots";
+        await React.act(async () => { await hookState!.refreshQuota(); });
+        assert.equal(statusCalls.at(-1)?.error, true, "all-failed refresh must be error=true, never harmless empty");
+        assert.doesNotMatch(statusCalls.at(-1)?.text ?? "", /没有可查询|No member quotas/);
       } finally {
         await React.act(async () => { root.unmount(); });
       }

@@ -580,7 +580,6 @@ export interface SystemNoticeTier3AlertCardProps {
   bodyText: string;
   highlighted?: boolean;
   goto?: NoticeGotoAction;
-  showNeverFoldTag?: boolean;
   onOpenWorkspaceSettings?: () => void;
   markdown?: Omit<SystemNoticeMarkdownProps, "text">;
   children?: ReactNode;
@@ -600,7 +599,6 @@ export const SystemNoticeTier3AlertCard = memo(function SystemNoticeTier3AlertCa
   bodyText,
   highlighted = false,
   goto,
-  showNeverFoldTag = true,
   onOpenWorkspaceSettings,
   markdown,
   children,
@@ -653,7 +651,7 @@ export const SystemNoticeTier3AlertCard = memo(function SystemNoticeTier3AlertCa
 
         {children}
 
-        {(goto || onOpenWorkspaceSettings || showNeverFoldTag || footerExtra) && (
+        {(goto || onOpenWorkspaceSettings || footerExtra) && (
           <div className="sn-card-foot">
             {goto && (
               <button
@@ -680,12 +678,6 @@ export const SystemNoticeTier3AlertCard = memo(function SystemNoticeTier3AlertCa
               </button>
             )}
             {footerExtra}
-            {showNeverFoldTag && (
-              <span className="sn-never-fold-tag">
-                <NoticeSvgIcon kind="shield" className="sn-icon sn-icon--xs" />
-                <span>{t("written.sn.neverFold", "失败/告警绝不折叠")}</span>
-              </span>
-            )}
           </div>
         )}
       </article>

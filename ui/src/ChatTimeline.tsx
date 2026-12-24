@@ -1005,7 +1005,6 @@ const GroupSystemNoticeBlock = memo(function GroupSystemNoticeBlock({
         seqLabel={`#${msg.seq}`}
         bodyText={displayText}
         highlighted={quoteFlashed}
-        showNeverFoldTag
         onOpenWorkspaceSettings={isSandbox ? onOpenWorkspaceSettings : undefined}
         markdown={markdown}
       >
@@ -1324,6 +1323,8 @@ export function ChatTimeline({
   const progressive = useProgressiveChatWindow({
     sessionKey,
     totalCount: baseTimeline.visibleMessages.length,
+    oldestItemKey: baseTimeline.visibleMessages[0]?.id ?? null,
+    newestItemKey: baseTimeline.visibleMessages[baseTimeline.visibleMessages.length - 1]?.id ?? null,
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Math.max(steadyRenderLimit, baseTimeline.minAnchorRequired),
     minRequiredCount: baseTimeline.minAnchorRequired,

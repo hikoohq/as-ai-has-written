@@ -329,6 +329,8 @@ export function RelayWorkspaceView({
   const progressive = useProgressiveChatWindow({
     sessionKey: scrollSessionKey,
     totalCount: orderedEvents.length,
+    oldestItemKey: orderedEvents[0]?.seq ?? null,
+    newestItemKey: orderedEvents[orderedEvents.length - 1]?.seq ?? null,
     firstPaintCount: DEFAULT_CHAT_FIRST_PAINT_COUNT,
     steadyCount: Infinity,
     minRequiredCount: minRequiredEventCount,

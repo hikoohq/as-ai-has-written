@@ -94,7 +94,28 @@ export interface GroupNoticeInput {
   xIdleWatch?: GroupIdleWatchHint | unknown;
 }
 
-export type GroupDeliveryHint = Pick<DeliveryEvent, "reason" | "status" | "xDeliveryError">;
+export interface GroupDeliveryHint {
+  to?: string;
+  reason?: DeliveryEvent["reason"];
+  status?: DeliveryEvent["status"];
+  xDeliveryError?: { code?: string; path?: string } | null;
+}
+
+function hasUnrecoveredDeliveryFailure(deliveries?: readonly GroupDeliveryHint[]): boolean {
+  if (!deliveries || deliveries.length === 0) return false;
+  const latestByTarget = new Map<string, GroupDeliveryHint>();
+  let anonymousIndex = 0;
+  for (const d of deliveries) {
+    const key = typeof d.to === "string" && d.to.trim() ? `to:${d.to.trim()}` : `anon:${anonymousIndex++}`;
+    latestByTarget.set(key, d);
+  }
+  for (const latest of latestByTarget.values()) {
+    if (latest.status === "failed" || Boolean(latest.xDeliveryError)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export const LEGACY_PATROL_JSON_RE = /^定时巡检[：:]\s*(\[[\s\S]*)$/;
 export const LEGACY_TEAM_PLAN_RE = /^项目组「([^」]+)」.*提交了\s*\d+\s*人组队方案/;
@@ -323,7 +344,7 @@ export function classifyGroupSystemNotice(
       sandboxDenied: true,
     };
   }
-  if (GROUP_CRITICAL_ERROR_RE.test(trimmed)) {
+  if (GROUP_CRITICAL_ERROR_RE.test(trimmed) || hasUnrecoveredDeliveryFailure(deliveries)) {
     return {
       tier: 3,
       variant: "error",

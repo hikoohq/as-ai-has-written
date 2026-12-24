@@ -5359,7 +5359,6 @@ const WRITTEN_MESSAGES: MessageBundle = {
   // v0.1.6 4-Tier System Notice Visual System
   "written.sn.viewDetail": { "zh-CN": "展开明细", en: "Details" },
   "written.sn.hideDetail": { "zh-CN": "收起明细", en: "Hide" },
-  "written.sn.neverFold": { "zh-CN": "失败/告警绝不折叠", en: "Never folded" },
   "written.sn.subSummaryWrap": { "zh-CN": "（{text}）", en: "({text})" },
   "written.sn.autoFoldTitle": { "zh-CN": "已自动执行 {count} 项操作", en: "Auto-executed {count} actions" },
   "written.sn.scheduledFoldTitle": { "zh-CN": "已触发 {count} 次定时任务", en: "Triggered {count} scheduled tasks" },

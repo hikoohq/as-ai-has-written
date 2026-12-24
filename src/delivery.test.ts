@@ -1719,6 +1719,71 @@ test('members.status exposes quotaScope and members.quota.refresh covers gateway
   await assert.rejects(rpc('members.quota.refresh', { workspaceId: f.workspaceId, memberId: 'missing' }), { details: { code: 'MEMBER_NOT_FOUND' } });
 });
 
+test('W1-2c members.quota.refresh reports attempted and failed keys without dropping other lanes', async t => {
+  const f = await groupFixture(t, { ...group, members: [
+    { id: 'lead', name: 'Lead', harness: 'test-cli', role: '' },
+    { id: 'peer', name: 'Peer', harness: 'test-cli', role: '' },
+    { id: 'account', name: 'Account', identity: 'managed', role: '' },
+    { id: 'gw', name: 'Gateway', identity: 'metered', role: '' },
+  ] });
+  f.gateway.installed = true;
+  await writeResource(f.home, 'harness', 'test-cli', { id: 'test-cli', targetId: 'test-cli', entryPath: process.execPath });
+  await writeResource(f.home, 'identity', 'managed', { harness: 'test-cli', accountId: 'work' });
+  await writeResource(f.home, 'identity', 'metered', { harness: 'test-cli', gateway: 'budget' });
+
+  const previous = '2026-12-06T12:00:00.000Z', current = '2026-12-06T12:05:00.000Z';
+  const gatewaySnapshot = { gatewayId: 'budget', state: 'ok', checkedAt: previous, source: 'adapter-query' };
+  let gateway: 'refresh' | 'reject' | 'omit' = 'refresh';
+  let account: 'reject' | 'refresh' | 'empty' = 'reject';
+  let auth = true;
+  stubCapabilities(t, f, {
+    'gateways.quota.get': ({ refresh }) => {
+      if (!refresh) return { snapshots: [gatewaySnapshot] };
+      if (gateway === 'reject') throw unavailable('Gateway query failed.');
+      return { snapshots: gateway === 'omit' ? [] : [{ ...gatewaySnapshot, checkedAt: current }] };
+    },
+    'quota.refresh': ({ scope, scopeId }) => {
+      if (scope === 'account' && account === 'reject') throw unavailable('Account query failed.');
+      if (scope === 'account' && account === 'empty') return { snapshot: null };
+      return { snapshot: { scope, scopeId, checkedAt: current, source: 'adapter-query', ...(scope === 'account'
+        ? { state: 'ok' }
+        : auth ? { state: 'unknown', errorKind: 'auth' } : { state: 'ok', stale: true, errorKind: 'transient' }) } };
+    },
+  });
+  const { rpc } = await fixturePlugin(t, fixtureContext(f.home, f.store.host, join(f.base, 'plugin-quota-outcomes')));
+  const refresh = () => rpc<{
+    snapshots: Array<{ scope: string; scopeId: string; checkedAt: string; errorKind?: string }>;
+    attemptedKeys: string[];
+    failedKeys: string[];
+  }>('members.quota.refresh', { workspaceId: f.workspaceId });
+  const attempted = ['account:work', 'gateway:budget', 'harness:test-cli'];
+
+  await t.test('one fresh reading, one rejected call and one auth error', async () => {
+    const result = await refresh();
+    assert.deepEqual(result.snapshots.map(({ scope, scopeId, checkedAt, errorKind }) => [scope, scopeId, checkedAt, errorKind]), [
+      ['gateway', 'budget', current, undefined], ['harness', 'test-cli', current, 'auth'],
+    ]);
+    assert.deepEqual(result.attemptedKeys?.sort(), attempted);
+    assert.deepEqual(result.failedKeys?.sort(), ['account:work', 'harness:test-cli']);
+  });
+
+  await t.test('gateway rejection leaves the successful core result and stale fallback', async () => {
+    gateway = 'reject'; account = 'refresh'; auth = false;
+    const result = await refresh();
+    assert.deepEqual(result.snapshots.map(({ scope, scopeId }) => `${scope}:${scopeId}`).sort(), ['account:work', 'harness:test-cli']);
+    assert.deepEqual(result.attemptedKeys?.sort(), attempted);
+    assert.deepEqual(result.failedKeys, ['gateway:budget']);
+  });
+
+  await t.test('missing gateway and null core snapshots count as failures', async () => {
+    gateway = 'omit'; account = 'empty';
+    const result = await refresh();
+    assert.deepEqual(result.snapshots.map(({ scope, scopeId }) => `${scope}:${scopeId}`), ['harness:test-cli']);
+    assert.deepEqual(result.attemptedKeys?.sort(), attempted);
+    assert.deepEqual(result.failedKeys?.sort(), ['account:work', 'gateway:budget']);
+  });
+});
+
 test('members.quota.refresh probes a waiting account pool without starting a session', async t => {
   const pool = { id: 'pool', name: 'Pool', identity: 'pooled', role: '' };
   const f = await groupFixture(t, null);

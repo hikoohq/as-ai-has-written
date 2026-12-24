@@ -652,21 +652,6 @@
   transition: background-color 140ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
-.sn-never-fold-tag {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--sp-tone-error-ink);
-  font-size: var(--sp-text-data-tiny);
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.sn-card--warn .sn-never-fold-tag {
-  color: var(--sp-tone-waiting-ink);
-}
-
 /* ============================================================================
    TIER 4 · Rejected / Cancelled Quiet Dashed Strip (same 40rem aligned width)
    ============================================================================ */
@@ -789,10 +774,6 @@
 
   .sn-card-seat::before {
     display: none;
-  }
-
-  .sn-never-fold-tag {
-    margin-left: 0;
   }
 }
 

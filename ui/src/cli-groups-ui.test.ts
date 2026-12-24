@@ -10,6 +10,10 @@ import {
   appendPaneToGroup,
   applyCliPaneConfigureEdit,
   applyCliPaneLaunchResult,
+  applyCliSessionExitToList,
+  applyCliSessionKilledToList,
+  applyCliSessionStartedToList,
+  applyCliSessionStateToList,
   buildPresetLayout,
   canLaunchCliPaneExternally,
   clampCliSplitRatio,
@@ -23,6 +27,7 @@ import {
   layoutContainsPane,
   matchSessionForPane,
   reconcileCliPaneEdit,
+  reconcileCliSessionsFromList,
   removePaneFromGroup,
   resolveCliPaneHarnessSummary,
   resolveOnboardingCliLaunchRef,
@@ -33,6 +38,7 @@ import {
   summarizeCliSectionRuntime,
   updateLayoutSplitRatio,
   willCliPaneEditChangeRuntime,
+  type CliTerminalExitLedger,
 } from "./cli-group-layout.js";
 import {
   DEFAULT_SORTABLE_SIDEBAR_SECTIONS,
@@ -885,5 +891,75 @@ describe("v0.1.6 CLI group Harness experience, running reconfig safety & Zoom fo
     assert.equal(driftedSummary.configToolCount, 1);
     assert.equal(driftedSummary.toolCount, 0);
     assert.equal(driftedSummary.toolsDrifted, true);
+  });
+
+  test("W1-3b (#171): exit ledger prevents late terminal.open or slow terminal.list from regressing exited/removed terminals to running", () => {
+    const ledger: CliTerminalExitLedger = new Map();
+    let sessions: TerminalSessionInfo[] = [];
+
+    // 1. terminal.exit arrives BEFORE terminal.open RPC resolves
+    sessions = applyCliSessionExitToList(
+      sessions,
+      {
+        terminalId: "term-fast-exit",
+        workbench: true,
+        exitCode: 1,
+        signal: null,
+        exitedAt: "2026-12-24T10:00:01.000Z",
+      },
+      ledger,
+    );
+    sessions = applyCliSessionStartedToList(
+      sessions,
+      makeSession("term-fast-exit", { status: "running", activity: "active" }),
+      ledger,
+    );
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0]!.status, "exited");
+    assert.equal(sessions[0]!.activity, "exited");
+    assert.equal(sessions[0]!.exitCode, 1);
+
+    // Late terminal.state for an already-exited terminal must not regress activity
+    sessions = applyCliSessionStateToList(
+      sessions,
+      { terminalId: "term-fast-exit", workbench: true, activity: "active", lastOutputAt: "2026-12-24T10:00:02.000Z" },
+      ledger,
+    );
+    assert.equal(sessions[0]!.activity, "exited");
+
+    // 2. terminal.exit with removed=true arriving before terminal.open ignores the late running snapshot
+    sessions = applyCliSessionExitToList(
+      sessions,
+      { terminalId: "term-removed", workbench: true, exitCode: null, signal: null, removed: true, exitedAt: "2026-12-24T10:00:02.000Z" },
+      ledger,
+    );
+    sessions = applyCliSessionStartedToList(
+      sessions,
+      makeSession("term-removed", { status: "running" }),
+      ledger,
+    );
+    assert.equal(sessions.some((s) => s.terminalId === "term-removed"), false);
+
+    // 3. Slow terminal.list snapshot returning stale `running` for exited/killed terminals while a new terminal opened in flight
+    sessions = applyCliSessionStartedToList(
+      sessions,
+      makeSession("term-fresh", { status: "running", activity: "active" }),
+      ledger,
+    );
+    sessions = applyCliSessionKilledToList(sessions, "term-killed", ledger);
+    const reconciled = reconcileCliSessionsFromList(
+      sessions,
+      [
+        makeSession("term-fast-exit", { status: "running", activity: "idle" }),
+        makeSession("term-killed", { status: "running", activity: "idle" }),
+      ],
+      ledger,
+      true,
+    );
+    const fastExitRow = reconciled.find((s) => s.terminalId === "term-fast-exit");
+    assert.equal(fastExitRow?.status, "exited", "stale terminal.list must not regress exited terminal to running");
+    assert.equal(fastExitRow?.exitCode, 1);
+    assert.equal(reconciled.some((s) => s.terminalId === "term-killed"), false, "stale terminal.list must not resurrect killed terminal");
+    assert.equal(reconciled.some((s) => s.terminalId === "term-fresh"), true, "in-flight newly opened terminal must be preserved");
   });
 });

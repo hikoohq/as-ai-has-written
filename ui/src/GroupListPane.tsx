@@ -22,7 +22,13 @@ import {
   toggleCollapsedRowId,
   writeCollapsedRowIds,
 } from "./group-runtime-status.js";
-import { MemberTelemetryChip } from "./MemberTelemetryChip.js";
+import {
+  toIdentityOption,
+  type IdentityOptionSource,
+  type QuotaPoolAccountSummary,
+  type QuotaSnapshotMap,
+} from "./identity-options.js";
+import { formatMemberQuotaPill } from "./quota-alert-model.js";
 import {
   compareSidebarEntries,
   describeCollapsedWorkspaceStatus,
@@ -56,7 +62,7 @@ import { sameExceptHandlers } from "./reuse-unchanged.js";
 import { useStableCallback } from "./useStableCallback.js";
 import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import type { FallbackAvatarSource, FallbackStatusSnapshot } from "./member-fallback.js";
-import { AvatarBadge } from "./v21-widgets.js";
+import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   cliGroupListKey,
   cliGroupSelection,
@@ -108,10 +114,33 @@ function visualStateLabel(state: SessionVisualState): string {
   }
 }
 
+interface SidebarQuotaBadge {
+  text: string;
+  tone: "ok" | "low" | "exhausted" | "auth";
+  tooltip: string;
+}
+
+function resolveSidebarQuotaBadge(
+  source: IdentityOptionSource | null | undefined,
+  quotaMap: QuotaSnapshotMap | undefined,
+  quotaAccounts: readonly QuotaPoolAccountSummary[] | undefined,
+): SidebarQuotaBadge | undefined {
+  if (!source) return undefined;
+  const option = toIdentityOption(source, quotaMap, undefined, quotaAccounts);
+  const pill = formatMemberQuotaPill(option.quota, option.quotaFullSnapshot);
+  if (!pill) return undefined;
+  return {
+    text: pill.compactLabel,
+    tone: pill.level,
+    tooltip: pill.tooltip,
+  };
+}
+
 interface SidebarSubItem {
   id: string;
   label: string;
   tag?: string;
+  quotaBadge?: SidebarQuotaBadge;
   tone: "working" | "ok" | "warn" | "error" | "idle";
   stateTitle: string;
   subKind: "cli-pane" | "group-member";
@@ -132,8 +161,8 @@ interface SidebarEntry {
   fallbackStatus?: FallbackStatusSnapshot;
   summary: string;
   summaryTone?: "error" | "warn";
-  metrics?: HarnessSessionMetrics;
-  activeIdentity?: StandardIdentityItem;
+  clientTag?: string;
+  quotaBadge?: SidebarQuotaBadge;
   activeSince?: string;
   lastActivityAt?: string;
   sortTs: number;
@@ -532,12 +561,19 @@ const SessionRow = memo(function SessionRow({
                   {entry.summary}
                 </span>
               </span>
-              {entry.kind === "secretary" && (
-                <MemberTelemetryChip
-                  metrics={entry.metrics}
-                  activeIdentity={entry.activeIdentity}
-                  variant="compact"
-                />
+              {entry.kind === "secretary" && (entry.clientTag || entry.quotaBadge) && (
+                <span className="wsl-sec-meta">
+                  {entry.clientTag && <span className="wsl-subrow-tag">{entry.clientTag}</span>}
+                  {entry.quotaBadge && (
+                    <span
+                      className="wsl-subrow-quota"
+                      data-tone={entry.quotaBadge.tone}
+                      title={entry.quotaBadge.tooltip}
+                    >
+                      {entry.quotaBadge.text}
+                    </span>
+                  )}
+                </span>
               )}
               {entry.progress && (
                 <span className="wsl-line3">
@@ -676,12 +712,21 @@ const SessionRow = memo(function SessionRow({
                   data-tone={sub.tone}
                   data-active={isSubActive ? "true" : undefined}
                   aria-current={isSubActive ? "true" : undefined}
-                  title={[sub.label, sub.stateTitle, sub.tag].filter(Boolean).join(" · ")}
+                  title={[sub.label, sub.stateTitle, sub.tag, sub.quotaBadge?.tooltip ?? sub.quotaBadge?.text].filter(Boolean).join(" · ")}
                   onClick={() => onSelect(entry.key, sub.id)}
                 >
                   <span className="wsl-subrow-dot" data-tone={sub.tone} aria-hidden="true" />
                   <span className="wsl-subrow-name">{sub.label}</span>
                   {sub.tag && <span className="wsl-subrow-tag">{sub.tag}</span>}
+                  {sub.quotaBadge && (
+                    <span
+                      className="wsl-subrow-quota"
+                      data-tone={sub.quotaBadge.tone}
+                      title={sub.quotaBadge.tooltip}
+                    >
+                      {sub.quotaBadge.text}
+                    </span>
+                  )}
                 </button>
               </div>
               );
@@ -738,6 +783,7 @@ export function SessionListPane({
   onCliGroupDelete,
 }: SessionListPaneProps) {
   const locale = useUiLocale();
+  const { quotaMap, quotaAccounts } = useWrittenIdentityContext();
   const wsPanelIdPrefix = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [openSections, setOpenSections] = useState<SidebarOpenSections>(() => ({
@@ -928,6 +974,25 @@ export function SessionListPane({
         },
       ];
 
+      const secActiveIdentity = resolveSecretaryIdentity(sec, identities);
+      const secRawEngine =
+        secActiveIdentity?.targetId ||
+        secActiveIdentity?.harnessId ||
+        sec.harness?.trim() ||
+        undefined;
+      const secClientTag = secRawEngine ? targetLabel(secRawEngine) : undefined;
+      const secQuotaSource: IdentityOptionSource | undefined =
+        secActiveIdentity ??
+        (secRawEngine
+          ? {
+              name: secretaryDisplayName(sec, identities, "未命名秘书"),
+              ref: { harness: secRawEngine },
+              harnessId: secRawEngine,
+              targetId: secRawEngine,
+            }
+          : undefined);
+      const secQuotaBadge = resolveSidebarQuotaBadge(secQuotaSource, quotaMap, quotaAccounts);
+
       list.push({
         key,
         kind: "secretary",
@@ -947,8 +1012,8 @@ export function SessionListPane({
         fallbackStatus: sec.fallbackStatus,
         summary,
         summaryTone,
-        metrics: sec.metrics,
-        activeIdentity: resolveSecretaryIdentity(sec, identities),
+        clientTag: secClientTag,
+        quotaBadge: secQuotaBadge,
         activeSince: sec.activeSince,
         lastActivityAt: sec.lastActivityAt,
         sortTs: Math.max(parseTs(sec.lastActivityAt), parseTs(sec.activeSince)),
@@ -1132,6 +1197,17 @@ export function SessionListPane({
               );
               const rawEngine = matched?.targetId || matched?.harnessId || m.harness;
               const tag = rawEngine ? targetLabel(rawEngine) : undefined;
+              const memberQuotaSource: IdentityOptionSource | undefined =
+                matched ??
+                (m.harness?.trim()
+                  ? {
+                      name: displayName,
+                      ref: { harness: m.harness.trim() },
+                      harnessId: m.harness.trim(),
+                      targetId: m.harness.trim(),
+                    }
+                  : undefined);
+              const quotaBadge = resolveSidebarQuotaBadge(memberQuotaSource, quotaMap, quotaAccounts);
               const tone: SidebarSubItem["tone"] =
                 m.state === "running" || m.state === "starting" ? "working" : "error";
               const stateTitle =
@@ -1144,6 +1220,7 @@ export function SessionListPane({
                 id: m.memberId,
                 label: displayName,
                 tag,
+                quotaBadge,
                 tone,
                 stateTitle,
                 subKind: "group-member",
@@ -1340,6 +1417,22 @@ export function SessionListPane({
                     ? targetLabel(rawEngine)
                     : t("written.cli.kindTuiShort", "AI CLI")
                   : t("written.cli.kindShellShort", "终端");
+              const cliQuotaSource: IdentityOptionSource | undefined =
+                pane.kind === "tui"
+                  ? (matched ??
+                    (rawEngine
+                      ? {
+                          name: paneLabel,
+                          ref: pane.identityRef ?? { harness: rawEngine },
+                          harnessId: sess?.meta?.harnessId || pane.identityRef?.harness || rawEngine,
+                          targetId: sess?.meta?.targetId || rawEngine,
+                        }
+                      : undefined))
+                  : undefined;
+              const quotaBadge =
+                pane.kind === "tui"
+                  ? resolveSidebarQuotaBadge(cliQuotaSource, quotaMap, quotaAccounts)
+                  : undefined;
               const stateTitle =
                 badge.activity === "starting"
                   ? t("written.cli.stateStarting", "启动中")
@@ -1356,6 +1449,7 @@ export function SessionListPane({
                 id: pane.id,
                 label: paneLabel,
                 tag,
+                quotaBadge,
                 tone: badge.tone,
                 stateTitle,
                 subKind: "cli-pane",
@@ -1503,6 +1597,8 @@ export function SessionListPane({
     cliGroups,
     cliSessions,
     identities,
+    quotaMap,
+    quotaAccounts,
     listPrefs,
     pinnedSet,
     archivedSet,

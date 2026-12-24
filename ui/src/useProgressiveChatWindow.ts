@@ -61,6 +61,10 @@ export interface UseProgressiveChatWindowOptions {
   sessionKey: string;
   /** Total currently loaded items eligible for rendering. */
   totalCount: number;
+  /** Optional key of the oldest loaded item; changing it while totalCount grows signals a top history prepend. */
+  oldestItemKey?: string | number | null;
+  /** Optional key of the newest loaded item; changing it signals a live tail append. */
+  newestItemKey?: string | number | null;
   /** Number of tail items rendered synchronously on the first frame (default 18). */
   firstPaintCount?: number;
   /**
@@ -93,17 +97,49 @@ export interface UseProgressiveChatWindowResult {
   showItem: (index: number) => boolean;
 }
 
+interface ProgressiveWindowState {
+  key: string;
+  count: number;
+  hydrated: boolean;
+  lastTotalCount: number;
+  lastOldestKey?: string | number | null;
+  lastNewestKey?: string | number | null;
+}
+
+function exceedsStepBudget(
+  from: number,
+  target: number,
+  step: number,
+  itemChars?: ItemCharsFromEnd,
+): boolean {
+  const delta = target - from;
+  if (delta <= 0) return false;
+  if (delta > step) return true;
+  if (!itemChars) return false;
+  let chars = 0;
+  for (let idx = from; idx < target; idx += 1) {
+    chars += itemChars(idx);
+    if (chars > EXPAND_STEP_CHARS) return true;
+  }
+  return false;
+}
+
 /**
  * Progressive tail-window rendering hook for fast conversation switches.
  * - Frame 1 (synchronous in render when `sessionKey` changes): caps rendered items at `firstPaintCount`
  *   (default 18) so switching sessions never leaks the previous session's expanded limit.
  * - Subsequent frames (`requestAnimationFrame`): incrementally hydrates `+45` items/frame, fewer when
  *   they are long, until reaching `steadyCount`; cancels immediately if the user switches away.
+ * - Distinguishes live tail appends from top history prepends so prepending large historical pages
+ *   preserves the current tail window and expands upward frame-by-frame under `EXPAND_STEP_CHARS`
+ *   with `onBeforeExpand` locking the scroll anchor before every commit.
  * - Past `AUTO_MOUNT_CHARS` it goes on only while the viewport is near the oldest rendered item.
  */
 export function useProgressiveChatWindow({
   sessionKey,
   totalCount,
+  oldestItemKey,
+  newestItemKey,
   firstPaintCount = DEFAULT_CHAT_FIRST_PAINT_COUNT,
   steadyCount,
   minRequiredCount = 0,
@@ -117,10 +153,13 @@ export function useProgressiveChatWindow({
   const itemCharsRef = useRef(itemChars);
   itemCharsRef.current = itemChars;
 
-  const [state, setState] = useState<{ key: string; count: number; hydrated: boolean }>(() => ({
+  const [state, setState] = useState<ProgressiveWindowState>(() => ({
     key: sessionKey,
     count: computeInitialProgressiveCount({ totalCount, firstPaintCount, minRequiredCount, itemChars }),
     hydrated: false,
+    lastTotalCount: totalCount,
+    lastOldestKey: oldestItemKey,
+    lastNewestKey: newestItemKey,
   }));
 
   const isSameKey = state.key === sessionKey;
@@ -130,11 +169,26 @@ export function useProgressiveChatWindow({
     ? Math.min(totalCount, Math.max(Math.floor(steadyCount), initialCount))
     : totalCount;
 
+  const delta = isSameKey ? totalCount - state.lastTotalCount : 0;
+  const hasExplicitOldestKey = oldestItemKey !== undefined && state.lastOldestKey !== undefined && state.lastOldestKey !== null;
+  const oldestChanged = isSameKey && hasExplicitOldestKey && oldestItemKey !== state.lastOldestKey;
+  const isTopHistoryPrepend =
+    isSameKey &&
+    delta > 0 &&
+    (oldestChanged ||
+      (!hasExplicitOldestKey &&
+        !finiteSteady &&
+        state.hydrated &&
+        exceedsStepBudget(state.count, totalCount, step, itemChars)));
+
   let visibleCount: number;
   if (totalCount <= 0) {
     visibleCount = 0;
   } else if (!isSameKey) {
     visibleCount = initialCount;
+  } else if (isTopHistoryPrepend) {
+    // Keep the currently visible tail window stable on the prepend render; expand incrementally in rAF.
+    visibleCount = Math.min(totalCount, Math.max(state.count, minRequiredCount));
   } else if (!finiteSteady && state.hydrated) {
     visibleCount = totalCount;
   } else if (state.count <= 0) {
@@ -145,17 +199,64 @@ export function useProgressiveChatWindow({
 
   useEffect(() => {
     if (totalCount <= 0) {
-      if (state.key !== sessionKey || state.count !== 0 || state.hydrated) {
-        setState({ key: sessionKey, count: 0, hydrated: false });
+      if (
+        state.key !== sessionKey ||
+        state.count !== 0 ||
+        state.hydrated ||
+        state.lastTotalCount !== 0 ||
+        state.lastOldestKey !== oldestItemKey ||
+        state.lastNewestKey !== newestItemKey
+      ) {
+        setState({
+          key: sessionKey,
+          count: 0,
+          hydrated: false,
+          lastTotalCount: 0,
+          lastOldestKey: oldestItemKey,
+          lastNewestKey: newestItemKey,
+        });
       }
       return;
     }
 
     if (visibleCount >= targetCount) {
-      if (!isSameKey || (!finiteSteady && !state.hydrated)) {
-        setState({ key: sessionKey, count: visibleCount, hydrated: !finiteSteady });
+      if (
+        !isSameKey ||
+        state.count !== visibleCount ||
+        (!finiteSteady && !state.hydrated) ||
+        state.lastTotalCount !== totalCount ||
+        state.lastOldestKey !== oldestItemKey ||
+        state.lastNewestKey !== newestItemKey
+      ) {
+        setState({
+          key: sessionKey,
+          count: visibleCount,
+          hydrated: !finiteSteady,
+          lastTotalCount: totalCount,
+          lastOldestKey: oldestItemKey,
+          lastNewestKey: newestItemKey,
+        });
       }
       return;
+    }
+
+    // If a hydrated conversation just received a top prepend, clear `hydrated` and record new anchors
+    // so subsequent renders (even before scroll-gated expansion fires) keep expanding incrementally.
+    if (
+      isTopHistoryPrepend &&
+      (state.hydrated ||
+        state.lastTotalCount !== totalCount ||
+        state.lastOldestKey !== oldestItemKey ||
+        state.lastNewestKey !== newestItemKey)
+    ) {
+      setState({
+        key: sessionKey,
+        count: visibleCount,
+        hydrated: false,
+        lastTotalCount: totalCount,
+        lastOldestKey: oldestItemKey,
+        lastNewestKey: newestItemKey,
+      });
     }
 
     const expand = () => {
@@ -163,7 +264,14 @@ export function useProgressiveChatWindow({
       const next = computeNextProgressiveStep(visibleCount, targetCount, step, itemCharsRef.current);
       setState((prev) => {
         const count = prev.key === sessionKey ? Math.max(prev.count, next) : next;
-        return { key: sessionKey, count, hydrated: !finiteSteady && count >= targetCount };
+        return {
+          key: sessionKey,
+          count,
+          hydrated: !finiteSteady && count >= targetCount,
+          lastTotalCount: totalCount,
+          lastOldestKey: oldestItemKey,
+          lastNewestKey: newestItemKey,
+        };
       });
     };
     const automatic = visibleCount < limitByChars(0, targetCount, AUTO_MOUNT_CHARS, itemCharsRef.current);
@@ -179,7 +287,25 @@ export function useProgressiveChatWindow({
       window.cancelAnimationFrame(raf);
       el?.removeEventListener("scroll", request);
     };
-  }, [sessionKey, isSameKey, totalCount, visibleCount, targetCount, finiteSteady, step, scrollRef, state.key, state.count, state.hydrated]);
+  }, [
+    sessionKey,
+    isSameKey,
+    isTopHistoryPrepend,
+    totalCount,
+    oldestItemKey,
+    newestItemKey,
+    visibleCount,
+    targetCount,
+    finiteSteady,
+    step,
+    scrollRef,
+    state.key,
+    state.count,
+    state.hydrated,
+    state.lastTotalCount,
+    state.lastOldestKey,
+    state.lastNewestKey,
+  ]);
 
   const expandToCount = useCallback(
     (nextCount: number) => {
@@ -191,10 +317,13 @@ export function useProgressiveChatWindow({
           key: sessionKey,
           count: merged,
           hydrated: !Number.isFinite(steadyCount) && merged >= totalCount,
+          lastTotalCount: totalCount,
+          lastOldestKey: oldestItemKey,
+          lastNewestKey: newestItemKey,
         };
       });
     },
-    [sessionKey, steadyCount, totalCount],
+    [sessionKey, steadyCount, totalCount, oldestItemKey, newestItemKey],
   );
 
   const showItem = useCallback(

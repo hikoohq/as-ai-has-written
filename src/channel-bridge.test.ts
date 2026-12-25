@@ -306,6 +306,39 @@ test('WeChat account failures coalesce across private chats and recovery clears 
   assert.equal(failures.length, 5, 'the first connected event after restart can recover the account');
 });
 
+test('an empty WeChat reconnect preserves reply-window mute and classifies local route rejection as not sent', async t => {
+  const pluginId = 'hikoo.channel-wechat', accountId = 'default', externalChatId = 'private';
+  const target = { kind: 'secretary' }, failures: string[] = [];
+  let stateChanged: ((payload: unknown) => void) | undefined;
+  const host = fixtureHost(async (method, input) => {
+    if (method === 'channel.status') return { accounts: [{ accountId, enabled: true, bindings: [{ externalChatId, target }] }] };
+    if (input?.text === 'unbound') throw failedPrecondition('Private route unavailable', { deliveryUncertain: false });
+    throw failedPrecondition('No reply context', { code: 'WECHAT_CONTEXT_MISSING', deliveryUncertain: false });
+  }, {
+    listCapabilityProviders: name => name === CHANNEL_PROVIDER_CAPABILITY ? [{ pluginId, capability: { name, version: 1 } }] : [],
+    onEvent(topic, listener) {
+      if (topic === channelStateChangedTopic(pluginId)) stateChanged = listener;
+      return () => undefined;
+    },
+  });
+  const bridge = new ChannelBridge(fixtureContext('', host), createEventBus(host, 'main'),
+    channelPort([{ id: 'primary', enabled: true, identity: 'worker' }], async (_id, text) => { failures.push(text); }), () => undefined);
+  t.after(() => bridge.dispose());
+  const send = (text: string) => bridge.sendSecretaryMessage('primary', text);
+  await send('missing');
+  stateChanged!({ accountId, state: 'reconnecting' });
+  stateChanged!({ accountId, state: 'connected' });
+  await send('missing');
+  assert.equal(failures.length, 1);
+  assert.match(failures[0], /2 小时回复窗口/);
+  await send('unbound');
+  assert.match(failures[1], /回复没发出/);
+  await bridge.inbound({ accountId, externalChatId, externalMessageId: 'inbound', text: 'Hello', target },
+    { callerKind: 'plugin', callerId: pluginId });
+  await send('missing');
+  assert.equal(failures.length, 3);
+});
+
 test('cold channels ignore retired bindings and stay asleep after worker exit', async t => {
   const home = await mkdtemp(join(tmpdir(), 'channel-')), directory = join(home, 'channels'), pluginId = 'hikoo.channel-telegram';
   t.after(() => rm(home, { recursive: true, force: true })); await mkdir(directory);

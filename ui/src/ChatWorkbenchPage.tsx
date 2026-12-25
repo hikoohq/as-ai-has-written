@@ -63,6 +63,7 @@ import {
   cliGroupListKey,
   cliGroupSelection,
   groupListKey,
+  hasBlockingTopModal,
   Icon,
   isGroupArchived,
   parseRelaySelection,
@@ -84,6 +85,7 @@ import {
   type GroupSummary,
   type MainSectionNavPayload,
   type MemberStatusItem,
+  type QuickSwitchRequest,
   type RelayThreadSummary,
   type SeatResumeRequest,
   type SecretaryHandoffRequest,
@@ -125,6 +127,8 @@ export interface ChatWorkbenchPageProps {
   visible: boolean;
   sectionEpoch: number;
   chatRevealSeq?: number;
+  quickSwitchRequest?: QuickSwitchRequest | null;
+  onQuickSwitchHandled?: (seq: number) => void;
   unreadKeys?: ReadonlySet<string>;
   onDetailVisibleChange?: (detailVisible: boolean) => void;
   onSessionAtBottomChange?: (sessionKey: string, atBottom: boolean) => void;
@@ -176,6 +180,8 @@ export function ChatWorkbenchPage({
   visible,
   sectionEpoch,
   chatRevealSeq = 0,
+  quickSwitchRequest,
+  onQuickSwitchHandled,
   unreadKeys,
   onDetailVisibleChange,
   onSessionAtBottomChange,
@@ -1385,6 +1391,22 @@ export function ChatWorkbenchPage({
     visible && (tier === "mobile" ? mobileView === "list" : effectiveDesktopMode !== "detail");
   const sidebarRevealSeq = chatRevealSeq + localRevealSeq;
 
+  const focusQuickSwitchComposer = useCallback((kind: "group" | "secretary" | "relay" | "cli") => {
+    const focusNow = () => {
+      if (hasBlockingTopModal(document)) return;
+      const root = document.getElementById("written");
+      if (!root) return;
+      const target =
+        kind === "cli"
+          ? root.querySelector<HTMLElement>(".cli-pane.is-focused .xterm-helper-textarea, .xterm-helper-textarea")
+          : root.querySelector<HTMLTextAreaElement>("textarea.written-composer-input:not(:disabled)");
+      target?.focus();
+    };
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(focusNow);
+    });
+  }, []);
+
   return (
     <div className="sp-instrument written-instrument written-chat-workbench" id="written">
       <ListDetailLayout
@@ -1429,7 +1451,11 @@ export function ChatWorkbenchPage({
             search={search}
             visible={visible}
             listVisible={listVisible}
+            loaded={loaded}
             revealSeq={sidebarRevealSeq}
+            quickSwitchRequest={quickSwitchRequest}
+            onQuickSwitchHandled={onQuickSwitchHandled}
+            onQuickSwitchFocusComposer={focusQuickSwitchComposer}
             busyKeys={busyKeys}
             unreadKeys={unreadKeys}
             onSelectGroup={openWorkspace}

@@ -93,7 +93,9 @@ import {
   buildSectionHash,
   cliGroupListKey,
   cliGroupSelection,
+  hasBlockingTopModal,
   isGroupArchived,
+  matchQuickSwitchDigitEvent,
   parseNavFromHash,
   parseRelaySelection,
   parseSectionFromHash,
@@ -112,6 +114,7 @@ import {
   type MainSectionNavPayload,
   type OnboardingBrowseTemplatesRequest,
   type OnboardingCreateSecretaryRequest,
+  type QuickSwitchRequest,
   type SeatResumeRequest,
   type SecretaryHandoffRequest,
   type TemplateHandoffRequest,
@@ -290,6 +293,7 @@ export function App() {
   });
   const lastUsageJumpRef = useRef<UsageJumpDedupe | null>(null);
   const [relayCreateRequest, setRelayCreateRequest] = useState<{ workspaceId?: string; seq: number } | null>(null);
+  const [quickSwitchRequest, setQuickSwitchRequest] = useState<QuickSwitchRequest | null>(null);
   const [secretaryHandoffRequest, setSecretaryHandoffRequest] = useState<SecretaryHandoffRequest | null>(null);
   const [templateHandoffRequest, setTemplateHandoffRequest] = useState<TemplateHandoffRequest | null>(null);
   const [groupCreatePrefill, setGroupCreatePrefill] = useState<GroupCreatePrefillRequest | null>(() => {
@@ -607,6 +611,13 @@ export function App() {
     }
     const isResumeSeat = payload.tab === "resume-seat" && Boolean(payload.workspaceId && payload.itemId);
     const isCliGroupsNav = payload.tab === "cli-groups" || payload.action === "write-code";
+    const quickSwitchIdx =
+      typeof payload.quickSwitchIndex === "number" &&
+      Number.isInteger(payload.quickSwitchIndex) &&
+      payload.quickSwitchIndex >= 1 &&
+      payload.quickSwitchIndex <= 9
+        ? payload.quickSwitchIndex
+        : undefined;
     const oneShotAction = isWrittenOneShotNavAction(payload.action) ? payload.action : undefined;
     const actionSection: MainAppSection | undefined =
       oneShotAction === "new-secretary"
@@ -617,7 +628,7 @@ export function App() {
             ? "templates"
             : undefined;
     const nextSection: MainAppSection =
-      isResumeSeat || isCliGroupsNav
+      isResumeSeat || isCliGroupsNav || quickSwitchIdx !== undefined
         ? "chat"
         : (payload.section ?? pageSection ?? actionSection ?? activeSectionRef.current);
     if (oneShotAction) {
@@ -699,7 +710,10 @@ export function App() {
       return;
     }
     if (nextSection === "chat") {
-      if (isCliGroupsNav) {
+      if (quickSwitchIdx !== undefined) {
+        setChatRevealSeq((n) => n + 1);
+        setQuickSwitchRequest({ index: quickSwitchIdx, seq: ++navSeqRef.current });
+      } else if (isCliGroupsNav) {
         stripOnboardingHashParams();
         const dedupe = consumeCliNavDedupe(lastCliNavRef.current, payload);
         lastCliNavRef.current = dedupe.record;
@@ -1274,6 +1288,23 @@ export function App() {
   useUiEvent<{ visible?: boolean }>("shell.visibility", (payload) => {
     setVisibleState(payload?.visible !== false);
   });
+
+  useEffect(() => {
+    if (!viewVisible) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const digit = matchQuickSwitchDigitEvent(event);
+      if (digit === null) return;
+      if (hasBlockingTopModal(document)) return;
+      event.preventDefault();
+      if (activeSectionRef.current !== "chat") {
+        guardApplySectionNav({ pageId: "written-chat", section: "chat", quickSwitchIndex: digit });
+      } else {
+        setQuickSwitchRequest({ index: digit, seq: ++navSeqRef.current });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [viewVisible, guardApplySectionNav]);
 
   useEffect(() => {
     setMountedSections((prev) => (prev.has(activeSection) ? prev : new Set(prev).add(activeSection)));
@@ -2118,6 +2149,10 @@ export function App() {
                     standardIdentities={standardIdentities}
                     chatSignal={chatSignal}
                     chatRevealSeq={chatRevealSeq}
+                    quickSwitchRequest={quickSwitchRequest}
+                    onQuickSwitchHandled={(seq) => {
+                      setQuickSwitchRequest((prev) => (prev?.seq === seq ? null : prev));
+                    }}
                     groupChangedSignal={groupChangedSignal}
                     docsSignal={docsSignal}
                     filesSignal={filesSignal}

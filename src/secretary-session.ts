@@ -123,14 +123,15 @@ export class SecretarySlot {
     private readonly checkFallback?: (trigger: SecretaryFallbackTrigger) => Promise<boolean | void>,
     private readonly historianMode?: HistorianFeatureMode,
     checkRuntime?: (turn: RuntimeTurnObservation, requeue: () => Promise<boolean>) => Promise<RuntimeFallbackOutcome>,
-    private readonly onSessionProblem?: (active: boolean) => void) {
+    private readonly onSessionProblem?: (active: boolean) => void,
+    private readonly handoffTeamProposal?: (proposalId: string) => Promise<void>) {
     this.item = new SecretaryItemStore(registry, id, logger);
     this.tuiHistory = new TuiHistory(this.store.host, logger);
     this.turns = new SecretaryTurns(this.item, askUser, chat, idleWatch, epoch => this.open(epoch), () => this.changed(),
       error => this.log(error), reason => this.logger.warn('Secretary reply image was skipped.', { secretaryId: this.id, reason }),
       onReply, onFailure, () => !this.disposed && !this.tui.isInTui(id) && !this.privateCommand && !this.fallbackPaused,
       () => this.onIdle(), checkFallback && (turn => checkFallback(turn.dispatchSource && !this.active ? 'start' : 'queued')),
-      () => this.disposed, checkRuntime, () => Boolean(this.active));
+      () => this.disposed, checkRuntime, () => Boolean(this.active), handoffTeamProposal);
     const remote = remoteTui(this.store.host);
     this.tui = new TuiTakeover<Document>({
       isRunning: async () => {
@@ -747,7 +748,7 @@ export class SecretarySlot {
     await Promise.all([
       close(),
       ...cancelled.map(turn => this.turns.handoff(turn.escalation, sessionChangedMessage)),
-      ...cancelled.map(turn => this.turns.handoffBoundaryReview(turn)),
+      ...cancelled.map(turn => this.turns.handoffReviews(turn)),
       cancelled.length ? this.store.queue.run(async () => {
         if (!this.disposed) await this.append({ role: 'system', text: sessionChangedMessage });
       }) : undefined,
@@ -1473,22 +1474,25 @@ export class SecretarySlot {
         const runnable = config.enabled && Boolean(config.identity || config.harness);
         this.bootRecoveryPending = await this.item.hasRecovery();
         this.syncFallbackPause(config);
+        const teamReviews = (await this.item.readApprovals()).filter(row =>
+          row.kind === 'team-plan' && row.status === 'pending' && row.userOnly === false);
+        const pending = await this.turns.clearDisk({ preserveLocal: true, preserveUnsent: runnable, reviewsOnly: this.fallbackPaused });
         if (this.fallbackPaused) {
           await this.turns.restoreQueued(this.sessionEpoch);
-          return { config, pending: [], runnable, hasRetained: false };
+          return { config, pending, runnable, hasRetained: false, teamReviews };
         }
-        const pending = await this.turns.clearDisk({ preserveLocal: true, preserveUnsent: runnable });
         const hasRetained = runnable && (await this.item.readPendingTurns()).some(turn => !turn.sent && !turn.escalation && !turn.patrol);
-        return { config, pending, runnable, hasRetained };
+        return { config, pending, runnable, hasRetained, teamReviews };
       });
       if (!cold) return;
-      const { config, pending, runnable, hasRetained } = cold;
+      const { config, pending, runnable, hasRetained, teamReviews } = cold;
+      await Promise.all(teamReviews.map(row => this.handoffTeamProposal?.(row.id)));
       if (config.fallbackRun?.stopped) {
         await this.checkFallback?.('queued');
         return;
       }
       await Promise.all(pending.flatMap(turn => [
-        this.turns.handoff(turn.escalation, sessionChangedMessage), this.turns.handoffBoundaryReview(turn),
+        this.turns.handoff(turn.escalation, sessionChangedMessage), this.turns.handoffReviews(turn),
       ]));
       if (pending.length) await this.store.queue.run(async () => {
         if (!this.disposed) await this.append({ role: 'system', text: sessionChangedMessage });

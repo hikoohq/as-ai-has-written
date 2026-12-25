@@ -1651,6 +1651,11 @@ export function SecretaryView({
             });
           } else if (rawData?.ok === true && typeof rawData.latencyMs === "number") {
             detailText = t("written.sec.approval.governedLatency", "网关已连通（{ms} ms）", { ms: rawData.latencyMs });
+          } else if (rawData?.deliveryMode === "unverified") {
+            detailText =
+              i18n.get() === "en"
+                ? "Delivery unverified. Check the specialist secretary session before deciding whether to resend."
+                : approved.result?.summary || "送达尚未确认。请先查看专项秘书会话，确认未收到后再决定是否重发。";
           } else if (i18n.get() !== "en" && approved.result?.summary && approved.result.summary !== "操作完成。") {
             detailText = approved.result.summary;
           }

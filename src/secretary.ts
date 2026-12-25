@@ -211,16 +211,12 @@ export class Secretary {
   private slot(id: string) {
     const existing = this.slots.get(id);
     if (existing) return existing;
-    const slot = new SecretarySlot(id, this.registry, this.chat, this.idleWatch, this.logger, this.liveTurns, this.askUser,
-      (text, replyTo, attachments) => this.onChannelMessage?.(id, text, replyTo, attachments), (messageId, outcome) => {
-        this.onChannelFailure?.(id, messageId, outcome);
-        void slot.item.findChatMessage(messageId).then(row => {
-          const proposalId = row?.kind === 'team-plan' ? row.teamProposal?.proposalId : undefined;
-          if (proposalId) return this.handoffTeamProposalToUser(slot, proposalId);
-        }).catch(error => this.logger.error('Could not hand off an approval to the user.', { secretaryId: id, message: String(error) }));
-      }, trigger => this.fallback?.reconcile(id, trigger) ?? Promise.resolve(), this.historianMode,
+    const slot: SecretarySlot = new SecretarySlot(id, this.registry, this.chat, this.idleWatch, this.logger, this.liveTurns, this.askUser,
+      (text, replyTo, attachments) => this.onChannelMessage?.(id, text, replyTo, attachments),
+      (messageId, outcome) => this.onChannelFailure?.(id, messageId, outcome),
+      trigger => this.fallback?.reconcile(id, trigger) ?? Promise.resolve(), this.historianMode,
       (turn, requeue) => this.fallback?.runtimeTurn(id, turn, requeue) ?? Promise.resolve(undefined),
-      active => this.onSessionProblem?.(id, active));
+      active => this.onSessionProblem?.(id, active), proposalId => this.handoffTeamProposalToUser(slot, proposalId));
     this.slots.set(id, slot);
     return slot;
   }
@@ -355,7 +351,8 @@ export class Secretary {
       ...(soulSummary && { soulSummary }),
       fromMarket: Boolean(config[MARKET_MARKER] || adoptedSecretaries.has(config.id)),
       ...profileLabels(config, tags),
-      pendingApprovals: pendingApprovalCount(approvals.filter(row => isSecretaryApprovalVisible(row, this.historianMode))),
+      pendingApprovals: pendingApprovalCount(approvals.filter(row => isSecretaryApprovalVisible(row, this.historianMode) &&
+        !(approvalMode === 'auto-all' && row.kind === 'team-plan' && row.userOnly === false))),
       ...(pendingQuestions > 0 && { pendingQuestions }),
       groupCount, state: config.enabled ? session.state : 'disabled',
       ...(config.enabled && session.sessionId && { sessionId: session.sessionId }), ...(metrics && { metrics }),

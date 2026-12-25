@@ -105,7 +105,8 @@ export class SecretaryTurns {
     private readonly onIdle?: () => void, private readonly beforeDispatch?: (turn: PersistedTurn) => Promise<boolean | void>,
     private readonly isDisposed = () => false,
     private readonly checkRuntime?: (turn: RuntimeTurnObservation, requeue: () => Promise<boolean>) => Promise<RuntimeFallbackOutcome>,
-    private readonly hasActiveSession = () => false) {}
+    private readonly hasActiveSession = () => false,
+    private readonly handoffTeamProposal?: (proposalId: string) => Promise<void>) {}
 
   private get queue() { return this.chat.store.queue; }
   get busy() { return this.pending.size > 0 || !!this.unknownSessionId; }
@@ -270,6 +271,7 @@ export class SecretaryTurns {
         ...(entry.kind === 'scheduled-task' && { scheduledTask: true }),
         ...(patrolWorkspaceIds && { patrolWorkspaceIds }), ...(row.groupReply && { groupReplyWorkspaceId: row.groupReply.workspaceId }),
         ...(row.boundaryApproval && { boundaryApproval: row.boundaryApproval }),
+        ...(row.teamProposal && { teamProposal: row.teamProposal }),
         ...(row.channelSource && { channelSource: row.channelSource }),
         ...(row.dispatchSource && { dispatchSource: row.dispatchSource }),
         ...(row.attachments && { attachments: row.attachments }), ...(row.mediaAttachments && { mediaAttachments: row.mediaAttachments }),
@@ -382,12 +384,15 @@ export class SecretaryTurns {
     this.unknownSessionId = undefined;
   }
 
-  async clearDisk({ preserveLocal = false, preserveUnsent = false } = {}) {
+  async clearDisk({ preserveLocal = false, preserveUnsent = false, reviewsOnly = false } = {}) {
     if (this.isDisposed()) return [];
     return this.item.withWriteLock(async () => {
       const pending = await this.item.readPendingTurns();
-      const keep = (turn: PersistedTurn) => (preserveLocal && this.pending.has(turn.messageId)) ||
-        (preserveUnsent && !turn.sent && !turn.escalation && !turn.patrol);
+      const keep = (turn: PersistedTurn) => {
+        if (preserveLocal && this.pending.has(turn.messageId)) return true;
+        if (turn.teamProposal?.userOnly === false) return false;
+        return reviewsOnly || (preserveUnsent && !turn.sent && !turn.escalation && !turn.patrol);
+      };
       const retained = pending.filter(keep), discarded = pending.filter(turn => !keep(turn));
       if (discarded.length) await this.item.savePendingTurns(retained);
       return discarded;
@@ -714,7 +719,9 @@ export class SecretaryTurns {
     void Promise.resolve(this.onReply?.(text, messageId, attachments)).catch(this.log);
   }
 
-  async handoffBoundaryReview(turn: PersistedTurn, revoked = false) {
+  async handoffReviews(turn: PersistedTurn, { boundary = true, revoked = false } = {}) {
+    if (turn.teamProposal?.userOnly === false) await this.handoffTeamProposal?.(turn.teamProposal.proposalId).catch(this.log);
+    if (!boundary) return;
     if (!turn.boundaryApproval) return;
     const { workspaceId, approvalId } = turn.boundaryApproval, approvals = this.chat.boundaryApprovals;
     await (revoked ? approvals.routeReview(workspaceId, approvalId, this.item.id)
@@ -722,10 +729,12 @@ export class SecretaryTurns {
   }
 
   private async publishReply(turn: PersistedTurn, { entry, failure, attachments, interrupted, reviewRevoked }: Reply) {
-    if (entry?.role === 'secretary') this.notifyReply(entry.text, turn.messageId, attachments);
-    else if (failure && !turn.escalation) this.onFailure?.(turn.messageId, failure.outcome);
+    if (!turn.dispatchSource) {
+      if (entry?.role === 'secretary') this.notifyReply(entry.text, turn.messageId, attachments);
+      else if (failure && !turn.escalation) this.onFailure?.(turn.messageId, failure.outcome);
+    }
     if (failure) await this.handoff(turn.escalation, failure.message);
-    if (failure || interrupted || reviewRevoked) await this.handoffBoundaryReview(turn, reviewRevoked);
+    await this.handoffReviews(turn, { boundary: Boolean(failure || interrupted || reviewRevoked), revoked: reviewRevoked });
   }
 
   private rememberAsyncReply(replyId: string) {
@@ -758,7 +767,7 @@ export class SecretaryTurns {
         return;
       }
       this.changed();
-      this.notifyReply(text, reply.attachments?.length ? turn?.messageId : undefined, reply.attachments);
+      if (!turn?.dispatchSource) this.notifyReply(text, reply.attachments?.length ? turn?.messageId : undefined, reply.attachments);
     }).catch(error => {
       if (!wrote) this.seenAsyncReplies.delete(replyId);
       this.log(error);

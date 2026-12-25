@@ -23,6 +23,14 @@ export type SecretaryAction = {
 type ActionSpec = readonly [action: string, title: string, method?: string, fixedParams?: Params];
 const levels = ['read', 'routine', 'high'] as const;
 const FORCED_HUMAN_APPROVAL_ACTIONS = new Set(['gateways.save', 'gateways.delete', 'gateway.network.save']);
+
+export function marketInstallApproval(params: Params) {
+  const packageId = typeof params.id === 'string' ? params.id : '';
+  const options = params.options as { providers?: unknown; routes?: unknown } | undefined;
+  const configured = (value: unknown) => value !== null && typeof value === 'object' && Object.keys(value).length > 0;
+  if (packageId.startsWith('provider-presets/') || configured(options?.providers) || configured(options?.routes)) return 'required';
+  return /^[^/]+-templates\//.test(packageId) ? 'preview' : 'automatic';
+}
 const chiefActions = new Set([
   'templates.setUserTags', 'relay.delete', 'relay.get', 'preferences.get', 'relay.stop',
   'app.restart', 'autostart.get', 'templates.delete', 'relay.create', 'relay.updatePolicy',

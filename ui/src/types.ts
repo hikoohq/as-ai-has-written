@@ -796,6 +796,109 @@ export interface MainSectionNavPayload {
   selectedHarnessId?: string;
   cwd?: string;
   firstTask?: string;
+  quickSwitchIndex?: number;
+}
+
+export interface QuickSwitchRequest {
+  index: number;
+  seq: number;
+}
+
+export const QUICK_SWITCH_HINT_DELAY_MS = 150;
+const QUICK_SWITCH_DIGIT_CODE_RE = /^Digit([1-9])$/;
+
+export function isMacShortcutPlatform(platform?: string): boolean {
+  const resolved =
+    platform ??
+    (typeof navigator !== "undefined" ? navigator.platform : undefined) ??
+    (typeof process !== "undefined" ? process.platform : "");
+  return /mac|darwin/i.test(resolved);
+}
+
+export function matchQuickSwitchDigitEvent(
+  event: Pick<
+    KeyboardEvent,
+    "type" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "code" | "repeat" | "defaultPrevented"
+  > & { isComposing?: boolean; keyCode?: number },
+  platform?: string,
+): number | null {
+  if (event.type !== "keydown") return null;
+  if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return null;
+  if (event.altKey || event.shiftKey) return null;
+  const isMac = isMacShortcutPlatform(platform);
+  const hasPrimaryMod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  if (!hasPrimaryMod) return null;
+  const match = QUICK_SWITCH_DIGIT_CODE_RE.exec(event.code);
+  return match ? Number(match[1]) : null;
+}
+
+export function isQuickSwitchModifierKey(
+  event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey"> & { isComposing?: boolean },
+  platform?: string,
+): boolean {
+  if (event.isComposing || event.altKey || event.shiftKey) return false;
+  const isMac = isMacShortcutPlatform(platform);
+  return isMac
+    ? event.key === "Meta" && !event.ctrlKey
+    : event.key === "Control" && !event.metaKey;
+}
+
+export function hasBlockingTopModal(doc?: Document | null): boolean {
+  const target = doc ?? (typeof document !== "undefined" ? document : null);
+  if (!target || typeof target.querySelector !== "function") return false;
+  return Boolean(
+    target.querySelector(
+      '[role="dialog"][aria-modal="true"], [role="alertdialog"], .sp-modal-backdrop, .sp-drawer-backdrop',
+    ),
+  );
+}
+
+export interface VisibleQuickSwitchBuckets<T> {
+  pinned: readonly T[];
+  secretary: readonly T[];
+  group: readonly T[];
+  relayWorkspaceGroups: readonly { expanded: boolean; entries: readonly T[] }[];
+  cli: readonly T[];
+  external: readonly T[];
+  archived: readonly T[];
+  sortableOrder: readonly SidebarSortableSectionId[];
+  sectionOpen: Readonly<Record<"pinned" | SidebarSortableSectionId | "archived", boolean>>;
+  limit?: number;
+}
+
+/**
+ * Collects up to `limit` (default 9) top-level visible sidebar sessions in exact rendered order:
+ * expanded pinned -> expanded user-ordered sections (with expanded relay workspace groups) -> expanded archived.
+ */
+export function collectVisibleQuickSwitchEntries<T>(buckets: VisibleQuickSwitchBuckets<T>): T[] {
+  const max = buckets.limit ?? 9;
+  const out: T[] = [];
+  const push = (list: readonly T[]) => {
+    for (const item of list) {
+      if (out.length >= max) return;
+      out.push(item);
+    }
+  };
+  if (buckets.pinned.length > 0 && buckets.sectionOpen.pinned) {
+    push(buckets.pinned);
+  }
+  for (const section of buckets.sortableOrder) {
+    if (out.length >= max) break;
+    if (!buckets.sectionOpen[section]) continue;
+    if (section === "secretary") push(buckets.secretary);
+    else if (section === "group") push(buckets.group);
+    else if (section === "relay") {
+      for (const group of buckets.relayWorkspaceGroups) {
+        if (out.length >= max) break;
+        if (group.expanded) push(group.entries);
+      }
+    } else if (section === "cli") push(buckets.cli);
+    else if (section === "external") push(buckets.external);
+  }
+  if (out.length < max && buckets.archived.length > 0 && buckets.sectionOpen.archived) {
+    push(buckets.archived);
+  }
+  return out;
 }
 
 export type OnboardingCreateSecretaryRequest = {

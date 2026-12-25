@@ -49,7 +49,8 @@ const sessionClosedError = /(?:session is closed|transport closed)\.?$/i;
 function sendReceipt(result?: HarnessTurnResult): Receipt {
   const denied = sandboxWriteDenial(result?.error);
   if (denied) return { status: 'failed', reason: sandboxWriteDeniedMessage, xDeliveryError: denied };
-  if (result?.error && result.complete !== true && !runtimeTurnInterrupted(result.error))
+  if (runtimeTurnInterrupted(result?.error)) return { status: 'delivered', reason: deliveryInterruptedMessage };
+  if (result?.error && result.complete !== true)
     return { status: 'failed', reason: sanitizeRuntimeErrorSummary(result.error) || deliveryInterruptedMessage };
   const status = deliveryResult(result);
   const reason = status === 'failed' ? deliveryIssue(undefined, false).reason
@@ -407,7 +408,8 @@ export class DeliveryQueue {
     }
     if (batch?.attempts.length) {
       const receipt: Receipt = event.type === 'turn-failed'
-        ? { status: 'failed', reason: sanitizeRuntimeErrorSummary(event.error) || deliveryUnverifiedMessage, xTurnId: turnId }
+        ? runtimeTurnInterrupted(event.error) ? { status: 'delivered', reason: deliveryInterruptedMessage }
+          : { status: 'failed', reason: sanitizeRuntimeErrorSummary(event.error) || deliveryUnverifiedMessage, xTurnId: turnId }
         : sendReceipt(event.result);
       await this.finishQueued(workspaceId, batch.memberId, batch.attempts, () => receipt, { advanceCursor: true });
     }
@@ -863,10 +865,15 @@ export class DeliveryQueue {
       const reported = terminal && runtimeTerminal(sessionId, terminal);
       const response = runtimeResult(sessionId, messageId, result);
       const outcome = response?.failed ? response : reported?.failed ? reported : response ?? reported;
+      const interrupted = [caught?.error, response?.error, reported?.error].some(runtimeTurnInterrupted);
+      if (interrupted) {
+        failure = undefined;
+        queuedReason = undefined;
+      }
       const stopped = this.members.isIntentionalClose(sessionId) &&
         sessionClosedError.test(caught?.error ?? outcome?.error ?? '');
       let requeued = false;
-      const runtime = !stopped && queuedReason === undefined ? await this.reconcileRuntimeTurn(workspaceId, memberId, caught ?? outcome, async () => {
+      const runtime = !interrupted && !stopped && queuedReason === undefined ? await this.reconcileRuntimeTurn(workspaceId, memberId, caught ?? outcome, async () => {
         await this.requeueRuntimeBatch(workspaceId, memberId, messageId, batch.attempts);
         requeued = true;
       }) : undefined;
@@ -908,8 +915,9 @@ export class DeliveryQueue {
           queuedReason = undefined;
           failure = undefined;
         }
-        if (result && !result.accepted) failure = { sessionId, ...deliveryIssue(undefined, false, 'DELIVERY_REJECTED') };
+        if (!interrupted && result && !result.accepted) failure = { sessionId, ...deliveryIssue(undefined, false, 'DELIVERY_REJECTED') };
         await this.finish(snapshot, memberId, batch.attempts, ({ previousReason }) => {
+          if (interrupted) return { status: 'delivered', reason: deliveryInterruptedMessage };
           if (queuedReason) return { status: 'queued', reason: mustDeliverBehindCursor(previousReason) || waitsForIdle(previousReason)
             ? previousReason : queuedReason };
           if (outcome?.failed && outcome.error && !runtimeTurnInterrupted(outcome.error) && !result?.error) {

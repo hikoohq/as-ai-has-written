@@ -513,7 +513,7 @@ export class ChannelBridge {
         if (provider && event?.accountId && event.state) {
           const previous = provider.states.get(event.accountId) ?? provider.accounts?.get(event.accountId)?.state;
           provider.states.set(event.accountId, event.state);
-          if (event.state === 'connected' && previous !== 'connected') this.clearDeliveryFailures(pluginId, event.accountId);
+          if (event.state === 'connected' && previous !== 'connected') this.clearDeliveryFailures(pluginId, event.accountId, undefined, true);
         }
         this.refresh(pluginId, event?.accountId);
       });
@@ -687,17 +687,17 @@ export class ChannelBridge {
     return this.providers.get(pluginId)?.displayName || BUILTIN_CHANNELS[pluginId]?.displayName || pluginId;
   }
 
-  private clearDeliveryFailures(pluginId: string, accountId?: string, externalChatId?: string) {
+  private clearDeliveryFailures(pluginId: string, accountId?: string, externalChatId?: string, accountOnly = false) {
     const accountMatches = (route: DeliveryRoute) => route.pluginId === pluginId &&
       (accountId === undefined || route.accountId === undefined || route.accountId === accountId);
-    const chatMatches = (route: DeliveryRoute) => externalChatId === undefined ||
-      route.externalChatId === undefined || route.externalChatId === externalChatId;
+    const chatMatches = (route: DeliveryRoute) => route.externalChatId === undefined ||
+      (!accountOnly && (externalChatId === undefined || route.externalChatId === externalChatId));
     for (const [key, { route }] of this.suppressedFailures) {
       if (accountMatches(route) && chatMatches(route)) this.suppressedFailures.delete(key);
     }
     for (const pending of this.pendingDeliveries) {
       if (accountMatches(pending)) {
-        if (chatMatches(pending)) pending.recovered = 'chat';
+        if (!accountOnly && chatMatches(pending)) pending.recovered = 'chat';
         else pending.recovered ??= 'account';
       }
     }

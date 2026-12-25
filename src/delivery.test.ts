@@ -365,6 +365,29 @@ test('stateless members debounce reclaim after group and direct turns and reopen
   assert.equal((await status()).memoryMode, 'continuous');
 });
 
+test('a runtime interruption returns a stateless seat to idle and reclaims that session', { timeout: 5000 }, async t => {
+  const f = await secretaryFixture(t), workspaceId = 'main', memberId = 'lead';
+  await f.rpc('groups.update', { workspaceId, group: { ...secretaryGroup,
+    members: [{ ...secretaryGroup.members[0], memoryMode: 'stateless' }] } });
+  const { id: sessionId } = await f.rpc<{ id: string }>('members.start', { workspaceId, memberId });
+  let reclaimScheduled = false;
+  const schedule = Members.prototype.scheduleIdleReclaim;
+  t.mock.method(Members.prototype, 'scheduleIdleReclaim', async function (this: Members, ...args: Parameters<typeof schedule>) {
+    await schedule.apply(this, args);
+    if (args[2] === sessionId) reclaimScheduled = true;
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const messageId = 'native-interruption';
+  f.emit(sessionId, { type: 'turn-started', messageId });
+  f.emit(sessionId, { type: 'turn-failed', messageId, error: 'Turn interrupted.' });
+  await until(() => reclaimScheduled);
+  const status = async () => (await f.rpc<Awaited<ReturnType<Members['status']>>>('members.status', { workspaceId }))[0].status.state;
+  assert.equal(await status(), 'idle');
+  t.mock.timers.tick(2000);
+  await until(async () => (await status()) === 'stopped');
+  assert.equal(f.called('harness.closeSession').filter(row => row.sessionId === sessionId).length, 1);
+});
+
 test('stopping a member after its reply preserves the confirmed group receipt', { timeout: 5000 }, async t => {
   const f = await secretaryFixture(t);
   const workspaceId = 'main', memberId = 'reviewer';
@@ -1205,7 +1228,7 @@ test('chat.resend requires confirmation for unverified steering, including legac
   }
 });
 
-test('an interrupted native send cannot be resent without confirmation after reload', async t => {
+test('native interruption stays neutral across reload and other failures require resend confirmation', async t => {
   const { rpc, reload, emit } = await secretaryFixture(t), workspaceId = 'main', to = 'lead';
   const { id: sessionId } = await rpc<{ id: string }>('members.start', { workspaceId, memberId: to });
   const attempts: { id: string; result: ReturnType<typeof deferred<HarnessTurnResult>> }[] = [], call = Members.prototype.call;
@@ -1216,23 +1239,33 @@ test('an interrupted native send cannot be resent without confirmation after rel
     return result.promise;
   });
   const page = () => rpc<{ events: GroupEvent[]; sending: string[] }>('chat.list', { workspaceId });
-  for (const restart of [false, true]) {
+  const cases = [
+    { restart: false, error: 'Turn interrupted.', status: 'delivered' },
+    { restart: true, error: 'Turn interrupted.', status: 'delivered' },
+    { restart: true, error: 'Connection lost.', status: 'failed' },
+  ] as const;
+  for (const { restart, error, status } of cases) {
     const next = attempts.length;
     const { messageId } = await rpc<{ messageId: string }>('chat.send', { workspaceId, text: 'Run this work once', mentions: [to] });
     await until(() => attempts.length > next);
     const { id, result } = attempts[next];
-    const error = 'Turn interrupted.', text = 'Partial output';
+    const text = 'Partial output';
     emit(sessionId, { type: 'turn-started', messageId: id });
     emit(sessionId, { type: 'text-delta', messageId: id, delta: text });
     if (restart) await reload();
     emit(sessionId, { type: 'turn-failed', messageId: id, error });
     result.resolve({ messageId: id, nativeSessionId: 'thread', accepted: true, complete: false, error, text });
     const receipt = async () => deliveries((await page()).events).get(pair(messageId, to));
-    await until(async () => (await receipt())?.status === (restart ? 'failed' : 'delivered') && !(await page()).sending.includes(to));
+    await until(async () => (await receipt())?.status === status && !(await page()).sending.includes(to));
     const saved = await receipt();
     await assert.rejects(rpc('chat.resend', { workspaceId, messageId, to }),
-      restart ? { details: { code: 'RESEND_CONFIRMATION_REQUIRED' } } : { code: 'INVALID_ARGUMENT' });
-    if (restart) assert.equal(saved?.xTurnId, id);
+      status === 'failed' ? { details: { code: 'RESEND_CONFIRMATION_REQUIRED' } } : { code: 'INVALID_ARGUMENT' });
+    if (status === 'failed') {
+      assert.equal(saved?.xTurnId, id);
+      assert.equal(saved?.reason, error);
+    } else {
+      assert.match(saved?.reason ?? '', /回复意外中断。请先查看对应会话/);
+    }
     assert.deepEqual(await receipt(), saved);
     assert.equal(attempts.length, next + 1);
   }

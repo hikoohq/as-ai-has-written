@@ -69,17 +69,21 @@ import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
 import {
   cliGroupListKey,
   cliGroupSelection,
+  collectVisibleQuickSwitchEntries,
   encodeSecretaryIdentityKey,
   formatCompactRelativeTime,
   formatRunDuration,
   groupCoSecretaryIds,
   groupLifecycle,
   groupListKey,
+  hasBlockingTopModal,
   Icon,
   isErrorSessionState,
   isGroupArchived,
+  isQuickSwitchModifierKey,
   labelForSecretaryState,
   memberDisplayName,
+  QUICK_SWITCH_HINT_DELAY_MS,
   relayListKey,
   relaySelection,
   resolveMemberIdentity,
@@ -92,6 +96,7 @@ import {
   type GroupSummary,
   type IdleAlertItem,
   type ListPrefs,
+  type QuickSwitchRequest,
   type RelayThreadSummary,
   type SecretarySummary,
   type StandardIdentityItem,
@@ -214,7 +219,11 @@ export interface SessionListPaneProps {
   search: string;
   visible: boolean;
   listVisible?: boolean;
+  loaded?: boolean;
   revealSeq?: number;
+  quickSwitchRequest?: QuickSwitchRequest | null;
+  onQuickSwitchHandled?: (seq: number) => void;
+  onQuickSwitchFocusComposer?: (kind: SidebarEntry["kind"]) => void;
   busyKeys: ReadonlySet<string>;
   unreadKeys?: ReadonlySet<string>;
   onSelectGroup: (workspaceId: string) => void;
@@ -427,6 +436,7 @@ const SessionRow = memo(function SessionRow({
   panelId,
   onToggleExpand,
   timeText,
+  quickSwitchIndex,
   onSelect,
   onQuickAction,
   onOpenMenu,
@@ -444,6 +454,7 @@ const SessionRow = memo(function SessionRow({
   panelId?: string;
   onToggleExpand?: (rowId: string) => void;
   timeText: string;
+  quickSwitchIndex?: number;
   onSelect: (key: string, subId?: string) => void;
   onQuickAction: (key: string) => void;
   onOpenMenu: (key: string, anchor: HTMLElement) => void;
@@ -569,10 +580,16 @@ const SessionRow = memo(function SessionRow({
                     <Icon name="pin" />
                   </span>
                 )}
-                {timeText && (
-                  <span className={`wsl-time-slot${workingTime ? " is-working" : ""}`}>
-                    {timeText}
-                  </span>
+                {quickSwitchIndex !== undefined ? (
+                  <kbd className="wsl-quick-index" data-quick-index={quickSwitchIndex} aria-hidden="true">
+                    {quickSwitchIndex}
+                  </kbd>
+                ) : (
+                  timeText && (
+                    <span className={`wsl-time-slot${workingTime ? " is-working" : ""}`}>
+                      {timeText}
+                    </span>
+                  )
                 )}
               </span>
               <span className="wsl-line2" data-tone={entry.summaryTone}>
@@ -653,10 +670,16 @@ const SessionRow = memo(function SessionRow({
                   <Icon name="pin" />
                 </span>
               )}
-              {timeText && (
-                <span className={`wsl-time-slot${workingTime ? " is-working" : ""}`}>
-                  {timeText}
-                </span>
+              {quickSwitchIndex !== undefined ? (
+                <kbd className="wsl-quick-index" data-quick-index={quickSwitchIndex} aria-hidden="true">
+                  {quickSwitchIndex}
+                </kbd>
+              ) : (
+                timeText && (
+                  <span className={`wsl-time-slot${workingTime ? " is-working" : ""}`}>
+                    {timeText}
+                  </span>
+                )
               )}
             </span>
 
@@ -771,7 +794,11 @@ export function SessionListPane({
   search,
   visible,
   listVisible,
+  loaded = true,
   revealSeq = 0,
+  quickSwitchRequest,
+  onQuickSwitchHandled,
+  onQuickSwitchFocusComposer,
   busyKeys,
   unreadKeys,
   onSelectGroup,
@@ -2122,6 +2149,118 @@ export function SessionListPane({
 
   const activeMenuEntry = menuState ? (entryByKey.get(menuState.key) ?? null) : null;
 
+  const quickSwitchEntries = useMemo(() => {
+    const relayBuckets = relayWorkspaceGroups.map((group) => {
+      const hasSelectedEntry =
+        selectedId !== null && group.entries.some((entry) => entry.selectionId === selectedId);
+      const expanded = isRelayWorkspaceExpanded({
+        workspaceId: group.workspaceId,
+        collapsedIds: collapsedRelayWorkspaces,
+        hasQuery,
+        hasSelectedEntry,
+        selectedId,
+        revealSeq,
+        manualCollapseOverride: manualRelayCollapse,
+      });
+      return { expanded, entries: group.entries };
+    });
+    return collectVisibleQuickSwitchEntries({
+      pinned: pinnedItems,
+      secretary: secretaryItems,
+      group: groupItems,
+      relayWorkspaceGroups: relayBuckets,
+      cli: cliItems,
+      external: externalItems,
+      archived: archivedItems,
+      sortableOrder,
+      sectionOpen,
+      limit: 9,
+    });
+  }, [
+    pinnedItems,
+    secretaryItems,
+    groupItems,
+    relayWorkspaceGroups,
+    selectedId,
+    collapsedRelayWorkspaces,
+    hasQuery,
+    revealSeq,
+    manualRelayCollapse,
+    cliItems,
+    externalItems,
+    archivedItems,
+    sortableOrder,
+    sectionOpen,
+  ]);
+
+  const quickSwitchIndexByKey = useMemo(
+    () => new Map(quickSwitchEntries.map((entry, idx) => [entry.key, idx + 1])),
+    [quickSwitchEntries],
+  );
+
+  const [showQuickSwitchHints, setShowQuickSwitchHints] = useState(false);
+
+  useEffect(() => {
+    if (!effectiveListVisible) {
+      setShowQuickSwitchHints(false);
+      return;
+    }
+    let timer: number | null = null;
+    const clearHints = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      setShowQuickSwitchHints(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isQuickSwitchModifierKey(event)) {
+        if (event.repeat || timer !== null) return;
+        if (hasBlockingTopModal(document)) return;
+        timer = window.setTimeout(() => {
+          timer = null;
+          if (!document.hidden && !hasBlockingTopModal(document)) {
+            setShowQuickSwitchHints(true);
+          }
+        }, QUICK_SWITCH_HINT_DELAY_MS);
+        return;
+      }
+      clearHints();
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "Meta" || event.key === "Control" || (!event.metaKey && !event.ctrlKey)) {
+        clearHints();
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) clearHints();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("blur", clearHints);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearHints();
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("blur", clearHints);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [effectiveListVisible]);
+
+  const lastQuickSwitchSeqRef = useRef(0);
+  useEffect(() => {
+    if (!quickSwitchRequest || !loaded) return;
+    if (quickSwitchRequest.seq === lastQuickSwitchSeqRef.current) return;
+    lastQuickSwitchSeqRef.current = quickSwitchRequest.seq;
+    setShowQuickSwitchHints(false);
+    onQuickSwitchHandled?.(quickSwitchRequest.seq);
+    const target = quickSwitchEntries[quickSwitchRequest.index - 1];
+    if (!target) return;
+    target.onSelect();
+    onQuickSwitchFocusComposer?.(target.kind);
+  }, [quickSwitchRequest, loaded, quickSwitchEntries, onQuickSwitchHandled, onQuickSwitchFocusComposer]);
+
   const renderRow = (entry: SidebarEntry, showKindGlyph = false, nested = false) => {
     const hasSubItems = Boolean(entry.subItems && entry.subItems.length > 0 && entry.collapseRowId);
     const expanded = hasSubItems
@@ -2163,6 +2302,7 @@ export function SessionListPane({
             ? formatRunDuration(entry.activeSince, nowMs)
             : formatCompactRelativeTime(entry.lastActivityAt, nowMs)
         }
+        quickSwitchIndex={showQuickSwitchHints ? quickSwitchIndexByKey.get(entry.key) : undefined}
         onSelect={handleSelect}
         onQuickAction={handleQuickAction}
         onOpenMenu={handleOpenMenu}

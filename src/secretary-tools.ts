@@ -15,7 +15,7 @@ import { memberDisplayName, memberRef, messageMemberIds, pendingBatch, resolveMe
 import { quotaWarning, scopedQuota } from './quota.js';
 import {
   actionParams, assertActionWorkspace, assertCurrentActionApproval, assertIdleScope, assertManagedGroup, executeSecretaryAction, governedActionDraft,
-  listSecretaryActions, needsActionApproval, redactSecretaryAction, requireCreateGroupWorkspaceAccess,
+  listSecretaryActions, marketInstallApproval, needsActionApproval, redactSecretaryAction, requireCreateGroupWorkspaceAccess,
   requireGroupActionMember, requireSecretaryAction,
   type SecretaryAction, type SecretaryActionContext, type SecretaryActionServices,
 } from './secretary-actions.js';
@@ -324,7 +324,13 @@ function firstResultText(...values: unknown[]) {
   }
 }
 
-function governedResult(value: unknown): NonNullable<SecretaryApproval['result']> {
+function dispatchUnverified(action: string | undefined, value: unknown) {
+  return action === 'secretary.dispatch' && value !== null && typeof value === 'object' &&
+    'deliveryMode' in value && value.deliveryMode === 'unverified'
+    ? '送达尚未确认。请先查看专项秘书会话，确认未收到后再决定是否重发。' : undefined;
+}
+
+function governedResult(value: unknown, action?: string): NonNullable<SecretaryApproval['result']> {
   const { sanitized } = redactSecretaryAction(value);
   const data = sanitized && typeof sanitized === 'object' ? sanitized as Record<string, unknown> : {};
   if (data.ok === false) {
@@ -334,7 +340,7 @@ function governedResult(value: unknown): NonNullable<SecretaryApproval['result']
     const error = [code, message].filter(item => typeof item === 'string' && item.trim()).join('：');
     return { error: error || '操作未完成。', data: sanitized };
   }
-  let summary = firstResultText(data.summary, data.message);
+  let summary = dispatchUnverified(action, value) ?? firstResultText(data.summary, data.message);
   if (!summary && Array.isArray(data.models)) {
     const names = data.models.slice(0, 3).map(model => model?.name ?? model?.id)
       .filter(name => typeof name === 'string' && name.trim());
@@ -409,11 +415,11 @@ async function executeClaimedApproval(deps: SecretaryToolsDeps, approval: Secret
           if (!planned) throw plannedWorkspaceUnavailable();
           const parent = workspace.storageParentDir === undefined ? undefined : requiredText(workspace.storageParentDir, 'storageParentDir');
           const location = await approvedWorkspaceLocation(store.home, planned, parent);
-          approval.result = governedResult(await execute(withWorkspaceParams(action.action, params, location)));
+          approval.result = governedResult(await execute(withWorkspaceParams(action.action, params, location)), action.action);
         } else {
           const result = await execute(params);
           skipped = skippedBoundaryDecision(action, result);
-          approval.result = governedResult(result);
+          approval.result = governedResult(result, action.action);
         }
       } else {
         approval.result = await applySetupApproval(deps, approval);
@@ -429,7 +435,8 @@ async function executeClaimedApproval(deps: SecretaryToolsDeps, approval: Secret
     approval.decidedAt = new Date().toISOString();
     if (deps.isDisposed()) return error;
     const status = approval.result.error ? '执行失败：' + approval.result.error
-      : governed ? skipped ?? '已执行：' + approval.result.summary : setupResultText(approval);
+      : governed ? skipped ?? dispatchUnverified(governed.action.action, approval.result.data) ?? '已执行：' + approval.result.summary
+        : setupResultText(approval);
     await store.queue.run(async () => {
       if (deps.isDisposed()) return;
       const approvals = await deps.item.readApprovals();
@@ -461,7 +468,7 @@ async function assertGovernedInputAccess(
 }
 
 async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolInput<'invoke_hikoo_action'>, recordId: string) {
-  const ready = await deps.chat.store.queue.run(async () => {
+  const prepare = (previewRequiresApproval?: boolean) => deps.chat.store.queue.run(async () => {
     const { config, isChief } = await deps.requireToolSession(recordId);
     const inputParams = input.params ?? {};
     const action = requireSecretaryAction(config, input.action, isChief, inputParams, deps.historianMode);
@@ -476,7 +483,18 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     await assertActionWorkspace(deps.chat.store, action, params, context);
     const boundary = await assertGovernedInputAccess(deps, config, isChief, action.action, params);
     if (boundary && boundary.status !== 'pending') return { skipped: boundaryApprovalAlreadyDecided(boundary) };
-    if (action.level === 'read' || !needsActionApproval(config, action)) return { action, params, draft, context };
+    if (action.level === 'read') return { action, params, draft, context };
+    const marketDraft = action.action === 'market.install' ? governedActionDraft(action, params) : undefined;
+    if (marketDraft && !marketDraft.hasEphemeralSecret && !input.reason?.trim()) {
+      throw invalidArgument('market.install requires a non-empty reason explaining the target and purpose.');
+    }
+    const marketApproval = marketDraft && marketInstallApproval(params);
+    const needsApproval = needsActionApproval(config, action) || marketApproval === 'required' || previewRequiresApproval === true;
+    if (!needsApproval && marketApproval === 'preview' && previewRequiresApproval === undefined) {
+      const { previewId, ...request } = params;
+      return { preview: { action: requireSecretaryAction(config, 'market.preview', isChief, request, deps.historianMode), request, context, previewId } };
+    }
+    if (!needsApproval) return { action, params, draft, context };
     const workspace = workspaceForDefaultDirectory(action.action, params);
     let plannedRootPath: string | undefined;
     let approvalParams = params;
@@ -489,39 +507,50 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
       plannedRootPath = plan.plannedRootPath;
       approvalParams = withWorkspaceParams(action.action, params, { id: plan.id });
     }
-    const governedAction = { ...governedActionDraft(action, approvalParams), ...(plannedRootPath && { plannedRootPath }) };
-    if (action.action === 'market.install' && !governedAction.hasEphemeralSecret && !input.reason?.trim()) {
-      throw invalidArgument('market.install requires a non-empty reason explaining the target and purpose.');
-    }
+    const governedAction = { ...(marketDraft ?? governedActionDraft(action, approvalParams)), ...(plannedRootPath && { plannedRootPath }) };
     const approval = await savePendingApproval(deps, {
       ...draft, governedAction, reason: governedAction.hasEphemeralSecret ? undefined : input.reason,
     });
     if (governedAction.hasEphemeralSecret) deps.ephemeralActionParams.set(approval.id, approvalParams);
     return { approval };
   });
+  const initial = await prepare();
+  let ready = initial;
+  if (initial.preview) {
+    const { action, request, context, previewId } = initial.preview;
+    const preview = await executeSecretaryAction(deps.actions, action, request, context) as {
+      previewId?: string; gateways?: unknown[]; packages?: Array<{ id?: unknown; type?: unknown }>;
+    } | undefined;
+    const needsApproval = preview?.previewId !== previewId || !Array.isArray(preview?.gateways) || !Array.isArray(preview?.packages) ||
+      preview.gateways.length > 0 || preview.packages.some(pkg =>
+        pkg?.type === 'provider_preset' || (typeof pkg?.id === 'string' && pkg.id.startsWith('provider-presets/')));
+    ready = await prepare(needsApproval);
+  }
   if (ready.approval) {
     notifyPendingApproval(deps, ready.approval);
     return { approval: ready.approval };
   }
   if (ready.skipped) return { applied: false, result: ready.skipped };
+  const { action, context, draft, params } = ready;
+  if (!action) throw failedPrecondition('The market preview did not settle the approval requirement.');
   let status = '执行失败。';
   try {
-    if (ready.action.level !== 'read') assertCurrentActionApproval((await deps.requireToolSession(recordId)).config, ready.action);
-    const result = await executeSecretaryAction(deps.actions, ready.action, ready.params, ready.context);
-    const skipped = skippedBoundaryDecision(ready.action, result);
+    if (action.level !== 'read') assertCurrentActionApproval((await deps.requireToolSession(recordId)).config, action);
+    const result = await executeSecretaryAction(deps.actions, action, params, context);
+    const skipped = skippedBoundaryDecision(action, result);
     if (skipped) {
       status = skipped;
       return { applied: false, result };
     }
-    if (ready.action.action === 'market.install' && result !== null && typeof result === 'object' && 'ok' in result && result.ok === false) {
+    if (action.action === 'market.install' && result !== null && typeof result === 'object' && 'ok' in result && result.ok === false) {
       status = '执行失败：' + governedResult(result).error;
       return { applied: false, result };
     }
-    status = '已执行。';
+    status = dispatchUnverified(action.action, result) ?? '已执行。';
     return { applied: true, result };
   } finally {
     if (!deps.isDisposed()) await deps.chat.store.queue.run(async () => {
-      if (!deps.isDisposed()) await deps.append(actionResult(ready.draft, status));
+      if (!deps.isDisposed()) await deps.append(actionResult(draft, status));
     });
   }
 }

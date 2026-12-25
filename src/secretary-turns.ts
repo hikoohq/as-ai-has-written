@@ -18,7 +18,7 @@ type Turn = PersistedTurn & {
 };
 type Running = { turn: Turn; sessionId: string; adopted?: boolean; questionsClosed?: true; terminal?: FinishedTurn; streamedText?: string };
 type Reply = { entry?: SecretaryChatEntry; attachments?: ChannelAttachment[]; failure?: { message: string; outcome: DeliveryOutcome };
-  runtime?: RuntimeTurnObservation; interrupted?: true; reviewRevoked?: true };
+  runtime?: RuntimeTurnObservation; reviewRevoked?: true };
 type RestartIntent = { confirmed?: boolean; deferred?: Reply };
 export type RestartIntentHandle = { commit: () => Promise<void>; rollback: () => Promise<void> };
 type FinishedTurn = Extract<HarnessTurnEvent, { type: 'turn-completed' | 'turn-failed' }>;
@@ -31,6 +31,7 @@ export const idleTimeoutMessage = '秘书在 30 秒内未能完成空闲巡检�
 export const COLD_START_OPEN_RETRY_DELAY_MS = 250;
 const failedReply = (message: string, outcome: DeliveryOutcome = 'unverified'): Reply =>
   ({ entry: { role: 'system', kind: 'turn-failed', text: message }, failure: { message, outcome } });
+const isInternalDispatch = (turn?: PersistedTurn) => Boolean(turn?.dispatchSource || turn?.dispatchSteer);
 const isQueuedChat = (turn: PersistedTurn) =>
   !turn.sent && !turn.patrol && !turn.scheduledTask && !turn.escalation && !turn.groupReplyWorkspaceId && !turn.boundaryApproval;
 const queueConflict = () => conflict('这条消息已发送或已撤回，请刷新排队状态。');
@@ -54,7 +55,7 @@ function interruptedReply(text = '', escalation?: Turn['escalation']): Reply {
   const entry: SecretaryChatEntry = partial
     ? { role: 'secretary', kind: 'chat', text: partial + '\n\n（已中断）' }
     : { role: 'system', kind: 'turn-interrupted', text: interruptedMessage };
-  return { entry, interrupted: true,
+  return { entry,
     ...(escalation && { failure: { message: interruptedMessage, outcome: 'follow-up-failed' } }) };
 }
 
@@ -224,7 +225,7 @@ export class SecretaryTurns {
   }
 
   async markDispatchSteer(sessionId: string, turn: PersistedTurn) {
-    if (this.running?.turn === turn) turn.dispatchSteer = true;
+    turn.dispatchSteer = true;
     await this.item.withWriteLock(async () => {
       if ((await this.item.requireConfig()).sessionId !== sessionId) return;
       const pending = await this.item.readPendingTurns();
@@ -611,8 +612,10 @@ export class SecretaryTurns {
       return await this.item.withWriteLock(async () => {
         if (this.isDisposed() && !confirmedRestart) return;
         const pending = await this.item.readPendingTurns();
+        const saved = pending.find(row => row.messageId === turn.messageId);
+        if (!saved) return;
+        if (saved.dispatchSteer) turn.dispatchSteer = true;
         const rest = pending.filter(row => row.messageId !== turn.messageId);
-        if (rest.length === pending.length) return;
         let prepared = this.isDisposed() ? {} : await this.prepareReply(reply, turn);
         if (this.isDisposed()) {
           if (!confirmedRestart) return;
@@ -719,22 +722,25 @@ export class SecretaryTurns {
     void Promise.resolve(this.onReply?.(text, messageId, attachments)).catch(this.log);
   }
 
-  async handoffReviews(turn: PersistedTurn, { boundary = true, revoked = false } = {}) {
+  async handoffReviews(turn: PersistedTurn, revoked = false) {
     if (turn.teamProposal?.userOnly === false) await this.handoffTeamProposal?.(turn.teamProposal.proposalId).catch(this.log);
-    if (!boundary) return;
+    await this.handoffBoundaryReview(turn, revoked);
+  }
+
+  async handoffBoundaryReview(turn: PersistedTurn, revoked = false) {
     if (!turn.boundaryApproval) return;
     const { workspaceId, approvalId } = turn.boundaryApproval, approvals = this.chat.boundaryApprovals;
     await (revoked ? approvals.routeReview(workspaceId, approvalId, this.item.id)
       : approvals.handoffToUser(workspaceId, approvalId, this.item.id)).catch(this.log);
   }
 
-  private async publishReply(turn: PersistedTurn, { entry, failure, attachments, interrupted, reviewRevoked }: Reply) {
-    if (!turn.dispatchSource) {
+  private async publishReply(turn: PersistedTurn, { entry, failure, attachments, reviewRevoked }: Reply) {
+    if (!isInternalDispatch(turn)) {
       if (entry?.role === 'secretary') this.notifyReply(entry.text, turn.messageId, attachments);
       else if (failure && !turn.escalation) this.onFailure?.(turn.messageId, failure.outcome);
     }
     if (failure) await this.handoff(turn.escalation, failure.message);
-    await this.handoffReviews(turn, { boundary: Boolean(failure || interrupted || reviewRevoked), revoked: reviewRevoked });
+    await this.handoffReviews(turn, reviewRevoked);
   }
 
   private rememberAsyncReply(replyId: string) {
@@ -745,7 +751,7 @@ export class SecretaryTurns {
     }
   }
 
-  recordAsyncReply(event: Extract<HarnessTurnEvent, { type: 'async-reply' }>, isCurrentSession: () => boolean) {
+  recordAsyncReply(event: Extract<HarnessTurnEvent, { type: 'async-reply' }>, isCurrentSession: () => boolean, completedTurn?: PersistedTurn) {
     const replyId = event.replyId.trim();
     const text = event.text.trim();
     if (!replyId || !text || this.seenAsyncReplies.has(replyId)) return;
@@ -756,6 +762,7 @@ export class SecretaryTurns {
       if (this.isDisposed() || !isCurrentSession()) return;
       return this.item.withWriteLock(async () => {
         if (!isCurrentSession() || await this.item.hasAsyncReply(replyId)) return;
+        if (turn && await this.hasDispatchSteer(turn)) turn.dispatchSteer = true;
         const reply = await this.prepareReply({ entry: { role: 'secretary', kind: 'chat', text, asyncReplyId: replyId } }, turn);
         await this.item.appendChat(reply.entry!);
         wrote = true;
@@ -767,7 +774,7 @@ export class SecretaryTurns {
         return;
       }
       this.changed();
-      if (!turn?.dispatchSource) this.notifyReply(text, reply.attachments?.length ? turn?.messageId : undefined, reply.attachments);
+      if (!isInternalDispatch(completedTurn ?? turn)) this.notifyReply(text, reply.attachments?.length ? turn?.messageId : undefined, reply.attachments);
     }).catch(error => {
       if (!wrote) this.seenAsyncReplies.delete(replyId);
       this.log(error);

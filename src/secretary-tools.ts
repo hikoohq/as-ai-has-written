@@ -491,8 +491,8 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     const marketApproval = marketDraft && marketInstallApproval(params);
     const needsApproval = needsActionApproval(config, action) || marketApproval === 'required' || previewRequiresApproval === true;
     if (!needsApproval && marketApproval === 'preview' && previewRequiresApproval === undefined) {
-      const { previewId, ...request } = params;
-      return { preview: { action: requireSecretaryAction(config, 'market.preview', isChief, request, deps.historianMode), request, context, previewId } };
+      const { previewId: _previewId, ...request } = params;
+      return { preview: { action: requireSecretaryAction(config, 'market.preview', isChief, request, deps.historianMode), request, context } };
     }
     if (!needsApproval) return { action, params, draft, context };
     const workspace = workspaceForDefaultDirectory(action.action, params);
@@ -517,11 +517,12 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
   const initial = await prepare();
   let ready = initial;
   if (initial.preview) {
-    const { action, request, context, previewId } = initial.preview;
+    const { action, request, context } = initial.preview;
     const preview = await executeSecretaryAction(deps.actions, action, request, context) as {
       previewId?: string; gateways?: unknown[]; packages?: Array<{ id?: unknown; type?: unknown }>;
     } | undefined;
-    const needsApproval = preview?.previewId !== previewId || !Array.isArray(preview?.gateways) || !Array.isArray(preview?.packages) ||
+    const needsApproval = typeof preview?.previewId !== 'string' || !preview.previewId ||
+      !Array.isArray(preview.gateways) || !Array.isArray(preview.packages) ||
       preview.gateways.length > 0 || preview.packages.some(pkg =>
         pkg?.type === 'provider_preset' || (typeof pkg?.id === 'string' && pkg.id.startsWith('provider-presets/')));
     ready = await prepare(needsApproval);

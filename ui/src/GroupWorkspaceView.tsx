@@ -23,6 +23,7 @@ import {
   DetailBar,
   EmptyState,
   Notice,
+  dialogStack,
   summarizeWorkspaceServices,
   useSlidingIndicator,
   useUiBridge,
@@ -149,6 +150,8 @@ export interface GroupWorkspaceViewProps {
   sectionEpoch: number;
   visible?: boolean;
   fileDirtyGuardRef?: MutableRefObject<WorkbenchFileDirtyGuard | null>;
+  quickSwitchFocusSeq?: number;
+  onQuickSwitchFocusConsumed?: (seq: number) => void;
   onBack?: () => void;
   onOpenSecretary: (secretaryId: string) => void;
   onOpenGroupConfig: (workspaceId: string) => void;
@@ -184,6 +187,8 @@ export function GroupWorkspaceView({
   sectionEpoch,
   visible = true,
   fileDirtyGuardRef,
+  quickSwitchFocusSeq = 0,
+  onQuickSwitchFocusConsumed,
   onBack,
   onOpenSecretary,
   onOpenGroupConfig,
@@ -220,6 +225,8 @@ export function GroupWorkspaceView({
   const attachComposerFilesRef = useRef<((files: readonly File[]) => number) | null>(null);
   const restoreComposerDraftRef = useRef<((payload: ComposerRestorePayload) => void) | null>(null);
   const inspectComposerDraftRef = useRef<(() => ComposerDraftSnapshot) | null>(null);
+  const [focusComposerSignal, setFocusComposerSignal] = useState(0);
+  const lastQuickSwitchFocusSeqRef = useRef(0);
   const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
   const [sidebarOverlayOpen, setSidebarOverlayOpen] = useState(false);
   const [contextMemberId, setContextMemberId] = useState<string | null>(null);
@@ -264,6 +271,14 @@ export function GroupWorkspaceView({
   const preview = data.chat || data.chatError ? null : previews.group(summary);
   const timelineChat = data.chat ?? preview;
   const chatReady = Boolean(data.chat);
+  const groupComposerReady = Boolean(data.group);
+  useEffect(() => {
+    if (!quickSwitchFocusSeq || quickSwitchFocusSeq === lastQuickSwitchFocusSeqRef.current) return;
+    if (!groupComposerReady || !visible || dialogStack.size() > 0) return;
+    lastQuickSwitchFocusSeqRef.current = quickSwitchFocusSeq;
+    setFocusComposerSignal((n) => n + 1);
+    onQuickSwitchFocusConsumed?.(quickSwitchFocusSeq);
+  }, [quickSwitchFocusSeq, groupComposerReady, visible, onQuickSwitchFocusConsumed]);
   useEffect(() => {
     if (data.chatError) previews.forget(groupListKey(workspaceId));
     else if (data.chat) previews.saveGroup({ workspaceId, rootPath: summary.rootPath }, data.chat);
@@ -1626,6 +1641,7 @@ export function GroupWorkspaceView({
               attachFilesRef={attachComposerFilesRef}
               restoreDraftRef={restoreComposerDraftRef}
               inspectDraftRef={inspectComposerDraftRef}
+              focusComposerSignal={focusComposerSignal}
             />
           )}
         </div>

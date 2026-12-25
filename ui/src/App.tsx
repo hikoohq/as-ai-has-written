@@ -5,6 +5,7 @@ import {
   HostMcpReloadBanner,
   ProgressiveGuidePanel,
   SurfaceScopeProvider,
+  dialogStack,
   usePaperToast,
   useProgressiveGuideState,
   useUiBridge,
@@ -93,7 +94,6 @@ import {
   buildSectionHash,
   cliGroupListKey,
   cliGroupSelection,
-  hasBlockingTopModal,
   isGroupArchived,
   matchQuickSwitchDigitEvent,
   parseNavFromHash,
@@ -1294,7 +1294,7 @@ export function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       const digit = matchQuickSwitchDigitEvent(event);
       if (digit === null) return;
-      if (hasBlockingTopModal(document)) return;
+      if (dialogStack.size() > 0) return;
       event.preventDefault();
       if (activeSectionRef.current !== "chat") {
         guardApplySectionNav({ pageId: "written-chat", section: "chat", quickSwitchIndex: digit });

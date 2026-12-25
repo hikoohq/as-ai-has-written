@@ -144,6 +144,7 @@ async function loadSecretaryViewHarness() {
           "export const PopoverPortal = passthrough;",
           "export const Select = passthrough;",
           "export const StatusBadge = (props) => ({ type: 'StatusBadge', props });",
+          "export const dialogStack = { size: () => 0, overlayCount: () => 0, subscribe: () => () => {}, registerOverlay: () => () => {}, topLayer: () => null };",
           "export const sound = { play() {} };",
           "export const isFreshValidQuotaSnapshot = () => false;",
           "export const supportsTuiResume = () => false;",

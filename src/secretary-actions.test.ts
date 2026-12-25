@@ -696,7 +696,7 @@ test('market actions preview and install through secretary governance', async t 
   let installResult: { ok: true } | { ok: false; error: typeof stale } = { ok: true };
   const market = fixtureHost((method, params, capability, pluginId) => {
     calls.push([capability, method, params, pluginId]);
-    if (method !== 'market.preview') return installResult;
+    if (method !== 'market.preview') return (params as Document).previewId === previewId ? installResult : { ok: false, error: stale };
     if ((params as Document).id === 'group-templates/billing') return { previewId, gateways: [{ id: 'billing' }], packages: [] };
     if ((params as Document).id === 'group-templates/provider') return { previewId, gateways: [], packages: [{ type: 'provider_preset' }] };
     if ((params as Document).id === 'group-templates/plain') return { previewId, gateways: [], packages: [] };
@@ -794,6 +794,12 @@ test('market actions preview and install through secretary governance', async t 
     await assert.rejects(install(params), { code: 'INVALID_ARGUMENT', message: /non-empty reason/ });
     assert.equal(calls.length, count);
   });
+  await t.test('auto-all lets the market reject an outdated non-billing preview without filing an approval', async () => {
+    const outdated = { ...params, id: 'group-templates/plain', previewId: '9'.repeat(64) };
+    assert.deepEqual(await install(outdated, reason), { applied: false, result: { ok: false, error: stale } });
+    assert.equal((await f.state('aster')).pendingApprovals, 0);
+    assert.deepEqual(calls.at(-1), ['market', 'market.install', outdated, 'hikoo.market']);
+  });
   await t.test('auto-all defers money-related installs to a human', async () => {
     const installs = () => (calls as unknown[][]).filter(row => row[1] === 'market.install').length;
     const before = installs();
@@ -803,7 +809,7 @@ test('market actions preview and install through secretary governance', async t 
       { ...params, options: { routes: { 'route-a': { gateway: 'billing' } } } },
       { ...params, id: 'group-templates/billing', options: {} },
       { ...params, id: 'group-templates/provider' },
-      { ...params, id: 'group-templates/plain', previewId: '9'.repeat(64) },
+      { ...params, id: 'group-templates/incomplete-preview' },
     ];
     for (const input of cases) assert.equal((await install(input, reason)).approval?.status, 'pending');
     assert.equal(installs(), before);

@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type ReactNode } from "react";
 import type { TerminalSessionInfo } from "@hikoo-core/ai-law-contracts";
-import { Button, EmptyState, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, EmptyState, dialogStack, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
   collectLayoutPaneIds,
@@ -76,7 +76,6 @@ import {
   groupCoSecretaryIds,
   groupLifecycle,
   groupListKey,
-  hasBlockingTopModal,
   Icon,
   isErrorSessionState,
   isGroupArchived,
@@ -223,7 +222,12 @@ export interface SessionListPaneProps {
   revealSeq?: number;
   quickSwitchRequest?: QuickSwitchRequest | null;
   onQuickSwitchHandled?: (seq: number) => void;
-  onQuickSwitchFocusComposer?: (kind: SidebarEntry["kind"]) => void;
+  onQuickSwitchSelectTarget?: (target: {
+    selectionId: string;
+    kind: SidebarEntry["kind"];
+    seq: number;
+    onSelect: () => void;
+  }) => void;
   busyKeys: ReadonlySet<string>;
   unreadKeys?: ReadonlySet<string>;
   onSelectGroup: (workspaceId: string) => void;
@@ -798,7 +802,7 @@ export function SessionListPane({
   revealSeq = 0,
   quickSwitchRequest,
   onQuickSwitchHandled,
-  onQuickSwitchFocusComposer,
+  onQuickSwitchSelectTarget,
   busyKeys,
   unreadKeys,
   onSelectGroup,
@@ -2216,10 +2220,10 @@ export function SessionListPane({
     const onKeyDown = (event: KeyboardEvent) => {
       if (isQuickSwitchModifierKey(event)) {
         if (event.repeat || timer !== null) return;
-        if (hasBlockingTopModal(document)) return;
+        if (dialogStack.size() > 0) return;
         timer = window.setTimeout(() => {
           timer = null;
-          if (!document.hidden && !hasBlockingTopModal(document)) {
+          if (!document.hidden && dialogStack.size() === 0) {
             setShowQuickSwitchHints(true);
           }
         }, QUICK_SWITCH_HINT_DELAY_MS);
@@ -2257,9 +2261,17 @@ export function SessionListPane({
     onQuickSwitchHandled?.(quickSwitchRequest.seq);
     const target = quickSwitchEntries[quickSwitchRequest.index - 1];
     if (!target) return;
-    target.onSelect();
-    onQuickSwitchFocusComposer?.(target.kind);
-  }, [quickSwitchRequest, loaded, quickSwitchEntries, onQuickSwitchHandled, onQuickSwitchFocusComposer]);
+    if (onQuickSwitchSelectTarget) {
+      onQuickSwitchSelectTarget({
+        selectionId: target.selectionId,
+        kind: target.kind,
+        seq: quickSwitchRequest.seq,
+        onSelect: target.onSelect,
+      });
+    } else {
+      target.onSelect();
+    }
+  }, [quickSwitchRequest, loaded, quickSwitchEntries, onQuickSwitchHandled, onQuickSwitchSelectTarget]);
 
   const renderRow = (entry: SidebarEntry, showKindGlyph = false, nested = false) => {
     const hasSubItems = Boolean(entry.subItems && entry.subItems.length > 0 && entry.collapseRowId);

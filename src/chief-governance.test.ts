@@ -572,7 +572,11 @@ test('queued boundary reviews verify the current primary, eligibility and pendin
     const { session } = await f.start('deputy');
     const original = deferred(), release = deferred<Document>(), call = Members.prototype.call;
     const reviews: Document[] = [];
-    t.after(() => release.resolve({ accepted: true, complete: true, text: 'Finished' }));
+    const review = deferred<Document>(), reviewed = { accepted: true, complete: true, text: 'Review done' };
+    t.after(() => {
+      release.resolve({ accepted: true, complete: true, text: 'Finished' });
+      review.resolve(reviewed);
+    });
     t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
       if (method === 'harness.send' && params.text === 'Existing deputy turn') {
         original.resolve();
@@ -580,7 +584,7 @@ test('queued boundary reviews verify the current primary, eligibility and pendin
       }
       if (method === 'harness.send' && String(params.text).includes('通过 invoke_hikoo_action 调用 groups.boundaryApprovals.decide')) {
         reviews.push(params);
-        return { accepted: true, complete: true, text: 'Review done' };
+        return change === 'rebind' ? review.promise : reviewed;
       }
       return call.call(this, method, params);
     });
@@ -609,6 +613,10 @@ test('queued boundary reviews verify the current primary, eligibility and pendin
       assert.match(String(reviews[0].text), new RegExp(approvalId, 'u'));
       assert.deepEqual((await record()).assignedSecretary, { secretaryId: 'chief', secretaryName: 'chief' });
       assert.deepEqual([await pendingCount(), notices().length], [0, 0]);
+      review.resolve(reviewed);
+      await until(() => notices().length === 1);
+      assert.equal((await record()).assignedSecretary, undefined);
+      assert.deepEqual([await pendingCount(), notices().length], [1, 1]);
     } else if (change === 'manual') {
       await until(() => notices().length === 1);
       assert.equal((await record()).assignedSecretary, undefined);
@@ -655,6 +663,47 @@ test('interrupted and partial-failure boundary reviews return to the user only w
     else assert.deepEqual([items[0].status, items[0].assignedSecretary, groups[0].pendingBoundaryApprovals, notices().length], ['pending', undefined, 1, 1]);
     if (end === 'partial-failure') assert.ok(chat.some(row => row.role === 'secretary' && row.text.startsWith('Partial reasoning')));
     else assert.ok(chat.some(row => row.kind === 'turn-interrupted'));
+  });
+});
+
+test('completed and cold boundary reviews hand back only unresolved requests', async t => {
+  for (const end of ['text reply', 'empty reply', 'already decided', 'cold start']) await t.test(end, { timeout: 5000 }, async t => {
+    const f = await secretaryFixture(t, { chief: {}, deputy: { approvalMode: 'auto-all' } });
+    await f.bind('deputy', 'main');
+    const entered = deferred(), finish = deferred<Document>(), call = Members.prototype.call;
+    t.after(() => finish.resolve({ accepted: true, complete: true }));
+    t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+      if (method === 'harness.send' && String(params.text).includes('通过 invoke_hikoo_action 调用 groups.boundaryApprovals.decide')) {
+        entered.resolve();
+        return finish.promise;
+      }
+      return call.call(this, method, params);
+    });
+    const { approvalId } = await f.tool<{ approvalId: string }>('lead', 'request_boundary_access',
+      { reason: 'Review once', seatPermission: { permissionMode: 'edits' } }, groupCaller('main'));
+    await entered.promise;
+    const decided = end === 'already decided';
+    const request = async () => (await f.rpc<{ items: Document[] }>('groups.boundaryApprovals.list', main)).items[0];
+    const notices = () => f.called('notifications.upsert').filter(row => row.dedupKey === 'system:BOUNDARY_APPROVAL:main:' + approvalId);
+    assert.ok((await request()).assignedSecretary);
+    assert.equal(notices().length, 0);
+    if (decided) await f.rpc('groups.boundaryApprovals.decide', { ...main, approvalId, decision: 'reject' });
+    if (end === 'cold start') {
+      f.live.clear();
+      await f.reload();
+    } else {
+      finish.resolve({ accepted: true, complete: true, ...(end === 'text reply' && { text: 'Review notes only' }) });
+    }
+    await until(async () => !(await f.state('deputy')).session.busy);
+    if (!decided) await until(() => notices().length === 1);
+    const { groups } = await f.rpc<{ groups: Document[] }>('groups.list');
+    assert.deepEqual([(await request()).status, groups[0].pendingBoundaryApprovals, notices().length],
+      decided ? ['rejected', 0, 0] : ['pending', 1, 1]);
+    if (!decided) assert.equal((await request()).assignedSecretary, undefined);
+    if (end === 'text reply') assert.ok((await f.state('deputy')).chat.some(row => row.text === 'Review notes only'));
+    await f.reload();
+    await f.state('deputy');
+    assert.equal(notices().length, decided ? 0 : 1);
   });
 });
 

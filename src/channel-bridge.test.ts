@@ -339,6 +339,51 @@ test('an empty WeChat reconnect preserves reply-window mute and classifies local
   assert.equal(failures.length, 3);
 });
 
+test('rebinding a WeChat chat clears its old mute and ignores a stale in-flight failure', async t => {
+  const pluginId = 'hikoo.channel-wechat', accountId = 'default';
+  const target = { kind: 'secretary' } as const;
+  const first = { externalChatId: 'first', target }, second = { externalChatId: 'second', target };
+  let bindings = [first, second];
+  let bindingsChanged: ((payload: unknown) => void) | undefined;
+  const failures: string[] = [], waiting = deferred(), release = deferred();
+  const host = fixtureHost(async (method, input) => {
+    if (method === 'channel.status') return { accounts: [{ accountId, enabled: true, bindings }] };
+    if (input?.text === 'held' && input.externalChatId === first.externalChatId) {
+      waiting.resolve();
+      await release.promise;
+    }
+    throw failedPrecondition('No reply context', { code: 'WECHAT_CONTEXT_MISSING', deliveryUncertain: false });
+  }, {
+    listCapabilityProviders: name => name === CHANNEL_PROVIDER_CAPABILITY ? [{ pluginId, capability: { name, version: 1 } }] : [],
+    onEvent(topic, listener) {
+      if (topic === channelBindingsChangedTopic(pluginId)) bindingsChanged = listener;
+      return () => undefined;
+    },
+  });
+  const bridge = new ChannelBridge(fixtureContext('', host), createEventBus(host, 'main'),
+    channelPort([{ id: 'primary', enabled: true, identity: 'worker' }],
+      async (_id, text) => { failures.push(text); }), () => undefined);
+  t.after(() => { release.resolve(); bridge.dispose(); });
+  const send = (text: string) => bridge.sendSecretaryMessage('primary', text);
+  await send('first failure');
+  assert.equal(failures.length, 2);
+
+  const held = send('held');
+  await waiting.promise;
+  bindings = [second];
+  bindingsChanged!({ accountId, bindings });
+  bindings = [first, second];
+  bindingsChanged!({ accountId, bindings });
+  release.resolve();
+  await held;
+  assert.equal(failures.length, 2, 'the removed binding cannot report a late failure');
+
+  await send('rebound');
+  assert.equal(failures.length, 3, 'only the rebound chat has a new first failure');
+  await send('muted again');
+  assert.equal(failures.length, 3);
+});
+
 test('cold channels ignore retired bindings and stay asleep after worker exit', async t => {
   const home = await mkdtemp(join(tmpdir(), 'channel-')), directory = join(home, 'channels'), pluginId = 'hikoo.channel-telegram';
   t.after(() => rm(home, { recursive: true, force: true })); await mkdir(directory);

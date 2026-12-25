@@ -677,6 +677,10 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.sec.approval.selfDeletedDone": { "zh-CN": "已批准并执行「删除秘书」，该秘书已移除。", en: "Approved and deleted this secretary." },
   "written.sec.approval.governedModels": { "zh-CN": "{count} 个模型{names}", en: "{count} models{names}" },
   "written.sec.approval.governedLatency": { "zh-CN": "网关已连通（{ms} ms）", en: "Gateway reachable ({ms} ms)" },
+  "written.sec.approval.governedDispatchUnverified": {
+    "zh-CN": "送达尚未确认。请先查看专项秘书会话，确认未收到后再决定是否重发。",
+    en: "Delivery unverified. Check the specialist secretary session before deciding whether to resend.",
+  },
   "written.sec.approval.failedFallback": { "zh-CN": "审批执行失败。", en: "Approval execution failed." },
   "written.sec.approval.rejected": { "zh-CN": "已拒绝该条秘书提案。", en: "Rejected secretary proposal." },
   "written.sec.approval.toastApproved": { "zh-CN": "已批准：{target}", en: "Approved: {target}" },

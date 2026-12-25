@@ -920,7 +920,7 @@ export class DeliveryQueue {
           if (interrupted) return { status: 'delivered', reason: deliveryInterruptedMessage };
           if (queuedReason) return { status: 'queued', reason: mustDeliverBehindCursor(previousReason) || waitsForIdle(previousReason)
             ? previousReason : queuedReason };
-          if (outcome?.failed && outcome.error && !runtimeTurnInterrupted(outcome.error) && !result?.error) {
+          if (outcome?.failed && outcome.error && !result?.error) {
             const denied = sandboxWriteDenial(outcome.error);
             return denied ? { status: 'failed', reason: sandboxWriteDeniedMessage, xDeliveryError: denied }
               : { status: 'failed', reason: sanitizeRuntimeErrorSummary(outcome.error) || deliveryInterruptedMessage };

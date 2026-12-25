@@ -1,4 +1,8 @@
-import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
+import {
+  isMacShortcutPlatform,
+  matchWorkbenchQuickSwitchDigit,
+  stripHarnessDisplaySuffix,
+} from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
 import { formatQuotaUnitValue } from "./quota-alert-model.js";
 import type { ChatAttachmentItem } from "@hikoo-core/ai-weaver-ui/react";
@@ -804,16 +808,14 @@ export interface QuickSwitchRequest {
   seq: number;
 }
 
-export const QUICK_SWITCH_HINT_DELAY_MS = 150;
-const QUICK_SWITCH_DIGIT_CODE_RE = /^Digit([1-9])$/;
-
-export function isMacShortcutPlatform(platform?: string): boolean {
-  const resolved =
-    platform ??
-    (typeof navigator !== "undefined" ? navigator.platform : undefined) ??
-    (typeof process !== "undefined" ? process.platform : "");
-  return /mac|darwin/i.test(resolved);
+export interface PendingQuickSwitchFocus {
+  selectionId: string;
+  kind: "group" | "secretary" | "relay" | "cli";
+  seq: number;
 }
+
+export const QUICK_SWITCH_HINT_DELAY_MS = 150;
+export { isMacShortcutPlatform };
 
 export function matchQuickSwitchDigitEvent(
   event: Pick<
@@ -822,14 +824,8 @@ export function matchQuickSwitchDigitEvent(
   > & { isComposing?: boolean; keyCode?: number },
   platform?: string,
 ): number | null {
-  if (event.type !== "keydown") return null;
-  if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return null;
-  if (event.altKey || event.shiftKey) return null;
-  const isMac = isMacShortcutPlatform(platform);
-  const hasPrimaryMod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-  if (!hasPrimaryMod) return null;
-  const match = QUICK_SWITCH_DIGIT_CODE_RE.exec(event.code);
-  return match ? Number(match[1]) : null;
+  if (event.defaultPrevented || event.repeat) return null;
+  return matchWorkbenchQuickSwitchDigit(event, platform);
 }
 
 export function isQuickSwitchModifierKey(
@@ -843,14 +839,41 @@ export function isQuickSwitchModifierKey(
     : event.key === "Control" && !event.metaKey;
 }
 
-export function hasBlockingTopModal(doc?: Document | null): boolean {
-  const target = doc ?? (typeof document !== "undefined" ? document : null);
-  if (!target || typeof target.querySelector !== "function") return false;
-  return Boolean(
-    target.querySelector(
-      '[role="dialog"][aria-modal="true"], [role="alertdialog"], .sp-modal-backdrop, .sp-drawer-backdrop',
-    ),
-  );
+export function shouldConsumePendingQuickSwitchFocus(params: {
+  pending: PendingQuickSwitchFocus | null;
+  selectedId: string | null;
+  visible: boolean;
+  modalOpen: boolean;
+  ready: boolean;
+}): boolean {
+  const { pending, selectedId, visible, modalOpen, ready } = params;
+  return Boolean(pending && visible && !modalOpen && ready && selectedId === pending.selectionId);
+}
+
+/**
+ * B07: Focuses only the active CLI pane's xterm textarea (or scrolls a non-terminal active pane).
+ * Never falls back to an arbitrary first `.xterm-helper-textarea` across sibling panes.
+ */
+export function focusActiveCliPaneElement(
+  root: Pick<ParentNode, "querySelectorAll"> | null | undefined,
+  activePaneId: string,
+): "focused-terminal" | "scrolled-pane" | "none" {
+  if (!root || !activePaneId) return "none";
+  const panes = root.querySelectorAll<HTMLElement>("[data-pane-id]");
+  for (const el of Array.from(panes)) {
+    if (el.dataset.paneId !== activePaneId) continue;
+    const ta = el.querySelector<HTMLElement>(".xterm-helper-textarea");
+    if (ta) {
+      ta.focus({ preventScroll: true });
+      return "focused-terminal";
+    }
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      return "scrolled-pane";
+    }
+    return "none";
+  }
+  return "none";
 }
 
 export interface VisibleQuickSwitchBuckets<T> {

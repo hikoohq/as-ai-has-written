@@ -65,7 +65,7 @@ type RawChannelDisk = { accounts: { secretaryId?: string | null; config: { bindi
 type InboundEntry = { origin: ChannelOrigin; expiresAt: number; result: Promise<ChannelBridgeInboundResponse> };
 type DeliveryReport = { delivered?: string; warnings?: string[]; accountLabel?: string; failure?: string };
 type DeliveryRoute = { secretaryId: string; pluginId: string; accountId?: string; externalChatId?: string };
-type PendingDelivery = DeliveryRoute & { recovered?: 'account' | 'chat' };
+type PendingDelivery = DeliveryRoute & { recovered?: 'account' | 'chat'; bindingRemoved?: true };
 
 type ProviderRoutes = {
   running: boolean;
@@ -302,6 +302,7 @@ export class ChannelBridge {
     if (!provider) return;
     if (accountId && deleted) {
       provider.states.delete(accountId);
+      this.clearRemovedBindings(pluginId, accountId, []);
       this.clearDeliveryFailures(pluginId, accountId);
       provider.accounts?.delete(accountId);
       for (const [key, entry] of this.inboundMessages) if (sameAccount(pluginId, accountId, entry.origin)) this.inboundMessages.delete(key);
@@ -519,7 +520,10 @@ export class ChannelBridge {
       });
       const bindings = this.events.onTopic(channelBindingsChangedTopic(pluginId), payload => {
         this.markRunning(pluginId);
-        const event = payload as { accountId?: string; deleted?: boolean } | undefined;
+        const event = payload as { accountId?: string; deleted?: boolean; bindings?: ChannelAccountStatus['bindings'] } | undefined;
+        if (event?.accountId && Array.isArray(event.bindings) && event.bindings.every(binding => typeof binding?.externalChatId === 'string')) {
+          this.clearRemovedBindings(pluginId, event.accountId, event.bindings);
+        }
         this.refresh(pluginId, event?.accountId, event?.deleted);
       });
       this.providers.set(pluginId, { running: false, revision: 0, states: new Map(), unsubscribe: () => { state(); bindings(); } });
@@ -645,11 +649,12 @@ export class ChannelBridge {
     }
     return [...targets.values()].map(({ accountId, externalChatId, accountLabel }) => {
       const target: PendingDelivery = { secretaryId, pluginId, accountId, externalChatId };
+      this.pendingDeliveries.add(target);
       let attempted = false;
       return this.outbound.run<DeliveryReport | undefined>(pluginId + '\0' + accountId, async () => {
         const input: ChannelDeliverInput = { accountId, externalChatId, text, ...(attachments?.length && { attachments }),
           ...(origin && sameChat(pluginId, accountId, externalChatId, origin) ? { replyToExternalId: origin.externalMessageId } : {}) };
-        for (let attempt = 0; !signal.aborted; attempt++) {
+        for (let attempt = 0; !signal.aborted && !target.bindingRemoved; attempt++) {
           if (!this.providers.has(pluginId)) return;
           try {
             attempted = false;
@@ -657,12 +662,12 @@ export class ChannelBridge {
             const routes = await this.routes(pluginId);
             if (!routes) throw routesUnavailable();
             const account = routes.get(accountId);
-            if (signal.aborted || !account?.enabled || boundSecretary(account, currentDefault) !== secretaryId ||
+            if (signal.aborted || target.bindingRemoved || !account?.enabled || boundSecretary(account, currentDefault) !== secretaryId ||
                 !account.bindings.some(binding => binding.externalChatId === externalChatId)) return;
             attempted = true;
             target.recovered = undefined;
-            this.pendingDeliveries.add(target);
             const result = await this.context.host.callCapability<ChannelDeliverResponse>(CHANNEL_PROVIDER_CAPABILITY, 'channel.deliver', { ...input }, { pluginId });
+            if (target.bindingRemoved) return;
             if (result?.delivered && this.providers.get(pluginId) === provider) this.clearDeliveryFailures(pluginId, accountId, externalChatId);
             const warnings = Array.isArray(result?.warnings) ? result.warnings.filter(warning => typeof warning === 'string')
               .map(warning => warning.trim()).filter(Boolean) : undefined;
@@ -670,6 +675,7 @@ export class ChannelBridge {
             const channel = this.channelName(pluginId);
             return { delivered: channel, warnings: warnings?.map(warning => `${channel} · ${warning}`), accountLabel };
           } catch (error) {
+            if (target.bindingRemoved) return;
             const waitMs = deliveryRetryDelays[attempt];
             if (!waitMs || !isVortexError(error) || (error.code !== 'UNAVAILABLE' && error.code !== 'TIMEOUT') ||
                 error.details?.deliveryUncertain !== false ||
@@ -678,13 +684,21 @@ export class ChannelBridge {
           }
         }
       }).catch(async error => {
-        if (!signal.aborted) return { failure: await this.deliveryFailed(target, accountLabel, error, attempted) };
+        if (!signal.aborted && !target.bindingRemoved) return { failure: await this.deliveryFailed(target, accountLabel, error, attempted) };
       }).finally(() => { this.pendingDeliveries.delete(target); });
     });
   }
 
   private channelName(pluginId: string) {
     return this.providers.get(pluginId)?.displayName || BUILTIN_CHANNELS[pluginId]?.displayName || pluginId;
+  }
+
+  private clearRemovedBindings(pluginId: string, accountId: string, bindings: ChannelAccountStatus['bindings']) {
+    const chats = new Set(bindings.map(binding => binding.externalChatId));
+    const removed = (route: DeliveryRoute) => route.pluginId === pluginId && route.accountId === accountId &&
+      route.externalChatId !== undefined && !chats.has(route.externalChatId);
+    for (const [key, { route }] of this.suppressedFailures) if (removed(route)) this.suppressedFailures.delete(key);
+    for (const pending of this.pendingDeliveries) if (removed(pending)) pending.bindingRemoved = true;
   }
 
   private clearDeliveryFailures(pluginId: string, accountId?: string, externalChatId?: string, accountOnly = false) {

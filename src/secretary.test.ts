@@ -192,6 +192,74 @@ test('a specialist writes the reply to an internal dispatch without broadcasting
   assert.equal(push.mock.calls.filter(({ arguments: [secretaryId] }) => secretaryId === 'deputy').length, 0);
 });
 
+test('confirmed internal steers keep terminal and async replies inside the session after adoption', async t => {
+  for (const mode of ['live', 'adopted', 'buffered terminal', 'not-sent']) await t.test(mode, { timeout: 5000 }, async t => {
+    const push = t.mock.method(ChannelBridge.prototype, 'sendSecretaryMessage', async () => ({ deliveredChannels: [], warnings: [] }));
+    const f = await fixture(t, { chief: { approvalMode: 'auto-all' }, deputy: {} });
+    const sendStarted = deferred(), steerStarted = deferred(), finish = deferred<Document>(), receipt = deferred<Document>();
+    t.after(() => {
+      finish.resolve({ accepted: true, complete: true });
+      receipt.resolve({ accepted: false, outcome: 'not-sent' });
+    });
+    const call = Members.prototype.call;
+    t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+      if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: true } }];
+      if (method === 'harness.steer') {
+        steerStarted.resolve();
+        return receipt.promise;
+      }
+      if (method === 'harness.send' && params.text === 'User input') {
+        sendStarted.resolve();
+        return finish.promise;
+      }
+      return call.call(this, method, params);
+    });
+    const chief = (await f.start('chief')).session.recordId!;
+    const { recordId, sessionId } = (await f.start('deputy')).session;
+    const { messageId } = await f.secretary<{ messageId: string }>('deputy', 'chat.send', { text: 'User input' });
+    await sendStarted.promise;
+    const dispatch = f.tool<{ result: { deliveryMode: string } }>(chief, 'invoke_hikoo_action', {
+      action: 'secretary.dispatch', params: { secretaryId: 'deputy', text: 'Internal instruction', busyMode: 'steer' },
+    });
+    await steerStarted.promise;
+    if (mode === 'adopted') {
+      f.live.get(sessionId!)!.status = { ...idle, state: 'running' };
+      await f.reload();
+      await f.tools(recordId!);
+    }
+    receipt.resolve(mode === 'not-sent' ? { accepted: false, outcome: 'not-sent' } : { accepted: true, mode: 'native' });
+    assert.equal((await dispatch).result.deliveryMode, mode === 'not-sent' ? mode : 'steered');
+    const asyncText = 'Async result', terminalText = 'Terminal result';
+    const asyncReply = { type: 'async-reply', replyId: 'dispatch-async', text: asyncText };
+    const response = { messageId, nativeSessionId: 'thread', accepted: true, complete: true, text: terminalText };
+    const completed = { type: 'turn-completed', result: response };
+    if (mode === 'buffered terminal') {
+      const adopt = SecretaryTurns.prototype.adopt;
+      t.mock.method(SecretaryTurns.prototype, 'adopt', function (this: SecretaryTurns, ...args: Parameters<typeof adopt>) {
+        if (args[0].id === sessionId) {
+          f.emit(sessionId, asyncReply);
+          f.emit(sessionId, completed);
+        }
+        return adopt.apply(this, args);
+      });
+      await f.reload();
+      await f.tools(recordId!);
+    } else {
+      f.emit(sessionId, asyncReply);
+      await until(async () => (await f.state('deputy')).chat.some(row => row.text === asyncText));
+      if (mode === 'adopted') f.emit(sessionId, completed);
+      else finish.resolve(response);
+    }
+    await until(async () => {
+      const { chat, session } = await f.state('deputy');
+      return !session.busy && chat.some(row => row.text === asyncText) &&
+        chat.some(row => row.replyToMessageId === messageId && row.text === terminalText);
+    });
+    assert.deepEqual(push.mock.calls.filter(({ arguments: [id] }) => id === 'deputy').map(({ arguments: [, text] }) => text),
+      mode === 'not-sent' ? [asyncText, terminalText] : []);
+  });
+});
+
 for (const adoptWhileWaiting of [false, true]) test(
   'only a confirmed native dispatch steer blocks questions with hot adoption ' + (adoptWhileWaiting ? 'before' : 'after') + ' the receipt',
   { timeout: 8000 }, async t => {

@@ -1995,7 +1995,7 @@
   padding: 0 4px;
   margin-left: auto;
   border: 1px solid var(--sp-line-strong);
-  border-radius: var(--sp-radius-xs, 4px);
+  border-radius: var(--sp-radius-s);
   background: var(--sp-paper-deep);
   color: var(--sp-ink-2);
   font-family: var(--sp-font-mono);

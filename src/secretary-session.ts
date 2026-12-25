@@ -582,7 +582,7 @@ export class SecretarySlot {
               this.bindMetrics(adopted.recordId, status.metrics);
               this.statusProbeAt = this.commandsProbeAt = Date.now();
               this.problem = undefined;
-              for (const event of this.turns.takeAdoptionEvents()) this.onSessionEvent({ sessionId: live.id, event });
+              for (const event of this.turns.takeAdoptionEvents()) this.onSessionEvent({ sessionId: live.id, event }, completion?.turn);
             }
             return { completion };
           });
@@ -851,7 +851,7 @@ export class SecretarySlot {
   async exitTui() { await this.tui.exitTui(this.id); return { exited: true }; }
   onTerminalExit(terminalId: string) { return this.tui.onTerminalExit(terminalId, this.id); }
 
-  onSessionEvent({ sessionId, event }: { sessionId?: string; event?: HarnessTurnEvent }) {
+  onSessionEvent({ sessionId, event }: { sessionId?: string; event?: HarnessTurnEvent }, completedTurn?: PersistedTurn) {
     if (this.disposed || !sessionId || !event) return;
     if (sessionId === this.adoptingSessionId) { this.turns.bufferAdoptionEvent(event); return; }
     const active = this.active;
@@ -867,7 +867,7 @@ export class SecretarySlot {
         this.bindMetrics(active.recordId, event.metrics);
         if (event.metrics.tokensPerSec === undefined) this.sessionMetrics = stripSessionSpeed(this.sessionMetrics);
       }
-      this.turns.recordAsyncReply(event, () => !this.disposed && this.active?.id === sessionId);
+      this.turns.recordAsyncReply(event, () => !this.disposed && this.active?.id === sessionId, completedTurn);
       return;
     }
     if (event.type === 'metrics' || event.type === 'turn-completed' || event.type === 'turn-failed' || event.type === 'session-closed') {
@@ -1492,7 +1492,7 @@ export class SecretarySlot {
         return;
       }
       await Promise.all(pending.flatMap(turn => [
-        this.turns.handoff(turn.escalation, sessionChangedMessage), this.turns.handoffReviews(turn),
+        this.turns.handoff(turn.escalation, sessionChangedMessage), this.turns.handoffBoundaryReview(turn),
       ]));
       if (pending.length) await this.store.queue.run(async () => {
         if (!this.disposed) await this.append({ role: 'system', text: sessionChangedMessage });

@@ -242,7 +242,10 @@ async function applyAction(
 }
 
 async function publishAction(deps: SecretaryToolsDeps, workspaceId: string, { message, progressChanged, progress }: Applied) {
-  if (progress?.status === 'completed') await deps.idleWatch.finishCompletedGroup(workspaceId);
+  if (progress?.status === 'completed') {
+    await deps.chat.boundaryApprovals.closePending(workspaceId);
+    await deps.idleWatch.finishCompletedGroup(workspaceId);
+  }
   if (message || progressChanged) await deps.idleWatch.notifyActivity(workspaceId, message);
   if (progressChanged) deps.chat.store.changed(workspaceId, { progressChanged: true, secretaryId: deps.item.id });
 }
@@ -452,7 +455,7 @@ async function assertGovernedInputAccess(
   if (action === 'groups.create') requireCreateGroupWorkspaceAccess(config, params);
   if (action === 'groups.boundaryApprovals.decide') {
     const { workspaceId, approvalId } = parseWithSchema(boundaryApprovalDecideInput, params, action);
-    const record = await chat.boundaryApprovals.requireRecord(workspaceId, approvalId);
+    const record = await chat.boundaryApprovals.peekRecord(workspaceId, approvalId);
     if (boundaryGrantsTouchSandbox(record.grants)) requireSecretaryPermission(config, 'workspaceAndRepos');
     return record;
   }
@@ -691,13 +694,25 @@ export async function decideSecretaryApproval(
     if (approval.status !== 'pending') throw failedPrecondition('Secretary approval was already decided.');
     if (inFlightApprovals.has(approval.id)) throw failedPrecondition('Secretary approval is already being executed.');
     if (edit !== undefined && approval.kind !== 'group-message') throw invalidArgument('Only group message text can be edited.');
+    const settleMissingTarget = async (cause: unknown) => {
+      if (!isVortexError(cause) || cause.code !== 'NOT_FOUND') throw cause;
+      const error = formatApprovalFailure(cause, approvalTitle(approval));
+      approval.status = 'failed';
+      approval.decidedAt = new Date().toISOString();
+      approval.result = { error, ...(teamDecision?.note !== undefined && { note: teamDecision.note }) };
+      await recordDecision(deps, approvals, approval, '执行失败：' + error);
+      deps.ephemeralActionParams.delete(approval.id);
+      return { approval, execute: false as const };
+    };
     if (teamDecision) {
       if (approval.kind !== 'team-plan' || approval.workspaceId !== teamDecision.workspaceId) throw notFound('Team proposal not found.');
       assertIdleScope(deps.runningEscalation()?.workspaceId, teamDecision.workspaceId);
-      assertManagedGroup(config.id, await store.project(teamDecision.workspaceId), isChief, 'decide_team_proposal', deps.runningPatrol());
       if (approval.userOnly !== false || resolveApprovalMode(config) !== 'auto-all') {
         throw forbidden('Ask the user to decide this team proposal in Hikoo.');
       }
+      try {
+        assertManagedGroup(config.id, await store.project(teamDecision.workspaceId), isChief, 'decide_team_proposal', deps.runningPatrol());
+      } catch (error) { return settleMissingTarget(error); }
     }
     if (approve && approval.kind === 'governed-action') {
       const draft = approval.governedAction;
@@ -708,9 +723,11 @@ export async function decideSecretaryApproval(
       const author = await resolveSecretaryAuthor(store.home, config);
       const context = { secretaryId: config.id, author, isChief, approvalId: approval.id };
       const governed = { action, params: actionParams(action, params, config.id, isChief), context };
-      if (action.domain === 'knowledgeAndArchive' || action.method === 'groups.boundaryApprovals.decide')
-        await assertActionWorkspace(store, action, governed.params, context);
-      await assertGovernedInputAccess(deps, config, isChief, action.action, governed.params);
+      try {
+        if (action.domain === 'knowledgeAndArchive' || action.method === 'groups.boundaryApprovals.decide')
+          await assertActionWorkspace(store, action, governed.params, context);
+        await assertGovernedInputAccess(deps, config, isChief, action.action, governed.params);
+      } catch (error) { return settleMissingTarget(error); }
       inFlightApprovals.add(approval.id);
       return { approval, execute: true, governed };
     }
@@ -725,7 +742,9 @@ export async function decideSecretaryApproval(
       if (approval.kind === 'create-group' && approval.createGroup)
         requireCreateGroupWorkspaceAccess(config, approval.createGroup);
       if (approval.kind === 'team-plan' && !teamDecision) {
-        assertManagedGroup(config.id, await store.project(approval.workspaceId), isChief, 'secretary.approvals.approve');
+        try {
+          assertManagedGroup(config.id, await store.project(approval.workspaceId), isChief, 'secretary.approvals.approve');
+        } catch (error) { return settleMissingTarget(error); }
       }
       inFlightApprovals.add(approval.id);
       return { approval, execute: true };

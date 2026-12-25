@@ -26,6 +26,7 @@ export async function createWorkspaceWorktree(host: PluginHostBridge, { workspac
 }) {
   await withWorkspaces(host, 'branches.create', { workspaceId, repoId: repo.id, name: branch, ...(from ? { from } : {}) },
     () => createSpecBranch(repo, branch, from)).catch(error => {
+    if (isVortexError(error) && error.details?.code === 'GIT_BRANCH_EXISTS') return;
     const reason = isVortexError(error) ? error.details?.reason ?? error.message : error;
     if (!/already exists/i.test(String(reason))) throw error;
   });

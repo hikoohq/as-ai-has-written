@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
@@ -11,10 +11,131 @@ import { ACTION_REGISTRY, executeSecretaryAction } from './secretary-actions.js'
 import { SecretarySlot } from './secretary-session.js';
 import { IdleWatcher } from './idle-watch.js';
 import { Members } from './members.js';
+import { readProgress, writeProgressPatch } from './progress.js';
 import { GroupStore, type ProjectGroup } from './store.js';
 import { deferred, fixtureHost, groupCaller, secretaryFixture, secretaryGroup, stamp, until } from '../testing/groups.js';
 
 const enabledPlugin = createAsAiHasWrittenPlugin({ historianMode: 'enabled' });
+
+function requestBoundary(f: Awaited<ReturnType<typeof secretaryFixture>>, workspaceId: string) {
+  return f.tool<{ approvalId: string; status: string }>('lead', 'request_boundary_access',
+    { reason: 'Review output', seatPermission: { permissionMode: 'edits' } }, groupCaller(workspaceId));
+}
+
+function boundaryFile(f: Awaited<ReturnType<typeof secretaryFixture>>, workspaceId: string) {
+  return join(dirname(f.dir), 'plugins', PLUGIN_ID, 'data', 'boundary-approvals', workspaceId + '.json');
+}
+
+for (const approvalMode of ['auto-routine', 'manual'] as const) {
+  test(`F-05 ${approvalMode} completion expires boundary requests before the paused group is closed`, async t => {
+    const secretaryId = 'planner', workspaceId = 'main';
+    const f = await secretaryFixture(t, { [secretaryId]: { approvalMode } });
+    await f.bind(secretaryId, workspaceId);
+    const { session } = await f.start(secretaryId);
+    const { approvalId, status } = await requestBoundary(f, workspaceId);
+    assert.equal(status, 'pending');
+    const dedupKey = `system:BOUNDARY_APPROVAL:${workspaceId}:${approvalId}`;
+    assert.ok(f.called('notifications.upsert').some(row => row.dedupKey === dedupKey));
+    await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+    const result = await f.tool<{ approval?: SecretaryApproval; applied?: boolean }>(session.recordId!, 'propose_progress_update', {
+      workspaceId, progress: { title: 'Release', status: 'completed' },
+    });
+    if (approvalMode === 'manual') {
+      assert.equal(result.approval?.status, 'pending');
+      const settled = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id: result.approval!.id });
+      assert.equal(settled.approval.status, 'approved');
+    } else assert.equal(result.applied, true);
+    const [stored] = JSON.parse(await readFile(boundaryFile(f, workspaceId), 'utf8'));
+    assert.deepEqual([stored.id, stored.status, (await readProgress(f.root)).progress?.status], [approvalId, 'expired', 'completed']);
+    assert.ok(f.called('notifications.resolve').some(row => row.dedupKey === dedupKey));
+  });
+}
+
+test('F-05 legacy pending boundary requests in a paused completed group return a skipped receipt', { timeout: 4000 }, async t => {
+  const secretaryId = 'planner', workspaceId = 'main';
+  const f = await secretaryFixture(t, { [secretaryId]: { approvalMode: 'manual' } });
+  await f.bind(secretaryId, workspaceId);
+  const { session } = await f.start(secretaryId);
+  const { approvalId, status } = await requestBoundary(f, workspaceId);
+  assert.equal(status, 'pending');
+  await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+  await writeProgressPatch(f.root, { title: 'Legacy completion', status: 'completed' }, 'user');
+  const file = boundaryFile(f, workspaceId), before = await readFile(file, 'utf8');
+  const { applied, result } = await f.tool<{ applied: boolean; result: { item: { id: string; status: string } } }>(
+    session.recordId!, 'invoke_hikoo_action', { action: 'groups.boundaryApprovals.decide', params: { workspaceId, approvalId, decision: 'approve' } });
+  assert.deepEqual([applied, result.item.id, result.item.status], [false, approvalId, 'expired']);
+  assert.equal(await readFile(file, 'utf8'), before);
+  assert.deepEqual(await f.rpc('progress.clear', { workspaceId }), { cleared: true });
+});
+
+function proposeReview(f: Awaited<ReturnType<typeof secretaryFixture>>, workspaceId: string) {
+  return f.tool<{ approval: SecretaryApproval }>('lead', 'propose_team_plan', {
+    members: [{ id: 'reviewer', name: 'Reviewer', identity: 'worker', role: 'Review', start: false }],
+  }, groupCaller(workspaceId)).then(({ approval }) => approval);
+}
+
+for (const removal of ['groups.delete', 'Library removal'] as const) {
+  test(`F-06 ${removal} discards team and governed approvals for the removed workspace`, async t => {
+    const secretaryId = 'planner', workspaceId = 'main';
+    let onRemoval: ((payload: unknown) => void) | undefined;
+    const f = await secretaryFixture(t, { [secretaryId]: { approvalMode: 'manual' } }, undefined, {
+      ...asAiHasWrittenPlugin,
+      activate: context => asAiHasWrittenPlugin.activate({ ...context, host: { ...context.host, onEvent(topic, listener) {
+        if (topic !== 'hikoo.library-of-ai.changed') return context.host.onEvent(topic, listener);
+        onRemoval = listener;
+        return () => { onRemoval = undefined; };
+      } } }),
+    });
+    await f.bind(secretaryId, workspaceId);
+    const { session } = await f.start(secretaryId);
+    const plan = await proposeReview(f, workspaceId);
+    const { approval: action } = await f.tool<{ approval: SecretaryApproval }>(session.recordId!, 'invoke_hikoo_action', {
+      action: 'groups.setLifecycle', params: { workspaceId, lifecycle: 'paused' },
+    });
+    assert.equal(action.governedAction?.params?.workspaceId, workspaceId);
+    assert.equal((await f.state(secretaryId)).pendingApprovals, 2);
+    await f.workspace('retained', { secretaryId });
+    const retained = await proposeReview(f, 'retained');
+    if (removal === 'groups.delete') await f.rpc(removal, { workspaceId });
+    else {
+      await unlink(workspacePaths(f.root).group);
+      assert.ok(onRemoval);
+      onRemoval({ workspaceId, removed: true });
+      await until(async () => (await f.state(secretaryId)).pendingApprovals === 1);
+    }
+    const view = await f.state(secretaryId);
+    assert.deepEqual(view.approvals.map(row => row.id), [retained.id]);
+    assert.equal(view.pendingApprovals, 1);
+    for (const id of [plan.id, action.id]) {
+      const closed = view.recentApprovals.find(row => row.id === id);
+      assert.equal(closed?.status, 'failed');
+      assert.ok(closed.decidedAt);
+      assert.match(closed.result?.error ?? '', /目标项目组已删除/);
+    }
+  });
+}
+
+test('F-06 approving historical team and boundary cards with a deleted target settles both cards', async t => {
+  const secretaryId = 'planner', workspaceId = 'main';
+  const f = await secretaryFixture(t, { [secretaryId]: { approvalMode: 'manual' } });
+  await f.bind(secretaryId, workspaceId);
+  const { session } = await f.start(secretaryId);
+  const plan = await proposeReview(f, workspaceId);
+  const { approvalId } = await requestBoundary(f, workspaceId);
+  const { approval: action } = await f.tool<{ approval: SecretaryApproval }>(session.recordId!, 'invoke_hikoo_action', {
+    action: 'groups.boundaryApprovals.decide', params: { workspaceId, approvalId, decision: 'approve' },
+  });
+  await unlink(workspacePaths(f.root).group);
+  await assert.rejects(f.tool(session.recordId!, 'decide_team_proposal', { workspaceId, proposalId: 'unknown', approve: true }),
+    { code: 'NOT_FOUND' });
+  const results = await Promise.allSettled([plan.id, action.id].map(id =>
+    f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id })));
+  assert.deepEqual(results.map(result => result.status === 'fulfilled' ? result.value.approval.status : result.reason.code),
+    ['failed', 'failed']);
+  const view = await f.state(secretaryId);
+  assert.equal(view.pendingApprovals, 0);
+  assert.deepEqual(view.recentApprovals.map(row => row.status), ['failed', 'failed']);
+});
 
 test('ordinary secretary directory and project roster expose only their allowed fields', async t => {
   const f = await secretaryFixture(t, { chief: { bio: 'Lead secretary', memory: 'Private notes' }, peer: {} });

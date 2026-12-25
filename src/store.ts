@@ -103,6 +103,14 @@ export type InactiveGroupSaved = (previous: ProjectGroup, group: ProjectGroup) =
 export function isActiveGroup(project: Pick<Project, 'group' | 'workspaceArchived'>): boolean {
   return !project.workspaceArchived && (project.group.lifecycle ?? 'active') === 'active';
 }
+
+export async function reopenCompletedProgress(root: string): Promise<boolean> {
+  const { progress } = await readProgress(root);
+  if (progress?.status !== 'completed') return false;
+  await writeProgressPatch(root, { status: 'in_progress' }, 'user', progress);
+  return true;
+}
+
 export interface GroupHistory extends Project { events: GroupEvent[] }
 export interface Snapshot extends GroupHistory { cursors: Cursors }
 export const fileSize = (file: string) => stat(file).then(({ size }) => size, (error: NodeJS.ErrnoException) => {
@@ -824,28 +832,25 @@ export class GroupStore {
       if (workspace.archived !== archived) {
         await writeWorkspaceFile(root, { ...workspace, archived });
       }
-      const { hasGroup, groupChanged } = await this.writeGroupArchiveState(root, archived);
+      const { hasGroup, groupChanged, progressChanged } = await this.writeGroupArchiveState(root, archived);
       if (archived) this.archiveRuntimeHooks?.committed(key);
       if (hasGroup) await this.archiveSyncHandler?.(key, archived);
-      this.changed(key, { groupChanged: true, ...(hasGroup ? { listPrefsChanged: true } : {}) });
+      this.changed(key, { groupChanged: true, ...(hasGroup && { listPrefsChanged: true }), ...(progressChanged && { progressChanged }) });
       return { workspaceId: key, archived, hasGroup, groupChanged };
     });
   }
 
   private async writeGroupArchiveState(root: string, archived: boolean) {
     const raw = await readGroup(root).catch(() => undefined);
-    if (!raw) return { hasGroup: false, groupChanged: false };
+    if (!raw) return { hasGroup: false, groupChanged: false, progressChanged: false };
     const group = groupDocument(raw, 'stored'), lifecycle = archived ? 'completed' : 'active';
     const quotaStopped = archived && group.members.some(member => member.fallbackRun?.stopped);
-    if (group.lifecycle === lifecycle && !quotaStopped) return { hasGroup: true, groupChanged: false };
-    if (!archived) {
-      const { progress } = await readProgress(root);
-      if (progress?.status === 'completed') await writeProgressPatch(root, { status: 'in_progress' }, 'user', progress);
-    }
+    const progressChanged = !archived && await reopenCompletedProgress(root);
+    if (group.lifecycle === lifecycle && !quotaStopped) return { hasGroup: true, groupChanged: false, progressChanged };
     const members = quotaStopped ? group.members.map(member => member.fallbackRun?.stopped
       ? { ...member, fallbackRun: { ...member.fallbackRun, stopped: undefined } } : member) : group.members;
     await writeGroup(root, { ...group, lifecycle, members });
-    return { hasGroup: true, groupChanged: true };
+    return { hasGroup: true, groupChanged: true, progressChanged };
   }
   isDeleting(workspaceId: string): boolean { return this.deletingGroups.has(workspaceId); }
   isArchiving(workspaceId: string): boolean { return this.archivingWorkspaces.has(workspaceId); }

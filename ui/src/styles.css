@@ -555,17 +555,17 @@ body {
 }
 
 .spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .written-reply-quote {
-  background: rgba(255, 248, 233, 0.14);
-  border-left-color: rgba(233, 194, 134, 0.9);
-  color: rgba(255, 248, 233, 0.88);
+  background: color-mix(in srgb, var(--spt-self-ink) 12%, transparent);
+  border-left-color: color-mix(in srgb, var(--spt-self-ink) 55%, transparent);
+  color: color-mix(in srgb, var(--spt-self-ink) 90%, transparent);
 }
 
 .spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .written-reply-quote:hover {
-  background: rgba(255, 248, 233, 0.22);
+  background: color-mix(in srgb, var(--spt-self-ink) 18%, transparent);
 }
 
 .spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .written-reply-quote-meta {
-  color: var(--sp-primary-ink);
+  color: var(--spt-self-ink);
 }
 
 .written-transcript .spt-message.is-reply-highlighted .spt-bubble,

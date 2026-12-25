@@ -1015,6 +1015,30 @@ export class Secretary {
     await this.idleWatch.handoffSecretaryCycles([workspaceId], '项目组负责秘书已调整，原空闲提醒已转交您处理。');
   }
 
+  // Call while holding the store queue. Two workspace deletions can still share a secretary.
+  async discardWorkspaceApprovals(workspaceId: string) {
+    for (const { id } of await this.configs()) {
+      const slot = this.slot(id);
+      const discarded = await slot.item.withWriteLock(async () => {
+        const approvals = await slot.item.readApprovals();
+        const pending = approvals.filter(row => row.status === 'pending' &&
+          (row.workspaceId === workspaceId || (row.kind === 'governed-action' && row.governedAction?.params?.workspaceId === workspaceId)));
+        if (!pending.length) return pending;
+        const decidedAt = new Date().toISOString();
+        for (const row of pending) {
+          row.status = 'failed';
+          row.decidedAt = decidedAt;
+          row.result = { error: '目标项目组已删除，该待批项已自动失效。' };
+        }
+        await slot.item.saveApprovals(approvals);
+        return pending;
+      });
+      if (!discarded.length) continue;
+      for (const row of discarded) slot.ephemeralActionParams.delete(row.id);
+      slot.changed();
+    }
+  }
+
   private async prepareBindings(secretaryId: string, bindings: SecretaryGroupBindings, idleScopeWorkspaceId?: string) {
     const { workspaceIds, coWorkspaceIds } = bindings;
     const desired = new Set(workspaceIds), coDesired = coWorkspaceIds && new Set(coWorkspaceIds.filter(id => !desired.has(id)));

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   CLI_ROW_COLLAPSED_KEY,
   GROUP_ROW_COLLAPSED_KEY,
+  GROUP_ROW_EXPANDED_KEY,
   SIDEBAR_ROW_COLLAPSED_MAX,
   buildArchiveCompletedPlan,
   buildUndoArchivedCompletedItems,
@@ -18,6 +19,7 @@ import {
   reconcileLatchedWorkspaceId,
   RUNTIME_SORT_RANK,
   toggleCollapsedRowId,
+  toggleRowExpandOverride,
   writeCollapsedRowIds,
   type GroupRuntimeInput,
   type GroupRuntimeSortInput,
@@ -438,4 +440,45 @@ test("Sidebar row collapse state: 0 children never expands (even under search), 
   assert.equal(reloaded.size, SIDEBAR_ROW_COLLAPSED_MAX);
   assert.equal(reloaded.has("cli-0"), false);
   assert.equal(reloaded.has(`cli-${SIDEBAR_ROW_COLLAPSED_MAX + 24}`), true);
+});
+
+test("Item 3 defaultExpanded=false rows default collapsed, expand via expandedIds, and transition cleanly across lifecycles", () => {
+  assert.equal(GROUP_ROW_EXPANDED_KEY, "written.group-row-expanded");
+  let collapsedIds = new Set<string>();
+  let expandedIds = new Set<string>();
+
+  // Paused/completed idle group (defaultExpanded: false) defaults collapsed, expands under search.
+  assert.equal(
+    isRowChildrenExpanded({ rowId: "ws-paused", collapsedIds, expandedIds, defaultExpanded: false, hasQuery: false, childCount: 1 }),
+    false,
+  );
+  assert.equal(
+    isRowChildrenExpanded({ rowId: "ws-paused", collapsedIds, expandedIds, defaultExpanded: false, hasQuery: true, childCount: 1 }),
+    true,
+  );
+
+  // Clicking chevron adds to expandedIds; clicking again collapses.
+  ({ collapsedIds, expandedIds } = toggleRowExpandOverride({
+    rowId: "ws-paused",
+    defaultExpanded: false,
+    collapsedIds,
+    expandedIds,
+  }));
+  assert.equal(
+    isRowChildrenExpanded({ rowId: "ws-paused", collapsedIds, expandedIds, defaultExpanded: false, hasQuery: false, childCount: 1 }),
+    true,
+  );
+  // Resuming to active (defaultExpanded: true) and clicking collapse clears expandedIds and records in collapsedIds.
+  ({ collapsedIds, expandedIds } = toggleRowExpandOverride({
+    rowId: "ws-paused",
+    defaultExpanded: true,
+    collapsedIds,
+    expandedIds,
+  }));
+  assert.equal(expandedIds.has("ws-paused"), false);
+  assert.equal(collapsedIds.has("ws-paused"), true);
+  assert.equal(
+    isRowChildrenExpanded({ rowId: "ws-paused", collapsedIds, expandedIds, defaultExpanded: true, hasQuery: false, childCount: 1 }),
+    false,
+  );
 });

@@ -912,6 +912,72 @@
   line-height: 1.4;
 }
 
+.written-chat-workbench .wsl-idle-subrow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  min-height: 22px;
+  padding: 2px 7px;
+  border-radius: var(--sp-radius-s);
+  color: var(--sp-ink-3);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background-color 120ms var(--sp-ease-out-fast), color 120ms var(--sp-ease-out-fast);
+}
+
+.written-chat-workbench .wsl-idle-subrow:hover {
+  background: var(--sp-hover);
+}
+
+.written-chat-workbench .wsl-idle-subrow:active {
+  background: var(--sp-pressed);
+}
+
+.written-chat-workbench .wsl-idle-subrow-copy {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--sp-ink-3);
+}
+
+.written-chat-workbench .wsl-idle-subrow-sec-link {
+  appearance: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 2px;
+  margin: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--sp-ink-2);
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 120ms var(--sp-ease-out-fast), background-color 120ms var(--sp-ease-out-fast);
+}
+
+.written-chat-workbench .wsl-idle-subrow-sec-link:hover {
+  color: var(--sp-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.written-chat-workbench .wsl-idle-subrow-sec-link:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 1px;
+}
+
 .written-chat-workbench .wsl-subrow-quota {
   flex: none;
   display: inline-flex;
@@ -975,7 +1041,8 @@
   .written-chat-workbench .wsl-row-chevron-btn {
     width: 28px;
   }
-  .written-chat-workbench .wsl-subrow {
+  .written-chat-workbench .wsl-subrow,
+  .written-chat-workbench .wsl-idle-subrow {
     min-height: 32px;
   }
   .written-chat-workbench .wsl-row--nested .wsl-row-main {
@@ -1320,8 +1387,40 @@
 }
 
 .written-chat-workbench .wsl-row:focus-within .wsl-time-slot,
-.written-chat-workbench .wsl-row[data-menu-open="true"] .wsl-time-slot {
+.written-chat-workbench .wsl-row[data-menu-open="true"] .wsl-time-slot,
+.written-chat-workbench .wsl-row[data-quick-switch-badge] .wsl-time-slot {
   opacity: 0;
+}
+
+.written-chat-workbench .wsl-quick-switch-badge {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: var(--sp-z-raised);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-s);
+  background: var(--sp-paper-raised);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--sp-ink) 10%, transparent);
+  color: var(--sp-ink);
+  font-family: var(--sp-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+:root[data-sp-theme="night"] .written-chat-workbench .wsl-quick-switch-badge {
+  border-color: color-mix(in srgb, var(--sp-gold) 45%, var(--sp-line-strong));
+  background: var(--sp-paper-raised);
+  color: var(--sp-gold);
 }
 
 /* Touch / coarse pointer: always keep actions reachable without blocking title */
@@ -1952,6 +2051,8 @@
   .written-chat-workbench .wsl-ws-children::before,
   .written-chat-workbench .wsl-row-chevron-btn,
   .written-chat-workbench .wsl-subrow,
+  .written-chat-workbench .wsl-idle-subrow,
+  .written-chat-workbench .wsl-idle-subrow-sec-link,
   .written-chat-workbench .wsl-actions,
   .written-chat-workbench .wsl-time-slot,
   .written-chat-workbench .wsl-progress-fill,
@@ -1982,6 +2083,10 @@
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-ws-body,
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-ws-inner,
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-ws-children::before,
+:root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-row-chevron-btn,
+:root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-subrow,
+:root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-idle-subrow,
+:root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-idle-subrow-sec-link,
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-actions,
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-time-slot,
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-progress-fill,

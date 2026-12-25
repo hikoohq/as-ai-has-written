@@ -1772,6 +1772,7 @@ export const createAsAiHasWrittenPlugin = (
   kit.onDispose(() => fallback.close());
   kit.onDispose(() => askUser.dispose());
   kit.onDispose(() => externalMcp.dispose());
+  kit.onDispose(() => chat.boundaryApprovals.dispose());
 
   return { methods };
 });

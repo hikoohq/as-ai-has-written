@@ -796,6 +796,7 @@ export interface MainSectionNavPayload {
   selectedHarnessId?: string;
   cwd?: string;
   firstTask?: string;
+  quickSwitchIndex?: number;
 }
 
 export type OnboardingCreateSecretaryRequest = {

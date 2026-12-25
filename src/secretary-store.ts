@@ -371,7 +371,7 @@ function isCompletedSecretaryTurn({ role, kind }: SecretaryChatEntry) {
   return role === 'secretary' ? kind === undefined || kind === 'chat' : role === 'system' && kind === 'turn-failed';
 }
 export type ApprovalDraft = Omit<SecretaryApproval, 'id' | 'createdAt' | 'status'>;
-export type PersistedTurn = { messageId: string; chatSeq?: number; prompt: string; sent?: boolean; escalation?: SecretaryMessage['escalation']; patrol?: true;
+export type PersistedTurn = { messageId: string; chatSeq?: number; prompt: string; sent?: boolean; escalation?: SecretaryMessage['escalation']; patrol?: true; patrolIssueCount?: number;
   patrolWorkspaceIds?: string[]; groupReplyWorkspaceId?: string; channelSource?: SecretaryChannelSource; scheduledTask?: true; priority?: true;
   dispatchSource?: SecretaryDispatchSource; dispatchSteer?: true; boundaryApproval?: SecretaryMessage['boundaryApproval'];
   attachments?: ChatImageAttachment[]; mediaAttachments?: SecretaryMediaAttachment[]; xAttachmentOnly?: true };

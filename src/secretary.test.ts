@@ -2967,6 +2967,96 @@ test('secretary persists typed channel warnings and failures with their delivery
   assert.deepEqual((await f.state('writer')).chat.filter(row => row.text === warning || row.text === failure), delivery);
 });
 
+test('reply completion is emitted once after persistence, and only normal automated patrols are marked routine', { timeout: 8000 }, async t => {
+  const plugin = createAsAiHasWrittenPlugin();
+  const completions: Document[] = [];
+  const f = await fixture(t, { watch: { name: 'Ops' } }, undefined, {
+    ...plugin,
+    activate(context) {
+      return plugin.activate({ ...context, host: { ...context.host,
+        emitEvent(topic, payload) {
+          if (topic === PLUGIN_ID + '.secretary.replyCompleted') completions.push(payload as Document);
+          context.host.emitEvent(topic, payload);
+        },
+      } });
+    },
+  });
+  const secretaryId = 'watch', workspaceId = 'main';
+  const configure = t.mock.method(Secretary.prototype, 'configure');
+  await f.secretary(secretaryId, 'configure', { patrolIntervalMinutes: 1, approvalMode: 'manual' });
+  const service = configure.mock.calls[0].this as Secretary;
+  await f.bind(secretaryId, workspaceId);
+  const { session: { recordId, sessionId } } = await f.start(secretaryId);
+  const normal = '巡检完成，各组正常。';
+  const original = Members.prototype.call;
+  let scenario = 'user';
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method !== 'harness.send') return original.call(this, method, params);
+    if (scenario === 'question') {
+      const result = await f.tool<Document>(recordId!, 'ask_user', {
+        questions: [{ id: 'q', question: 'Continue?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      });
+      assert.equal(result.reason, 'background_turn');
+    } else if (scenario === 'approval') {
+      const { approval } = await f.tool<{ approval: SecretaryApproval }>(recordId!, 'propose_group_message',
+        { workspaceId, text: 'Needs approval' });
+      assert.equal(approval.status, 'pending');
+    } else if (scenario === 'escalation') {
+      assert.deepEqual(await f.tool(recordId!, 'escalate_to_user', { workspaceId, summary: 'Needs a person' }), { ok: true });
+    }
+    const text = scenario === 'alert' ? '有 1 个项目组阻塞。' : normal;
+    return { accepted: true, complete: scenario !== 'incomplete', text };
+  });
+  const checkReply = async (count: number, routine: boolean) => {
+    await until(async () => completions.length === count && !(await f.state(secretaryId)).session.busy);
+    const latest = completions.at(-1)!;
+    const row = (await f.state(secretaryId)).chat.find(row => row.id === latest.messageId);
+    assert.ok(row);
+    assert.deepEqual(latest, {
+      secretaryId, secretaryName: 'Ops', messageId: row.id, seq: row.seq, text: row.text, autoPatrolRoutine: routine,
+    });
+  };
+  await f.secretary(secretaryId, 'chat.send', { text: 'User prompted a check' });
+  await checkReply(1, false);
+  for (const [i, kind] of ['routine', 'alert', 'question', 'approval', 'incomplete', 'escalation', 'input-issue'].entries()) {
+    scenario = kind;
+    const id = 'copy-' + i;
+    await appendEvent(workspacePaths(f.root).events, { id, seq: i + 1, ts: new Date().toISOString(), type: 'message',
+      from: 'lead', text: 'Patrol context', mentions: [], rootUserMessageId: id, xSecretaryCc: [secretaryId] });
+    if (kind === 'input-issue')
+      await f.rpc('progress.set', { workspaceId, progress: { title: 'Blocked', status: 'blocked' } });
+    assert.equal(await service.runPatrolCheck(secretaryId), true, kind);
+    await checkReply(i + 2, kind === 'routine');
+  }
+
+  const asynchronous = { type: 'async-reply', replyId: 'async-1', text: 'Background reply' } as const;
+  f.emit(sessionId!, asynchronous);
+  f.emit(sessionId!, asynchronous);
+  await checkReply(9, false);
+  await f.reload();
+  await until(async () => (await f.state(secretaryId)).session.sessionId === sessionId);
+  f.emit(sessionId!, asynchronous);
+  const errors = deferred();
+  const release = deferred();
+  const hasAsyncReply = SecretaryItemStore.prototype.hasAsyncReply;
+  t.mock.method(SecretaryItemStore.prototype, 'hasAsyncReply', async function (this: SecretaryItemStore, replyId: string) {
+    if (replyId === 'async-cancelled') { errors.resolve(); await release.promise; }
+    return hasAsyncReply.call(this, replyId);
+  });
+  f.emit(sessionId!, { ...asynchronous, replyId: 'async-cancelled' });
+  try {
+    await errors.promise;
+    f.emit(sessionId!, { type: 'session-closed', reason: 'Switched session' });
+  } finally {
+    release.resolve();
+  }
+  await until(async () => (await f.state(secretaryId)).session.sessionId !== sessionId);
+  const chat = (await f.state(secretaryId)).chat;
+  assert.equal(chat.filter(row => row.asyncReplyId === asynchronous.replyId).length, 1);
+  assert.equal(chat.some(row => row.asyncReplyId === 'async-cancelled'), false);
+  assert.equal(completions.length, 9);
+});
+
 test('secretary persists async-reply idempotently, forwards to channels, updates metrics, and leaves pending queue untouched', async t => {
   const push = t.mock.method(ChannelBridge.prototype, 'onSecretaryMessage', () => {});
   const f = await fixture(t, { writer: {} }), call = Members.prototype.call;

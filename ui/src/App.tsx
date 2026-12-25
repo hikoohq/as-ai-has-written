@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { sound } from "@hikoo-core/ai-weaver-ui";
 import {
   ConfirmDialog,
   GuideTriggerButton,
@@ -10,6 +11,7 @@ import {
   useUiBridge,
   useUiEvent,
   useUiLocale,
+  useUiPreferences,
   formatVortexError,
   type GuideStep,
 } from "@hikoo-core/ai-weaver-ui/react";
@@ -90,6 +92,15 @@ import {
   type UsageJumpDedupe,
 } from "./UsageOverviewPage.js";
 import {
+  SECRETARY_REPLY_COMPLETED_EVENT,
+  createSecretaryReplyDeduper,
+  evaluateSecretaryNotifyDecision,
+  formatSecretaryNotificationBody,
+  formatSecretaryNotificationTitle,
+  type SecretaryReplyCompletedPayload,
+  type WindowFocusStateSnapshot,
+} from "./secretary-notify.js";
+import {
   buildSectionHash,
   cliGroupListKey,
   cliGroupSelection,
@@ -99,6 +110,7 @@ import {
   parseSectionFromHash,
   relayListKey,
   relaySelection,
+  secretaryDisplayName,
   secretaryListKey,
   secretarySelection,
   selectedCliGroupId,
@@ -114,6 +126,7 @@ import {
   type OnboardingCreateSecretaryRequest,
   type SeatResumeRequest,
   type SecretaryHandoffRequest,
+  type StandardIdentityItem,
   type TemplateHandoffRequest,
   type WorkspaceFilesSignal,
   type WrittenChangedPayload,
@@ -205,6 +218,10 @@ export function App() {
   const historianEnabled = isHistorianFeatureEnabled();
   const bridge = useUiBridge();
   const locale = useUiLocale();
+  const { preferences } = useUiPreferences();
+  const preferencesRef = useRef(preferences);
+  preferencesRef.current = preferences;
+  const replyDeduperRef = useRef(createSecretaryReplyDeduper(200));
   const toast = usePaperToast();
   useRestoreInputFocus();
 
@@ -380,6 +397,7 @@ export function App() {
     })(),
   );
   const [cliSessions, setCliSessions] = useState<TerminalSessionInfo[]>([]);
+  const [quickSwitchRequest, setQuickSwitchRequest] = useState<{ index: number; seq: number } | null>(null);
   const navSeqRef = useRef(1);
 
   const [catalog, setCatalog] = useState<CatalogResponse>({
@@ -699,6 +717,15 @@ export function App() {
       return;
     }
     if (nextSection === "chat") {
+      if (
+        typeof payload.quickSwitchIndex === "number" &&
+        Number.isInteger(payload.quickSwitchIndex) &&
+        payload.quickSwitchIndex >= 1 &&
+        payload.quickSwitchIndex <= 9
+      ) {
+        setQuickSwitchRequest({ index: payload.quickSwitchIndex, seq: ++navSeqRef.current });
+        return;
+      }
       if (isCliGroupsNav) {
         stripOnboardingHashParams();
         const dedupe = consumeCliNavDedupe(lastCliNavRef.current, payload);
@@ -1844,6 +1871,65 @@ export function App() {
     if (msg) toast.push({ tone: "error", text: msg });
   });
 
+  const standardIdentitiesRef = useRef<readonly StandardIdentityItem[]>([]);
+
+  useUiEvent<SecretaryReplyCompletedPayload>(SECRETARY_REPLY_COMPLETED_EVENT, (payload) => {
+    if (!payload || typeof payload.secretaryId !== "string" || !payload.secretaryId.trim()) return;
+    if (!replyDeduperRef.current.markIfNew(payload)) return;
+    const prefs = preferencesRef.current;
+    if (prefs.secretaryCompleteSound === false && prefs.secretaryCompleteNotification === false) return;
+    if (prefs.secretaryNotifySkipAutoPatrol !== false && payload.autoPatrolRoutine === true) return;
+    void (async () => {
+      let focusState: WindowFocusStateSnapshot;
+      if (prefs.secretaryNotifyOnlyWhenUnfocused === false) {
+        focusState = { focused: false, visible: false, viewVisible: false };
+      } else {
+        const hostFocus = bridge
+          ? await bridge.invoke<WindowFocusStateSnapshot>("shell.windowFocusState", {}).catch(() => null)
+          : null;
+        if (hostFocus && typeof hostFocus.focused === "boolean" && typeof hostFocus.visible === "boolean") {
+          focusState = hostFocus;
+        } else {
+          const docVisible = typeof document !== "undefined" ? document.visibilityState === "visible" : false;
+          const docFocused =
+            typeof document !== "undefined" && typeof document.hasFocus === "function" ? document.hasFocus() : docVisible;
+          focusState = {
+            focused: docVisible && docFocused,
+            visible: docVisible,
+            viewVisible: viewVisibleRef.current,
+          };
+        }
+      }
+      const decision = evaluateSecretaryNotifyDecision({
+        payload,
+        preferences: prefs,
+        focusState,
+        activeSection: activeSectionRef.current,
+        selectedSecretaryId: parseSecretaryId(chatSelectedIdRef.current),
+        detailVisible: chatDetailVisibleRef.current,
+      });
+      if (decision.playSound) {
+        sound.play("chime", { enabled: true });
+      }
+      if (decision.sendNotification && bridge) {
+        const secRecord = catalogRef.current.secretaries?.find((s) => s.id === payload.secretaryId);
+        const title = formatSecretaryNotificationTitle(
+          payload.secretaryName?.trim() ||
+            (secRecord ? secretaryDisplayName(secRecord, standardIdentitiesRef.current) : ""),
+          t("written.sec.genericName", "秘书"),
+        );
+        const body = formatSecretaryNotificationBody(payload.text);
+        await bridge
+          .invoke("shell.nativeNotify", {
+            title,
+            body,
+            navigate: { pageId: "written-chat", section: "chat", secretaryId: payload.secretaryId },
+          })
+          .catch(() => undefined);
+      }
+    })();
+  });
+
   const enrichedCatalog = useMemo<CatalogResponse>(
     () =>
       identityDetailMap.size === 0
@@ -1889,6 +1975,7 @@ export function App() {
         })),
     [enrichedCatalog.identities],
   );
+  standardIdentitiesRef.current = standardIdentities;
 
   const handleDismissAlert = useCallback(
     async (workspaceId: string, escalatedId: string) => {
@@ -2155,6 +2242,10 @@ export function App() {
                     }}
                     visible={viewVisible}
                     sectionEpoch={sectionEpoch}
+                    quickSwitchRequest={quickSwitchRequest}
+                    onQuickSwitchHandled={(seq) => {
+                      setQuickSwitchRequest((prev) => (prev && prev.seq === seq ? null : prev));
+                    }}
                     unreadKeys={unreadSnapshot.unreadKeys}
                     onDetailVisibleChange={handleChatDetailVisibleChange}
                     onSessionDeleted={handleSessionDeleted}

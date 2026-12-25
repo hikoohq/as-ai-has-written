@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import React from "react";
 import type { Root } from "react-dom/client";
 import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
-import type { ChatMessage, CliGroup, CliGroupPane, GroupSummary, SecretaryMessage } from "./types.js";
+import type { CatalogResponse, ChatMessage, CliGroup, CliGroupPane, GroupSummary, SecretaryMessage, SecretarySummary } from "./types.js";
 import { useProgressiveChatWindow, type UseProgressiveChatWindowResult } from "./useProgressiveChatWindow.js";
 import type { UseChatScrollAnchorResult } from "./useChatScrollAnchor.js";
 
@@ -1515,12 +1515,12 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
           root.render(React.createElement(Host, { selectedId: "ws-active" }));
         });
 
-        // Strictly 2 chevrons: ws-active (project group) + cli-1 (CLI group); ws-idle-only has NO chevron & NO sublist!
+        // All 3 rows (ws-active, ws-idle-only, cli-1) render chevron & sublist so project groups stay left-aligned.
         const chevrons = findElements(container, (el) => el.tagName === "BUTTON" && el.classList.contains("wsl-row-chevron-btn"));
-        assert.equal(chevrons.length, 2, "0-running project group must render NO chevron button");
+        assert.equal(chevrons.length, 3, "active/idle project groups and CLI group must all render chevron buttons");
 
         const sublists = findElements(container, (el) => el.classList.contains("wsl-sublist"));
-        assert.equal(sublists.length, 2, "0-running project group must render NO sublist DOM");
+        assert.equal(sublists.length, 3, "idle-only project group renders its default-expanded status sublist");
 
         const subrows = findElements(container, (el) => el.tagName === "BUTTON" && el.classList.contains("wsl-subrow"));
         assert.deepEqual(
@@ -1537,16 +1537,18 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         assert.deepEqual(clickedGroupMembers, [["ws-active", "m-run"]]);
         assert.deepEqual(clickedCliPanes, [["cli-1", "p2"]]);
 
-        // Collapsing ws-active sets data-open="false" and inert on its subbody while keeping cli-1 expanded.
+        // Collapsing ws-active sets data-open="false" and inert on its subbody while keeping ws-idle-only & cli-1 expanded.
         await React.act(async () => {
           dispatchClick(chevrons[0]!);
         });
         const expandableItems = findElements(container, (el) => el.classList.contains("wsl-expandable-item"));
-        assert.equal(expandableItems.length, 2);
+        assert.equal(expandableItems.length, 3);
         assert.equal(expandableItems[0]!.getAttribute("data-open"), "false");
         assert.equal(chevrons[0]!.getAttribute("aria-expanded"), "false");
         assert.equal(expandableItems[1]!.getAttribute("data-open"), "true");
         assert.equal(chevrons[1]!.getAttribute("aria-expanded"), "true");
+        assert.equal(expandableItems[2]!.getAttribute("data-open"), "true");
+        assert.equal(chevrons[2]!.getAttribute("aria-expanded"), "true");
 
         // Switch selection to cli-1 with active pane p2: UX-4 marks p2 active while idle-only row DOM remains untouched.
         const idleRowBefore = findElements(container, (el) => el.classList.contains("wsl-row") && el.textContent.includes("Idle Team"))[0];
@@ -3012,6 +3014,1109 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         assert.equal(statusCalls.at(-1)?.error, true, "all-failed refresh must be error=true, never harmless empty");
         assert.doesNotMatch(statusCalls.at(-1)?.text ?? "", /没有可查询|No member quotas/);
       } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("Item 3 (UX-SIDEBAR-IDLE-GROUP): aligns all project groups with chevrons, renders grey handoff sub-row with split clicks, handles missing secretary and lifecycle collapse transitions", async () => {
+    const [{ UiBridgeProvider }, { SessionListPane }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./GroupListPane.js"),
+    ]);
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const bridge = createFakeBridge(async () => ({}));
+      const selectedGroups: string[] = [];
+      const selectedSecretaries: string[] = [];
+      const callbacks = {
+        onSelectGroup(wsId: string) { selectedGroups.push(wsId); },
+        onSelectSecretary(secId: string) { selectedSecretaries.push(secId); },
+        onSelectRelay() {},
+        onManageSecretaries() {},
+        onCreateSecretary() {},
+        onCreateGroup() {},
+        onOpenSecretaryConfig() {},
+        onOpenGroupConfig() {},
+        onCreateRelay() {},
+        onTogglePin() {},
+        onToggleArchive() {},
+        onGroupLifecycle() {},
+        onGroupAssignTask() {},
+        onSecretaryQuickAction() {},
+        onRelayStop() {},
+        onRelayRename() {},
+        onRelayDelete() {},
+      };
+      const secretaries: SecretarySummary[] = [
+        {
+          id: "sec-neko",
+          name: "秘书猫猫",
+          isChief: true,
+          enabled: true,
+          configured: true,
+          pendingSetup: false,
+          userTags: [],
+          hasSoul: false,
+          hasMemory: false,
+          channelCount: 0,
+          pendingApprovals: 0,
+          autoStart: false,
+          approvalMode: "manual",
+          autonomousGroupControl: false,
+          permissions: {
+            selfAndPreferences: true,
+            groupOperations: true,
+            knowledgeAndArchive: true,
+            workspaceAndRepos: false,
+            aiInfraAndTooling: false,
+            channelsAndPlugins: false,
+          },
+          busy: false,
+          state: "idle",
+          groupCount: 3,
+        },
+      ];
+      const baseGroups: GroupSummary[] = [
+        {
+          workspaceId: "ws-idle-bound",
+          name: "Bound Idle Group",
+          rootPath: "/ws/idle-bound",
+          members: 4,
+          runningCount: 0,
+          onlineCount: 0,
+          lifecycle: "active",
+          secretaryId: "sec-neko",
+        },
+        {
+          workspaceId: "ws-idle-unassigned",
+          name: "No Secretary Group",
+          rootPath: "/ws/idle-none",
+          members: 2,
+          runningCount: 0,
+          lifecycle: "active",
+        },
+        {
+          workspaceId: "ws-idle-deleted-sec",
+          name: "Deleted Secretary Group",
+          rootPath: "/ws/idle-del",
+          members: 2,
+          runningCount: 0,
+          lifecycle: "active",
+          secretaryId: "sec-deleted-missing",
+        },
+        {
+          workspaceId: "ws-paused",
+          name: "Paused Group",
+          rootPath: "/ws/paused",
+          members: 3,
+          runningCount: 0,
+          lifecycle: "paused",
+          secretaryId: "sec-neko",
+        },
+        {
+          workspaceId: "ws-completed",
+          name: "Completed Group",
+          rootPath: "/ws/completed",
+          members: 3,
+          runningCount: 0,
+          lifecycle: "completed",
+          secretaryId: "sec-neko",
+        },
+      ];
+      const busyKeys = new Set<string>();
+      const empty: never[] = [];
+
+      function Host({ groups }: { groups: GroupSummary[] }) {
+        return React.createElement(UiBridgeProvider, {
+          bridge,
+          children: React.createElement(SessionListPane, {
+            groups,
+            secretaries,
+            relayThreads: empty,
+            identities: empty,
+            idleAlerts: empty,
+            selectedId: null,
+            search: "",
+            visible: true,
+            busyKeys,
+            ...callbacks,
+          }),
+        });
+      }
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          root.render(React.createElement(Host, { groups: baseGroups }));
+        });
+
+        const groupRows = findElements(
+          container,
+          (el) => el.classList.contains("wsl-row") && el.getAttribute("data-kind") === "group",
+        );
+        assert.equal(groupRows.length, 5);
+        for (const row of groupRows) {
+          assert.ok(row.classList.contains("wsl-row--expandable"), "every project group row must keep uniform expandable alignment");
+          const chevron = findElements(row, (el) => el.tagName === "BUTTON" && el.classList.contains("wsl-row-chevron-btn"));
+          assert.equal(chevron.length, 1, `group ${row.getAttribute("data-ws-id")} must render a left chevron button`);
+        }
+
+        const itemByWs = (wsId: string) =>
+          findElements(container, (el) => el.classList.contains("wsl-expandable-item")).find((el) =>
+            findElements(el, (c) => c.getAttribute("data-ws-id") === wsId).length > 0,
+          );
+
+        // Default expansion: active idle groups expanded; paused & completed collapsed.
+        assert.equal(itemByWs("ws-idle-bound")?.getAttribute("data-open"), "true");
+        assert.equal(itemByWs("ws-idle-unassigned")?.getAttribute("data-open"), "true");
+        assert.equal(itemByWs("ws-idle-deleted-sec")?.getAttribute("data-open"), "true");
+        assert.equal(itemByWs("ws-paused")?.getAttribute("data-open"), "false");
+        assert.equal(itemByWs("ws-completed")?.getAttribute("data-open"), "false");
+
+        // Summary deduplication: card line2 does not repeat "秘书 秘书猫猫 · 4 人" or "已暂停 · 秘书 秘书猫猫".
+        const boundLine2 = findElements(itemByWs("ws-idle-bound")!, (el) => el.classList.contains("wsl-line2"))[0];
+        assert.doesNotMatch(boundLine2?.textContent ?? "", /秘书猫猫/);
+        assert.match(boundLine2?.textContent ?? "", /4 位成员待命/);
+        const pausedLine2 = findElements(itemByWs("ws-paused")!, (el) => el.classList.contains("wsl-line2"))[0];
+        assert.doesNotMatch(pausedLine2?.textContent ?? "", /秘书猫猫/);
+
+        // Active idle bound sub-row copy & split click (secretary link stops propagation; row background opens group).
+        const boundSubRow = findElements(itemByWs("ws-idle-bound")!, (el) => el.classList.contains("wsl-idle-subrow"))[0]!;
+        assert.match(boundSubRow.textContent, /当前无工作中成员/);
+        assert.match(boundSubRow.textContent, /已交接秘书/);
+        const boundSecBtn = findElements(boundSubRow, (el) => el.getAttribute("data-action") === "select-handoff-secretary")[0]!;
+        assert.equal(boundSecBtn.textContent, "秘书猫猫");
+
+        await React.act(async () => { dispatchClick(boundSecBtn); });
+        assert.deepEqual(selectedSecretaries, ["sec-neko"]);
+        assert.deepEqual(selectedGroups, [], "clicking secretary link must stopPropagation and NOT open the group");
+
+        await React.act(async () => { dispatchClick(boundSubRow); });
+        assert.deepEqual(selectedGroups, ["ws-idle-bound"]);
+        assert.deepEqual(selectedSecretaries, ["sec-neko"]);
+
+        // Counterexample: unbound & deleted-secretary groups render plain text with NO secretary link button.
+        for (const wsId of ["ws-idle-unassigned", "ws-idle-deleted-sec"]) {
+          const subRow = findElements(itemByWs(wsId)!, (el) => el.classList.contains("wsl-idle-subrow"))[0]!;
+          assert.equal(subRow.textContent.trim(), "当前无工作中成员");
+          const secBtns = findElements(subRow, (el) => el.getAttribute("data-action") === "select-handoff-secretary");
+          assert.equal(secBtns.length, 0, `${wsId} must not render an empty/broken secretary link`);
+        }
+
+        // Expanding paused & completed groups reveals status + clickable secretary link.
+        const pausedChevron = findElements(itemByWs("ws-paused")!, (el) => el.classList.contains("wsl-row-chevron-btn"))[0]!;
+        await React.act(async () => { dispatchClick(pausedChevron); });
+        assert.equal(itemByWs("ws-paused")?.getAttribute("data-open"), "true");
+        const pausedSubRow = findElements(itemByWs("ws-paused")!, (el) => el.classList.contains("wsl-idle-subrow"))[0]!;
+        assert.match(pausedSubRow.textContent, /已暂停/);
+        assert.match(pausedSubRow.textContent, /秘书/);
+        const pausedSecBtn = findElements(pausedSubRow, (el) => el.getAttribute("data-action") === "select-handoff-secretary")[0]!;
+        await React.act(async () => { dispatchClick(pausedSecBtn); });
+        assert.deepEqual(selectedSecretaries, ["sec-neko", "sec-neko"]);
+        assert.deepEqual(selectedGroups, ["ws-idle-bound"]);
+
+        // Counterexample: lifecycle transition active -> paused collapses ws-idle-bound while keeping chevron alignment.
+        const transitioned = baseGroups.map((g) =>
+          g.workspaceId === "ws-idle-bound" ? { ...g, lifecycle: "paused" as const } : g,
+        );
+        await React.act(async () => {
+          root.render(React.createElement(Host, { groups: transitioned }));
+        });
+        assert.equal(itemByWs("ws-idle-bound")?.getAttribute("data-open"), "false");
+        assert.equal(
+          findElements(itemByWs("ws-idle-bound")!, (el) => el.classList.contains("wsl-row-chevron-btn")).length,
+          1,
+        );
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("Item 4 (UX-TEMPLATE-UPDATE-BTN): hides button on local templates, handles 3 update states, navigates to adopted:group_template/{id}, and isolates in-flight checks across template switches", async () => {
+    const [{ PaperToastProvider, UiBridgeProvider }, { TemplatesPage }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./TemplatesPage.js"),
+    ]);
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const mktTplA = {
+        specVersion: "1" as const,
+        id: "tpl-mkt-a",
+        name: "市场模板 A",
+        leadMemberId: "lead",
+        rules: "",
+        source: "market" as const,
+        market: { packageId: "group-templates/demo-a", baseVersion: "1.0.0" },
+        members: [{ id: "lead", name: "负责人", role: "统筹", harness: "codex-cli" }],
+        updatedAt: "2026-12-25T10:00:00.000Z",
+      };
+      const localTplB = {
+        specVersion: "1" as const,
+        id: "tpl-local-b",
+        name: "纯本机模板 B",
+        leadMemberId: "lead",
+        rules: "",
+        source: "local" as const,
+        members: [{ id: "lead", name: "负责人", role: "统筹", harness: "codex-cli" }],
+        updatedAt: "2026-12-25T09:00:00.000Z",
+      };
+      const mktTplC = {
+        specVersion: "1" as const,
+        id: "tpl-mkt-c",
+        name: "市场模板 C",
+        leadMemberId: "lead",
+        rules: "",
+        source: "market" as const,
+        market: { packageId: "group-templates/demo-c", baseVersion: "2.0.0" },
+        members: [{ id: "lead", name: "负责人", role: "统筹", harness: "codex-cli" }],
+        updatedAt: "2026-12-25T08:00:00.000Z",
+      };
+
+      let adoptedMode: "up-to-date" | "has-update" | "unavailable" | "error" | "deferred" = "up-to-date";
+      let deferredResolve: ((value: unknown) => void) | null = null;
+      const adoptedCalls: Array<{ refresh?: boolean }> = [];
+      const navigateCalls: Array<Record<string, unknown>> = [];
+
+      const bridge = createFakeBridge(async (method, params) => {
+        if (method === "templates.list") {
+          return { templates: [mktTplA, localTplB, mktTplC], issues: [] };
+        }
+        if (method === "market.adopted.list") {
+          const p = (params ?? {}) as { refresh?: boolean };
+          adoptedCalls.push(p);
+          if (adoptedMode === "error") throw new Error("market offline");
+          if (adoptedMode === "unavailable") {
+            return {
+              copies: [
+                { type: "group_template", localId: "tpl-mkt-a", base: { id: "group-templates/demo-a", version: "1.0.0" } },
+              ],
+              catalogUnavailable: true,
+            };
+          }
+          if (adoptedMode === "deferred") {
+            return await new Promise((resolve) => {
+              deferredResolve = resolve;
+            });
+          }
+          if (adoptedMode === "has-update") {
+            return {
+              copies: [
+                {
+                  type: "group_template",
+                  localId: "tpl-mkt-a",
+                  base: { id: "group-templates/demo-a", version: "1.0.0" },
+                  update: { id: "group-templates/demo-a", version: "1.2.0" },
+                },
+                {
+                  type: "group_template",
+                  localId: "tpl-mkt-c",
+                  base: { id: "group-templates/demo-c", version: "2.0.0" },
+                },
+              ],
+            };
+          }
+          return {
+            copies: [
+              { type: "group_template", localId: "tpl-mkt-a", base: { id: "group-templates/demo-a", version: "1.0.0" } },
+              { type: "group_template", localId: "tpl-mkt-c", base: { id: "group-templates/demo-c", version: "2.0.0" } },
+            ],
+          };
+        }
+        if (method === "shell.navigate") {
+          navigateCalls.push((params ?? {}) as Record<string, unknown>);
+          return {};
+        }
+        return {};
+      });
+
+      const catalog: CatalogResponse = {
+        groups: [],
+        workspaces: [],
+        identities: [
+          {
+            ref: { harness: "codex-cli" },
+            name: "Codex",
+            default: true,
+            targetId: "codex-cli",
+            harnessId: "codex-cli",
+            issues: [],
+          },
+        ],
+        issues: [],
+        idleAlerts: [],
+        secretaries: [],
+        relayThreads: [],
+      };
+
+      const root = createRoot(container as unknown as Element);
+      const flush = async () => {
+        await React.act(async () => {
+          await new Promise((r) => setTimeout(r, 15));
+        });
+      };
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(TemplatesPage, {
+                  catalog,
+                  loaded: true,
+                  sectionEpoch: 0,
+                  active: true,
+                  onNavigateSection() {},
+                  onRefreshCatalog: async () => {},
+                  onStatus() {},
+                }),
+              }),
+            }),
+          );
+        });
+        await flush();
+
+        // Initial activation silently fetched market.adopted.list({ refresh: false }).
+        assert.deepEqual(adoptedCalls, [{ refresh: false }]);
+
+        // Selected first item is mktTplA -> shows "检查更新" button.
+        const checkBtnA = findElements(container, (el) => el.getAttribute("data-action") === "check-template-market-update")[0];
+        assert.ok(checkBtnA, "market template must render Check Updates button");
+        assert.match(checkBtnA.textContent, /检查更新/);
+
+        // State 1: Up-to-date manual check passes refresh:true and shows up-to-date toast.
+        await React.act(async () => { dispatchClick(checkBtnA); });
+        await flush();
+        assert.deepEqual(adoptedCalls.at(-1), { refresh: true });
+        assert.match(doc.body.textContent, /已是最新版本 v1\.0\.0/);
+
+        // State 2: Catalog unavailable -> graceful warning toast, no crash.
+        adoptedMode = "unavailable";
+        await React.act(async () => { dispatchClick(checkBtnA); });
+        await flush();
+        assert.match(doc.body.textContent, /市场目录暂不可达/);
+
+        // State 3: Update discovered -> button switches to "更新至 v1.2.0" and navigates with adopted:group_template/{id}.
+        adoptedMode = "has-update";
+        await React.act(async () => { dispatchClick(checkBtnA); });
+        await flush();
+        const updateBtnA = findElements(container, (el) => el.getAttribute("data-action") === "open-template-market-update")[0];
+        assert.ok(updateBtnA, "button must switch to Update when copy.update exists");
+        assert.match(updateBtnA.textContent, /更新至 v1\.2\.0/);
+        await React.act(async () => { dispatchClick(updateBtnA); });
+        assert.deepEqual(navigateCalls, [
+          {
+            pageId: "market",
+            tab: "installed",
+            itemId: "adopted:group_template/tpl-mkt-a",
+            returnPageId: "written-templates",
+          },
+        ]);
+
+        // Switch to pure local template B -> MUST NOT render check/update button.
+        const cardB = findElements(container, (el) => el.getAttribute("data-card-key") === "tpl-local-b")[0]!;
+        const cardBBtn = findElements(cardB, (el) => el.tagName === "BUTTON")[0] ?? cardB;
+        await React.act(async () => { dispatchClick(cardBBtn); });
+        await flush();
+        assert.equal(
+          findElements(container, (el) =>
+            el.getAttribute("data-action") === "check-template-market-update" ||
+            el.getAttribute("data-action") === "open-template-market-update",
+          ).length,
+          0,
+          "pure local template must NEVER show market update button",
+        );
+
+        // Counterexample: start in-flight check on Market Template C, immediately switch to Local Template B,
+        // then resolve C's check -> B must never show button or C's toast.
+        const cardC = findElements(container, (el) => el.getAttribute("data-card-key") === "tpl-mkt-c")[0]!;
+        const cardCBtn = findElements(cardC, (el) => el.tagName === "BUTTON")[0] ?? cardC;
+        await React.act(async () => { dispatchClick(cardCBtn); });
+        await flush();
+        const checkBtnC = findElements(container, (el) => el.getAttribute("data-action") === "check-template-market-update")[0]!;
+        adoptedMode = "deferred";
+        await React.act(async () => { dispatchClick(checkBtnC); });
+        assert.ok(deferredResolve, "deferred market.adopted.list request should be in flight");
+
+        // Switch away to pure local template B before deferred resolves.
+        await React.act(async () => { dispatchClick(cardBBtn); });
+        await flush();
+        await React.act(async () => {
+          deferredResolve!({
+            copies: [
+              { type: "group_template", localId: "tpl-mkt-c", base: { id: "group-templates/demo-c", version: "2.0.0" } },
+            ],
+          });
+        });
+        await flush();
+        assert.equal(
+          findElements(container, (el) =>
+            el.getAttribute("data-action") === "check-template-market-update" ||
+            el.getAttribute("data-action") === "open-template-market-update",
+          ).length,
+          0,
+          "resolving C's in-flight check after switching to local B must not show button on B",
+        );
+        assert.doesNotMatch(
+          doc.body.textContent,
+          /已是最新版本 v2\.0\.0/,
+          "C's late response must not bleed toast onto template B",
+        );
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("Item 5.2 (UX-APPROVAL-ASYNC-UNLOCK): GroupBoundaryBanner locks only the clicked approval card so sibling cards can be clicked immediately without waiting", async () => {
+    const [{ UiBridgeProvider }, { GroupBoundaryBanner }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./GroupBoundaryBanner.js"),
+    ]);
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const bridge = createFakeBridge(async () => ({}));
+      const calls: Array<{ id: string; decision: "approve" | "reject" }> = [];
+      const resolvers = new Map<string, () => void>();
+      const onDecide = (id: string, decision: "approve" | "reject") => {
+        calls.push({ id, decision });
+        return new Promise<void>((resolve) => {
+          resolvers.set(id, resolve);
+        });
+      };
+      const items = [
+        {
+          id: "ap-1",
+          workspaceId: "ws-1",
+          requestedBy: { memberId: "backend", memberName: "后端" },
+          reason: "需要目录 A",
+          grants: { extraWritePaths: ["/repo/a"] },
+          status: "pending" as const,
+          createdAt: "2026-12-25T10:00:00.000Z",
+        },
+        {
+          id: "ap-2",
+          workspaceId: "ws-1",
+          requestedBy: { memberId: "qa", memberName: "测试" },
+          reason: "需要目录 B",
+          grants: { extraWritePaths: ["/repo/b"] },
+          status: "pending" as const,
+          createdAt: "2026-12-25T10:00:05.000Z",
+        },
+      ];
+      const memberNames = new Map([["backend", "后端大龙女"], ["qa", "测试猫猫"]]);
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(GroupBoundaryBanner, { items, memberNames, onDecide }),
+            }),
+          );
+        });
+
+        const card1 = findElements(container, (el) => el.getAttribute("data-boundary-approval-id") === "ap-1")[0]!;
+        const card2 = findElements(container, (el) => el.getAttribute("data-boundary-approval-id") === "ap-2")[0]!;
+        const approve1 = findElements(card1, (el) => el.getAttribute("data-action") === "boundary-approve")[0]!;
+        const reject1 = findElements(card1, (el) => el.getAttribute("data-action") === "boundary-reject")[0]!;
+        const approve2 = findElements(card2, (el) => el.getAttribute("data-action") === "boundary-approve")[0]!;
+        const reject2 = findElements(card2, (el) => el.getAttribute("data-action") === "boundary-reject")[0]!;
+
+        // Click approve on card 1 while leaving its promise pending.
+        await React.act(async () => { dispatchClick(approve1); });
+        assert.deepEqual(calls, [{ id: "ap-1", decision: "approve" }]);
+        assert.equal(reject1.hasAttribute("disabled"), true, "card 1 sibling button must be disabled while card 1 is busy");
+        assert.equal(approve2.hasAttribute("disabled"), false, "card 2 approve button must stay enabled while card 1 is busy");
+        assert.equal(reject2.hasAttribute("disabled"), false, "card 2 reject button must stay enabled while card 1 is busy");
+
+        // Rapid double-click on card 1 is ignored while in-flight.
+        await React.act(async () => { dispatchClick(approve1); });
+        assert.equal(calls.length, 1);
+
+        // Immediately click reject on card 2 while card 1 is still pending!
+        await React.act(async () => { dispatchClick(reject2); });
+        assert.deepEqual(calls, [
+          { id: "ap-1", decision: "approve" },
+          { id: "ap-2", decision: "reject" },
+        ]);
+        assert.equal(approve2.hasAttribute("disabled"), true, "card 2 sibling button locks only after card 2 is clicked");
+
+        // Resolve card 2 first -> card 2 unlocks while card 1 remains locked.
+        await React.act(async () => { resolvers.get("ap-2")!(); });
+        assert.equal(approve2.hasAttribute("disabled"), false);
+        assert.equal(reject1.hasAttribute("disabled"), true);
+
+        // Resolve card 1 -> card 1 unlocks cleanly.
+        await React.act(async () => { resolvers.get("ap-1")!(); });
+        assert.equal(reject1.hasAttribute("disabled"), false);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("Item 2.4 (UX-SHORTCUT-PREF): SessionListPane handles quickSwitchIndex in visible order, Option+Digit1 preventDefault, 150ms hold badges cleared on blur, modal/off suppression", async () => {
+    const [{ UiBridgeProvider }, { SessionListPane }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./GroupListPane.js"),
+    ]);
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const prefs: UiPreferences = { ...DEFAULT_PREFS, quickSwitchShortcut: "alt" };
+      const prefListeners = new Set<(next: UiPreferences) => void>();
+      const macBridge: UiBridge = Object.assign(createFakeBridge(async () => ({})), {
+        platform: "darwin",
+        getPreferences: async () => ({ ...prefs }),
+        setPreferences: async (patch: Partial<UiPreferences>) => {
+          Object.assign(prefs, patch);
+          for (const fn of prefListeners) fn({ ...prefs });
+          return { ...prefs };
+        },
+        onPreferencesChange: (fn: (next: UiPreferences) => void) => {
+          prefListeners.add(fn);
+          return () => { prefListeners.delete(fn); };
+        },
+      });
+      const selected: string[] = [];
+      const handledSeqs: number[] = [];
+      const callbacks = {
+        onSelectGroup(wsId: string) { selected.push(`group:${wsId}`); },
+        onSelectSecretary(secId: string) { selected.push(`sec:${secId}`); },
+        onSelectRelay() {},
+        onManageSecretaries() {},
+        onCreateSecretary() {},
+        onCreateGroup() {},
+        onOpenSecretaryConfig() {},
+        onOpenGroupConfig() {},
+        onCreateRelay() {},
+        onTogglePin() {},
+        onToggleArchive() {},
+        onGroupLifecycle() {},
+        onGroupAssignTask() {},
+        onSecretaryQuickAction() {},
+        onRelayStop() {},
+        onRelayRename() {},
+        onRelayDelete() {},
+      };
+      const secretaries: SecretarySummary[] = [
+        {
+          id: "sec-1",
+          name: "秘书一号",
+          isChief: true,
+          enabled: true,
+          configured: true,
+          pendingSetup: false,
+          userTags: [],
+          hasSoul: false,
+          hasMemory: false,
+          channelCount: 0,
+          pendingApprovals: 0,
+          autoStart: false,
+          approvalMode: "manual",
+          autonomousGroupControl: false,
+          permissions: {
+            selfAndPreferences: true,
+            groupOperations: true,
+            knowledgeAndArchive: true,
+            workspaceAndRepos: false,
+            aiInfraAndTooling: false,
+            channelsAndPlugins: false,
+          },
+          busy: false,
+          state: "idle",
+          groupCount: 1,
+        },
+      ];
+      const groups: GroupSummary[] = [
+        {
+          workspaceId: "ws-pinned",
+          name: "Pinned Group",
+          rootPath: "/ws/pinned",
+          members: 2,
+          runningCount: 0,
+          lifecycle: "active",
+        },
+        {
+          workspaceId: "ws-normal",
+          name: "Normal Group",
+          rootPath: "/ws/normal",
+          members: 2,
+          runningCount: 0,
+          lifecycle: "active",
+        },
+      ];
+      const listPrefs = { pinned: ["group:ws-pinned"], archived: [], sectionOrder: ["group" as const, "secretary" as const, "relay" as const, "cli" as const, "external" as const] };
+      const busyKeys = new Set<string>();
+      const empty: never[] = [];
+
+      function Host({ req }: { req?: { index: number; seq: number } | null }) {
+        return React.createElement(UiBridgeProvider, {
+          bridge: macBridge,
+          children: React.createElement(SessionListPane, {
+            groups,
+            secretaries,
+            relayThreads: empty,
+            identities: empty,
+            idleAlerts: empty,
+            listPrefs,
+            selectedId: null,
+            search: "",
+            visible: true,
+            listVisible: true,
+            quickSwitchRequest: req ?? null,
+            onQuickSwitchHandled: (seq) => handledSeqs.push(seq),
+            busyKeys,
+            ...callbacks,
+          }),
+        });
+      }
+
+      const root = createRoot(container as unknown as Element);
+      const win = globalThis.window as unknown as { dispatchEvent: (ev: Record<string, unknown>) => void };
+      try {
+        await React.act(async () => {
+          root.render(React.createElement(Host, { req: null }));
+          await new Promise((r) => setTimeout(r, 15));
+        });
+
+        // Visible order: #1 pinned ws-pinned, #2 group ws-normal (sectionOrder puts group before secretary), #3 sec-1.
+        await React.act(async () => { root.render(React.createElement(Host, { req: { index: 1, seq: 1 } })); });
+        await React.act(async () => { root.render(React.createElement(Host, { req: { index: 2, seq: 2 } })); });
+        await React.act(async () => { root.render(React.createElement(Host, { req: { index: 3, seq: 3 } })); });
+        await React.act(async () => { root.render(React.createElement(Host, { req: { index: 9, seq: 4 } })); });
+        assert.deepEqual(selected, ["group:ws-pinned", "group:ws-normal", "sec:sec-1"]);
+        assert.deepEqual(handledSeqs, [1, 2, 3, 4]);
+
+        // In-page Option+Digit1 (macOS produces key="¡") calls preventDefault and switches to #1.
+        selected.length = 0;
+        let prevented = false;
+        await React.act(async () => {
+          win.dispatchEvent({
+            type: "keydown",
+            code: "Digit1",
+            key: "¡",
+            altKey: true,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            repeat: false,
+            isComposing: false,
+            preventDefault() { prevented = true; },
+          });
+        });
+        assert.equal(prevented, true);
+        assert.deepEqual(selected, ["group:ws-pinned"]);
+
+        // Holding Option for >150ms shows ⌥1, ⌥2, ⌥3 badges; window blur immediately clears them.
+        await React.act(async () => {
+          win.dispatchEvent({
+            type: "keydown",
+            key: "Alt",
+            code: "AltLeft",
+            altKey: true,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            repeat: false,
+            isComposing: false,
+            preventDefault() {},
+          });
+          await new Promise((r) => setTimeout(r, 190));
+        });
+        const badges = findElements(container, (el) => el.classList.contains("wsl-quick-switch-badge"));
+        assert.deepEqual(badges.map((el) => el.textContent), ["⌥1", "⌥2", "⌥3"]);
+
+        await React.act(async () => {
+          win.dispatchEvent({ type: "blur" });
+        });
+        assert.equal(
+          findElements(container, (el) => el.classList.contains("wsl-quick-switch-badge")).length,
+          0,
+          "window blur must clear all quick-switch badges immediately",
+        );
+
+        // Modal open blocks in-page quick-switch.
+        const mutableDoc = doc as unknown as { querySelector: (selector?: string) => FakeElement | null };
+        const origQuerySelector = mutableDoc.querySelector.bind(doc);
+        mutableDoc.querySelector = (selector = "") => {
+          if (selector.includes("aria-modal") || selector.includes("dialog")) {
+            return findElements(doc.body, (el) => el.getAttribute("aria-modal") === "true" || el.getAttribute("role") === "dialog")[0] ?? null;
+          }
+          return origQuerySelector(selector);
+        };
+        const modal = doc.createElement("div");
+        modal.setAttribute("aria-modal", "true");
+        doc.body.appendChild(modal);
+        selected.length = 0;
+        let modalPrevented = false;
+        await React.act(async () => {
+          win.dispatchEvent({
+            type: "keydown",
+            code: "Digit2",
+            key: "™",
+            altKey: true,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            repeat: false,
+            isComposing: false,
+            preventDefault() { modalPrevented = true; },
+          });
+        });
+        assert.equal(modalPrevented, false);
+        assert.deepEqual(selected, []);
+        doc.body.removeChild(modal);
+
+        // Switching preference to "off" disables both keydown interception and hold badges.
+        await React.act(async () => {
+          await macBridge.setPreferences({ quickSwitchShortcut: "off" });
+          await new Promise((r) => setTimeout(r, 10));
+        });
+        let offPrevented = false;
+        await React.act(async () => {
+          win.dispatchEvent({
+            type: "keydown",
+            code: "Digit1",
+            key: "¡",
+            altKey: true,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            repeat: false,
+            isComposing: false,
+            preventDefault() { offPrevented = true; },
+          });
+          win.dispatchEvent({
+            type: "keydown",
+            key: "Alt",
+            code: "AltLeft",
+            altKey: true,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            repeat: false,
+            isComposing: false,
+            preventDefault() {},
+          });
+          await new Promise((r) => setTimeout(r, 190));
+        });
+        assert.equal(offPrevented, false);
+        assert.deepEqual(selected, []);
+        assert.equal(findElements(container, (el) => el.classList.contains("wsl-quick-switch-badge")).length, 0);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("Item 6 -> Item 4 linkage: TemplatesPage reacts to MARKET_CATALOG_REFRESHED_EVENT and surfaces Update button live", async () => {
+    const [{ MARKET_CATALOG_REFRESHED_EVENT }, { PaperToastProvider, UiBridgeProvider }, { TemplatesPage }] = await Promise.all([
+      import("@hikoo-core/ai-law-contracts"),
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./TemplatesPage.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      let hasUpdate = false;
+      const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
+      const bridge: UiBridge = Object.assign(
+        createFakeBridge(async (method) => {
+          if (method === "templates.list") {
+            return {
+              templates: [
+                {
+                  specVersion: "1",
+                  id: "tpl-live",
+                  name: "实时感知模板",
+                  leadMemberId: "lead",
+                  rules: "",
+                  source: "market",
+                  market: { packageId: "group-templates/live", baseVersion: "1.0.0" },
+                  members: [{ id: "lead", name: "负责人", role: "统筹", harness: "codex-cli" }],
+                  updatedAt: "2026-12-25T10:00:00.000Z",
+                },
+              ],
+              issues: [],
+            };
+          }
+          if (method === "market.adopted.list") {
+            return {
+              copies: [
+                {
+                  type: "group_template",
+                  localId: "tpl-live",
+                  base: { id: "group-templates/live", version: "1.0.0" },
+                  ...(hasUpdate ? { update: { id: "group-templates/live", version: "1.3.0" } } : {}),
+                },
+              ],
+            };
+          }
+          return {};
+        }),
+        {
+          onEvent: (topic: string, fn: (payload: unknown) => void) => {
+            const set = eventHandlers.get(topic) ?? new Set();
+            set.add(fn);
+            eventHandlers.set(topic, set);
+            return () => { set.delete(fn); };
+          },
+        },
+      );
+      const catalog: CatalogResponse = {
+        groups: [],
+        workspaces: [],
+        identities: [{ ref: { harness: "codex-cli" }, name: "Codex", default: true, targetId: "codex-cli", harnessId: "codex-cli", issues: [] }],
+        issues: [],
+        idleAlerts: [],
+        secretaries: [],
+        relayThreads: [],
+      };
+      const root = createRoot(container as unknown as Element);
+      const flush = async () => { await React.act(async () => { await new Promise((r) => setTimeout(r, 20)); }); };
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(TemplatesPage, {
+                  catalog,
+                  loaded: true,
+                  sectionEpoch: 0,
+                  active: true,
+                  onNavigateSection() {},
+                  onRefreshCatalog: async () => {},
+                  onStatus() {},
+                }),
+              }),
+            }),
+          );
+        });
+        await flush();
+        assert.equal(findElements(container, (el) => el.getAttribute("data-action") === "check-template-market-update").length, 1);
+
+        // Background 4h poll emits MARKET_CATALOG_REFRESHED_EVENT -> button flips immediately to "更新至 v1.3.0"!
+        hasUpdate = true;
+        await React.act(async () => {
+          for (const fn of eventHandlers.get(MARKET_CATALOG_REFRESHED_EVENT) ?? []) fn({ tip: "new-tip" });
+        });
+        await flush();
+        const updateBtn = findElements(container, (el) => el.getAttribute("data-action") === "open-template-market-update")[0];
+        assert.ok(updateBtn, "MARKET_CATALOG_REFRESHED_EVENT must refresh adopted copies and surface Update button");
+        assert.match(updateBtn.textContent, /更新至 v1\.3\.0/);
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("Item 7.4 (UX-SECRETARY-NOTIFY): App emits 0 notices on history reload, plays chime independently of sound=false, invokes shell.nativeNotify, and respects anti-disturb toggles", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ sound }, { PaperToastProvider, UiBridgeProvider }, { App }, { SECRETARY_REPLY_COMPLETED_EVENT }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui"),
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./App.js"),
+      import("./secretary-notify.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const fakeWin = globalThis.window as unknown as Record<string, unknown>;
+      fakeWin.history = { replaceState() {}, pushState() {} };
+      const prefs: UiPreferences = {
+        ...DEFAULT_PREFS,
+        sound: false,
+        secretaryCompleteSound: undefined,
+        secretaryCompleteNotification: undefined,
+        secretaryNotifyOnlyWhenUnfocused: undefined,
+        secretaryNotifySkipAutoPatrol: undefined,
+      };
+      const prefListeners = new Set<(next: UiPreferences) => void>();
+      const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
+      const nativeNotifies: Array<Record<string, unknown>> = [];
+      let focusState = { focused: false, visible: true, viewVisible: true };
+
+      const bridge: UiBridge = {
+        platform: "darwin",
+        invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+          if (method === "groups.list") {
+            return {
+              groups: [],
+              workspaces: [],
+              identities: [],
+              issues: [],
+              idleAlerts: [],
+              secretaries: [
+                {
+                  id: "sec-neko",
+                  name: "秘书猫猫",
+                  isChief: true,
+                  enabled: true,
+                  configured: true,
+                  pendingSetup: false,
+                  userTags: [],
+                  hasSoul: false,
+                  hasMemory: false,
+                  channelCount: 0,
+                  pendingApprovals: 0,
+                  autoStart: false,
+                  approvalMode: "manual",
+                  autonomousGroupControl: false,
+                  permissions: {
+                    selfAndPreferences: true,
+                    groupOperations: true,
+                    knowledgeAndArchive: true,
+                    workspaceAndRepos: false,
+                    aiInfraAndTooling: false,
+                    channelsAndPlugins: false,
+                  },
+                  busy: false,
+                  state: "idle",
+                  groupCount: 0,
+                  lastCompletedSeq: 9,
+                },
+              ],
+              relayThreads: [],
+              cliGroups: [],
+            } as T;
+          }
+          if (method === "shell.windowFocusState") return focusState as T;
+          if (method === "shell.nativeNotify") {
+            nativeNotifies.push(params ?? {});
+            return { shown: true } as T;
+          }
+          if (method === "terminal.list") return { sessions: [] } as T;
+          if (method === "quota.list") return { items: [] } as T;
+          if (method === "usage.quotaAccounts") return { accounts: [] } as T;
+          if (method === "secretary.get") return { config: { id: "sec-neko", name: "秘书猫猫" }, messages: [], session: { state: "idle", capabilities: {} }, approvals: [] } as T;
+          return {} as T;
+        },
+        onEvent: (topic: string, fn: (payload: unknown) => void) => {
+          const set = eventHandlers.get(topic) ?? new Set();
+          set.add(fn);
+          eventHandlers.set(topic, set);
+          return () => { set.delete(fn); };
+        },
+        getPreferences: async () => ({ ...prefs }),
+        setPreferences: async (patch) => {
+          Object.assign(prefs, patch);
+          for (const fn of prefListeners) fn({ ...prefs });
+          return { ...prefs };
+        },
+        onPreferencesChange: (fn) => {
+          prefListeners.add(fn);
+          return () => { prefListeners.delete(fn); };
+        },
+      };
+
+      const soundPlays: Array<{ cue: string; enabled?: boolean }> = [];
+      const origPlay = sound.play;
+      sound.play = ((cue: string, opts?: { enabled?: boolean }) => {
+        soundPlays.push({ cue, enabled: opts?.enabled });
+      }) as typeof sound.play;
+
+      const emit = (topic: string, payload: unknown) => {
+        for (const fn of eventHandlers.get(topic) ?? []) fn(payload);
+      };
+      const flush = async () => { await React.act(async () => { await new Promise((r) => setTimeout(r, 25)); }); };
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(App),
+              }),
+            }),
+          );
+        });
+        await flush();
+
+        // History load (lastCompletedSeq=9) must trigger ZERO sound or native notifications!
+        assert.equal(soundPlays.length, 0, "initial catalog/history load must not emit chime");
+        assert.equal(nativeNotifies.length, 0, "initial catalog/history load must not emit nativeNotify");
+
+        // 1. Live reply while unfocused & global sound=false -> fires chime (enabled:true) + nativeNotify with Markdown stripped.
+        await React.act(async () => {
+          emit(SECRETARY_REPLY_COMPLETED_EVENT, {
+            secretaryId: "sec-neko",
+            secretaryName: "秘书猫猫",
+            messageId: "msg-10",
+            seq: 10,
+            text: "## **进展汇报**：已完成 [PR](https://example.com) 验证\n附明细",
+            autoPatrolRoutine: false,
+          });
+        });
+        await flush();
+        assert.deepEqual(soundPlays, [{ cue: "chime", enabled: true }]);
+        assert.deepEqual(nativeNotifies, [
+          {
+            title: "秘书猫猫",
+            body: "进展汇报：已完成 PR 验证",
+            navigate: { pageId: "written-chat", section: "chat", secretaryId: "sec-neko" },
+          },
+        ]);
+
+        // Duplicate delivery of msg-10 is deduplicated.
+        await React.act(async () => {
+          emit(SECRETARY_REPLY_COMPLETED_EVENT, {
+            secretaryId: "sec-neko",
+            secretaryName: "秘书猫猫",
+            messageId: "msg-10",
+            seq: 10,
+            text: "duplicate",
+            autoPatrolRoutine: false,
+          });
+        });
+        await flush();
+        assert.equal(soundPlays.length, 1);
+        assert.equal(nativeNotifies.length, 1);
+
+        // 2. Routine auto-patrol is skipped by default; enabling it allows notification.
+        await React.act(async () => {
+          emit(SECRETARY_REPLY_COMPLETED_EVENT, {
+            secretaryId: "sec-neko",
+            messageId: "msg-11",
+            seq: 11,
+            text: "巡检正常",
+            autoPatrolRoutine: true,
+          });
+        });
+        await flush();
+        assert.equal(soundPlays.length, 1);
+        assert.equal(nativeNotifies.length, 1);
+
+        // 3. Focused on the same secretary suppresses reminder when onlyWhenUnfocused is default-on.
+        focusState = { focused: true, visible: true, viewVisible: true };
+        await React.act(async () => {
+          emit(SECRETARY_REPLY_COMPLETED_EVENT, {
+            secretaryId: "sec-neko",
+            messageId: "msg-12",
+            seq: 12,
+            text: "你正在看我",
+            autoPatrolRoutine: false,
+          });
+        });
+        await flush();
+        assert.equal(soundPlays.length, 1, "focused on same secretary must suppress chime by default");
+        assert.equal(nativeNotifies.length, 1, "focused on same secretary must suppress notification by default");
+
+        // Disabling onlyWhenUnfocused allows reminder even while viewing that secretary.
+        await React.act(async () => {
+          await bridge.setPreferences({ secretaryNotifyOnlyWhenUnfocused: false });
+        });
+        await flush();
+        await React.act(async () => {
+          emit(SECRETARY_REPLY_COMPLETED_EVENT, {
+            secretaryId: "sec-neko",
+            messageId: "msg-13",
+            seq: 13,
+            text: "允许前台提醒",
+            autoPatrolRoutine: false,
+          });
+        });
+        await flush();
+        assert.equal(soundPlays.length, 2);
+        assert.equal(nativeNotifies.length, 2);
+      } finally {
+        sound.play = origPlay;
         await React.act(async () => { root.unmount(); });
       }
     });

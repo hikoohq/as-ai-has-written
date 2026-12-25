@@ -53,10 +53,13 @@ import {
   buildTemplateDetailActionItems,
   equalTemplateDraft,
   equalTemplateMemberDrafts,
+  formatTemplateVersionTag,
+  isMarketSourcedTemplate,
   parseTemplateMembersSlice,
   pickPreservedTemplateGroupFlags,
   templateToBasic,
   templateToCollab,
+  type AdoptedGroupTemplateCopy,
   type TemplateDetailActionCallbacks,
   type TemplateDraftPreview,
   type TemplatePageDraft,
@@ -107,6 +110,10 @@ export interface TemplateEditorPaneProps {
   onInstantiate?: (template: GroupTemplateItem) => void;
   onReloadTemplates?: () => Promise<void>;
   onCancelNew?: () => void;
+  marketAdoptedCopy?: AdoptedGroupTemplateCopy | null;
+  checkingMarketUpdate?: boolean;
+  onCheckMarketUpdate?: (template: GroupTemplateItem) => void;
+  onOpenMarketUpdate?: (template: GroupTemplateItem) => void;
 }
 
 export function TemplateEditorPane({
@@ -132,6 +139,10 @@ export function TemplateEditorPane({
   onInstantiate,
   onReloadTemplates,
   onCancelNew,
+  marketAdoptedCopy = null,
+  checkingMarketUpdate = false,
+  onCheckMarketUpdate,
+  onOpenMarketUpdate,
 }: TemplateEditorPaneProps) {
   const locale = useUiLocale();
   const bridge = useUiBridge();
@@ -450,7 +461,9 @@ export function TemplateEditorPane({
     pageDraft.reset();
   };
 
-  const isMarketFork = !isNew && Boolean(template?.market || template?.source === "market");
+  const isMarketFork = !isNew && isMarketSourcedTemplate(template, marketAdoptedCopy);
+  const marketUpdateVersion = formatTemplateVersionTag(marketAdoptedCopy?.update?.version);
+  const showMarketUpdateBtn = isMarketFork && Boolean(onCheckMarketUpdate || onOpenMarketUpdate);
   const readOnlyMarketCategories = template?.marketCategories ?? template?.market?.marketCategories ?? [];
   const showAvatarEditor = avatarOpen || avatarBusy;
   const keepAvatarMounted = avatarMounted || showAvatarEditor;
@@ -954,6 +967,28 @@ export function TemplateEditorPane({
             ) : null
           ) : template ? (
             <>
+              {showMarketUpdateBtn && (
+                <Button
+                  size="small"
+                  variant={marketUpdateVersion ? "default" : "quiet"}
+                  busy={checkingMarketUpdate}
+                  data-action={marketUpdateVersion ? "open-template-market-update" : "check-template-market-update"}
+                  onClick={() => {
+                    if (marketUpdateVersion) {
+                      onOpenMarketUpdate?.(template);
+                    } else {
+                      onCheckMarketUpdate?.(template);
+                    }
+                  }}
+                >
+                  <Icon name={marketUpdateVersion ? "globe" : "refresh"} />
+                  <span>
+                    {marketUpdateVersion
+                      ? t("written.templates.updateToVersion", "更新至 {version}", { version: marketUpdateVersion })
+                      : t("written.templates.checkMarketUpdate", "检查更新")}
+                  </span>
+                </Button>
+              )}
               {onInstantiate && (
                 <Button
                   size="small"

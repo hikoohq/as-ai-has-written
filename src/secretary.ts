@@ -1366,7 +1366,7 @@ export class Secretary {
           }),
           ...(error ? [`  ! error: ${error}`] : []),
         ]).join('\n');
-      }, { requireUnreadCc: issueCount === 0 || coolingDown });
+      }, { requireUnreadCc: issueCount === 0 || coolingDown, issueCount });
       if (queued && digest !== undefined && !coolingDown) this.lastPatrol.set(id, { digest, sentAt: this.now() });
       return queued;
     } finally { this.patrolling.delete(id); }
@@ -1487,7 +1487,10 @@ export class Secretary {
       if (tool === 'ask_user') return askUserUnavailable('scope_inactive');
       throw forbidden('Active secretary connection required.');
     }
-    return this.withActionReceipt(afterReceipt => runSecretaryTool(this.toolDeps(slot, afterReceipt), tool, input, recordId));
+    const trackOutcome = slot.trackPatrolTool(recordId, tool);
+    const result = await this.withActionReceipt(afterReceipt => runSecretaryTool(this.toolDeps(slot, afterReceipt), tool, input, recordId));
+    trackOutcome?.(result);
+    return result;
   }
 
   async decide(id: string, approvalId: string, approve: boolean, text?: string) {

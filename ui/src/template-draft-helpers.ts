@@ -83,6 +83,63 @@ export interface TemplateDetailActionCallbacks {
   onRequestDelete?: (template: GroupTemplateItem) => void;
 }
 
+export interface MarketAdoptedPinSummary {
+  id: string;
+  version: string;
+  commit?: string;
+}
+
+export interface AdoptedGroupTemplateCopy {
+  type: string;
+  localId: string;
+  base: MarketAdoptedPinSummary;
+  name?: string;
+  update?: MarketAdoptedPinSummary;
+  needsRebind?: true;
+}
+
+export interface MarketAdoptedListResponse {
+  copies?: readonly AdoptedGroupTemplateCopy[];
+  catalogUnavailable?: boolean;
+}
+
+export function formatTemplateVersionTag(raw: string | null | undefined): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return "";
+  return trimmed.startsWith("v") || trimmed.startsWith("V") ? `v${trimmed.slice(1)}` : `v${trimmed}`;
+}
+
+export function indexAdoptedGroupTemplateCopies(
+  response: MarketAdoptedListResponse | null | undefined,
+): Map<string, AdoptedGroupTemplateCopy> {
+  const map = new Map<string, AdoptedGroupTemplateCopy>();
+  const copies = Array.isArray(response?.copies) ? response.copies : [];
+  for (const copy of copies) {
+    if (!copy || copy.type !== "group_template") continue;
+    const localId = typeof copy.localId === "string" ? copy.localId.trim() : "";
+    if (!localId) continue;
+    map.set(localId, copy);
+  }
+  return map;
+}
+
+export function isMarketSourcedTemplate(
+  template: Pick<GroupTemplateItem, "id" | "source" | "market"> | null | undefined,
+  adoptedCopy?: AdoptedGroupTemplateCopy | null,
+): boolean {
+  if (!template) return false;
+  return template.source === "market" || Boolean(template.market) || Boolean(adoptedCopy);
+}
+
+export function buildMarketTemplateUpdateNavPayload(templateId: string) {
+  return {
+    pageId: "market" as const,
+    tab: "installed" as const,
+    itemId: `adopted:group_template/${templateId}`,
+    returnPageId: "written-templates" as const,
+  };
+}
+
 function stripMemberKey(m: MemberDraft) {
   const { key: _key, ...rest } = m;
   return rest;

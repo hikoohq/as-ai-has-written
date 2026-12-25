@@ -581,7 +581,7 @@ export class SecretarySlot {
               this.bindMetrics(adopted.recordId, status.metrics);
               this.statusProbeAt = this.commandsProbeAt = Date.now();
               this.problem = undefined;
-              for (const event of this.turns.takeAdoptionEvents()) this.onSessionEvent({ sessionId: live.id, event });
+              for (const event of this.turns.takeAdoptionEvents()) this.onSessionEvent({ sessionId: live.id, event }, false);
             }
             return { completion };
           });
@@ -850,7 +850,7 @@ export class SecretarySlot {
   async exitTui() { await this.tui.exitTui(this.id); return { exited: true }; }
   onTerminalExit(terminalId: string) { return this.tui.onTerminalExit(terminalId, this.id); }
 
-  onSessionEvent({ sessionId, event }: { sessionId?: string; event?: HarnessTurnEvent }) {
+  onSessionEvent({ sessionId, event }: { sessionId?: string; event?: HarnessTurnEvent }, emitCompletion = true) {
     if (this.disposed || !sessionId || !event) return;
     if (sessionId === this.adoptingSessionId) { this.turns.bufferAdoptionEvent(event); return; }
     const active = this.active;
@@ -866,7 +866,7 @@ export class SecretarySlot {
         this.bindMetrics(active.recordId, event.metrics);
         if (event.metrics.tokensPerSec === undefined) this.sessionMetrics = stripSessionSpeed(this.sessionMetrics);
       }
-      this.turns.recordAsyncReply(event, () => !this.disposed && this.active?.id === sessionId);
+      this.turns.recordAsyncReply(event, () => !this.disposed && this.active?.id === sessionId, emitCompletion);
       return;
     }
     if (event.type === 'metrics' || event.type === 'turn-completed' || event.type === 'turn-failed' || event.type === 'session-closed') {
@@ -878,7 +878,7 @@ export class SecretarySlot {
       if (event.type === 'metrics') return;
       if (patch?.tokensPerSec === undefined) this.sessionMetrics = stripSessionSpeed(this.sessionMetrics);
     }
-    this.turns.onSessionEvent(sessionId, event);
+    this.turns.onSessionEvent(sessionId, event, emitCompletion);
     if (event.type === 'session-closed') {
       this.problem = { state: 'exited', reason: event.reason, warnings: active.warnings };
       this.setActive();
@@ -1396,7 +1396,7 @@ export class SecretarySlot {
   }
 
   async enqueuePatrol(patrolWorkspaceIds: string[], displayText: string, buildPrompt: (mode: SecretaryApprovalMode) => string,
-    { requireUnreadCc = false }: { requireUnreadCc?: boolean } = {}) {
+    { requireUnreadCc = false, issueCount }: { requireUnreadCc?: boolean; issueCount?: number } = {}) {
     const epoch = this.sessionEpoch;
     const canEnqueue = () => this.current(epoch) && this.openingEpoch !== this.sessionEpoch &&
       !this.turns.busy && !this.turnRunning && !this.privateCommand && !this.tui.isInTui(this.id);
@@ -1417,7 +1417,8 @@ export class SecretarySlot {
       if (requireUnreadCc && !withCopies.length) return false;
       const prompt = buildPrompt(resolveApprovalMode(config)) +
         withCopies.map(({ workspaceId, copies }) => `\n\n项目组（${workspaceId}）${ccPrompt(copies)}`).join('');
-      await this.turns.enqueue({ role: 'system', kind: 'patrol', text: displayText }, prompt, epoch, { patrolWorkspaceIds });
+      await this.turns.enqueue({ role: 'system', kind: 'patrol', text: displayText }, prompt, epoch,
+        { patrolWorkspaceIds, patrolIssueCount: issueCount });
       await this.advanceCcCursors(Object.fromEntries(withCopies.map(({ workspaceId, copies }) => [workspaceId, copies.at(-1)!.seq])));
       return true;
     });
@@ -1575,6 +1576,11 @@ export class SecretarySlot {
     const prompt = text + '\n' + JSON.stringify({ workspaceId, approvalId, requestedBy, reason, grants }) +
       '\n请审核申请，通过 invoke_hikoo_action 调用 groups.boundaryApprovals.decide，传入 workspaceId、approvalId、decision（approve 或 reject）和可选备注 note。';
     await this.turns.enqueue({ role: 'system', kind: 'boundary-approval', boundaryApproval: { workspaceId, approvalId }, text }, prompt, this.sessionEpoch);
+  }
+
+  trackPatrolTool(recordId: string, tool: unknown) {
+    const active = this.active;
+    if (!this.disposed && active?.recordId === recordId) return this.turns.trackPatrolTool(active.id, tool);
   }
 
   async requireToolSession(recordId: string) {

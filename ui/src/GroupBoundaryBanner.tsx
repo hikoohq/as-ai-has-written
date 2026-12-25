@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useRef, useState } from "react";
 import { Button, permissionModeLabel, StatusBadge, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import type { BoundaryApprovalRecord } from "./types.js";
@@ -52,17 +52,25 @@ export const GroupBoundaryBanner = memo(function GroupBoundaryBanner({
   onDecide,
 }: GroupBoundaryBannerProps) {
   useUiLocale();
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyById, setBusyById] = useState<Readonly<Record<string, "approve" | "reject">>>({});
+  const inFlightIdsRef = useRef<Set<string>>(new Set());
   const pending = items.filter((item) => item.status === "pending");
   if (pending.length === 0) return null;
 
   const handleDecision = async (approvalId: string, decision: "approve" | "reject") => {
-    if (busyId) return;
-    setBusyId(`${approvalId}:${decision}`);
+    if (inFlightIdsRef.current.has(approvalId)) return;
+    inFlightIdsRef.current.add(approvalId);
+    setBusyById((prev) => ({ ...prev, [approvalId]: decision }));
     try {
       await onDecide(approvalId, decision);
     } finally {
-      setBusyId(null);
+      inFlightIdsRef.current.delete(approvalId);
+      setBusyById((prev) => {
+        if (!(approvalId in prev)) return prev;
+        const next = { ...prev };
+        delete next[approvalId];
+        return next;
+      });
     }
   };
 
@@ -77,9 +85,10 @@ export const GroupBoundaryBanner = memo(function GroupBoundaryBanner({
         const requesterName =
           memberNames.get(item.requestedBy.memberId) || item.requestedBy.memberName;
         const grantTags = formatBoundaryGrantTags(item, memberNames);
-        const approving = busyId === `${item.id}:approve`;
-        const rejecting = busyId === `${item.id}:reject`;
-        const locked = Boolean(busyId);
+        const cardDecision = busyById[item.id];
+        const approving = cardDecision === "approve";
+        const rejecting = cardDecision === "reject";
+        const locked = Boolean(cardDecision);
         return (
           <div
             key={item.id}

@@ -1,7 +1,15 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type ReactNode } from "react";
-import type { TerminalSessionInfo } from "@hikoo-core/ai-law-contracts";
-import { Button, EmptyState, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { resolveQuickSwitchModifier, type TerminalSessionInfo } from "@hikoo-core/ai-law-contracts";
+import { Button, EmptyState, targetLabel, useUiBridge, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import {
+  QUICK_SWITCH_BADGE_DELAY_MS,
+  formatQuickSwitchBadge,
+  hasBlockingModalOpen,
+  isPureQuickSwitchModifierDown,
+  isQuickSwitchModifierReleased,
+  matchQuickSwitchKeydown,
+} from "./quick-switch.js";
 import {
   collectLayoutPaneIds,
   deriveCliPaneRuntime,
@@ -13,6 +21,7 @@ import {
 import {
   CLI_ROW_COLLAPSED_KEY,
   GROUP_ROW_COLLAPSED_KEY,
+  GROUP_ROW_EXPANDED_KEY,
   buildArchiveCompletedPlan,
   deriveGroupRuntimeStatus,
   deriveSidebarIndicator,
@@ -21,7 +30,9 @@ import {
   isRowChildrenExpanded,
   readCollapsedRowIds,
   toggleCollapsedRowId,
+  toggleRowExpandOverride,
   writeCollapsedRowIds,
+  type GroupLifecycle,
 } from "./group-runtime-status.js";
 import {
   toIdentityOption,
@@ -149,6 +160,15 @@ interface SidebarSubItem {
   onSelect: () => void;
 }
 
+interface SidebarIdleStatusSubRow {
+  lifecycle: GroupLifecycle;
+  prefixText: string;
+  handoffPrefix?: string;
+  secretaryId?: string;
+  secretaryName?: string;
+  onSelectSecretary?: () => void;
+}
+
 interface SidebarEntry {
   key: string;
   kind: "group" | "secretary" | "relay" | "cli";
@@ -182,6 +202,8 @@ interface SidebarEntry {
   menuActions: SidebarMenuAction[];
   onSelect: () => void;
   subItems?: SidebarSubItem[];
+  idleStatusSubRow?: SidebarIdleStatusSubRow;
+  defaultExpanded?: boolean;
   collapseRowId?: string;
   toggleAriaLabel?: string;
   subListAriaLabel?: string;
@@ -213,8 +235,11 @@ export interface SessionListPaneProps {
   activeCliPanesByGroup?: Readonly<Record<string, string>>;
   search: string;
   visible: boolean;
+  loaded?: boolean;
   listVisible?: boolean;
   revealSeq?: number;
+  quickSwitchRequest?: { index: number; seq: number } | null;
+  onQuickSwitchHandled?: (seq: number) => void;
   busyKeys: ReadonlySet<string>;
   unreadKeys?: ReadonlySet<string>;
   onSelectGroup: (workspaceId: string) => void;
@@ -425,9 +450,11 @@ const SessionRow = memo(function SessionRow({
   expanded = false,
   activeSubId,
   panelId,
+  quickSwitchBadge,
   onToggleExpand,
   timeText,
   onSelect,
+  onSelectHandoffSecretary,
   onQuickAction,
   onOpenMenu,
 }: {
@@ -442,9 +469,11 @@ const SessionRow = memo(function SessionRow({
   expanded?: boolean;
   activeSubId?: string;
   panelId?: string;
-  onToggleExpand?: (rowId: string) => void;
+  quickSwitchBadge?: string;
+  onToggleExpand?: (rowId: string, defaultExpanded: boolean) => void;
   timeText: string;
   onSelect: (key: string, subId?: string) => void;
+  onSelectHandoffSecretary?: (key: string) => void;
   onQuickAction: (key: string) => void;
   onOpenMenu: (key: string, anchor: HTMLElement) => void;
 }) {
@@ -475,7 +504,9 @@ const SessionRow = memo(function SessionRow({
     </span>
   );
   const hasSubItems = Boolean(
-    entry.subItems && entry.subItems.length > 0 && entry.collapseRowId && onToggleExpand,
+    entry.collapseRowId &&
+      onToggleExpand &&
+      ((entry.subItems && entry.subItems.length > 0) || entry.idleStatusSubRow),
   );
 
   const rowNode = (
@@ -488,6 +519,7 @@ const SessionRow = memo(function SessionRow({
       data-unread={indicator.kind === "unread" ? "true" : undefined}
       data-archived={entry.archived ? "true" : undefined}
       data-menu-open={menuOpen ? "true" : undefined}
+      data-quick-switch-badge={quickSwitchBadge || undefined}
       data-kind={entry.kind}
       data-ws-id={entry.dataWsId}
       data-sec-id={entry.dataSecId}
@@ -505,7 +537,7 @@ const SessionRow = memo(function SessionRow({
           aria-label={entry.toggleAriaLabel}
           onClick={(event) => {
             event.stopPropagation();
-            onToggleExpand!(entry.collapseRowId!);
+            onToggleExpand!(entry.collapseRowId!, entry.defaultExpanded ?? true);
           }}
         >
           <WorkspaceTreeChevron />
@@ -670,6 +702,11 @@ const SessionRow = memo(function SessionRow({
         )}
       </button>
 
+      {quickSwitchBadge && (
+        <kbd className="wsl-quick-switch-badge" aria-hidden="true">
+          {quickSwitchBadge}
+        </kbd>
+      )}
       <div className="wsl-actions">
         {entry.quickAction && (
           <button
@@ -719,37 +756,79 @@ const SessionRow = memo(function SessionRow({
       <div id={panelId} className="wsl-ws-body wsl-row-subbody" inert={!expanded}>
         <div className="wsl-ws-inner">
           <div className="wsl-ws-children wsl-sublist" role="list" aria-label={entry.subListAriaLabel}>
-            {entry.subItems!.map((sub) => {
-              const isSubActive = Boolean(activeSubId && sub.id === activeSubId);
-              return (
-              <div key={sub.id} role="listitem" className="wsl-subrow-item">
-                <button
-                  type="button"
-                  className="wsl-subrow"
-                  data-subkind={sub.subKind}
-                  data-sub-id={sub.id}
-                  data-tone={sub.tone}
-                  data-active={isSubActive ? "true" : undefined}
-                  aria-current={isSubActive ? "true" : undefined}
-                  title={[sub.label, sub.stateTitle, sub.tag, sub.quotaBadge?.tooltip ?? sub.quotaBadge?.text].filter(Boolean).join(" · ")}
-                  onClick={() => onSelect(entry.key, sub.id)}
+            {entry.subItems && entry.subItems.length > 0 ? (
+              entry.subItems.map((sub) => {
+                const isSubActive = Boolean(activeSubId && sub.id === activeSubId);
+                return (
+                <div key={sub.id} role="listitem" className="wsl-subrow-item">
+                  <button
+                    type="button"
+                    className="wsl-subrow"
+                    data-subkind={sub.subKind}
+                    data-sub-id={sub.id}
+                    data-tone={sub.tone}
+                    data-active={isSubActive ? "true" : undefined}
+                    aria-current={isSubActive ? "true" : undefined}
+                    title={[sub.label, sub.stateTitle, sub.tag, sub.quotaBadge?.tooltip ?? sub.quotaBadge?.text].filter(Boolean).join(" · ")}
+                    onClick={() => onSelect(entry.key, sub.id)}
+                  >
+                    <span className="wsl-subrow-dot" data-tone={sub.tone} aria-hidden="true" />
+                    <span className="wsl-subrow-name">{sub.label}</span>
+                    {sub.tag && <span className="wsl-subrow-tag">{sub.tag}</span>}
+                    {sub.quotaBadge && (
+                      <span
+                        className="wsl-subrow-quota"
+                        data-tone={sub.quotaBadge.tone}
+                        title={sub.quotaBadge.tooltip}
+                      >
+                        {sub.quotaBadge.text}
+                      </span>
+                    )}
+                  </button>
+                </div>
+                );
+              })
+            ) : entry.idleStatusSubRow ? (
+              <div role="listitem" className="wsl-subrow-item">
+                <div
+                  className="wsl-idle-subrow"
+                  data-subkind="group-idle"
+                  data-lifecycle={entry.idleStatusSubRow.lifecycle}
+                  title={
+                    entry.idleStatusSubRow.secretaryId && entry.idleStatusSubRow.secretaryName
+                      ? `${entry.idleStatusSubRow.prefixText} · ${entry.idleStatusSubRow.handoffPrefix ?? ""} ${entry.idleStatusSubRow.secretaryName}`.trim()
+                      : entry.idleStatusSubRow.prefixText
+                  }
+                  onClick={() => onSelect(entry.key)}
                 >
-                  <span className="wsl-subrow-dot" data-tone={sub.tone} aria-hidden="true" />
-                  <span className="wsl-subrow-name">{sub.label}</span>
-                  {sub.tag && <span className="wsl-subrow-tag">{sub.tag}</span>}
-                  {sub.quotaBadge && (
-                    <span
-                      className="wsl-subrow-quota"
-                      data-tone={sub.quotaBadge.tone}
-                      title={sub.quotaBadge.tooltip}
-                    >
-                      {sub.quotaBadge.text}
-                    </span>
+                  <span className="wsl-idle-subrow-copy">
+                    {entry.idleStatusSubRow.secretaryId && entry.idleStatusSubRow.secretaryName
+                      ? `${entry.idleStatusSubRow.prefixText} · ${entry.idleStatusSubRow.handoffPrefix ?? ""}`.trim()
+                      : entry.idleStatusSubRow.prefixText}
+                  </span>
+                  {entry.idleStatusSubRow.secretaryId && entry.idleStatusSubRow.secretaryName && (
+                    <>
+                      {" "}
+                      <button
+                        type="button"
+                        className="wsl-idle-subrow-sec-link"
+                        data-action="select-handoff-secretary"
+                        data-sec-id={entry.idleStatusSubRow.secretaryId}
+                        title={t("written.sidebar.openSecretaryTip", "前往与「{name}」对话", {
+                          name: entry.idleStatusSubRow.secretaryName,
+                        })}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSelectHandoffSecretary?.(entry.key);
+                        }}
+                      >
+                        {entry.idleStatusSubRow.secretaryName}
+                      </button>
+                    </>
                   )}
-                </button>
+                </div>
               </div>
-              );
-            })}
+            ) : null}
           </div>
         </div>
       </div>
@@ -770,8 +849,11 @@ export function SessionListPane({
   activeCliPanesByGroup,
   search,
   visible,
+  loaded = true,
   listVisible,
   revealSeq = 0,
+  quickSwitchRequest = null,
+  onQuickSwitchHandled,
   busyKeys,
   unreadKeys,
   onSelectGroup,
@@ -802,7 +884,18 @@ export function SessionListPane({
   onCliGroupDelete,
 }: SessionListPaneProps) {
   const locale = useUiLocale();
+  const bridge = useUiBridge();
+  const { preferences } = useUiPreferences();
   const { quotaMap, quotaAccounts } = useWrittenIdentityContext();
+  const isMac = bridge?.platform
+    ? bridge.platform === "darwin"
+    : typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+  const quickSwitchModifier = resolveQuickSwitchModifier(preferences.quickSwitchShortcut, isMac);
+  const [showQuickSwitchBadges, setShowQuickSwitchBadges] = useState(false);
+  const quickSwitchBadgeTimerRef = useRef<number | null>(null);
+  const showQuickSwitchBadgesRef = useRef(false);
+  showQuickSwitchBadgesRef.current = showQuickSwitchBadges;
+  const handledQuickSwitchSeqRef = useRef(0);
   const wsPanelIdPrefix = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [openSections, setOpenSections] = useState<SidebarOpenSections>(() => ({
@@ -823,6 +916,13 @@ export function SessionListPane({
   const [collapsedGroupRows, setCollapsedGroupRows] = useState<ReadonlySet<string>>(() =>
     readCollapsedRowIds(GROUP_ROW_COLLAPSED_KEY),
   );
+  const [expandedGroupRows, setExpandedGroupRows] = useState<ReadonlySet<string>>(() =>
+    readCollapsedRowIds(GROUP_ROW_EXPANDED_KEY),
+  );
+  const collapsedGroupRowsRef = useRef(collapsedGroupRows);
+  collapsedGroupRowsRef.current = collapsedGroupRows;
+  const expandedGroupRowsRef = useRef(expandedGroupRows);
+  expandedGroupRowsRef.current = expandedGroupRows;
   const [manualRelayCollapse, setManualRelayCollapse] =
     useState<RelayWorkspaceCollapseOverride | null>(null);
   const [menuState, setMenuState] = useState<{ key: string; anchorEl: HTMLElement } | null>(null);
@@ -1234,9 +1334,7 @@ export function SessionListPane({
           ? t("written.sidebar.groupArchivedSteps", "已归档 · 共 {total} 步", { total: group.progress.total })
           : t("written.lifecycle.completed", "已归档");
       } else if (lifecycle === "paused") {
-        summary = secName
-          ? t("written.sidebar.groupPausedSec", "已暂停 · 秘书 {name}", { name: secName })
-          : t("written.lifecycle.paused", "已暂停");
+        summary = t("written.lifecycle.paused", "已暂停");
       } else if (group.progress?.activeStepTitle) {
         summary = group.progress.activeStepTitle;
       } else if (running > 0) {
@@ -1245,8 +1343,6 @@ export function SessionListPane({
           : t("written.sidebar.groupWorkingMembers", "{count} 位成员工作中", { count: running });
       } else if (group.members === 0) {
         summary = t("written.sidebar.groupNoMembers", "暂无可用成员");
-      } else if (secName) {
-        summary = t("written.sidebar.groupSecMembers", "秘书 {name} · {count} 人", { name: secName, count: group.members });
       } else if (online > 0) {
         summary = online === 1
           ? t("written.sidebar.groupIdleMembersOne", "1 位成员空闲")
@@ -1413,6 +1509,34 @@ export function SessionListPane({
         },
       ];
 
+      const handoffSecretaryId =
+        typeof group.secretaryId === "string" && group.secretaryId.trim() && secName.trim()
+          ? group.secretaryId.trim()
+          : undefined;
+      const idleStatusSubRow: SidebarIdleStatusSubRow | undefined =
+        !groupSubItems
+          ? {
+              lifecycle,
+              prefixText:
+                lifecycle === "completed"
+                  ? t("written.sidebar.idleGroupCompleted", "已结项")
+                  : lifecycle === "paused"
+                    ? t("written.lifecycle.paused", "已暂停")
+                    : t("written.sidebar.idleGroupNoActive", "当前无工作中成员"),
+              ...(handoffSecretaryId
+                ? {
+                    handoffPrefix:
+                      lifecycle === "paused"
+                        ? t("written.sidebar.idleGroupPausedSecPrefix", "秘书")
+                        : t("written.sidebar.idleGroupHandoffPrefix", "已交接秘书"),
+                    secretaryId: handoffSecretaryId,
+                    secretaryName: secName.trim(),
+                    onSelectSecretary: () => onSelectSecretary(handoffSecretaryId),
+                  }
+                : {}),
+            }
+          : undefined;
+
       list.push({
         key,
         kind: "group",
@@ -1437,13 +1561,22 @@ export function SessionListPane({
         ...(groupSubItems
           ? {
               subItems: groupSubItems,
+              defaultExpanded: true,
               collapseRowId: group.workspaceId,
               toggleAriaLabel: t("written.sidebar.toggleGroupActiveMembers", "展开或收起运行中与异常席位"),
               subListAriaLabel: t("written.sidebar.groupActiveMembersAria", "{name} 运行中与异常席位", {
                 name: title,
               }),
             }
-          : {}),
+          : {
+              idleStatusSubRow,
+              defaultExpanded: lifecycle === "active",
+              collapseRowId: group.workspaceId,
+              toggleAriaLabel: t("written.sidebar.toggleGroupStatus", "展开或收起项目组状态与交接秘书"),
+              subListAriaLabel: t("written.sidebar.groupStatusSublistAria", "{name} 状态与交接秘书", {
+                name: title,
+              }),
+            }),
         dataWsId: group.workspaceId,
       });
     }
@@ -2100,12 +2233,19 @@ export function SessionListPane({
     });
   }, []);
 
-  const handleToggleGroupRow = useCallback((workspaceId: string) => {
-    setCollapsedGroupRows((prev) => {
-      const next = toggleCollapsedRowId(workspaceId, prev);
-      writeCollapsedRowIds(GROUP_ROW_COLLAPSED_KEY, next);
-      return next;
+  const handleToggleGroupRow = useCallback((workspaceId: string, defaultExpanded = true) => {
+    const next = toggleRowExpandOverride({
+      rowId: workspaceId,
+      defaultExpanded,
+      collapsedIds: collapsedGroupRowsRef.current,
+      expandedIds: expandedGroupRowsRef.current,
     });
+    collapsedGroupRowsRef.current = next.collapsedIds;
+    expandedGroupRowsRef.current = next.expandedIds;
+    setCollapsedGroupRows(next.collapsedIds);
+    setExpandedGroupRows(next.expandedIds);
+    writeCollapsedRowIds(GROUP_ROW_COLLAPSED_KEY, next.collapsedIds);
+    writeCollapsedRowIds(GROUP_ROW_EXPANDED_KEY, next.expandedIds);
   }, []);
 
   const handleSelect = useStableCallback((key: string, subId?: string) => {
@@ -2114,22 +2254,172 @@ export function SessionListPane({
     target?.onSelect();
   });
 
+  const handleSelectHandoffSecretary = useStableCallback((key: string) => {
+    entryByKey.get(key)?.idleStatusSubRow?.onSelectSecretary?.();
+  });
+
   const handleQuickAction = useStableCallback((key: string) => entryByKey.get(key)?.quickAction?.onClick());
 
   const handleOpenMenu = useCallback((key: string, anchorEl: HTMLElement) => {
     setMenuState((prev) => (prev?.key === key ? null : { key, anchorEl }));
   }, []);
 
+  const visibleTopEntries = useMemo<SidebarEntry[]>(() => {
+    const out: SidebarEntry[] = [];
+    if (pinnedItems.length > 0 && sectionOpen.pinned) {
+      out.push(...pinnedItems);
+    }
+    for (const section of sortableOrder) {
+      if (section === "secretary") {
+        if (sectionOpen.secretary && (!hasQuery || secretaryItems.length > 0)) out.push(...secretaryItems);
+      } else if (section === "group") {
+        if (sectionOpen.group && (!hasQuery || groupItems.length > 0)) out.push(...groupItems);
+      } else if (section === "relay") {
+        if (sectionOpen.relay && (!hasQuery || relayItems.length > 0)) {
+          for (const wsGroup of relayWorkspaceGroups) {
+            const hasSel = selectedId !== null && wsGroup.entries.some((e) => e.selectionId === selectedId);
+            const wsExpanded = isRelayWorkspaceExpanded({
+              workspaceId: wsGroup.workspaceId,
+              collapsedIds: collapsedRelayWorkspaces,
+              hasQuery,
+              hasSelectedEntry: hasSel,
+              selectedId,
+              revealSeq,
+              manualCollapseOverride: manualRelayCollapse,
+            });
+            if (wsExpanded) out.push(...wsGroup.entries);
+          }
+        }
+      } else if (section === "cli") {
+        if (sectionOpen.cli && (!hasQuery || cliItems.length > 0)) out.push(...cliItems);
+      } else if (section === "external") {
+        if (sectionOpen.external && (!hasQuery || externalItems.length > 0)) out.push(...externalItems);
+      }
+    }
+    if (archivedItems.length > 0 && sectionOpen.archived) {
+      out.push(...archivedItems);
+    }
+    return out;
+  }, [
+    pinnedItems,
+    sortableOrder,
+    sectionOpen,
+    hasQuery,
+    secretaryItems,
+    groupItems,
+    relayItems,
+    relayWorkspaceGroups,
+    collapsedRelayWorkspaces,
+    manualRelayCollapse,
+    selectedId,
+    revealSeq,
+    cliItems,
+    externalItems,
+    archivedItems,
+  ]);
+
+  const visibleTopEntriesRef = useRef(visibleTopEntries);
+  visibleTopEntriesRef.current = visibleTopEntries;
+  const effectiveListVisibleRef = useRef(effectiveListVisible);
+  effectiveListVisibleRef.current = effectiveListVisible;
+
+  const quickSwitchIndexByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    const max = Math.min(9, visibleTopEntries.length);
+    for (let i = 0; i < max; i += 1) {
+      map.set(visibleTopEntries[i]!.key, i + 1);
+    }
+    return map;
+  }, [visibleTopEntries]);
+
+  const clearQuickSwitchBadges = useCallback(() => {
+    if (quickSwitchBadgeTimerRef.current !== null) {
+      window.clearTimeout(quickSwitchBadgeTimerRef.current);
+      quickSwitchBadgeTimerRef.current = null;
+    }
+    if (showQuickSwitchBadgesRef.current) {
+      showQuickSwitchBadgesRef.current = false;
+      setShowQuickSwitchBadges(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!quickSwitchRequest || !loaded) return;
+    if (quickSwitchRequest.seq <= handledQuickSwitchSeqRef.current) return;
+    handledQuickSwitchSeqRef.current = quickSwitchRequest.seq;
+    onQuickSwitchHandled?.(quickSwitchRequest.seq);
+    clearQuickSwitchBadges();
+    const target = visibleTopEntries[quickSwitchRequest.index - 1];
+    if (target) handleSelect(target.key);
+  }, [quickSwitchRequest, loaded, visibleTopEntries, handleSelect, onQuickSwitchHandled, clearQuickSwitchBadges]);
+
+  useEffect(() => {
+    if (!visible || !quickSwitchModifier) {
+      clearQuickSwitchBadges();
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      const idx = matchQuickSwitchKeydown(event, quickSwitchModifier);
+      if (idx !== null) {
+        if (hasBlockingModalOpen()) return;
+        event.preventDefault();
+        clearQuickSwitchBadges();
+        const target = visibleTopEntriesRef.current[idx - 1];
+        if (target) handleSelect(target.key);
+        return;
+      }
+      if (isPureQuickSwitchModifierDown(event, quickSwitchModifier)) {
+        if (hasBlockingModalOpen() || !effectiveListVisibleRef.current) {
+          clearQuickSwitchBadges();
+          return;
+        }
+        if (!event.repeat && quickSwitchBadgeTimerRef.current === null && !showQuickSwitchBadgesRef.current) {
+          quickSwitchBadgeTimerRef.current = window.setTimeout(() => {
+            quickSwitchBadgeTimerRef.current = null;
+            if (!effectiveListVisibleRef.current || hasBlockingModalOpen()) return;
+            showQuickSwitchBadgesRef.current = true;
+            setShowQuickSwitchBadges(true);
+          }, QUICK_SWITCH_BADGE_DELAY_MS);
+        }
+        return;
+      }
+      clearQuickSwitchBadges();
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (isQuickSwitchModifierReleased(event, quickSwitchModifier)) {
+        clearQuickSwitchBadges();
+      }
+    };
+    const onBlur = () => clearQuickSwitchBadges();
+    const onVisibility = () => {
+      if (document.hidden) clearQuickSwitchBadges();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibility);
+      clearQuickSwitchBadges();
+    };
+  }, [visible, quickSwitchModifier, handleSelect, clearQuickSwitchBadges]);
+
   const activeMenuEntry = menuState ? (entryByKey.get(menuState.key) ?? null) : null;
 
   const renderRow = (entry: SidebarEntry, showKindGlyph = false, nested = false) => {
-    const hasSubItems = Boolean(entry.subItems && entry.subItems.length > 0 && entry.collapseRowId);
+    const childCount = (entry.subItems?.length ?? 0) + (entry.idleStatusSubRow ? 1 : 0);
+    const hasSubItems = Boolean(childCount > 0 && entry.collapseRowId);
     const expanded = hasSubItems
       ? isRowChildrenExpanded({
           rowId: entry.collapseRowId!,
           collapsedIds: entry.kind === "cli" ? collapsedCliRows : collapsedGroupRows,
+          expandedIds: entry.kind === "cli" ? undefined : expandedGroupRows,
+          defaultExpanded: entry.defaultExpanded ?? true,
           hasQuery,
-          childCount: entry.subItems!.length,
+          childCount,
         })
       : false;
     const onToggleExpand = hasSubItems
@@ -2142,6 +2432,11 @@ export function SessionListPane({
     const activeSubId =
       entry.kind === "cli" && isSelectedRow && entry.collapseRowId
         ? activeCliPanesByGroup?.[entry.collapseRowId] || entry.defaultActiveSubId
+        : undefined;
+    const quickSwitchIdx = showQuickSwitchBadges ? quickSwitchIndexByKey.get(entry.key) : undefined;
+    const quickSwitchBadge =
+      quickSwitchIdx !== undefined
+        ? (formatQuickSwitchBadge(quickSwitchModifier, isMac, quickSwitchIdx) ?? undefined)
         : undefined;
     return (
       <SessionRow
@@ -2157,6 +2452,7 @@ export function SessionListPane({
         expanded={expanded}
         activeSubId={activeSubId}
         panelId={panelId}
+        quickSwitchBadge={quickSwitchBadge}
         onToggleExpand={onToggleExpand}
         timeText={
           entry.state === "working" && entry.activeSince
@@ -2164,6 +2460,7 @@ export function SessionListPane({
             : formatCompactRelativeTime(entry.lastActivityAt, nowMs)
         }
         onSelect={handleSelect}
+        onSelectHandoffSecretary={handleSelectHandoffSecretary}
         onQuickAction={handleQuickAction}
         onOpenMenu={handleOpenMenu}
       />

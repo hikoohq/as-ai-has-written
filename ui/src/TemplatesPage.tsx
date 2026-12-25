@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { isEvaluationFeatureEnabled } from "@hikoo-core/ai-law-contracts";
+import { isEvaluationFeatureEnabled, MARKET_CATALOG_REFRESHED_EVENT } from "@hikoo-core/ai-law-contracts";
 import {
   ActionableErrorNotice,
   AvatarBadge,
@@ -45,9 +45,14 @@ import { t } from "./i18n.js";
 import { resolveBrowseTemplatesTarget } from "./onboarding-nav.js";
 import { inspectTemplatePendingSetup } from "./pending-setup.js";
 import {
+  buildMarketTemplateUpdateNavPayload,
   formatTemplateCardOverview,
+  formatTemplateVersionTag,
+  indexAdoptedGroupTemplateCopies,
   mergeSavedTemplateItem,
   summarizeTemplateCardModels,
+  type AdoptedGroupTemplateCopy,
+  type MarketAdoptedListResponse,
   type SavedTemplateRpcResult,
 } from "./template-draft-helpers.js";
 import { TemplateEditorPane, type TemplateDraftPreview, type TemplateSavePayload } from "./TemplateEditorPane.js";
@@ -158,6 +163,16 @@ export function TemplatesPage({
   const [deletingTemplate, setDeletingTemplate] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const [createSubmitting, setCreateSubmitting] = useState(false);
+  const [adoptedByLocalId, setAdoptedByLocalId] = useState<ReadonlyMap<string, AdoptedGroupTemplateCopy>>(
+    () => new Map(),
+  );
+  const [checkingUpdateTemplateId, setCheckingUpdateTemplateId] = useState<string | null>(null);
+  const adoptedReqSeqRef = useRef(0);
+  const manualCheckSeqRef = useRef(0);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+  const activeViewRef = useRef(activeView);
+  activeViewRef.current = activeView;
   const editorDirtyRef = useRef(false);
   const handleEditorDirtyChange = useCallback((dirty: boolean) => {
     editorDirtyRef.current = dirty;
@@ -214,13 +229,50 @@ export function TemplatesPage({
     }
   }, [bridge, toast]);
 
+  const loadAdoptedCopies = useCallback(
+    async (refresh = false): Promise<MarketAdoptedListResponse | null> => {
+      if (!bridge) return null;
+      const reqSeq = ++adoptedReqSeqRef.current;
+      try {
+        const res = await bridge.invoke<MarketAdoptedListResponse>("market.adopted.list", { refresh });
+        if (reqSeq !== adoptedReqSeqRef.current) return null;
+        setAdoptedByLocalId(indexAdoptedGroupTemplateCopies(res));
+        return res ?? { copies: [] };
+      } catch {
+        return null;
+      }
+    },
+    [bridge],
+  );
+
   useEffect(() => {
     if (active) void loadTemplates();
   }, [active, loadTemplates]);
 
+  useEffect(() => {
+    if (active && activeView === "mine") {
+      void loadAdoptedCopies(false);
+    }
+  }, [active, activeView, loadAdoptedCopies]);
+
   useUiEvent("throne.reconnected", () => {
     templatesDirtyRef.current = true;
-    if (activeRef.current) void loadTemplates();
+    if (activeRef.current) {
+      void loadTemplates();
+      if (activeViewRef.current === "mine") void loadAdoptedCopies(false);
+    }
+  });
+
+  useUiEvent(MARKET_CATALOG_REFRESHED_EVENT, () => {
+    if (activeRef.current && activeViewRef.current === "mine") {
+      void loadAdoptedCopies(false);
+    }
+  });
+
+  useUiEvent("opendata.changed", () => {
+    if (activeRef.current && activeViewRef.current === "mine") {
+      void loadAdoptedCopies(false);
+    }
   });
 
   useEffect(() => {
@@ -401,6 +453,115 @@ export function TemplatesPage({
     }
     return filteredTemplates[0] ?? null;
   }, [creatingNew, selectedId, filteredTemplates, editorDirty, templates]);
+  const selectedTemplateIdRef = useRef<string | null>(selectedTemplate?.id ?? null);
+  selectedTemplateIdRef.current = selectedTemplate?.id ?? null;
+
+  const handleCheckMarketUpdate = useCallback(
+    async (tpl: GroupTemplateItem) => {
+      if (!bridge) {
+        toast.push({
+          tone: "warn",
+          text: t("written.templates.marketCheckFailed", "市场服务暂不可用，无法检查模板更新。"),
+        });
+        return;
+      }
+      const templateId = tpl.id;
+      const reqSeq = ++adoptedReqSeqRef.current;
+      const checkSeq = ++manualCheckSeqRef.current;
+      setCheckingUpdateTemplateId(templateId);
+      try {
+        const res = await bridge.invoke<MarketAdoptedListResponse>("market.adopted.list", { refresh: true });
+        if (reqSeq !== adoptedReqSeqRef.current) return;
+        const indexed = indexAdoptedGroupTemplateCopies(res);
+        setAdoptedByLocalId(indexed);
+
+        const stillViewingSame =
+          checkSeq === manualCheckSeqRef.current &&
+          activeRef.current &&
+          activeViewRef.current === "mine" &&
+          !creatingNewRef.current &&
+          selectedTemplateIdRef.current === templateId;
+        if (!stillViewingSame) return;
+
+        if (res?.catalogUnavailable) {
+          toast.push({
+            tone: "warn",
+            text: t("written.templates.marketCatalogUnavailable", "市场目录暂不可达，请检查网络或稍后再试。"),
+          });
+          return;
+        }
+        const matched = indexed.get(templateId);
+        if (matched?.update?.version) {
+          const nextVer = formatTemplateVersionTag(matched.update.version);
+          toast.push({
+            tone: "ok",
+            text: t(
+              "written.templates.updateFoundToast",
+              "发现新版本 {version}，点击「更新至 {version}」前往市场升级。",
+              { version: nextVer },
+            ),
+          });
+          return;
+        }
+        if (matched) {
+          const baseVer = formatTemplateVersionTag(matched.base?.version);
+          toast.push({
+            tone: "info",
+            text: baseVer
+              ? t("written.templates.upToDateToast", "已是最新版本 {version}", { version: baseVer })
+              : t("written.templates.upToDateToastNoVer", "已是最新版本"),
+          });
+          return;
+        }
+        toast.push({
+          tone: "info",
+          text: t(
+            "written.templates.marketCopyMissing",
+            "未在市场已安装清单中找到该模板副本，请前往市场查看。",
+          ),
+        });
+      } catch {
+        const stillViewingSame =
+          checkSeq === manualCheckSeqRef.current &&
+          activeRef.current &&
+          activeViewRef.current === "mine" &&
+          !creatingNewRef.current &&
+          selectedTemplateIdRef.current === templateId;
+        if (stillViewingSame) {
+          toast.push({
+            tone: "warn",
+            text: t("written.templates.marketCheckFailed", "市场服务暂不可用，无法检查模板更新。"),
+          });
+        }
+      } finally {
+        if (checkSeq === manualCheckSeqRef.current) {
+          setCheckingUpdateTemplateId((prev) => (prev === templateId ? null : prev));
+        }
+      }
+    },
+    [bridge, toast],
+  );
+
+  const handleOpenMarketUpdate = useCallback(
+    (tpl: GroupTemplateItem) => {
+      if (!bridge) {
+        toast.push({
+          tone: "warn",
+          text: t("written.templates.marketOpenUpdateFailed", "官方市场插件未启用，无法打开市场更新页。"),
+        });
+        return;
+      }
+      void bridge
+        .invoke("shell.navigate", buildMarketTemplateUpdateNavPayload(tpl.id))
+        .catch(() => {
+          toast.push({
+            tone: "warn",
+            text: t("written.templates.marketOpenUpdateFailed", "官方市场插件未启用，无法打开市场更新页。"),
+          });
+        });
+    },
+    [bridge, toast],
+  );
 
   const handleSaveTemplate = async (payload: TemplateSavePayload): Promise<GroupTemplateItem | void> => {
     if (!bridge) throw new Error("暂时连不上 Hikoo 后台服务，请稍候或重启 Hikoo 后再试。");
@@ -875,9 +1036,13 @@ export function TemplatesPage({
               onPreviewChange={setCreateDraftPreview}
               onInstantiate={(tpl) => setInstantiateTarget(tpl)}
               onReloadTemplates={async () => {
-                await Promise.all([loadTemplates(), onRefreshCatalog()]);
+                await Promise.all([loadTemplates(), onRefreshCatalog(), loadAdoptedCopies(false)]);
               }}
               onCancelNew={requestCancelCreate}
+              marketAdoptedCopy={selectedTemplate ? (adoptedByLocalId.get(selectedTemplate.id) ?? null) : null}
+              checkingMarketUpdate={Boolean(selectedTemplate && checkingUpdateTemplateId === selectedTemplate.id)}
+              onCheckMarketUpdate={(tpl) => void handleCheckMarketUpdate(tpl)}
+              onOpenMarketUpdate={handleOpenMarketUpdate}
             />
           ) : loadError != null && templates.length === 0 ? (
             <div className="written-empty-center">

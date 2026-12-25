@@ -127,6 +127,8 @@ export interface ChatWorkbenchPageProps {
   visible: boolean;
   sectionEpoch: number;
   chatRevealSeq?: number;
+  quickSwitchRequest?: { index: number; seq: number } | null;
+  onQuickSwitchHandled?: (seq: number) => void;
   unreadKeys?: ReadonlySet<string>;
   onDetailVisibleChange?: (detailVisible: boolean) => void;
   onSessionAtBottomChange?: (sessionKey: string, atBottom: boolean) => void;
@@ -178,6 +180,8 @@ export function ChatWorkbenchPage({
   visible,
   sectionEpoch,
   chatRevealSeq = 0,
+  quickSwitchRequest = null,
+  onQuickSwitchHandled,
   unreadKeys,
   onDetailVisibleChange,
   onSessionAtBottomChange,
@@ -1463,8 +1467,11 @@ export function ChatWorkbenchPage({
             activeCliPanesByGroup={activeCliPanesByGroup}
             search={search}
             visible={visible}
+            loaded={loaded}
             listVisible={listVisible}
             revealSeq={sidebarRevealSeq}
+            quickSwitchRequest={quickSwitchRequest}
+            onQuickSwitchHandled={onQuickSwitchHandled}
             busyKeys={busyKeys}
             unreadKeys={unreadKeys}
             onSelectGroup={openWorkspace}

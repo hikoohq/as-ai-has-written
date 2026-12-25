@@ -687,14 +687,14 @@ describe("Wave 1 External Dispatch 5th section, source badges & 3-tier sidebar h
       assert.match(penSecMatch[0], /3 项待处理/);
 
       // Project group pendingBoundaryApprovals=2 beats unread + working -> pending pill "2".
-      const penGrpMatch = /data-ws-id="ws-pending"[^>]*data-kind="group"[\s\S]*?<\/button>|data-kind="group"[^>]*data-ws-id="ws-pending"[\s\S]*?<\/button>/.exec(html);
+      const penGrpMatch = /data-ws-id="ws-pending"[^>]*data-kind="group"[\s\S]*?<button[^>]*class="wsl-row-main"[\s\S]*?<\/button>|data-kind="group"[^>]*data-ws-id="ws-pending"[\s\S]*?<button[^>]*class="wsl-row-main"[\s\S]*?<\/button>/.exec(html);
       assert.ok(penGrpMatch);
       assert.match(penGrpMatch[0], /data-indicator="pending"/);
       assert.match(penGrpMatch[0], /<span class="wsl-dot-count"[^>]*>2<\/span>/);
       assert.match(penGrpMatch[0], /2 项权限申请待审批/);
 
       // B-3: Project group with pendingBoundaryApprovals=2 + idleAlert=1 -> badge "3" matches summary "3 项待处理".
-      const mixedGrpMatch = /data-ws-id="ws-mixed-pending"[\s\S]*?<\/button>/.exec(html);
+      const mixedGrpMatch = /data-ws-id="ws-mixed-pending"[\s\S]*?<button[^>]*class="wsl-row-main"[\s\S]*?<\/button>/.exec(html);
       assert.ok(mixedGrpMatch);
       assert.match(mixedGrpMatch[0], /data-indicator="pending"/);
       assert.match(mixedGrpMatch[0], /<span class="wsl-dot-count"[^>]*>3<\/span>/);
@@ -702,7 +702,7 @@ describe("Wave 1 External Dispatch 5th section, source badges & 3-tier sidebar h
       assert.doesNotMatch(mixedGrpMatch[0], /2 项权限申请待审批/);
 
       // Project group unread + working -> unread beats working (single dot).
-      const unreadGrpMatch = /data-ws-id="ws-unread-working"[\s\S]*?<\/button>/.exec(html);
+      const unreadGrpMatch = /data-ws-id="ws-unread-working"[\s\S]*?<button[^>]*class="wsl-row-main"[\s\S]*?<\/button>/.exec(html);
       assert.ok(unreadGrpMatch);
       assert.match(unreadGrpMatch[0], /data-indicator="unread"/);
       assert.doesNotMatch(unreadGrpMatch[0], /wsl-dot-count/);

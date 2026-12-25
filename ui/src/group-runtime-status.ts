@@ -4,6 +4,7 @@ import type { GroupActiveMemberState, GroupActiveMemberSummary } from "./types.j
 
 export const CLI_ROW_COLLAPSED_KEY = "written.cli-row-collapsed";
 export const GROUP_ROW_COLLAPSED_KEY = "written.group-row-collapsed";
+export const GROUP_ROW_EXPANDED_KEY = "written.group-row-expanded";
 export const SIDEBAR_ROW_COLLAPSED_MAX = 200;
 
 const ALLOWED_ACTIVE_MEMBER_STATES: ReadonlySet<string> = new Set<GroupActiveMemberState>([
@@ -130,12 +131,54 @@ export function toggleCollapsedRowId(rowId: string, collapsedIds: ReadonlySet<st
 export function isRowChildrenExpanded(input: {
   rowId: string;
   collapsedIds: ReadonlySet<string>;
+  expandedIds?: ReadonlySet<string>;
+  defaultExpanded?: boolean;
   hasQuery: boolean;
   childCount: number;
 }): boolean {
   if (input.childCount <= 0) return false;
   if (input.hasQuery) return true;
+  if (input.defaultExpanded === false) {
+    return Boolean(input.expandedIds?.has(input.rowId));
+  }
   return !input.collapsedIds.has(input.rowId);
+}
+
+export function toggleRowExpandOverride(input: {
+  rowId: string;
+  defaultExpanded: boolean;
+  collapsedIds: ReadonlySet<string>;
+  expandedIds: ReadonlySet<string>;
+}): { collapsedIds: Set<string>; expandedIds: Set<string> } {
+  const { rowId, defaultExpanded } = input;
+  const collapsedIds = new Set(input.collapsedIds);
+  const expandedIds = new Set(input.expandedIds);
+  if (defaultExpanded) {
+    expandedIds.delete(rowId);
+    if (collapsedIds.has(rowId)) {
+      collapsedIds.delete(rowId);
+    } else {
+      collapsedIds.add(rowId);
+      while (collapsedIds.size > SIDEBAR_ROW_COLLAPSED_MAX) {
+        const oldest = collapsedIds.values().next().value;
+        if (oldest === undefined) break;
+        collapsedIds.delete(oldest);
+      }
+    }
+  } else {
+    collapsedIds.delete(rowId);
+    if (expandedIds.has(rowId)) {
+      expandedIds.delete(rowId);
+    } else {
+      expandedIds.add(rowId);
+      while (expandedIds.size > SIDEBAR_ROW_COLLAPSED_MAX) {
+        const oldest = expandedIds.values().next().value;
+        if (oldest === undefined) break;
+        expandedIds.delete(oldest);
+      }
+    }
+  }
+  return { collapsedIds, expandedIds };
 }
 
 export type GroupLifecycle = "active" | "paused" | "completed";

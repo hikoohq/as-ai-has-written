@@ -5530,6 +5530,68 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.sidebar.memberStateRunning": { "zh-CN": "工作中", en: "Working" },
   "written.sidebar.memberStateStarting": { "zh-CN": "启动中", en: "Starting" },
   "written.sidebar.memberStateError": { "zh-CN": "异常", en: "Error" },
+  "written.sidebar.toggleGroupStatus": {
+    "zh-CN": "展开或收起项目组状态与交接秘书",
+    en: "Toggle group status and handoff secretary",
+  },
+  "written.sidebar.groupStatusSublistAria": {
+    "zh-CN": "{name} 状态与交接秘书",
+    en: "{name} status and handoff secretary",
+  },
+  "written.sidebar.idleGroupNoActive": {
+    "zh-CN": "当前无工作中成员",
+    en: "No active members",
+  },
+  "written.sidebar.idleGroupCompleted": {
+    "zh-CN": "已结项",
+    en: "Completed",
+  },
+  "written.sidebar.idleGroupHandoffPrefix": {
+    "zh-CN": "已交接秘书",
+    en: "Handed off to",
+  },
+  "written.sidebar.idleGroupPausedSecPrefix": {
+    "zh-CN": "秘书",
+    en: "Secretary",
+  },
+  "written.sidebar.openSecretaryTip": {
+    "zh-CN": "前往与「{name}」对话",
+    en: "Open chat with {name}",
+  },
+  "written.templates.checkMarketUpdate": { "zh-CN": "检查更新", en: "Check Updates" },
+  "written.templates.updateToVersion": { "zh-CN": "更新至 {version}", en: "Update to {version}" },
+  "written.templates.updateFoundToast": {
+    "zh-CN": "发现新版本 {version}，点击「更新至 {version}」前往市场升级。",
+    en: "Update {version} is available. Click \"Update to {version}\" to upgrade in Market.",
+  },
+  "written.templates.upToDateToast": {
+    "zh-CN": "已是最新版本 {version}",
+    en: "Up to date ({version})",
+  },
+  "written.templates.upToDateToastNoVer": {
+    "zh-CN": "已是最新版本",
+    en: "Already up to date",
+  },
+  "written.templates.marketCatalogUnavailable": {
+    "zh-CN": "市场目录暂不可达，请检查网络或稍后再试。",
+    en: "Market catalog is currently unreachable. Check your network and try again.",
+  },
+  "written.templates.marketCheckFailed": {
+    "zh-CN": "市场服务暂不可用，无法检查模板更新。",
+    en: "Market service is unavailable; could not check template updates.",
+  },
+  "written.templates.marketCopyMissing": {
+    "zh-CN": "未在市场已安装清单中找到该模板副本，请前往市场查看。",
+    en: "No installed market copy was found for this template. Open Market to inspect it.",
+  },
+  "written.templates.marketOpenUpdateFailed": {
+    "zh-CN": "官方市场插件未启用，无法打开市场更新页。",
+    en: "Official Market plugin is unavailable; could not open the update view.",
+  },
+  "written.sec.notify.attachmentFallback": {
+    "zh-CN": "[图片/附件回复]",
+    en: "[Image/Attachment reply]",
+  },
 
   // v0.1.6 4-Tier System Notice Visual System
   "written.sn.viewDetail": { "zh-CN": "展开明细", en: "Details" },

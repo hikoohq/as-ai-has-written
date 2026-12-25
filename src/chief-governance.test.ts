@@ -6,12 +6,13 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { unavailable, type ChannelBinding, type ChannelBridgeInboundResponse, type HarnessTurnResult, type SessionSandboxSpec } from '@hikoo-core/ai-law-contracts';
-import { removeResource, type Document } from '@hikoo-core/ai-scroll-spec';
+import { readWorkspaceFile, removeResource, writeWorkspaceFile, type Document } from '@hikoo-core/ai-scroll-spec';
 import { deferred, groupCaller, logger, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
 import { BoundaryApprovals } from './boundary-approvals.js';
 import { PLUGIN_ID, type RelayThreadDetailResponse, type RelayThreadMeta } from './contract.js';
 import { writeDoc } from './docs.js';
 import { Members } from './members.js';
+import { asAiHasWrittenPlugin } from './plugin.js';
 import { Secretary } from './secretary.js';
 import { SecretarySlot } from './secretary-session.js';
 import { SecretaryItemStore, SecretaryStore, type SecretaryApproval } from './secretary-store.js';
@@ -395,6 +396,77 @@ test('secretary chat progress paginates by sequence and bounds Unicode text in b
   assert.deepEqual([seqs(last), last.truncated, last.hasMore], [long.slice(6).map(row => row.seq), true, false]);
   assert.deepEqual(seqs(await read({ afterSeq: long.at(-1)!.seq })), []);
   assert.deepEqual(f.called('sessions.open').map(row => row.secretaryId), ['chief']);
+});
+
+test('two approvals settle their notices and retain both grants while workspace refreshes wait', { timeout: 6000 }, async t => {
+  const f = await secretaryFixture(t, {}, undefined, {
+    ...asAiHasWrittenPlugin,
+    activate(context) {
+      const original = context.host.callCapability;
+      const callCapability: typeof original = async (capability, method, params, options) => {
+        if (method === 'workspaces.updateSandbox') {
+          const root = join(context.dataDir, 'main');
+          const workspace = await readWorkspaceFile(root);
+          assert.ok(workspace);
+          await writeWorkspaceFile(root, { ...workspace, sandbox: { ...workspace.sandbox, ...params?.sandbox as object } });
+        }
+        return original(capability, method, params, options);
+      };
+      return asAiHasWrittenPlugin.activate({ ...context, host: { ...context.host, callCapability } });
+    },
+  });
+  const fixtureHome = t.mock.method(os, 'homedir', () => dirname(f.root));
+  syncBuiltinESMExports();
+  t.after(() => { fixtureHome.mock.restore(); syncBuiltinESMExports(); });
+  const [first, second] = await Promise.all(['a', 'b'].map(async name => {
+    const path = join(f.root, name);
+    await mkdir(path);
+    return realpath(path);
+  }));
+  const approvalIds = await Promise.all([first, second].map(async path => (await f.tool<{ approvalId: string }>(
+    'lead', 'request_boundary_access', { reason: 'Grant test output', extraWritePaths: [path] }, groupCaller('main'),
+  )).approvalId));
+  const refreshes = [deferred(), deferred()];
+  const order: string[] = [];
+  let count = 0;
+  t.mock.method(Members.prototype, 'invalidateWorkspaceSandbox', async () => {
+    const index = count++;
+    await refreshes[index].promise;
+    order.push('refreshed ' + index);
+  });
+  const start = Members.prototype.start;
+  t.mock.method(Members.prototype, 'start', function (this: Members, ...args: Parameters<typeof start>) {
+    order.push('start');
+    return start.apply(this, args);
+  });
+  const settled: string[] = [];
+  const decisions = approvalIds.map(approvalId => f.rpc<{ item: { status: string } }>('groups.boundaryApprovals.decide',
+    { ...main, approvalId, decision: 'approve' }).then(({ item }) => { settled.push(item.status); }));
+  try {
+    await until(() => settled.length === 2);
+    assert.deepEqual(settled, ['approved', 'approved']);
+    assert.ok(approvalIds.every(id => f.called('notifications.resolve').some(row => String(row.dedupKey).endsWith(id))));
+    const workspace = await readWorkspaceFile(f.root);
+    assert.deepEqual(new Set(workspace?.sandbox?.extraWritePaths), new Set([first, second]));
+    assert.equal(order.length, 0);
+    refreshes[0].resolve();
+    await until(() => order.includes('start'));
+    assert.deepEqual(order, ['refreshed 0', 'start']);
+
+    let reloaded = false;
+    const retiring = f.reload().then(() => { reloaded = true; });
+    try {
+      await delay(20);
+      assert.equal(reloaded, false);
+    } finally {
+      refreshes[1].resolve();
+      await retiring;
+    }
+    assert.deepEqual(order, ['refreshed 0', 'start', 'refreshed 1']);
+  } finally {
+    for (const refresh of refreshes) refresh.resolve();
+    await Promise.allSettled(decisions);
+  }
 });
 
 test('boundary requests wake an authorized primary secretary once and record the acting decider', { timeout: 5000 }, async t => {

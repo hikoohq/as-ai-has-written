@@ -66,6 +66,10 @@ import type {
   AskUserPendingItem,
   AskUserQuestion,
   AskUserScope,
+  BoundaryApprovalAssignee,
+  BoundaryApprovalDecider,
+  BoundaryApprovalGrants,
+  BoundaryApprovalRecord,
   ChannelAccountItem,
   ChannelListing as ChannelPluginGroup,
   CliGroup,
@@ -128,6 +132,7 @@ import type {
   SidebarSortableSectionId,
   SecretaryChannelSource,
   SecretaryConfig as RawSecretaryConfig,
+  SecretaryDispatchSource,
   SecretaryMediaAttachment,
   SecretaryMessage as RawSecretaryMessage,
   SecretaryPermissionDomain,
@@ -210,6 +215,10 @@ export {
   type AskUserPendingItem,
   type AskUserQuestion,
   type AskUserScope,
+  type BoundaryApprovalAssignee,
+  type BoundaryApprovalDecider,
+  type BoundaryApprovalGrants,
+  type BoundaryApprovalRecord,
   type BuiltinMcpListResult,
   type BuiltinMcpServerInfo,
   type BuiltinMcpToolInfo,
@@ -277,6 +286,7 @@ export {
   type SecretaryApproval,
   type SecretaryApprovalMode,
   type SecretaryChannelSource,
+  type SecretaryDispatchSource,
   type SecretaryMediaAttachment,
   type SecretaryPermissionDomain,
   type SecretaryPermissions,
@@ -1074,6 +1084,8 @@ export interface GroupSummary {
   runningCount?: number;
   onlineCount?: number;
   errorCount?: number;
+  pendingBoundaryApprovals?: number;
+  lastCompletedSeq?: number;
   activeMembers?: GroupActiveMemberSummary[];
   activeSince?: string;
   lastActivityAt?: string;
@@ -1224,25 +1236,6 @@ export interface QueuedDeliveryItem {
   position: number;
   text: string;
   canInterrupt: boolean;
-}
-
-export interface BoundaryApprovalGrants {
-  fileScope?: "workspace-plus" | "full-machine";
-  extraWritePaths?: string[];
-  localPortMode?: "all-local";
-  allowedLocalPorts?: number[];
-  seatPermission?: { memberId: string; permissionMode: "edits" | "full-access" };
-}
-
-export interface BoundaryApprovalRecord {
-  id: string;
-  workspaceId: string;
-  requestedBy: { memberId: string; memberName: string };
-  reason: string;
-  grants: BoundaryApprovalGrants;
-  status: "pending" | "approved" | "rejected";
-  createdAt: string;
-  decidedAt?: string;
 }
 
 export interface ChatListResponse {

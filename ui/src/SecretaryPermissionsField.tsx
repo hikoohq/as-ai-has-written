@@ -271,7 +271,7 @@ export function SecretaryPermissionsField({
         title={t("written.sec.perms.confirmAllTitle", "在「全部自动通过」下开启全部 6 个权限域？")}
         text={t(
           "written.sec.perms.confirmAllText",
-          "当前审批模式为「全部自动通过（高权限）」。开启全部 6 个权限域并保存后，秘书长将可免确认跨工作区、身份、网关、工具、渠道、插件及全体秘书直接执行高影响写操作（后台巡检禁高危，仍永久禁止读取明文凭据及审批自批）。",
+          "当前审批模式为「全部自动通过（高权限）」。开启全部 6 个权限域并保存后，秘书长将可免确认跨工作区、身份、工具、渠道、插件及全体秘书直接执行非涉钱高影响写操作（涉钱网关配置/删除/网络路由写操作仍强制人工审批，后台巡检禁高危，明文凭据与审批自批永久禁止）。",
         )}
         confirmLabel={t("written.sec.perms.confirmAllOk", "确认全部开启")}
         cancelLabel={t("written.action.cancel", "取消")}

@@ -6,7 +6,7 @@ import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_ACCOUNTS_CHANGED_
 import { readCatalog, readGroup, writeGroup, writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { JsonRpcPeer, LineTransport, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { fallbackConfigSchema, GROUP_TOOLS, type TeamPlanMemberSpec } from './contract.js';
-import { classifyRuntimeTurnError, decideFallback, memberFallbackStatus, resolveChainUsability, runtimeResult, RuntimeFailures, withCaughtRuntimeError } from './fallback.js';
+import { classifyRuntimeTurnError, decideFallback, memberFallbackStatus, resolveChainUsability, runtimeResult, runtimeTurnInterrupted, RuntimeFailures, withCaughtRuntimeError } from './fallback.js';
 import { bucketedTargetsFromAdapters, quotaScopeOf, scopedExhausted, scopedQuota } from './quota.js';
 import { SecretaryStore } from './secretary-store.js';
 import { GroupTemplates, extractPortableGroupTemplate } from './templates.js';
@@ -44,6 +44,22 @@ test('existing groups, templates, and secretaries can read an older wait thresho
   assert.deepEqual(exported.fallback, { ...fallback, maxWaitHours: 720 });
   assert.equal((await secretaries.requireConfig('existing')).fallback?.maxWaitHours, 720);
   assert.equal(decideFallback({ ...policyInput, groupFallback, currentQuota: { ...exhausted, resetsAt: after(721) } })?.decision, 'fallback');
+});
+
+test('turn interruption recognizes explicit stop outcomes and preserves transport or timeout failures', () => {
+  for (const error of ['Turn interrupted.', 'The turn was interrupted before dispatch.', new Error('Turn cancelled')])
+    assert.equal(runtimeTurnInterrupted(error), true);
+  for (const error of [
+    timeoutError('The operation was aborted due to timeout'),
+    timeoutError('Turn interrupted.'),
+    Object.assign(new Error('Turn interrupted.'), { code: 'ETIMEDOUT' }),
+    new Error('The operation was aborted due to timeout'),
+    unavailable('Turn cancelled.'),
+    unavailable('Turn cancelled because the connection closed'),
+    failedPrecondition('Turn interrupted.', { code: 'DAEMON_STOPPED' }),
+    'Turn cancelled after ECONNRESET',
+    'The adapter aborted delivery before accepting the message',
+  ]) assert.equal(runtimeTurnInterrupted(error), false);
 });
 
 test('runtime failures bypass quota waiting, redact diagnostics, and count each failed turn once', () => {

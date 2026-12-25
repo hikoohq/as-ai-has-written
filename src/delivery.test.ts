@@ -1,12 +1,15 @@
 import { strict as assert } from 'node:assert';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import os = require('node:os');
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_STEER_REASONS, timeoutError, unavailable, type GatewayQuotaSnapshot, type HarnessTurnResult, type QuotaScopeKind, type QuotaSource, type QuotaState } from '@hikoo-core/ai-law-contracts';
 import { readSessionIndex, readWorkspaceFile, resolveSandboxPolicy, workspacePaths, writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent, type WorkspaceSandboxPolicy } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { groupImageScope, uploadImage } from './attachments.js';
+import { BoundaryApprovals, type BoundaryApprovalRecord } from './boundary-approvals.js';
 import type { Chat } from './chat.js';
 import type { readMemberContextView } from './context.js';
 import { PLUGIN_ID } from './contract.js';
@@ -143,6 +146,9 @@ test('boundary approval retries a failed sandbox write and creates one wake-up',
 
 test('combined boundary approvals roll back their own grants and merge only active directories', async t => {
   const f = await groupFixture(t);
+  const fixtureHome = t.mock.method(os, 'homedir', () => dirname(f.root));
+  syncBuiltinESMExports();
+  t.after(() => { fixtureHome.mock.restore(); syncBuiltinESMExports(); });
   const existingDir = join(f.root, 'existing-dir'), requestedDir = join(f.root, 'requested-dir');
   await Promise.all([mkdir(existingDir), mkdir(requestedDir)]);
   const [existing, requested] = await Promise.all([realpath(existingDir), realpath(requestedDir)]);
@@ -196,6 +202,65 @@ test('combined boundary approvals roll back their own grants and merge only acti
   const { events } = await f.snapshot();
   assert.equal(events.filter(row => row.type === 'message' && row.id === retried).length, 1);
   assert.equal(events.filter(row => row.type === 'delivery' && row.messageId === retried && row.status === 'queued').length, 1);
+});
+
+test('a decision save failure restores the grants and blocks rejection while compensation is still pending', async t => {
+  const f = await groupFixture(t);
+  const approvals = f.chat.boundaryApprovals;
+  const disk = approvals as unknown as { save: (workspaceId: string, records: BoundaryApprovalRecord[]) => Promise<void> };
+  const save = disk.save.bind(disk);
+  const receipt = (approvalId: string) => f.snapshot().then(({ events }) => events.filter(row => row.type === 'message' && row.id === approvalId));
+  const permission = () => f.store.project(f.workspaceId).then(({ group }) => group.members.find(row => row.id === 'worker')?.permissionMode);
+  const ports = async () => resolveSandboxPolicy((await readWorkspaceFile(f.root))?.sandbox).allowedLocalPorts;
+  const before = await permission();
+  const setSandbox = async (sandbox: WorkspaceSandboxPolicy) => {
+    const workspace = (await readWorkspaceFile(f.root))!;
+    await writeWorkspaceFile(f.root, { ...workspace, sandbox: { ...workspace.sandbox, ...sandbox } });
+  };
+  await setSandbox({ allowedLocalPorts: [41000] });
+  let blockRollback = false;
+  stubCapabilities(t, f, { 'workspaces.updateSandbox': ({ sandbox }) => setSandbox(sandbox as WorkspaceSandboxPolicy) });
+  const applySeat = f.chat.applyMemberPatch.bind(f.chat);
+  t.mock.method(f.chat, 'applyMemberPatch', async (...args: Parameters<Chat['applyMemberPatch']>) => {
+    if (blockRollback && args[2].permissionMode === before) throw failedPrecondition('Seat rollback failed.');
+    await applySeat(...args);
+  });
+  const rejectedWrites = new Set<string>();
+  t.mock.method(disk, 'save', async (workspaceId: string, rows: BoundaryApprovalRecord[]) => {
+    const newlyApproved = rows.find(row => row.status === 'approved' && !rejectedWrites.has(row.id));
+    if (newlyApproved) {
+      rejectedWrites.add(newlyApproved.id);
+      assert.deepEqual([await permission(), await ports()], ['edits', [41000, 41200]]);
+      await setSandbox({ allowedLocalPorts: [41000, 41200, 41300] });
+      throw failedPrecondition('Fixture decision save failed.');
+    }
+    await save(workspaceId, rows);
+  });
+  const request = async () => (await f.chat.tool('request_boundary_access', {
+    reason: 'Preview', allowedLocalPorts: [41200], seatPermission: { permissionMode: 'edits' },
+  }, f.caller('worker')) as { approvalId: string }).approvalId;
+  const decide = (approvalId: string, decision: 'approve' | 'reject', from = approvals) =>
+    from.decide({ workspaceId: f.workspaceId, approvalId, decision });
+
+  const first = await request();
+  await assert.rejects(decide(first, 'approve'), /Fixture decision save failed/);
+  assert.deepEqual([await permission(), await ports(), (await approvals.requireRecord(f.workspaceId, first)).status], [before, [41000, 41300], 'pending']);
+  assert.deepEqual(await receipt(first), []);
+  assert.equal((await decide(first, 'reject')).item.status, 'rejected');
+
+  await setSandbox({ allowedLocalPorts: [41000] });
+  const second = await request();
+  blockRollback = true;
+  await assert.rejects(decide(second, 'approve'), /回滚尚未完成/u);
+  const reopened = new BoundaryApprovals(f.store, f.delivery, (...args) => f.chat.applyMemberPatch(...args));
+  await assert.rejects(decide(second, 'reject', reopened), /回滚尚未完成/u);
+  const pending = await reopened.requireRecord(f.workspaceId, second);
+  assert.equal(pending.status, 'pending');
+  assert.equal(Object.hasOwn(pending, 'grantWrite'), false);
+  assert.deepEqual(await receipt(second), []);
+  blockRollback = false;
+  assert.equal((await decide(second, 'reject', reopened)).item.status, 'rejected');
+  assert.deepEqual([await permission(), await ports(), (await receipt(second)).length], [before, [41000, 41300], 1]);
 });
 
 test('deleting and recreating a group clears the previous approval and resolves its notification', async t => {

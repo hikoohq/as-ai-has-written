@@ -118,6 +118,12 @@
   min-width: 0;
 }
 
+.written-boundary-head .sp-status {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
 .written-boundary-requester {
   font-size: var(--sp-text-data-small);
   color: var(--sp-ink);

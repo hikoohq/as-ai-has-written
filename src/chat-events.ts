@@ -8,7 +8,7 @@ import { groupDeliveryPriority, secretaryAuthor, type Message, type SecretaryAut
 
 export interface ChatWindowInput { afterSeq?: number; beforeSeq?: number; limit?: number }
 type EventHeader = { id: string; seq: number } & (
-  | { type: 'message'; from: string; replyTo?: string; handledMessageId?: string; ts?: string }
+  | { type: 'message'; from: string; replyTo?: string; handledMessageId?: string; directed?: true; ts?: string }
   | { type: 'ack'; from: string; messageId: string }
   | { type: 'delivery'; messageId: string; to: string; status: string; reason?: string; ts?: string }
 );
@@ -96,6 +96,10 @@ export class ChatEventLog<Event extends EventHeader = GroupEvent> {
     return this.events.slice(start);
   }
 
+  hasMemberDelivery(id: string) {
+    return this.receipts.get(id)?.some(event => event.type === 'delivery') === true;
+  }
+
   messageHeader(id: string) {
     return this.messagesById.get(id);
   }
@@ -162,9 +166,11 @@ export class ChatEventLog<Event extends EventHeader = GroupEvent> {
 }
 
 const headerKeys = new Set(['id', 'seq', 'type', 'from', 'replyTo', 'handledMessageId', 'messageId', 'to', 'status', 'reason', 'ts']);
+const recipientArrayKeys = new Set(['mentions', 'xSecretaryMentions']);
 
 function eventHeader(text: string): EventHeader {
-  const { id, seq, type, from, replyTo, handledMessageId, messageId, to, status, reason, ts } = jsonlFields(text, headerKeys);
+  const { id, seq, type, from, replyTo, handledMessageId, messageId, to, status, reason, ts, mentions, xSecretaryMentions } =
+    jsonlFields(text, headerKeys, recipientArrayKeys);
   if (!text.trimStart().startsWith('{') || !text.trimEnd().endsWith('}') ||
       typeof id !== 'string' || !id || typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1) {
     throw invalidArgument('Invalid event JSON line');
@@ -172,6 +178,7 @@ function eventHeader(text: string): EventHeader {
   if (type === 'message' && typeof from === 'string') {
     return { type, id, seq, from, ...(typeof replyTo === 'string' ? { replyTo } : {}),
       ...(typeof ts === 'string' ? { ts } : {}),
+      ...((mentions === true || xSecretaryMentions === true) && { directed: true as const }),
       ...(typeof handledMessageId === 'string' ? { handledMessageId } : {}) };
   }
   if (typeof messageId === 'string' && messageId) {

@@ -10,6 +10,7 @@ import {
   compareGroupsBySortKey,
   DEFAULT_GROUP_CONFIG_SORT,
   deriveGroupRuntimeStatus,
+  deriveSidebarIndicator,
   filterVisibleActiveMembers,
   getGroupActivityTs,
   isRowChildrenExpanded,
@@ -102,6 +103,89 @@ test("deriveGroupRuntimeStatus maps idle alert exclusively to waiting tone", () 
   assert.equal(status.alertKind, "warn");
   assert.equal(status.tone, "waiting");
   assert.equal(status.cardLabel, "空闲提醒");
+  assert.equal(status.pendingCount, 1);
+});
+
+test("deriveGroupRuntimeStatus aggregates pendingBoundaryApprovals with idleAlert while error/paused/completed stay clean", () => {
+  const boundaryOnly = deriveGroupRuntimeStatus(makeGroup({ pendingBoundaryApprovals: 2, runningCount: 1 }));
+  assert.equal(boundaryOnly.visualState, "attention");
+  assert.equal(boundaryOnly.alertKind, "warn");
+  assert.equal(boundaryOnly.tone, "waiting");
+  assert.equal(boundaryOnly.pendingCount, 2);
+  assert.equal(boundaryOnly.cardLabel, "待审批 · 2 项");
+
+  const boundaryPlusIdle = deriveGroupRuntimeStatus(
+    makeGroup({ pendingBoundaryApprovals: 2 }),
+    { workspaceId: "ws-1" },
+  );
+  assert.equal(boundaryPlusIdle.visualState, "attention");
+  assert.equal(boundaryPlusIdle.alertKind, "warn");
+  assert.equal(boundaryPlusIdle.pendingCount, 3);
+  assert.equal(boundaryPlusIdle.cardLabel, "待处理 · 3 项");
+
+  const errorBeatsPending = deriveGroupRuntimeStatus(
+    makeGroup({ errorCount: 1, pendingBoundaryApprovals: 2 }),
+    { workspaceId: "ws-1" },
+  );
+  assert.equal(errorBeatsPending.visualState, "attention");
+  assert.equal(errorBeatsPending.alertKind, "error");
+  assert.equal(errorBeatsPending.pendingCount, 0);
+
+  const completed = deriveGroupRuntimeStatus(makeGroup({ lifecycle: "completed", pendingBoundaryApprovals: 3 }));
+  assert.equal(completed.visualState, "completed");
+  assert.equal(completed.pendingCount, 0);
+
+  const paused = deriveGroupRuntimeStatus(makeGroup({ lifecycle: "paused", pendingBoundaryApprovals: 3 }));
+  assert.equal(paused.visualState, "paused");
+  assert.equal(paused.pendingCount, 0);
+});
+
+test("deriveSidebarIndicator enforces strict 5-level mutually exclusive priority (error > pending > unread > working > idle)", () => {
+  // 1. error beats pending + unread + working
+  assert.deepEqual(
+    deriveSidebarIndicator({ state: "attention", alertKind: "error", pendingCount: 4, unread: true }),
+    { kind: "error" },
+  );
+
+  // 2. pending beats unread + working, with exact numeric count and 99+ cap
+  assert.deepEqual(
+    deriveSidebarIndicator({ state: "attention", alertKind: "warn", pendingCount: 2, unread: true }),
+    { kind: "pending", count: 2, badgeText: "2" },
+  );
+  assert.deepEqual(
+    deriveSidebarIndicator({ state: "working", pendingCount: 1, unread: true }),
+    { kind: "pending", count: 1, badgeText: "1" },
+  );
+  assert.deepEqual(
+    deriveSidebarIndicator({ state: "attention", alertKind: "warn", pendingCount: 0, unread: true }),
+    { kind: "pending", count: 1, badgeText: "1" },
+  );
+  assert.deepEqual(
+    deriveSidebarIndicator({ state: "attention", alertKind: "warn", pendingCount: 120, unread: true }),
+    { kind: "pending", count: 120, badgeText: "99+" },
+  );
+
+  // 3. unread beats working when no error/pending
+  assert.deepEqual(
+    deriveSidebarIndicator({ state: "working", pendingCount: 0, unread: true }),
+    { kind: "unread" },
+  );
+  assert.deepEqual(
+    deriveSidebarIndicator({ state: "standby", unread: true }),
+    { kind: "unread" },
+  );
+
+  // 4. working when no error/pending/unread
+  assert.deepEqual(
+    deriveSidebarIndicator({ state: "working", pendingCount: 0, unread: false }),
+    { kind: "working" },
+  );
+
+  // 5. resting states
+  assert.deepEqual(deriveSidebarIndicator({ state: "completed", unread: false }), { kind: "completed" });
+  assert.deepEqual(deriveSidebarIndicator({ state: "paused", unread: false }), { kind: "paused" });
+  assert.deepEqual(deriveSidebarIndicator({ state: "disabled", unread: false }), { kind: "disabled" });
+  assert.deepEqual(deriveSidebarIndicator({ state: "standby", unread: false }), { kind: "standby" });
 });
 
 test("deriveGroupRuntimeStatus distinguishes working, standby (info), paused (idle), and empty", () => {

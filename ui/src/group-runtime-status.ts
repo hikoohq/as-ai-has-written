@@ -147,6 +147,7 @@ export interface GroupRuntimeInput {
   runningCount?: number;
   onlineCount?: number;
   errorCount?: number;
+  pendingBoundaryApprovals?: number;
   progress?: {
     status: string;
     blockedCount: number;
@@ -207,6 +208,73 @@ export interface DerivedGroupRuntimeStatus {
   errorCount: number;
   blockedCount: number;
   isProgressBlocked: boolean;
+  pendingCount: number;
+}
+
+export type SidebarIndicatorKind =
+  | "error"
+  | "pending"
+  | "unread"
+  | "working"
+  | "completed"
+  | "paused"
+  | "disabled"
+  | "standby";
+
+export interface SidebarIndicator {
+  kind: SidebarIndicatorKind;
+  count?: number;
+  badgeText?: string;
+}
+
+export interface SidebarIndicatorInput {
+  state: GroupVisualState;
+  alertKind?: "error" | "warn";
+  pendingCount?: number;
+  unread?: boolean;
+}
+
+/**
+ * Unified single-indicator resolver for all sidebar rows (secretary, group, relay, external, CLI).
+ * Strict 5-level mutually exclusive priority:
+ * 1. error / blocked -> red dot
+ * 2. pending user action -> numeric pill (1..99 / 99+)
+ * 3. unread new reply -> soft accent dot
+ * 4. working -> blue dot
+ * 5. completed / paused / disabled / standby
+ */
+export function deriveSidebarIndicator(input: SidebarIndicatorInput): SidebarIndicator {
+  const { state, alertKind, unread } = input;
+  const rawPending =
+    typeof input.pendingCount === "number" && Number.isFinite(input.pendingCount)
+      ? Math.max(0, Math.floor(input.pendingCount))
+      : 0;
+
+  if (state === "attention" && alertKind === "error") {
+    return { kind: "error" };
+  }
+
+  if (rawPending > 0 || (state === "attention" && alertKind === "warn")) {
+    const count = Math.max(1, rawPending);
+    return {
+      kind: "pending",
+      count,
+      badgeText: count > 99 ? "99+" : String(count),
+    };
+  }
+
+  if (unread) {
+    return { kind: "unread" };
+  }
+
+  if (state === "working") {
+    return { kind: "working" };
+  }
+
+  if (state === "completed") return { kind: "completed" };
+  if (state === "paused") return { kind: "paused" };
+  if (state === "disabled") return { kind: "disabled" };
+  return { kind: "standby" };
 }
 
 export const RUNTIME_SORT_RANK: Readonly<Record<GroupVisualState, number>> = {
@@ -305,6 +373,7 @@ export function deriveGroupRuntimeStatus(
   const isProgressBlocked = group.progress?.status === "blocked";
   const hasHardError = blockedCount > 0 || isProgressBlocked || errorCount > 0;
   const hasIdleAlert = Boolean(alert);
+  const pendingBoundary = Math.max(0, group.pendingBoundaryApprovals ?? 0);
 
   if (lifecycle === "completed") {
     return {
@@ -318,6 +387,7 @@ export function deriveGroupRuntimeStatus(
       errorCount,
       blockedCount,
       isProgressBlocked,
+      pendingCount: 0,
     };
   }
 
@@ -335,6 +405,7 @@ export function deriveGroupRuntimeStatus(
         errorCount,
         blockedCount,
         isProgressBlocked,
+        pendingCount: 0,
       };
     }
     return {
@@ -348,6 +419,7 @@ export function deriveGroupRuntimeStatus(
       errorCount,
       blockedCount,
       isProgressBlocked,
+      pendingCount: 0,
     };
   }
 
@@ -370,22 +442,30 @@ export function deriveGroupRuntimeStatus(
       errorCount,
       blockedCount,
       isProgressBlocked,
+      pendingCount: 0,
     };
   }
 
-  if (hasIdleAlert) {
+  const pendingCount = pendingBoundary + (hasIdleAlert ? 1 : 0);
+  if (pendingCount > 0) {
     return {
       visualState: "attention",
       alertKind: "warn",
       tone: "waiting",
       icon: "dot",
-      cardLabel: t("written.groups.runtime.idleAlert", "空闲提醒"),
+      cardLabel:
+        pendingBoundary > 0 && hasIdleAlert
+          ? t("written.groups.runtime.pendingItemsCount", "待处理 · {count} 项", { count: pendingCount })
+          : pendingBoundary > 0
+            ? t("written.groups.runtime.pendingCount", "待审批 · {count} 项", { count: pendingCount })
+            : t("written.groups.runtime.idleAlert", "空闲提醒"),
       sortRank: RUNTIME_SORT_RANK.attention,
       runningCount,
       onlineCount,
       errorCount,
       blockedCount,
       isProgressBlocked,
+      pendingCount,
     };
   }
 
@@ -401,6 +481,7 @@ export function deriveGroupRuntimeStatus(
       errorCount,
       blockedCount,
       isProgressBlocked,
+      pendingCount: 0,
     };
   }
 
@@ -416,6 +497,7 @@ export function deriveGroupRuntimeStatus(
       errorCount,
       blockedCount,
       isProgressBlocked,
+      pendingCount: 0,
     };
   }
 
@@ -433,6 +515,7 @@ export function deriveGroupRuntimeStatus(
     errorCount,
     blockedCount,
     isProgressBlocked,
+    pendingCount: 0,
   };
 }
 

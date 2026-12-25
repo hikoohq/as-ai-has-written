@@ -1,21 +1,25 @@
 import { strict as assert } from 'node:assert';
-import { lstat, mkdir, readdir, readFile, readlink, symlink, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, readlink, realpath, symlink, unlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import os = require('node:os');
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { unavailable, type ChannelBinding, type ChannelBridgeInboundResponse, type HarnessTurnResult, type SessionSandboxSpec } from '@hikoo-core/ai-law-contracts';
-import type { Document } from '@hikoo-core/ai-scroll-spec';
-import { deferred, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
+import { removeResource, type Document } from '@hikoo-core/ai-scroll-spec';
+import { deferred, groupCaller, logger, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
+import { BoundaryApprovals } from './boundary-approvals.js';
 import { PLUGIN_ID, type RelayThreadDetailResponse, type RelayThreadMeta } from './contract.js';
 import { writeDoc } from './docs.js';
 import { Members } from './members.js';
+import { Secretary } from './secretary.js';
 import { SecretarySlot } from './secretary-session.js';
 import { SecretaryItemStore, SecretaryStore, type SecretaryApproval } from './secretary-store.js';
 import { SecretaryTurns } from './secretary-turns.js';
 import { GroupStore, type ProjectGroup } from './store.js';
 
 type Fixture = Awaited<ReturnType<typeof secretaryFixture>>;
-type ActionReply<T> = { applied: true; result: T } | { approval: SecretaryApproval };
+type ActionReply<T> = { applied: boolean; result: T } | { approval: SecretaryApproval };
 const invokeFrom = (f: Fixture, recordId: string) => <T = unknown>(action: string, params?: Document) =>
   f.tool<ActionReply<T>>(recordId, 'invoke_hikoo_action', { action, params });
 const approve = (f: Fixture, secretaryId: string, id: string) =>
@@ -193,8 +197,14 @@ test('T1 chief governance uses live RPCs, configured grants and approvals', { ti
   turn = 'escalation';
   assert.deepEqual(await relays(), []);
   await assert.rejects(invoke('relay.get', { workspaceId, threadId }), { code: 'FORBIDDEN', message: /triggering group/ });
-  pending(await invoke('secretary.configure', { ...deputy, permissionMode: 'full-access' }));
-  assert.notEqual((await f.state('deputy')).config.permissionMode, 'full-access');
+  for (const approvalMode of ['manual', 'auto-routine'] as const) {
+    await f.secretary('chief', 'configure', { approvalMode });
+    pending(await invoke('secretary.configure', { ...deputy, permissionMode: 'full-access' }));
+    assert.notEqual((await f.state('deputy')).config.permissionMode, 'full-access');
+  }
+  await f.secretary('chief', 'configure', { approvalMode: 'auto-all' });
+  applied(await invoke('secretary.configure', { ...deputy, permissionMode: 'full-access' }));
+  assert.equal((await f.state('deputy')).config.permissionMode, 'full-access');
   for (const settings of [
     { permissionMode: 'full-access' }, { permissions: { channelsAndPlugins: true } },
     { approvalMode: 'auto-all' }, { autonomousGroupControl: true },
@@ -233,6 +243,472 @@ test('T1 chief governance uses live RPCs, configured grants and approvals', { ti
   const chiefConfig = (await f.state('chief')).config;
   assert.equal(chiefConfig.enabled, false);
   assert.equal(chiefConfig.dispatchOnly, false);
+});
+
+test('the chief dispatches to a stopped deputy and reads the reply with its source', { timeout: 5000 }, async t => {
+  const f = await secretaryFixture(t, { chief: { name: 'Planner', approvalMode: 'auto-routine' }, deputy: {} });
+  const { session } = await f.start('chief'), invoke = invokeFrom(f, session.recordId!);
+  const call = Members.prototype.call;
+  const sent = deferred<Document>(), finish = deferred<Pick<HarnessTurnResult, 'accepted' | 'complete' | 'text'>>();
+  t.after(() => finish.resolve({ accepted: true, complete: true, text: 'Reviewed' }));
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method !== 'harness.send') return call.call(this, method, params);
+    sent.resolve(params);
+    return finish.promise;
+  });
+  assert.equal((await f.state('deputy')).session.state, 'stopped');
+  const dispatch = applied(await invoke<{ secretaryId: string; secretaryName: string; messageId: string; seq: number; deliveryMode: string }>(
+    'secretary.dispatch', { ...deputy, text: '  /handoff  ' }));
+  assert.deepEqual([dispatch.secretaryId, dispatch.secretaryName, dispatch.deliveryMode], ['deputy', 'deputy', 'queued']);
+  const prompt = await sent.promise;
+  assert.match(String(prompt.text), /^【来自秘书长交办 · Planner（chief）】[\s\S]*非用户直接发话[\s\S]*消息正文\n\/handoff$/u);
+  assert.equal(prompt.messageId, dispatch.messageId);
+  const running = await f.state('deputy');
+  assert.notEqual(running.session.sessionId, session.sessionId);
+  const chatFile = join(f.dir, 'items', 'deputy', 'chat.jsonl');
+  const [row] = (await readFile(chatFile, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line) as Document);
+  const source = { secretaryId: 'chief', secretaryName: 'Planner' };
+  assert.deepEqual([row.id, row.seq, row.role, row.kind, row.text, row.dispatchSource],
+    [dispatch.messageId, dispatch.seq, 'user', 'chat', '/handoff', source]);
+
+  const question = await f.tool<Document>(running.session.recordId!, 'ask_user', {
+    questions: [{ question: 'Need input?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+  });
+  assert.deepEqual([question.status, question.reason], ['unavailable', 'background_turn']);
+  assert.deepEqual(await f.rpc('askUser.list', { scope: 'secretary:deputy' }), { items: [] });
+  type Progress = { secretary: Document; messages: Document[]; hasMore: boolean; truncated: boolean };
+  const active = applied(await invoke<Progress>('secretary.chat.list', { ...deputy, limit: 1 }));
+  assert.deepEqual([active.secretary.activeTurnSeq, active.secretary.busy, active.messages[0].author, active.messages[0].dispatchSource],
+    [dispatch.seq, true, '秘书长「Planner」交办', source]);
+  finish.resolve({ accepted: true, complete: true, text: 'Reviewed' });
+  await until(async () => (await f.state('deputy')).chat.some(row => row.replyToMessageId === dispatch.messageId));
+  const reply = (await f.state('deputy')).chat.at(-1)!;
+  const latest = applied(await invoke<Progress>('secretary.chat.list', { ...deputy, limit: 1, afterSeq: dispatch.seq }));
+  assert.deepEqual(latest.messages, [{ seq: reply.seq, id: reply.id, ts: reply.ts, role: 'secretary', kind: 'chat', author: 'deputy',
+    replyToMessageId: dispatch.messageId, anchorSeq: dispatch.seq, text: 'Reviewed' }]);
+  assert.deepEqual(latest.secretary, { id: 'deputy', name: 'deputy', enabled: true, state: 'idle', busy: false, queuedCount: 0,
+    latestSeq: reply.seq, lastCompletedSeq: reply.seq, lastCompletedAt: reply.ts });
+  assert.equal(latest.hasMore || latest.truncated, false);
+
+  const { session: rotated } = await f.secretary('deputy', 'session.rotate');
+  assert.match(String((f.called('sessions.open').at(-1)?.handoff as Document).prompt), /秘书长「Planner」交办：\/handoff/u);
+  const [history, search] = await Promise.all([
+    f.tool<{ messages: Document[] }>(rotated.recordId!, 'read_previous_context', { limit: 10 }),
+    f.tool<{ matches: Document[] }>(rotated.recordId!, 'search_previous_context', { query: '/handoff' }),
+  ]);
+  assert.deepEqual(history.messages.find(row => row.id === dispatch.messageId)?.dispatchSource, source);
+  assert.deepEqual(search.matches.find(row => row.messageId === dispatch.messageId)?.dispatchSource, source);
+  assert.equal(history.messages.find(row => row.id === reply.id)?.dispatchSource, undefined);
+  const next = applied(await invoke<{ messageId: string }>('secretary.dispatch', { ...deputy, text: 'Continue review' }));
+  await until(async () => (await f.state('deputy')).chat.some(row => row.replyToMessageId === next.messageId));
+  await f.secretary('deputy', 'configure', { identity: 'replacement' });
+  await f.start('deputy');
+  assert.match(String((f.called('sessions.open').at(-1)?.extra as Document).systemPrompt), /秘书长「Planner」交办：Continue review/u);
+});
+
+test('cross-secretary actions enforce chief scope, self-target restrictions and live authorization', { timeout: 5000 }, async t => {
+  const f = await secretaryFixture(t, { chief: { approvalMode: 'manual' }, deputy: {}, disabled: { enabled: false }, unconfigured: { identity: 'replacement' } });
+  await removeResource(dirname(f.dir), 'identity', 'replacement');
+  const chiefSession = (await f.start('chief')).session.recordId!;
+  const deputySession = (await f.start('deputy')).session.recordId!;
+  const invoke = invokeFrom(f, chiefSession), asDeputy = invokeFrom(f, deputySession);
+  for (const action of ['secretary.dispatch', 'secretary.chat.list']) {
+    const visible = (recordId: string) => f.tool<{ actions: Document[] }>(recordId, 'list_hikoo_actions', { query: action });
+    const expectedLevel = action === 'secretary.dispatch' ? 'routine' : 'read';
+    assert.deepEqual((await visible(chiefSession)).actions.map(({ action, domain, level }) => [action, domain, level]),
+      [[action, 'selfAndPreferences', expectedLevel]]);
+    assert.deepEqual((await visible(deputySession)).actions, []);
+    const params = action === 'secretary.dispatch' ? { text: 'Review' } : {};
+    await assert.rejects(asDeputy(action, { ...params, ...chief }), forbidden('CHIEF_SECRETARY_REQUIRED', action));
+    await assert.rejects(invoke(action, { ...params, ...chief }),
+      { code: 'INVALID_ARGUMENT', details: { code: 'SECRETARY_SELF_TARGET' } });
+  }
+  await assert.rejects(invoke('secretary.dispatch', { ...deputy, text: '  ' }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(invoke('secretary.dispatch', { ...deputy, text: 'Review', dispatchSource: chief }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(invoke('secretary.chat.list', { ...deputy, limit: 51 }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(invoke('secretary.chat.list', { ...deputy, afterSeq: -1 }), { code: 'INVALID_ARGUMENT' });
+  await f.secretary('chief', 'configure', { approvalMode: 'auto-all', permissions: { selfAndPreferences: false } });
+  for (const action of ['secretary.dispatch', 'secretary.chat.list']) {
+    await assert.rejects(invoke(action, deputy),
+      { code: 'FORBIDDEN', details: { code: 'PERMISSION_DOMAIN_DISABLED', domain: 'selfAndPreferences' } });
+  }
+  await f.secretary('chief', 'configure', { permissions: { selfAndPreferences: true } });
+  await assert.rejects(invoke('secretary.dispatch', { secretaryId: 'missing', text: 'Review' }),
+    { code: 'NOT_FOUND', details: { code: 'SECRETARY_NOT_FOUND' } });
+  for (const secretaryId of ['disabled', 'unconfigured']) {
+    await assert.rejects(invoke('secretary.dispatch', { secretaryId, text: 'Review' }), { code: 'FAILED_PRECONDITION' });
+    assert.deepEqual((await f.state(secretaryId)).chat, []);
+  }
+  await f.secretary('chief', 'configure', { approvalMode: 'manual' });
+  const dispatch = () => invoke('secretary.dispatch', { ...deputy, text: 'Review' });
+  const pendingId = pending(await dispatch());
+  const stale = pending(await dispatch());
+  assert.deepEqual((await f.state('deputy')).chat, []);
+  const entered = deferred(), release = deferred(), execute = Secretary.prototype.dispatch;
+  t.mock.method(Secretary.prototype, 'dispatch', async function (this: Secretary, ...args: Parameters<typeof execute>) {
+    entered.resolve();
+    await release.promise;
+    return execute.apply(this, args);
+  }, { times: 1 });
+  const approving = approve(f, 'chief', pendingId);
+  await entered.promise;
+  try { await f.secretary('deputy', 'setChief'); }
+  finally { release.resolve(); }
+  const failed = await approving;
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.result?.error ?? '', /仅限主秘书/u);
+  await assert.rejects(approve(f, 'chief', stale), forbidden('CHIEF_SECRETARY_REQUIRED', 'secretary.dispatch'));
+  assert.deepEqual((await f.state('deputy')).chat, []);
+  assert.equal(f.called('harness.send').length, 0);
+});
+
+test('secretary chat progress paginates by sequence and bounds Unicode text in both directions', async t => {
+  const f = await secretaryFixture(t, { chief: {}, deputy: { enabled: false } });
+  const { session } = await f.start('chief');
+  const item = new SecretaryItemStore(new SecretaryStore(dirname(f.dir)), 'deputy', logger);
+  await mkdir(item.dir, { recursive: true });
+  const old = await item.appendChat({ role: 'user', text: '【来自秘书长交办 · Planner】旧私聊正文' });
+  const cancelled = await item.appendChat({ role: 'user', text: 'Retracted' });
+  await item.markChatCancelled(cancelled.id);
+  const exact = await item.appendChat({ role: 'secretary', text: '界'.repeat(2000) });
+  const long = [];
+  for (let i = 0; i < 9; i++) long.push(await item.appendChat({ role: 'secretary', text: '😀'.repeat(18_000) + i }));
+  type Page = { secretary: Document; messages: { seq: number; author: string; text: string; textTruncated?: true }[];
+    truncated: boolean; hasMore: boolean };
+  const read = async (params: Document) =>
+    applied(await invokeFrom(f, session.recordId!)<Page>('secretary.chat.list', { ...deputy, ...params }));
+  const recent = await read({ limit: 50 });
+  const seqs = (page: Page) => page.messages.map(row => row.seq);
+  const budget = (page: Page) => page.messages.reduce((sum, row) => sum + Array.from(row.text).length, 0);
+  assert.deepEqual(seqs(recent), long.slice(-7).map(row => row.seq));
+  assert.deepEqual([recent.truncated, recent.hasMore, budget(recent)], [true, true, 14_007]);
+  assert.ok(recent.messages.every(row => row.textTruncated === true && row.text === '😀'.repeat(2000) + '…'));
+  assert.deepEqual(recent.secretary, { id: 'deputy', name: 'deputy', enabled: false, state: 'disabled', busy: false, queuedCount: 0,
+    latestSeq: long.at(-1)!.seq, lastCompletedSeq: long.at(-1)!.seq, lastCompletedAt: long.at(-1)!.ts });
+  const first = await read({ afterSeq: 0, limit: 2 });
+  assert.deepEqual([seqs(first), first.messages[0].author, first.messages[1].text, first.truncated, first.hasMore],
+    [[old.seq, exact.seq], '用户', exact.text, false, true]);
+  const next = await read({ afterSeq: old.seq });
+  assert.deepEqual(seqs(next), [exact.seq, ...long.slice(0, 6).map(row => row.seq)]);
+  assert.deepEqual([next.truncated, next.hasMore, budget(next)], [true, true, 14_006]);
+  const last = await read({ afterSeq: next.messages.at(-1)!.seq });
+  assert.deepEqual([seqs(last), last.truncated, last.hasMore], [long.slice(6).map(row => row.seq), true, false]);
+  assert.deepEqual(seqs(await read({ afterSeq: long.at(-1)!.seq })), []);
+  assert.deepEqual(f.called('sessions.open').map(row => row.secretaryId), ['chief']);
+});
+
+test('boundary requests wake an authorized primary secretary once and record the acting decider', { timeout: 5000 }, async t => {
+  const { channel } = ownedChannel('deputy');
+  const f = await secretaryFixture(t, { chief: {}, deputy: { name: 'Ops', approvalMode: 'auto-all' } }, channel);
+  const fixtureHome = t.mock.method(os, 'homedir', () => dirname(f.root));
+  syncBuiltinESMExports();
+  t.after(() => { fixtureHome.mock.restore(); syncBuiltinESMExports(); });
+  await f.bind('deputy', 'main');
+  const request = (grants: Document) => f.tool<{ approvalId: string; status: string }>('lead', 'request_boundary_access',
+    { reason: 'Review fixtures', ...grants }, groupCaller('main'));
+  const seat = { seatPermission: { permissionMode: 'edits' } };
+  const [first, duplicate] = await Promise.all([request(seat), request(seat)]);
+  assert.deepEqual(first, duplicate);
+  type BoundaryRow = { id: string; status: string; assignedSecretary?: Document; decidedBy?: Document; decisionNote?: string };
+  const list = () => f.rpc<{ items: BoundaryRow[] }>('groups.boundaryApprovals.list', main);
+  const source = { secretaryId: 'deputy', secretaryName: 'Ops' };
+  assert.deepEqual((await list()).items[0].assignedSecretary, source);
+  const reviews = () => f.called('harness.send').filter(row => String(row.text).includes('groups.boundaryApprovals.decide'));
+  await until(() => reviews().length === 1 && f.called('channel.deliver').length === 1);
+  assert.match(String(f.called('channel.deliver')[0].text), /^\[抄送 · 发给秘书\]/u);
+  const prompt = String(reviews()[0].text);
+  assert.ok(prompt.includes(first.approvalId) && prompt.includes('groups.boundaryApprovals.decide') && prompt.includes('Review fixtures'));
+  assert.equal((await f.state('deputy')).chat[0].kind, 'boundary-approval');
+  const bound = (await f.state('deputy')).session.recordId!;
+  const invoke = invokeFrom(f, bound);
+  const decide = async (approvalId: string, decision: 'approve' | 'reject', note?: string) =>
+    applied(await invoke<{ item: BoundaryRow }>('groups.boundaryApprovals.decide', { ...main, approvalId, decision, note })).item;
+  assert.deepEqual(applied(await invoke('groups.boundaryApprovals.list', main)), await list());
+  await f.workspace('outside', { secretaryId: 'chief' });
+  await assert.rejects(invoke('groups.boundaryApprovals.list', { workspaceId: 'outside' }),
+    forbidden('CHIEF_SECRETARY_REQUIRED', 'groups.boundaryApprovals.list'));
+  const approved = await decide(first.approvalId, 'approve', '仅本席');
+  assert.deepEqual([approved.status, approved.decidedBy, approved.decisionNote], ['approved', { kind: 'secretary', ...source }, '仅本席']);
+  assert.equal((await groupAt(f)).members[0].permissionMode, 'edits');
+
+  const path = join(f.root, 'output');
+  await mkdir(path);
+  const protectedDir = join(dirname(f.root), '.ssh');
+  await mkdir(protectedDir);
+  await assert.rejects(request({ extraWritePaths: [protectedDir] }),
+    { code: 'INVALID_ARGUMENT', details: { code: 'SANDBOX_WRITE_PATH_PROTECTED', path: protectedDir } });
+  const sandbox = { extraWritePaths: [await realpath(path)], allowedLocalPorts: [41200] };
+  const manual = await request(sandbox);
+  assert.equal((await list()).items.at(-1)?.assignedSecretary, undefined);
+  assert.equal(reviews().length, 1);
+  await until(() => f.called('channel.deliver').some(row => String(row.text).startsWith('[需您处理 · 待您审批]')));
+  assert.ok(f.called('notifications.upsert').some(row => String(row.dedupKey).endsWith(manual.approvalId)));
+  const disabled = { code: 'FORBIDDEN', details: { code: 'PERMISSION_DOMAIN_DISABLED', domain: 'workspaceAndRepos' } };
+  await assert.rejects(decide(manual.approvalId, 'approve'), disabled);
+  await f.secretary('deputy', 'configure', { approvalMode: 'auto-routine' });
+  await assert.rejects(decide(manual.approvalId, 'approve'), disabled);
+  assert.equal((await f.state('deputy')).pendingApprovals, 0);
+  await f.secretary('deputy', 'configure', { approvalMode: 'auto-all', permissions: { workspaceAndRepos: true } });
+
+  const apply = (approvalId: string, decision: string) =>
+    f.rpc<{ item: BoundaryRow }>('groups.boundaryApprovals.decide', { ...main, approvalId, decision, note: '接管' });
+  const takeover = await apply(manual.approvalId, 'reject');
+  assert.deepEqual(takeover.item.decidedBy, { kind: 'user' });
+  assert.deepEqual(await decide(manual.approvalId, 'approve', '不能覆盖'), takeover.item);
+  assert.equal(f.called('workspaces.updateSandbox').length, 0);
+
+  const rejected = await request(sandbox);
+  assert.deepEqual((await list()).items.at(-1)?.assignedSecretary, source);
+  await until(() => reviews().length === 2);
+  const settled = await decide(rejected.approvalId, 'reject', '范围过大');
+  assert.deepEqual([settled.status, settled.decidedBy, settled.decisionNote], ['rejected', { kind: 'secretary', ...source }, '范围过大']);
+  const allowed = await request(sandbox);
+  assert.deepEqual((await list()).items.at(-1)?.assignedSecretary, source);
+  const entered = deferred(), release = deferred(), execute = BoundaryApprovals.prototype.decide;
+  t.mock.method(BoundaryApprovals.prototype, 'decide', async function (this: BoundaryApprovals, ...args: Parameters<typeof execute>) {
+    entered.resolve();
+    await release.promise;
+    return execute.apply(this, args);
+  }, { times: 1 });
+  const late = decide(allowed.approvalId, 'reject');
+  await entered.promise;
+  const { item: userApproved } = await apply(allowed.approvalId, 'approve').finally(() => release.resolve());
+  assert.deepEqual(await late, userApproved);
+
+  const autoApproved = await request(sandbox);
+  const automatic = await decide(autoApproved.approvalId, 'approve');
+  assert.deepEqual([automatic.status, automatic.decidedBy], ['approved', { kind: 'secretary', ...source }]);
+  assert.deepEqual(f.called('workspaces.updateSandbox').map(row => row.sandbox), Array(2).fill({ fileScope: 'workspace-plus', ...sandbox }));
+  const { events } = await f.rpc<{ events: Document[] }>('chat.list', main);
+  const approvals = [first.approvalId, manual.approvalId, rejected.approvalId, allowed.approvalId];
+  assert.deepEqual(events.filter(row => row.type === 'message' && approvals.includes(String(row.id))).map(row => row.text), [
+    '@lead 秘书「Ops」已批准权限申请（仅本席），可以按更新后的工作区策略继续。',
+    '@lead 用户已拒绝权限申请（接管），请在现有访问范围内调整方案。',
+    '@lead 秘书「Ops」已拒绝权限申请（范围过大），请在现有访问范围内调整方案。',
+    '@lead 用户已批准权限申请（接管），可以按更新后的工作区策略继续。',
+  ]);
+});
+
+test('boundary decisions recheck sandbox permissions just before applying grants', { timeout: 5000 }, async t => {
+  const f = await secretaryFixture(t, { chief: {}, deputy: { approvalMode: 'auto-all', permissions: { workspaceAndRepos: true } } });
+  await f.bind('deputy', 'main');
+  const { session } = await f.start('deputy');
+  const { approvalId } = await f.tool<{ approvalId: string }>('lead', 'request_boundary_access',
+    { allowedLocalPorts: [41200], reason: 'Preview output' }, groupCaller('main'));
+  const entered = deferred(), release = deferred(), execute = BoundaryApprovals.prototype.decide;
+  t.mock.method(BoundaryApprovals.prototype, 'decide', async function (this: BoundaryApprovals, ...args: Parameters<typeof execute>) {
+    entered.resolve();
+    await release.promise;
+    return execute.apply(this, args);
+  }, { times: 1 });
+  const denied = assert.rejects(invokeFrom(f, session.recordId!)('groups.boundaryApprovals.decide', { ...main, approvalId, decision: 'approve' }),
+    { code: 'FORBIDDEN', details: { code: 'PERMISSION_DOMAIN_DISABLED', domain: 'workspaceAndRepos' } });
+  await entered.promise;
+  try { await f.secretary('deputy', 'configure', { permissions: { workspaceAndRepos: false } }); }
+  finally { release.resolve(); }
+  await denied;
+  assert.equal(f.called('workspaces.updateSandbox').length, 0);
+  const { items } = await f.rpc<{ items: Document[] }>('groups.boundaryApprovals.list', main);
+  assert.equal(items[0].status, 'pending');
+});
+
+test('a late approval-mode change stops direct decisions and dispatches while real user approvals still run', async t => {
+  for (const action of ['groups.boundaryApprovals.decide', 'secretary.dispatch']) await t.test(action, { timeout: 5000 }, async t => {
+    const f = await secretaryFixture(t, { chief: { approvalMode: 'auto-all' }, deputy: { approvalMode: 'auto-all' } });
+    const entered = deferred(), release = deferred();
+    t.after(() => release.resolve());
+    let params: Document, secretaryId: string;
+    if (action === 'groups.boundaryApprovals.decide') {
+      secretaryId = 'deputy';
+      await f.bind(secretaryId, 'main');
+      const { approvalId } = await f.tool<{ approvalId: string }>('lead', 'request_boundary_access',
+        { reason: 'Fixture decision', seatPermission: { permissionMode: 'edits' } }, groupCaller('main'));
+      params = { ...main, approvalId, decision: 'approve' };
+      const execute = BoundaryApprovals.prototype.decide;
+      t.mock.method(BoundaryApprovals.prototype, 'decide', async function (this: BoundaryApprovals, ...args: Parameters<typeof execute>) {
+        entered.resolve();
+        await release.promise;
+        return execute.apply(this, args);
+      }, { times: 1 });
+    } else {
+      secretaryId = 'chief';
+      params = { ...deputy, text: 'Review this project' };
+      const execute = Secretary.prototype.dispatch;
+      t.mock.method(Secretary.prototype, 'dispatch', async function (this: Secretary, ...args: Parameters<typeof execute>) {
+        entered.resolve();
+        await release.promise;
+        return execute.apply(this, args);
+      }, { times: 1 });
+    }
+    const { session } = await f.start(secretaryId);
+    const invoke = invokeFrom(f, session.recordId!);
+    const denied = assert.rejects(invoke(action, params), { code: 'FAILED_PRECONDITION', message: /需要用户审批/u });
+    await entered.promise;
+    try { await f.secretary(secretaryId, 'configure', { approvalMode: 'manual' }); }
+    finally { release.resolve(); }
+    await denied;
+    const list = () => f.rpc<{ items: Document[] }>('groups.boundaryApprovals.list', main);
+    const dispatched = async () => (await f.state('deputy')).chat.filter(row => row.dispatchSource);
+    assert.equal((await f.state(secretaryId)).pendingApprovals, 0);
+    if (action === 'groups.boundaryApprovals.decide') {
+      assert.equal((await list()).items[0].status, 'pending');
+      assert.notEqual((await groupAt(f)).members[0].permissionMode, 'edits');
+    } else assert.deepEqual(await dispatched(), []);
+    const userApproved = await approve(f, secretaryId, pending(await invoke(action, params)));
+    assert.equal(userApproved.status, 'approved');
+    assert.equal((await f.state(secretaryId)).pendingApprovals, 0);
+    if (action === 'groups.boundaryApprovals.decide') {
+      assert.equal((await list()).items[0].status, 'approved');
+      assert.equal((await groupAt(f)).members[0].permissionMode, 'edits');
+    } else assert.deepEqual((await dispatched()).map(row => row.text), [params.text]);
+  });
+});
+
+test('queued boundary reviews verify the current primary, eligibility and pending status before sending', async t => {
+  for (const change of ['rebind', 'manual', 'decided']) await t.test(change, { timeout: 5000 }, async t => {
+    const f = await secretaryFixture(t, { chief: { approvalMode: 'auto-all' }, deputy: { approvalMode: 'auto-all' } });
+    await f.bind('deputy', 'main');
+    await f.start('chief');
+    const { session } = await f.start('deputy');
+    const original = deferred(), release = deferred<Document>(), call = Members.prototype.call;
+    const reviews: Document[] = [];
+    t.after(() => release.resolve({ accepted: true, complete: true, text: 'Finished' }));
+    t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+      if (method === 'harness.send' && params.text === 'Existing deputy turn') {
+        original.resolve();
+        return release.promise;
+      }
+      if (method === 'harness.send' && String(params.text).includes('通过 invoke_hikoo_action 调用 groups.boundaryApprovals.decide')) {
+        reviews.push(params);
+        return { accepted: true, complete: true, text: 'Review done' };
+      }
+      return call.call(this, method, params);
+    });
+    await f.secretary('deputy', 'chat.send', { text: 'Existing deputy turn' });
+    await original.promise;
+    const { approvalId } = await f.tool<{ approvalId: string }>('lead', 'request_boundary_access',
+      { reason: 'Private grants', seatPermission: { permissionMode: 'edits' } }, groupCaller('main'));
+    const record = async () => (await f.rpc<{ items: Document[] }>('groups.boundaryApprovals.list', main)).items.find(row => row.id === approvalId)!;
+    const pendingCount = async () => (await f.rpc<{ groups: Document[] }>('groups.list')).groups[0].pendingBoundaryApprovals;
+    const notices = () => f.called('notifications.upsert').filter(row => String(row.dedupKey).endsWith(approvalId));
+    assert.deepEqual((await record()).assignedSecretary, { secretaryId: 'deputy', secretaryName: 'deputy' });
+    assert.equal(await pendingCount(), 0);
+    if (change === 'rebind') {
+      await f.bind('chief', 'main');
+      assert.equal((await groupAt(f)).secretaryId, 'chief');
+    } else if (change === 'manual') {
+      await f.secretary('deputy', 'configure', { approvalMode: 'manual' });
+    } else {
+      await f.rpc('groups.boundaryApprovals.decide', { ...main, approvalId, decision: 'reject' });
+    }
+    release.resolve({ accepted: true, complete: true, text: 'Finished' });
+    await until(async () => !(await f.state('deputy')).session.busy);
+    if (change === 'rebind') {
+      await until(() => reviews.length > 0);
+      assert.deepEqual(reviews.map(review => review.sessionId), [(await f.state('chief')).session.sessionId]);
+      assert.match(String(reviews[0].text), new RegExp(approvalId, 'u'));
+      assert.deepEqual((await record()).assignedSecretary, { secretaryId: 'chief', secretaryName: 'chief' });
+      assert.deepEqual([await pendingCount(), notices().length], [0, 0]);
+    } else if (change === 'manual') {
+      await until(() => notices().length === 1);
+      assert.equal((await record()).assignedSecretary, undefined);
+      assert.equal(await pendingCount(), 1);
+    } else {
+      assert.equal((await record()).status, 'rejected');
+      assert.deepEqual([await pendingCount(), notices().length], [0, 0]);
+    }
+    assert.ok(!reviews.some(row => row.sessionId === session.sessionId));
+  });
+});
+
+test('interrupted and partial-failure boundary reviews return to the user only while pending', async t => {
+  for (const end of ['interrupted', 'partial-failure', 'already-decided']) await t.test(end, { timeout: 5000 }, async t => {
+    const f = await secretaryFixture(t, { chief: {}, deputy: { approvalMode: 'auto-all' } });
+    await f.bind('deputy', 'main');
+    const entered = deferred(), finish = deferred<Document>(), call = Members.prototype.call;
+    const interrupted = { accepted: true, complete: false, error: 'Turn interrupted.' };
+    t.after(() => finish.resolve(interrupted));
+    t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+      if (method === 'harness.send' && String(params.text).includes('通过 invoke_hikoo_action 调用 groups.boundaryApprovals.decide')) {
+        entered.resolve();
+        return finish.promise;
+      }
+      if (method === 'harness.interrupt') {
+        finish.resolve(interrupted);
+        return {};
+      }
+      return call.call(this, method, params);
+    });
+    const { approvalId } = await f.tool<{ approvalId: string }>('lead', 'request_boundary_access',
+      { reason: 'Fixture review', seatPermission: { permissionMode: 'edits' } }, groupCaller('main'));
+    await entered.promise;
+    if (end === 'already-decided') await f.rpc('groups.boundaryApprovals.decide', { ...main, approvalId, decision: 'reject' });
+    if (end === 'partial-failure') finish.resolve({ accepted: true, complete: false, text: 'Partial reasoning', error: 'Engine offline' });
+    else await f.secretary('deputy', 'session.interrupt');
+    const notices = () => f.called('notifications.upsert').filter(row => String(row.dedupKey).endsWith(approvalId));
+    if (end === 'already-decided') await until(async () => !(await f.state('deputy')).session.busy);
+    else await until(() => notices().length === 1);
+    const { items } = await f.rpc<{ items: Document[] }>('groups.boundaryApprovals.list', main);
+    const { groups } = await f.rpc<{ groups: Document[] }>('groups.list');
+    const chat = (await f.state('deputy')).chat;
+    if (end === 'already-decided') assert.deepEqual([items[0].status, groups[0].pendingBoundaryApprovals, notices().length], ['rejected', 0, 0]);
+    else assert.deepEqual([items[0].status, items[0].assignedSecretary, groups[0].pendingBoundaryApprovals, notices().length], ['pending', undefined, 1, 1]);
+    if (end === 'partial-failure') assert.ok(chat.some(row => row.role === 'secretary' && row.text.startsWith('Partial reasoning')));
+    else assert.ok(chat.some(row => row.kind === 'turn-interrupted'));
+  });
+});
+
+test('old secretary approvals report the existing boundary decision without applying the stale action', async t => {
+  const f = await secretaryFixture(t, { deputy: { approvalMode: 'manual' } });
+  await f.bind('deputy', 'main');
+  const { session } = await f.start('deputy');
+  const invoke = invokeFrom(f, session.recordId!);
+  for (const decision of ['reject', 'approve']) {
+    const { approvalId } = await f.tool<{ approvalId: string }>('lead', 'request_boundary_access',
+      { reason: 'Fixture action', seatPermission: { permissionMode: 'edits' } }, groupCaller('main'));
+    const action = 'groups.boundaryApprovals.decide';
+    const params = { ...main, approvalId, decision: decision === 'approve' ? 'reject' : 'approve' };
+    const old = pending(await invoke(action, params));
+    const original = await f.rpc<{ item: Document }>(action, { ...main, approvalId, decision });
+    const summary = decision === 'approve' ? '用户已批准权限申请。本次未重复执行。' : '用户已拒绝权限申请。本次未重复执行。';
+    assert.deepEqual(await invoke(action, params), { applied: false, result: { ...original, applied: false, summary } });
+    assert.equal((await f.state('deputy')).pendingApprovals, 1);
+    const settled = await approve(f, 'deputy', old);
+    assert.deepEqual([settled.status, settled.result?.summary, settled.result?.data], ['approved', summary, { ...original, applied: false, summary }]);
+    const { pendingApprovals, recentApprovals, chat } = await f.state('deputy');
+    assert.equal(pendingApprovals, 0);
+    assert.equal(recentApprovals.find(row => row.id === old)?.result?.summary, summary);
+    assert.ok(chat.some(row => row.kind === 'action-result' && row.text.includes(summary) && !row.text.includes('已执行：')));
+    const { events } = await f.rpc<{ events: Document[] }>('chat.list', main);
+    assert.equal(events.filter(row => row.type === 'message' && row.id === approvalId).length, 1);
+    assert.equal((await groupAt(f)).members[0].permissionMode === 'edits', decision === 'approve');
+  }
+});
+
+test('a secretary review that fails enqueue or delivery returns to the user without duplicate notices', { timeout: 5000 }, async t => {
+  const { channel } = ownedChannel('deputy');
+  const f = await secretaryFixture(t, { chief: {}, deputy: { approvalMode: 'auto-all' } }, channel);
+  await f.bind('deputy', 'main');
+  t.mock.method(SecretarySlot.prototype, 'enqueueBoundaryApproval', async () => { throw unavailable('Fixture enqueue failure'); }, { times: 1 });
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.send' && String(params.text).includes('groups.boundaryApprovals.decide'))
+      return { accepted: false, error: 'Fixture engine denied the turn' };
+    return call.call(this, method, params);
+  });
+  const request = (permissionMode: 'edits' | 'full-access') =>
+    f.tool<{ approvalId: string }>('lead', 'request_boundary_access', { reason: 'Permissions review', seatPermission: { permissionMode } }, groupCaller('main'));
+  const { approvalId: enqueueFailed } = await request('edits');
+  assert.deepEqual(await request('edits'), { approvalId: enqueueFailed, status: 'pending' });
+  const { approvalId: deliveryFailed } = await request('full-access');
+  const notices = () => f.called('notifications.upsert').filter(row => String(row.dedupKey).startsWith('system:BOUNDARY_APPROVAL:'));
+  await until(() => notices().length === 2);
+  assert.deepEqual(notices().map(row => row.dedupKey), [enqueueFailed, deliveryFailed].map(id => 'system:BOUNDARY_APPROVAL:main:' + id));
+  const { items } = await f.rpc<{ items: Document[] }>('groups.boundaryApprovals.list', main);
+  assert.deepEqual(items.map(row => [row.status, row.assignedSecretary]), [['pending', undefined], ['pending', undefined]]);
+  const { groups } = await f.rpc<{ groups: Document[] }>('groups.list');
+  assert.equal(groups[0].pendingBoundaryApprovals, 2);
+  await until(() => f.called('channel.deliver').filter(row => String(row.text).startsWith('[需您处理 · 待您审批]')).length === 2);
 });
 
 test('T2 self-delete validates and atomically hands off the chief, with direct and approved receipts', { timeout: 10_000 }, async t => {

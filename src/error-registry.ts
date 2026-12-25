@@ -66,6 +66,7 @@ export const PLUGIN_ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   { code: 'SECRETARY_META_LOCKED', ref: 'AW-1521', categories: ['FORBIDDEN'], retryable: false },
   { code: 'SECRETARY_NOT_BOUND', ref: 'AW-1531', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'SECRETARY_NOT_FOUND', ref: 'AW-1545', categories: ['NOT_FOUND'], retryable: false },
+  { code: 'SECRETARY_SELF_TARGET', ref: 'AW-1860', categories: ['INVALID_ARGUMENT'], retryable: false },
   { code: 'STEER_BRIDGE_UNCONFIRMED', ref: 'AW-1556', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'STEER_STATE_UNKNOWN', ref: 'AW-1569', categories: ['FAILED_PRECONDITION'], retryable: false },
   { code: 'STEER_TURN_ENDED', ref: 'AW-1572', categories: ['FAILED_PRECONDITION'], retryable: false },

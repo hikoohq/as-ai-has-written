@@ -6,7 +6,7 @@ import { readCatalog, resolveEffectivePermissionMode, resolveIdentity, writeGrou
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
 import { bindChatImages, groupImageScope } from './attachments.js';
 import { BoundaryApprovals } from './boundary-approvals.js';
-import { chatSendSchema, isElevatedExecutionPermission, memberIdsSchema, parseGroupTool, type GroupToolInput, type IdleWatchLane, type MemberRestartInput, type TeamPlanMemberSpec } from './contract.js';
+import { chatSendSchema, memberIdsSchema, parseGroupTool, type GroupToolInput, type IdleWatchLane, type MemberRestartInput, type TeamPlanMemberSpec } from './contract.js';
 import { callEchoesReadMemberContext, callEchoesSearchWorkspace } from './context.js';
 import { deliveryKey, type ChatWindowInput } from './chat-events.js';
 import { canContactSecretary, enabledMembers, GroupStore, hasGroupSecretary, id, idleSettings, isActiveGroup, patrolSettings, requireLeadFullControl, text, validateMemberResources,
@@ -466,10 +466,14 @@ export class Chat {
     }
     const caller = this.memberCaller(c), { workspaceId } = caller;
     if (tool === 'manage_worktree') return this.manageWorktree(input, c);
-    if (tool === 'request_boundary_access') return this.store.queue.run(workspaceId, async () => {
-      const { snapshot, memberId } = await this.member(c);
-      return this.boundaryApprovals.request(snapshot, memberId, input);
-    });
+    if (tool === 'request_boundary_access') {
+      const { record, isNew } = await this.store.queue.run(workspaceId, async () => {
+        const { snapshot, memberId } = await this.member(c);
+        return this.boundaryApprovals.request(snapshot, memberId, input);
+      });
+      if (isNew) await this.boundaryApprovals.routeReview(workspaceId, record.id, record.assignedSecretary?.secretaryId);
+      return { approvalId: record.id, status: 'pending' as const };
+    }
     if (tool === 'write_doc') {
       const { doc, memberId } = await this.store.queue.run(workspaceId, async () => {
         const { snapshot, memberId } = await this.member(c);
@@ -777,10 +781,7 @@ export class Chat {
   }
   private async addMember(input: GroupToolInput<'add_member'>, c: RpcCallContext | undefined) {
     const { snapshot: { workspaceId }, memberId: leadId } = await this.lead(c);
-    if (isElevatedExecutionPermission(input.permissionMode)) throw forbidden('请由用户审批后授予该执行权限。');
-    return this.addMemberInternal(workspaceId, input, current => {
-      if (current.leadMemberId !== leadId) throw forbidden('Only the group lead can manage members.');
-    });
+    return this.addMemberInternal(workspaceId, input, current => this.requireLeadConfiguration(current, leadId));
   }
 
   async addMemberInternal(workspaceId: string, input: TeamPlanMemberSpec, authorize: (group: ProjectGroup) => void) {
@@ -842,10 +843,8 @@ export class Chat {
         if (leadId !== undefined) this.requireLeadConfiguration(current, leadId);
         const target = current.members.find(m => m.id === memberId);
         if (!target) throw notFound('Member not found.', { code: 'MEMBER_NOT_FOUND' });
-        if (leadId !== undefined && patch.permissionMode !== undefined) {
-          if (memberId === leadId) throw forbidden('组长不能修改自身席位的执行权限。');
-          if (isElevatedExecutionPermission(patch.permissionMode)) throw forbidden('请由用户审批后授予该执行权限。');
-        }
+        if (leadId !== undefined && memberId === leadId && patch.permissionMode !== undefined)
+          throw forbidden('组长不能修改自身席位的执行权限。');
         if (patch.disabled && memberId === current.leadMemberId) {
           throw invalidArgument('The group lead cannot be disabled.');
         }

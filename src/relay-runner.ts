@@ -10,6 +10,7 @@ import { memberPaths, readCatalog, readGroup, resolveSessionRoute, subagentWorkt
 import { bindChatImages, formatAttachmentPromptBlock, resolveHarnessImages, type AttachmentScope } from './attachments.js';
 import { askUserUnavailable, type AskUserCancelReason, type AskUserCoordinator, type AskUserScope } from './ask-user.js';
 import { parseRelayTool } from './contract.js';
+import { runtimeTurnInterrupted } from './fallback.js';
 import type { LiveTurnTracker } from './live-turns.js';
 import type { Members } from './members.js';
 import type { PrivateCommandResult } from './native-command-policy.js';
@@ -281,13 +282,13 @@ export class RelayService {
           const status = state.meta.status === 'archived' ? 'archived' : relayHasActiveWork(state.meta) ? 'active' : 'idle';
           const key = threadKey(scope), turn = this.activeTurns.get(key);
           const activeSince = status === 'active' ? turn?.startedAt ?? updatedAt : undefined;
-          const waitingApproval = this.askUser.list({ scope: askScope(scope) }).items.length > 0;
+          const pendingQuestions = this.askUser.list({ scope: askScope(scope) }).items.length;
           return { id, workspaceId: workspace.id, workspaceName: workspace.name, title, status, permissionMode, activeTurnId, lastSeq,
             ...(lastCompletedSeq !== undefined && { lastCompletedSeq, lastCompletedAt }),
             ...(workspaceIsolation !== undefined && { workspaceIsolation }),
             ...(workspace.archived && { workspaceArchived: true }),
             ...(externalSource && { externalSource }),
-            ...(waitingApproval && { waitingApproval }),
+            ...(pendingQuestions > 0 && { waitingApproval: true, pendingQuestions }),
             currentIdentityRef, participantKeys: Object.keys(participantSessions), createdAt, updatedAt,
             ...(activeSince && { activeSince }), stoppable: Boolean(turn) };
         });
@@ -641,9 +642,8 @@ export class RelayService {
 
   private async cancelQueuedTurns(state: RelayThreadState, reason?: 'restart') {
     for (const seq of state.meta.queuedUserSeqs ?? [])
-      await this.disk.append(state, { type: 'error', cancelledUserSeq: seq, ...(reason === 'restart'
-        ? { code: USER_QUEUE_CANCELLED, message: '接力工作台重启，当前工作区或线程无法续接，排队中的消息已中断。' }
-        : { message: '已取消排队中的接力消息。' }) });
+      await this.disk.append(state, { type: 'error', cancelledUserSeq: seq, code: USER_QUEUE_CANCELLED, message: reason === 'restart'
+        ? '接力工作台重启，当前工作区或线程无法续接，排队中的消息已中断。' : '已取消排队中的接力消息。' });
   }
 
   async promoteQueued(p: RelayInput<'promoteQueued'>) {
@@ -1213,9 +1213,11 @@ export class RelayService {
           void this.retireSession(held.session.id, Boolean(turn.sent && !turn.drainQueueOnStop));
         }
         if (result || error) {
-          const code = isVortexError(error) ? String(error.details?.code ?? error.code) : undefined;
+          const errorMessage = error instanceof Error ? error.message : undefined;
+          const interrupted = runtimeTurnInterrupted(error ?? result?.error);
+          const code = interrupted ? 'TURN_INTERRUPTED' : isVortexError(error) ? String(error.details?.code ?? error.code) : undefined;
           await this.disk.append(state, { type: 'error', identityRef: turn.ref, code,
-            message: result?.error ?? (error instanceof Error ? error.message : '接力回合未完成。') });
+            message: interrupted ? '已中断本轮回复' : result?.error ?? errorMessage ?? '接力回合未完成。' });
         } else {
           meta.updatedAt = stamp();
           await this.disk.saveMeta(state);

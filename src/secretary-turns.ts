@@ -17,7 +17,8 @@ type Turn = PersistedTurn & {
   epoch: number; foreground?: boolean; timer?: NodeJS.Timeout; sentAttachmentPaths?: Set<string>; restartIntent?: RestartIntent;
 };
 type Running = { turn: Turn; sessionId: string; adopted?: boolean; questionsClosed?: true; terminal?: FinishedTurn; streamedText?: string };
-type Reply = { entry?: SecretaryChatEntry; attachments?: ChannelAttachment[]; failure?: { message: string; outcome: DeliveryOutcome }; runtime?: RuntimeTurnObservation };
+type Reply = { entry?: SecretaryChatEntry; attachments?: ChannelAttachment[]; failure?: { message: string; outcome: DeliveryOutcome };
+  runtime?: RuntimeTurnObservation; interrupted?: true; reviewRevoked?: true };
 type RestartIntent = { confirmed?: boolean; deferred?: Reply };
 export type RestartIntentHandle = { commit: () => Promise<void>; rollback: () => Promise<void> };
 type FinishedTurn = Extract<HarnessTurnEvent, { type: 'turn-completed' | 'turn-failed' }>;
@@ -31,14 +32,13 @@ export const COLD_START_OPEN_RETRY_DELAY_MS = 250;
 const failedReply = (message: string, outcome: DeliveryOutcome = 'unverified'): Reply =>
   ({ entry: { role: 'system', kind: 'turn-failed', text: message }, failure: { message, outcome } });
 const isQueuedChat = (turn: PersistedTurn) =>
-  !turn.sent && !turn.patrol && !turn.scheduledTask && !turn.escalation && !turn.groupReplyWorkspaceId;
+  !turn.sent && !turn.patrol && !turn.scheduledTask && !turn.escalation && !turn.groupReplyWorkspaceId && !turn.boundaryApproval;
 const queueConflict = () => conflict('这条消息已发送或已撤回，请刷新排队状态。');
 const interruptedMessage = '已中断本轮回复';
 const maxStreamedBytes = 256 * 1024;
 
 export function isOpenTimeout(error: unknown) {
   const fault = error as Partial<SerializedVortexError> | null | undefined;
-  if (runtimeTurnInterrupted(typeof fault?.message === 'string' ? fault.message : String(error ?? ''))) return false;
   return [fault?.code, fault?.details?.code, fault?.details?.sysCode].some(code => code === 'TIMEOUT' || code === 'DEADLINE_EXCEEDED');
 }
 
@@ -51,8 +51,10 @@ function appendStreamedText(previous: string, delta: string) {
 
 function interruptedReply(text = '', escalation?: Turn['escalation']): Reply {
   const partial = text.trimEnd();
-  if (!partial) return failedReply(interruptedMessage, 'follow-up-failed');
-  return { entry: { role: 'secretary', kind: 'chat', text: partial + '\n\n（已中断）' },
+  const entry: SecretaryChatEntry = partial
+    ? { role: 'secretary', kind: 'chat', text: partial + '\n\n（已中断）' }
+    : { role: 'system', kind: 'turn-interrupted', text: interruptedMessage };
+  return { entry, interrupted: true,
     ...(escalation && { failure: { message: interruptedMessage, outcome: 'follow-up-failed' } }) };
 }
 
@@ -100,7 +102,7 @@ export class SecretaryTurns {
     private readonly log: (error: unknown) => void, private readonly warn: (reason: string) => void,
     private readonly onReply?: (text: string, messageId?: string, attachments?: ChannelAttachment[]) => void | Promise<unknown>,
     private readonly onFailure?: (messageId: string, outcome: DeliveryOutcome) => void, private readonly canDispatch = () => true,
-    private readonly onIdle?: () => void, private readonly beforeDispatch?: () => Promise<boolean | void>,
+    private readonly onIdle?: () => void, private readonly beforeDispatch?: (turn: PersistedTurn) => Promise<boolean | void>,
     private readonly isDisposed = () => false,
     private readonly checkRuntime?: (turn: RuntimeTurnObservation, requeue: () => Promise<boolean>) => Promise<RuntimeFallbackOutcome>,
     private readonly hasActiveSession = () => false) {}
@@ -220,6 +222,24 @@ export class SecretaryTurns {
     if (running?.sessionId === sessionId && !running.questionsClosed && this.pending.has(running.turn.messageId)) return running.turn;
   }
 
+  async markDispatchSteer(sessionId: string, turn: PersistedTurn) {
+    if (this.running?.turn === turn) turn.dispatchSteer = true;
+    await this.item.withWriteLock(async () => {
+      if ((await this.item.requireConfig()).sessionId !== sessionId) return;
+      const pending = await this.item.readPendingTurns();
+      const sent = pending.find(row => row.messageId === turn.messageId && row.sent);
+      if (!sent || sent.dispatchSteer) return;
+      sent.dispatchSteer = true;
+      await this.item.savePendingTurns(pending);
+    });
+  }
+
+  async hasDispatchSteer(turn: PersistedTurn) {
+    if (turn.dispatchSteer) return true;
+    if (this.running?.turn !== turn || !this.running.adopted) return false;
+    return (await this.item.readPendingTurns()).some(row => row.messageId === turn.messageId && row.sent && row.dispatchSteer);
+  }
+
   stopQuestions(reason: AskUserCancelReason) {
     if (this.running) this.running.questionsClosed = true;
     this.askUser.cancelScope(`secretary:${this.item.id}`, reason);
@@ -249,7 +269,9 @@ export class SecretaryTurns {
         ...(priority && { priority: true }),
         ...(entry.kind === 'scheduled-task' && { scheduledTask: true }),
         ...(patrolWorkspaceIds && { patrolWorkspaceIds }), ...(row.groupReply && { groupReplyWorkspaceId: row.groupReply.workspaceId }),
+        ...(row.boundaryApproval && { boundaryApproval: row.boundaryApproval }),
         ...(row.channelSource && { channelSource: row.channelSource }),
+        ...(row.dispatchSource && { dispatchSource: row.dispatchSource }),
         ...(row.attachments && { attachments: row.attachments }), ...(row.mediaAttachments && { mediaAttachments: row.mediaAttachments }),
         ...(row.xAttachmentOnly && { xAttachmentOnly: true }) };
       const behind = pending.findIndex(other => !other.sent && !other.priority &&
@@ -330,6 +352,7 @@ export class SecretaryTurns {
       if (retained) {
         retained.sent = turn.sent;
         retained.priority = turn.priority;
+        if (turn.dispatchSteer) retained.dispatchSteer = true;
       }
       this.pending.set(turn.messageId, retained ?? { ...turn, epoch });
       previous.delete(turn.messageId);
@@ -402,6 +425,10 @@ export class SecretaryTurns {
 
   private async groupTurnAllowed(turn: Turn) {
     if (turn.patrol) return await this.patrolEnabled() && this.patrolBindingsActive(turn.patrolWorkspaceIds ?? []);
+    if (turn.boundaryApproval) {
+      const { workspaceId, approvalId } = turn.boundaryApproval;
+      return this.chat.boundaryApprovals.canDeliverReview(workspaceId, approvalId, this.item.id);
+    }
     if (!turn.groupReplyWorkspaceId) return true;
     const project = await this.chat.store.workspaceGroup(turn.groupReplyWorkspaceId).catch(() => undefined);
     return Boolean(project && hasGroupSecretary(project.group, this.item.id));
@@ -430,7 +457,11 @@ export class SecretaryTurns {
   private async dispatch(turn: Turn) {
     if (this.beforeDispatch) {
       this.checkingDispatch = true;
-      try { if (await this.beforeDispatch()) return; }
+      try { if (await this.beforeDispatch(turn)) return; }
+      catch (error) {
+        await this.finish(turn, failedReply(safeFailureReason(error, '秘书会话未能启动。'), 'not-sent'));
+        return;
+      }
       finally { this.checkingDispatch = false; }
     }
     if (this.canDispatch()) await this.run(turn);
@@ -447,7 +478,6 @@ export class SecretaryTurns {
     return this.item.withWriteLock(async () => {
       if (!this.canDispatch() || this.immediateDeliveries || this.running || this.unknownSessionId || !this.pending.has(turn.messageId)) return false;
       if ((await this.item.requireConfig()).sessionId !== sessionId) return false;
-      if (!await this.groupTurnAllowed(turn)) return 'revoked' as const;
       let pending = await this.item.readPendingTurns();
       const sent = pending[0];
       if (sent?.sent) {
@@ -467,6 +497,7 @@ export class SecretaryTurns {
         this.load(pending, turn.epoch);
         return false;
       }
+      if (!await this.groupTurnAllowed(turn)) return 'revoked' as const;
       head.sent = true;
       await this.item.savePendingTurns(pending);
       turn.sent = true;
@@ -522,7 +553,7 @@ export class SecretaryTurns {
       ]);
       images.push(...media.images);
       const claimed = await this.claim(turn, session.id);
-      if (claimed === 'revoked') return {};
+      if (claimed === 'revoked') return turn.boundaryApproval ? { reviewRevoked: true } : {};
       if (!claimed) return;
       sessionId = session.id;
       const text = turn.prompt + formatAttachmentPromptBlock(images) + media.prompt;
@@ -535,7 +566,7 @@ export class SecretaryTurns {
       const response = runtimeResult(session.id, turn.messageId, result);
       const runtime = response?.failed ? response : reported?.failed ? reported : response ?? reported;
       const streamedText = this.running?.turn === turn ? this.running.streamedText : undefined;
-      if (runtimeTurnInterrupted(result.error) || runtimeTurnInterrupted(reported?.error))
+      if (runtimeTurnInterrupted(result.error ?? reported?.error))
         return interruptedReply(result.text || streamedText, turn.escalation);
       const reply = runtime?.failed && reported?.failed && !result.error ? failedReply(
         sanitizeRuntimeErrorSummary(reported.error ?? '') || deliveryInterruptedMessage,
@@ -546,7 +577,7 @@ export class SecretaryTurns {
       const { outcome, reason } = deliveryIssue(error, attempted || turn.sent === true);
       const reported = sessionId ? this.runtimeFromEvent(turn, sessionId) : undefined;
       const runtime = attempted && sessionId ? withCaughtRuntimeError(sessionId, turn.messageId, error, reported) : reported;
-      if (runtimeTurnInterrupted(reported?.error) || runtimeTurnInterrupted(error instanceof Error ? error.message : String(error)))
+      if (runtimeTurnInterrupted(error))
         return interruptedReply(this.running?.turn === turn ? this.running.streamedText : undefined, turn.escalation);
       const detail = classifyRuntimeTurnError(runtime?.error ?? (error instanceof Error ? error.message : undefined), runtime?.httpStatus);
       const summary = detail?.summary || (reported?.error && sanitizeRuntimeErrorSummary(reported.error));
@@ -671,8 +702,10 @@ export class SecretaryTurns {
       const head = pending[0];
       if (head?.messageId !== turn.messageId) return false;
       head.sent = false;
+      delete head.dispatchSteer;
       await this.item.savePendingTurns(pending);
       turn.sent = false;
+      delete turn.dispatchSteer;
       return true;
     }));
   }
@@ -681,10 +714,18 @@ export class SecretaryTurns {
     void Promise.resolve(this.onReply?.(text, messageId, attachments)).catch(this.log);
   }
 
-  private async publishReply(turn: PersistedTurn, { entry, failure, attachments }: Reply) {
+  async handoffBoundaryReview(turn: PersistedTurn, revoked = false) {
+    if (!turn.boundaryApproval) return;
+    const { workspaceId, approvalId } = turn.boundaryApproval, approvals = this.chat.boundaryApprovals;
+    await (revoked ? approvals.routeReview(workspaceId, approvalId, this.item.id)
+      : approvals.handoffToUser(workspaceId, approvalId, this.item.id)).catch(this.log);
+  }
+
+  private async publishReply(turn: PersistedTurn, { entry, failure, attachments, interrupted, reviewRevoked }: Reply) {
     if (entry?.role === 'secretary') this.notifyReply(entry.text, turn.messageId, attachments);
     else if (failure && !turn.escalation) this.onFailure?.(turn.messageId, failure.outcome);
     if (failure) await this.handoff(turn.escalation, failure.message);
+    if (failure || interrupted || reviewRevoked) await this.handoffBoundaryReview(turn, reviewRevoked);
   }
 
   private rememberAsyncReply(replyId: string) {

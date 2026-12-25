@@ -1,5 +1,5 @@
 import { memo, useState } from "react";
-import { Button, permissionModeLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, permissionModeLabel, StatusBadge, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import type { BoundaryApprovalRecord } from "./types.js";
 
@@ -85,12 +85,24 @@ export const GroupBoundaryBanner = memo(function GroupBoundaryBanner({
             key={item.id}
             className="written-boundary-card"
             data-boundary-approval-id={item.id}
+            data-boundary-assignee={item.assignedSecretary ? "secretary" : "user"}
           >
             <div className="written-boundary-main">
               <div className="written-boundary-head">
                 <strong className="written-boundary-requester">
                   {t("written.boundary.requestTitle", "{name} 申请放宽边界", { name: requesterName })}
                 </strong>
+                {item.assignedSecretary ? (
+                  <StatusBadge tone="working">
+                    {t("written.boundary.secretaryReviewing", "秘书「{name}」审核中 · 可随时接管", {
+                      name: item.assignedSecretary.secretaryName.trim() || t("written.sec.genericName", "秘书"),
+                    })}
+                  </StatusBadge>
+                ) : (
+                  <StatusBadge tone="waiting">
+                    {t("written.boundary.pendingUser", "待您审批")}
+                  </StatusBadge>
+                )}
                 <div className="written-boundary-grants">
                   {grantTags.map((tag, idx) => (
                     <span key={`${tag}-${idx}`} className="written-boundary-grant-pill" title={tag}>

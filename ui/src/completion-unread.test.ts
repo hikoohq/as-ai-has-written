@@ -6,6 +6,7 @@ import {
   computeUnreadKeys,
   createCompletionUnreadTracker,
   extractCatalogCompletionSeqs,
+  groupCompletionKey,
   isActivelyViewingSession,
   pruneCompletionReadCursors,
   readCompletionReadCursors,
@@ -83,35 +84,71 @@ test("1. first loaded catalog initializes baseline without marking pre-existing 
   assert.equal(afterNewSession.unreadKeys.has("relay:ws-2:r-2"), true);
 });
 
-test("2. project groups are strictly excluded from unread set, totalUnreadCount, and storage", () => {
+test("2. project groups track direct-reply lastCompletedSeq alongside secretaries & relays while CLI groups stay excluded", () => {
   const storage = createMemoryStorage();
   const seqs = extractCatalogCompletionSeqs({
     groups: [{ workspaceId: "ws-group-1", lastCompletedSeq: 99 }],
     secretaries: [{ id: "sec-1", lastCompletedSeq: 1 }],
   });
-  assert.deepEqual(seqs, { "secretary:sec-1": 1 });
+  assert.deepEqual(seqs, {
+    "secretary:sec-1": 1,
+    "group:ws-group-1": 99,
+  });
 
-  const tracker = createCompletionUnreadTracker({ storage });
-  tracker.syncCatalog(
+  const tracker = createCompletionUnreadTracker({
+    storage,
+    initialContext: {
+      viewVisible: true,
+      activeSection: "chat",
+      selectedId: "__secretary__:sec-1",
+      documentHidden: false,
+      detailVisible: true,
+    },
+  });
+  const initial = tracker.syncCatalog(
     {
       groups: [{ workspaceId: "ws-group-1", lastCompletedSeq: 10 }],
       secretaries: [{ id: "sec-1", lastCompletedSeq: 1 }],
     },
     { loaded: true },
   );
+  // First-load baseline starts read.
+  assert.equal(initial.totalUnreadCount, 0);
+  assert.equal(initial.readCursors[groupCompletionKey("ws-group-1")], 10);
+
+  // Background reply to user in ws-group-1 lights group:ws-group-1 unread.
   const next = tracker.syncCatalog(
     {
-      groups: [{ workspaceId: "ws-group-1", lastCompletedSeq: 999 }],
+      groups: [{ workspaceId: "ws-group-1", lastCompletedSeq: 14 }],
       secretaries: [{ id: "sec-1", lastCompletedSeq: 1 }],
     },
     { loaded: true },
   );
-  assert.equal(next.totalUnreadCount, 0);
-  assert.equal(selectionIdToCompletionKey("ws-group-1"), null);
+  assert.equal(next.totalUnreadCount, 1);
+  assert.equal(next.unreadKeys.has("group:ws-group-1"), true);
+
+  // Selecting the group clears unread immediately and keeps subsequent replies read while viewing.
+  const opened = tracker.selectSession("ws-group-1");
+  assert.equal(opened.totalUnreadCount, 0);
+  assert.equal(opened.readCursors["group:ws-group-1"], 14);
+  const liveInGroup = tracker.syncCatalog(
+    {
+      groups: [{ workspaceId: "ws-group-1", lastCompletedSeq: 18 }],
+      secretaries: [{ id: "sec-1", lastCompletedSeq: 1 }],
+    },
+    { loaded: true },
+  );
+  assert.equal(liveInGroup.totalUnreadCount, 0);
+  assert.equal(liveInGroup.readCursors["group:ws-group-1"], 18);
+
+  // Key mapping: groups, secretaries, relays are managed; CLI groups remain strictly excluded.
+  assert.equal(selectionIdToCompletionKey("ws-group-1"), "group:ws-group-1");
   assert.equal(selectionIdToCompletionKey("__secretary__:sec-1"), "secretary:sec-1");
   assert.equal(selectionIdToCompletionKey("__relay__:ws-1:r-1"), "relay:ws-1:r-1");
-  assert.equal(totalUnreadCount({ "group:ws-1": 10 }, {}), 0);
-  assert.equal(computeUnreadKeys({ "group:ws-1": 10 }, {}).size, 0);
+  assert.equal(selectionIdToCompletionKey("__cli__:cli-1"), null);
+  assert.equal(selectionIdToCompletionKey("cli:cli-1"), null);
+  assert.equal(totalUnreadCount({ "group:ws-1": 10, "cli:c1": 9 }, {}), 1);
+  assert.deepEqual([...computeUnreadKeys({ "group:ws-1": 10, "cli:c1": 9 }, {})], ["group:ws-1"]);
 });
 
 test("3. staying inside the active dialog never lights an unread dot regardless of scroll or OS focus", () => {
@@ -342,8 +379,8 @@ test("6. deleted session keys are pruned, forgetSession clears last item, >200 a
   assert.equal(afterForget.readCursors[relayCompletionKey("ws-many", "r-0")], undefined);
 
   const pruned = pruneCompletionReadCursors(
-    { [secretaryCompletionKey("s1")]: 1, "group:bad": 2, "secretary:neg": -1 },
+    { [secretaryCompletionKey("s1")]: 1, [groupCompletionKey("ws-1")]: 4, "cli:bad": 2, "secretary:neg": -1 },
     null,
   );
-  assert.deepEqual(pruned, { "secretary:s1": 1 });
+  assert.deepEqual(pruned, { "secretary:s1": 1, "group:ws-1": 4 });
 });

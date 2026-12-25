@@ -69,6 +69,35 @@ export interface UseWorkspaceDataOptions {
   onNotice: (notice: { tone: "info" | "warn" | "error"; text: string } | null) => void;
 }
 
+export function formatBoundaryDecisionToast(
+  decision: "approve" | "reject",
+  item?: Pick<BoundaryApprovalRecord, "status" | "decidedBy"> | null,
+): string {
+  const effectiveStatus =
+    item?.status === "approved" || item?.status === "rejected"
+      ? item.status
+      : decision === "approve"
+        ? "approved"
+        : "rejected";
+  if (item?.decidedBy?.kind === "secretary") {
+    const name = item.decidedBy.secretaryName?.trim() || t("written.sec.genericName", "秘书");
+    return effectiveStatus === "approved"
+      ? t(
+          "written.boundary.alreadyApprovedBySecretary",
+          "秘书「{name}」已先行批准该跨界权限申请，已保留其决定。",
+          { name },
+        )
+      : t(
+          "written.boundary.alreadyRejectedBySecretary",
+          "秘书「{name}」已先行拒绝该跨界权限申请，已保留其决定。",
+          { name },
+        );
+  }
+  return effectiveStatus === "approved"
+    ? t("written.boundary.approvedToast", "已批准跨界权限申请，已更新工作区策略并通知成员继续。")
+    : t("written.boundary.rejectedToast", "已拒绝该条跨界权限申请。");
+}
+
 export function useWorkspaceData({
   summary,
   visible = true,
@@ -679,16 +708,12 @@ export function useWorkspaceData({
     async (approvalId: string, decision: "approve" | "reject") => {
       if (!bridge) return;
       try {
-        await bridge.invoke<{ item?: BoundaryApprovalRecord }>("groups.boundaryApprovals.decide", {
+        const res = await bridge.invoke<{ item?: BoundaryApprovalRecord }>("groups.boundaryApprovals.decide", {
           workspaceId,
           approvalId,
           decision,
         });
-        onStatus(
-          decision === "approve"
-            ? t("written.boundary.approvedToast", "已批准跨界权限申请，已更新工作区策略并通知成员继续。")
-            : t("written.boundary.rejectedToast", "已拒绝该条跨界权限申请。"),
-        );
+        onStatus(formatBoundaryDecisionToast(decision, res?.item));
         await Promise.all([
           loadGroupDetail().catch(() => undefined),
           loadChat(true).catch(() => undefined),

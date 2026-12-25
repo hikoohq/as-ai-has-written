@@ -84,6 +84,7 @@ export interface RelayThreadSummary extends Pick<RelayThreadMeta,
   workspaceArchived?: true;
   activeSince?: string;
   waitingApproval?: boolean;
+  pendingQuestions?: number;
   stoppable?: boolean;
   participantKeys: string[];
 }

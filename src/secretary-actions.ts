@@ -1,4 +1,5 @@
-import { FEEDBACK_CATEGORIES, forbidden, invalidArgument, isHistorianFeatureEnabled, MARKET_CAPABILITY, MARKET_PLUGIN_ID, notFound, SHELL_BOOKMARK_PAGE_IDS,
+import { randomUUID } from 'node:crypto';
+import { failedPrecondition, FEEDBACK_CATEGORIES, forbidden, invalidArgument, isHistorianFeatureEnabled, MARKET_CAPABILITY, MARKET_PLUGIN_ID, notFound, SHELL_BOOKMARK_PAGE_IDS,
   type HistorianFeatureMode, type PluginHostBridge } from '@hikoo-core/ai-law-contracts';
 import { object } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, parseWithSchema, z } from '@hikoo-core/ai-tide-core';
@@ -8,7 +9,8 @@ import {
   CHIEF_ONLY_DOMAINS, chiefSecretaryRequired, isChiefOnlyDomain, requireSecretaryPermission, resolveSecretaryPermissions,
   SECRETARY_PERMISSION_DOMAINS, secretaryMetaLocked, type SecretaryPermissionDomain,
 } from './secretary-permissions.js';
-import { resolveApprovalMode, secretarySelfSettingsSchema, secretarySettingsSchema, type GovernedActionDraft, type SecretaryApproval, type SecretaryConfig, type SecretaryGroupBindings, type SecretarySettings } from './secretary-store.js';
+import { resolveApprovalMode, secretaryChatListInputSchema, secretaryDispatchInputSchema, secretarySelfSettingsSchema, secretarySettingsSchema,
+  type GovernedActionDraft, type SecretaryApproval, type SecretaryConfig, type SecretaryGroupBindings, type SecretarySettings } from './secretary-store.js';
 import { hasGroupSecretary, id, isActiveGroup, type GroupStore, type Project } from './store.js';
 
 type Params = Record<string, unknown>;
@@ -20,6 +22,7 @@ export type SecretaryAction = {
 } & ({ level: 'read' } | { level: GovernedActionDraft['level'] });
 type ActionSpec = readonly [action: string, title: string, method?: string, fixedParams?: Params];
 const levels = ['read', 'routine', 'high'] as const;
+const FORCED_HUMAN_APPROVAL_ACTIONS = new Set(['gateways.save', 'gateways.delete', 'gateway.network.save']);
 const chiefActions = new Set([
   'templates.setUserTags', 'relay.delete', 'relay.get', 'preferences.get', 'relay.stop',
   'app.restart', 'autostart.get', 'templates.delete', 'relay.create', 'relay.updatePolicy',
@@ -44,9 +47,10 @@ export const ACTION_REGISTRY: ReadonlyMap<string, SecretaryAction> = new Map([
     high: [['feedback.submit', '提交产品反馈 / Issue']],
   }),
   ...entries('selfAndPreferences', 'local', {
-    read: [['secretary.list', '列出秘书'], ['secretary.get', '查看秘书'], ['secretary.nativeSessions.list', '列出秘书原生会话']],
+    read: [['secretary.list', '列出秘书'], ['secretary.get', '查看秘书'], ['secretary.nativeSessions.list', '列出秘书原生会话'],
+      ['secretary.chat.list', '查看专项秘书对话进展']],
     routine: [
-      ['secretary.setUserTags', '修改秘书标签'], ['listPrefs.set', '修改侧栏列表偏好'],
+      ['secretary.setUserTags', '修改秘书标签'], ['listPrefs.set', '修改侧栏列表偏好'], ['secretary.dispatch', '交办专项秘书任务'],
     ],
     high: [
       ['listPrefs.setMany', '批量修改侧栏列表偏好'], ['listPrefs.archiveCompleted', '归档已完成项目组'],
@@ -65,6 +69,7 @@ export const ACTION_REGISTRY: ReadonlyMap<string, SecretaryAction> = new Map([
       ['templates.list', '列出项目组模板'], ['relay.list', '列出接力会话'], ['relay.get', '查看接力会话'],
       ['chat.list', '查看群消息历史'], ['members.quota.refresh', '刷新成员用量'], ['members.context', '查看成员上下文'],
       ['docs.list', '列出项目组文档'], ['docs.read', '读取项目组文档'],
+      ['groups.boundaryApprovals.list', '查看项目组权限申请'],
     ],
     routine: [
       ['orgChart.save', '保存组织架构'], ['orgChart.reset', '重置组织架构'], ['orgChart.generate', '生成组织架构'],
@@ -76,6 +81,7 @@ export const ACTION_REGISTRY: ReadonlyMap<string, SecretaryAction> = new Map([
     ],
     high: [
       ['groups.create', '新建项目组'], ['groups.update', '修改项目组配置'], ['groups.delete', '删除项目组'],
+      ['groups.boundaryApprovals.decide', '审批项目组权限申请'],
       ['secretary.setGroups', '调整秘书负责的项目组'], ['members.start', '启动成员'], ['members.stop', '停止成员'],
       ['groups.setLifecycle', '修改项目组生命周期'], ['members.stopAll', '停止全部组员'],
       ['members.restart', '重启成员'], ['members.interrupt', '中断成员回合'], ['members.setDisabled', '启用或停用成员'],
@@ -243,11 +249,15 @@ export function requireSecretaryAction(config: SecretaryConfig, name: string, is
   return action;
 }
 
-export function needsActionApproval(config: SecretaryConfig, { action, level }: SecretaryAction, params: Params = {}) {
-  if (action === 'feedback.submit') return true;
-  if (action === 'secretary.configure' && params.permissionMode !== undefined) return true;
+export function needsActionApproval(config: SecretaryConfig, { action, level }: SecretaryAction) {
+  if (FORCED_HUMAN_APPROVAL_ACTIONS.has(action)) return true;
   const mode = resolveApprovalMode(config);
   return level === 'routine' ? mode === 'manual' : level === 'high' && mode !== 'auto-all';
+}
+
+export function assertCurrentActionApproval(config: SecretaryConfig, action: SecretaryAction, approvalId?: string) {
+  if (!approvalId && needsActionApproval(config, action))
+    throw failedPrecondition('秘书的审批模式已变更，此操作需要用户审批，请重新发起。');
 }
 
 export function requireCreateGroupWorkspaceAccess(config: SecretaryConfig, input: { workspace?: unknown; repos?: unknown }) {
@@ -265,7 +275,18 @@ const feedbackSubmitParamsSchema = z.strictObject({
   idempotencyKey: nonEmptyStringSchema.optional(),
 });
 
+export function assertSecretaryDispatchTarget(actorId: string, targetId: string) {
+  if (actorId === targetId)
+    throw invalidArgument('不能对自身执行跨秘书交办或读取。', { code: 'SECRETARY_SELF_TARGET' });
+}
+
 export function actionParams({ action, fixedParams }: SecretaryAction, params: Params, secretaryId: string, isChief: boolean): Params {
+  if (action === 'secretary.dispatch' || action === 'secretary.chat.list') {
+    const input = action === 'secretary.dispatch' ? parseWithSchema(secretaryDispatchInputSchema, params, action)
+      : parseWithSchema(secretaryChatListInputSchema, params, action);
+    assertSecretaryDispatchTarget(secretaryId, input.secretaryId);
+    return input;
+  }
   if (action === 'feedback.submit') {
     const { contact, attachments, ...feedback } = params;
     if (contact !== undefined || attachments !== undefined) throw invalidArgument('feedback.submit does not accept contact or attachments.');
@@ -442,8 +463,8 @@ export async function executeSecretaryAction(services: SecretaryActionServices, 
   // Preserve the caller so the daemon waits for the approval or audit write before relaunching.
   if (method === 'app.restart') return services.host.callCapability('hikoo.core', method, params);
   const { approvalId } = context;
-  if (action.action === 'feedback.submit' && params.idempotencyKey === undefined && typeof approvalId === 'string' && approvalId.trim()) {
-    params = { ...params, idempotencyKey: approvalId };
+  if (action.action === 'feedback.submit' && params.idempotencyKey === undefined) {
+    params = { ...params, idempotencyKey: (typeof approvalId === 'string' && approvalId.trim()) || randomUUID() };
   }
   const rpcMethod = action.action === 'ui.skills.save' && params.id === undefined ? 'ui.skills.import' : method;
   return services.host.callCapability('hikoo.core', 'secretary.delegate',

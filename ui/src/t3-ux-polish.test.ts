@@ -212,7 +212,7 @@ describe("T3-A/B/C/D: permanent action receipts, recent handled approvals, unive
     assert.ok(failed.className.includes("wsp-sys-action-failed"));
     assert.equal(failed.badge?.tone, "action-failed");
 
-    for (const kind of ["team-plan", "group-reply"] as const) {
+    for (const kind of ["team-plan", "group-reply", "boundary-approval"] as const) {
       const res = resolveSecretarySystemPresentation({ role: "system", kind, text: "collab notice" });
       assert.equal(res.tone, "collab", kind);
       assert.ok(res.className.includes("wsp-sys-collab"), kind);
@@ -221,6 +221,34 @@ describe("T3-A/B/C/D: permanent action receipts, recent handled approvals, unive
     const escalation = resolveSecretarySystemPresentation({ role: "system", kind: "escalation", text: "超时空闲提醒" });
     assert.equal(escalation.tone, "alert-low");
     assert.ok(escalation.className.includes("wsp-sys-alert-low"));
+
+    // Task 5: user-initiated turn interruption (new kind + legacy turn-failed with exact text) maps to neutral action-rejected,
+    // while genuine turn-failed keeps red alert-error.
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      for (const interrupted of [
+        { role: "system" as const, kind: "turn-interrupted" as const, text: "已中断本轮回复" },
+        { role: "system" as const, kind: "turn-failed" as const, text: "已中断本轮回复" },
+      ]) {
+        const res = resolveSecretarySystemPresentation(interrupted);
+        assert.equal(res.tone, "action-rejected");
+        assert.ok(res.className.includes("wsp-sys-action-rejected"));
+        assert.equal(res.badge?.tone, "action-rejected");
+        assert.equal(res.badge?.label, "已中断");
+      }
+      i18n.set("en");
+      const enInterrupted = resolveSecretarySystemPresentation({
+        role: "system",
+        kind: "turn-interrupted",
+        text: "已中断本轮回复",
+      });
+      assert.equal(enInterrupted.tone, "action-rejected");
+      assert.equal(enInterrupted.badge?.label, "Interrupted");
+      assert.equal(CJK_RE.test(enInterrupted.badge?.label ?? ""), false);
+    } finally {
+      i18n.set(prevLocale);
+    }
 
     const turnFailed = resolveSecretarySystemPresentation({ role: "system", kind: "turn-failed", text: "回合执行失败" });
     assert.equal(turnFailed.tone, "alert-error");

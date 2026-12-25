@@ -3,7 +3,7 @@ import type { SecretaryToolInput } from './contract.js';
 import { hasGroupSecretary } from './store.js';
 import type { Members, SessionSummary } from './members.js';
 import { readProgress } from './progress.js';
-import type { SecretaryConfig, SecretaryItemStore, SecretaryMessage, SecretaryPreviousSession } from './secretary-store.js';
+import type { SecretaryConfig, SecretaryDispatchSource, SecretaryItemStore, SecretaryMessage, SecretaryPreviousSession } from './secretary-store.js';
 
 type ChatRange = Pick<SecretaryPreviousSession, 'afterSeq' | 'throughSeq'>;
 
@@ -18,7 +18,10 @@ function clipBytes(text: string, limit: number) {
   return text.slice(0, end) + '…';
 }
 
+export const dispatchSpeaker = ({ secretaryName }: SecretaryDispatchSource) => `秘书长「${secretaryName}」交办`;
+
 function speaker(row: SecretaryMessage) {
+  if (row.dispatchSource) return dispatchSpeaker(row.dispatchSource);
   return row.groupReply?.fromName ?? (row.role === 'user' ? '用户' : '秘书');
 }
 
@@ -114,7 +117,7 @@ export async function readPreviousContext(item: SecretaryItemStore, config: Secr
   { recordId, limit, beforeId }: SecretaryToolInput<'read_previous_context'>) {
   const record = ownedRecord(config.previousSessions ?? [], recordId ?? config.previousRecordId);
   const metadata = { recordId: record.recordId, previousRecordId: record.previousRecordId, source: 'chat.jsonl' as const };
-  type Message = { id: string; role: SecretaryMessage['role']; createdAt: string; text: string };
+  type Message = Pick<SecretaryMessage, 'id' | 'role' | 'text' | 'dispatchSource'> & { createdAt: string };
   const partial = beforeId?.match(/^([^@]+)@([1-9]\d*)$/u);
   const cursorId = partial?.[1] ?? beforeId, offset = partial ? Number(partial[2]) : undefined;
   const page = await item.withConversation(record, async rows => {
@@ -135,7 +138,8 @@ export async function readPreviousContext(item: SecretaryItemStore, config: Secr
         end = offset;
       }
       if (messages.length === limit) return result(true);
-      const message = { id: row.id, role: row.role, createdAt: row.ts, text: '' };
+      const { dispatchSource } = row;
+      const message = { id: row.id, role: row.role, createdAt: row.ts, text: '', ...(dispatchSource && { dispatchSource }) };
       const start = tailStart(row.text, end, remaining - encodedBytes(message) - 1);
       if (start && messages.length) return result(true);
       message.text = row.text.slice(start, end);
@@ -167,7 +171,9 @@ export async function searchPreviousContext(item: SecretaryItemStore, config: Se
       const offset = row.text.toLowerCase().indexOf(term);
       if (offset === -1) continue;
       const snippet = row.text.slice(Math.max(0, offset - 80), offset + query.length + 80);
-      matches.push({ recordId: record.recordId, messageId: row.id, role: row.role, createdAt: row.ts, snippet });
+      const { dispatchSource } = row;
+      matches.push({ recordId: record.recordId, messageId: row.id, role: row.role, createdAt: row.ts, snippet,
+        ...(dispatchSource && { dispatchSource }) });
       if (matches.length === limit) break;
     }
     return { matches };

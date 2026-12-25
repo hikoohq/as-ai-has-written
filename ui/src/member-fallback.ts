@@ -3,6 +3,7 @@ import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
 import { isIdentityItemReady } from "./pending-setup.js";
+import { isInterruptedSecretaryTurnNotice } from "./system-notice-tiers.js";
 import { memberDisplayName, type AdapterCapabilitiesMap, type IdentityOption, type MemberMemoryMode, type SecretaryMessage, type StandardIdentityItem } from "./types.js";
 
 /** Max fallback seats rendered inline on a member card before collapsing into "+N". */
@@ -761,10 +762,18 @@ export function resolveSnapshotAvatar(
 }
 
 export function resolveSecretaryMessageAuthor(
-  msg: Pick<SecretaryMessage, "role" | "kind" | "escalation" | "groupReply" | "xAuthorSnapshot">,
+  msg: Pick<
+    SecretaryMessage,
+    "role" | "kind" | "escalation" | "groupReply" | "xAuthorSnapshot" | "dispatchSource"
+  > & { text?: string },
   secretaryName: string,
 ): string {
-  if (msg.role === "user") return "我";
+  if (msg.role === "user") {
+    if (msg.dispatchSource) {
+      return msg.dispatchSource.secretaryName.trim() || t("written.sec.dispatch.chiefFallback", "秘书长");
+    }
+    return "我";
+  }
   if (msg.role === "secretary") {
     const snapName = msg.xAuthorSnapshot?.name?.trim() || secretaryName;
     if (msg.kind === "escalation" && msg.escalation?.groupName) {
@@ -772,6 +781,8 @@ export function resolveSecretaryMessageAuthor(
     }
     return snapName;
   }
+  if (isInterruptedSecretaryTurnNotice(msg)) return t("written.sn.badge.turnInterrupted", "已中断");
+  if (msg.kind === "boundary-approval") return t("written.sec.chat.boundaryApproval", "边界权限申请");
   if (msg.kind === "escalation" && msg.escalation) return `超时空闲提醒 · ${msg.escalation.groupName}`;
   if (msg.kind === "group-reply" && msg.groupReply) return `${msg.groupReply.fromName} · ${msg.groupReply.groupName}`;
   if (msg.kind === "action-result") return "执行回执";

@@ -31,6 +31,7 @@ import {
 } from "./system-notice-pref.js";
 import { areChatRowPropsEqual, type ChatRowMemoPropsLike } from "./chat-timeline-memo.js";
 import {
+  emptySecretaryDraft,
   resolveSecretarySandboxDefaults,
   resolveSecretarySandboxDraft,
 } from "./secretary-draft-sync.js";
@@ -296,8 +297,26 @@ describe("v0.1.5 three-end queue UI, boundary banner, and sandbox helpers", () =
     });
     assert.deepEqual(resolveSecretarySandboxDefaults(false), {
       fileScope: "workspace",
-      localPortMode: "restricted",
+      localPortMode: "all-local",
     });
+    assert.equal(emptySecretaryDraft().sandboxFileScope, "workspace");
+    assert.equal(emptySecretaryDraft().sandboxLocalPortMode, "all-local");
+    assert.deepEqual(resolveSecretarySandboxDraft(undefined, false), {
+      sandboxFileScope: "workspace",
+      sandboxExtraWritePaths: [],
+      sandboxLocalPortMode: "all-local",
+    });
+    assert.deepEqual(
+      resolveSecretarySandboxDraft(
+        { fileScope: "workspace-plus", extraWritePaths: ["/data/a", "/data/a"], localPortMode: "restricted" },
+        false,
+      ),
+      {
+        sandboxFileScope: "workspace-plus",
+        sandboxExtraWritePaths: ["/data/a"],
+        sandboxLocalPortMode: "restricted",
+      },
+    );
     assert.deepEqual(
       resolveSecretarySandboxDraft(
         { fileScope: "workspace-plus", extraWritePaths: ["/data/a", "/data/a"], localPortMode: "all-local" },
@@ -309,6 +328,24 @@ describe("v0.1.5 three-end queue UI, boundary banner, and sandbox helpers", () =
         sandboxLocalPortMode: "all-local",
       },
     );
+
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const zhHint = t("written.sec.sandbox.localPortHint", "");
+      assert.match(zhHint, /默认放开本机端口.*无头浏览器/);
+      assert.match(zhHint, /受控端口/);
+      assert.match(zhHint, /受控动作/);
+
+      i18n.set("en");
+      const enHint = t("written.sec.sandbox.localPortHint", "");
+      assert.match(enHint, /All local ports are allowed by default.*headless browsers/i);
+      assert.match(enHint, /Restricted mode/i);
+      assert.match(enHint, /governed action/i);
+      assert.equal(CJK_RE.test(enHint), false, "English localPortHint must have 0 Han leakage");
+    } finally {
+      i18n.set(prevLocale);
+    }
   });
 
   it("blocks queue cancel pre-flight when draft attachment or quote capacity would overflow (Bull B4)", () => {

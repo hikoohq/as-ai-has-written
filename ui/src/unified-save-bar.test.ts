@@ -49,7 +49,7 @@ function makeSecretaryDraft(overrides: Partial<SecretaryPageDraft> = {}): Secret
     approvalMode: "manual",
     sandboxFileScope: "workspace",
     sandboxExtraWritePaths: [],
-    sandboxLocalPortMode: "restricted",
+    sandboxLocalPortMode: "all-local",
     userTags: ["core"],
     soul: "old soul",
     memory: "old memory",
@@ -86,15 +86,15 @@ describe("Track 2 unified save bar behavioral logic", () => {
     assert.equal(mergeSecretaryServerRefresh(userSetInherit, prevBase, nextWithPerm).permissionMode, "inherit");
 
     // 3-way merge preserves untouched server sandbox updates and user sandbox edits
-    const nextWithSandbox = makeSecretaryDraft({ sandboxFileScope: "full-machine", sandboxLocalPortMode: "all-local" });
+    const nextWithSandbox = makeSecretaryDraft({ sandboxFileScope: "full-machine", sandboxLocalPortMode: "restricted" });
     const mergedSandbox = mergeSecretaryServerRefresh(userDraft, prevBase, nextWithSandbox);
     assert.equal(mergedSandbox.sandboxFileScope, "full-machine");
-    assert.equal(mergedSandbox.sandboxLocalPortMode, "all-local");
+    assert.equal(mergedSandbox.sandboxLocalPortMode, "restricted");
     const userEditedSandbox = makeSecretaryDraft({ sandboxFileScope: "workspace-plus", sandboxExtraWritePaths: ["/tmp/out"] });
     const conflictSandbox = mergeSecretaryServerRefresh(userEditedSandbox, prevBase, nextWithSandbox);
     assert.equal(conflictSandbox.sandboxFileScope, "workspace-plus");
     assert.deepEqual(conflictSandbox.sandboxExtraWritePaths, ["/tmp/out"]);
-    assert.equal(conflictSandbox.sandboxLocalPortMode, "all-local");
+    assert.equal(conflictSandbox.sandboxLocalPortMode, "restricted");
   });
 
   it("resolves effective permissionMode via single helper, preserves portable seed permissions, and reconciles modal edits", () => {

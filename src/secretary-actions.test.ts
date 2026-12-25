@@ -655,6 +655,88 @@ test('feedback uses the configured approval mode and always forwards an idempote
   }
 });
 
+const openExternalAction = 'shell.openExternal';
+
+test('shell.openExternal is a routine action for the chief and regular secretaries', async t => {
+  const f = await secretaryFixture(t, { chief: { approvalMode: 'auto-all' }, specialist: { approvalMode: 'auto-routine' } });
+  const requests = [
+    { secretaryId: 'chief', isChief: true, rawUrl: 'http://127.0.0.1:3000/path', url: 'http://127.0.0.1:3000/path' },
+    { secretaryId: 'specialist', isChief: false,
+      rawUrl: '  HTTPS://Example.test:8443/docs?q=1#section  ', url: 'https://example.test:8443/docs?q=1#section' },
+  ];
+  for (const { secretaryId, isChief, rawUrl } of requests) {
+    const recordId = (await f.start(secretaryId)).session.recordId!;
+    assert.equal((await f.state(secretaryId)).isChief, isChief);
+    const { actions } = await f.tool<{ actions: Document[] }>(recordId, 'list_hikoo_actions', { query: openExternalAction });
+    assert.deepEqual(actions, [{ action: openExternalAction, domain: 'selfAndPreferences', level: 'routine', title: '在默认浏览器打开网页' }]);
+    const reply = await f.tool<{ applied?: true; approval?: SecretaryApproval }>(recordId, 'invoke_hikoo_action', {
+      action: openExternalAction, params: { url: rawUrl },
+    });
+    assert.equal(reply.applied, true);
+    assert.equal(reply.approval, undefined);
+  }
+  assert.deepEqual(f.called('secretary.delegate'), requests.map(({ url }) => ({ target: 'host', method: openExternalAction, params: { url } })));
+});
+
+test('shell.openExternal manual approval previews the normalized URL and delegates only once after approval', async t => {
+  const f = await secretaryFixture(t, { chief: {}, specialist: { approvalMode: 'manual' } });
+  const secretaryId = 'specialist', recordId = (await f.start(secretaryId)).session.recordId!;
+  const invoke = async () => (await f.tool<{ approval: SecretaryApproval }>(recordId, 'invoke_hikoo_action', {
+    action: openExternalAction, params: { url: ' HTTPS://Example.test:443 ' },
+  })).approval;
+  const approve = (id: string) => f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id });
+  const params = { url: 'https://example.test/' };
+
+  const pending = await invoke();
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.kind, 'governed-action');
+  assert.deepEqual(pending.governedAction, {
+    action: openExternalAction, domain: 'selfAndPreferences', level: 'routine', params, paramsPreview: JSON.stringify(params, null, 2),
+  });
+  assert.deepEqual(f.called('secretary.delegate'), []);
+
+  await f.secretary(secretaryId, 'configure', { permissions: { selfAndPreferences: false } });
+  await assert.rejects(approve(pending.id), { code: 'FORBIDDEN', details: { code: 'PERMISSION_DOMAIN_DISABLED', domain: 'selfAndPreferences' } });
+  assert.equal((await f.state(secretaryId)).pendingApprovals, 1);
+  const rejected = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.reject', { id: pending.id });
+  assert.equal(rejected.approval.status, 'rejected');
+  await f.secretary(secretaryId, 'configure', { permissions: { selfAndPreferences: true } });
+  await assert.rejects(approve(pending.id), { code: 'FAILED_PRECONDITION' });
+
+  const retry = await invoke();
+  assert.equal(retry.status, 'pending');
+  assert.deepEqual(f.called('secretary.delegate'), []);
+  const decisions = await Promise.allSettled([approve(retry.id), approve(retry.id)]);
+  const statuses = decisions.map(decision => decision.status === 'fulfilled' ? decision.value.approval.status : decision.reason.code);
+  assert.deepEqual(statuses.sort(), ['FAILED_PRECONDITION', 'approved']);
+  assert.deepEqual(f.called('secretary.delegate'), [{ target: 'host', method: openExternalAction, params }]);
+});
+
+test('shell.openExternal rejects invalid URL and extra parameters before approval or delegation', async t => {
+  const f = await secretaryFixture(t, { chief: {}, specialist: {} });
+  const secretaryId = 'specialist', recordId = (await f.start(secretaryId)).session.recordId!;
+  const urls = [
+    'file:///etc/passwd', 'file://localhost/Applications/Calculator.app', '/Applications/Calculator.app', './run.sh',
+    'C:\\Windows\\System32\\calc.exe', '\\\\evil\\share\\a.exe',
+    'javascript:alert(1)', 'JAVASCRIPT:alert(1)', 'data:text/html,<script>alert(1)</script>', 'vbscript:msgbox(1)',
+    'blob:https://example.com/uuid', 'about:blank',
+    'mailto:a@b.com', 'hikoo://market/install', 'vortex://app/', 'vscode://file/...',
+    'x-apple.systempreferences:com.apple.preference.security', 'smb://1.2.3.4/share', 'ws://127.0.0.1:9222',
+    'https://trusted.com@evil.com/login', 'http://user:pass@example.com/', 'https://example.com/a b',
+    'https://example.com/\nfoo', '', 'http://', 'https://example.test/' + 'a'.repeat(4096), 'https://example.test/' + 'é'.repeat(700),
+  ];
+  const invalidParams = [...urls.map(url => ({ url })), {}, { url: 42 }, { url: 'https://example.test/', extra: 1 }];
+  for (const approvalMode of ['manual', 'auto-routine'] as const) {
+    await f.secretary(secretaryId, 'configure', { approvalMode });
+    for (const params of invalidParams) {
+      await assert.rejects(f.tool(recordId, 'invoke_hikoo_action', { action: openExternalAction, params }),
+        { code: 'INVALID_ARGUMENT' }, `${approvalMode} ${JSON.stringify(params).slice(0, 100)}`);
+      assert.equal(f.called('secretary.delegate').length, 0);
+    }
+    assert.equal((await f.state(secretaryId)).pendingApprovals, 0);
+  }
+});
+
 test('billing and gateway routing changes require an approval in auto-all', async t => {
   const f = await secretaryFixture(t, { chief: { approvalMode: 'auto-all', permissions: { aiInfraAndTooling: true } } });
   const { session: { recordId } } = await f.start('chief');

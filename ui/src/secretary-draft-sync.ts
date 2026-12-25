@@ -86,7 +86,7 @@ export function resolveSecretarySandboxDefaults(isChief?: boolean): {
 } {
   return isChief
     ? { fileScope: "full-machine", localPortMode: "all-local" }
-    : { fileScope: "workspace", localPortMode: "restricted" };
+    : { fileScope: "workspace", localPortMode: "all-local" };
 }
 
 export function resolveSecretarySandboxDraft(
@@ -138,7 +138,7 @@ export function emptySecretaryDraft(): SecretaryPageDraft {
     permissionMode: undefined,
     sandboxFileScope: "workspace",
     sandboxExtraWritePaths: [],
-    sandboxLocalPortMode: "restricted",
+    sandboxLocalPortMode: "all-local",
     userTags: [],
     soul: "",
     memory: "",

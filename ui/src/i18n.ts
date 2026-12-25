@@ -4997,8 +4997,8 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.sec.sandbox.portRestricted": { "zh-CN": "受控端口", en: "Restricted Ports" },
   "written.sec.sandbox.portAllLocal": { "zh-CN": "放开本机端口", en: "All Local Ports" },
   "written.sec.sandbox.localPortHint": {
-    "zh-CN": "受控端口仅放行 Hikoo 与名下工作区已登记/批准端口；外网策略统一跟随全局代理页设置。",
-    en: "Restricted mode only allows Hikoo and registered/approved workspace ports; outbound internet follows the global Proxy settings.",
+    "zh-CN": "默认放开本机端口以便直接运行无头浏览器与本地预览；切为受控端口后仅放行 Hikoo 与名下工作区已登记/批准端口。外网策略跟随全局代理页，唤起默认浏览器须经受控动作。",
+    en: "All local ports are allowed by default so headless browsers and local previews work out of the box; Restricted mode allows only Hikoo and registered/approved workspace ports. Outbound internet follows global Proxy settings, and opening the default browser uses a governed action.",
   },
   "written.sec.sandbox.sumWorkspace": { "zh-CN": "受控目录", en: "Scoped Dirs" },
   "written.sec.sandbox.sumPlus": { "zh-CN": "目录 +{count}", en: "Dirs +{count}" },

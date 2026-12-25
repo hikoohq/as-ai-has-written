@@ -5,8 +5,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { failedPrecondition, forbidden, notFound, type NotificationUpsertInput, type SandboxPolicy } from '@hikoo-core/ai-law-contracts';
 import { readCatalog, resolveSandboxPolicy, resolveWorkspaceExtraWritePaths } from '@hikoo-core/ai-scroll-spec';
 import { hikooIdSchema, nonEmptyStringSchema, readJsonFile, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
+import { deliveryKey } from './chat-events.js';
 import type { GroupToolInput } from './contract.js';
 import type { DeliveryQueue } from './delivery.js';
+import { memberWakeCancelled } from './members.js';
 import { readProgress } from './progress.js';
 import { deliveries, memberDisplayName, pair, resolveMemberIdentityName, type Message } from './rules.js';
 import { id, isActiveGroup, type GroupStore, type Project, type ProjectGroupMember } from './store.js';
@@ -62,7 +64,7 @@ type GrantWrite = {
   sandbox?: { before: SandboxPolicy; patch: SandboxPolicy };
   seat?: SeatPermission & { before: NonNullable<PermissionMode> | null };
 };
-type StoredApproval = BoundaryApprovalRecord & { grantWrite?: GrantWrite };
+type StoredApproval = BoundaryApprovalRecord & { grantWrite?: GrantWrite; refreshMemberIds?: string[] };
 type BoundarySecretaryRelay = {
   assignee: (secretaryId: string, grants: BoundaryApprovalGrants) => Promise<BoundaryApprovalAssignee | undefined>;
   enqueue: (project: Project, record: BoundaryApprovalRecord, secretaryId: string) => Promise<boolean>;
@@ -79,7 +81,7 @@ export function boundaryApprovalAlreadyDecided(item: BoundaryApprovalRecord) {
     summary: `${decisionActor(item)}已${item.status === 'approved' ? '批准' : '拒绝'}权限申请。本次未重复执行。` };
 }
 
-const publicRecord = ({ grantWrite, ...record }: StoredApproval): BoundaryApprovalRecord => record;
+const publicRecord = ({ grantWrite, refreshMemberIds, ...record }: StoredApproval): BoundaryApprovalRecord => record;
 
 function restoreGrantedEntries<T>(current: T[], before: T[] = [], patch?: T[]) {
   if (!patch) return;
@@ -91,7 +93,7 @@ function restoreGrantedEntries<T>(current: T[], before: T[] = [], patch?: T[]) {
 
 export class BoundaryApprovals {
   private relay?: BoundarySecretaryRelay;
-  private readonly backgroundTasks = new Set<Promise<void>>();
+  private readonly backgroundTasks = new Map<string, Promise<void>>();
   private disposed = false;
 
   constructor(private readonly store: GroupStore, private readonly delivery: DeliveryQueue,
@@ -262,7 +264,7 @@ export class BoundaryApprovals {
 
   async decide({ workspaceId, approvalId, decision, note }: z.output<typeof boundaryApprovalDecideInput>,
     decidedBy: BoundaryApprovalDecider = { kind: 'user' }, authorize?: (record: BoundaryApprovalRecord, project: Project) => Promise<void>) {
-    const { record, applied, wakeMember, refreshMembers } = await this.store.queue.run(workspaceId, async () => {
+    const { record, applied } = await this.store.queue.run(workspaceId, async () => {
       this.store.requireGroupAvailable(workspaceId);
       const items = await this.read(workspaceId);
       await this.recoverGrantWrites(workspaceId, items);
@@ -275,11 +277,16 @@ export class BoundaryApprovals {
         await this.expirePending(workspaceId, items);
         throw failedPrecondition('项目组权限申请已关闭。');
       }
-      let refreshMembers: string[] | undefined;
       const applied = record.status === 'pending';
       if (applied) {
         const decided: StoredApproval = { ...record, status: decision === 'approve' ? 'approved' : 'rejected',
           decidedAt: new Date().toISOString(), decidedBy, ...(note !== undefined && { decisionNote: note }) };
+        if (decided.status === 'approved') {
+          const { seatPermission } = record.grants;
+          const memberIds = boundaryGrantsTouchSandbox(record.grants) ? snapshot.group.members.map(row => row.id)
+            : seatPermission ? [seatPermission.memberId] : [];
+          if (memberIds.length) decided.refreshMemberIds = memberIds;
+        }
         const grants = decision === 'approve' ? await this.prepareGrantWrite(snapshot, record.grants) : undefined;
         if (grants) {
           // Keep the compensation on disk until the decision commits, including across a reload.
@@ -295,11 +302,6 @@ export class BoundaryApprovals {
           throw error;
         }
         record = decided;
-        if (record.status === 'approved') {
-          const { seatPermission } = record.grants;
-          refreshMembers = boundaryGrantsTouchSandbox(record.grants) ? snapshot.group.members.map(row => row.id)
-            : seatPermission ? [seatPermission.memberId] : [];
-        }
         this.store.changed(workspaceId, { groupChanged: true });
       }
       const { memberId } = record.requestedBy;
@@ -314,36 +316,59 @@ export class BoundaryApprovals {
         text: approved ? `@${memberId} ${actor}已批准权限申请${noteSuffix}，可以按更新后的工作区策略继续。`
           : `@${memberId} ${actor}已拒绝权限申请${noteSuffix}，请在现有访问范围内调整方案。`,
       }, approvalId);
-      const queued = member && !deliveries(snapshot.events).has(pair(approvalId, memberId));
-      if (queued) {
+      const delivery = deliveries(snapshot.events).get(pair(approvalId, memberId));
+      if (member && !delivery) {
         await this.store.append(snapshot, { type: 'delivery', messageId: approvalId, to: memberId, auto: false, status: 'queued', reason: 'USER_QUEUED' });
         this.store.changed(workspaceId, { chatChanged: true });
       }
-      return { record: publicRecord(record), applied, wakeMember: queued && isActiveGroup(snapshot) ? memberId : undefined, refreshMembers };
+      const wake = member && isActiveGroup(snapshot) && (!delivery || (record.refreshMemberIds && delivery.status === 'queued'));
+      this.runPostDecisionWake(workspaceId, approvalId, wake ? memberId : undefined, record.refreshMemberIds);
+      return { record: publicRecord(record), applied };
     });
-    const notified = this.notify('notifications.resolve', { dedupKey: notificationKey(record) });
-    this.runPostDecisionWake(workspaceId, wakeMember, refreshMembers);
-    await notified;
+    await this.notify('notifications.resolve', { dedupKey: notificationKey(record) });
     return applied ? { item: record } : boundaryApprovalAlreadyDecided(record);
   }
 
-  private runPostDecisionWake(workspaceId: string, memberId?: string, refreshMembers?: string[]) {
-    if (this.disposed || (!memberId && !refreshMembers?.length)) return;
+  private runPostDecisionWake(workspaceId: string, approvalId: string, memberId?: string, refreshMembers?: string[]) {
+    if (this.disposed || this.backgroundTasks.has(approvalId) || (!memberId && !refreshMembers?.length)) return;
     const task = (async () => {
-      if (refreshMembers?.length) await this.delivery.members.invalidateWorkspaceSandbox(workspaceId, refreshMembers);
+      if (refreshMembers?.length) {
+        await this.delivery.members.invalidateWorkspaceSandbox(workspaceId, refreshMembers);
+        await this.store.queue.run(workspaceId, async () => {
+          const items = await this.read(workspaceId);
+          const record = items.find(row => row.id === approvalId);
+          if (!record?.refreshMemberIds) return;
+          delete record.refreshMemberIds;
+          await this.save(workspaceId, items);
+        });
+      }
       if (!memberId || this.disposed) return;
-      await this.delivery.members.start({ workspaceId, memberId }, { allowRuntimeUnlock: false }).catch(error =>
-        this.delivery.logger.warn('Could not start the boundary approval recipient.', { workspaceId, memberId, message: String(error) }));
+      const validateWake = async (project: Project) => {
+        const member = project.group.members.find(row => row.id === memberId);
+        if (this.disposed || !isActiveGroup(project) || this.store.isArchiving(workspaceId) || this.store.isDeleting(workspaceId) ||
+            !member || member.disabled || member.fallbackRun?.stopped ||
+            !await this.store.inspectEvents(project, log => log.queuedDeliveries.has(deliveryKey(approvalId, memberId))))
+          throw memberWakeCancelled;
+      };
+      try {
+        const project = await this.store.workspaceGroup(workspaceId);
+        if (!project) return;
+        await validateWake(project);
+        await this.delivery.members.start({ workspaceId, memberId }, { allowRuntimeUnlock: false, retryBinding: true, validateWake });
+      } catch (error) {
+        if (error === memberWakeCancelled) return;
+        this.delivery.logger.warn('Could not start the boundary approval recipient.', { workspaceId, memberId, message: String(error) });
+      }
       if (!this.disposed) this.delivery.kick(workspaceId, memberId);
     })().catch(error => {
       this.delivery.logger.warn('Could not refresh the sandbox after a boundary approval.', { workspaceId, message: String(error) });
-    }).finally(() => { this.backgroundTasks.delete(task); });
-    this.backgroundTasks.add(task);
+    }).finally(() => { this.backgroundTasks.delete(approvalId); });
+    this.backgroundTasks.set(approvalId, task);
   }
 
   async dispose() {
     this.disposed = true;
-    await Promise.allSettled(this.backgroundTasks);
+    await Promise.allSettled(this.backgroundTasks.values());
   }
 
   private writeSandbox(workspaceId: string, sandbox: SandboxPolicy) {

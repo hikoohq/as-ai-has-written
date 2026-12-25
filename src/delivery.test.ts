@@ -19,7 +19,7 @@ import { asAiHasWrittenPlugin } from './plugin.js';
 import { writeProgressPatch } from './progress.js';
 import { deliveries, pair, route, teamPrompt, USER_QUEUE_CANCELLED, type Message } from './rules.js';
 import { DEFAULT_HANDOFF_TIMEOUT_MS, SessionAutoRotator } from './session-rotation.js';
-import { patrolSettings } from './store.js';
+import { GroupStore, patrolSettings } from './store.js';
 import { Secretary } from './secretary.js';
 import { capabilityStub, deferred, fixtureContext, fixturePlugin, groupCaller, groupFixture, group, pngUpload, secretaryFixture, secretaryGroup, stamp, until } from '../testing/groups.js';
 
@@ -143,6 +143,123 @@ test('boundary approval retries a failed sandbox write and creates one wake-up',
   const { events } = await f.snapshot();
   assert.equal(events.filter(row => row.type === 'message' && row.id === approvalId).length, 1);
   assert.equal(events.filter(row => row.type === 'delivery' && row.messageId === approvalId && row.status === 'queued').length, 1);
+});
+
+async function startedBoundaryApproval(t: TestContext) {
+  const f = await secretaryFixture(t, {}, undefined, {
+    ...asAiHasWrittenPlugin,
+    activate(context) {
+      const original = context.host.callCapability;
+      return asAiHasWrittenPlugin.activate({ ...context, host: { ...context.host,
+        callCapability: async (capability, method, params, options) => {
+          if (method === 'workspaces.updateSandbox') {
+            const root = join(context.dataDir, 'main');
+            const workspace = (await readWorkspaceFile(root))!;
+            await writeWorkspaceFile(root, { ...workspace, sandbox: { ...workspace.sandbox, ...params?.sandbox as object } });
+          }
+          return original(capability, method, params, options);
+        },
+      } });
+    },
+  });
+  const seat = { workspaceId: 'main', memberId: 'lead' };
+  const { id: sessionId, recordId } = await f.rpc<{ id: string; recordId: string }>('members.start', seat);
+  assert.equal(sessionId, 'session-1');
+  const { approvalId } = await f.tool<{ approvalId: string }>(recordId, 'request_boundary_access',
+    { reason: 'Use a preview port', allowedLocalPorts: [41200] }, groupCaller(seat.workspaceId));
+  const decide = () => f.rpc<{ item: BoundaryApprovalRecord; applied?: boolean }>('groups.boundaryApprovals.decide',
+    { workspaceId: seat.workspaceId, approvalId, decision: 'approve' });
+  const stored = async () => {
+    const file = join(dirname(f.dir), 'plugins', PLUGIN_ID, 'data', 'boundary-approvals', 'main.json');
+    return (await readJsonFile<(BoundaryApprovalRecord & { refreshMemberIds?: string[] })[]>(file, [])).find(row => row.id === approvalId);
+  };
+  return { ...f, sessionId, approvalId, decide, stored };
+}
+
+for (const [type, afterWrite] of [['message', false], ['delivery', false], ['delivery', true]] as const) {
+  test('retrying a boundary approval resumes its sandbox refresh after a failed ' + type + ' append' + (afterWrite ? ' acknowledgment' : ''),
+    { timeout: 6000 }, async t => {
+      const f = await startedBoundaryApproval(t);
+      const append = GroupStore.prototype.append;
+      let fail = true;
+      t.mock.method(GroupStore.prototype, 'append', async function (this: GroupStore, ...args: Parameters<typeof append>) {
+        const [, event, eventId] = args;
+        if (fail && event.type === type && (eventId === f.approvalId || (event.type === 'delivery' && event.messageId === f.approvalId))) {
+          fail = false;
+          if (afterWrite) await append.apply(this, args);
+          throw Error('Fixture append failed.');
+        }
+        return append.apply(this, args);
+      });
+      await assert.rejects(f.decide(), /Fixture append failed/);
+      assert.equal(f.live.has(f.sessionId), true);
+      assert.deepEqual((await readWorkspaceFile(f.root))?.sandbox?.allowedLocalPorts, [41200]);
+      assert.deepEqual((await f.stored())?.refreshMemberIds, ['lead']);
+      assert.equal(f.called('harness.send').length, 0);
+      const attempts = await Promise.all([f.decide(), f.decide()]);
+      assert.ok(attempts.every(({ item, applied }) => item.status === 'approved' && applied === false));
+      await until(() => !f.live.has(f.sessionId) && f.called('harness.send').length > 0);
+      assert.equal(f.called('workspaces.updateSandbox').length, 1);
+      assert.equal(f.called('harness.closeSession').filter(row => row.sessionId === f.sessionId).length, 1);
+      assert.equal(f.called('harness.send').length, 1);
+      assert.notEqual(f.called('harness.send')[0].sessionId, f.sessionId);
+      await until(async () => (await f.stored())?.refreshMemberIds === undefined);
+    });
+}
+
+test('pausing a group while approval refresh is pending leaves the approval queued without reopening the seat', { timeout: 6000 }, async t => {
+  const f = await startedBoundaryApproval(t);
+  const entered = deferred(), release = deferred(), finished = deferred();
+  t.mock.method(Members.prototype, 'invalidateWorkspaceSandbox', async () => {
+    entered.resolve();
+    await release.promise;
+    finished.resolve();
+  });
+  const start = t.mock.method(Members.prototype, 'start');
+  try {
+    assert.equal((await f.decide()).item.status, 'approved');
+    await entered.promise;
+    await f.rpc('groups.setLifecycle', { workspaceId: 'main', lifecycle: 'paused' });
+  } finally {
+    release.resolve();
+  }
+  await finished.promise;
+  await until(async () => (await f.stored())?.refreshMemberIds === undefined);
+  assert.equal((await readGroup(f.root))?.lifecycle, 'paused');
+  const { events } = await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId: 'main' });
+  assert.equal(deliveries(events).get(pair(f.approvalId, 'lead'))?.status, 'queued');
+  assert.equal(start.mock.callCount(), 0);
+  assert.equal(f.called('harness.send').length, 0);
+});
+
+test('member status presents a safe reason for an unexpected JavaScript startup failure', async t => {
+  const warnings: Document[] = [];
+  const f = await secretaryFixture(t, {}, undefined, {
+    ...asAiHasWrittenPlugin,
+    activate(context) {
+      return asAiHasWrittenPlugin.activate({ ...context,
+        logger: { ...context.logger, warn: (_message, details) => { if (details) warnings.push(details); } },
+      });
+    },
+  });
+  const original = Members.prototype.call;
+  let usableError = false;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    if (method === 'sessions.openMember') {
+      if (usableError) throw failedPrecondition('请先配置成员身份。');
+      const incomplete = {} as { status: { state: string } };
+      return Promise.resolve(incomplete.status.state);
+    }
+    return original.call(this, method, params);
+  });
+  const start = () => f.rpc('members.start', { workspaceId: 'main', memberId: 'lead' });
+  const status = async () => (await f.rpc<{ status: { state: string; reason?: string } }[]>('members.status', { workspaceId: 'main' }))[0].status;
+  await assert.rejects(start);
+  assert.deepEqual(await status(), { state: 'error', reason: '成员会话发生内部错误，请重试。' });
+  assert.ok(warnings.some(row => typeof row.stack === 'string' && row.stack.includes("TypeError: Cannot read properties of undefined (reading 'state')")));
+  usableError = true;
+  await assert.rejects(start, { code: 'FAILED_PRECONDITION' });
+  assert.deepEqual(await status(), { state: 'error', reason: '请先配置成员身份。' });
 });
 
 test('combined boundary approvals roll back their own grants and merge only active directories', async t => {

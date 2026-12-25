@@ -791,7 +791,11 @@ const SessionRow = memo(function SessionRow({
             ) : entry.idleStatusSubRow ? (
               <div role="listitem" className="wsl-subrow-item">
                 <div
-                  className="wsl-idle-subrow"
+                  className={
+                    entry.idleStatusSubRow.secretaryId && entry.idleStatusSubRow.secretaryName
+                      ? "wsl-idle-subrow wsl-idle-subrow--handoff"
+                      : "wsl-idle-subrow"
+                  }
                   data-subkind="group-idle"
                   data-lifecycle={entry.idleStatusSubRow.lifecycle}
                   title={
@@ -802,9 +806,19 @@ const SessionRow = memo(function SessionRow({
                   onClick={() => onSelect(entry.key)}
                 >
                   <span className="wsl-idle-subrow-copy">
-                    {entry.idleStatusSubRow.secretaryId && entry.idleStatusSubRow.secretaryName
-                      ? `${entry.idleStatusSubRow.prefixText} · ${entry.idleStatusSubRow.handoffPrefix ?? ""}`.trim()
-                      : entry.idleStatusSubRow.prefixText}
+                    {entry.idleStatusSubRow.secretaryId && entry.idleStatusSubRow.secretaryName ? (
+                      <>
+                        <span className="wsl-idle-subrow-status">
+                          {entry.idleStatusSubRow.prefixText}
+                          {" · "}
+                        </span>
+                        <span className="wsl-idle-subrow-handoff">
+                          {entry.idleStatusSubRow.handoffPrefix ?? ""}
+                        </span>
+                      </>
+                    ) : (
+                      entry.idleStatusSubRow.prefixText
+                    )}
                   </span>
                   {entry.idleStatusSubRow.secretaryId && entry.idleStatusSubRow.secretaryName && (
                     <>

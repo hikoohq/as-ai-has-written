@@ -1,21 +1,21 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { resolveQuickSwitchModifier } from "@hikoo-core/ai-law-contracts";
 import {
   formatQuickSwitchBadge,
   isPureQuickSwitchModifierDown,
   isQuickSwitchModifierReleased,
   matchQuickSwitchKeydown,
-  resolveLocalQuickSwitchModifier,
 } from "./quick-switch.js";
 
 describe("Item 2.4 (UX-SHORTCUT-PREF): cross-platform quick-switch key matching and badges", () => {
   it("resolves macOS vs Windows/Linux modifiers and badge labels across all 4 preferences", () => {
     // macOS
-    assert.equal(resolveLocalQuickSwitchModifier(undefined, true), "meta");
-    assert.equal(resolveLocalQuickSwitchModifier("default", true), "meta");
-    assert.equal(resolveLocalQuickSwitchModifier("alt", true), "alt");
-    assert.equal(resolveLocalQuickSwitchModifier("ctrl", true), "ctrl");
-    assert.equal(resolveLocalQuickSwitchModifier("off", true), null);
+    assert.equal(resolveQuickSwitchModifier(undefined, true), "meta");
+    assert.equal(resolveQuickSwitchModifier("default", true), "meta");
+    assert.equal(resolveQuickSwitchModifier("alt", true), "alt");
+    assert.equal(resolveQuickSwitchModifier("ctrl", true), "ctrl");
+    assert.equal(resolveQuickSwitchModifier("off", true), null);
 
     assert.equal(formatQuickSwitchBadge("meta", true, 1), "⌘1");
     assert.equal(formatQuickSwitchBadge("alt", true, 4), "⌥4");
@@ -25,11 +25,11 @@ describe("Item 2.4 (UX-SHORTCUT-PREF): cross-platform quick-switch key matching 
     assert.equal(formatQuickSwitchBadge("meta", true, 10), null);
 
     // Windows / Linux
-    assert.equal(resolveLocalQuickSwitchModifier(undefined, false), "ctrl");
-    assert.equal(resolveLocalQuickSwitchModifier("default", false), "ctrl");
-    assert.equal(resolveLocalQuickSwitchModifier("ctrl", false), "ctrl");
-    assert.equal(resolveLocalQuickSwitchModifier("alt", false), "alt");
-    assert.equal(resolveLocalQuickSwitchModifier("off", false), null);
+    assert.equal(resolveQuickSwitchModifier(undefined, false), "ctrl");
+    assert.equal(resolveQuickSwitchModifier("default", false), "ctrl");
+    assert.equal(resolveQuickSwitchModifier("ctrl", false), "ctrl");
+    assert.equal(resolveQuickSwitchModifier("alt", false), "alt");
+    assert.equal(resolveQuickSwitchModifier("off", false), null);
 
     assert.equal(formatQuickSwitchBadge("ctrl", false, 2), "Ctrl 2");
     assert.equal(formatQuickSwitchBadge("alt", false, 7), "Alt 7");

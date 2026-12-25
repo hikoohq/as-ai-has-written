@@ -3057,6 +3057,94 @@ test('reply completion is emitted once after persistence, and only normal automa
   assert.equal(completions.length, 9);
 });
 
+async function patrolNotifications(t: TestContext) {
+  const plugin = createAsAiHasWrittenPlugin();
+  const completions: Document[] = [];
+  const f = await fixture(t, { watch: {} }, undefined, {
+    ...plugin,
+    activate(context) {
+      return plugin.activate({ ...context, host: { ...context.host,
+        emitEvent(topic, payload) {
+          if (topic === PLUGIN_ID + '.secretary.replyCompleted') completions.push(payload as Document);
+          context.host.emitEvent(topic, payload);
+        },
+      } });
+    },
+  });
+  const configure = t.mock.method(Secretary.prototype, 'configure');
+  await f.secretary('watch', 'configure', { patrolIntervalMinutes: 1 });
+  const service = configure.mock.calls[0].this as Secretary;
+  await f.bind('watch', 'main');
+  const appendPatrol = async (seq: number) => {
+    const id = 'patrol-context-' + seq;
+    await appendEvent(workspacePaths(f.root).events, { id, seq, ts: new Date().toISOString(), type: 'message',
+      from: 'lead', text: 'Patrol context', mentions: [], rootUserMessageId: id, xSecretaryCc: ['watch'] });
+    assert.equal(await service.runPatrolCheck('watch'), true);
+  };
+  return { ...f, completions, appendPatrol };
+}
+
+test('patrol notices allow varied normal reports and keep warnings and pending confirmation visible', { timeout: 6000 }, async t => {
+  const f = await patrolNotifications(t);
+  await f.start('watch');
+  const original = Members.prototype.call;
+  let text: string;
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+    return method === 'harness.send' ? Promise.resolve({ accepted: true, complete: true, text }) : original.call(this, method, params);
+  });
+  const reports = [
+    ['巡检正常：2 个项目组均运行健康。', true],
+    ['未发现异常、阻塞或问题。', true],
+    ['巡检完成，发现告警。', false],
+    ['巡检完成，发布窗口待确认。', false],
+  ] as const;
+  for (const [i, [report, routine]] of reports.entries()) {
+    text = report;
+    await f.appendPatrol(i + 1);
+    await until(async () => f.completions.length === i + 1 && !(await f.state('watch')).session.busy);
+    assert.equal(f.completions.at(-1)?.autoPatrolRoutine, routine, report);
+  }
+});
+
+for (const [mode, deliveryMode, routine] of [
+  ['native', 'steered', false], ['queued', 'queued', true], ['not-sent', 'not-sent', true],
+] as const) {
+  test('patrol completion accounts for a ' + mode + ' interjection receipt after the reply is stored', { timeout: 6000 }, async t => {
+    const f = await patrolNotifications(t);
+    const original = Members.prototype.call;
+    const sendEntered = deferred(), reply = deferred<Document>(), steerEntered = deferred(), steerReceipt = deferred<Document>();
+    const text = '巡检完成，各组正常。';
+    t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params?: Document) {
+      if (method === 'harness.listAdapters') return Promise.resolve([{ targetId: 'test-cli', capabilities: { steer: true } }]);
+      if (method === 'harness.steer') {
+        steerEntered.resolve();
+        return steerReceipt.promise;
+      }
+      if (method === 'harness.send' && params?.text !== 'User interjection') {
+        sendEntered.resolve();
+        return reply.promise;
+      }
+      return original.call(this, method, params);
+    });
+    try {
+      await f.start('watch');
+      await f.appendPatrol(1);
+      await sendEntered.promise;
+      const interjection = f.secretary<{ deliveryMode: string }>('watch', 'chat.send', { text: 'User interjection', busyMode: 'steer' });
+      await steerEntered.promise;
+      reply.resolve({ accepted: true, complete: true, text });
+      await until(async () => (await f.state('watch')).chat.some(row => row.role === 'secretary' && row.text === text));
+      steerReceipt.resolve(mode === 'not-sent' ? { accepted: false, outcome: 'not-sent' } : { accepted: true, mode });
+      assert.equal((await interjection).deliveryMode, deliveryMode);
+      await until(() => f.completions.length === 1);
+      assert.equal(f.completions[0].autoPatrolRoutine, routine);
+    } finally {
+      reply.resolve({ accepted: true, complete: true });
+      steerReceipt.resolve({ accepted: false, outcome: 'not-sent' });
+    }
+  });
+}
+
 test('secretary persists async-reply idempotently, forwards to channels, updates metrics, and leaves pending queue untouched', async t => {
   const push = t.mock.method(ChannelBridge.prototype, 'onSecretaryMessage', () => {});
   const f = await fixture(t, { writer: {} }), call = Members.prototype.call;

@@ -1,5 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { conflict, failedPrecondition, HOST_MCP_BY_SCOPE, MAX_CHANNEL_ATTACHMENTS_PER_MESSAGE, MAX_CHANNEL_MESSAGE_MEDIA_BYTES, notSupported, type ChannelAttachment, type HarnessSessionStatus, type HarnessTurnEvent, type HarnessTurnResult, type SerializedVortexError } from '@hikoo-core/ai-law-contracts';
+import { conflict, failedPrecondition, HOST_MCP_BY_SCOPE, MAX_CHANNEL_ATTACHMENTS_PER_MESSAGE, MAX_CHANNEL_MESSAGE_MEDIA_BYTES, notSupported,
+  SECRETARY_REPLY_COMPLETED_EVENT, type ChannelAttachment, type HarnessSessionStatus, type HarnessSteerResult, type HarnessTurnEvent,
+  type HarnessTurnResult, type SerializedVortexError } from '@hikoo-core/ai-law-contracts';
 import { extractMarkdownLocalImages, formatAttachmentPromptBlock, resolveHarnessImages, resolveSecretaryMediaForPrompt,
   storeSecretaryOutboundMedia, validateOutboundLocalFile } from './attachments.js';
 import type { AskUserCancelReason, AskUserCoordinator } from './ask-user.js';
@@ -16,11 +18,12 @@ import { hasGroupSecretary } from './store.js';
 type Turn = PersistedTurn & {
   epoch: number; foreground?: boolean; timer?: NodeJS.Timeout; sentAttachmentPaths?: Set<string>; restartIntent?: RestartIntent;
   patrolNeedsAttention?: boolean;
+  patrolSteering?: Promise<void>;
 };
 type Running = { turn: Turn; sessionId: string; adopted?: boolean; questionsClosed?: true; terminal?: FinishedTurn; streamedText?: string };
 type Reply = { entry?: SecretaryChatEntry; attachments?: ChannelAttachment[]; failure?: { message: string; outcome: DeliveryOutcome };
   runtime?: RuntimeTurnObservation; interrupted?: true; reviewRevoked?: true; completed?: boolean;
-  persisted?: SecretaryMessage; autoPatrolRoutine?: boolean };
+  persisted?: SecretaryMessage };
 type RestartIntent = { confirmed?: boolean; deferred?: Reply };
 export type RestartIntentHandle = { commit: () => Promise<void>; rollback: () => Promise<void> };
 type FinishedTurn = Extract<HarnessTurnEvent, { type: 'turn-completed' | 'turn-failed' }>;
@@ -37,17 +40,17 @@ const isQueuedChat = (turn: PersistedTurn) =>
   !turn.sent && !turn.patrol && !turn.scheduledTask && !turn.escalation && !turn.groupReplyWorkspaceId && !turn.boundaryApproval;
 const queueConflict = () => conflict('这条消息已发送或已撤回，请刷新排队状态。');
 
-const routinePatrolClause = /^(?:定时巡检完成|巡检(?:已)?完成|已(?:完成巡检|巡检)|一切正常|(?:(?:各|所有|全部)(?:项目)?组)?(?:均|都)?(?:运行|状态)?正常|(?:无|未发现|未见)(?:异常|阻塞|问题)(?:[、/／](?:异常|阻塞|问题))*|(?:all (?:groups|workspaces) (?:healthy|normal)|no (?:issues|blockers|problems)|patrol complete))$/iu;
+const absentPatrolIssue = /(?:无|没有|未(?:发现|见|检测到|出现)?)(?:任何)?(?:异常|告警|预警|阻塞|问题|故障|错误|风险)(?:(?:[、/／，,]|以及|和|或|及)(?:异常|告警|预警|阻塞|问题|故障|错误|风险))*|\b(?:no|without) (?:any )?(?:issues?|blockers?|problems?|alerts?|warnings?|failures?|errors?|incidents?)\b/giu;
+const patrolWarning = /异常|告警|预警|阻塞|故障|失败|中断|错误|问题|风险|待(?:确认|处理|审批|审阅|核实|跟进)|(?:需(?:要)?|请)(?:确认|处理|审批|介入|核查|检查|跟进)|升级|问询|[?？]|\b(?:issues?|blockers?|blocked|problems?|alerts?|warnings?|fail(?:ed|ures?)|errors?|incidents?|interrupted|pending|needs? (?:attention|confirmation|review))\b/iu;
 
-function isRoutinePatrolReply(turn: Turn, reply: Reply): boolean {
+function isRoutinePatrolReply(turn: PersistedTurn & Pick<Turn, 'patrolNeedsAttention'>, reply: Reply): boolean {
   if (!turn.patrol || turn.patrolIssueCount !== 0 || turn.patrolNeedsAttention !== false ||
       turn.escalation || turn.boundaryApproval || turn.channelSource || turn.dispatchSource || turn.scheduledTask || turn.groupReplyWorkspaceId ||
       !reply.completed || reply.failure || reply.interrupted || reply.runtime?.failed || reply.reviewRevoked ||
       reply.entry?.role !== 'secretary' || reply.entry.attachments?.length || reply.entry.mediaAttachments?.length) return false;
   const text = reply.entry.text.trim();
   if (text.length > 120 || /[\r\n\u2028\u2029]/u.test(text)) return false;
-  const clauses = text.split(/[：:，,。；;！!.]+/u).map(part => part.trim()).filter(Boolean);
-  return clauses.length > 0 && clauses.every(part => routinePatrolClause.test(part));
+  return /[\p{L}\p{N}]/u.test(text) && !patrolWarning.test(text.replace(absentPatrolIssue, ''));
 }
 const interruptedMessage = '已中断本轮回复';
 const maxStreamedBytes = 256 * 1024;
@@ -246,6 +249,18 @@ export class SecretaryTurns {
       const approval = (result as { approval?: { status?: unknown } } | undefined)?.approval;
       if (approval?.status === 'pending') turn.patrolNeedsAttention = true;
     };
+  }
+
+  trackPatrolSteer(sessionId: string, send: () => Promise<HarnessSteerResult>) {
+    const running = this.running;
+    if (running?.sessionId !== sessionId || !running.turn.patrol) return send();
+    const { turn } = running;
+    const receipt = send();
+    const observed = receipt.then(result => {
+      if (result?.accepted && result.mode === 'native') turn.patrolNeedsAttention = true;
+    }, () => {});
+    turn.patrolSteering = turn.patrolSteering ? Promise.all([turn.patrolSteering, observed]).then(() => {}) : observed;
+    return receipt;
   }
 
   async markDispatchSteer(sessionId: string, turn: PersistedTurn) {
@@ -643,7 +658,7 @@ export class SecretaryTurns {
         }
         const persisted = prepared.entry && await this.item.appendChat(this.replyEntry(turn, prepared.entry));
         await this.item.savePendingTurns(rest);
-        return persisted ? { ...prepared, persisted, autoPatrolRoutine: isRoutinePatrolReply(turn, prepared) } : prepared;
+        return persisted ? { ...prepared, persisted } : prepared;
       });
     } finally {
       if (this.running?.turn === turn) this.running = undefined;
@@ -751,17 +766,25 @@ export class SecretaryTurns {
 
   private emitReplyCompleted(row: SecretaryMessage, autoPatrolRoutine = false) {
     if (row.role !== 'secretary' || this.isDisposed()) return;
-    this.chat.store.host.emitEvent('hikoo.as-ai-has-written.secretary.replyCompleted', {
+    this.chat.store.host.emitEvent(SECRETARY_REPLY_COMPLETED_EVENT, {
       secretaryId: this.item.id, secretaryName: row.xAuthorSnapshot?.name ?? '秘书',
       messageId: row.id, seq: row.seq, text: row.text, autoPatrolRoutine,
     });
   }
 
-  private async publishReply(turn: PersistedTurn,
-    { entry, failure, attachments, interrupted, reviewRevoked, persisted, autoPatrolRoutine }: Reply, emitCompletion = true) {
+  private async publishReply(turn: PersistedTurn | Turn, reply: Reply, emitCompletion = true) {
+    const { entry, failure, attachments, interrupted, reviewRevoked, persisted } = reply;
     if (entry?.role === 'secretary') {
       this.notifyReply(entry.text, turn.messageId, attachments);
-      if (emitCompletion && persisted) this.emitReplyCompleted(persisted, autoPatrolRoutine);
+      if (emitCompletion && persisted) {
+        let autoPatrolRoutine = isRoutinePatrolReply(turn, reply);
+        // The engine may complete the turn before the steer response arrives.
+        if (autoPatrolRoutine && 'patrolSteering' in turn) {
+          await turn.patrolSteering;
+          autoPatrolRoutine = turn.patrolNeedsAttention === false;
+        }
+        this.emitReplyCompleted(persisted, autoPatrolRoutine);
+      }
     } else if (failure && !turn.escalation) this.onFailure?.(turn.messageId, failure.outcome);
     if (failure) await this.handoff(turn.escalation, failure.message);
     if (failure || interrupted || reviewRevoked) await this.handoffBoundaryReview(turn, reviewRevoked);

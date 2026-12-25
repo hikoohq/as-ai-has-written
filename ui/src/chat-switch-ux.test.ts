@@ -4121,4 +4121,290 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
       }
     });
   });
+
+  it("Stage 5 rework CR-06: manual template update check ignores interleaved MARKET_CATALOG_REFRESHED_EVENT, preserves Toast, and avoids redundant RPC", async () => {
+    const [{ MARKET_CATALOG_REFRESHED_EVENT }, { PaperToastProvider, UiBridgeProvider }, { TemplatesPage }] = await Promise.all([
+      import("@hikoo-core/ai-law-contracts"),
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./TemplatesPage.js"),
+    ]);
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
+      const refreshCalls: boolean[] = [];
+      let resolveManual: ((v: unknown) => void) | null = null;
+      const templatesPayload = {
+        templates: [
+          {
+            id: "tpl-cr06",
+            name: "市场模板 CR06",
+            description: "desc",
+            source: "market" as const,
+            members: [{ id: "lead", name: "负责", role: "统筹", identity: "neko" }],
+            leadMemberId: "lead",
+            rules: "",
+          },
+        ],
+      };
+      const adoptedRes = {
+        copies: [
+          {
+            type: "group_template",
+            localId: "tpl-cr06",
+            localName: "市场模板 CR06",
+            base: { version: "1.0.0" },
+            update: undefined,
+          },
+        ],
+      };
+      const bridge: UiBridge = {
+        invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+          if (method === "templates.list") return templatesPayload as T;
+          if (method === "market.adopted.list") {
+            const refresh = Boolean(params?.refresh);
+            refreshCalls.push(refresh);
+            if (refresh) {
+              // Simulate real MarketCatalog emitting MARKET_CATALOG_REFRESHED_EVENT BEFORE refresh:true resolves!
+              for (const fn of eventHandlers.get(MARKET_CATALOG_REFRESHED_EVENT) ?? []) fn({ tip: "tip-2" });
+              return await new Promise<T>((resolve) => { resolveManual = (v) => resolve(v as T); });
+            }
+            return adoptedRes as T;
+          }
+          return {} as T;
+        },
+        onEvent: (topic: string, fn: (payload: unknown) => void) => {
+          const set = eventHandlers.get(topic) ?? new Set();
+          set.add(fn);
+          eventHandlers.set(topic, set);
+          return () => { set.delete(fn); };
+        },
+        getPreferences: async () => DEFAULT_PREFS,
+        setPreferences: async (patch) => ({ ...DEFAULT_PREFS, ...patch }),
+        onPreferencesChange: () => () => {},
+      };
+      const root = createRoot(container as unknown as Element);
+      const flush = async () => { await React.act(async () => { await new Promise((r) => setTimeout(r, 20)); }); };
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(TemplatesPage, {
+                  catalog: { groups: [], workspaces: [], identities: [], issues: [], idleAlerts: [], secretaries: [], relayThreads: [] },
+                  loaded: true,
+                  sectionEpoch: 0,
+                  active: true,
+                  onNavigateSection() {},
+                  onRefreshCatalog: async () => {},
+                  onStatus() {},
+                }),
+              }),
+            }),
+          );
+        });
+        await flush();
+        const checkBtn = findElements(container, (el) => el.getAttribute("data-action") === "check-template-market-update")[0];
+        assert.ok(checkBtn);
+        await React.act(async () => {
+          dispatchClick(checkBtn);
+          await new Promise((r) => setTimeout(r, 10));
+        });
+        assert.ok(resolveManual, "manual refresh:true call must be in flight");
+        await React.act(async () => {
+          resolveManual!(adoptedRes);
+          await new Promise((r) => setTimeout(r, 25));
+        });
+        assert.deepEqual(refreshCalls, [false, true], "interleaved catalog event must NOT fire redundant refresh:false RPC");
+        assert.match(doc.body.textContent, /已是最新版本 v1\.0\.0/, "manual check Toast must NOT be swallowed");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("Stage 5 rework CR-03/04/08/16: App gates notify until prefs ready + signals shell.secretaryNotifyReady, cancels stale quickSwitch on explicit secretaryId, and ignores foreign shell.focus", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [{ sound }, { PaperToastProvider, UiBridgeProvider }, { App }, { SECRETARY_REPLY_COMPLETED_EVENT }] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui"),
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./App.js"),
+      import("./secretary-notify.js"),
+    ]);
+    await withFakeDom(async ({ container, createRoot }) => {
+      const fakeWin = globalThis.window as unknown as Record<string, unknown>;
+      fakeWin.history = { replaceState() {}, pushState() {} };
+      const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
+      const prefListeners = new Set<(next: UiPreferences) => void>();
+      const readyCalls: boolean[] = [];
+      const nativeNotifies: Array<Record<string, unknown>> = [];
+      const soundPlays: Array<{ cue: string; enabled?: boolean }> = [];
+      let resolvePrefs!: (p: UiPreferences) => void;
+      let resolveGroups!: (v: unknown) => void;
+      const disabledPrefs: UiPreferences = {
+        ...DEFAULT_PREFS,
+        sound: false,
+        secretaryCompleteSound: false,
+        secretaryCompleteNotification: false,
+      };
+      const mkSec = (id: string, name: string) => ({
+        id,
+        name,
+        isChief: id === "sec-a",
+        enabled: true,
+        configured: true,
+        pendingSetup: false,
+        userTags: [],
+        hasSoul: false,
+        hasMemory: false,
+        channelCount: 0,
+        pendingApprovals: 0,
+        autoStart: false,
+        approvalMode: "manual" as const,
+        autonomousGroupControl: false,
+        permissions: {
+          selfAndPreferences: true,
+          groupOperations: true,
+          knowledgeAndArchive: true,
+          workspaceAndRepos: false,
+          aiInfraAndTooling: false,
+          channelsAndPlugins: false,
+        },
+        busy: false,
+        state: "idle" as const,
+        groupCount: 0,
+      });
+
+      const bridge: UiBridge = {
+        platform: "darwin",
+        invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+          if (method === "shell.secretaryNotifyReady") {
+            readyCalls.push(Boolean(params?.ready));
+            return { ok: true } as T;
+          }
+          if (method === "groups.list") {
+            return await new Promise<T>((resolve) => { resolveGroups = (v) => resolve(v as T); });
+          }
+          if (method === "shell.windowFocusState") return { focused: false, visible: true, viewVisible: true } as T;
+          if (method === "shell.nativeNotify") {
+            nativeNotifies.push(params ?? {});
+            return { shown: true } as T;
+          }
+          if (method === "terminal.list") return { sessions: [] } as T;
+          if (method === "quota.list") return { items: [] } as T;
+          if (method === "usage.quotaAccounts") return { accounts: [] } as T;
+          if (method === "secretary.get") {
+            return { config: { id: String(params?.id ?? "sec-b"), name: String(params?.id ?? "sec-b") }, messages: [], session: { state: "idle", capabilities: {} }, approvals: [] } as T;
+          }
+          return {} as T;
+        },
+        onEvent: (topic: string, fn: (payload: unknown) => void) => {
+          const set = eventHandlers.get(topic) ?? new Set();
+          set.add(fn);
+          eventHandlers.set(topic, set);
+          return () => { set.delete(fn); };
+        },
+        getPreferences: () => new Promise<UiPreferences>((resolve) => { resolvePrefs = resolve; }),
+        setPreferences: async (patch) => {
+          const next = { ...disabledPrefs, ...patch };
+          for (const fn of prefListeners) fn(next);
+          return next;
+        },
+        onPreferencesChange: (fn) => {
+          prefListeners.add(fn);
+          return () => { prefListeners.delete(fn); };
+        },
+      };
+
+      const origPlay = sound.play;
+      sound.play = ((cue: string, opts?: { enabled?: boolean }) => {
+        soundPlays.push({ cue, enabled: opts?.enabled });
+      }) as typeof sound.play;
+      const emit = (topic: string, payload: unknown) => {
+        for (const fn of eventHandlers.get(topic) ?? []) fn(payload);
+      };
+      const flush = async () => { await React.act(async () => { await new Promise((r) => setTimeout(r, 25)); }); };
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await React.act(async () => {
+          root.render(
+            React.createElement(UiBridgeProvider, {
+              bridge,
+              children: React.createElement(PaperToastProvider, {
+                children: React.createElement(App, null),
+              }),
+            }),
+          );
+        });
+        await flush();
+
+        // CR-03/04: Before getPreferences resolves, ready is NOT signaled and disabled reply fires 0 sound / 0 notify!
+        assert.deepEqual(readyCalls, []);
+        await React.act(async () => {
+          emit(SECRETARY_REPLY_COMPLETED_EVENT, {
+            secretaryId: "sec-a",
+            secretaryName: "秘书A",
+            messageId: "m-early",
+            seq: 1,
+            text: "私有内容1",
+            autoPatrolRoutine: false,
+          });
+        });
+        await flush();
+        assert.equal(soundPlays.length, 0, "unloaded prefs must NOT trigger chime");
+        assert.equal(nativeNotifies.length, 0, "unloaded prefs must NOT leak private text to nativeNotify");
+
+        // Resolve prefs -> shell.secretaryNotifyReady({ ready: true }) signaled; disabled prefs still suppress!
+        await React.act(async () => { resolvePrefs(disabledPrefs); });
+        await flush();
+        assert.deepEqual(readyCalls, [true]);
+        await React.act(async () => {
+          emit(SECRETARY_REPLY_COMPLETED_EVENT, {
+            secretaryId: "sec-a",
+            secretaryName: "秘书A",
+            messageId: "m-after",
+            seq: 2,
+            text: "私有内容2",
+            autoPatrolRoutine: false,
+          });
+        });
+        await flush();
+        assert.equal(soundPlays.length, 0);
+        assert.equal(nativeNotifies.length, 0);
+
+        // CR-08: While groups.list is still pending, send quickSwitchIndex:1 THEN explicit secretaryId:"sec-b".
+        await React.act(async () => {
+          emit("shell.focus", { pageId: "written-chat", section: "chat", quickSwitchIndex: 1 });
+          emit("shell.focus", { pageId: "written-chat", section: "chat", secretaryId: "sec-b" });
+        });
+        // CR-16: Foreign pageId="market" focus must be ignored without disturbing chat selection.
+        await React.act(async () => {
+          emit("shell.focus", { pageId: "market", tab: "installed", itemId: "adopted:group_template/tpl-1" });
+        });
+        await React.act(async () => {
+          resolveGroups({
+            groups: [],
+            workspaces: [],
+            identities: [],
+            issues: [],
+            idleAlerts: [],
+            secretaries: [mkSec("sec-a", "秘书A"), mkSec("sec-b", "秘书B")],
+            relayThreads: [],
+            cliGroups: [],
+          });
+        });
+        await flush();
+        const selectedSecRows = findElements(
+          container,
+          (el) => el.getAttribute("data-kind") === "secretary" && el.getAttribute("data-selected") === "true",
+        );
+        assert.equal(selectedSecRows.length, 1);
+        assert.ok(selectedSecRows[0]!.textContent.includes("秘书B"), "explicit secretaryId must win over stale quickSwitchIndex:1");
+      } finally {
+        sound.play = origPlay;
+        await React.act(async () => { root.unmount(); });
+      }
+      assert.equal(readyCalls[readyCalls.length - 1], false, "unmount must signal shell.secretaryNotifyReady(false)");
+    });
+  });
 });

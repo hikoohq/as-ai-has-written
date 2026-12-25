@@ -90,7 +90,8 @@ function directReceiptIssue(receipt: HarnessTurnResult): DirectIssue | undefined
   if (!receipt.accepted) return { reason: safeFailureReason({ code: receipt.error }, directFailureFallback), outcome: 'not-sent' };
   if (receipt.complete === false || receipt.error) return { reason: deliveryInterruptedMessage, outcome: 'follow-up-failed' };
 }
-const problemReason = (error: unknown) => (error instanceof Error ? error.message : String(error)).trim() || undefined;
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error)).trim() || undefined;
+const runtimeErrorNames = new Set(['TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'EvalError', 'URIError', 'AggregateError']);
 const problemCode = (error: unknown) => {
   const code = (error as { details?: { code?: unknown } } | null | undefined)?.details?.code;
   return typeof code === 'string' && code ? code : undefined;
@@ -299,7 +300,7 @@ export class Members {
     const clear = () => { if (this.idleReclaims.get(key) === reclaim) this.idleReclaims.delete(key); };
     const failed = (error: unknown) => {
       clear();
-      this.logger.warn('Could not reclaim an idle member session.', { workspaceId, memberId, reason: problemReason(error) });
+      this.logger.warn('Could not reclaim an idle member session.', { workspaceId, memberId, reason: errorMessage(error) });
     };
     await this.store.workspaceGroup(workspaceId).then(project => {
       if (!current() || !eligible(project)) return clear();
@@ -783,12 +784,18 @@ export class Members {
       if (!closed) return;
       const project = await this.store.workspaceGroup(workspaceId);
       if (!project || !isActiveGroup(project)) return;
-      const queued = await this.store.inspectEvents(project, log => [...log.queuedDeliveries.values()].some(row => row.to === memberId));
-      if (queued) await this.start({ workspaceId, memberId }, { allowRuntimeUnlock: false });
+      const hasQueuedDelivery = (current: Project) =>
+        this.store.inspectEvents(current, log => [...log.queuedDeliveries.values()].some(row => row.to === memberId));
+      if (await hasQueuedDelivery(project)) {
+        await this.start({ workspaceId, memberId }, { allowRuntimeUnlock: false, retryBinding: true, validateWake: async current => {
+          if (this.disposed || !isActiveGroup(current) || !await hasQueuedDelivery(current)) throw memberWakeCancelled;
+        } });
+      }
       this.store.changed(workspaceId);
       this.takeoverDelivery?.kick(workspaceId, memberId);
     } catch (error) {
-      this.logger.warn('Could not refresh a member sandbox.', { workspaceId, memberId, reason: problemReason(error) });
+      if (error !== memberWakeCancelled)
+        this.logger.warn('Could not refresh a member sandbox.', { workspaceId, memberId, reason: errorMessage(error) });
     }
   }
 
@@ -884,7 +891,7 @@ export class Members {
     state.timer = setTimeout(() => {
       const run = this.change(key, () => this.runAutoRecovery(workspaceId, memberId, key, state)).then(recovered => {
         if (recovered && this.autoRecoveries.get(key) === state) this.takeoverDelivery?.kick(workspaceId, memberId);
-      }).catch(error => this.logger.warn('Member automatic recovery failed.', { workspaceId, memberId, reason: problemReason(error) }))
+      }).catch(error => this.logger.warn('Member automatic recovery failed.', { workspaceId, memberId, reason: errorMessage(error) }))
         .finally(() => { if (this.autoRecoveryRuns.get(key) === run) this.autoRecoveryRuns.delete(key); });
       this.autoRecoveryRuns.set(key, run);
     }, AUTO_RECOVER_DELAYS_MS[state.attempts++]).unref();
@@ -936,7 +943,7 @@ export class Members {
         // An early close can record a status reason before startup rejects.
         const recordedProblem = this.problems.get(key);
         const reason = recordedProblem !== previousProblem ? recordedProblem?.reason?.trim() : undefined;
-        this.setProblem(key, { state: 'exited', reason: reason || problemReason(error) });
+        this.setProblem(key, { state: 'exited', reason: reason || this.problemReason(workspaceId, memberId, error) });
         this.scheduleAutoRecovery(workspaceId, memberId);
         this.store.changed(workspaceId);
       }
@@ -1021,14 +1028,15 @@ export class Members {
     const opened = { ...matches[0], recordId: record.id, ...recordQuotaBinding(record), warnings: [] };
     this.trackSession(key, opened); return opened;
   }
-  async start(p: Document, { announceColdStart = false, validateWake, allowRuntimeUnlock = !validateWake }: {
-    announceColdStart?: boolean; validateWake?: ValidateColdStart; allowRuntimeUnlock?: boolean;
+  async start(p: Document, { announceColdStart = false, validateWake, allowRuntimeUnlock = !validateWake, retryBinding = !validateWake }: {
+    announceColdStart?: boolean; validateWake?: ValidateColdStart; allowRuntimeUnlock?: boolean; retryBinding?: boolean;
   } = {}): Promise<Opened> {
     const workspaceId = id(p.workspaceId), memberId = id(p.memberId), key = this.key(workspaceId, memberId);
     this.cancelAutoRecovery(key);
     const finish = announceColdStart ? this.beginStarting(workspaceId, memberId) : undefined;
     try {
-      if (!validateWake && this.bindingChanges.get(key) === 'retry') await this.rebind(workspaceId, memberId, { startIfStopped: true });
+      if (retryBinding && this.bindingChanges.get(key) === 'retry')
+        await this.rebind(workspaceId, memberId, { startIfStopped: true, validateWake });
       const run = (commitOriginRestore?: () => Promise<void>) =>
         this.change(key, () => this.ensureStarted(workspaceId, memberId, key, { validateWake, allowRuntimeUnlock, commitOriginRestore }));
       let restored: Opened | undefined;
@@ -1395,9 +1403,17 @@ export class Members {
     return this.remember(workspaceId, memberId, opened, recovery);
   }
 
+  private problemReason(workspaceId: string, memberId: string, error: unknown) {
+    if (error instanceof Error && !isVortexError(error) && runtimeErrorNames.has(error.name)) {
+      this.logger.warn('Unexpected member session error.', { workspaceId, memberId, stack: error.stack });
+      return '成员会话发生内部错误，请重试。';
+    }
+    return errorMessage(error);
+  }
+
   private recordError(workspaceId: string, memberId: string, error: unknown) {
     const key = this.key(workspaceId, memberId);
-    const reason = problemReason(error);
+    const reason = this.problemReason(workspaceId, memberId, error);
     const code = problemCode(error);
     this.bumpVersion(key);
     this.setProblem(key, {
@@ -1714,7 +1730,7 @@ export class Members {
             rejected = true;
           } catch (rollbackError) {
             rejected = false;
-            this.logger.warn('Could not restore the previous member binding.', { workspaceId, memberId, reason: problemReason(rollbackError) });
+            this.logger.warn('Could not restore the previous member binding.', { workspaceId, memberId, reason: errorMessage(rollbackError) });
           }
         }
         if (rejected || detached) this.bindingChanges.delete(key);
@@ -1740,7 +1756,7 @@ export class Members {
         await this.closeSession(opened.id);
         if (this.sessions.get(key)?.id === opened.id) this.forgetSession(key);
       } catch (closeError) {
-        this.logger.warn('Could not close the member session after an origin restore failed.', { sessionId: opened.id, reason: problemReason(closeError) });
+        this.logger.warn('Could not close the member session after an origin restore failed.', { sessionId: opened.id, reason: errorMessage(closeError) });
       }
       throw error;
     }

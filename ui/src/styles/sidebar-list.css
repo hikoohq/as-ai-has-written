@@ -949,7 +949,7 @@
   appearance: none;
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 48%;
+  max-width: 62%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1047,6 +1047,16 @@
   }
   .written-chat-workbench .wsl-row--nested .wsl-row-main {
     padding-right: 74px;
+  }
+}
+
+@container sld-list (max-width: 310px) {
+  .written-chat-workbench .wsl-idle-subrow--handoff .wsl-idle-subrow-status {
+    display: none;
+  }
+  .written-chat-workbench .wsl-idle-subrow--handoff .wsl-idle-subrow-sec-link {
+    flex-shrink: 0;
+    max-width: 68%;
   }
 }
 

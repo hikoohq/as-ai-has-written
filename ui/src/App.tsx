@@ -218,9 +218,11 @@ export function App() {
   const historianEnabled = isHistorianFeatureEnabled();
   const bridge = useUiBridge();
   const locale = useUiLocale();
-  const { preferences } = useUiPreferences();
+  const { preferences, preferencesReady } = useUiPreferences();
   const preferencesRef = useRef(preferences);
   preferencesRef.current = preferences;
+  const preferencesReadyRef = useRef(preferencesReady);
+  preferencesReadyRef.current = preferencesReady;
   const replyDeduperRef = useRef(createSecretaryReplyDeduper(200));
   const toast = usePaperToast();
   useRestoreInputFocus();
@@ -727,6 +729,7 @@ export function App() {
         return;
       }
       if (isCliGroupsNav) {
+        setQuickSwitchRequest(null);
         stripOnboardingHashParams();
         const dedupe = consumeCliNavDedupe(lastCliNavRef.current, payload);
         lastCliNavRef.current = dedupe.record;
@@ -742,6 +745,7 @@ export function App() {
         setCliGroupsNavQueue((prev) => [...prev, nextReq]);
         void refreshCatalogRef.current?.();
       } else if (payload.tab === "relay") {
+        setQuickSwitchRequest(null);
         if (payload.workspaceId && payload.itemId) {
           pendingRelayNavRef.current = null;
           const nextRelayId = relaySelection(payload.workspaceId, payload.itemId);
@@ -776,6 +780,7 @@ export function App() {
           }
         }
       } else if (payload.secretaryId) {
+        setQuickSwitchRequest(null);
         const nextSecSelection = secretarySelection(payload.secretaryId);
         pendingExplicitChatFocusRef.current = {
           selectionId: nextSecSelection,
@@ -798,6 +803,7 @@ export function App() {
           void refreshCatalogRef.current?.();
         }
       } else if (payload.workspaceId) {
+        setQuickSwitchRequest(null);
         pendingExplicitChatFocusRef.current = {
           selectionId: payload.workspaceId,
           requestedAtEpoch: catalogFetchEpochRef.current,
@@ -1302,6 +1308,7 @@ export function App() {
 
   useUiEvent<MainSectionNavPayload>("shell.focus", (payload) => {
     if (!payload) return;
+    if (payload.pageId && !String(payload.pageId).startsWith("written-") && !payload.section) return;
     setVisibleState(true);
     guardApplySectionNav(payload);
   });
@@ -1875,13 +1882,14 @@ export function App() {
 
   useUiEvent<SecretaryReplyCompletedPayload>(SECRETARY_REPLY_COMPLETED_EVENT, (payload) => {
     if (!payload || typeof payload.secretaryId !== "string" || !payload.secretaryId.trim()) return;
+    if (!preferencesReadyRef.current) return;
     if (!replyDeduperRef.current.markIfNew(payload)) return;
-    const prefs = preferencesRef.current;
-    if (prefs.secretaryCompleteSound === false && prefs.secretaryCompleteNotification === false) return;
-    if (prefs.secretaryNotifySkipAutoPatrol !== false && payload.autoPatrolRoutine === true) return;
+    const initialPrefs = preferencesRef.current;
+    if (initialPrefs.secretaryCompleteSound === false && initialPrefs.secretaryCompleteNotification === false) return;
+    if (initialPrefs.secretaryNotifySkipAutoPatrol !== false && payload.autoPatrolRoutine === true) return;
     void (async () => {
       let focusState: WindowFocusStateSnapshot;
-      if (prefs.secretaryNotifyOnlyWhenUnfocused === false) {
+      if (initialPrefs.secretaryNotifyOnlyWhenUnfocused === false) {
         focusState = { focused: false, visible: false, viewVisible: false };
       } else {
         const hostFocus = bridge
@@ -1900,9 +1908,11 @@ export function App() {
           };
         }
       }
+      if (!preferencesReadyRef.current) return;
+      const latestPrefs = preferencesRef.current;
       const decision = evaluateSecretaryNotifyDecision({
         payload,
-        preferences: prefs,
+        preferences: latestPrefs,
         focusState,
         activeSection: activeSectionRef.current,
         selectedSecretaryId: parseSecretaryId(chatSelectedIdRef.current),
@@ -1929,6 +1939,14 @@ export function App() {
       }
     })();
   });
+
+  useEffect(() => {
+    if (!bridge || !preferencesReady) return;
+    void bridge.invoke("shell.secretaryNotifyReady", { ready: true }).catch(() => undefined);
+    return () => {
+      void bridge.invoke("shell.secretaryNotifyReady", { ready: false }).catch(() => undefined);
+    };
+  }, [bridge, preferencesReady]);
 
   const enrichedCatalog = useMemo<CatalogResponse>(
     () =>

@@ -969,10 +969,10 @@ export class SecretarySlot {
         const attachments = await resolveHarnessImages(scope, message.attachments);
         if (current()) {
           const dispatchTurn = message.dispatchSource && this.turns.questionTurn(active.id);
-          const receipt = await this.members.call<HarnessSteerResult>('harness.steer', {
+          const receipt = await this.turns.trackPatrolSteer(active.id, () => this.members.call<HarnessSteerResult>('harness.steer', {
             sessionId: active.id, text: prompt + formatAttachmentPromptBlock(attachments), messageId: message.id,
             ...(attachments.length && { attachments }),
-          });
+          }));
           if (receipt.accepted && receipt.mode === 'native') {
             if (dispatchTurn) await this.turns.markDispatchSteer(active.id, dispatchTurn).catch(error => this.log(error));
             return 'steered';

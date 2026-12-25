@@ -167,10 +167,9 @@ export function TemplatesPage({
     () => new Map(),
   );
   const [checkingUpdateTemplateId, setCheckingUpdateTemplateId] = useState<string | null>(null);
+  const checkingUpdateTemplateIdRef = useRef<string | null>(null);
   const adoptedReqSeqRef = useRef(0);
   const manualCheckSeqRef = useRef(0);
-  const selectedIdRef = useRef<string | null>(selectedId);
-  selectedIdRef.current = selectedId;
   const activeViewRef = useRef(activeView);
   activeViewRef.current = activeView;
   const editorDirtyRef = useRef(false);
@@ -264,12 +263,14 @@ export function TemplatesPage({
   });
 
   useUiEvent(MARKET_CATALOG_REFRESHED_EVENT, () => {
+    if (checkingUpdateTemplateIdRef.current !== null) return;
     if (activeRef.current && activeViewRef.current === "mine") {
       void loadAdoptedCopies(false);
     }
   });
 
   useUiEvent("opendata.changed", () => {
+    if (checkingUpdateTemplateIdRef.current !== null) return;
     if (activeRef.current && activeViewRef.current === "mine") {
       void loadAdoptedCopies(false);
     }
@@ -468,12 +469,14 @@ export function TemplatesPage({
       const templateId = tpl.id;
       const reqSeq = ++adoptedReqSeqRef.current;
       const checkSeq = ++manualCheckSeqRef.current;
+      checkingUpdateTemplateIdRef.current = templateId;
       setCheckingUpdateTemplateId(templateId);
       try {
         const res = await bridge.invoke<MarketAdoptedListResponse>("market.adopted.list", { refresh: true });
-        if (reqSeq !== adoptedReqSeqRef.current) return;
         const indexed = indexAdoptedGroupTemplateCopies(res);
-        setAdoptedByLocalId(indexed);
+        if (reqSeq === adoptedReqSeqRef.current) {
+          setAdoptedByLocalId(indexed);
+        }
 
         const stillViewingSame =
           checkSeq === manualCheckSeqRef.current &&
@@ -535,6 +538,7 @@ export function TemplatesPage({
         }
       } finally {
         if (checkSeq === manualCheckSeqRef.current) {
+          checkingUpdateTemplateIdRef.current = null;
           setCheckingUpdateTemplateId((prev) => (prev === templateId ? null : prev));
         }
       }

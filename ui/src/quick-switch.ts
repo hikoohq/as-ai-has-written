@@ -1,17 +1,6 @@
 export type QuickSwitchModifier = "meta" | "alt" | "ctrl" | null;
-export type QuickSwitchShortcutPref = "default" | "alt" | "ctrl" | "off";
 
 export const QUICK_SWITCH_BADGE_DELAY_MS = 150;
-
-export function resolveLocalQuickSwitchModifier(
-  pref: QuickSwitchShortcutPref | string | undefined,
-  isMac: boolean,
-): QuickSwitchModifier {
-  if (pref === "off") return null;
-  if (pref === "alt") return "alt";
-  if (pref === "ctrl") return "ctrl";
-  return isMac ? "meta" : "ctrl";
-}
 
 export function formatQuickSwitchBadge(
   modifier: QuickSwitchModifier,

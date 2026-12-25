@@ -13,7 +13,7 @@ import { boundaryApprovalDecideInput, boundaryGrantsTouchSandbox } from './bound
 import { ECHOES_PLUGIN_ID, GROUP_TOOLS, externalMcpInputs, groupUsageRangeSchema, initialTaskSchema, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS, startModeSchema,
   setupWorkspaceSchema, workspaceInspectTargetsSchema, type WorkspaceCleanupSummary, type WorkspaceInspectTargetsResult } from './contract.js';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
-import { createStoreQueue, GroupStore, hasGroupSecretary, id, isActiveGroup, reopenCompletedProgress, text, workspaceBoundToGroup, type InactiveGroupSaved, type ProjectGroup } from './store.js';
+import { createStoreQueue, GroupStore, hasGroupSecretary, id, isActiveGroup, text, workspaceBoundToGroup, type InactiveGroupSaved, type ProjectGroup } from './store.js';
 import { ScheduledTasksService, type ScheduledTaskHost } from './scheduled-tasks.js';
 import { getGroupUsage } from './group-usage.js';
 import { getSecretaryUsage } from './secretary-usage.js';
@@ -418,7 +418,7 @@ export const createAsAiHasWrittenPlugin = (
     await listPrefs.syncGroupArchived(workspaceId, archived, false);
   });
   store.setArchiveRuntimeHooks({
-    beforeArchiveWrite: async workspaceId => { await chat.boundaryApprovals.closePending(workspaceId, { archiving: true }); },
+    beforeArchiveWrite: workspaceId => chat.boundaryApprovals.closePendingUnderLock(workspaceId),
     committed: workspaceId => {
       scheduledTasks.disarmHost({ kind: 'group', workspaceId });
       chat.cancelWorkspaceDeferredStarts(workspaceId);
@@ -559,14 +559,10 @@ export const createAsAiHasWrittenPlugin = (
       const archived = data.archived;
       void listPrefs.syncGroupArchived(wsId, archived, false)
         .then(async () => {
-          const progressChanged = !archived && await store.queue.run(wsId, async () => {
-            const project = await store.workspaceGroup(wsId);
-            return project && isActiveGroup(project) ? reopenCompletedProgress(project.root) : false;
-          });
           await idleWatch.notifyActivity(wsId);
           await patrol.onGroupChanged(wsId);
           if (!archived) delivery.kick(wsId);
-          store.changed(wsId, { groupChanged: true, listPrefsChanged: true, ...(progressChanged && { progressChanged }) });
+          store.changed(wsId, { groupChanged: true, listPrefsChanged: true });
         })
         .catch(error => context.logger.error('Could not synchronize workspace archive change.', { workspaceId: wsId, message: String(error) }));
     } else if (data.workspaceChanged || data.tagsChanged || data.filesChanged) {
@@ -1146,9 +1142,11 @@ export const createAsAiHasWrittenPlugin = (
           liveTurns.forgetGroup(workspaceId);
           members.forgetWorkspaceMetrics(workspaceId);
           await secretary.groupBindingChanged(workspaceId, group.secretaryId, group.coSecretaryIds);
-          await secretary.discardWorkspaceApprovals(workspaceId);
           await chat.boundaryApprovals.discardWorkspace(workspaceId);
           groupList = undefined;
+        }, async () => {
+          await secretary.discardWorkspaceApprovals(workspaceId)
+            .catch(error => context.logger.error('Could not discard workspace approvals.', { workspaceId, message: String(error) }));
         });
         idleWatch.forget(workspaceId);
         scheduledTasks.disarmHost({ kind: 'group', workspaceId });

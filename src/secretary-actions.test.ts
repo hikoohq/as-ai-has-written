@@ -1,14 +1,15 @@
 import { strict as assert } from 'node:assert';
-import { mkdir, readFile, unlink } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
-import { readWorkspaceFile, workspacePaths, writeResource, writeSessionIndex, writeWorkspaceFile, type Document } from '@hikoo-core/ai-scroll-spec';
+import { readGroup, readWorkspaceFile, workspacePaths, writeResource, writeSessionIndex, writeWorkspaceFile, type Document } from '@hikoo-core/ai-scroll-spec';
 import { PLUGIN_ID } from './contract.js';
 import { asAiHasWrittenPlugin, createAsAiHasWrittenPlugin } from './plugin.js';
 import { Secretary, type SecretaryApproval, type SecretarySummary } from './secretary.js';
 import { ACTION_REGISTRY, executeSecretaryAction } from './secretary-actions.js';
 import { SecretarySlot } from './secretary-session.js';
+import { SecretaryItemStore, type SecretaryChatEntry } from './secretary-store.js';
 import { IdleWatcher } from './idle-watch.js';
 import { Members } from './members.js';
 import { readProgress, writeProgressPatch } from './progress.js';
@@ -73,6 +74,87 @@ function proposeReview(f: Awaited<ReturnType<typeof secretaryFixture>>, workspac
     members: [{ id: 'reviewer', name: 'Reviewer', identity: 'worker', role: 'Review', start: false }],
   }, groupCaller(workspaceId)).then(({ approval }) => approval);
 }
+
+for (const approvalMode of ['auto-routine', 'manual'] as const) {
+  test(`B04 ${approvalMode} completion expires the old request before a queued progress clear`, async t => {
+    const secretaryId = 'planner', workspaceId = 'main';
+    const f = await secretaryFixture(t, { [secretaryId]: { approvalMode } });
+    await f.bind(secretaryId, workspaceId);
+    const { session } = await f.start(secretaryId);
+    const original = await requestBoundary(f, workspaceId);
+    await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+    let cleared: Promise<unknown> | undefined;
+    const append = SecretaryItemStore.prototype.appendChat;
+    t.mock.method(SecretaryItemStore.prototype, 'appendChat', function (this: SecretaryItemStore, row: SecretaryChatEntry) {
+      if (row.kind === 'action-result' && !cleared) cleared = f.rpc('progress.clear', { workspaceId });
+      return append.call(this, row);
+    });
+    const result = await f.tool<{ approval?: SecretaryApproval }>(session.recordId!, 'propose_progress_update', {
+      workspaceId, progress: { title: 'Finish', status: 'completed' },
+    });
+    if (result.approval) await f.secretary(secretaryId, 'approvals.approve', { id: result.approval.id });
+    assert.deepEqual(await cleared, { cleared: true });
+    const [stored] = JSON.parse(await readFile(boundaryFile(f, workspaceId), 'utf8'));
+    assert.deepEqual([stored.id, stored.status], [original.approvalId, 'expired']);
+    const key = `system:BOUNDARY_APPROVAL:${workspaceId}:${original.approvalId}`;
+    assert.equal(f.called('notifications.resolve').filter(row => row.dedupKey === key).length, 1);
+    await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'active' });
+    const fresh = await requestBoundary(f, workspaceId);
+    assert.equal(fresh.status, 'pending');
+    assert.notEqual(fresh.approvalId, original.approvalId);
+  });
+}
+
+test('B05 a failed unlink attempt preserves the proposal until a successful retry', async t => {
+  const secretaryId = 'planner', workspaceId = 'main';
+  const f = await secretaryFixture(t, { [secretaryId]: { approvalMode: 'manual' } });
+  await f.bind(secretaryId, workspaceId);
+  const plan = await proposeReview(f, workspaceId);
+  const file = boundaryFile(f, workspaceId);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, '[');
+  await assert.rejects(f.rpc('groups.delete', { workspaceId }), SyntaxError);
+  assert.ok(await readGroup(f.root));
+  const view = await f.state(secretaryId);
+  assert.deepEqual(view.approvals.map(({ id, status }) => [id, status]), [[plan.id, 'pending']]);
+  await writeFile(file, '[]');
+  await f.rpc('groups.delete', { workspaceId });
+  assert.equal(await readGroup(f.root), undefined);
+  assert.equal((await f.state(secretaryId)).recentApprovals.find(row => row.id === plan.id)?.status, 'failed');
+});
+
+test('B06 redacted governed actions retain the group target through reload without storing the secret', async t => {
+  const secretaryId = 'planner', workspaceId = 'main';
+  const f = await secretaryFixture(t, { [secretaryId]: { approvalMode: 'manual' } });
+  await f.bind(secretaryId, workspaceId);
+  await f.workspace('other', { secretaryId });
+  const { session } = await f.start(secretaryId);
+  const secret = 'synthetic-private-value';
+  const propose = async (target: string) => (await f.tool<{ approval: SecretaryApproval }>(session.recordId!, 'invoke_hikoo_action', {
+    action: 'groups.update', params: { workspaceId: target, group: { ...secretaryGroup, rules: `https://example.invalid/review?sig=${secret}` } },
+  })).approval;
+  const removed = await propose(workspaceId), retained = await propose('other');
+  const { approval: legacyKnown } = await f.tool<{ approval: SecretaryApproval }>(session.recordId!, 'invoke_hikoo_action', {
+    action: 'groups.setLifecycle', params: { workspaceId, lifecycle: 'paused' },
+  });
+  const file = join(f.dir, 'items', secretaryId, 'approvals.json');
+  const text = await readFile(file, 'utf8');
+  assert.ok(!text.includes(secret));
+  const approvals = JSON.parse(text) as SecretaryApproval[];
+  const [stored] = approvals;
+  assert.deepEqual([stored.workspaceId, stored.governedAction?.hasEphemeralSecret, stored.governedAction?.params],
+    [workspaceId, true, undefined]);
+  const legacyUnknown = { ...stored, id: 'legacy-unscoped', workspaceId: '' };
+  await writeFile(file, JSON.stringify([
+    ...approvals.map(row => row.id === legacyKnown.id ? { ...row, workspaceId: '' } : row), legacyUnknown,
+  ]));
+  await f.reload();
+  await f.rpc('groups.delete', { workspaceId });
+  const view = await f.state(secretaryId);
+  assert.deepEqual(view.approvals.map(row => row.id), [retained.id, legacyUnknown.id]);
+  for (const approval of [removed, legacyKnown])
+    assert.equal(view.recentApprovals.find(row => row.id === approval.id)?.status, 'failed');
+});
 
 for (const removal of ['groups.delete', 'Library removal'] as const) {
   test(`F-06 ${removal} discards team and governed approvals for the removed workspace`, async t => {

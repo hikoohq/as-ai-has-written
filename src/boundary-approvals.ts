@@ -154,15 +154,18 @@ export class BoundaryApprovals {
     await Promise.all(pending.map(item => this.notify('notifications.resolve', { dedupKey: notificationKey(item) })));
   }
 
-  closePending(workspaceId: string, { archiving = false } = {}) {
-    const close = async () => {
+  closePending(workspaceId: string) {
+    return this.store.queue.run(workspaceId, async () => {
       const items = await this.read(workspaceId);
-      if (items.some(item => item.status === 'pending') && (archiving || await this.completed(await this.store.workspaceGroup(workspaceId))))
+      if (items.some(item => item.status === 'pending') && await this.completed(await this.store.workspaceGroup(workspaceId)))
         await this.expirePending(workspaceId, items);
       return items;
-    };
-    // The archive writer already owns the store queue and is about to persist completion.
-    return archiving ? close() : this.store.queue.run(workspaceId, close);
+    });
+  }
+
+  // Completion and archive writers already hold the workspace queue.
+  async closePendingUnderLock(workspaceId: string) {
+    await this.expirePending(workspaceId, await this.read(workspaceId));
   }
 
   async discardWorkspace(workspaceId: string) {

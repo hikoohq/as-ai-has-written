@@ -1,8 +1,9 @@
 import { strict as assert } from 'node:assert';
-import { mkdir, realpath } from 'node:fs/promises';
+import { chmod, mkdir, realpath, rename } from 'node:fs/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { readGroup, readSessionIndex, readWorkspaceFile, writeGroup, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
+import { readGroup, readSessionIndex, readWorkspaceFile, workspacePaths, writeGroup, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
 import { deferred, groupCaller, secretaryFixture, secretaryGroup, until } from '../testing/groups.js';
 import { Members } from './members.js';
 import { PLUGIN_ID } from './contract.js';
@@ -49,7 +50,55 @@ test('F-07 a Library restore broadcasts reopened progress and permits a new boun
   assert.equal((await readProgress(f.root)).progress, null);
 });
 
-test('F-07 Library restore events repair stale progress once and respect a later archive', async t => {
+test('B08 a restore with unreadable progress preserves the archive and can be retried', async t => {
+  const f = await secretaryFixture(t), workspaceId = 'main';
+  const caller = { callerKind: 'plugin', callerId: 'hikoo.library-of-ai' } as const;
+  const workspace = { ...(await readWorkspaceFile(f.root))!, archived: true };
+  const group = { ...(await readGroup(f.root))!, lifecycle: 'completed' as const };
+  await writeWorkspaceFile(f.root, workspace);
+  await writeGroup(f.root, group);
+  const progress = await writeProgressPatch(f.root, { title: 'Release', status: 'completed' }, 'user');
+  const file = join(workspacePaths(f.root).hikoo, 'progress.json');
+  const restore = () => f.rpc('workspaces.setArchived', { workspaceId, archived: false }, caller);
+  await chmod(file, 0);
+  try {
+    assert.ok((await readProgress(f.root)).error);
+    await assert.rejects(restore(), { code: 'FAILED_PRECONDITION' });
+    assert.deepEqual(await readWorkspaceFile(f.root), workspace);
+    assert.deepEqual(await readGroup(f.root), group);
+  } finally {
+    await chmod(file, 0o600);
+  }
+  assert.deepEqual((await readProgress(f.root)).progress, progress);
+  await restore();
+  assert.deepEqual([(await readWorkspaceFile(f.root))?.archived, (await readGroup(f.root))?.lifecycle,
+    (await readProgress(f.root)).progress?.status], [false, 'active', 'in_progress']);
+});
+
+test('B08 a failed progress write rolls back the workspace and group', async t => {
+  const f = await secretaryFixture(t), workspaceId = 'main';
+  const caller = { callerKind: 'plugin', callerId: 'hikoo.library-of-ai' } as const;
+  const workspace = { ...(await readWorkspaceFile(f.root))!, archived: true };
+  const group = { ...(await readGroup(f.root))!, lifecycle: 'completed' as const };
+  await writeWorkspaceFile(f.root, workspace);
+  await writeGroup(f.root, group);
+  const progress = await writeProgressPatch(f.root, { title: 'Release', status: 'completed' }, 'user');
+  const file = await realpath(join(workspacePaths(f.root).hikoo, 'progress.json'));
+  const fs = createRequire(import.meta.url)('node:fs/promises') as typeof import('node:fs/promises');
+  const originalRename = rename;
+  const fault = t.mock.method(fs, 'rename', async (...args: Parameters<typeof rename>) => {
+    if (args[1] === file) throw Object.assign(new Error('Progress write failed'), { code: 'EIO' });
+    return originalRename(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { fault.mock.restore(); syncBuiltinESMExports(); });
+  await assert.rejects(f.rpc('workspaces.setArchived', { workspaceId, archived: false }, caller), /Progress write failed/);
+  assert.deepEqual(await readWorkspaceFile(f.root), workspace);
+  assert.deepEqual(await readGroup(f.root), group);
+  assert.deepEqual((await readProgress(f.root)).progress, progress);
+});
+
+test('B09 delayed and repeated Library restore events preserve progress completed since restoration', async t => {
   let onLibraryChange: ((payload: unknown) => void) | undefined;
   const f = await secretaryFixture(t, {}, undefined, {
     ...asAiHasWrittenPlugin,
@@ -62,7 +111,11 @@ test('F-07 Library restore events repair stale progress once and respect a later
   const workspaceId = 'main';
   await writeWorkspaceFile(f.root, { ...(await readWorkspaceFile(f.root))!, archived: false });
   await writeGroup(f.root, { ...(await readGroup(f.root))!, lifecycle: 'active' });
-  await writeProgressPatch(f.root, { title: 'Previously completed', status: 'completed' }, 'user');
+  await writeProgressPatch(f.root, { title: 'Restored work', status: 'in_progress' }, 'user');
+  await f.rpc('members.start', member);
+  const { progress: completed } = await f.rpc<{ progress: Awaited<ReturnType<typeof writeProgressPatch>> }>('progress.set',
+    { workspaceId, progress: { status: 'completed' } });
+  assert.equal((await readGroup(f.root))?.lifecycle, 'active');
   const changed = t.mock.method(GroupStore.prototype, 'changed');
   const archiveEvents = () => changed.mock.calls.filter(({ arguments: [id, detail] }) => id === workspaceId && detail?.listPrefsChanged);
   const progressEvents = () => changed.mock.calls.filter(({ arguments: [id, detail] }) => id === workspaceId && detail?.progressChanged);
@@ -73,17 +126,19 @@ test('F-07 Library restore events repair stale progress once and respect a later
     await until(() => archiveEvents().length > count);
   };
   await send();
-  const restored = (await readProgress(f.root)).progress;
-  assert.equal(restored?.status, 'in_progress');
   await send();
-  assert.deepEqual((await readProgress(f.root)).progress, restored);
-  assert.equal(progressEvents().length, 1);
+  assert.deepEqual((await readProgress(f.root)).progress, completed);
+  assert.equal(progressEvents().length, 0);
+  await assert.rejects(f.tool('lead', 'request_boundary_access', {
+    reason: 'Review output after completion', seatPermission: { permissionMode: 'edits' },
+  }, groupCaller(workspaceId)), { code: 'FAILED_PRECONDITION', message: /已结项/ });
 
   await writeWorkspaceFile(f.root, { ...(await readWorkspaceFile(f.root))!, archived: true });
   await writeGroup(f.root, { ...(await readGroup(f.root))!, lifecycle: 'completed' });
   const archived = await writeProgressPatch(f.root, { status: 'completed' }, 'user');
   await send();
   assert.deepEqual((await readProgress(f.root)).progress, archived);
+  assert.equal(progressEvents().length, 0);
 });
 
 for (const replaceIdentity of [false, true]) {

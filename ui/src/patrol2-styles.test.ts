@@ -1,14 +1,15 @@
 import * as assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const UI_SRC_DIR = HERE.includes(".test-dist") ? resolve(HERE, "../../../ui/src") : HERE;
-const WORKSPACE_ROOT = resolve(UI_SRC_DIR, "../../..");
-const THEME_CSS_PATH = resolve(WORKSPACE_ROOT, "vortex-of-ai/packages/ai-weaver-ui/styles/theme.css");
-const MOTION_CSS_PATH = resolve(WORKSPACE_ROOT, "vortex-of-ai/packages/ai-weaver-ui/styles/motion.css");
+const requireFromTest = createRequire(import.meta.url);
+const THEME_CSS_PATH = requireFromTest.resolve("@hikoo-core/ai-weaver-ui/styles/theme.css");
+const MOTION_CSS_PATH = requireFromTest.resolve("@hikoo-core/ai-weaver-ui/styles/motion.css");
 const WRITTEN_STYLES_PATH = resolve(UI_SRC_DIR, "styles.css");
 const CLI_GROUPS_CSS_PATH = resolve(UI_SRC_DIR, "styles/cli-groups.css");
 

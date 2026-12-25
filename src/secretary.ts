@@ -1036,6 +1036,7 @@ export class Secretary {
       if (!discarded.length) continue;
       for (const row of discarded) slot.ephemeralActionParams.delete(row.id);
       slot.changed();
+      await slot.approvalSettled();
     }
   }
 

@@ -1,10 +1,10 @@
 import { strict as assert } from 'node:assert';
-import { mkdtemp, readFile, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, notFound, quotaScopeKey, timeoutError, unavailable, type HarnessTurnEvent, type QuotaState, type RpcCallContext, type UnifiedQuotaSnapshot } from '@hikoo-core/ai-law-contracts';
-import { writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
+import { createWorkspace, writeGroup, writeResource, type Document } from '@hikoo-core/ai-scroll-spec';
 import { writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { deferred, fixtureContext, fixtureHost, fixtureMcp, fixturePlugin, groupCaller, until } from '../testing/groups.js';
 import { PLUGIN_ID } from './contract.js';
@@ -421,6 +421,51 @@ test('a pending approval keeps the runtime-failed turn queued until the approved
   const receipt = state.chat.find(row => row.actionResult?.status === 'approved');
   assert.ok(receipt);
   assert.deepEqual(f.sent.map(row => row.messageId), [messageId, receipt.id]);
+});
+
+test('B07 deleting the last target with pending approvals resumes secretary fallback', async t => {
+  const f = await fixture(t);
+  await f.create({ approvalMode: 'manual', fallback: { mode: 'auto' } });
+  const started = await f.rpc<View>('secretary.session.start', f.target);
+  const caller: RpcCallContext = { callerKind: 'member', callerId: 'secretary',
+    member: { scope: 'secretary', workspaceId: '', memberId: '', recordId: started.session.recordId!, ownerPluginId: PLUGIN_ID } };
+  for (const workspaceId of ['first', 'last']) {
+    const root = join(dirname(f.home), workspaceId);
+    await mkdir(root);
+    await createWorkspace(f.home, { id: workspaceId, name: workspaceId, repos: [], rootPath: root });
+    await writeGroup(root, { specVersion: '1', name: workspaceId, leadMemberId: 'lead', rules: '', secretaryId: 'writer',
+      members: [{ id: 'lead', name: 'Lead', role: 'Lead', identity: 'primary' }] });
+    const { approval } = await fixtureMcp<{ approval: SecretaryApproval }>(f.rpc, caller, 'hikoo-secretary',
+      'invoke_hikoo_action', { action: 'groups.setLifecycle', params: { workspaceId, lifecycle: 'paused' } });
+    assert.equal(approval.status, 'pending');
+  }
+  const call = f.host.callCapability, failed = t.mock.fn();
+  t.mock.method(f.host, 'callCapability', async (...args: Parameters<typeof call>) => {
+    const [, method, params] = args;
+    if (method === 'sessions.resume') throw notFound('Fixture record is unavailable.', { code: 'RECORD_NOT_FOUND' });
+    if (method === 'harness.send' && f.opened.some((open, index) =>
+      open.identity === 'primary' && params?.sessionId === `session-${index + 1}`)) {
+      failed();
+      return { accepted: true, complete: false, error: "API Error: 400 Model 'fixture' isn't included in subscribed plan" };
+    }
+    return call(...args);
+  });
+  const { messageId } = await f.rpc<{ messageId: string }>('secretary.chat.send', { ...f.target, text: 'Resume after approval cleanup' });
+  const pendingFile = join(f.home, 'secretary', 'items', 'writer', 'pending-turns.json');
+  await until(async () => {
+    const [head] = JSON.parse(await readFile(pendingFile, 'utf8').catch(() => '[]'));
+    return failed.mock.callCount() === 1 && head?.messageId === messageId && head.sent === false;
+  });
+  await f.rpc('groups.delete', { workspaceId: 'first' });
+  assert.equal((await f.state()).pendingApprovals, 1);
+  assert.equal(f.sent.length, 0);
+  const [queued] = JSON.parse(await readFile(pendingFile, 'utf8'));
+  assert.deepEqual([queued?.messageId, queued?.sent], [messageId, false]);
+  await f.rpc('groups.delete', { workspaceId: 'last' });
+  assert.equal((await f.state()).pendingApprovals, 0);
+  await until(async () => (await f.state()).chat.some(row => row.replyToMessageId === messageId && row.text === 'Completed reply'));
+  assert.equal((await f.state()).config.identity, 'backup');
+  assert.equal(f.sent.filter(row => row.messageId === messageId).length, 1);
 });
 
 test('auto mode pauses queued delivery while exhausted and sends it once after recovery', async t => {

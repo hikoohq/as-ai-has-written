@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   classifyQuotaState, CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, isRuntimeQuotaCooldown, isValidQuotaBucket, isValidHikooId,
-  normalizeModelFamilyBucket, normalizeQuotaBuckets, primaryQuotaWindowKey, projectQuotaForBuckets, projectQuotaSnapshot, quotaScopeKey, resolveHarnessAccountPool,
+  normalizeModelFamilyBucket, normalizeQuotaBuckets, primaryQuotaWindowKey, projectQuotaForModel, projectQuotaSnapshot, quotaScopeKey, resolveHarnessAccountPool,
   type GatewayQuotaSnapshot, type HarnessAccountsChangedEvent, type HarnessAccountsListResult, type HarnessCapabilities, type HarnessModelQuotaResolution, type PluginHostBridge, type QuotaAlertLevel, type QuotaChangedEvent,
   type QuotaGetResult, type QuotaListResult, type QuotaScopeRef, type QuotaState, type QuotaWindow, type UnifiedQuotaSnapshot,
 } from '@hikoo-core/ai-law-contracts';
@@ -335,7 +335,7 @@ export class GatewayQuota {
     if (selectedAccountId) {
       const scope: QuotaScopeRef = { scope: 'account', id: selectedAccountId };
       const snapshot = rows.find(row => row.id === selectedAccountId)?.quota;
-      return { scope, ...(snapshot && { poolSnapshot: projectQuotaForBuckets(projectQuotaSnapshot(snapshot, now), buckets) }) };
+      return { scope, ...(snapshot && { poolSnapshot: projectQuotaForModel(projectQuotaSnapshot(snapshot, now), buckets) }) };
     }
     const enabled = candidates.filter(candidate => candidate.enabled);
     if (!enabled.length) return {};
@@ -371,11 +371,11 @@ export class GatewayQuota {
 
   getScopeForBuckets(scope?: QuotaScopeRef, buckets?: readonly string[] | null): UnifiedQuotaSnapshot | undefined {
     const snapshot = this.getScope(scope);
-    return snapshot && scope?.scope !== 'gateway' ? projectQuotaForBuckets(snapshot, buckets) : snapshot;
+    return snapshot && scope?.scope !== 'gateway' ? projectQuotaForModel(snapshot, buckets) : snapshot;
   }
 
   isScopeExhaustedForBuckets(scope?: QuotaScopeRef, buckets?: readonly string[] | null): boolean {
-    return buckets?.length ? isBlockingExhaustion(this.getScopeForBuckets(scope, buckets)) : this.isScopeExhausted(scope);
+    return buckets?.length ? isBlockingExhaustion(this.getScopeForBuckets(scope, buckets)) : this.isScopeExhausted(scope, []);
   }
 
   private changed(payload: unknown) {
@@ -402,7 +402,10 @@ export class GatewayQuota {
       ...(reset && { resetsAt: reset }), ...(balance !== undefined && { remaining: balance }) };
   }
 
-  isScopeExhausted(scope?: QuotaScopeRef) { return isBlockingExhaustion(this.getScope(scope)); }
+  isScopeExhausted(scope?: QuotaScopeRef, modelBuckets?: readonly string[]): boolean {
+    const snapshot = modelBuckets === undefined ? this.getScope(scope) : this.getScopeForBuckets(scope, modelBuckets);
+    return isBlockingExhaustion(snapshot);
+  }
 
   get(gatewayId?: string): GatewayQuotaSnapshot | undefined {
     const snapshot = this.getScope(gatewayId ? { scope: 'gateway', id: gatewayId } : undefined);
@@ -447,8 +450,8 @@ export class GatewayQuota {
     const previous = this.snapshots.get(key);
     const recovered = ((this.resetTimers.has(key) || isBlockingExhaustion(previous)) && !isBlockingExhaustion(snapshot))
       || (previous && snapshot && previous.windows?.some(({ bucket }) => bucket
-        && isBlockingExhaustion(projectQuotaForBuckets(previous, [bucket]))
-        && !isBlockingExhaustion(projectQuotaForBuckets(snapshot, [bucket]))));
+        && isBlockingExhaustion(projectQuotaForModel(previous, [bucket]))
+        && !isBlockingExhaustion(projectQuotaForModel(snapshot, [bucket]))));
     const percents = snapshot ? [remainingPercent(snapshot), ...(snapshot.windows ?? []).map(remainingPercent)]
       .filter((value): value is number => value !== undefined) : [];
     if (!snapshot || (!snapshot.stale && !snapshot.errorKind && snapshot.state === 'ok' && percents.every(value => value > 30))) {

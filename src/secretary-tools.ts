@@ -238,14 +238,13 @@ async function applyAction(
     const result = await clearProgress(project.root);
     return { result, progressChanged: result.cleared };
   }
-  return { progress: await updateProgress(project.root, draft.progressPatch, SECRETARY_ID), progressChanged: true };
+  const progress = await updateProgress(project.root, draft.progressPatch, SECRETARY_ID);
+  if (progress.status === 'completed') await chat.boundaryApprovals.closePendingUnderLock(project.workspaceId);
+  return { progress, progressChanged: true };
 }
 
 async function publishAction(deps: SecretaryToolsDeps, workspaceId: string, { message, progressChanged, progress }: Applied) {
-  if (progress?.status === 'completed') {
-    await deps.chat.boundaryApprovals.closePending(workspaceId);
-    await deps.idleWatch.finishCompletedGroup(workspaceId);
-  }
+  if (progress?.status === 'completed') await deps.idleWatch.finishCompletedGroup(workspaceId);
   if (message || progressChanged) await deps.idleWatch.notifyActivity(workspaceId, message);
   if (progressChanged) deps.chat.store.changed(workspaceId, { progressChanged: true, secretaryId: deps.item.id });
 }
@@ -472,11 +471,11 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     const params = actionParams(action, inputParams, config.id, isChief);
     const author = await resolveSecretaryAuthor(deps.chat.store.home, config);
     const context = { secretaryId: config.id, author, isChief, idleScopeWorkspaceId, patrol };
+    const target = await assertActionWorkspace(deps.chat.store, action, params, context);
     const draft = {
-      kind: 'governed-action' as const, workspaceId: '', groupName: author.name,
+      kind: 'governed-action' as const, workspaceId: target?.workspaceId ?? '', groupName: author.name,
       summaryText: action.action === 'market.install' ? `${action.title}：${params.id}@${params.version}` : action.title,
     };
-    await assertActionWorkspace(deps.chat.store, action, params, context);
     const boundary = await assertGovernedInputAccess(deps, config, isChief, action.action, params);
     if (boundary && boundary.status !== 'pending') return { skipped: boundaryApprovalAlreadyDecided(boundary) };
     if (action.level === 'read' || !needsActionApproval(config, action)) return { action, params, draft, context };

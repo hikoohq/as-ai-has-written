@@ -35,7 +35,7 @@ export const ECHOES_PLUGIN_ID = 'hikoo.echoes-of-ai';
 export const PLUGIN_NAME = '如AI所书 · As AI Has Written';
 export const PLUGIN_MANIFEST: PluginManifest = {
   manifestVersion: PLUGIN_MANIFEST_VERSION, protocolMajor: PLUGIN_PROTOCOL_MAJOR,
-  id: PLUGIN_ID, name: PLUGIN_NAME, version: '0.1.8', kind: 'composite', activation: 'eager',
+  id: PLUGIN_ID, name: PLUGIN_NAME, version: '0.1.9', kind: 'composite', activation: 'eager',
   description: 'Workspace groups, durable chat delivery and authenticated member MCP.',
   platforms: ['any'],
   privileges: ['groups', 'avatar'],

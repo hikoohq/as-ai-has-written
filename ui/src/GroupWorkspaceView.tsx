@@ -77,14 +77,13 @@ import { ProgressBar } from "./ProgressBar.js";
 import { ProgressEditorDrawer } from "./ProgressEditorDrawer.js";
 import {
   collectFullyCancelledMessageIds,
-  DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES,
   getGroupSystemNoticeHideCategory,
   HIDDEN_DELIVERY_REASONS,
   type SystemNoticeHideCategory,
 } from "./system-notice-pref.js";
 import {
+  GROUP_NOTICE_HIDE_CATEGORIES,
   SystemNoticeToggle,
-  buildHideSystemNoticesMenuItem,
   useHiddenSystemNoticeCategories,
 } from "./SystemNoticeToggle.js";
 import { t } from "./i18n.js";
@@ -242,11 +241,9 @@ export function GroupWorkspaceView({
   const {
     hiddenCategories: hiddenNoticeCategories,
     hiddenSet: hiddenNoticeCategorySet,
-    hasHiddenCategories: hideSystemNotices,
     toggleCategory: toggleHiddenNoticeCategory,
     hideCategory: hideNoticeCategory,
     showAll: showAllSystemNotices,
-    setCategories: setHiddenNoticeCategories,
   } = useHiddenSystemNoticeCategories();
   const { maybePromptHistorian, historianDialog } = useHistorianClosePrompt(onStatus, onNavigateSection);
 
@@ -1285,21 +1282,13 @@ export function GroupWorkspaceView({
       icon: <Icon name="settings" />,
       onSelect: () => onOpenGroupConfig(workspaceId),
     },
-    buildHideSystemNoticesMenuItem(
-      hideSystemNotices,
-      hiddenSystemCount,
-      () =>
-        setHiddenNoticeCategories(
-          hideSystemNotices ? [] : [...DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES],
-        ),
-      { separatorBefore: true },
-    ),
     {
       id: "toggle-layout",
       label:
         preferences.transcriptLayout === "editorial"
           ? t("written.sec.more.layoutBubble", "切换为气泡排版")
           : t("written.sec.more.layoutEditorial", "切换为 AI 对话流排版"),
+      separatorBefore: true,
       onSelect: () =>
         void setPreferences({
           transcriptLayout: preferences.transcriptLayout === "editorial" ? "bubble" : "editorial",
@@ -1409,6 +1398,7 @@ export function GroupWorkspaceView({
             </Button>
             <SystemNoticeToggle
               hiddenCategories={hiddenNoticeCategories}
+              categories={GROUP_NOTICE_HIDE_CATEGORIES}
               hiddenCount={hiddenSystemCount}
               categoryCounts={noticeCategoryCounts}
               onToggleCategory={toggleHiddenNoticeCategory}
@@ -1548,7 +1538,6 @@ export function GroupWorkspaceView({
               chat={timelineChat}
               previewing={Boolean(preview)}
               statuses={data.statuses}
-              hideSystemNotices={hideSystemNotices}
               hiddenNoticeCategories={hiddenNoticeCategories}
               onHideNoticeCategory={hideNoticeCategory}
               onShowSystemNotices={showAllSystemNotices}

@@ -116,6 +116,7 @@ test('secretary runtime fallback retains the queued message identity and support
   await f.rpc('secretary.fallback.restore', f.target);
   assert.equal((await f.state()).config.identity, 'primary');
   assert.equal((await f.state()).config.fallbackRun, undefined);
+  assert.equal((await f.state()).chat.find(row => row.text.includes('已切回原身份'))?.kind, undefined);
 });
 
 test('secretary keeps dispatching on the original identity after local IPC failures', async t => {
@@ -199,6 +200,7 @@ test('secretary auto restore keeps a standby seat cold and preserves its convers
   assert.equal((await f.state()).fallbackStatus?.originAutoRestoreReady, false);
   f.quota('primary', 'ok');
   await until(async () => (await f.state()).chat.some(row => row.text.includes('已自动切回原身份')));
+  assert.equal((await f.state()).chat.find(row => row.text.includes('已自动切回原身份'))?.kind, 'recovery');
   const { config, session } = await f.state();
   assert.deepEqual([config.identity, config.sessionRecordId, config.fallbackOrigin, session.state, f.opened.length],
     ['primary', stopped.config.sessionRecordId, undefined, 'stopped', opened]);
@@ -356,7 +358,8 @@ test('prompt switching stages a handoff outside the store queue, preserves the o
   assert.equal(restored.config.identity, 'primary');
   assert.equal(restored.config.fallbackOrigin, undefined);
   assert.equal(restored.config.previousRecordId, switched.config.sessionRecordId);
-  assert.equal((await f.state()).chat.filter(row => row.text.includes('已恢复，可切回原身份')).length, 1);
+  const notices = (await f.state()).chat.filter(row => row.text.includes('已恢复，可切回原身份'));
+  assert.deepEqual(notices.map(row => row.kind), ['recovery']);
 });
 
 test('the chief can approve their own fallback switch and restore', async t => {

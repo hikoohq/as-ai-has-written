@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { NotificationUpsertInput } from '@hikoo-core/ai-law-contracts';
+import type { NotificationUpsertInput, UiPreferences } from '@hikoo-core/ai-law-contracts';
 import { builtinMcpList, busy, EVALUATION_COMING_SOON_CODE, failedPrecondition, forbidden, hasIdentityNamePlaceholder, HOST_MCP_BY_SCOPE, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, isOfficialPluginId, isVortexError, MARKET_CAPABILITY, notFound, registerErrorRefs, resolveIdentityNameTemplate, SANDBOX_FILE_SCOPES, TERMINAL_TUI_EXITED_EVENT, type ChannelAccountBindSecretaryInput, type ChannelAccountBindSecretaryResponse, type EvaluationFeatureMode, type HarnessAccountsListResult, type HarnessTurnEvent, type HistorianFeatureMode, type HostMcpCatalog, type HostMcpName, type PluginModule, type RpcCallContext, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
 import { configDigest, object, readCatalog, resolveHikooHome, resolveWorkspaceArchived, workspacePaths, type Document } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-core/ai-tide-core';
@@ -234,6 +234,8 @@ export const createAsAiHasWrittenPlugin = (
     })
       .catch(error => context.logger.warn('Could not update the notification center.', { dedupKey, message: String(error) }));
   };
+  const englishNotice = () => context.host.callCapability<Pick<UiPreferences, 'locale'>>('hikoo.core', 'secretary.delegate',
+    { target: 'host', method: 'preferences.get' }, { pluginId: 'vortex.core' }).then(prefs => prefs?.locale === 'en', () => false);
   const store = new GroupStore(
     resolveHikooHome(context.homeDir),
     context.host,
@@ -480,9 +482,11 @@ export const createAsAiHasWrittenPlugin = (
       const project = await store.workspaceGroup(workspaceId);
       const member = project?.group.members.find(row => row.id === memberId);
       if (!project || !member) return;
-      const name = await noticeDisplayName(member.overrideName?.trim() || member.name, member, '成员');
-      return { severity: 'error', title: '成员会话异常', body: `项目组「${project.group.name}」的成员「${name}」会话需要检查。`,
-        actions: [{ kind: 'navigate', label: '查看群聊', payload: { pageId: 'written-chat', section: 'chat', workspaceId } }] };
+      const english = await englishNotice();
+      const name = await noticeDisplayName(member.overrideName?.trim() || member.name, member, english ? 'Member' : '成员');
+      return { severity: 'error', title: english ? 'Member session problem' : '成员会话异常',
+        body: english ? `The session for “${name}” in “${project.group.name}” needs attention.` : `项目组「${project.group.name}」的成员「${name}」会话需要检查。`,
+        actions: [{ kind: 'navigate', label: english ? 'Open group chat' : '查看群聊', payload: { pageId: 'written-chat', section: 'chat', workspaceId } }] };
     } : undefined),
   });
   const relay = new RelayService(members, liveTurns, askUser, context.logger, ({ workspaceId, threadId }, catalogChanged) => {
@@ -566,13 +570,18 @@ export const createAsAiHasWrittenPlugin = (
   const fallback = new MemberFallback(delivery, quota, kit.queue);
   const patrol = new PatrolCoordinator(store, delivery, context.logger);
   const idleWatch = new IdleWatcher(store, delivery, context.logger, {
-    onUserAlert: (workspaceId, alert, scope) => notify(`system:written:idle:${workspaceId}${scope ? ':' + scope : ''}`, alert ? () => {
+    onUserAlert: (workspaceId, alert, scope) => notify(`system:written:idle:${workspaceId}${scope ? ':' + scope : ''}`, alert ? async () => {
       const stalled = scope?.startsWith('stalled:'), { secretaryId } = alert;
+      const english = await englishNotice();
+      const summary = (secretaryId || stalled) ? alert.summary : undefined;
       return { severity: 'warn', fingerprint: alert.escalatedId + (secretaryId ? ':secretary' : ''),
-        title: secretaryId ? '秘书提醒您关注' : stalled ? '成员投递停滞' : '项目组超时空闲',
-        body: (secretaryId || stalled) && alert.summary ? `「${alert.groupName}」：${alert.summary}`
-          : `「${alert.groupName}」${stalled ? '有成员的消息等待投递。' : '正在等待下一步安排。'}`,
-        actions: [{ kind: 'navigate', label: secretaryId ? '查看秘书' : '查看项目组',
+        title: english
+          ? (secretaryId ? 'Secretary needs your attention' : stalled ? 'Member message delivery stalled' : 'Group is idle')
+          : (secretaryId ? '秘书提醒您关注' : stalled ? '成员投递停滞' : '项目组超时空闲'),
+        body: english
+          ? (summary ? `“${alert.groupName}” — ${summary}` : `Group “${alert.groupName}” ${stalled ? 'has messages waiting to be delivered.' : 'is waiting for next steps.'}`)
+          : (summary ? `「${alert.groupName}」：${summary}` : `「${alert.groupName}」${stalled ? '有成员的消息等待投递。' : '正在等待下一步安排。'}`),
+        actions: [{ kind: 'navigate', label: english ? (secretaryId ? 'Open secretary' : 'Open group') : (secretaryId ? '查看秘书' : '查看项目组'),
           payload: { pageId: 'written-chat', section: 'chat', ...(secretaryId ? { secretaryId } : { workspaceId }) } }],
       };
     } : undefined),
@@ -618,9 +627,11 @@ export const createAsAiHasWrittenPlugin = (
     (secretaryId, active) => notify(`system:written:session:secretary:${secretaryId}`, active ? async () => {
       const config = (await secretary.configs()).find(row => row.id === secretaryId);
       if (!config) return;
-      const name = await noticeDisplayName(config.name?.trim() || '秘书', config, '秘书');
-      return { severity: 'error', title: '秘书会话异常', body: `秘书「${name}」的会话需要检查。`,
-        actions: [{ kind: 'navigate', label: '查看秘书', payload: { pageId: 'written-chat', section: 'chat', secretaryId } }] };
+      const english = await englishNotice(), fallback = english ? 'Secretary' : '秘书';
+      const name = await noticeDisplayName(config.name?.trim() || fallback, config, fallback);
+      return { severity: 'error', title: english ? 'Secretary session problem' : '秘书会话异常',
+        body: english ? `The session for secretary “${name}” needs attention.` : `秘书「${name}」的会话需要检查。`,
+        actions: [{ kind: 'navigate', label: english ? 'Open secretary' : '查看秘书', payload: { pageId: 'written-chat', section: 'chat', secretaryId } }] };
     } : undefined));
   const secretaryUsageStore = new SecretaryStore(store.home);
   const secretaryFallback = secretary.attachFallback(quota, kit.queue);
@@ -1103,6 +1114,7 @@ export const createAsAiHasWrittenPlugin = (
           await chat.boundaryApprovals.discardWorkspace(workspaceId);
           groupList = undefined;
         });
+        idleWatch.forget(workspaceId);
         scheduledTasks.disarmHost({ kind: 'group', workspaceId });
         await listPrefs.remove('group:' + workspaceId);
         return result;

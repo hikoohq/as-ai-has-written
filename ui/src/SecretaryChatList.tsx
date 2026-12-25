@@ -48,6 +48,7 @@ import {
   type SecretaryAudienceBadgeTone,
 } from "./secretary-system-tone.js";
 import {
+  formatLocalizedChannelDeliveryBody,
   isLongNoticeBody,
   LEGACY_TEAM_PLAN_RE,
   parsePatrolMessage,
@@ -709,6 +710,11 @@ const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
     } else if (classification.subtype === "channel-delivery-failed") {
       badge = t("written.channel.deliveryFailedTag", "回推失败");
       title = t("written.channel.deliveryFailedAuthor", "外部渠道回推失败");
+      bodyText = formatLocalizedChannelDeliveryBody(msg);
+    } else if (classification.subtype === "channel-delivery-warning") {
+      badge = t("written.channel.deliveryWarningTag", "回推提示");
+      title = t("written.channel.deliveryWarningAuthor", "外部渠道回推提示");
+      bodyText = formatLocalizedChannelDeliveryBody(msg);
     } else if (classification.subtype === "escalation") {
       badge = t("written.sn.badge.escalation", "超时升级");
       title = msg.escalation?.groupName

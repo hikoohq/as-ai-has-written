@@ -1283,11 +1283,14 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
     assert.equal(summary.fallbacks[0]?.pending, false);
   });
 
-  it("aligns fallback candidates with ready local engines/identities and excludes unready/dispatchOnly (#125)", () => {
+  it("aligns fallback candidates with ready local engines/identities and excludes unready/ungranted/unavailable/dispatchOnly (#125 / BULL-5)", () => {
     const identities: IdentityOption[] = [
       { name: "Codex 原生", default: true, harnessId: "codex", targetId: "codex-cli", ref: { harness: "codex" }, issues: [] },
       { name: "Claude 原生", default: true, harnessId: "claude-code", targetId: "claude-code-cli", ref: { harness: "claude-code" }, issues: [] },
       { name: "桌面派发引擎", default: true, harnessId: "cursor-desktop", targetId: "cursor", ref: { harness: "cursor-desktop" }, issues: [] },
+      { name: "未授权原生引擎", default: true, harnessId: "ungranted-h", targetId: "codex-cli", ref: { harness: "ungranted-h" }, issues: [{ severity: "error", code: "HARNESS_UNGRANTED", message: "未授权" }] },
+      { name: "不可用原生引擎", default: true, harnessId: "unavail-h", targetId: "codex-cli", ref: { harness: "unavail-h" }, issues: [{ severity: "error", code: "HARNESS_UNAVAILABLE", message: "不可用" }] },
+      { name: "绑定未授权引擎身份", harnessId: "ungranted-h", targetId: "codex-cli", ref: { identity: "named-on-ungranted" }, issues: [{ severity: "error", code: "HARNESS_UNGRANTED", message: "未授权" }] },
       { name: "猫猫", harnessId: "antigravity", targetId: "antigravity-cli", ref: { identity: "neko" }, issues: [] },
       { name: "待配模板身份", pendingSetup: true, ref: { identity: "pending-id" }, issues: [{ code: "HARNESS_UNCONFIGURED" }] },
       { name: "断连失效身份", harnessId: "gone-h", targetId: "codex-cli", ref: { identity: "broken-id" }, issues: [{ severity: "error", code: "HARNESS_NOT_FOUND" }] },
@@ -1299,7 +1302,7 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
       "antigravity-cli": { mcp: true, skills: true, modelOverride: true, dispatchOnly: false },
     };
 
-    // Group/template (interactiveOnly=false): allows ready native engines + ready named identities, excludes primary, selected, pending, and broken.
+    // Group/template (interactiveOnly=false): excludes primary, selected, pending, broken, HARNESS_UNGRANTED, HARNESS_UNAVAILABLE (both native & named).
     const groupCandidates = filterFallbackCandidateIdentities({
       identities,
       primaryFallbackKey: "codex",
@@ -1324,5 +1327,15 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
       secCandidates.map((item) => resolveFallbackCandidateId(item)),
       ["claude-code"],
     );
+
+    // Saved unavailable/ungranted fallback IDs remain preserved in summary but marked pending=true (BULL-5).
+    const summary = buildMemberFallbackChainSummary({
+      identityRef: "harness:codex",
+      fallbackIdentities: ["ungranted-h", "unavail-h", "claude-code"],
+      identities,
+    });
+    assert.equal(summary.fallbacks[0]?.pending, true);
+    assert.equal(summary.fallbacks[1]?.pending, true);
+    assert.equal(summary.fallbacks[2]?.pending, false);
   });
 });

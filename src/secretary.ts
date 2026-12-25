@@ -1127,12 +1127,12 @@ export class Secretary {
     return { ...receipt, message };
   }
 
-  async channelDeliveryWarning(id: string, text: string) {
-    await (await this.requireSlot(id)).append({ role: 'system', text });
+  async channelDeliveryWarning(id: string, text: string, channelDelivery?: SecretaryMessage['channelDelivery']) {
+    await (await this.requireSlot(id)).append({ role: 'system', kind: 'channel-delivery-warning', text, channelDelivery });
   }
 
-  async channelDeliveryFailed(id: string, text: string) {
-    await (await this.requireSlot(id)).append({ role: 'system', kind: 'channel-delivery-failed', text });
+  async channelDeliveryFailed(id: string, text: string, channelDelivery?: SecretaryMessage['channelDelivery']) {
+    await (await this.requireSlot(id)).append({ role: 'system', kind: 'channel-delivery-failed', text, channelDelivery });
   }
   async openDesktop(id: string) { return (await this.requireSlot(id)).openDesktop(); }
   async start(id: string) { return (await this.requireSlot(id)).start(); }

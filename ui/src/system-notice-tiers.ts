@@ -35,6 +35,7 @@ export type SecretaryNoticeSubtype =
   | "recovery"
   | "turn-failed"
   | "channel-delivery-failed"
+  | "channel-delivery-warning"
   | "escalation"
   | "quota-low"
   | "quota-exhausted"
@@ -144,8 +145,7 @@ const GROUP_IDLE_ROUTINE_RE =
 const GROUP_FALLBACK_HANDOFF_RE =
   /已(?:自动|手动)?切换至备选身份|建议切换至备选身份|已(?:自动)?切回原身份|原身份.+已恢复|当前身份额度已恢复|^成员会话已换代\s*·/;
 const GROUP_NEVER_HIDE_COLLAB_RE = /用户已批准|组队方案/;
-const GROUP_LIFECYCLE_COLLAB_RE =
-  /自动收口|已暂停闲置成员|项目组已(?:创建|暂停|恢复|归档|结项|重新打开|启用|停用)|成员.*已(?:加入|添加|移除|启动|停止|重启|启用|停用|更新)|空闲监控已|泳道.*已更新/;
+const GROUP_LIFECYCLE_COLLAB_RE = /自动收口/;
 
 function isHideableGroupCollabNotice(text: string): boolean {
   if (!text || GROUP_NEVER_HIDE_COLLAB_RE.test(text)) return false;
@@ -161,6 +161,7 @@ export function resolveSecretaryNoticeHideCategory(
     case "scheduled-task":
       return "routine";
     case "channel-delivery-failed":
+    case "channel-delivery-warning":
       return "channel-delivery";
     case "recovery":
       return "handoff";
@@ -187,6 +188,55 @@ export function resolveGroupNoticeHideCategory(
     default:
       return null;
   }
+}
+
+export function formatLocalizedChannelDeliveryBody(
+  msg: Pick<SecretaryMessage, "text" | "channelDelivery">,
+): string {
+  const info = msg.channelDelivery;
+  if (!info) return msg.text;
+  const rawChannelName = info.channelName?.trim();
+  const localizedChannelName =
+    rawChannelName === "WeChat" || rawChannelName === "微信"
+      ? t("written.channel.wechatName", "微信")
+      : rawChannelName;
+  const channelLabel =
+    [localizedChannelName, info.accountLabel?.trim()].filter(Boolean).join(" · ") ||
+    t("written.channel.defaultName", "外部渠道");
+  if (info.code === "WECHAT_REPLY_WINDOW_EXPIRED") {
+    return info.muted
+      ? t(
+          "written.channel.wechatWindowExpiredMuted",
+          "「{channel}」超过 2 小时未收到你的新消息，回复窗口已失效，同类失败已暂停重复提醒。请先在微信向机器人发送一条消息，收到后将自动恢复回推。",
+          { channel: channelLabel },
+        )
+      : t(
+          "written.channel.wechatWindowExpired",
+          "「{channel}」超过 2 小时未收到你的新消息，回复窗口已失效。请先在微信向机器人发送一条消息后重试。",
+          { channel: channelLabel },
+        );
+  }
+  if (info.code === "WECHAT_SESSION_EXPIRED") {
+    return info.muted
+      ? t(
+          "written.channel.wechatSessionExpiredMuted",
+          "「{channel}」登录已过期，无法继续回推，同类失败已暂停重复提醒。请前往外部渠道设置重新扫码登录，恢复连接后自动解除静音。",
+          { channel: channelLabel },
+        )
+      : t(
+          "written.channel.wechatSessionExpired",
+          "「{channel}」登录已过期，无法继续回推。请前往外部渠道设置重新扫码登录。",
+          { channel: channelLabel },
+        );
+  }
+  if (info.muted && info.reason?.trim()) {
+    return t(
+      "written.channel.deliveryFailedMutedGeneric",
+      "「{channel}」回推失败（{reason}），同类失败已暂停重复提醒；收到新入站消息或恢复连接后自动解除。",
+      { channel: channelLabel, reason: info.reason.trim() },
+    );
+  }
+  return msg.text;
 }
 
 export function resolveActionResultStatus(
@@ -325,6 +375,17 @@ export function classifySecretarySystemNotice(
       tier: 3,
       variant: "error",
       subtype: "channel-delivery-failed",
+      foldGroup: null,
+      lowNoiseHideable: false,
+      neverFold: true,
+    };
+  }
+
+  if (msg.kind === "channel-delivery-warning") {
+    return {
+      tier: 3,
+      variant: "warn",
+      subtype: "channel-delivery-warning",
       foldGroup: null,
       lowNoiseHideable: false,
       neverFold: true,

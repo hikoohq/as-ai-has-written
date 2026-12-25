@@ -292,7 +292,9 @@ export function mergeSavedTemplateItem(
 
 /**
  * Extracts a concise, deduplicated list of primary models used/recommended by a local group template (#100).
- * Reads bound local identity models first, then falls back to `identityHint.model`, capping at `maxModels` + `+N`.
+ * Reads bound local identity models first (named identities indexed separately from native engines so a named
+ * identity never hijacks a native-engine seat's model — BULL-8), then falls back to `identityHint.model`,
+ * capping at `maxModels` + `+N`.
  */
 export function summarizeTemplateCardModels(
   members: readonly GroupMember[],
@@ -300,13 +302,17 @@ export function summarizeTemplateCardModels(
   maxModels = 3,
 ): string[] {
   const byIdentityId = new Map<string, IdentityOption>();
-  const byHarnessId = new Map<string, IdentityOption>();
+  const byNativeHarnessId = new Map<string, IdentityOption>();
   for (const item of identities) {
-    if (item.ref?.identity?.trim() && !byIdentityId.has(item.ref.identity.trim())) {
-      byIdentityId.set(item.ref.identity.trim(), item);
+    const namedId = item.ref?.identity?.trim();
+    if (namedId) {
+      if (!byIdentityId.has(namedId)) byIdentityId.set(namedId, item);
+      continue;
     }
-    const hId = item.ref?.harness?.trim() || item.harnessId?.trim();
-    if (hId && !byHarnessId.has(hId)) byHarnessId.set(hId, item);
+    const nativeHarnessId = item.ref?.harness?.trim();
+    if (nativeHarnessId && !byNativeHarnessId.has(nativeHarnessId)) {
+      byNativeHarnessId.set(nativeHarnessId, item);
+    }
   }
   const seen = new Set<string>();
   const unique: string[] = [];
@@ -314,7 +320,7 @@ export function summarizeTemplateCardModels(
     const matched = member.identity?.trim()
       ? byIdentityId.get(member.identity.trim())
       : member.harness?.trim()
-        ? byHarnessId.get(member.harness.trim())
+        ? byNativeHarnessId.get(member.harness.trim())
         : undefined;
     const rawModel = matched?.model?.trim() || member.identityHint?.model?.trim() || "";
     if (!rawModel) continue;
@@ -328,9 +334,10 @@ export function summarizeTemplateCardModels(
 }
 
 /**
- * Formats a local group template card's plain-language summary and concise model/readiness line (#100):
+ * Formats a local group template card's plain-language summary and concise model overview (#100):
  * - When `description` is blank, never concatenates internal member nicknames;
- * - Combines extracted model overview with pending / fallback-ready seat status.
+ * - Keeps seat pending/fallback status exclusively in the card `status` badge (single source of truth — BULL-9/BEAR-3);
+ * - Splits trailing `+N` overflow out so narrow cards never clip the overflow count (BEAR-7).
  */
 export function formatTemplateCardOverview(params: {
   description?: string;
@@ -338,21 +345,24 @@ export function formatTemplateCardOverview(params: {
   identities: readonly IdentityOption[];
   pendingSetup: TemplatePendingSetupSummary;
   en: boolean;
-}): { summary: string; compositionText?: string; models: string[] } {
+}): {
+  summary: string;
+  compositionText?: string;
+  modelText?: string;
+  overflowCount?: string;
+  models: string[];
+} {
   const summary =
     params.description?.trim() ||
     t("written.templates.defaultSummary", "包含 {n} 个协作岗位，可直接实例化为独立项目组。", {
       n: params.members.length,
     });
   const models = summarizeTemplateCardModels(params.members, params.identities, 3);
-  const modelText = formatGroupTemplateModelSummary(models, params.en);
-  const seatStatus = params.pendingSetup.hasPending
-    ? params.pendingSetup.hasBlocked
-      ? t("written.templates.seatPendingShort", "待配 {n} 席", { n: params.pendingSetup.blockedCount })
-      : t("written.templates.seatFallbackReadyShort", "替补就绪 {n} 席", {
-          n: params.pendingSetup.fallbackReadyCount,
-        })
-    : undefined;
-  const compositionText = [modelText, seatStatus].filter(Boolean).join(" · ") || undefined;
-  return { summary, compositionText, models };
+  const last = models[models.length - 1];
+  const hasOverflow = Boolean(last && /^\+\d+$/.test(last));
+  const visibleModels = hasOverflow ? models.slice(0, -1) : models;
+  const overflowCount = hasOverflow ? last : undefined;
+  const modelText = formatGroupTemplateModelSummary(visibleModels, params.en);
+  const compositionText = modelText ? (overflowCount ? `${modelText} ${overflowCount}` : modelText) : undefined;
+  return { summary, compositionText, modelText, overflowCount, models };
 }

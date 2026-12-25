@@ -529,7 +529,17 @@ export type RelayThreadSummary = RawRelayThreadSummary & {
   lastCompletedSeq?: number;
   lastCompletedAt?: string;
 };
-export type SecretaryMessage = RawSecretaryMessage & {
+export interface SecretaryChannelDeliveryNotice {
+  code?: string;
+  channelName?: string;
+  accountLabel?: string;
+  reason?: string;
+  muted?: boolean;
+}
+
+export type SecretaryMessage = Omit<RawSecretaryMessage, "kind"> & {
+  kind?: RawSecretaryMessage["kind"] | "channel-delivery-warning";
+  channelDelivery?: SecretaryChannelDeliveryNotice;
   anchorSeq?: number;
   attachments?: ChatAttachmentItem[];
   mediaAttachments?: SecretaryMediaAttachment[];

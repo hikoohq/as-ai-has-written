@@ -1100,7 +1100,9 @@ export class SecretarySlot {
   }
 
   async switchFallback(config: SecretaryConfig, binding: FallbackBinding, message: string,
-    { automatic = false, approvalId, keepStopped = false }: { automatic?: boolean; approvalId?: string; keepStopped?: boolean } = {}) {
+    { automatic = false, approvalId, keepStopped = false, noticeKind }: {
+      automatic?: boolean; approvalId?: string; keepStopped?: boolean; noticeKind?: 'recovery';
+    } = {}) {
     await this.withFallbackRotation(config, async (epoch, throughSeq) => {
       const live = await this.fallbackSessionStatus(config);
       try {
@@ -1149,13 +1151,13 @@ export class SecretarySlot {
         throw error;
       }
       this.fallbackPaused = false;
-      await this.append({ role: 'system', text: message }).catch(error => this.log(error));
+      await this.append({ role: 'system', kind: noticeKind, text: message }).catch(error => this.log(error));
       if (config.fallbackRun?.stopped) await this.queueBootRecovery(epoch).catch(error => this.log(error));
     }, { checkApprovals: true, kickOnFailure: !automatic, approvalId, deferForApproval: automatic && binding.runtimeFailure });
     return this.state();
   }
 
-  async updateFallbackRun(config: SecretaryConfig, run: FallbackRun, message: string) {
+  async updateFallbackRun(config: SecretaryConfig, run: FallbackRun, message: string, noticeKind?: 'recovery') {
     const stopping = run.stopped === true && !config.fallbackRun?.stopped;
     const commit = async (epoch: number) => {
       if (stopping) await this.fallbackSessionStatus(config);
@@ -1172,7 +1174,7 @@ export class SecretarySlot {
           this.sessionMetrics = stripSessionSpeed(this.sessionMetrics);
           this.problem = undefined;
         }
-        await this.item.appendChat({ role: 'system', text: message }).catch(error => this.log(error));
+        await this.item.appendChat({ role: 'system', kind: noticeKind, text: message }).catch(error => this.log(error));
       }));
       this.changed();
       if (stopping) await this.sessionQueue.run(() => this.close(config.sessionId)).catch(error => this.log(error));

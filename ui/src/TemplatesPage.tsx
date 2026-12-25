@@ -387,7 +387,7 @@ export function TemplatesPage({
       if (filter.sort === "members") return b.members.length - a.members.length || a.name.localeCompare(b.name);
       return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
     });
-  }, [templates, filter]);
+  }, [templates, filter, catalog.identities]);
 
   const selectedTemplate = useMemo(() => {
     if (creatingNew) return null;
@@ -635,10 +635,20 @@ export function TemplatesPage({
             }
         : undefined,
       summary: overview.summary,
-      composition: overview.compositionText ? (
-        <p className="market-card-composition" title={overview.compositionText}>
-          {overview.compositionText}
-        </p>
+      composition: overview.modelText ? (
+        overview.overflowCount ? (
+          <p
+            className="market-card-composition written-tpl-composition--with-overflow"
+            title={overview.compositionText}
+          >
+            <span className="written-tpl-composition-text">{overview.modelText}</span>
+            <span className="written-tpl-composition-overflow">{overview.overflowCount}</span>
+          </p>
+        ) : (
+          <p className="market-card-composition" title={overview.compositionText}>
+            {overview.modelText}
+          </p>
+        )
       ) : undefined,
       tags: hasUserTags ? undefined : roleTags,
       footer: hasUserTags ? (

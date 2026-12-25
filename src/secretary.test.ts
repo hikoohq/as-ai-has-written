@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { internalError, notFound, timeoutError, unavailable, type HarnessNativeCommand, type HarnessSessionStatus,
+import { failedPrecondition, internalError, notFound, timeoutError, unavailable, type HarnessNativeCommand, type HarnessSessionStatus,
   type WorkspaceInspectTargetsInput, type WorkspaceInspectTargetsResult } from '@hikoo-core/ai-law-contracts';
 import { appendEvent, createWorkspace, readGroup, readResource, workspacePaths, writeGroup, writeResource,
   type Document, type GroupEvent } from '@hikoo-core/ai-scroll-spec';
@@ -32,6 +32,21 @@ import { deferred, fixtureContext, fixtureHost, fixturePlugin, groupCaller, logg
   secretaryFixture as fixture, secretaryGroup as group, secretaryIdle as idle, until } from '../testing/groups.js';
 
 const forbidden = { code: 'FORBIDDEN' };
+
+function withNoticeLocale(locale?: 'en') {
+  const plugin = createAsAiHasWrittenPlugin();
+  return { ...plugin, activate(context: Parameters<typeof plugin.activate>[0]) {
+    const call = context.host.callCapability;
+    return plugin.activate({ ...context, host: { ...context.host, async callCapability<T>(...args: Parameters<typeof call>) {
+      if (args[1] === 'secretary.delegate' && args[2]?.method === 'preferences.get') {
+        assert.deepEqual(args, ['hikoo.core', 'secretary.delegate', { target: 'host', method: 'preferences.get' }, { pluginId: 'vortex.core' }]);
+        if (!locale) throw unavailable('Preferences are unavailable.');
+        return { locale } as T;
+      }
+      return call<T>(...args);
+    } } });
+  } };
+}
 
 test('secretary promotes only the named message and preserves interrupted streaming text', async t => {
   const f = await fixture(t, { writer: {} }), call = Members.prototype.call;
@@ -2142,15 +2157,16 @@ test('hot reload adopts an attached live session, and explicit stop, failed resu
   assert.equal((await f.secretary(secretaryId, 'session.reset')).session.metrics, undefined);
 });
 test('session alerts use display names and resolve when the secretary starts again', async t => {
-  const f = await fixture(t, { chief: { name: '助理 · {identity}' } });
+  const f = await fixture(t, { chief: { name: '助理 · {identity}' } }, undefined, withNoticeLocale('en'));
   const { id: memberSessionId } = await f.rpc<{ id: string }>('members.start', { workspaceId: 'main', memberId: 'lead' });
   const memberKey = 'system:written:session:member:main:lead';
   f.live.delete(memberSessionId);
   f.emit(memberSessionId, { type: 'session-closed', reason: 'Fixture disconnected.' });
   await until(() => f.called('notifications.upsert').some(params => params.dedupKey === memberKey));
   const memberNotice = f.called('notifications.upsert').find(params => params.dedupKey === memberKey);
-  assert.equal(memberNotice?.body, '项目组「Project」的成员「Lead」会话需要检查。');
-  assert.deepEqual(memberNotice?.actions, [{ kind: 'navigate', label: '查看群聊',
+  assert.deepEqual([memberNotice?.title, memberNotice?.body],
+    ['Member session problem', 'The session for “Lead” in “Project” needs attention.']);
+  assert.deepEqual(memberNotice?.actions, [{ kind: 'navigate', label: 'Open group chat',
     payload: { pageId: 'written-chat', section: 'chat', workspaceId: 'main' } }]);
   await f.rpc('members.start', { workspaceId: 'main', memberId: 'lead' });
   await until(() => f.called('notifications.resolve').some(params => params.dedupKey === memberKey));
@@ -2162,24 +2178,25 @@ test('session alerts use display names and resolve when the secretary starts aga
   await until(() => f.called('notifications.upsert').some(params => params.dedupKey === dedupKey));
   const [notice] = f.called('notifications.upsert').filter(params => params.dedupKey === dedupKey);
   assert.equal(notice.category, 'system');
-  assert.equal(notice.body, '秘书「助理 · Worker」的会话需要检查。');
-  assert.deepEqual(notice.actions, [{ kind: 'navigate', label: '查看秘书',
+  assert.deepEqual([notice.title, notice.body], ['Secretary session problem', 'The session for secretary “助理 · Worker” needs attention.']);
+  assert.deepEqual(notice.actions, [{ kind: 'navigate', label: 'Open secretary',
     payload: { pageId: 'written-chat', section: 'chat', secretaryId: 'chief' } }]);
   await f.start('chief');
   await until(() => f.called('notifications.resolve').some(params => params.dedupKey === dedupKey));
 });
 
 test('a secretary escalation opens the secretary conversation and resolves when the group resumes', async t => {
-  const f = await fixture(t, { chief: {} }), workspaceId = 'main', secretaryId = 'chief';
+  const f = await fixture(t, { chief: {} }, undefined, withNoticeLocale('en')), workspaceId = 'main', secretaryId = 'chief';
   await f.bind(secretaryId, workspaceId);
   const { session } = await f.start(secretaryId);
   const notify = (summary: string) => f.tool(session.recordId!, 'escalate_to_user', { workspaceId, summary });
   const key = 'system:written:idle:main:secretary:chief';
   const notices = () => f.called('notifications.upsert').filter(row => row.dedupKey === key);
   const resolved = () => f.called('notifications.resolve').filter(row => row.dedupKey === key);
-  await notify('Please review the pending release');
+  await notify('请确认发布内容');
   await until(() => notices().length === 1);
-  assert.deepEqual(notices()[0].actions, [{ kind: 'navigate', label: '查看秘书',
+  assert.deepEqual([notices()[0].title, notices()[0].body], ['Secretary needs your attention', '“Project” — 请确认发布内容']);
+  assert.deepEqual(notices()[0].actions, [{ kind: 'navigate', label: 'Open secretary',
     payload: { pageId: 'written-chat', section: 'chat', secretaryId } }]);
   await f.rpc('chat.send', { workspaceId, text: 'Release reviewed.' });
   await until(() => resolved().length === 1);
@@ -2191,7 +2208,7 @@ test('a secretary escalation opens the secretary conversation and resolves when 
 
 test('an L2 idle notification follows a secretary handoff and resolves on dismissal', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
-  const f = await fixture(t, { chief: {} }), workspaceId = 'main', secretaryId = 'chief', escalatedId = 'current-alert';
+  const f = await fixture(t, { chief: {} }, undefined, withNoticeLocale()), workspaceId = 'main', secretaryId = 'chief', escalatedId = 'current-alert';
   await f.bind(secretaryId, workspaceId);
   const { session } = await f.start(secretaryId);
   await f.rpc('members.start', { workspaceId, memberId: 'lead' });
@@ -2207,6 +2224,7 @@ test('an L2 idle notification follows a secretary handoff and resolves on dismis
   const alerts = () => f.called('notifications.upsert').filter(row => row.dedupKey === key);
   t.mock.timers.tick(15_000);
   await until(() => alerts().length === 1);
+  assert.deepEqual([alerts()[0].title, alerts()[0].body], ['项目组超时空闲', '「Project」正在等待下一步安排。']);
   assert.deepEqual(alerts()[0].actions, [{ kind: 'navigate', label: '查看项目组', payload: { pageId: 'written-chat', section: 'chat', workspaceId } }]);
   await f.tool(session.recordId!, 'escalate_to_user', { workspaceId, escalatedId, summary: 'Needs attention' });
   await until(() => alerts().length === 2);
@@ -2214,6 +2232,36 @@ test('an L2 idle notification follows a secretary handoff and resolves on dismis
   assert.notEqual(alerts()[0].fingerprint, alerts()[1].fingerprint);
   await f.rpc('idle.dismiss', { workspaceId, escalatedId });
   await until(() => f.called('notifications.resolve').some(row => row.dedupKey === key));
+});
+
+test('an unattended lead stall opens the group chat and resolves on pause or deletion', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = await fixture(t);
+  const removed = await f.workspace('remove');
+  for (const root of [f.root, removed]) {
+    const { events } = workspacePaths(root);
+    await appendEvent(events, { type: 'message', from: 'user', text: 'Review pending', mentions: ['lead'],
+      rootUserMessageId: 'review', id: 'review', seq: 1, ts: stamp });
+    await appendEvent(events, { type: 'delivery', messageId: 'review', to: 'lead', status: 'queued',
+      auto: false, id: 'queued', seq: 2, ts: stamp });
+  }
+  const pausedKey = 'system:written:idle:main:stalled:lead', removedKey = 'system:written:idle:remove:stalled:lead';
+  const notices = () => f.called('notifications.upsert').filter(row => row.dedupKey === pausedKey || row.dedupKey === removedKey);
+  t.mock.timers.tick(15_000);
+  await until(() => notices().length === 2);
+  for (const notice of notices()) {
+    const workspaceId = notice.dedupKey === pausedKey ? 'main' : 'remove';
+    assert.deepEqual([notice.title, notice.category, notice.fingerprint], ['成员投递停滞', 'system', 'stalled-lead-1']);
+    assert.deepEqual(notice.actions, [{ kind: 'navigate', label: '查看项目组',
+      payload: { pageId: 'written-chat', section: 'chat', workspaceId } }]);
+  }
+  await f.rpc('groups.setLifecycle', { workspaceId: 'main', lifecycle: 'paused' });
+  await f.rpc('groups.delete', { workspaceId: 'remove' });
+  await until(() => {
+    const keys = f.called('notifications.resolve').map(row => row.dedupKey);
+    return keys.includes(pausedKey) && keys.includes(removedKey);
+  });
+  assert.equal(notices().length, 2);
 });
 
 test('live secretary adoption applies buffered starts, terminal events and commands in order', async t => {
@@ -2620,6 +2668,39 @@ test('host identity migration pins only seats and secretaries currently using th
   await writeResource(home, 'identity', 'worker', { permissionMode: undefined });
   await f.start('old');
   assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'read-only');
+});
+
+test('secretary persists typed channel warnings and failures with their delivery details', async t => {
+  const pluginId = 'fixture-channel', accountLabel = 'Ops';
+  const f = await fixture(t, { writer: {} }, {
+    id: pluginId,
+    call(method, params) {
+      if (method === 'channel.status') return { pluginId, displayName: 'Fixture', accounts: [
+        { accountId: 'desk', label: accountLabel, enabled: true, secretaryId: 'writer',
+          bindings: [{ externalChatId: 'private', target: { kind: 'secretary' } }] },
+      ] };
+      assert.equal(method, 'channel.deliver');
+      if (params.text === 'reply-with-warning')
+        return { delivered: true, externalMessageIds: ['sent'], warnings: ['Attachment shared as a link.'] };
+      throw failedPrecondition('private provider message', { code: 'NOT_SENT', deliveryUncertain: false });
+    },
+  });
+  const { session } = await f.start('writer');
+  const warning = 'Fixture · Attachment shared as a link.';
+  const failure = 'Fixture · Ops · 回复没发出，所选服务暂未接收请求。';
+  for (const [reply, text] of [['reply-with-warning', warning], ['reply-with-failure', failure]]) {
+    f.emit(session.sessionId!, { type: 'async-reply', replyId: reply, text: reply });
+    await until(async () => (await f.state('writer')).chat.some(row => row.role === 'system' && row.text === text));
+  }
+  const { chat } = await f.state('writer');
+  const delivery = chat.filter(row => row.text === warning || row.text === failure);
+  assert.deepEqual(delivery.map(({ kind, text, channelDelivery }) => ({ kind, text, channelDelivery })), [
+    { kind: 'channel-delivery-warning', text: warning, channelDelivery: { channelName: 'Fixture', accountLabel, reason: warning, muted: false } },
+    { kind: 'channel-delivery-failed', text: failure,
+      channelDelivery: { code: 'NOT_SENT', channelName: 'Fixture', accountLabel, reason: '所选服务暂未接收请求', muted: true } },
+  ]);
+  await f.reload();
+  assert.deepEqual((await f.state('writer')).chat.filter(row => row.text === warning || row.text === failure), delivery);
 });
 
 test('secretary persists async-reply idempotently, forwards to channels, updates metrics, and leaves pending queue untouched', async t => {

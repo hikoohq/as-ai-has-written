@@ -29,7 +29,12 @@ import {
   buildHideSystemNoticesMenuItem,
   buildSystemNoticeHideAction,
   formatHiddenSystemNoticesSummary,
+  GROUP_NOTICE_HIDE_CATEGORIES,
 } from "./SystemNoticeToggle.js";
+import {
+  classifySecretarySystemNotice,
+  formatLocalizedChannelDeliveryBody,
+} from "./system-notice-tiers.js";
 
 function createMemoryStorage() {
   const map = new Map<string, string>();
@@ -359,10 +364,22 @@ test("category hiding filters only the 4 hideable categories and never hides app
 
   // Enabling each category hides its matching notices.
   assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "channel-delivery-failed", text: "微信 2 小时回复窗口已失效" }, ["channel-delivery"]), true);
+  // BULL-6: structured channel-delivery-warning classifies as Tier 3 warn & maps to channel-delivery
+  const warnClass = classifySecretarySystemNotice({ role: "system", kind: "channel-delivery-warning", text: "Slack 附件分享提示" });
+  assert.equal(warnClass?.tier, 3);
+  assert.equal(warnClass?.variant, "warn");
+  assert.equal(warnClass?.subtype, "channel-delivery-warning");
+  assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "channel-delivery-warning", text: "Slack 附件分享提示" }, ["channel-delivery"]), true);
+  assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "channel-delivery-warning", text: "Slack 附件分享提示" }, DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES), false);
+  // BULL-7: structured recovery auto-restore notice hides under handoff
+  assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "recovery", text: "小安 的原身份 dragon 额度已恢复健康，已自动切回原身份。" }, ["handoff"]), true);
   assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "recovery", text: "会话已换代" }, ["handoff"]), true);
   assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "action-result", text: "自动执行回执" }, ["collab"]), true);
   assert.equal(isGroupSystemNoticeHidden({ from: "system", text: "已自动切换至备选身份 猫猫" }, ["handoff"]), true);
-  assert.equal(isGroupSystemNoticeHidden({ from: "system", text: "项目组已自动收口并暂停闲置成员" }, ["collab"]), true);
+  assert.equal(isGroupSystemNoticeHidden({ from: "system", text: "项目进度已完成，成员均已停机，项目组已自动收口。" }, ["collab"]), true);
+  // BEAR-5: fabricated non-existent group strings must NOT be matched as hideable collab, and group toggle omits channel-delivery
+  assert.equal(isGroupSystemNoticeHidden({ from: "system", text: "成员小猫已更新工作区权限" }, ["collab"]), false);
+  assert.deepEqual(GROUP_NOTICE_HIDE_CATEGORIES, ["routine", "handoff", "collab"]);
 
   // Negative invariants: even with ALL 4 categories hidden, critical/approval/unknown/real messages stay visible!
   const neverHideSecretary = [
@@ -411,6 +428,43 @@ test("category hiding filters only the 4 hideable categories and never hides app
     assert.equal(enAct?.label, "Hide this type");
     assert.match(enAct?.title ?? "", /Channel delivery alerts/);
     assert.equal(/[\u4e00-\u9fff]/.test(`${enAct?.label ?? ""} ${enAct?.title ?? ""}`), false);
+
+    // BULL-10: structured channelDelivery localizes WeChat 2h & session-expired guidance cleanly in EN without CJK leak
+    const enWindow = formatLocalizedChannelDeliveryBody({
+      text: "旧中文兜底文案",
+      channelDelivery: { code: "WECHAT_REPLY_WINDOW_EXPIRED", channelName: "WeChat", accountLabel: "ops", muted: true },
+    });
+    assert.match(enWindow, /Reply window expired/);
+    assert.match(enWindow, /WeChat · ops/);
+    assert.equal(/[\u4e00-\u9fff]/.test(enWindow), false, `EN WeChat guidance must not leak CJK: ${enWindow}`);
+
+    const enSession = formatLocalizedChannelDeliveryBody({
+      text: "旧中文登录过期",
+      channelDelivery: { code: "WECHAT_SESSION_EXPIRED", channelName: "微信", muted: true },
+    });
+    assert.match(enSession, /Sign-in expired/);
+    assert.match(enSession, /WeChat/);
+    assert.equal(/[\u4e00-\u9fff]/.test(enSession), false, `EN session guidance must not leak CJK: ${enSession}`);
+
+    // Unverified / partial-delivery / warning payloads without code & muted keep original text verbatim
+    assert.equal(
+      formatLocalizedChannelDeliveryBody({
+        text: "Slack · attachment warning",
+        channelDelivery: { channelName: "Slack", reason: "Slack · attachment warning", muted: false },
+      }),
+      "Slack · attachment warning",
+    );
+
+    // ZH localizes "WeChat" channel label naturally
+    i18n.set("zh-CN");
+    const zhWindow = formatLocalizedChannelDeliveryBody({
+      text: "fallback",
+      channelDelivery: { code: "WECHAT_REPLY_WINDOW_EXPIRED", channelName: "WeChat", accountLabel: "ops", muted: true },
+    });
+    assert.match(zhWindow, /「微信 · ops」超过 2 小时/);
+
+    // Legacy message without structured channelDelivery keeps original text verbatim
+    assert.equal(formatLocalizedChannelDeliveryBody({ text: "Legacy notice" }), "Legacy notice");
   } finally {
     i18n.set(prevLocale);
   }

@@ -218,7 +218,7 @@ export class SecretaryFallback {
             const name = secretaryDisplayName(config, resolveMemberIdentityName(config, context.catalog.resources));
             try {
               await slot.switchFallback(config, { ref: status.origin }, `${name} 的原身份 ${status.originLabel} 额度已恢复健康，已自动切回原身份。`,
-                { automatic: true, keepStopped: session.state === 'stopped' && !stopped });
+                { automatic: true, keepStopped: session.state === 'stopped' && !stopped, noticeKind: 'recovery' });
               this.cooldown.clear(secretaryId);
               this.runtime.reset(secretaryId);
               return false;
@@ -256,7 +256,8 @@ export class SecretaryFallback {
           return false;
         }
         if (mode === 'prompt' && status?.originRecovered && !run.recoveryNotified) {
-          await slot.updateFallbackRun(config, { ...run, recoveryNotified: true }, `${name} 的原身份 ${status.originLabel} 已恢复，可切回原身份。`);
+          await slot.updateFallbackRun(config, { ...run, recoveryNotified: true },
+            `${name} 的原身份 ${status.originLabel} 已恢复，可切回原身份。`, 'recovery');
         }
       } catch (error) {
         if (trigger === 'start' && isVortexError(error) && error.details?.code === 'HARNESS_UNCONFIGURED') throw error;

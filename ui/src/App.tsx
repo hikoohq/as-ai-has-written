@@ -77,8 +77,9 @@ import { SecretaryPage } from "./SecretaryPage.js";
 import { SectionHost } from "./SectionHost.js";
 import {
   pickFallbackSecretaryId,
-  reconcileChatSecretarySelection,
+  reconcileCatalogChatSelection,
   resolveRemovedSecretaryIds,
+  type PendingExplicitChatFocus,
 } from "./secretary-convergence.js";
 import { TemplatesPage } from "./TemplatesPage.js";
 import {
@@ -530,7 +531,10 @@ export function App() {
     unreadTrackerRef.current?.setViewContext({ detailVisible: nextVisible });
   }, []);
 
+  const catalogFetchEpochRef = useRef(0);
+  const pendingExplicitChatFocusRef = useRef<PendingExplicitChatFocus | null>(null);
   const handleUserSelectChatId = useCallback((nextId: string | null, opts?: { openDetail?: boolean; reveal?: boolean }) => {
+    pendingExplicitChatFocusRef.current = null;
     setChatSelectedId(nextId);
     if (opts?.reveal) setChatRevealSeq((n) => n + 1);
     const nextDetailVisible = opts?.openDetail ? true : chatDetailVisibleRef.current;
@@ -664,6 +668,10 @@ export function App() {
       }
     }
     if (isResumeSeat && payload.workspaceId && payload.itemId) {
+      pendingExplicitChatFocusRef.current = {
+        selectionId: payload.workspaceId,
+        requestedAtEpoch: catalogFetchEpochRef.current,
+      };
       setChatSelectedId(payload.workspaceId);
       setChatRevealSeq((n) => n + 1);
       stripResumeSeatFromHash();
@@ -709,7 +717,12 @@ export function App() {
       } else if (payload.tab === "relay") {
         if (payload.workspaceId && payload.itemId) {
           pendingRelayNavRef.current = null;
-          setChatSelectedId(relaySelection(payload.workspaceId, payload.itemId));
+          const nextRelayId = relaySelection(payload.workspaceId, payload.itemId);
+          pendingExplicitChatFocusRef.current = {
+            selectionId: nextRelayId,
+            requestedAtEpoch: catalogFetchEpochRef.current,
+          };
+          setChatSelectedId(nextRelayId);
           setChatRevealSeq((n) => n + 1);
           setRelaySignal((n) => n + 1);
           void refreshCatalogRef.current?.();
@@ -720,7 +733,12 @@ export function App() {
             : threads[0];
           if (matched) {
             pendingRelayNavRef.current = null;
-            setChatSelectedId(relaySelection(matched.workspaceId, matched.id));
+            const nextRelayId = relaySelection(matched.workspaceId, matched.id);
+            pendingExplicitChatFocusRef.current = {
+              selectionId: nextRelayId,
+              requestedAtEpoch: catalogFetchEpochRef.current,
+            };
+            setChatSelectedId(nextRelayId);
             setChatRevealSeq((n) => n + 1);
             setRelaySignal((n) => n + 1);
           } else if (loadedRef.current) {
@@ -731,7 +749,12 @@ export function App() {
           }
         }
       } else if (payload.secretaryId) {
-        setChatSelectedId(secretarySelection(payload.secretaryId));
+        const nextSecSelection = secretarySelection(payload.secretaryId);
+        pendingExplicitChatFocusRef.current = {
+          selectionId: nextSecSelection,
+          requestedAtEpoch: catalogFetchEpochRef.current,
+        };
+        setChatSelectedId(nextSecSelection);
         setChatRevealSeq((n) => n + 1);
         if (payload.firstTask) {
           prefillSecretaryDraft(payload.secretaryId, payload.firstTask);
@@ -748,6 +771,10 @@ export function App() {
           void refreshCatalogRef.current?.();
         }
       } else if (payload.workspaceId) {
+        pendingExplicitChatFocusRef.current = {
+          selectionId: payload.workspaceId,
+          requestedAtEpoch: catalogFetchEpochRef.current,
+        };
         setChatSelectedId(payload.workspaceId);
         setChatRevealSeq((n) => n + 1);
         if (payload.firstTask) {
@@ -979,6 +1006,7 @@ export function App() {
         let latestResult: CatalogResponse | null = null;
         for (;;) {
           try {
+            const responseEpoch = ++catalogFetchEpochRef.current;
             const secMetricsVerBefore = new Map(secMetricsPatchVerRef.current);
             pendingSecMetricsRef.current.clear();
             const next = await bridge.invoke<CatalogResponse>("groups.list", {});
@@ -1086,27 +1114,23 @@ export function App() {
                 (cliList[0] ? cliGroupSelection(cliList[0].id) : null);
 
               setChatSelectedId((prev) => {
-                const prevCliId = selectedCliGroupId(prev);
-                if (prevCliId) {
-                  if (cliList.some((c) => c.id === prevCliId)) return prev;
-                  if (firstActiveCli) return cliGroupSelection(firstActiveCli.id);
-                  return pickFallback();
-                }
-                const prevRelay = parseRelaySelection(prev);
-                if (prevRelay) {
-                  if (relays.some((t) => t.workspaceId === prevRelay.workspaceId && t.id === prevRelay.threadId)) {
-                    return prev;
-                  }
-                  if (firstActiveRelay) return relaySelection(firstActiveRelay.workspaceId, firstActiveRelay.id);
-                  return pickFallback();
-                }
-                const prevSecId = parseSecretaryId(prev);
-                if (prevSecId) {
-                  return reconcileChatSecretarySelection(prev, secs, archivedKeys, pickFallback);
-                }
-                if (prev && next.groups.some((g) => g.workspaceId === prev)) return prev;
-                if (selectFirst && firstActiveGroup) return firstActiveGroup.workspaceId;
-                return pickFallback();
+                const outcome = reconcileCatalogChatSelection({
+                  prevSelectedId: prev,
+                  responseEpoch,
+                  pendingFocus: pendingExplicitChatFocusRef.current,
+                  groups: next.groups,
+                  secretaries: secs,
+                  relays,
+                  cliGroups: cliList,
+                  archivedKeys,
+                  selectFirst,
+                  firstActiveGroupId: firstActiveGroup?.workspaceId,
+                  firstActiveRelay,
+                  firstActiveCliId: firstActiveCli?.id,
+                  pickFallback,
+                });
+                pendingExplicitChatFocusRef.current = outcome.nextPendingFocus;
+                return outcome.nextSelectedId;
               });
             }
           } catch (err) {

@@ -285,8 +285,6 @@ const WRITTEN_MESSAGES: MessageBundle = {
     "zh-CN": "包含 {n} 个协作岗位，可直接实例化为独立项目组。",
     en: "Includes {n} collaborative roles, ready to instantiate as an independent group.",
   },
-  "written.templates.seatPendingShort": { "zh-CN": "待配 {n} 席", en: "{n} pending" },
-  "written.templates.seatFallbackReadyShort": { "zh-CN": "替补就绪 {n} 席", en: "{n} fallback-ready" },
   "written.templates.metricRoles": { "zh-CN": "岗位", en: "Roles" },
   "written.templates.metricTools": { "zh-CN": "共享工具", en: "Shared Tools" },
   "written.templates.infoBanner": { "zh-CN": "项目组模板是独立蓝图资产：按模板新建项目组是一次性实例化，建后项目组与原模板双向独立、互不影响。", en: "Templates are standalone blueprints: creating a group instantiates a one-time copy that evolves independently." },
@@ -1176,6 +1174,30 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.channel.senderTitle": { "zh-CN": "发送者：{sender}", en: "Sender: {sender}" },
   "written.channel.deliveryFailedAuthor": { "zh-CN": "外部渠道回推失败", en: "Channel Delivery Failed" },
   "written.channel.deliveryFailedTag": { "zh-CN": "回推失败", en: "Delivery Failed" },
+  "written.channel.deliveryWarningAuthor": { "zh-CN": "外部渠道回推提示", en: "Channel Delivery Notice" },
+  "written.channel.deliveryWarningTag": { "zh-CN": "回推提示", en: "Delivery Notice" },
+  "written.channel.defaultName": { "zh-CN": "外部渠道", en: "External channel" },
+  "written.channel.wechatName": { "zh-CN": "微信", en: "WeChat" },
+  "written.channel.wechatWindowExpiredMuted": {
+    "zh-CN": "「{channel}」超过 2 小时未收到你的新消息，回复窗口已失效，同类失败已暂停重复提醒。请先在微信向机器人发送一条消息，收到后将自动恢复回推。",
+    en: "Reply window expired on “{channel}” (>2 hours since your last message); repeated alerts are muted. Send a message to the bot in WeChat to resume automatically.",
+  },
+  "written.channel.wechatWindowExpired": {
+    "zh-CN": "「{channel}」超过 2 小时未收到你的新消息，回复窗口已失效。请先在微信向机器人发送一条消息后重试。",
+    en: "Reply window expired on “{channel}” (>2 hours since your last message). Send a message to the bot in WeChat and try again.",
+  },
+  "written.channel.wechatSessionExpiredMuted": {
+    "zh-CN": "「{channel}」登录已过期，无法继续回推，同类失败已暂停重复提醒。请前往外部渠道设置重新扫码登录，恢复连接后自动解除静音。",
+    en: "Sign-in expired on “{channel}”; repeated alerts are muted. Re-scan the QR code in Channel Settings to resume automatically.",
+  },
+  "written.channel.wechatSessionExpired": {
+    "zh-CN": "「{channel}」登录已过期，无法继续回推。请前往外部渠道设置重新扫码登录。",
+    en: "Sign-in expired on “{channel}”. Re-scan the QR code in Channel Settings.",
+  },
+  "written.channel.deliveryFailedMutedGeneric": {
+    "zh-CN": "「{channel}」回推失败（{reason}），同类失败已暂停重复提醒；收到新入站消息或恢复连接后自动解除。",
+    en: "Delivery failed on “{channel}” ({reason}); repeated alerts are muted until a new inbound message arrives or the connection recovers.",
+  },
   "written.slash.menuAria": { "zh-CN": "斜杠命令", en: "Slash commands" },
   "written.slash.secHikoo": { "zh-CN": "Hikoo 指令", en: "Hikoo Commands" },
   "written.slash.secNative": { "zh-CN": "当前引擎原生指令 · {engine}", en: "Engine Native · {engine}" },
@@ -4062,6 +4084,20 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.fallback.chain.quickDeriveDispatchOnly": {
     "zh-CN": "刚派生的身份属于「仅群聊派发」桌面适配器，不可作为秘书替补；身份已创建但未加入降级梯队。",
     en: "The derived identity uses a dispatch-only desktop adapter and cannot be used as a secretary fallback; it was created but not added to the chain.",
+  },
+  "written.fallback.chain.pillUngranted": { "zh-CN": "未授权", en: "Not trusted" },
+  "written.fallback.chain.pillUnavailable": { "zh-CN": "暂不可用", en: "Unavailable" },
+  "written.fallback.chain.tagUngranted": {
+    "zh-CN": "本机引擎未授权，运行时将跳过",
+    en: "Local engine is not trusted and will be skipped at runtime",
+  },
+  "written.fallback.chain.tagEngineUnavailable": {
+    "zh-CN": "本机引擎暂不可用，运行时将跳过",
+    en: "Local engine is currently unavailable and will be skipped at runtime",
+  },
+  "written.fallback.chain.tagUnavailable": {
+    "zh-CN": "当前配置暂不可用，运行时将跳过",
+    en: "Current configuration is unavailable and will be skipped at runtime",
   },
   "written.memberModal.secRole": { "zh-CN": "岗位定义", en: "Role Definition" },
   "written.memberModal.secRoleSub": { "zh-CN": "先定义本岗位职责、权限边界与记忆模式", en: "Define role responsibilities, permissions, and memory mode first" },

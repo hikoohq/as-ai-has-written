@@ -136,7 +136,8 @@ test('a secretary-handled L2 idle escalation also opens and resolves a notificat
 });
 
 test('a queued message to a stopped lead does not enqueue a reminder to that lead', async t => {
-  for (const secretaryId of [undefined, 'chief']) {
+  for (const decision of ['absent', 'refused', 'accepted'] as const) {
+    const secretaryId = decision === 'absent' ? undefined : 'chief';
     const f = await groupFixture(t, { ...group, secretaryId });
     f.states.set('worker', 'idle');
     const project = await f.store.project(f.workspaceId);
@@ -145,15 +146,25 @@ test('a queued message to a stopped lead does not enqueue a reminder to that lea
       rootUserMessageId: 'request', handledMessageId: 'request' }, 'review');
     await f.store.appendEvent(project, { type: 'delivery', messageId: 'review', to: 'lead', auto: true, status: 'queued' });
     const dispatched: unknown[] = [];
-    const watcher = f.watch({ stalledMinutes: 0, onEscalateToSecretary: async escalation => ({ accepted: true,
+    const alerts = t.mock.fn<NonNullable<NonNullable<ConstructorParameters<typeof IdleWatcher>[3]>['onUserAlert']>>();
+    const watcher = f.watch({ stalledMinutes: 0, onUserAlert: alerts, onEscalateToSecretary: async escalation => ({ accepted: decision === 'accepted',
       start: () => { dispatched.push(escalation); } }) });
     await scanLanes(watcher, f);
     await scanLanes(watcher, f);
     const { events } = await f.snapshot();
     const reminders = events.filter(row => row.type === 'message' && row.from === 'system');
-    assert.deepEqual(reminders.map(row => row.type === 'message' && row.mentions), secretaryId ? [] : [[]]);
-    assert.equal(dispatched.length, secretaryId ? 1 : 0);
+    assert.deepEqual(reminders.map(row => row.type === 'message' && row.mentions), decision === 'accepted' ? [] : [[]]);
+    assert.equal(dispatched.length, decision === 'accepted' ? 1 : 0);
     assert.equal(events.filter(row => row.type === 'delivery' && row.status === 'queued' && row.to === 'lead').length, 1);
+    assert.equal(alerts.mock.callCount(), 1, decision);
+    const [workspaceId, alert, scope] = alerts.mock.calls[0].arguments;
+    assert.deepEqual([workspaceId, scope], [f.workspaceId, 'stalled:lead']);
+    assert.match(alert!.summary!, /lead（未启动，1 条待投递）/);
+    if (decision === 'accepted') assert.match(alert!.escalatedId, /-escalation$/);
+    else assert.equal(alert!.escalatedId, reminders[0].id);
+    f.states.set('lead', 'idle');
+    await scanLanes(watcher, f);
+    assert.deepEqual(alerts.mock.calls.slice(1).map(call => call.arguments), [[f.workspaceId, undefined, 'stalled:lead']]);
   }
 });
 

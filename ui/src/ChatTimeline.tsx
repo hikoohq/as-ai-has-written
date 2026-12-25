@@ -1098,7 +1098,6 @@ export interface ChatTimelineProps {
   chat: ChatListResponse | null;
   previewing?: boolean;
   statuses?: ReadonlyMap<string, MemberStatusItem>;
-  hideSystemNotices?: boolean;
   hiddenNoticeCategories?: readonly SystemNoticeHideCategory[];
   onHideNoticeCategory?: (category: SystemNoticeHideCategory) => void;
   onShowSystemNotices?: () => void;
@@ -1134,8 +1133,7 @@ export function ChatTimeline({
   chat,
   previewing = false,
   statuses,
-  hideSystemNotices = true,
-  hiddenNoticeCategories,
+  hiddenNoticeCategories = DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES,
   onHideNoticeCategory,
   onShowSystemNotices,
   memberAvatars,
@@ -1309,15 +1307,9 @@ export function ChatTimeline({
       queuedPositionByKey.set(`${row.messageId}\0${row.to}`, row.position);
     }
 
-    const effectiveHiddenCategories =
-      hiddenNoticeCategories !== undefined
-        ? hiddenNoticeCategories
-        : hideSystemNotices
-          ? DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES
-          : [];
     const visibleMsgs =
-      effectiveHiddenCategories.length > 0
-        ? activeMsgs.filter((m) => !isGroupSystemNoticeHidden(m, effectiveHiddenCategories, byMsg.get(m.id)))
+      hiddenNoticeCategories.length > 0
+        ? activeMsgs.filter((m) => !isGroupSystemNoticeHidden(m, hiddenNoticeCategories, byMsg.get(m.id)))
         : activeMsgs;
     const hiddenSysCount = activeMsgs.length - visibleMsgs.length;
 
@@ -1349,7 +1341,7 @@ export function ChatTimeline({
       queuedPositionByKey,
       minAnchorRequired,
     };
-  }, [chat?.events, chat?.activeDeliveries, chat?.queuedDeliveries, hideSystemNotices, hiddenNoticeCategories, sessionKey]);
+  }, [chat?.events, chat?.activeDeliveries, chat?.queuedDeliveries, hiddenNoticeCategories, sessionKey]);
 
   const progressive = useProgressiveChatWindow({
     sessionKey,
@@ -1614,7 +1606,7 @@ export function ChatTimeline({
         )}
         {rowItems.length === 0 ? (
           <>
-            {hideSystemNotices && hiddenSystemCount > 0 ? (
+            {hiddenNoticeCategories.length > 0 && hiddenSystemCount > 0 ? (
               <div className="written-sys-hidden-empty" data-system-notices-empty="">
                 <span>{formatHiddenSystemNoticesSummary(hiddenSystemCount)}</span>
                 {onShowSystemNotices && (

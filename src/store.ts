@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, SANDBOX_FILE_SCOPES, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge,
+  alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, SANDBOX_FILE_SCOPES, type CoreIdentityIssue, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge,
 } from '@hikoo-core/ai-law-contracts';
 import { isPathWithin, KeyedSerialQueue, hikooIdSchema, z, parseWithSchema, runProcess } from '@hikoo-core/ai-tide-core';
 import { appendEvent, canonicalSandboxPath, checkId, createWorkspace, createWorkspaceInDefaultDir, inspectRelayCleanupGuard, normalizeUserTags, object, otherWorkspaceLocations, readCatalog, readCursors, readEvents, readGroup, readResource, readUserTagsFile, readWorkspaceFile, RESERVED_GROUP_MEMBER_IDS, resolveIdentity, resolveResourceUserTags, resolveTools, resolveWorkspaceArchived, validateGroup, validateWorkspaceFile, workspacePaths, writeGroup, writeWorkspaceFile, type Catalog, type Cursors, type Document, type Group, type GroupEvent, type GroupMember, type WorkspaceEntry, type WorkspaceRepo, type WorkspaceSandboxPolicy } from '@hikoo-core/ai-scroll-spec';
@@ -12,7 +12,7 @@ import { DEFAULT_GROUP_RULES, memberDisplayName, memberRef, memberTools, type De
 import { ChatEventLog, ChatEventReader, type ChatWindowInput, type InspectChatEvents } from './chat-events.js';
 import { fallbackConfigSchema, fallbackIdentitiesSchema, idleWatchConfigSchema, initialTaskSchema, memberMemoryModeSchema, sessionRotationConfigSchema,
   storedFallbackConfigSchema, workspaceTargetFields, type GroupFallbackConfig, type GroupSessionRotationConfig } from './contract.js';
-import { fallbackOriginSchema, fallbackRunSchema, type FallbackRun } from './fallback.js';
+import { fallbackOriginSchema, fallbackRunSchema, type FallbackHarness, type FallbackRun } from './fallback.js';
 import { parseFallbackIdentityHints, parseMarketIdentityHint, type MarketIdentityHint } from './market-identity-match.js';
 import { prepareOrgChartChange, removeOrgChartFile, type OrgChartChange, type OrgChartGetResult } from './org-chart.js';
 import { readProgress, writeProgressPatch } from './progress.js';
@@ -566,11 +566,13 @@ export class GroupStore {
 
   async list() {
     const generation = this.groupBindingsGen;
-    const [{ workspaces: rawWorkspaces, catalogIssues: workspaceIssues, rows }, catalog, core, tagStore] = await Promise.all([
+    const [{ workspaces: rawWorkspaces, catalogIssues: workspaceIssues, rows }, catalog, core, harnesses, tagStore] = await Promise.all([
       this.workspacesSignature().then(signature => this.scanGroupRows(generation, signature)),
       readCatalog(this.home, ['skill', 'mcp', 'combination']),
       this.host.callCapability<IdentitiesListResult>('hikoo.core', 'identities.list',
         { includeDefault: true, includeResolvedTools: false, includeSystemPrompt: false }),
+      this.host.callCapability<{ harnesses: FallbackHarness[] }>('hikoo.core', 'harnesses.list', {})
+        .then(result => result?.harnesses).catch(() => undefined),
       readUserTagsFile(this.home).catch(() => ({ specVersion: '1' as const, items: {} })),
     ]);
     const { groups, projects, issues: groupIssues, workspaceMetaById } = rows;
@@ -605,16 +607,25 @@ export class GroupStore {
     });
     const catalogIssues = new Map([...workspaceIssues, ...catalog.errors, ...core.issues].map(issue => [`${issue.kind}:${issue.file}`, issue]));
     const issues = [...catalogIssues.values(), ...groupIssues];
+    const harnessIssues = new Map<string, CoreIdentityIssue>();
+    for (const { id, available, granted } of harnesses ?? []) {
+      if (!available || granted === false) harnessIssues.set(id, { severity: 'error',
+        code: granted === false ? 'HARNESS_UNGRANTED' : 'HARNESS_UNAVAILABLE', details: { harnessId: id } });
+    }
     const identities = core.identities.map(({ ref, name, targetId, harnessId, gateway, gatewayName, issues, userTags, pendingSetup,
       avatar, tags, description, accountId, accountPool, permissionMode, model, quotaBuckets, quotaScopeBucket, reasoningEffort, contextWindowTokens, tools,
-      default: isDefault, fromMarket, marketCategories }) => ({
-      ref, name, targetId, harnessId, gateway, gatewayName, issues, userTags, avatar, tags, description, accountId, model, reasoningEffort,
-      ...(pendingSetup !== undefined && { pendingSetup }),
-      ...(quotaBuckets?.length && { quotaBuckets }),
-      ...(quotaScopeBucket && { quotaScopeBucket }), ...(accountPool === true && { accountPool }),
-      ...(permissionMode && permissionMode !== 'inherit' && { legacyPermissionMode: permissionMode }),
-      contextWindowTokens, tools, default: isDefault, fromMarket, marketCategories,
-    }));
+      default: isDefault, fromMarket, marketCategories }) => {
+      const issue = harnessIssues.get(ref.harness ?? harnessId ?? '');
+      return {
+        ref, name, targetId, harnessId, gateway, gatewayName, userTags, avatar, tags, description, accountId, model, reasoningEffort,
+        issues: issue && !issues.some(row => row.code === issue.code) ? [...issues, issue] : issues,
+        ...(pendingSetup !== undefined && { pendingSetup }),
+        ...(quotaBuckets?.length && { quotaBuckets }),
+        ...(quotaScopeBucket && { quotaScopeBucket }), ...(accountPool === true && { accountPool }),
+        ...(permissionMode && permissionMode !== 'inherit' && { legacyPermissionMode: permissionMode }),
+        contextWindowTokens, tools, default: isDefault, fromMarket, marketCategories,
+      };
+    });
     const toolSummary = ({ id, name, targetId, digest }: { id: string; name: string; targetId: string; digest: string }) =>
       ({ id, name, targetId, digest });
     const tools = {

@@ -360,6 +360,7 @@ test('groups.list maps core identity options, labels and tools alongside local t
   const account = { ...native, ref: { identity: 'managed' }, id: 'managed', accountId: 'review-account' };
   const pending = { ...native, ref: { identity: 'pending' }, id: 'pending', harnessId: undefined, targetId: undefined, pendingSetup: true };
   t.mock.method(store.host, 'callCapability', async (capability: string, method: string, params: Document) => {
+    if (method === 'harnesses.list') return { harnesses: [] };
     assert.deepEqual([capability, method, params], ['hikoo.core', 'identities.list',
       { includeDefault: true, includeResolvedTools: false, includeSystemPrompt: false }]);
     return { identities: [identity, account, pending], issues: [issue] };
@@ -404,6 +405,48 @@ test('groups list shares one tag read and the editor fetches identity details on
     { includeDefault: true, includeResolvedTools: false, includeSystemPrompt: false },
     { includeDefault: true, includeResolvedTools: true, includeSystemPrompt: true },
   ]);
+});
+
+test('groups.list projects registered harness availability onto native and named identities', async t => {
+  const { home } = await groupFixture(t);
+  const warning = { code: 'MODEL_UNVERIFIED', severity: 'warning' as const, details: {} };
+  const ungranted = { code: 'HARNESS_UNGRANTED', severity: 'error' as const, details: { harnessId: 'restricted' } };
+  const identities = [
+    { ref: { harness: 'offline' }, issues: [] },
+    { ref: { identity: 'reviewer' }, harnessId: 'offline', issues: [warning] },
+    { ref: { harness: 'restricted' }, harnessId: 'restricted', issues: [] },
+    { ref: { identity: 'restricted-reviewer' }, harnessId: 'restricted', issues: [ungranted] },
+    { ref: { harness: 'ready' }, issues: [] },
+    { ref: { identity: 'ready-reviewer' }, harnessId: 'ready', issues: [warning] },
+    { ref: { identity: 'unregistered' }, harnessId: 'unlisted', issues: [] },
+    { ref: { identity: 'profile-only' }, pendingSetup: true, issues: [] },
+  ];
+  const identitiesReady = deferred();
+  let inventoryStarted = false;
+  let failInventory = false;
+  const host = fixtureHost(async method => {
+    if (method === 'identities.list') {
+      await identitiesReady.promise;
+      return { identities, issues: [] };
+    }
+    assert.equal(method, 'harnesses.list');
+    inventoryStarted = true;
+    if (failInventory) throw new Error('harness inventory unavailable');
+    return { harnesses: [
+      { id: 'offline', available: false },
+      { id: 'restricted', available: false, granted: false },
+      { id: 'ready', available: true },
+    ] };
+  });
+  const store = new GroupStore(home, host);
+  const unavailable = { code: 'HARNESS_UNAVAILABLE', severity: 'error', details: { harnessId: 'offline' } };
+  const issues = async () => (await store.list()).identities.map(row => row.issues);
+  const listing = issues();
+  try { await until(() => inventoryStarted); }
+  finally { identitiesReady.resolve(); }
+  assert.deepEqual(await listing, [[unavailable], [warning, unavailable], [ungranted], [ungranted], [], [warning], [], []]);
+  failInventory = true;
+  assert.deepEqual(await issues(), identities.map(row => row.issues));
 });
 
 test('opendata.changed invalidates a warm groups.list cache before its TTL', async t => {

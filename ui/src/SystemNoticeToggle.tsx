@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   PopoverPortal,
   useAnchoredPopover,
@@ -10,39 +10,18 @@ import { Icon } from "./Icon.js";
 import {
   SYSTEM_NOTICE_HIDE_CATEGORIES,
   hideSystemNoticeCategory,
-  readHideSystemNotices,
   readHiddenSystemNoticeCategories,
-  setHideSystemNotices,
   setHiddenSystemNoticeCategories,
-  subscribeHideSystemNotices,
   subscribeHiddenSystemNoticeCategories,
   toggleHiddenSystemNoticeCategory,
   type SystemNoticeHideCategory,
 } from "./system-notice-pref.js";
 
-export function useHideSystemNotices(): [boolean, (next: boolean | ((prev: boolean) => boolean)) => void] {
-  const [hidden, setHidden] = useState<boolean>(() => readHideSystemNotices());
-  const hiddenRef = useRef(hidden);
-  hiddenRef.current = hidden;
-
-  useEffect(() => {
-    const current = readHideSystemNotices();
-    hiddenRef.current = current;
-    setHidden(current);
-    return subscribeHideSystemNotices((next) => {
-      hiddenRef.current = next;
-      setHidden(next);
-    });
-  }, []);
-
-  const update = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
-    const resolved = typeof next === "function" ? next(hiddenRef.current) : next;
-    hiddenRef.current = resolved;
-    setHideSystemNotices(resolved);
-  }, []);
-
-  return [hidden, update];
-}
+export const GROUP_NOTICE_HIDE_CATEGORIES: readonly SystemNoticeHideCategory[] = [
+  "routine",
+  "handoff",
+  "collab",
+];
 
 export function useHiddenSystemNoticeCategories() {
   const [hiddenCategories, setState] = useState<SystemNoticeHideCategory[]>(() => readHiddenSystemNoticeCategories());
@@ -143,24 +122,21 @@ export function buildHideSystemNoticesMenuItem(
 }
 
 export interface SystemNoticeToggleProps {
-  hiddenCategories?: readonly SystemNoticeHideCategory[];
+  hiddenCategories: readonly SystemNoticeHideCategory[];
+  categories?: readonly SystemNoticeHideCategory[];
   hiddenCount?: number;
   categoryCounts?: Readonly<Partial<Record<SystemNoticeHideCategory, number>>>;
-  onToggleCategory?: (category: SystemNoticeHideCategory) => void;
+  onToggleCategory: (category: SystemNoticeHideCategory) => void;
   onShowAll?: () => void;
-  /** Legacy boolean props kept optional for compatibility. */
-  hidden?: boolean;
-  onToggle?: () => void;
 }
 
 export function SystemNoticeToggle({
   hiddenCategories,
+  categories = SYSTEM_NOTICE_HIDE_CATEGORIES,
   hiddenCount = 0,
   categoryCounts,
   onToggleCategory,
   onShowAll,
-  hidden,
-  onToggle,
 }: SystemNoticeToggleProps) {
   useUiLocale();
   const [open, setOpen] = useState(false);
@@ -171,25 +147,21 @@ export function SystemNoticeToggle({
     matchWidth: false,
   });
 
-  const interactiveCategories = Boolean(hiddenCategories && onToggleCategory);
-  const activeHidden = interactiveCategories ? hiddenCategories!.length > 0 : Boolean(hidden);
   const hiddenSet = useMemo(
-    () => new Set<SystemNoticeHideCategory>(hiddenCategories ?? []),
+    () => new Set<SystemNoticeHideCategory>(hiddenCategories),
     [hiddenCategories],
   );
+  const activeHidden = categories.some((category) => hiddenSet.has(category));
 
   const label = activeHidden
     ? hiddenCount > 0
       ? t("written.chat.systemNoticesHiddenShortCount", "提示已藏 ({count})", { count: hiddenCount })
       : t("written.chat.systemNoticesHiddenShort", "提示已藏")
     : t("written.chat.systemNoticesShort", "系统提示");
-  const title = interactiveCategories
-    ? activeHidden && hiddenCount > 0
+  const title =
+    activeHidden && hiddenCount > 0
       ? t("written.sn.filter.triggerTitleHidden", "按类型隐藏系统提示（本会话已隐藏 {count} 条）", { count: hiddenCount })
-      : t("written.sn.filter.triggerTitle", "按类型筛选或隐藏系统提示")
-    : activeHidden
-      ? t("written.chat.showSystemNoticesTitle", "点击恢复显示系统提示")
-      : t("written.chat.hideSystemNoticesTitle", "隐藏系统提示、巡检与空闲提醒（待审批卡片、用户与 AI 真实回复始终保留）");
+      : t("written.sn.filter.triggerTitle", "按类型筛选或隐藏系统提示");
 
   return (
     <>
@@ -197,25 +169,18 @@ export function SystemNoticeToggle({
         ref={anchorRef}
         type="button"
         className={`sp-button sp-button--small sp-button--quiet written-sys-notice-toggle${activeHidden ? " is-active" : ""}`}
-        aria-pressed={!interactiveCategories ? activeHidden : undefined}
-        aria-expanded={interactiveCategories ? open : undefined}
-        aria-haspopup={interactiveCategories ? "dialog" : undefined}
+        aria-expanded={open}
+        aria-haspopup="dialog"
         title={title}
         data-hide-system-notices={activeHidden ? "true" : "false"}
         data-action="system-notice-filter"
-        onClick={() => {
-          if (interactiveCategories) {
-            setOpen((prev) => !prev);
-          } else {
-            onToggle?.();
-          }
-        }}
+        onClick={() => setOpen((prev) => !prev)}
       >
         <Icon name={activeHidden ? "eye-off" : "eye"} />
         <span className="written-sys-notice-toggle-label">{label}</span>
       </button>
 
-      {interactiveCategories && open && (
+      {open && (
         <PopoverPortal>
           <div
             ref={popoverRef}
@@ -250,7 +215,7 @@ export function SystemNoticeToggle({
             </div>
 
             <div className="written-sn-filter-list">
-              {SYSTEM_NOTICE_HIDE_CATEGORIES.map((category) => {
+              {categories.map((category) => {
                 const meta = getSystemNoticeHideCategoryMeta(category);
                 const checked = hiddenSet.has(category);
                 const count = categoryCounts?.[category] ?? 0;
@@ -264,7 +229,7 @@ export function SystemNoticeToggle({
                       type="checkbox"
                       className="written-sn-filter-check"
                       checked={checked}
-                      onChange={() => onToggleCategory!(category)}
+                      onChange={() => onToggleCategory(category)}
                     />
                     <span className="written-sn-filter-copy">
                       <span className="written-sn-filter-name-row">

@@ -63,13 +63,14 @@ export type UnboundChannelAccount = { pluginId: string; accountId: string; label
 type SecretaryBinding = { target: { secretaryId?: string } };
 type RawChannelDisk = { accounts: { secretaryId?: string | null; config: { bindings?: SecretaryBinding[] } }[] };
 type InboundEntry = { origin: ChannelOrigin; expiresAt: number; result: Promise<ChannelBridgeInboundResponse> };
-type DeliveryReport = { delivered?: string; warnings?: string[]; failure?: string };
+type DeliveryReport = { delivered?: string; warnings?: string[]; accountLabel?: string; failure?: string };
 type DeliveryRoute = { secretaryId: string; pluginId: string; accountId?: string; externalChatId?: string };
 type PendingDelivery = DeliveryRoute & { recovered?: 'account' | 'chat' };
 
 type ProviderRoutes = {
   running: boolean;
   revision: number;
+  states: Map<string, ChannelAccountStatus['state']>;
   displayName?: string;
   revisionLoaded?: number;
   accounts?: Map<string, ChannelAccountStatus>;
@@ -162,6 +163,7 @@ export class ChannelBridge {
       if (!provider) return;
       provider.running = running;
       if (!running) {
+        provider.states.clear();
         provider.accounts = undefined;
         provider.restart = undefined;
       }
@@ -175,6 +177,7 @@ export class ChannelBridge {
       if (!provider) return;
       provider.running = false;
       provider.revision++;
+      provider.states.clear();
       provider.accounts = undefined;
       this.bindingsChanged();
       return { pluginId, provider };
@@ -295,10 +298,11 @@ export class ChannelBridge {
   }
 
   refresh(pluginId: string, accountId?: string, deleted = false) {
-    this.clearDeliveryFailures(pluginId, accountId);
     const provider = this.providers.get(pluginId);
     if (!provider) return;
     if (accountId && deleted) {
+      provider.states.delete(accountId);
+      this.clearDeliveryFailures(pluginId, accountId);
       provider.accounts?.delete(accountId);
       for (const [key, entry] of this.inboundMessages) if (sameAccount(pluginId, accountId, entry.origin)) this.inboundMessages.delete(key);
       for (const [key, origin] of this.inboundOrigins) if (sameAccount(pluginId, accountId, origin)) this.inboundOrigins.delete(key);
@@ -504,14 +508,21 @@ export class ChannelBridge {
     for (const pluginId of ids) if (!this.providers.has(pluginId)) {
       const state = this.events.onTopic(channelStateChangedTopic(pluginId), payload => {
         this.markRunning(pluginId);
-        this.refresh(pluginId, (payload as { accountId?: string } | undefined)?.accountId);
+        const provider = this.providers.get(pluginId);
+        const event = payload as Partial<Pick<ChannelAccountStatus, 'accountId' | 'state'>> | undefined;
+        if (provider && event?.accountId && event.state) {
+          const previous = provider.states.get(event.accountId) ?? provider.accounts?.get(event.accountId)?.state;
+          provider.states.set(event.accountId, event.state);
+          if (event.state === 'connected' && previous !== 'connected') this.clearDeliveryFailures(pluginId, event.accountId);
+        }
+        this.refresh(pluginId, event?.accountId);
       });
       const bindings = this.events.onTopic(channelBindingsChangedTopic(pluginId), payload => {
         this.markRunning(pluginId);
         const event = payload as { accountId?: string; deleted?: boolean } | undefined;
         this.refresh(pluginId, event?.accountId, event?.deleted);
       });
-      this.providers.set(pluginId, { running: false, revision: 0, unsubscribe: () => { state(); bindings(); } });
+      this.providers.set(pluginId, { running: false, revision: 0, states: new Map(), unsubscribe: () => { state(); bindings(); } });
       this.events.emit('channels.changed', { pluginId });
       void this.wakeIfEnabled(pluginId);
     }
@@ -569,12 +580,20 @@ export class ChannelBridge {
             return [];
           }
         }));
-        for (const report of reports.flat()) {
+        const deliveries = reports.flat();
+        for (const report of deliveries) {
           if (report?.delivered) deliveredChannels.add(report.delivered);
           for (const warning of report?.warnings ?? []) warnings.add(warning);
         }
-        if (warnings.size) await this.secretary.channelDeliveryWarning(secretaryId, [...warnings].join('\n'));
-        for (const report of reports.flat()) if (report?.failure) warnings.add(report.failure);
+        if (warnings.size) {
+          const warned = deliveries.filter(report => report?.warnings?.length);
+          const first = warned[0];
+          const channelName = warned.every(report => report?.delivered === first?.delivered) ? first?.delivered : undefined;
+          const accountLabel = channelName && warned.every(report => report?.accountLabel === first?.accountLabel) ? first?.accountLabel : undefined;
+          const text = [...warnings].join('\n');
+          await this.secretary.channelDeliveryWarning(secretaryId, text, { channelName, accountLabel, reason: text, muted: false });
+        }
+        for (const report of deliveries) if (report?.failure) warnings.add(report.failure);
       }
     } catch (error) {
       this.warn('Could not finish reporting channel delivery.', error);
@@ -649,7 +668,7 @@ export class ChannelBridge {
               .map(warning => warning.trim()).filter(Boolean) : undefined;
             if (warnings?.length) this.context.logger.warn('Channel delivery warnings.', { pluginId, accountId, warnings });
             const channel = this.channelName(pluginId);
-            return { delivered: channel, warnings: warnings?.map(warning => `${channel} · ${warning}`) };
+            return { delivered: channel, warnings: warnings?.map(warning => `${channel} · ${warning}`), accountLabel };
           } catch (error) {
             const waitMs = deliveryRetryDelays[attempt];
             if (!waitMs || !isVortexError(error) || (error.code !== 'UNAVAILABLE' && error.code !== 'TIMEOUT') ||
@@ -717,7 +736,10 @@ export class ChannelBridge {
     const first = { route, count: 1 };
     if (key) remember(this.suppressedFailures, key, first);
     try {
-      await this.secretary.channelDeliveryFailed(secretaryId, text);
+      await this.secretary.channelDeliveryFailed(secretaryId, text, {
+        ...(outcome === 'not-sent' && { code: windowExpired ? 'WECHAT_REPLY_WINDOW_EXPIRED' : detailCode ?? code }),
+        channelName: wechat ? 'WeChat' : channel, accountLabel, reason, muted: !!key,
+      });
     } catch (failure) {
       if (key && this.suppressedFailures.get(key) === first) this.suppressedFailures.delete(key);
       this.warn('Could not record channel delivery failure.', failure, pluginId);

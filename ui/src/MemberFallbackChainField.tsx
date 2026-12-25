@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef } from "react";
 import { Button, Field, targetLabel, usePaperToast, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { isIdentityItemReady } from "./pending-setup.js";
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
 import {
@@ -257,6 +258,15 @@ export function MemberFallbackChainField({
             const isCurrentFallback = isActiveFallbackCandidate(id, { identityRef, fallbackOrigin });
             const isPending = !info;
             const isDispatchOnly = Boolean(info && interactiveOnly && isDispatchOnlyIdentity(info, adapterCapabilities));
+            const hasIssue = (code: string) =>
+              Boolean(
+                info?.issues?.some(
+                  (issue) => Boolean(issue && typeof issue === "object" && (issue as { code?: unknown }).code === code),
+                ),
+              );
+            const isUnavailable = Boolean(info && !isIdentityItemReady(info));
+            const isUngranted = hasIssue("HARNESS_UNGRANTED");
+            const isEngineUnavailable = hasIssue("HARNESS_UNAVAILABLE");
             const isHardInvalid = isSelfConflict || isDispatchOnly;
             const displayName = info
               ? formatIdentityDisplayName(info.name) || id
@@ -276,10 +286,11 @@ export function MemberFallbackChainField({
               >
                 <span className="written-fb-tier-arrow" aria-hidden="true">→</span>
                 <div
-                  className={`written-fb-chain-item written-fb-tier-card${isCurrentFallback ? " is-active" : ""}${isHardInvalid ? " is-invalid" : isPending ? " is-pending" : ""}`}
+                  className={`written-fb-chain-item written-fb-tier-card${isCurrentFallback ? " is-active" : ""}${isHardInvalid ? " is-invalid" : isPending || isUnavailable ? " is-pending" : ""}`}
                   data-fallback-identity={id}
                   data-fallback-active={isCurrentFallback ? "true" : undefined}
-                  data-fallback-pending={isPending && !isHardInvalid ? "true" : undefined}
+                  data-fallback-pending={(isPending || isUnavailable) && !isHardInvalid ? "true" : undefined}
+                  data-fallback-unavailable={isUnavailable && !isHardInvalid ? "true" : undefined}
                   data-tier-role="fallback"
                   data-tier-active={isCurrentFallback ? "true" : undefined}
                 >
@@ -297,6 +308,13 @@ export function MemberFallbackChainField({
                         {t("written.fallback.chain.pillPending", "待配")}
                       </span>
                     )}
+                    {isUnavailable && !isPending && !isHardInvalid && (
+                      <span className="written-fb-pending-pill">
+                        {isUngranted
+                          ? t("written.fallback.chain.pillUngranted", "未授权")
+                          : t("written.fallback.chain.pillUnavailable", "暂不可用")}
+                      </span>
+                    )}
                   </div>
                   <div className="written-fb-chain-info written-fb-tier-body">
                     <div className="written-fb-chain-name-row">
@@ -311,6 +329,14 @@ export function MemberFallbackChainField({
                     ) : isDispatchOnly ? (
                       <span className="written-fb-chain-tag is-error">
                         {t("written.fallback.chain.tagDispatchOnly", "仅支持群聊派发，不可用于秘书，请移除")}
+                      </span>
+                    ) : isUnavailable ? (
+                      <span className="written-fb-chain-tag is-pending">
+                        {isUngranted
+                          ? t("written.fallback.chain.tagUngranted", "本机引擎未授权，运行时将跳过")
+                          : isEngineUnavailable
+                            ? t("written.fallback.chain.tagEngineUnavailable", "本机引擎暂不可用，运行时将跳过")
+                            : t("written.fallback.chain.tagUnavailable", "当前配置暂不可用，运行时将跳过")}
                       </span>
                     ) : isPending ? (
                       <span
@@ -408,42 +434,30 @@ export function MemberFallbackChainField({
                   </span>
                 </div>
               ) : (
-                <>
-                  <IdentitySelect
-                    size="small"
-                    options={candidateOptions}
-                    value=""
-                    disabled={disabled}
-                    placeholder={t("written.fallback.chain.addBackupCard", "+ 添加替补")}
-                    emptyHint={
-                      interactiveOnly
-                        ? t("written.fallback.chain.emptyHintSecretary", "可选择本机原生引擎或已配置命名身份，也可直接快速派生新身份")
-                        : t("written.fallback.chain.emptyHint", "可选择本机原生引擎或已配置命名身份，也可直接快速派生新身份")
-                    }
-                    footerAction={
-                      !disabled
-                        ? {
-                            label: t("written.fallback.chain.quickDerive", "+ 快速派生身份"),
-                            onClick: handleQuickDerive,
-                          }
-                        : undefined
-                    }
-                    onChange={(pickedId) => {
-                      if (!pickedId) return;
-                      onChange(appendFallbackIdentity(fallbackIdentities, pickedId, primaryFallbackKey));
-                    }}
-                  />
-                  {!disabled && (
-                    <button
-                      type="button"
-                      className="written-fb-quick-derive-link"
-                      data-action="fallback-quick-derive"
-                      onClick={handleQuickDerive}
-                    >
-                      {t("written.fallback.chain.quickDerive", "+ 快速派生身份")}
-                    </button>
-                  )}
-                </>
+                <IdentitySelect
+                  size="small"
+                  options={candidateOptions}
+                  value=""
+                  disabled={disabled}
+                  placeholder={t("written.fallback.chain.addBackupCard", "+ 添加替补")}
+                  emptyHint={
+                    interactiveOnly
+                      ? t("written.fallback.chain.emptyHintSecretary", "可选择本机原生引擎或已配置命名身份，也可直接快速派生新身份")
+                      : t("written.fallback.chain.emptyHint", "可选择本机原生引擎或已配置命名身份，也可直接快速派生新身份")
+                  }
+                  footerAction={
+                    !disabled
+                      ? {
+                          label: t("written.fallback.chain.quickDerive", "+ 快速派生身份"),
+                          onClick: handleQuickDerive,
+                        }
+                      : undefined
+                  }
+                  onChange={(pickedId) => {
+                    if (!pickedId) return;
+                    onChange(appendFallbackIdentity(fallbackIdentities, pickedId, primaryFallbackKey));
+                  }}
+                />
               )}
             </div>
           </li>

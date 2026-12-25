@@ -100,7 +100,7 @@ test('send_attachment releases the store queue, shares turn deduplication, and r
   const receipt = await operation;
   assert.deepEqual([receipt.sent, receipt.deliveredChannels, receipt.warnings], [true, ['Test channel'], ['Test channel · 只有客户端可查看']]);
   const warning = (await f.state('writer')).chat.at(-1);
-  assert.deepEqual([warning?.role, warning?.kind, warning?.text], ['system', undefined, 'Test channel · 只有客户端可查看']);
+  assert.deepEqual([warning?.role, warning?.kind, warning?.text], ['system', 'channel-delivery-warning', 'Test channel · 只有客户端可查看']);
 
   harness.resolve({ accepted: true, complete: true, text: '![same](' + first + ') ![new](' + second + ')' });
   await until(() => outbound.length === 2);

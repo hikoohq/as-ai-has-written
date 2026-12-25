@@ -291,7 +291,7 @@ export function buildMemberFallbackChainSummary(input: {
       role: "fallback",
       rank,
       displayName,
-      pending: !info,
+      pending: !info || !isIdentityItemReady(info),
       active: isActiveFallbackCandidate(id, {
         identityRef: input.identityRef,
         fallbackOrigin: input.fallbackOrigin,

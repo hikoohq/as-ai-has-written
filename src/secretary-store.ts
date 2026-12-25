@@ -275,7 +275,8 @@ export interface SecretaryMessage {
   mediaAttachments?: SecretaryMediaAttachment[];
   xAttachmentOnly?: true;
   kind?: 'chat' | 'escalation' | 'action-result' | 'group-reply' | 'recovery' | 'patrol' | 'team-plan' | 'quota-alert' |
-    'channel-delivery-failed' | 'turn-failed' | 'scheduled-task';
+    'channel-delivery-failed' | 'channel-delivery-warning' | 'turn-failed' | 'scheduled-task';
+  channelDelivery?: { code?: string; channelName?: string; accountLabel?: string; reason?: string; muted?: boolean };
   channelSource?: SecretaryChannelSource;
   quotaAlert?: SecretaryQuotaAlert;
   escalation?: { workspaceId: string; groupName: string; escalatedId: string; escalateMinutes: number };

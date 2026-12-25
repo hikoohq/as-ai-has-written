@@ -61,7 +61,8 @@ interface Options {
   onUserAlert?: (workspaceId: string, alert?: EscalationNotice, scope?: string) => void;
 }
 type Stalled = { sinceMs: number; highestQueuedSeq: number; leadNotifiedSeq?: number; leadNotifiedAt?: number;
-  escalatedSeq?: number; escalatedId?: string; secretaryId?: string; summary?: string; escalatedToUser?: true };
+  escalatedSeq?: number; escalatedId?: string; secretaryId?: string; summary?: string; escalatedToUser?: true;
+  leadAlert?: { seq: number; summary: string } };
 type LaneCycle = IdleClock & { memberIds: string[]; reminderCount?: number; lastRemindedAt?: number };
 type LaneCycles = Record<string, LaneCycle>;
 type LaneScan = { root: string; since: number; endSeq: number; global: number; byMember: Map<string, number>; groupKey: string };
@@ -304,10 +305,13 @@ export class IdleWatcher {
     const active = new Set<string>();
     for (const [memberId, item] of Object.entries(stalled)) {
       const scope = 'stalled:' + memberId;
-      if (!item.escalatedId || item.highestQueuedSeq !== item.escalatedSeq || item.secretaryId !== group.secretaryId) continue;
+      if (item.escalatedId && item.highestQueuedSeq === item.escalatedSeq && item.secretaryId === group.secretaryId) {
+        this.setAdditionalAlert(workspaceId, scope, { groupName: group.name, escalatedId: item.escalatedId, summary: item.summary,
+          ...(item.escalatedToUser && { secretaryId: item.secretaryId }) });
+      } else if (memberId === group.leadMemberId && item.leadAlert?.seq === item.highestQueuedSeq) {
+        this.setAdditionalAlert(workspaceId, scope, { groupName: group.name, escalatedId: `stalled-${memberId}-${item.highestQueuedSeq}`, summary: item.leadAlert.summary });
+      } else continue;
       active.add(scope);
-      this.setAdditionalAlert(workspaceId, scope, { groupName: group.name, escalatedId: item.escalatedId, summary: item.summary,
-        ...(item.escalatedToUser && { secretaryId: item.secretaryId }) });
     }
     for (const scope of this.additionalAlerts.get(workspaceId)?.keys() ?? []) {
       if (scope.startsWith('stalled:') && !active.has(scope)) this.setAdditionalAlert(workspaceId, scope);
@@ -613,6 +617,7 @@ export class IdleWatcher {
           const reminderId = `stalled-${member.id}-${highest}`, reminder = log.messageHeader(reminderId), lead = group.leadMemberId;
           const self = member.id === lead, toSecretary = self && !!group.secretaryId;
           const stalledDue = now - item.sinceMs >= (this.options.stalledMinutes ?? 3) * MINUTE;
+          if (self && !toSecretary && stalledDue) item.leadAlert = { seq: highest, summary };
           if (!toSecretary && item.leadNotifiedSeq !== highest && stalledDue) {
             leads.push({ item, reminderId, summary, existing: await events.message(reminderId),
               to: self ? undefined : lead, received: log.latestDeliveries.has(deliveryKey(reminderId, lead)) });
@@ -841,11 +846,17 @@ export class IdleWatcher {
             row.to === memberId && log.messageHeader(row.messageId)?.seq === highest));
           if (!stillQueued) return false;
           if (!decision.accepted) {
-            if (memberId === project.group.leadMemberId &&
-              !await this.store.inspectEvents(project, log => log.messageHeader(reminderId)))
+            if (memberId !== project.group.leadMemberId) return false;
+            if (!await this.store.inspectEvents(project, log => log.messageHeader(reminderId)))
               await this.store.appendEvent(project, stalledReminderInput(reminderId, escalation.blockedSummary), reminderId);
+            const leadAlert = { seq: highest, summary: escalation.blockedSummary };
+            if (isDeepStrictEqual(item.leadAlert, leadAlert)) return false;
+            item.leadAlert = leadAlert;
+            await saveIdleState(project.root, { stalled });
+            this.syncStalledAlerts(project, stalled);
             return false;
           }
+          delete item.leadAlert;
           Object.assign(item, { escalatedSeq: highest, escalatedId: escalation.escalatedId, secretaryId: escalation.secretaryId,
             summary: escalation.blockedSummary, escalatedToUser: undefined });
           await saveIdleState(project.root, { stalled });

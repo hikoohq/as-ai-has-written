@@ -88,14 +88,12 @@ import {
 } from "./secretary-snapshot.js";
 import { resolveRunningSlashCommand } from "./running-command.js";
 import {
-  DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES,
   getSecretarySystemNoticeHideCategory,
   isSecretarySystemNoticeHidden,
   type SystemNoticeHideCategory,
 } from "./system-notice-pref.js";
 import {
   SystemNoticeToggle,
-  buildHideSystemNoticesMenuItem,
   useHiddenSystemNoticeCategories,
 } from "./SystemNoticeToggle.js";
 import {
@@ -222,11 +220,10 @@ export function SecretaryView({
   const {
     hiddenCategories: hiddenNoticeCategories,
     hiddenSet: hiddenNoticeCategorySet,
-    hasHiddenCategories: hideSystemNotices,
+    hasHiddenCategories: hasHiddenNoticeCategories,
     toggleCategory: toggleHiddenNoticeCategory,
     hideCategory: hideNoticeCategory,
     showAll: showAllSystemNotices,
-    setCategories: setHiddenNoticeCategories,
   } = useHiddenSystemNoticeCategories();
   const [rightPreview, setRightPreview] = useState<RightPreviewTarget | null>(null);
   const rightPreviewSeqRef = useRef(0);
@@ -292,12 +289,12 @@ export function SecretaryView({
   }, [chatMessages]);
   const visibleChatMessages = useMemo(
     () =>
-      hideSystemNotices
+      hasHiddenNoticeCategories
         ? chatMessages.filter((m) => !isSecretarySystemNoticeHidden(m, hiddenNoticeCategorySet))
         : chatMessages,
-    [chatMessages, hideSystemNotices, hiddenNoticeCategorySet],
+    [chatMessages, hasHiddenNoticeCategories, hiddenNoticeCategorySet],
   );
-  const hiddenSystemCount = hideSystemNotices ? chatMessages.length - visibleChatMessages.length : 0;
+  const hiddenSystemCount = hasHiddenNoticeCategories ? chatMessages.length - visibleChatMessages.length : 0;
   const allMessageKeys = useMemo(() => chatMessages.map((m) => m.id), [chatMessages]);
   const messageKeys = useMemo(() => visibleChatMessages.map((m) => m.id), [visibleChatMessages]);
   const lastMsg = visibleChatMessages[visibleChatMessages.length - 1];
@@ -1844,21 +1841,13 @@ export function SecretaryView({
       hidden: !canEnterTui,
       onSelect: () => void runHeaderAction("enter-tui"),
     },
-    buildHideSystemNoticesMenuItem(
-      hideSystemNotices,
-      hiddenSystemCount,
-      () =>
-        setHiddenNoticeCategories(
-          hideSystemNotices ? [] : [...DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES],
-        ),
-      { separatorBefore: true },
-    ),
     {
       id: "toggle-layout",
       label:
         preferences.transcriptLayout === "editorial"
           ? t("written.sec.more.layoutBubble", "切换为气泡排版")
           : t("written.sec.more.layoutEditorial", "切换为 AI 对话流排版"),
+      separatorBefore: true,
       onSelect: () =>
         void setPreferences({
           transcriptLayout: preferences.transcriptLayout === "editorial" ? "bubble" : "editorial",
@@ -2250,7 +2239,7 @@ export function SecretaryView({
                 primarySeatAvatar={primarySeatAvatar}
                 messages={visibleChatMessages}
                 allMessages={chatMessages}
-                hideSystemNotices={hideSystemNotices}
+                hideSystemNotices={hasHiddenNoticeCategories}
                 hiddenSystemCount={hiddenSystemCount}
                 onHideNoticeCategory={hideNoticeCategory}
                 onShowSystemNotices={showAllSystemNotices}

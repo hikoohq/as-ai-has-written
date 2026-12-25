@@ -13,7 +13,10 @@ import {
   isOrgChartConflictError,
 } from "./OrgChartEditorSection.js";
 import {
+  buildSecretarySandboxPatch,
+  countSecretaryVisiblePermissionDomains,
   mergeSecretaryServerRefresh,
+  reconcileSavedSecretarySandbox,
   type SecretaryPageDraft,
 } from "./SecretaryDetailEditor.js";
 import { pickPreservedTemplateGroupFlags } from "./TemplateEditorPane.js";
@@ -49,7 +52,7 @@ function makeSecretaryDraft(overrides: Partial<SecretaryPageDraft> = {}): Secret
     approvalMode: "manual",
     sandboxFileScope: "workspace",
     sandboxExtraWritePaths: [],
-    sandboxLocalPortMode: "restricted",
+    sandboxLocalPortMode: "all-local",
     userTags: ["core"],
     soul: "old soul",
     memory: "old memory",
@@ -86,15 +89,106 @@ describe("Track 2 unified save bar behavioral logic", () => {
     assert.equal(mergeSecretaryServerRefresh(userSetInherit, prevBase, nextWithPerm).permissionMode, "inherit");
 
     // 3-way merge preserves untouched server sandbox updates and user sandbox edits
-    const nextWithSandbox = makeSecretaryDraft({ sandboxFileScope: "full-machine", sandboxLocalPortMode: "all-local" });
+    const nextWithSandbox = makeSecretaryDraft({ sandboxFileScope: "full-machine", sandboxLocalPortMode: "restricted" });
     const mergedSandbox = mergeSecretaryServerRefresh(userDraft, prevBase, nextWithSandbox);
     assert.equal(mergedSandbox.sandboxFileScope, "full-machine");
-    assert.equal(mergedSandbox.sandboxLocalPortMode, "all-local");
+    assert.equal(mergedSandbox.sandboxLocalPortMode, "restricted");
     const userEditedSandbox = makeSecretaryDraft({ sandboxFileScope: "workspace-plus", sandboxExtraWritePaths: ["/tmp/out"] });
     const conflictSandbox = mergeSecretaryServerRefresh(userEditedSandbox, prevBase, nextWithSandbox);
     assert.equal(conflictSandbox.sandboxFileScope, "workspace-plus");
     assert.deepEqual(conflictSandbox.sandboxExtraWritePaths, ["/tmp/out"]);
-    assert.equal(conflictSandbox.sandboxLocalPortMode, "all-local");
+    assert.equal(conflictSandbox.sandboxLocalPortMode, "restricted");
+  });
+
+  it("submits sandbox file-scope and local-port slices independently and reconciles persisted sandbox (W1-B01)", () => {
+    const base = makeSecretaryDraft({
+      sandboxFileScope: "workspace",
+      sandboxExtraWritePaths: [],
+      sandboxLocalPortMode: "all-local",
+    });
+
+    // Unchanged sandbox produces no patch.
+    assert.equal(buildSecretarySandboxPatch(base, base), undefined);
+
+    // Order 1: stale draft edits ONLY fileScope/extraWritePaths -> omits localPortMode so concurrent `restricted` survives.
+    const editedDirs = makeSecretaryDraft({
+      sandboxFileScope: "workspace-plus",
+      sandboxExtraWritePaths: ["/tmp/docs"],
+      sandboxLocalPortMode: "all-local",
+    });
+    const dirPatch = buildSecretarySandboxPatch(editedDirs, base);
+    assert.deepEqual(dirPatch, {
+      fileScope: "workspace-plus",
+      extraWritePaths: ["/tmp/docs"],
+    });
+    assert.equal("enabled" in dirPatch, false);
+    assert.equal("localPortMode" in dirPatch, false);
+
+    const serverAfterDirMerge = {
+      sandbox: { localPortMode: "restricted" as const, ...dirPatch },
+    };
+    const reconciledAfterDir = reconcileSavedSecretarySandbox(editedDirs, serverAfterDirMerge, false);
+    assert.equal(reconciledAfterDir.sandboxFileScope, "workspace-plus");
+    assert.deepEqual(reconciledAfterDir.sandboxExtraWritePaths, ["/tmp/docs"]);
+    assert.equal(reconciledAfterDir.sandboxLocalPortMode, "restricted");
+
+    // Order 2: stale draft edits ONLY localPortMode -> omits fileScope/extraWritePaths so concurrent dirs survive.
+    const editedPort = makeSecretaryDraft({
+      sandboxFileScope: "workspace",
+      sandboxExtraWritePaths: [],
+      sandboxLocalPortMode: "restricted",
+    });
+    const portPatch = buildSecretarySandboxPatch(editedPort, base);
+    assert.deepEqual(portPatch, { localPortMode: "restricted" });
+    assert.equal("fileScope" in portPatch, false);
+    assert.equal("extraWritePaths" in portPatch, false);
+
+    const serverAfterPortMerge = {
+      sandbox: { fileScope: "workspace-plus" as const, extraWritePaths: ["/tmp/docs"], ...portPatch },
+    };
+    const reconciledAfterPort = reconcileSavedSecretarySandbox(editedPort, serverAfterPortMerge, false);
+    assert.equal(reconciledAfterPort.sandboxFileScope, "workspace-plus");
+    assert.deepEqual(reconciledAfterPort.sandboxExtraWritePaths, ["/tmp/docs"]);
+    assert.equal(reconciledAfterPort.sandboxLocalPortMode, "restricted");
+
+    // Switching from workspace-plus back to workspace explicitly sends extraWritePaths: [] while omitting untouched localPortMode.
+    const plusBase = makeSecretaryDraft({
+      sandboxFileScope: "workspace-plus",
+      sandboxExtraWritePaths: ["/tmp/docs"],
+      sandboxLocalPortMode: "all-local",
+    });
+    const backToWorkspace = makeSecretaryDraft({
+      sandboxFileScope: "workspace",
+      sandboxExtraWritePaths: ["/tmp/docs"],
+      sandboxLocalPortMode: "all-local",
+    });
+    const resetDirPatch = buildSecretarySandboxPatch(backToWorkspace, plusBase);
+    assert.deepEqual(resetDirPatch, {
+      fileScope: "workspace",
+      extraWritePaths: [],
+    });
+    assert.equal("localPortMode" in resetDirPatch, false);
+
+    // Absent server config preserves client savedDraft cleanly.
+    assert.equal(reconcileSavedSecretarySandbox(editedPort, undefined, false), editedPort);
+  });
+
+  it("counts visible permission domains by role so specialist collapsed header matches expanded 5-domain card (UX-P1)", () => {
+    const defaultPerms = { ...DEFAULT_SECRETARY_PERMISSIONS };
+    assert.deepEqual(countSecretaryVisiblePermissionDomains(defaultPerms, false), { enabled: 3, total: 5 });
+    assert.deepEqual(countSecretaryVisiblePermissionDomains(defaultPerms, true), { enabled: 3, total: 6 });
+
+    const allScopedEnabled = {
+      ...defaultPerms,
+      workspaceAndRepos: true,
+      aiInfraAndTooling: true,
+      channelsAndPlugins: false,
+    };
+    assert.deepEqual(countSecretaryVisiblePermissionDomains(allScopedEnabled, false), { enabled: 5, total: 5 });
+    assert.deepEqual(countSecretaryVisiblePermissionDomains(allScopedEnabled, true), { enabled: 5, total: 6 });
+
+    const allChiefEnabled = { ...allScopedEnabled, channelsAndPlugins: true };
+    assert.deepEqual(countSecretaryVisiblePermissionDomains(allChiefEnabled, true), { enabled: 6, total: 6 });
   });
 
   it("resolves effective permissionMode via single helper, preserves portable seed permissions, and reconciles modal edits", () => {

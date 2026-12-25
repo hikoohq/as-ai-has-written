@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { failedPrecondition, FEEDBACK_CATEGORIES, forbidden, invalidArgument, isHistorianFeatureEnabled, MARKET_CAPABILITY, MARKET_PLUGIN_ID, notFound, SHELL_BOOKMARK_PAGE_IDS,
-  type HistorianFeatureMode, type PluginHostBridge } from '@hikoo-core/ai-law-contracts';
+import { failedPrecondition, FEEDBACK_CATEGORIES, forbidden, invalidArgument, isHistorianFeatureEnabled, MARKET_CAPABILITY, MARKET_PLUGIN_ID,
+  notFound, parseExternalHttpUrl, SHELL_BOOKMARK_PAGE_IDS, type HistorianFeatureMode, type PluginHostBridge } from '@hikoo-core/ai-law-contracts';
 import { object } from '@hikoo-core/ai-scroll-spec';
 import { nonEmptyStringSchema, parseWithSchema, z } from '@hikoo-core/ai-tide-core';
 import { PLUGIN_ID, type SecretaryToolInput } from './contract.js';
@@ -43,7 +43,7 @@ export const ACTION_REGISTRY: ReadonlyMap<string, SecretaryAction> = new Map([
   ...entries('selfAndPreferences', 'self', { routine: [['self.configure', '修改秘书自身设定']] }),
   ...entries('selfAndPreferences', 'host', {
     read: [['preferences.get', '查看应用偏好'], ['autostart.get', '查看应用自启']],
-    routine: [['preferences.update', '修改应用偏好'], ['autostart.set', '修改应用自启']],
+    routine: [['preferences.update', '修改应用偏好'], ['autostart.set', '修改应用自启'], ['shell.openExternal', '在默认浏览器打开网页']],
     high: [['feedback.submit', '提交产品反馈 / Issue']],
   }),
   ...entries('selfAndPreferences', 'local', {
@@ -274,6 +274,7 @@ const feedbackSubmitParamsSchema = z.strictObject({
   publishPublicIssue: z.boolean().optional(),
   idempotencyKey: nonEmptyStringSchema.optional(),
 });
+const openExternalParamsSchema = z.strictObject({ url: z.string() });
 
 export function assertSecretaryDispatchTarget(actorId: string, targetId: string) {
   if (actorId === targetId)
@@ -291,6 +292,10 @@ export function actionParams({ action, fixedParams }: SecretaryAction, params: P
     const { contact, attachments, ...feedback } = params;
     if (contact !== undefined || attachments !== undefined) throw invalidArgument('feedback.submit does not accept contact or attachments.');
     return parseWithSchema(feedbackSubmitParamsSchema, feedback, action);
+  }
+  if (action === 'shell.openExternal') {
+    const { url } = parseWithSchema(openExternalParamsSchema, params, action);
+    return { url: parseExternalHttpUrl(url) };
   }
   if (action === 'self.configure') {
     const { secretaryId: targetId, ...settings } = params;
@@ -407,14 +412,22 @@ function hasSecretValue(value: unknown): boolean {
   return value !== null && typeof value === 'object' && Object.values(value).some(hasSecretValue);
 }
 
+function redactUrlParams(params: URLSearchParams) {
+  const keys = [...params].filter(([key, item]) => item && (sensitiveKey.test(key) || /^sig$/i.test(key)));
+  for (const [key] of keys) params.set(key, redactedValue);
+  return keys.length > 0;
+}
+
 function redactedUrl(value: string) {
   if (!value.includes('://')) return;
   let url: URL;
   try { url = new URL(value.trim()); } catch { return; }
-  const keys = [...url.searchParams].filter(([key, item]) => item && (sensitiveKey.test(key) || /^sig$/i.test(key)));
-  if (!url.username && !url.password && !keys.length) return;
+  const queryRedacted = redactUrlParams(url.searchParams);
+  const fragment = new URLSearchParams(url.hash.slice(1));
+  const fragmentRedacted = redactUrlParams(fragment);
+  if (!url.username && !url.password && !queryRedacted && !fragmentRedacted) return;
   url.username = url.password = '';
-  for (const [key] of keys) url.searchParams.set(key, redactedValue);
+  if (fragmentRedacted) url.hash = fragment.toString();
   return url.toString();
 }
 

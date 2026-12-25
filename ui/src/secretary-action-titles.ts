@@ -8,6 +8,7 @@ export const SECRETARY_ACTION_TITLES_EN: Readonly<Record<string, string>> = {
   "preferences.update": "Update App Preferences",
   "autostart.set": "Update Autostart Setting",
   "feedback.submit": "Submit Product Feedback / Issue",
+  "shell.openExternal": "Open Webpage in Default Browser",
   "listPrefs.set": "Update Sidebar List Preferences",
   "listPrefs.setMany": "Batch Update Sidebar Preferences",
   "listPrefs.archiveCompleted": "Archive Completed Project Groups",

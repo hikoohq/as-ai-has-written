@@ -84,11 +84,14 @@ describe("secretary governance UI titles & bilingual i18n (AC-1.5)", () => {
       assert.equal(SECRETARY_ACTION_TITLES_EN["groups.boundaryApprovals.decide"], "Approve or Reject Boundary Access Request");
       assert.equal(SECRETARY_ACTION_TITLES_EN["feedback.submit"], "Submit Product Feedback / Issue");
       assert.equal(secretaryActionTitle("feedback.submit", "提交产品反馈 / Issue"), "Submit Product Feedback / Issue");
+      assert.equal(SECRETARY_ACTION_TITLES_EN["shell.openExternal"], "Open Webpage in Default Browser");
+      assert.equal(secretaryActionTitle("shell.openExternal", "在默认浏览器打开网页"), "Open Webpage in Default Browser");
       assert.equal("relay.subagent.transcript" in SECRETARY_ACTION_TITLES_EN, false);
       assert.equal("relay.subagent.stop" in SECRETARY_ACTION_TITLES_EN, false);
       assert.equal("relay.subagent.cleanupWorktree" in SECRETARY_ACTION_TITLES_EN, false);
       i18n.set("zh-CN");
       assert.equal(secretaryActionTitle("feedback.submit", "提交产品反馈 / Issue"), "提交产品反馈 / Issue");
+      assert.equal(secretaryActionTitle("shell.openExternal", "在默认浏览器打开网页"), "在默认浏览器打开网页");
       assert.equal(secretaryActionTitle("secretary.delete", "删除秘书"), "删除秘书");
       assert.equal(secretaryActionTitle("secretary.configure", "修改秘书配置"), "修改秘书配置");
     } finally {
@@ -136,6 +139,9 @@ describe("secretary governance UI titles & bilingual i18n (AC-1.5)", () => {
           t("written.sec.approvalMode.warnText", ""),
         );
         assert.equal(t("written.sec.approvalMode.auto-all.hint", "").includes("Vault 密文"), false);
+        const browserTipPattern = locale === "zh-CN" ? /默认浏览器.*打开网页/ : /default browser/i;
+        assert.match(t("written.sec.domain.selfAndPreferences.tip", ""), browserTipPattern);
+        assert.match(t("written.sec.domain.selfAndPreferences.scopedTip", ""), browserTipPattern);
         // N02: auto-all copy explicitly discloses the mandatory manual approval exception for billing-sensitive gateway writes.
         const autoAllKeys = [
           "written.sec.perms.confirmAllText",

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { SandboxFileScope, SandboxLocalPortMode } from "@hikoo-core/ai-law-contracts";
+import type { SandboxFileScope, SandboxLocalPortMode, SandboxPolicy } from "@hikoo-core/ai-law-contracts";
 import {
   ActionMenu,
   AdvancedSection,
@@ -83,7 +83,9 @@ import { SecretaryPermissionsField, secretaryPermissionsEqual } from "./Secretar
 import {
   applySavedSecretaryDraftToState,
   applySecretaryGroupRoleChange,
+  buildSecretarySandboxPatch,
   buildServerSecretaryDraft,
+  countSecretaryVisiblePermissionDomains,
   DEFAULT_SECRETARY_ROTATION_MB,
   equalSecretaryDraft,
   fallbackChainKey,
@@ -92,6 +94,7 @@ import {
   isBasicDraftDirty,
   mergeSecretaryServerRefresh,
   normalizeSortedUniqueIds,
+  reconcileSavedSecretarySandbox,
   resolveSecretarySandboxDefaults,
   resolveServerRotationMb,
   rotationKey,
@@ -99,7 +102,13 @@ import {
   type SecretaryPageDraft,
 } from "./secretary-draft-sync.js";
 import { isSecretaryNotFoundError } from "./written-errors.js";
-export { mergeSecretaryServerRefresh, type SecretaryPageDraft };
+export {
+  buildSecretarySandboxPatch,
+  countSecretaryVisiblePermissionDomains,
+  mergeSecretaryServerRefresh,
+  reconcileSavedSecretarySandbox,
+  type SecretaryPageDraft,
+};
 import { FallbackAvatarBadge } from "./FallbackAvatarBadge.js";
 import {
   EmptyEngineScanBar,
@@ -911,13 +920,11 @@ export function SecretaryDetailEditor({
     }
 
     if (sandboxDirty) {
-      payload.sandbox = {
-        fileScope: submitted.sandboxFileScope,
-        ...(submitted.sandboxFileScope === "workspace-plus"
-          ? { extraWritePaths: [...submitted.sandboxExtraWritePaths] }
-          : {}),
-        localPortMode: submitted.sandboxLocalPortMode,
-      };
+      const sandboxPatch = buildSecretarySandboxPatch(submitted, base);
+      if (sandboxPatch) payload.sandbox = sandboxPatch;
+      if (sandboxPatch?.fileScope !== undefined && submitted.sandboxFileScope !== "workspace-plus") {
+        savedDraft.sandboxExtraWritePaths = [];
+      }
     }
 
     if (tagsDirty) {
@@ -977,13 +984,18 @@ export function SecretaryDetailEditor({
     setSavingAll(true);
     setSaveError("");
     try {
+      let committedDraft = validated.savedDraft;
       if (Object.keys(validated.payload).length > 1) {
-        await bridge.invoke("secretary.configure", validated.payload);
+        const configured = await bridge.invoke<{ config?: { sandbox?: SandboxPolicy } }>(
+          "secretary.configure",
+          validated.payload,
+        );
+        committedDraft = reconcileSavedSecretarySandbox(validated.savedDraft, configured?.config, state?.isChief);
       }
       setConfirmReassignSave(false);
       invalidateReads();
-      setState((prev) => applySavedSecretaryDraftToState(prev, validated.savedDraft));
-      pageDraft.commit(validated.savedDraft, submittedKey, submittedSnapshot);
+      setState((prev) => applySavedSecretaryDraftToState(prev, committedDraft));
+      pageDraft.commit(committedDraft, submittedKey, submittedSnapshot);
       setSubmitAttempted(false);
       setIdentityFocusHint(false);
       const savedMsg = validated.widenedWithPending
@@ -1502,8 +1514,10 @@ export function SecretaryDetailEditor({
                       i.fieldId === `sec-detail-${secretaryId}-fallback-chain`,
                   ),
               );
-              const permsEnabledCount = Object.values(d.permissions).filter(Boolean).length;
-              const permsTotalCount = Object.keys(d.permissions).length;
+              const { enabled: permsEnabledCount, total: permsTotalCount } = countSecretaryVisiblePermissionDomains(
+                d.permissions,
+                isChief,
+              );
               const permsAdvSummary: AdvancedSummaryItem[] = [
                 ...(d.approvalMode === "auto-all"
                   ? [{ key: "approval", label: t("written.adv.sum.autoAll", "全自动"), tone: "warn" as const }]
@@ -1595,11 +1609,8 @@ export function SecretaryDetailEditor({
                   ? [
                       {
                         key: "sec-port-mode",
-                        label:
-                          d.sandboxLocalPortMode === "all-local"
-                            ? t("written.sec.sandbox.sumAllLocal", "全本机端口")
-                            : t("written.sec.sandbox.sumRestricted", "受控端口"),
-                        tone: d.sandboxLocalPortMode === "all-local" ? ("warn" as const) : ("default" as const),
+                        label: t("written.sec.sandbox.sumRestricted", "受控端口"),
+                        tone: "default" as const,
                       },
                     ]
                   : []),
@@ -2161,7 +2172,7 @@ export function SecretaryDetailEditor({
                             fieldLabel={t("written.sec.sandbox.localPortLabel", "本机端口策略")}
                             content={t(
                               "written.sec.sandbox.localPortHint",
-                              "受控端口仅放行 Hikoo 与名下工作区已登记/批准端口；外网策略统一跟随全局代理页设置。",
+                              "默认放开本机端口以便直接运行无头浏览器与本地预览；切为受控端口后仅放行 Hikoo 与名下工作区已登记/批准端口。外网策略跟随全局代理页，唤起默认浏览器须经受控动作。",
                             )}
                           />
                         }

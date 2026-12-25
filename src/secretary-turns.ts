@@ -36,6 +36,7 @@ export const idleTimeoutMessage = '秘书在 30 秒内未能完成空闲巡检�
 export const COLD_START_OPEN_RETRY_DELAY_MS = 250;
 const failedReply = (message: string, outcome: DeliveryOutcome = 'unverified'): Reply =>
   ({ entry: { role: 'system', kind: 'turn-failed', text: message }, failure: { message, outcome } });
+const isInternalDispatch = (turn?: PersistedTurn) => Boolean(turn?.dispatchSource || turn?.dispatchSteer);
 const isQueuedChat = (turn: PersistedTurn) =>
   !turn.sent && !turn.patrol && !turn.scheduledTask && !turn.escalation && !turn.groupReplyWorkspaceId && !turn.boundaryApproval;
 const queueConflict = () => conflict('这条消息已发送或已撤回，请刷新排队状态。');
@@ -72,7 +73,7 @@ function interruptedReply(text = '', escalation?: Turn['escalation']): Reply {
   const entry: SecretaryChatEntry = partial
     ? { role: 'secretary', kind: 'chat', text: partial + '\n\n（已中断）' }
     : { role: 'system', kind: 'turn-interrupted', text: interruptedMessage };
-  return { entry, interrupted: true,
+  return { entry,
     ...(escalation && { failure: { message: interruptedMessage, outcome: 'follow-up-failed' } }) };
 }
 
@@ -123,7 +124,8 @@ export class SecretaryTurns {
     private readonly onIdle?: () => void, private readonly beforeDispatch?: (turn: PersistedTurn) => Promise<boolean | void>,
     private readonly isDisposed = () => false,
     private readonly checkRuntime?: (turn: RuntimeTurnObservation, requeue: () => Promise<boolean>) => Promise<RuntimeFallbackOutcome>,
-    private readonly hasActiveSession = () => false) {}
+    private readonly hasActiveSession = () => false,
+    private readonly handoffTeamProposal?: (proposalId: string) => Promise<void>) {}
 
   private get queue() { return this.chat.store.queue; }
   get busy() { return this.pending.size > 0 || !!this.unknownSessionId; }
@@ -264,7 +266,7 @@ export class SecretaryTurns {
   }
 
   async markDispatchSteer(sessionId: string, turn: PersistedTurn) {
-    if (this.running?.turn === turn) turn.dispatchSteer = true;
+    turn.dispatchSteer = true;
     await this.item.withWriteLock(async () => {
       if ((await this.item.requireConfig()).sessionId !== sessionId) return;
       const pending = await this.item.readPendingTurns();
@@ -312,6 +314,7 @@ export class SecretaryTurns {
         ...(entry.kind === 'scheduled-task' && { scheduledTask: true }),
         ...(patrolWorkspaceIds && { patrolWorkspaceIds }), ...(row.groupReply && { groupReplyWorkspaceId: row.groupReply.workspaceId }),
         ...(row.boundaryApproval && { boundaryApproval: row.boundaryApproval }),
+        ...(row.teamProposal && { teamProposal: row.teamProposal }),
         ...(row.channelSource && { channelSource: row.channelSource }),
         ...(row.dispatchSource && { dispatchSource: row.dispatchSource }),
         ...(row.attachments && { attachments: row.attachments }), ...(row.mediaAttachments && { mediaAttachments: row.mediaAttachments }),
@@ -424,12 +427,15 @@ export class SecretaryTurns {
     this.unknownSessionId = undefined;
   }
 
-  async clearDisk({ preserveLocal = false, preserveUnsent = false } = {}) {
+  async clearDisk({ preserveLocal = false, preserveUnsent = false, reviewsOnly = false } = {}) {
     if (this.isDisposed()) return [];
     return this.item.withWriteLock(async () => {
       const pending = await this.item.readPendingTurns();
-      const keep = (turn: PersistedTurn) => (preserveLocal && this.pending.has(turn.messageId)) ||
-        (preserveUnsent && !turn.sent && !turn.escalation && !turn.patrol);
+      const keep = (turn: PersistedTurn) => {
+        if (preserveLocal && this.pending.has(turn.messageId)) return true;
+        if (turn.teamProposal?.userOnly === false) return false;
+        return reviewsOnly || (preserveUnsent && !turn.sent && !turn.escalation && !turn.patrol);
+      };
       const retained = pending.filter(keep), discarded = pending.filter(turn => !keep(turn));
       if (discarded.length) await this.item.savePendingTurns(retained);
       return discarded;
@@ -649,8 +655,10 @@ export class SecretaryTurns {
       return await this.item.withWriteLock(async () => {
         if (this.isDisposed() && !confirmedRestart) return;
         const pending = await this.item.readPendingTurns();
+        const saved = pending.find(row => row.messageId === turn.messageId);
+        if (!saved) return;
+        if (saved.dispatchSteer) turn.dispatchSteer = true;
         const rest = pending.filter(row => row.messageId !== turn.messageId);
-        if (rest.length === pending.length) return;
         let prepared = this.isDisposed() ? {} : await this.prepareReply(reply, turn);
         if (this.isDisposed()) {
           if (!confirmedRestart) return;
@@ -757,6 +765,11 @@ export class SecretaryTurns {
     void Promise.resolve(this.onReply?.(text, messageId, attachments)).catch(this.log);
   }
 
+  async handoffReviews(turn: PersistedTurn, revoked = false) {
+    if (turn.teamProposal?.userOnly === false) await this.handoffTeamProposal?.(turn.teamProposal.proposalId).catch(this.log);
+    await this.handoffBoundaryReview(turn, revoked);
+  }
+
   async handoffBoundaryReview(turn: PersistedTurn, revoked = false) {
     if (!turn.boundaryApproval) return;
     const { workspaceId, approvalId } = turn.boundaryApproval, approvals = this.chat.boundaryApprovals;
@@ -773,21 +786,23 @@ export class SecretaryTurns {
   }
 
   private async publishReply(turn: PersistedTurn | Turn, reply: Reply, emitCompletion = true) {
-    const { entry, failure, attachments, interrupted, reviewRevoked, persisted } = reply;
-    if (entry?.role === 'secretary') {
-      this.notifyReply(entry.text, turn.messageId, attachments);
-      if (emitCompletion && persisted) {
-        let autoPatrolRoutine = isRoutinePatrolReply(turn, reply);
-        // The engine may complete the turn before the steer response arrives.
-        if (autoPatrolRoutine && 'patrolSteering' in turn) {
-          await turn.patrolSteering;
-          autoPatrolRoutine = turn.patrolNeedsAttention === false;
+    const { entry, failure, attachments, reviewRevoked, persisted } = reply;
+    if (!isInternalDispatch(turn)) {
+      if (entry?.role === 'secretary') {
+        this.notifyReply(entry.text, turn.messageId, attachments);
+        if (emitCompletion && persisted) {
+          let autoPatrolRoutine = isRoutinePatrolReply(turn, reply);
+          // The engine may complete the turn before the steer response arrives.
+          if (autoPatrolRoutine && 'patrolSteering' in turn) {
+            await turn.patrolSteering;
+            autoPatrolRoutine = turn.patrolNeedsAttention === false;
+          }
+          this.emitReplyCompleted(persisted, autoPatrolRoutine);
         }
-        this.emitReplyCompleted(persisted, autoPatrolRoutine);
-      }
-    } else if (failure && !turn.escalation) this.onFailure?.(turn.messageId, failure.outcome);
+      } else if (failure && !turn.escalation) this.onFailure?.(turn.messageId, failure.outcome);
+    }
     if (failure) await this.handoff(turn.escalation, failure.message);
-    if (failure || interrupted || reviewRevoked) await this.handoffBoundaryReview(turn, reviewRevoked);
+    await this.handoffReviews(turn, reviewRevoked);
   }
 
   private rememberAsyncReply(replyId: string) {
@@ -798,7 +813,7 @@ export class SecretaryTurns {
     }
   }
 
-  recordAsyncReply(event: Extract<HarnessTurnEvent, { type: 'async-reply' }>, isCurrentSession: () => boolean, emitCompletion = true) {
+  recordAsyncReply(event: Extract<HarnessTurnEvent, { type: 'async-reply' }>, isCurrentSession: () => boolean, emitCompletion = true, completedTurn?: PersistedTurn) {
     const replyId = event.replyId.trim();
     const text = event.text.trim();
     if (!replyId || !text || this.seenAsyncReplies.has(replyId)) return;
@@ -809,6 +824,7 @@ export class SecretaryTurns {
       if (this.isDisposed() || !isCurrentSession()) return;
       return this.item.withWriteLock(async () => {
         if (!isCurrentSession() || await this.item.hasAsyncReply(replyId)) return;
+        if (turn && await this.hasDispatchSteer(turn)) turn.dispatchSteer = true;
         const reply = await this.prepareReply({ entry: { role: 'secretary', kind: 'chat', text, asyncReplyId: replyId } }, turn);
         const row = await this.item.appendChat(reply.entry!, () => !this.isDisposed() && isCurrentSession());
         if (!row) return;
@@ -821,8 +837,10 @@ export class SecretaryTurns {
         return;
       }
       this.changed();
-      this.notifyReply(text, reply.attachments?.length ? turn?.messageId : undefined, reply.attachments);
-      if (emitCompletion) this.emitReplyCompleted(reply.row);
+      if (!isInternalDispatch(completedTurn ?? turn)) {
+        this.notifyReply(text, reply.attachments?.length ? turn?.messageId : undefined, reply.attachments);
+        if (emitCompletion) this.emitReplyCompleted(reply.row);
+      }
     }).catch(error => {
       if (!wrote) this.seenAsyncReplies.delete(replyId);
       this.log(error);

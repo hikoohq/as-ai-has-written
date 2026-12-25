@@ -79,6 +79,7 @@ import {
   type CliGroup,
   type CliGroupPane,
   type CliGroupSaveOptions,
+  type PendingQuickSwitchFocus,
   type CliGroupSaveResult,
   type CliGroupsNavRequest,
   type GroupDetailResponse,
@@ -86,6 +87,7 @@ import {
   type GroupSummary,
   type MainSectionNavPayload,
   type MemberStatusItem,
+  type QuickSwitchRequest,
   type RelayThreadSummary,
   type SeatResumeRequest,
   type SecretaryHandoffRequest,
@@ -127,7 +129,7 @@ export interface ChatWorkbenchPageProps {
   visible: boolean;
   sectionEpoch: number;
   chatRevealSeq?: number;
-  quickSwitchRequest?: { index: number; seq: number } | null;
+  quickSwitchRequest?: QuickSwitchRequest | null;
   onQuickSwitchHandled?: (seq: number) => void;
   unreadKeys?: ReadonlySet<string>;
   onDetailVisibleChange?: (detailVisible: boolean) => void;
@@ -346,9 +348,36 @@ export function ChatWorkbenchPage({
 
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
+  const prevSelectedIdRef = useRef(selectedId);
+  const [pendingQuickSwitchFocus, setPendingQuickSwitchFocus] = useState<PendingQuickSwitchFocus | null>(null);
+  const quickSwitchIntentSeqRef = useRef(0);
+
+  const cancelPendingQuickSwitchFocus = useCallback(() => {
+    quickSwitchIntentSeqRef.current += 1;
+    setPendingQuickSwitchFocus(null);
+  }, []);
+
+  const consumeQuickSwitchFocus = useCallback((seq: number) => {
+    setPendingQuickSwitchFocus((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
+  useEffect(() => {
+    if (!visible) {
+      cancelPendingQuickSwitchFocus();
+    }
+  }, [visible, cancelPendingQuickSwitchFocus]);
+
+  useEffect(() => {
+    const prevSelected = prevSelectedIdRef.current;
+    prevSelectedIdRef.current = selectedId;
+    if (prevSelected !== selectedId) {
+      setPendingQuickSwitchFocus((prev) => (prev && prev.selectionId !== selectedId ? null : prev));
+    }
+  }, [selectedId]);
 
   const openWorkspace = useCallback(
     (workspaceId: string) => {
+      cancelPendingQuickSwitchFocus();
       setGroupMemberFocusRequest(null);
       if (selectedIdRef.current === workspaceId) {
         setMobileView("detail");
@@ -360,11 +389,12 @@ export function ChatWorkbenchPage({
         onSelectId(workspaceId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId],
+    [cancelPendingQuickSwitchFocus, guardWorkbenchAction, onSelectId],
   );
 
   const openWorkspaceWithReveal = useCallback(
     (workspaceId: string) => {
+      cancelPendingQuickSwitchFocus();
       setGroupMemberFocusRequest(null);
       if (selectedIdRef.current === workspaceId) {
         setLocalRevealSeq((n) => n + 1);
@@ -378,11 +408,12 @@ export function ChatWorkbenchPage({
         onSelectId(workspaceId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId],
+    [cancelPendingQuickSwitchFocus, guardWorkbenchAction, onSelectId],
   );
 
   const openSecretary = useCallback(
     (secId: string) => {
+      cancelPendingQuickSwitchFocus();
       setGroupMemberFocusRequest(null);
       const nextId = secretarySelection(secId);
       if (selectedIdRef.current === nextId) {
@@ -395,11 +426,12 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId],
+    [cancelPendingQuickSwitchFocus, guardWorkbenchAction, onSelectId],
   );
 
   const openSecretaryWithReveal = useCallback(
     (secId: string) => {
+      cancelPendingQuickSwitchFocus();
       setGroupMemberFocusRequest(null);
       const nextId = secretarySelection(secId);
       if (selectedIdRef.current === nextId) {
@@ -414,11 +446,12 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId],
+    [cancelPendingQuickSwitchFocus, guardWorkbenchAction, onSelectId],
   );
 
   const openRelay = useCallback(
     (workspaceId: string, threadId: string) => {
+      cancelPendingQuickSwitchFocus();
       setGroupMemberFocusRequest(null);
       const nextId = relaySelection(workspaceId, threadId);
       if (selectedIdRef.current === nextId) {
@@ -431,11 +464,12 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId],
+    [cancelPendingQuickSwitchFocus, guardWorkbenchAction, onSelectId],
   );
 
   const openRelayWithReveal = useCallback(
     (workspaceId: string, threadId: string) => {
+      cancelPendingQuickSwitchFocus();
       setGroupMemberFocusRequest(null);
       const nextId = relaySelection(workspaceId, threadId);
       if (selectedIdRef.current === nextId) {
@@ -513,6 +547,7 @@ export function ChatWorkbenchPage({
 
   const openCliGroup = useCallback(
     (groupId: string) => {
+      cancelPendingQuickSwitchFocus();
       setGroupMemberFocusRequest(null);
       const nextId = cliGroupSelection(groupId);
       if (selectedIdRef.current === nextId) {
@@ -525,11 +560,12 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId],
+    [cancelPendingQuickSwitchFocus, guardWorkbenchAction, onSelectId],
   );
 
   const openCliGroupWithReveal = useCallback(
     (groupId: string) => {
+      cancelPendingQuickSwitchFocus();
       setGroupMemberFocusRequest(null);
       const nextId = cliGroupSelection(groupId);
       if (selectedIdRef.current === nextId) {
@@ -544,7 +580,7 @@ export function ChatWorkbenchPage({
         onSelectId(nextId, { openDetail: true });
       });
     },
-    [guardWorkbenchAction, onSelectId],
+    [cancelPendingQuickSwitchFocus, guardWorkbenchAction, onSelectId],
   );
 
   const cliGroupsRef = useRef<CliGroup[]>(cliGroups);
@@ -1413,6 +1449,7 @@ export function ChatWorkbenchPage({
   const mobileBack =
     tier === "mobile"
       ? () => {
+          cancelPendingQuickSwitchFocus();
           guardWorkbenchAction(() => {
             onDetailVisibleChange?.(false);
             setMobileView("list");
@@ -1423,6 +1460,30 @@ export function ChatWorkbenchPage({
   const listVisible =
     visible && (tier === "mobile" ? mobileView === "list" : effectiveDesktopMode !== "detail");
   const sidebarRevealSeq = chatRevealSeq + localRevealSeq;
+
+  const handleQuickSwitchSelectTarget = useCallback(
+    (target: { selectionId: string; kind: "group" | "secretary" | "relay" | "cli"; seq: number; onSelect: () => void }) => {
+      const intentSeq = ++quickSwitchIntentSeqRef.current;
+      setPendingQuickSwitchFocus(null);
+      setGroupMemberFocusRequest(null);
+      const commit = () => {
+        if (quickSwitchIntentSeqRef.current !== intentSeq) return;
+        setPendingQuickSwitchFocus({
+          selectionId: target.selectionId,
+          kind: target.kind,
+          seq: target.seq,
+        });
+        setMobileView("detail");
+        onSelectId(target.selectionId, { openDetail: true });
+      };
+      if (selectedIdRef.current === target.selectionId) {
+        commit();
+        return;
+      }
+      guardWorkbenchAction(commit);
+    },
+    [guardWorkbenchAction, onSelectId],
+  );
 
   return (
     <div className="sp-instrument written-instrument written-chat-workbench" id="written">
@@ -1467,11 +1528,12 @@ export function ChatWorkbenchPage({
             activeCliPanesByGroup={activeCliPanesByGroup}
             search={search}
             visible={visible}
-            loaded={loaded}
             listVisible={listVisible}
+            loaded={loaded}
             revealSeq={sidebarRevealSeq}
             quickSwitchRequest={quickSwitchRequest}
             onQuickSwitchHandled={onQuickSwitchHandled}
+            onQuickSwitchSelectTarget={handleQuickSwitchSelectTarget}
             busyKeys={busyKeys}
             unreadKeys={unreadKeys}
             onSelectGroup={openWorkspace}
@@ -1516,6 +1578,13 @@ export function ChatWorkbenchPage({
               focusPaneRequest={
                 cliFocusRequest?.groupId === selectedCliGroup.id ? cliFocusRequest : null
               }
+              quickSwitchFocusSeq={
+                pendingQuickSwitchFocus?.kind === "cli" &&
+                pendingQuickSwitchFocus.selectionId === selectedId
+                  ? pendingQuickSwitchFocus.seq
+                  : 0
+              }
+              onQuickSwitchFocusConsumed={consumeQuickSwitchFocus}
               onActivePaneChange={handleActiveCliPaneChange}
               onBack={mobileBack}
               onMutateGroup={handleMutateCliGroup}
@@ -1538,6 +1607,13 @@ export function ChatWorkbenchPage({
               filesSignal={filesSignal}
               visible={visible}
               fileDirtyGuardRef={activeFileGuardRef}
+              quickSwitchFocusSeq={
+                pendingQuickSwitchFocus?.kind === "relay" &&
+                pendingQuickSwitchFocus.selectionId === selectedId
+                  ? pendingQuickSwitchFocus.seq
+                  : 0
+              }
+              onQuickSwitchFocusConsumed={consumeQuickSwitchFocus}
               onBack={mobileBack}
               onOpenWorkspace={(wsId, tab) =>
                 onNavigateSection({ pageId: "plugin-hikoo-library-of-ai", workspaceId: wsId, ...(tab ? { tab } : {}) })
@@ -1561,6 +1637,13 @@ export function ChatWorkbenchPage({
               visible={visible}
               handoffRequest={secretaryHandoffRequest}
               onHandoffHandled={onSecretaryHandoffHandled}
+              quickSwitchFocusSeq={
+                pendingQuickSwitchFocus?.kind === "secretary" &&
+                pendingQuickSwitchFocus.selectionId === selectedId
+                  ? pendingQuickSwitchFocus.seq
+                  : 0
+              }
+              onQuickSwitchFocusConsumed={consumeQuickSwitchFocus}
               onBack={mobileBack}
               onRefreshList={onRefreshCatalog}
               onOpenWorkspace={openWorkspaceWithReveal}
@@ -1606,6 +1689,13 @@ export function ChatWorkbenchPage({
               sectionEpoch={sectionEpoch}
               visible={visible}
               fileDirtyGuardRef={activeFileGuardRef}
+              quickSwitchFocusSeq={
+                pendingQuickSwitchFocus?.kind === "group" &&
+                pendingQuickSwitchFocus.selectionId === selectedId
+                  ? pendingQuickSwitchFocus.seq
+                  : 0
+              }
+              onQuickSwitchFocusConsumed={consumeQuickSwitchFocus}
               onBack={mobileBack}
               onOpenSecretary={openSecretaryWithReveal}
               onOpenGroupConfig={(wsId) => onNavigateSection({ section: "groups", workspaceId: wsId })}

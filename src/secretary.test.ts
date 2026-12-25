@@ -150,6 +150,116 @@ test('cross-secretary dispatch follows busy modes and supports withdrawal before
   assert.equal(interruptCount, 1);
 });
 
+test('approved secretary dispatch records the uncertain delivery without asking to resend blindly', async t => {
+  const f = await fixture(t, { chief: { approvalMode: 'manual' }, deputy: {} });
+  const { session } = await f.start('chief');
+  const started = deferred(), release = deferred<Document>();
+  t.after(() => release.resolve({ accepted: true, complete: true }));
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: true } }];
+    if (method === 'harness.send') { started.resolve(); return release.promise; }
+    if (method === 'harness.steer') return { accepted: false, outcome: 'unverified' };
+    return call.call(this, method, params);
+  });
+  await f.secretary('deputy', 'chat.send', { text: 'First turn' });
+  await started.promise;
+  const { approval } = await f.tool<{ approval: SecretaryApproval }>(session.recordId!, 'invoke_hikoo_action', {
+    action: 'secretary.dispatch', params: { secretaryId: 'deputy', text: 'Review this', busyMode: 'steer' },
+  });
+  const { approval: approved } = await f.secretary<{ approval: SecretaryApproval }>('chief', 'approvals.approve', { id: approval.id });
+  const receipt = approved.result?.data as Document;
+  assert.equal(receipt.deliveryMode, 'unverified');
+  assert.equal(typeof receipt.messageId, 'string');
+  assert.equal(typeof receipt.seq, 'number');
+  assert.match(approved.result?.summary ?? '', /送达尚未确认.*先查看专项秘书会话/u);
+  assert.match((await f.state('chief')).chat.find(row => row.kind === 'action-result')?.text ?? '', /送达尚未确认/u);
+});
+
+test('a specialist writes the reply to an internal dispatch without broadcasting it to channels', async t => {
+  const push = t.mock.method(ChannelBridge.prototype, 'sendSecretaryMessage', async () => ({ deliveredChannels: [], warnings: [] }));
+  const f = await fixture(t, { chief: { approvalMode: 'auto-all' }, deputy: {} });
+  const { session } = await f.start('chief');
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.send') return { accepted: true, complete: true, text: 'Reviewed' };
+    return call.call(this, method, params);
+  });
+  const { result } = await f.tool<{ result: { messageId: string } }>(session.recordId!, 'invoke_hikoo_action', {
+    action: 'secretary.dispatch', params: { secretaryId: 'deputy', text: 'Review internally' },
+  });
+  await until(async () => (await f.state('deputy')).chat.some(row => row.replyToMessageId === result.messageId && row.text === 'Reviewed'));
+  assert.equal(push.mock.calls.filter(({ arguments: [secretaryId] }) => secretaryId === 'deputy').length, 0);
+});
+
+test('confirmed internal steers keep terminal and async replies inside the session after adoption', async t => {
+  for (const mode of ['live', 'adopted', 'buffered terminal', 'not-sent']) await t.test(mode, { timeout: 5000 }, async t => {
+    const push = t.mock.method(ChannelBridge.prototype, 'sendSecretaryMessage', async () => ({ deliveredChannels: [], warnings: [] }));
+    const f = await fixture(t, { chief: { approvalMode: 'auto-all' }, deputy: {} });
+    const sendStarted = deferred(), steerStarted = deferred(), finish = deferred<Document>(), receipt = deferred<Document>();
+    t.after(() => {
+      finish.resolve({ accepted: true, complete: true });
+      receipt.resolve({ accepted: false, outcome: 'not-sent' });
+    });
+    const call = Members.prototype.call;
+    t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+      if (method === 'harness.listAdapters') return [{ targetId: 'test-cli', capabilities: { steer: true } }];
+      if (method === 'harness.steer') {
+        steerStarted.resolve();
+        return receipt.promise;
+      }
+      if (method === 'harness.send' && params.text === 'User input') {
+        sendStarted.resolve();
+        return finish.promise;
+      }
+      return call.call(this, method, params);
+    });
+    const chief = (await f.start('chief')).session.recordId!;
+    const { recordId, sessionId } = (await f.start('deputy')).session;
+    const { messageId } = await f.secretary<{ messageId: string }>('deputy', 'chat.send', { text: 'User input' });
+    await sendStarted.promise;
+    const dispatch = f.tool<{ result: { deliveryMode: string } }>(chief, 'invoke_hikoo_action', {
+      action: 'secretary.dispatch', params: { secretaryId: 'deputy', text: 'Internal instruction', busyMode: 'steer' },
+    });
+    await steerStarted.promise;
+    if (mode === 'adopted') {
+      f.live.get(sessionId!)!.status = { ...idle, state: 'running' };
+      await f.reload();
+      await f.tools(recordId!);
+    }
+    receipt.resolve(mode === 'not-sent' ? { accepted: false, outcome: 'not-sent' } : { accepted: true, mode: 'native' });
+    assert.equal((await dispatch).result.deliveryMode, mode === 'not-sent' ? mode : 'steered');
+    const asyncText = 'Async result', terminalText = 'Terminal result';
+    const asyncReply = { type: 'async-reply', replyId: 'dispatch-async', text: asyncText };
+    const response = { messageId, nativeSessionId: 'thread', accepted: true, complete: true, text: terminalText };
+    const completed = { type: 'turn-completed', result: response };
+    if (mode === 'buffered terminal') {
+      const adopt = SecretaryTurns.prototype.adopt;
+      t.mock.method(SecretaryTurns.prototype, 'adopt', function (this: SecretaryTurns, ...args: Parameters<typeof adopt>) {
+        if (args[0].id === sessionId) {
+          f.emit(sessionId, asyncReply);
+          f.emit(sessionId, completed);
+        }
+        return adopt.apply(this, args);
+      });
+      await f.reload();
+      await f.tools(recordId!);
+    } else {
+      f.emit(sessionId, asyncReply);
+      await until(async () => (await f.state('deputy')).chat.some(row => row.text === asyncText));
+      if (mode === 'adopted') f.emit(sessionId, completed);
+      else finish.resolve(response);
+    }
+    await until(async () => {
+      const { chat, session } = await f.state('deputy');
+      return !session.busy && chat.some(row => row.text === asyncText) &&
+        chat.some(row => row.replyToMessageId === messageId && row.text === terminalText);
+    });
+    assert.deepEqual(push.mock.calls.filter(({ arguments: [id] }) => id === 'deputy').map(({ arguments: [, text] }) => text),
+      mode === 'not-sent' ? [asyncText, terminalText] : []);
+  });
+});
+
 for (const adoptWhileWaiting of [false, true]) test(
   'only a confirmed native dispatch steer blocks questions with hot adoption ' + (adoptWhileWaiting ? 'before' : 'after') + ' the receipt',
   { timeout: 8000 }, async t => {
@@ -2859,12 +2969,73 @@ test('auto-all team plans preserve elevated permissions across reload and older 
   const decide = (proposalId: string) => f.tool<{ approval: SecretaryApproval }>(recordId!, 'decide_team_proposal',
     { workspaceId: 'main', proposalId, approve: true });
   await assert.rejects(decide(manual.id), forbidden);
-  const { approval: approved } = await decide(approval.id);
+  await assert.rejects(decide(approval.id), forbidden);
+  const { approval: approved } = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id: approval.id });
   assert.deepEqual(approved.result?.addedMembers, ['helper', 'editor']);
   const { group } = await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId: 'main' });
   assert.deepEqual(group.members.find(row => row.id === 'helper')?.fallbackIdentities, ['replacement', 'pending']);
   assert.equal(group.members.find(row => row.id === 'helper')?.permissionMode, 'full-access');
   assert.equal(group.members.find(row => row.id === 'editor')?.permissionMode, 'edits');
+});
+
+test('an active auto-all team review can approve its permissions and fallback chain', async t => {
+  const id = 'planner';
+  const f = await fixture(t, { [id]: { approvalMode: 'auto-all' } });
+  await f.bind(id, 'main');
+  const { session } = await f.start(id);
+  const entered = deferred(), release = deferred<Document>();
+  t.after(() => release.resolve({ accepted: true, complete: true }));
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.send' && String(params.text).includes('组队方案')) {
+      entered.resolve();
+      return release.promise;
+    }
+    return call.call(this, method, params);
+  });
+  const spec = { id: 'helper', name: 'Helper', identity: 'worker', role: '', start: false,
+    permissionMode: 'full-access', fallbackIdentities: ['replacement'] };
+  const { approval } = await f.tool<{ approval: SecretaryApproval }>('lead', 'propose_team_plan', { members: [spec] }, groupCaller('main'));
+  await entered.promise;
+  const { approval: approved } = await f.tool<{ approval: SecretaryApproval }>(session.recordId!, 'decide_team_proposal', {
+    workspaceId: 'main', proposalId: approval.id, approve: true,
+  });
+  release.resolve({ accepted: true, complete: true });
+  assert.deepEqual(approved.result?.addedMembers, ['helper']);
+  const { group } = await f.rpc<{ group: ProjectGroup }>('groups.get', { workspaceId: 'main' });
+  const member = group.members.find(row => row.id === 'helper');
+  assert.deepEqual([member?.permissionMode, member?.fallbackIdentities], ['full-access', ['replacement']]);
+});
+
+test('a cold start hands an unresolved team proposal back even when its old turn lacks proposal metadata', async t => {
+  const id = 'planner';
+  const f = await fixture(t, { [id]: { approvalMode: 'auto-all' } });
+  await f.bind(id, 'main');
+  const started = deferred(), release = deferred<Document>();
+  t.after(() => release.resolve({ accepted: true, complete: true }));
+  const call = Members.prototype.call;
+  t.mock.method(Members.prototype, 'call', async function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.send' && String(params.text).includes('组队方案')) {
+      started.resolve();
+      return release.promise;
+    }
+    return call.call(this, method, params);
+  });
+  const { approval } = await f.tool<{ approval: SecretaryApproval }>('lead', 'propose_team_plan', {
+    members: [{ id: 'helper', name: 'Helper', identity: 'worker', role: '', start: false }],
+  }, groupCaller('main'));
+  await started.promise;
+  const list = async () => (await f.rpc<{ secretaries: SecretarySummary[] }>('secretary.list')).secretaries.find(row => row.id === id);
+  assert.equal(approval.userOnly, false);
+  assert.equal((await list())?.pendingApprovals, 0);
+  const pendingFile = join(f.dir, 'items', id, 'pending-turns.json');
+  const turns = JSON.parse(await readFile(pendingFile, 'utf8')) as Array<{ teamProposal?: { proposalId: string } }>;
+  assert.equal(turns[0]?.teamProposal?.proposalId, approval.id);
+  await writeJsonAtomic(pendingFile, turns.map(({ teamProposal: _, ...turn }) => turn));
+  f.live.clear();
+  await f.reload();
+  await until(async () => (await f.state(id)).approvals.find(row => row.id === approval.id)?.userOnly === true);
+  assert.equal((await list())?.pendingApprovals, 1);
 });
 
 test('group member RPCs and templates preserve explicit access and distinguish the engine default from legacy fallback', async t => {

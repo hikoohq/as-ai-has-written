@@ -1,4 +1,8 @@
-import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
+import {
+  isMacShortcutPlatform,
+  matchWorkbenchQuickSwitchDigit,
+  stripHarnessDisplaySuffix,
+} from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
 import { formatQuotaUnitValue } from "./quota-alert-model.js";
 import type { ChatAttachmentItem } from "@hikoo-core/ai-weaver-ui/react";
@@ -797,6 +801,127 @@ export interface MainSectionNavPayload {
   cwd?: string;
   firstTask?: string;
   quickSwitchIndex?: number;
+}
+
+export interface QuickSwitchRequest {
+  index: number;
+  seq: number;
+}
+
+export interface PendingQuickSwitchFocus {
+  selectionId: string;
+  kind: "group" | "secretary" | "relay" | "cli";
+  seq: number;
+}
+
+export const QUICK_SWITCH_HINT_DELAY_MS = 150;
+export { isMacShortcutPlatform };
+
+export function matchQuickSwitchDigitEvent(
+  event: Pick<
+    KeyboardEvent,
+    "type" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "code" | "repeat" | "defaultPrevented"
+  > & { isComposing?: boolean; keyCode?: number },
+  platform?: string,
+): number | null {
+  if (event.defaultPrevented || event.repeat) return null;
+  return matchWorkbenchQuickSwitchDigit(event, platform);
+}
+
+export function isQuickSwitchModifierKey(
+  event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey"> & { isComposing?: boolean },
+  platform?: string,
+): boolean {
+  if (event.isComposing || event.altKey || event.shiftKey) return false;
+  const isMac = isMacShortcutPlatform(platform);
+  return isMac
+    ? event.key === "Meta" && !event.ctrlKey
+    : event.key === "Control" && !event.metaKey;
+}
+
+export function shouldConsumePendingQuickSwitchFocus(params: {
+  pending: PendingQuickSwitchFocus | null;
+  selectedId: string | null;
+  visible: boolean;
+  modalOpen: boolean;
+  ready: boolean;
+}): boolean {
+  const { pending, selectedId, visible, modalOpen, ready } = params;
+  return Boolean(pending && visible && !modalOpen && ready && selectedId === pending.selectionId);
+}
+
+/**
+ * B07: Focuses only the active CLI pane's xterm textarea (or scrolls a non-terminal active pane).
+ * Never falls back to an arbitrary first `.xterm-helper-textarea` across sibling panes.
+ */
+export function focusActiveCliPaneElement(
+  root: Pick<ParentNode, "querySelectorAll"> | null | undefined,
+  activePaneId: string,
+): "focused-terminal" | "scrolled-pane" | "none" {
+  if (!root || !activePaneId) return "none";
+  const panes = root.querySelectorAll<HTMLElement>("[data-pane-id]");
+  for (const el of Array.from(panes)) {
+    if (el.dataset.paneId !== activePaneId) continue;
+    const ta = el.querySelector<HTMLElement>(".xterm-helper-textarea");
+    if (ta) {
+      ta.focus({ preventScroll: true });
+      return "focused-terminal";
+    }
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      return "scrolled-pane";
+    }
+    return "none";
+  }
+  return "none";
+}
+
+export interface VisibleQuickSwitchBuckets<T> {
+  pinned: readonly T[];
+  secretary: readonly T[];
+  group: readonly T[];
+  relayWorkspaceGroups: readonly { expanded: boolean; entries: readonly T[] }[];
+  cli: readonly T[];
+  external: readonly T[];
+  archived: readonly T[];
+  sortableOrder: readonly SidebarSortableSectionId[];
+  sectionOpen: Readonly<Record<"pinned" | SidebarSortableSectionId | "archived", boolean>>;
+  limit?: number;
+}
+
+/**
+ * Collects up to `limit` (default 9) top-level visible sidebar sessions in exact rendered order:
+ * expanded pinned -> expanded user-ordered sections (with expanded relay workspace groups) -> expanded archived.
+ */
+export function collectVisibleQuickSwitchEntries<T>(buckets: VisibleQuickSwitchBuckets<T>): T[] {
+  const max = buckets.limit ?? 9;
+  const out: T[] = [];
+  const push = (list: readonly T[]) => {
+    for (const item of list) {
+      if (out.length >= max) return;
+      out.push(item);
+    }
+  };
+  if (buckets.pinned.length > 0 && buckets.sectionOpen.pinned) {
+    push(buckets.pinned);
+  }
+  for (const section of buckets.sortableOrder) {
+    if (out.length >= max) break;
+    if (!buckets.sectionOpen[section]) continue;
+    if (section === "secretary") push(buckets.secretary);
+    else if (section === "group") push(buckets.group);
+    else if (section === "relay") {
+      for (const group of buckets.relayWorkspaceGroups) {
+        if (out.length >= max) break;
+        if (group.expanded) push(group.entries);
+      }
+    } else if (section === "cli") push(buckets.cli);
+    else if (section === "external") push(buckets.external);
+  }
+  if (out.length < max && buckets.archived.length > 0 && buckets.sectionOpen.archived) {
+    push(buckets.archived);
+  }
+  return out;
 }
 
 export type OnboardingCreateSecretaryRequest = {

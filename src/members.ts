@@ -11,7 +11,7 @@ import { readJsonValidated, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/
 import { GroupStore, id, isActiveGroup, requireLeadFullControl, sessionRotationSettings, type Project, type ProjectGroup, type ProjectGroupMember } from './store.js';
 import { AUTO_ROTATE_HANDOFF, displayLine, isValidRoot, lastHandled, lastValidRoot, loginTerminal, memberDisplayName, memberRef, memberTools, normalizePromptForResume, resolveMemberIdentityName, ROTATION_CONTEXT_HEADER, route, SECRETARY_ID, snapshotAvatar, teamPrompt, USER_INTERRUPT_QUEUED, type Message, type SecretaryAuthor } from './rules.js';
 import { readProgress } from './progress.js';
-import { fallbackSetupRequired, memberFallbackStatus, runtimeFaultPrecondition, unavailableFallbackBindings, withCaughtRuntimeError, type RuntimeTurnObservation } from './fallback.js';
+import { fallbackSetupRequired, memberFallbackStatus, runtimeFaultPrecondition, runtimeTurnInterrupted, unavailableFallbackBindings, withCaughtRuntimeError, type RuntimeTurnObservation } from './fallback.js';
 import type { FallbackStartGuards, ValidateColdStart } from './member-fallback.js';
 import type { AuthorSnapshot, GroupActiveMemberSummary, MemberRestartInput } from './contract.js';
 import { deliveryInterruptedMessage, deliveryIssue, deliveryUnverifiedMessage, safeFailureReason, sandboxWriteDenial,
@@ -85,6 +85,7 @@ const STATELESS_IDLE_MS = 2000;
 const permanentRecoveryErrors = new Set(['FORBIDDEN', 'NOT_FOUND', 'FAILED_PRECONDITION']);
 const isNormalExitReason = (reason?: string) => reason !== undefined && /\(code=0,\s*signal=null\)/i.test(reason);
 function directReceiptIssue(receipt: HarnessTurnResult): DirectIssue | undefined {
+  if (runtimeTurnInterrupted(receipt.error)) return;
   const details = sandboxWriteDenial(receipt.error);
   if (details) return { reason: sandboxWriteDeniedMessage, outcome: receipt.accepted ? 'follow-up-failed' : 'not-sent', details };
   if (!receipt.accepted) return { reason: safeFailureReason({ code: receipt.error }, directFailureFallback), outcome: 'not-sent' };
@@ -550,6 +551,9 @@ export class Members {
     const { sessionId, event } = payload;
     if (!sessionId || !event) return;
     const closed = event.type === 'session-closed';
+    const interrupted = event.type === 'turn-cancelled' ||
+      (event.type === 'turn-failed' && runtimeTurnInterrupted(event.error)) ||
+      (event.type === 'turn-completed' && runtimeTurnInterrupted(event.result.error));
     if (closed) this.liveTurns?.excludeGroupTurn(sessionId);
     else if (event.type === 'turn-failed' || event.type === 'turn-cancelled') this.liveTurns?.excludeGroupTurn(sessionId, event.messageId);
     const intentional = closed && this.intentionalCloses.delete(sessionId);
@@ -569,7 +573,7 @@ export class Members {
       this.kickDirectQueue(workspaceId, memberId, { sessionId, messageId: event.result.messageId, issue: directReceiptIssue(event.result) });
     } else if (event.type === 'turn-failed' || event.type === 'turn-cancelled') {
       this.kickDirectQueue(workspaceId, memberId, { sessionId, messageId: event.messageId,
-        issue: { reason: deliveryInterruptedMessage, outcome: 'follow-up-failed' } });
+        ...(interrupted ? {} : { issue: { reason: deliveryInterruptedMessage, outcome: 'follow-up-failed' } }) });
     }
     if (event.type === 'commands' && current) {
       const { workspaceId, memberId } = this.ownerOf(sessionId)!;
@@ -581,7 +585,7 @@ export class Members {
       }).catch(() => undefined);
     }
     const hard = this.deliveryErrors.get(key)?.hard;
-    const recovered = (closed || (!hard && (event.type === 'turn-started' || event.type === 'turn-completed'))) && this.deliveryErrors.delete(key);
+    const recovered = (closed || (!hard && (interrupted || event.type === 'turn-started' || event.type === 'turn-completed'))) && this.deliveryErrors.delete(key);
     if (recovered && !closed) this.setProblem(key);
     if (event.type === 'metrics' || event.type === 'async-reply' || event.type === 'turn-completed' || event.type === 'turn-failed' || closed) {
       const prev = this.memberMetrics.get(key) ?? current?.status.metrics;
@@ -603,17 +607,17 @@ export class Members {
     } else if (current && event.type === 'turn-started') {
       current.status = { ...current.status, state: 'running', reason: undefined };
       if (!hard) this.setProblem(key);
-    } else if (current && event.type === 'turn-failed') {
+    } else if (current && event.type === 'turn-failed' && !interrupted) {
       current.status = { ...current.status, state: 'error', reason: event.error };
-    } else if (current && (event.type === 'turn-completed' || event.type === 'turn-cancelled')) {
+    } else if (current && (event.type === 'turn-completed' || interrupted)) {
       current.status = { ...current.status, state: 'idle', reason: undefined };
     } else return;
     if (!closed) this.bumpVersion(key);
     this.reconcileGroupActivity(workspaceId);
-    if ((event.type === 'turn-completed' || event.type === 'turn-cancelled') &&
+    if ((event.type === 'turn-completed' || interrupted) &&
         !this.directTurns.has(key) && !this.takeoverDelivery?.busy(key))
       void this.scheduleIdleReclaim(workspaceId, memberId, sessionId);
-    if (event.type === 'turn-cancelled') this.takeoverDelivery?.kick(workspaceId, memberId);
+    if (interrupted) this.takeoverDelivery?.kick(workspaceId, memberId);
     if (recovered || (closed && !intentional)) this.store.changed(workspaceId);
   }
 
@@ -1328,6 +1332,7 @@ export class Members {
         reportFailure(issue.reason, issue.outcome, issue.details);
       }, error => {
         caught = withCaughtRuntimeError(sessionId, messageId, error, dispatch.runtime);
+        if (runtimeTurnInterrupted(error) || runtimeTurnInterrupted(caught?.error)) return;
         const issue = deliveryIssue(error, true);
         const outcome = issue.outcome === 'not-sent' ? 'not-sent' : 'unverified';
         const reason = outcome === 'not-sent' || issue.details ? issue.reason : deliveryUnverifiedMessage;

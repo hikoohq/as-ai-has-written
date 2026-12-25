@@ -12,6 +12,7 @@ import {
   EmptyState,
   Select,
   StatusBadge,
+  dialogStack,
   formatVortexError,
   permissionModeLabel,
   supportsTuiResume,
@@ -160,6 +161,8 @@ export interface RelayWorkspaceViewProps {
   filesSignal?: WorkspaceFilesSignal;
   visible: boolean;
   fileDirtyGuardRef?: MutableRefObject<WorkbenchFileDirtyGuard | null>;
+  quickSwitchFocusSeq?: number;
+  onQuickSwitchFocusConsumed?: (seq: number) => void;
   onBack?: () => void;
   onOpenWorkspace: (workspaceId: string, tab?: string) => void;
   onRefreshCatalog: (options?: { throwOnError?: boolean; includeQuota?: boolean }) => Promise<void>;
@@ -180,6 +183,8 @@ export function RelayWorkspaceView({
   filesSignal,
   visible,
   fileDirtyGuardRef,
+  quickSwitchFocusSeq = 0,
+  onQuickSwitchFocusConsumed,
   onBack,
   onOpenWorkspace,
   onRefreshCatalog,
@@ -199,6 +204,22 @@ export function RelayWorkspaceView({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const detail = freshDetail ?? (loading ? previews.relay(workspaceId, threadId) : null);
+  const lastQuickSwitchFocusSeqRef = useRef(0);
+  const detailReady = Boolean(detail);
+  useEffect(() => {
+    if (!quickSwitchFocusSeq || quickSwitchFocusSeq === lastQuickSwitchFocusSeqRef.current) return;
+    if (!detailReady || !visible || dialogStack.size() > 0) return;
+    lastQuickSwitchFocusSeqRef.current = quickSwitchFocusSeq;
+    onQuickSwitchFocusConsumed?.(quickSwitchFocusSeq);
+    window.requestAnimationFrame(() => {
+      if (dialogStack.size() > 0) return;
+      const el = textareaRef.current;
+      if (!el || el.disabled) return;
+      el.focus();
+      const end = el.value.length;
+      el.setSelectionRange(end, end);
+    });
+  }, [quickSwitchFocusSeq, detailReady, visible, onQuickSwitchFocusConsumed]);
   const previewing = !freshDetail && Boolean(detail);
   const [selectedIdentityKey, setSelectedIdentityKey] = useState("");
   const relayQuoteKey = `relay:${workspaceId}:${threadId}`;

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent a
 import {
   Button,
   CommandMenuPopover,
+  dialogStack,
   handleCommandMenuKeyDown,
   StatusBadge,
   useUiLocale,
@@ -286,13 +287,14 @@ export function SecretaryComposer({
     prevQuoteCountRef.current = quotes.length;
   }, [quotes.length, focusQuoteId, canSend]);
 
-  const prevFocusComposerSignalRef = useRef(focusComposerSignal);
+  const prevFocusComposerSignalRef = useRef(0);
   useEffect(() => {
-    if (focusComposerSignal !== prevFocusComposerSignalRef.current) {
+    if (focusComposerSignal > 0 && focusComposerSignal !== prevFocusComposerSignalRef.current) {
       prevFocusComposerSignalRef.current = focusComposerSignal;
       window.requestAnimationFrame(() => {
+        if (dialogStack.size() > 0) return;
         const el = textareaRef.current;
-        if (!el) return;
+        if (!el || el.disabled) return;
         el.focus();
         const end = el.value.length;
         el.setSelectionRange(end, end);

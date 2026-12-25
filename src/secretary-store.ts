@@ -374,6 +374,7 @@ export type ApprovalDraft = Omit<SecretaryApproval, 'id' | 'createdAt' | 'status
 export type PersistedTurn = { messageId: string; chatSeq?: number; prompt: string; sent?: boolean; escalation?: SecretaryMessage['escalation']; patrol?: true; patrolIssueCount?: number;
   patrolWorkspaceIds?: string[]; groupReplyWorkspaceId?: string; channelSource?: SecretaryChannelSource; scheduledTask?: true; priority?: true;
   dispatchSource?: SecretaryDispatchSource; dispatchSteer?: true; boundaryApproval?: SecretaryMessage['boundaryApproval'];
+  teamProposal?: SecretaryMessage['teamProposal'];
   attachments?: ChatImageAttachment[]; mediaAttachments?: SecretaryMediaAttachment[]; xAttachmentOnly?: true };
 
 const versionSchema = z.string().regex(/^1(?:\.\d+){0,2}$/);

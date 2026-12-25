@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type ReactNode } from "react";
 import { resolveQuickSwitchModifier, type TerminalSessionInfo } from "@hikoo-core/ai-law-contracts";
-import { Button, EmptyState, targetLabel, useUiBridge, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, EmptyState, dialogStack, targetLabel, useUiBridge, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
   QUICK_SWITCH_BADGE_DELAY_MS,
@@ -103,6 +103,7 @@ import {
   type GroupSummary,
   type IdleAlertItem,
   type ListPrefs,
+  type QuickSwitchRequest,
   type RelayThreadSummary,
   type SecretarySummary,
   type StandardIdentityItem,
@@ -235,11 +236,17 @@ export interface SessionListPaneProps {
   activeCliPanesByGroup?: Readonly<Record<string, string>>;
   search: string;
   visible: boolean;
-  loaded?: boolean;
   listVisible?: boolean;
+  loaded?: boolean;
   revealSeq?: number;
-  quickSwitchRequest?: { index: number; seq: number } | null;
+  quickSwitchRequest?: QuickSwitchRequest | null;
   onQuickSwitchHandled?: (seq: number) => void;
+  onQuickSwitchSelectTarget?: (target: {
+    selectionId: string;
+    kind: SidebarEntry["kind"];
+    seq: number;
+    onSelect: () => void;
+  }) => void;
   busyKeys: ReadonlySet<string>;
   unreadKeys?: ReadonlySet<string>;
   onSelectGroup: (workspaceId: string) => void;
@@ -863,11 +870,12 @@ export function SessionListPane({
   activeCliPanesByGroup,
   search,
   visible,
-  loaded = true,
   listVisible,
+  loaded = true,
   revealSeq = 0,
   quickSwitchRequest = null,
   onQuickSwitchHandled,
+  onQuickSwitchSelectTarget,
   busyKeys,
   unreadKeys,
   onSelectGroup,
@@ -2357,6 +2365,23 @@ export function SessionListPane({
     }
   }, []);
 
+  const localQuickSwitchSeqRef = useRef(0);
+  const triggerQuickSwitchTarget = useCallback(
+    (target: SidebarEntry, seq?: number) => {
+      if (onQuickSwitchSelectTarget) {
+        onQuickSwitchSelectTarget({
+          selectionId: target.selectionId,
+          kind: target.kind,
+          seq: seq ?? ++localQuickSwitchSeqRef.current,
+          onSelect: () => handleSelect(target.key),
+        });
+      } else {
+        handleSelect(target.key);
+      }
+    },
+    [handleSelect, onQuickSwitchSelectTarget],
+  );
+
   useEffect(() => {
     if (!quickSwitchRequest || !loaded) return;
     if (quickSwitchRequest.seq <= handledQuickSwitchSeqRef.current) return;
@@ -2364,33 +2389,34 @@ export function SessionListPane({
     onQuickSwitchHandled?.(quickSwitchRequest.seq);
     clearQuickSwitchBadges();
     const target = visibleTopEntries[quickSwitchRequest.index - 1];
-    if (target) handleSelect(target.key);
-  }, [quickSwitchRequest, loaded, visibleTopEntries, handleSelect, onQuickSwitchHandled, clearQuickSwitchBadges]);
+    if (target) triggerQuickSwitchTarget(target, quickSwitchRequest.seq);
+  }, [quickSwitchRequest, loaded, visibleTopEntries, triggerQuickSwitchTarget, onQuickSwitchHandled, clearQuickSwitchBadges]);
 
   useEffect(() => {
     if (!visible || !quickSwitchModifier) {
       clearQuickSwitchBadges();
       return;
     }
+    const isBlocked = () => hasBlockingModalOpen() || dialogStack.size() > 0;
     const onKeyDown = (event: KeyboardEvent) => {
       const idx = matchQuickSwitchKeydown(event, quickSwitchModifier);
       if (idx !== null) {
-        if (hasBlockingModalOpen()) return;
+        if (isBlocked()) return;
         event.preventDefault();
         clearQuickSwitchBadges();
         const target = visibleTopEntriesRef.current[idx - 1];
-        if (target) handleSelect(target.key);
+        if (target) triggerQuickSwitchTarget(target);
         return;
       }
       if (isPureQuickSwitchModifierDown(event, quickSwitchModifier)) {
-        if (hasBlockingModalOpen() || !effectiveListVisibleRef.current) {
+        if (isBlocked() || !effectiveListVisibleRef.current) {
           clearQuickSwitchBadges();
           return;
         }
         if (!event.repeat && quickSwitchBadgeTimerRef.current === null && !showQuickSwitchBadgesRef.current) {
           quickSwitchBadgeTimerRef.current = window.setTimeout(() => {
             quickSwitchBadgeTimerRef.current = null;
-            if (!effectiveListVisibleRef.current || hasBlockingModalOpen()) return;
+            if (!effectiveListVisibleRef.current || isBlocked()) return;
             showQuickSwitchBadgesRef.current = true;
             setShowQuickSwitchBadges(true);
           }, QUICK_SWITCH_BADGE_DELAY_MS);
@@ -2419,7 +2445,7 @@ export function SessionListPane({
       document.removeEventListener("visibilitychange", onVisibility);
       clearQuickSwitchBadges();
     };
-  }, [visible, quickSwitchModifier, handleSelect, clearQuickSwitchBadges]);
+  }, [visible, quickSwitchModifier, triggerQuickSwitchTarget, clearQuickSwitchBadges]);
 
   const activeMenuEntry = menuState ? (entryByKey.get(menuState.key) ?? null) : null;
 

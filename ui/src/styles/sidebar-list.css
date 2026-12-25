@@ -985,7 +985,7 @@
   padding: 0 5px;
   border-radius: var(--sp-radius-pill, 999px);
   border: 1px solid color-mix(in srgb, var(--sp-tone-ok) 32%, transparent);
-  background: color-mix(in srgb, var(--sp-tone-ok) 11%, var(--sp-surface-2));
+  background: color-mix(in srgb, var(--sp-tone-ok) 11%, var(--sp-paper-deep));
   color: color-mix(in srgb, var(--sp-tone-ok) 68%, var(--sp-ink));
   font-family: var(--sp-font-mono);
   font-size: 10.5px;
@@ -2104,4 +2104,31 @@
 :root[data-sp-reduced-motion="true"] .wsl-menu,
 :root[data-sp-reduced-motion="true"] .wsl-menu-item {
   transition: none !important;
+}
+
+.written-chat-workbench .wsl-quick-index {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  margin-left: auto;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-s);
+  background: var(--sp-paper-deep);
+  color: var(--sp-ink-2);
+  font-family: var(--sp-font-mono);
+  font-size: 0.65rem;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.written-chat-workbench .wsl-row[data-selected="true"] .wsl-quick-index {
+  border-color: color-mix(in srgb, var(--sp-selected-bar) 52%, var(--sp-line-strong));
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
 }

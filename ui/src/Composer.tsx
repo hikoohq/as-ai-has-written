@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Button, formatVortexError, handleCommandMenuKeyDown, usePaperToast, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, dialogStack, formatVortexError, handleCommandMenuKeyDown, usePaperToast, useUiLocale, useUiPreferences } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import {
   getSendingVersion,
@@ -122,6 +122,7 @@ export interface ComposerProps {
   attachFilesRef?: { current: ((files: readonly File[]) => number) | null };
   restoreDraftRef?: { current: ((payload: ComposerRestorePayload) => void) | null };
   inspectDraftRef?: { current: (() => ComposerDraftSnapshot) | null };
+  focusComposerSignal?: number;
 }
 
 export function Composer({
@@ -154,6 +155,7 @@ export function Composer({
   attachFilesRef,
   restoreDraftRef,
   inspectDraftRef,
+  focusComposerSignal = 0,
 }: ComposerProps) {
   useUiLocale();
   const { preferences } = useUiPreferences();
@@ -250,6 +252,20 @@ export function Composer({
   const mentionActionsRef = useRef<MentionPickerActions | null>(null);
   const [composerBoxEl, setComposerBoxEl] = useState<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastAppliedFocusSignalRef = useRef(0);
+  useEffect(() => {
+    if (focusComposerSignal > 0 && focusComposerSignal !== lastAppliedFocusSignalRef.current) {
+      lastAppliedFocusSignalRef.current = focusComposerSignal;
+      window.requestAnimationFrame(() => {
+        if (dialogStack.size() > 0) return;
+        const el = textareaRef.current;
+        if (!el || el.disabled) return;
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+      });
+    }
+  }, [focusComposerSignal]);
   const latestTextRef = useRef(text);
   latestTextRef.current = text;
   const latestMentionsRef = useRef(mentions);

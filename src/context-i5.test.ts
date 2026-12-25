@@ -210,10 +210,10 @@ test('owner UI member commands enforce state and surface late refusals', async t
   assert.deepEqual([(await f.context({ recordId: 'previous' })).directFailures, (await f.snapshot()).events], [undefined, before]);
 });
 
-test('an accepted direct turn with an interrupted reply retains its follow-up outcome with or without error text', async t => {
+test('an incomplete direct reply keeps its failure outcome unless the runtime reports an interruption', async t => {
   const f = await fixture(t), emit = t.mock.method(f.host, 'emitEvent');
   f.states.set('worker', 'idle');
-  for (const error of [undefined, 'Turn interrupted.']) {
+  for (const error of [undefined, 'Stream failed.']) {
     const turn = deferred<HarnessTurnResult>();
     f.faults.directSend = () => turn.promise;
     const { messageId } = await f.rpc<{ messageId: string }>('members.directSend', { ...target, text: 'Run once' });
@@ -225,6 +225,14 @@ test('an accepted direct turn with an interrupted reply retains its follow-up ou
     assert.deepEqual(emit.mock.calls.filter(c => c.arguments[0] === `${PLUGIN_ID}.direct.failed`).at(-1)?.arguments,
       [`${PLUGIN_ID}.direct.failed`, { ...target, ...failure }]);
   }
+  const before = emit.mock.calls.filter(c => c.arguments[0] === `${PLUGIN_ID}.direct.failed`).length;
+  const turn = deferred<HarnessTurnResult>();
+  f.faults.directSend = () => turn.promise;
+  const { messageId } = await f.rpc<{ messageId: string }>('members.directSend', { ...target, text: 'Interrupt once' });
+  turn.resolve({ messageId, nativeSessionId: 'worker', accepted: true, complete: false, text: 'Partial reply', error: 'Turn interrupted.' });
+  const failure = (await f.context()).directFailures?.find(row => row.messageId === messageId);
+  assert.equal(failure, undefined);
+  assert.equal(emit.mock.calls.filter(c => c.arguments[0] === `${PLUGIN_ID}.direct.failed`).length, before);
 });
 
 test('late direct errors distinguish ambiguous delivery from a confirmed not-sent result', async t => {

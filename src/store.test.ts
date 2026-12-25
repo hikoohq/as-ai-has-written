@@ -825,6 +825,15 @@ test('groups.list counts user-owned pending boundary approvals and omits assigne
   await decide(unbound, 'reject');
   assert.equal((await summary()).pendingBoundaryApprovals, 0);
   await f.bind('primary', workspaceId);
+  const review = deferred<Document>(), completion = { accepted: true, complete: true };
+  const call = Members.prototype.call;
+  t.after(() => review.resolve(completion));
+  t.mock.method(Members.prototype, 'call', function (this: Members, method: string, params: Document = {}) {
+    if (method === 'harness.send' && String(params.text).includes('通过 invoke_hikoo_action 调用 groups.boundaryApprovals.decide')) {
+      return review.promise;
+    }
+    return call.call(this, method, params);
+  });
   const { approvalId: assigned } = await request({ seatPermission: { permissionMode: 'edits' } });
   const { items } = await f.rpc<{ items: Document[] }>('groups.boundaryApprovals.list', { workspaceId });
   assert.deepEqual(items.find(row => row.id === assigned)?.assignedSecretary, { secretaryId: 'primary', secretaryName: 'primary' });
@@ -833,6 +842,8 @@ test('groups.list counts user-owned pending boundary approvals and omits assigne
   assert.equal((await summary()).pendingBoundaryApprovals, 1);
   await decide(userOnly, 'approve');
   assert.equal((await summary()).pendingBoundaryApprovals, 0);
+  review.resolve(completion);
+  await until(async () => (await summary()).pendingBoundaryApprovals === 1);
 });
 
 test('groups.list isolates broken event logs and approval files while keeping healthy group summaries', async t => {

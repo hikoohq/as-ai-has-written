@@ -1113,7 +1113,11 @@ test('market actions preview and install through secretary governance', async t 
   let installResult: { ok: true } | { ok: false; error: typeof stale } = { ok: true };
   const market = fixtureHost((method, params, capability, pluginId) => {
     calls.push([capability, method, params, pluginId]);
-    return method === 'market.preview' ? { previewId } : installResult;
+    if (method !== 'market.preview') return (params as Document).previewId === previewId ? installResult : { ok: false, error: stale };
+    if ((params as Document).id === 'group-templates/billing') return { previewId, gateways: [{ id: 'billing' }], packages: [] };
+    if ((params as Document).id === 'group-templates/provider') return { previewId, gateways: [], packages: [{ type: 'provider_preset' }] };
+    if ((params as Document).id === 'group-templates/plain') return { previewId, gateways: [], packages: [] };
+    return { previewId };
   });
   const permissions = { channelsAndPlugins: true };
   const f = await secretaryFixture(t, { aster: { approvalMode: 'manual', permissions }, beryl: { permissions } }, undefined, {
@@ -1193,14 +1197,43 @@ test('market actions preview and install through secretary governance', async t 
   assert.deepEqual(calls.at(-1), ['market', 'market.install', privateParams, 'hikoo.market']);
 
   await configure({ approvalMode: 'auto-all' });
-  assert.deepEqual(await install(params), { applied: false, result: installResult });
+  assert.deepEqual(await install(params, reason), { applied: false, result: installResult });
   const { chat, pendingApprovals } = await f.state('aster');
   assert.equal(pendingApprovals, 0);
   assert.match(chat.at(-1)?.text ?? '', /执行失败：PREVIEW_CHANGED：/);
   installResult = { ok: true };
-  assert.deepEqual(await install(params), { applied: true, result: installResult });
+  assert.deepEqual(await install(params, reason), { applied: true, result: installResult });
   assert.equal((await f.state('aster')).pendingApprovals, 0);
   assert.deepEqual(calls.at(-1), ['market', 'market.install', params, 'hikoo.market']);
+
+  await t.test('auto-all requires a reason for ordinary installs', async () => {
+    const count = calls.length;
+    await assert.rejects(install(params), { code: 'INVALID_ARGUMENT', message: /non-empty reason/ });
+    assert.equal(calls.length, count);
+  });
+  await t.test('auto-all lets the market reject an outdated non-billing preview without filing an approval', async () => {
+    const outdated = { ...params, id: 'group-templates/plain', previewId: '9'.repeat(64) };
+    assert.deepEqual(await install(outdated, reason), { applied: false, result: { ok: false, error: stale } });
+    assert.equal((await f.state('aster')).pendingApprovals, 0);
+    assert.deepEqual(calls.at(-1), ['market', 'market.install', outdated, 'hikoo.market']);
+  });
+  await t.test('auto-all defers money-related installs to a human', async () => {
+    const installs = () => (calls as unknown[][]).filter(row => row[1] === 'market.install').length;
+    const before = installs();
+    const cases = [
+      { ...params, id: 'provider-presets/billing' },
+      privateParams,
+      { ...params, options: { routes: { 'route-a': { gateway: 'billing' } } } },
+      { ...params, id: 'group-templates/billing', options: {} },
+      { ...params, id: 'group-templates/provider' },
+      { ...params, id: 'group-templates/incomplete-preview' },
+    ];
+    for (const input of cases) assert.equal((await install(input, reason)).approval?.status, 'pending');
+    assert.equal(installs(), before);
+    const plain = { ...params, id: 'group-templates/plain', options: {} };
+    assert.equal((await install(plain, reason)).applied, true);
+    assert.equal(installs(), before + 1);
+  });
 });
 
 test('coming-soon hides historian actions and blocks stale approvals without affecting Echoes actions', async t => {

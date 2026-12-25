@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { clampChatImageLimit, quotaScopeKey, type QuotaGetResult } from "@hikoo-core/ai-law-contracts";
 import { i18n, stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import {
-  ActionMenu, Button, ConfirmDialog, DetailBar, EmptyState, Notice, Select, StatusBadge,
+  ActionMenu, Button, ConfirmDialog, DetailBar, EmptyState, Notice, Select, StatusBadge, dialogStack,
   isFreshValidQuotaSnapshot, supportsTuiResume, usePaperToast, useUiBridge, useUiEvent, useUiPreferences, formatVortexError,
   type ActionMenuItem, type FileLinkTarget, type SessionLiveTurn,
 } from "@hikoo-core/ai-weaver-ui/react";
@@ -139,6 +139,8 @@ export interface SecretaryViewProps {
   visible?: boolean;
   handoffRequest?: SecretaryHandoffRequest | null;
   onHandoffHandled?: (seq: number) => void;
+  quickSwitchFocusSeq?: number;
+  onQuickSwitchFocusConsumed?: (seq: number) => void;
   onBack?: () => void;
   onRefreshList: (options?: { throwOnError?: boolean; includeQuota?: boolean }) => Promise<void>;
   onOpenWorkspace: (workspaceId: string) => void;
@@ -153,7 +155,7 @@ export interface SecretaryViewProps {
 
 export function SecretaryView({
   secretaryId, catalogLastCompletedSeq, groups, listPrefs, identities, forwardTargets, refreshSignal, visible = true,
-  handoffRequest, onHandoffHandled,
+  handoffRequest, onHandoffHandled, quickSwitchFocusSeq = 0, onQuickSwitchFocusConsumed,
   onBack, onRefreshList, onOpenWorkspace, onOpenSecretaryConfig, onStatus, onAtBottomChange, onSessionDeleted,
 }: SecretaryViewProps) {
   const bridge = useUiBridge();
@@ -189,6 +191,15 @@ export function SecretaryView({
   const runningCommandRef = useRef<string | null>(null);
   const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
   const [focusComposerSignal, setFocusComposerSignal] = useState(0);
+  const lastQuickSwitchFocusSeqRef = useRef(0);
+  const stateReady = Boolean(state);
+  useEffect(() => {
+    if (!quickSwitchFocusSeq || quickSwitchFocusSeq === lastQuickSwitchFocusSeqRef.current) return;
+    if (!stateReady || !visible || dialogStack.size() > 0) return;
+    lastQuickSwitchFocusSeqRef.current = quickSwitchFocusSeq;
+    setFocusComposerSignal((n) => n + 1);
+    onQuickSwitchFocusConsumed?.(quickSwitchFocusSeq);
+  }, [quickSwitchFocusSeq, stateReady, visible, onQuickSwitchFocusConsumed]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loginRequired, setLoginRequired] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -1651,6 +1662,11 @@ export function SecretaryView({
             });
           } else if (rawData?.ok === true && typeof rawData.latencyMs === "number") {
             detailText = t("written.sec.approval.governedLatency", "网关已连通（{ms} ms）", { ms: rawData.latencyMs });
+          } else if (rawData?.deliveryMode === "unverified") {
+            detailText = t(
+              "written.sec.approval.governedDispatchUnverified",
+              "送达尚未确认。请先查看专项秘书会话，确认未收到后再决定是否重发。",
+            );
           } else if (i18n.get() !== "en" && approved.result?.summary && approved.result.summary !== "操作完成。") {
             detailText = approved.result.summary;
           }

@@ -82,7 +82,7 @@
   border: 1px solid var(--sp-line-strong);
   border-radius: var(--sp-radius-m);
   background: var(--sp-paper-raised);
-  transition: border-color 150ms var(--sp-ease-out);
+  transition: border-color 150ms var(--sp-ease-out-fast);
 }
 
 .wmir-slot-card[data-state="existing"],
@@ -260,10 +260,10 @@
   text-align: left;
   cursor: pointer;
   transition:
-    border-color 150ms var(--sp-ease-out),
-    background-color 150ms var(--sp-ease-out),
-    box-shadow 150ms var(--sp-ease-out),
-    transform 120ms var(--sp-ease-out);
+    border-color 150ms var(--sp-ease-out-fast),
+    background-color 150ms var(--sp-ease-out-fast),
+    box-shadow 150ms var(--sp-ease-out-fast),
+    transform 120ms var(--sp-ease-out-fast);
 }
 
 .wmir-cand:focus-visible {
@@ -311,8 +311,8 @@
   background: var(--sp-paper-raised);
   flex-shrink: 0;
   transition:
-    border-color 150ms var(--sp-ease-out),
-    background-color 150ms var(--sp-ease-out);
+    border-color 150ms var(--sp-ease-out-fast),
+    background-color 150ms var(--sp-ease-out-fast);
 }
 
 .wmir-radio::after {
@@ -324,8 +324,8 @@
   opacity: 0;
   transform: scale(0.5);
   transition:
-    opacity 140ms var(--sp-ease-out),
-    transform 140ms var(--sp-ease-out);
+    opacity 140ms var(--sp-ease-out-fast),
+    transform 140ms var(--sp-ease-out-fast);
 }
 
 .wmir-cand[aria-checked="true"] .wmir-radio {
@@ -535,9 +535,9 @@
   font-weight: 500;
   cursor: pointer;
   transition:
-    border-color 150ms var(--sp-ease-out),
-    background-color 150ms var(--sp-ease-out),
-    color 150ms var(--sp-ease-out);
+    border-color 150ms var(--sp-ease-out-fast),
+    background-color 150ms var(--sp-ease-out-fast),
+    color 150ms var(--sp-ease-out-fast);
 }
 
 .wmir-sub-toggle:focus-visible {
@@ -833,7 +833,7 @@
   border: 1px solid var(--sp-tone-working-border);
   border-radius: var(--sp-radius-m);
   background: color-mix(in srgb, var(--sp-tone-working-soft) 65%, var(--sp-paper-raised));
-  animation: wmir-enter 180ms var(--sp-ease-out);
+  animation: wmir-enter 180ms var(--sp-ease-out-fast);
 }
 
 @keyframes wmir-enter {

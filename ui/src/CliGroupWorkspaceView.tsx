@@ -24,6 +24,7 @@ import {
   LightDialog,
   Notice,
   PopoverPortal,
+  dialogStack,
   focusFormField,
   formatVortexError,
   targetLabel,
@@ -72,6 +73,7 @@ import {
   Icon,
   decodeSecretaryIdentityKey,
   encodeSecretaryIdentityKey,
+  focusActiveCliPaneElement,
   resolveMemberIdentity,
   type AdapterCapabilitiesMap,
   type CliGroup,
@@ -1331,6 +1333,8 @@ export interface CliGroupWorkspaceViewProps {
   visible: boolean;
   coordinator: CliGroupOperationCoordinator;
   focusPaneRequest?: { groupId: string; paneId: string; seq: number } | null;
+  quickSwitchFocusSeq?: number;
+  onQuickSwitchFocusConsumed?: (seq: number) => void;
   onActivePaneChange?: (groupId: string, paneId: string) => void;
   onBack?: () => void;
   onMutateGroup: (groupId: string, mutator: (latest: CliGroup) => CliGroup | null) => Promise<CliGroup | null>;
@@ -1350,6 +1354,8 @@ export function CliGroupWorkspaceView({
   visible,
   coordinator,
   focusPaneRequest,
+  quickSwitchFocusSeq = 0,
+  onQuickSwitchFocusConsumed,
   onActivePaneChange,
   onBack,
   onMutateGroup,
@@ -1460,19 +1466,19 @@ export function CliGroupWorkspaceView({
     setFocusNonce((n) => n + 1);
   }, []);
 
-  // B06: Synchronously focus the active pane's xterm textarea (or scroll external card into view).
+  const lastQuickSwitchFocusSeqRef = useRef(0);
   useEffect(() => {
-    if (!visible || !activePaneId) return;
-    const root = workspaceRef.current;
-    if (!root) return;
-    const panes = root.querySelectorAll<HTMLElement>("[data-pane-id]");
-    for (const el of Array.from(panes)) {
-      if (el.dataset.paneId !== activePaneId) continue;
-      const ta = el.querySelector<HTMLElement>(".xterm-helper-textarea");
-      if (ta) ta.focus({ preventScroll: true });
-      else if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "nearest", inline: "nearest" });
-      break;
-    }
+    if (!quickSwitchFocusSeq || quickSwitchFocusSeq === lastQuickSwitchFocusSeqRef.current) return;
+    if (!visible || !activePaneId || dialogStack.size() > 0) return;
+    lastQuickSwitchFocusSeqRef.current = quickSwitchFocusSeq;
+    setFocusNonce((n) => n + 1);
+    onQuickSwitchFocusConsumed?.(quickSwitchFocusSeq);
+  }, [quickSwitchFocusSeq, visible, activePaneId, onQuickSwitchFocusConsumed]);
+
+  // B06 / B07: Synchronously focus only the active pane's xterm textarea (or scroll non-terminal active pane).
+  useEffect(() => {
+    if (!visible || !activePaneId || dialogStack.size() > 0) return;
+    focusActiveCliPaneElement(workspaceRef.current, activePaneId);
   }, [visible, activePaneId, focusNonce]);
 
   const resolvePaneLabel = useCallback(

@@ -239,8 +239,12 @@ export class ExternalMcpService {
     const status = externalTaskStatus(meta, pendingApproval !== null,
       workspaceArchived || archived.includes('group:' + ref.workspaceId) || archived.includes(relayKey(ref)));
     const newest = [...events].reverse();
-    const reply = newest.find(event => event.type === 'assistant');
-    const error = newest.find(event => event.type === 'error' && event.cancelledUserSeq === undefined);
+    const userSeq = newest.find(event => event.type === 'user')?.seq ?? 0;
+    const inTurn = (event: { seq: number; anchorSeq?: number }) =>
+      event.seq > userSeq && (!userSeq || (event.anchorSeq ?? userSeq) === userSeq);
+    const reply = newest.find((event): event is Extract<RelayEvent, { type: 'assistant' }> =>
+      event.type === 'assistant' && inTurn(event));
+    const error = newest.find(event => event.type === 'error' && event.cancelledUserSeq === undefined && inTurn(event));
     return {
       workspaceId: ref.workspaceId, workspaceName, workspaceRootPath, threadId: ref.threadId, title: meta.title, status,
       permissionMode: meta.permissionMode ?? 'full-access', workspaceIsolation: meta.workspaceIsolation ?? null,

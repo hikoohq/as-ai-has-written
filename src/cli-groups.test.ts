@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { mkdir, readFile, realpath, stat, symlink, writeFile } from 'node:fs/promises';
-import { join, sep } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { notFound } from '@hikoo-core/ai-law-contracts';
 import { createWorkspace } from '@hikoo-core/ai-scroll-spec';
@@ -158,6 +158,7 @@ test('standalone CLI worktrees keep their group and pane paths, reject aliases, 
   assert.equal(await readFile(join(path, 'nested directory', 'file.txt'), 'utf8'), 'workspace data');
   assert.equal((await runSafeGit(path, ['branch', '--show-current'])).trim(), args.branch);
   assert.equal((await runSafeGit(repo, ['branch', '--show-current'])).trim(), 'main');
+  await writeFile(join(path, 'unsaved.txt'), 'untracked working data');
   await assert.rejects(create({ ...args, branch: 'another' }), { code: 'INVALID_ARGUMENT', details: { code: 'WORKTREE_DIR_EXISTS', path } });
 
   const outside = join(base, 'outside');
@@ -166,6 +167,48 @@ test('standalone CLI worktrees keep their group and pane paths, reject aliases, 
   await assert.rejects(create({ ...args, groupId: 'alias', branch: 'outside-branch' }), { code: 'FAILED_PRECONDITION' });
   assert.equal(await runSafeGit(repo, ['branch', '--list', 'outside-branch']), '');
   await assert.rejects(stat(join(outside, 'shell')), { code: 'ENOENT' });
+});
+
+test('CLI pane cleanup releases real Git registrations across switching, closing, cancelling and deleting', async t => {
+  const { base, home, rpc } = await setup(t);
+  const { cwd, repo } = await gitFixture(base);
+  const args = { cwd, groupId: quickGroup.id, paneId: 'shell' };
+  const create = (branch: string, from?: string, paneId = args.paneId) =>
+    rpc<{ path: string }>('cliGroups.createPaneWorktree', { ...args, paneId, branch, from });
+  const cleanup = (path: string, force?: boolean, paneId = args.paneId) =>
+    rpc('cliGroups.cleanupPaneWorktree', { groupId: args.groupId, paneId, path, force });
+  const refs = async () => (await runSafeGit(repo, ['worktree', 'list', '--porcelain', '-z'])).split('\0');
+  const { path } = await create('pane-old');
+  assert.equal(await realpath(path), join(await realpath(home), 'cli-worktrees', args.groupId, args.paneId));
+  assert.ok((await refs()).includes('branch refs/heads/pane-old'));
+  await assert.rejects(create('pane-new', 'missing-start'));
+  await assert.rejects(create('main'), { details: { code: 'GIT_BRANCH_OR_DIR_CONFLICT' } });
+  assert.equal((await runSafeGit(path, ['branch', '--show-current'])).trim(), 'pane-old');
+  assert.equal((await create('pane-new', 'pane-old')).path, path);
+  const switched = await refs();
+  assert.ok(switched.includes('branch refs/heads/pane-new'));
+  assert.ok(!switched.includes('branch refs/heads/pane-old'));
+  assert.equal((await runSafeGit(repo, ['branch', '--list', 'pane-old'])).trim(), 'pane-old');
+  await assert.rejects(cleanup(path, true, 'other'), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(cleanup(repo, true), { code: 'INVALID_ARGUMENT' });
+  const alias = join(dirname(path), 'other');
+  await symlink(path, alias, 'junction');
+  await assert.rejects(cleanup(alias, true, 'other'), { code: 'INVALID_ARGUMENT' });
+
+  await writeFile(join(path, 'unsaved.txt'), 'untracked working data');
+  assert.deepEqual(await cleanup(path), { cleaned: false, dirty: true });
+  assert.equal(await readFile(join(path, 'unsaved.txt'), 'utf8'), 'untracked working data');
+  assert.deepEqual(await cleanup(path, true), { cleaned: true, dirty: true });
+  assert.deepEqual(await cleanup(path, true), { cleaned: false, dirty: false });
+
+  const draft = await create('pane-new', undefined, 'draft');
+  assert.deepEqual(await cleanup(draft.path, undefined, 'draft'), { cleaned: true, dirty: false });
+  await create('pane-new');
+  await rpc('cliGroups.save', { group: quickGroup });
+  assert.deepEqual(await cleanup(path), { cleaned: true, dirty: false });
+  assert.deepEqual(await rpc('cliGroups.delete', { groupId: args.groupId }), { deleted: true, cliGroups: [] });
+  await assert.rejects(stat(path), { code: 'ENOENT' });
+  assert.deepEqual((await refs()).filter(row => row.startsWith('worktree ')), ['worktree ' + (process.platform === 'win32' ? repo.split(sep).join('/') : repo)]);
 });
 
 test('a registered repository routes CLI pane worktrees through Library with local Git fallback', async t => {
@@ -195,4 +238,9 @@ test('a registered repository routes CLI pane worktrees through Library with loc
   assert.deepEqual(calls, ['branches.create', 'worktrees.create']);
   const linked = await rpc<{ workspaceId: string; repoId: string }>('cliGroups.inspectGitCwd', { cwd: result.path });
   assert.deepEqual([linked.workspaceId, linked.repoId], ['registered', 'app']);
+  const input = { groupId: args.groupId, paneId: args.paneId, path: result.path };
+  await assert.rejects(rpc('cliGroups.cleanupPaneWorktree', { ...input, paneId: 'other' }), { code: 'INVALID_ARGUMENT' });
+  assert.deepEqual(await rpc('cliGroups.cleanupPaneWorktree', input), { cleaned: true, dirty: false });
+  await assert.rejects(stat(result.path), { code: 'ENOENT' });
+  assert.ok(!(await runSafeGit(repo, ['worktree', 'list', '--porcelain', '-z'])).includes('branch refs/heads/' + result.branch + '\0'));
 });

@@ -1,5 +1,5 @@
 import { lstat, mkdir, realpath } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { failedPrecondition, invalidArgument, isVortexError, type CoreIdentityRef } from '@hikoo-core/ai-law-contracts';
 import { configDigest, existingSandboxDirectory, readCatalog, worktreePath, type WorkspaceRepo } from '@hikoo-core/ai-scroll-spec';
 import { hikooIdSchema, nonEmptyStringSchema, readJsonValidated, runSafeGit, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
@@ -94,8 +94,12 @@ export const cliGroupInspectInput = z.strictObject({ cwd: nonEmptyStringSchema }
 export const cliGroupWorktreeInput = cliGroupInspectInput.extend({
   groupId: hikooIdSchema, paneId: hikooIdSchema, branch: optionalText, from: optionalText,
 });
+export const cliGroupCleanupWorktreeInput = z.strictObject({
+  groupId: hikooIdSchema, paneId: hikooIdSchema, path: nonEmptyStringSchema, force: z.boolean().optional(),
+});
 
 type GitDirectory = { gitRoot: string; commonDir: string; currentBranch?: string };
+const cliWorktreeMember = (groupId: string, paneId: string) => 'cli-' + configDigest({ groupId, paneId }).slice(0, 32);
 const stripNewline = (output: string) => output.replace(/\r?\n$/, '');
 const missing = (error: NodeJS.ErrnoException) => {
   if (error.code !== 'ENOENT') throw error;
@@ -123,12 +127,31 @@ async function ensureWorktreeParent(path: string) {
   if (!(await lstat(path)).isDirectory()) throw failedPrecondition('CLI worktree parent must be a real directory.');
 }
 
-async function reuseWorktree(path: string, source: GitDirectory, branch: string) {
+const worktreeConflict = (path: string) =>
+  invalidArgument('CLI worktree target already exists.', { code: 'WORKTREE_DIR_EXISTS', path });
+
+async function linkedWorktree(path: string) {
   const info = await lstat(path).catch(missing);
-  if (!info) return false;
-  const existing = info.isDirectory() && await gitDirectory(path);
-  if (existing && existing.gitRoot === path && existing.commonDir === source.commonDir && existing.currentBranch === branch) return true;
-  throw invalidArgument('CLI worktree target already exists.', { code: 'WORKTREE_DIR_EXISTS', path });
+  if (!info) return;
+  if (!info.isDirectory() || await realpath(path) !== path ||
+      !(await lstat(join(path, '.git')).catch(missing))?.isFile()) throw worktreeConflict(path);
+  const existing = await gitDirectory(path);
+  if (!existing || existing.gitRoot !== path) throw worktreeConflict(path);
+  const registered = await runSafeGit(path, ['--git-dir', existing.commonDir, 'worktree', 'list', '--porcelain', '-z']);
+  const [primary, ...linked] = await Promise.all(registered.split('\0\0').map(entry => {
+    const name = entry.split('\0')[0];
+    return name.startsWith('worktree ') ? realpath(name.slice(9)).catch(() => undefined) : undefined;
+  }));
+  if (primary === path || !linked.includes(path)) throw worktreeConflict(path);
+  return existing;
+}
+
+async function removePaneWorktree(path: string, existing: GitDirectory, force = false) {
+  const dirty = Boolean(await runSafeGit(path, ['--no-optional-locks', 'status', '--porcelain=v1', '-z',
+    '--untracked-files=all', '--ignore-submodules=none']));
+  if (dirty && !force) return { cleaned: false, dirty };
+  await runSafeGit(dirname(path), ['--git-dir', existing.commonDir, 'worktree', 'remove', ...(force ? ['--force'] : []), '--', path]);
+  return { cleaned: true, dirty };
 }
 
 export class CliGroupsStore {
@@ -178,20 +201,27 @@ export class CliGroupsStore {
     });
   }
 
-  private async registeredRepo(source: GitDirectory) {
+  private async workspaceLocations() {
     const { resources } = await readCatalog(this.store.home, ['workspace']);
-    const matches = await Promise.all(resources.filter(entry => entry.kind === 'workspace').map(async entry => {
+    return Promise.all(resources.filter(entry => entry.kind === 'workspace').map(async entry => {
       const location = await this.store.location(entry.id).catch(error => {
         if (!isVortexError(error) || error.details?.code !== 'WORKSPACE_NOT_FOUND') throw error;
       });
+      return location && { workspaceId: entry.id, ...location };
+    }));
+  }
+
+  private async registeredRepo(source: GitDirectory) {
+    const matches = await Promise.all((await this.workspaceLocations()).map(async location => {
       if (!location) return;
+      const { workspaceId, root } = location;
       let linked: WorkspaceRepo | undefined;
       for (const repo of location.workspace.repos) {
         const path = await existingSandboxDirectory(repo.path);
-        if (path === source.gitRoot) return { workspaceId: entry.id, root: location.root, repo, exact: true };
+        if (path === source.gitRoot) return { workspaceId, root, repo, exact: true };
         if (!linked && path && join(path, '.git') === source.commonDir) linked = repo;
       }
-      return linked && { workspaceId: entry.id, root: location.root, repo: linked, exact: false };
+      return linked && { workspaceId, root, repo: linked, exact: false };
     }));
     return matches.find(match => match?.exact) ?? matches.find(match => match !== undefined);
   }
@@ -205,6 +235,28 @@ export class CliGroupsStore {
         repoName: typeof match.repo.name === 'string' && match.repo.name ? match.repo.name : match.repo.id }) };
   }
 
+  cleanupPaneWorktree({ groupId, paneId, path, force }: z.output<typeof cliGroupCleanupWorktreeInput>) {
+    return this.worktreeQueue.run(async () => {
+      if (!isAbsolute(path)) throw invalidArgument('Expected an absolute worktree path.');
+      path = resolve(path);
+      const local = join(await realpath(this.store.home), 'cli-worktrees', groupId, paneId);
+      let repo: WorkspaceRepo | undefined;
+      if (path !== local) {
+        const memberId = cliWorktreeMember(groupId, paneId);
+        for (const location of await this.workspaceLocations()) {
+          if (!location) continue;
+          repo = location.workspace.repos.find(row => worktreePath(location.root, memberId, row.id) === path);
+          if (repo) break;
+        }
+        if (!repo) throw invalidArgument('Path does not belong to this CLI pane worktree.');
+      }
+      const existing = await linkedWorktree(path);
+      if (!existing) return { cleaned: false, dirty: false };
+      if (repo && (await gitDirectory(repo.path))?.commonDir !== existing.commonDir) throw worktreeConflict(path);
+      return removePaneWorktree(path, existing, force);
+    });
+  }
+
   createPaneWorktree({ cwd, groupId, paneId, branch: requestedBranch, from }: z.output<typeof cliGroupWorktreeInput>) {
     return this.worktreeQueue.run(async () => {
       const source = await gitDirectory(cwd);
@@ -214,31 +266,39 @@ export class CliGroupsStore {
       const checkedBranch = stripNewline(await runSafeGit(gitRoot, ['check-ref-format', '--branch', branch]));
       if (checkedBranch !== branch) throw invalidArgument('Expected a branch name.');
       const match = await this.registeredRepo(source);
+      const memberId = cliWorktreeMember(groupId, paneId);
+      const path = match ? worktreePath(match.root, memberId, match.repo.id)
+        : join(await realpath(this.store.home), 'cli-worktrees', groupId, paneId);
+      if (!match) {
+        await ensureWorktreeParent(dirname(dirname(path)));
+        await ensureWorktreeParent(dirname(path));
+      }
+      const result = { path, branch, gitRoot, ...(match && { workspaceId: match.workspaceId, repoId: match.repo.id }) };
+      const existing = await linkedWorktree(path);
+      if (existing && existing.commonDir !== source.commonDir) throw worktreeConflict(path);
+      if (existing?.currentBranch === branch) return result;
+
+      const ref = 'refs/heads/' + branch;
+      const refs = await runSafeGit(gitRoot, ['for-each-ref', '--format=%(refname)', ref]);
+      const hasBranch = refs.split(/\r?\n/).includes(ref);
+      const commit = hasBranch ? undefined : stripNewline(await runSafeGit(gitRoot, ['rev-parse', '--verify', '--end-of-options',
+        (from ?? match?.repo.defaultBranch ?? 'HEAD').trim() + '^{commit}']));
+      if (existing) {
+        if (hasBranch) {
+          const registered = await runSafeGit(path, ['worktree', 'list', '--porcelain', '-z']);
+          if (registered.split('\0').includes('branch ' + ref))
+            throw failedPrecondition('目标分支已被工作树使用。', { code: 'GIT_BRANCH_OR_DIR_CONFLICT' });
+        }
+        if (!(await removePaneWorktree(path, existing)).cleaned) throw worktreeConflict(path);
+      }
       if (match) {
         const { workspaceId, root, repo } = match;
-        const memberId = 'cli-' + configDigest({ groupId, paneId }).slice(0, 32);
-        const path = worktreePath(root, memberId, repo.id);
-        const worktree = await reuseWorktree(path, source, branch) ? { path }
-          : await createWorkspaceWorktree(this.store.host, { workspaceId, root, repo, memberId, branch, from });
-        return { path: worktree.path, branch, gitRoot, workspaceId, repoId: repo.id };
+        const worktree = await createWorkspaceWorktree(this.store.host, { workspaceId, root, repo, memberId, branch, from: commit ?? from });
+        return { ...result, path: worktree.path };
       }
-
-      const base = join(await realpath(this.store.home), 'cli-worktrees');
-      const parent = join(base, groupId), path = join(parent, paneId);
-      await ensureWorktreeParent(base);
-      await ensureWorktreeParent(parent);
-      if (!await reuseWorktree(path, source, branch)) {
-        const ref = 'refs/heads/' + branch;
-        const refs = await runSafeGit(gitRoot, ['for-each-ref', '--format=%(refname)', ref]);
-        if (refs.split(/\r?\n/).includes(ref)) {
-          await runSafeGit(gitRoot, ['worktree', 'add', '--', path, branch]);
-        } else {
-          const baseRef = (from ?? 'HEAD').trim();
-          const commit = stripNewline(await runSafeGit(gitRoot, ['rev-parse', '--verify', '--end-of-options', baseRef + '^{commit}']));
-          await runSafeGit(gitRoot, ['worktree', 'add', '-b', branch, '--', path, commit]);
-        }
-      }
-      return { path, branch, gitRoot };
+      await runSafeGit(existing?.gitRoot === gitRoot ? dirname(path) : gitRoot,
+        ['--git-dir', source.commonDir, 'worktree', 'add', ...(commit ? ['-b', branch, '--', path, commit] : ['--', path, branch])]);
+      return result;
     });
   }
 }

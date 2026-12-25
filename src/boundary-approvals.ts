@@ -7,6 +7,7 @@ import { readCatalog, resolveSandboxPolicy, resolveWorkspaceExtraWritePaths } fr
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import type { GroupToolInput } from './contract.js';
 import type { DeliveryQueue } from './delivery.js';
+import { readProgress } from './progress.js';
 import { deliveries, memberDisplayName, pair, resolveMemberIdentityName, type Message } from './rules.js';
 import { id, isActiveGroup, type GroupStore, type Project } from './store.js';
 
@@ -24,7 +25,7 @@ export interface BoundaryApprovalRecord {
   requestedBy: { memberId: string; memberName: string };
   reason: string;
   grants: BoundaryApprovalGrants;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'expired';
   createdAt: string;
   decidedAt?: string;
 }
@@ -47,12 +48,48 @@ export class BoundaryApprovals {
     await writeJsonAtomic(file, records, { mode: 0o600 });
   }
 
+  private read(workspaceId: string) {
+    return readJsonFile<BoundaryApprovalRecord[]>(this.file(workspaceId), []);
+  }
+
+  private async completed(project?: Project) {
+    return project !== undefined && (project.group.lifecycle === 'completed' ||
+      (await readProgress(project.root)).progress?.status === 'completed');
+  }
+
   async list(workspaceId: string) {
-    return { items: await readJsonFile<BoundaryApprovalRecord[]>(this.file(workspaceId), []) };
+    const items = await this.read(workspaceId);
+    if (!items.some(item => item.status === 'pending') || !await this.completed(await this.store.workspaceGroup(workspaceId)))
+      return { items };
+    void this.closePending(workspaceId).catch(error =>
+      this.delivery.logger.error('Could not close completed boundary approvals.', { workspaceId, message: String(error) }));
+    const decidedAt = new Date().toISOString();
+    return { items: items.map(item => item.status === 'pending' ? { ...item, status: 'expired' as const, decidedAt } : item) };
+  }
+
+  private async expirePending(workspaceId: string, items: BoundaryApprovalRecord[]) {
+    const pending = items.filter(item => item.status === 'pending');
+    if (!pending.length) return;
+    const decidedAt = new Date().toISOString();
+    for (const item of pending) {
+      item.status = 'expired';
+      item.decidedAt = decidedAt;
+    }
+    await this.save(workspaceId, items);
+    this.store.changed(workspaceId, { groupChanged: true });
+    await Promise.all(pending.map(item => this.notify('notifications.resolve', { dedupKey: notificationKey(item) })));
+  }
+
+  closePending(workspaceId: string) {
+    return this.store.queue.run(workspaceId, async () => {
+      const items = await this.read(workspaceId);
+      if (items.some(item => item.status === 'pending') && await this.completed(await this.store.workspaceGroup(workspaceId)))
+        await this.expirePending(workspaceId, items);
+    });
   }
 
   async discardWorkspace(workspaceId: string) {
-    const { items } = await this.list(workspaceId);
+    const items = await this.read(workspaceId);
     if (!items.length) return;
     await this.save(workspaceId, []);
     await Promise.all(items.filter(item => item.status === 'pending').map(item =>
@@ -63,6 +100,7 @@ export class BoundaryApprovals {
     GroupToolInput<'request_boundary_access'>) {
     const { workspaceId, group } = project;
     this.store.requireGroupAvailable(workspaceId);
+    if (await this.completed(project)) throw failedPrecondition('项目组已结项，权限申请已关闭。');
     const member = group.members.find(row => row.id === memberId)!;
     const targetId = seatPermission?.memberId ?? memberId;
     if (seatPermission && targetId !== memberId && memberId !== group.leadMemberId)
@@ -74,7 +112,7 @@ export class BoundaryApprovals {
       ...(allowedLocalPorts && { allowedLocalPorts: [...new Set(allowedLocalPorts)].sort((a, b) => a - b) }),
       ...(seatPermission && { seatPermission: { memberId: targetId, permissionMode: seatPermission.permissionMode } }),
     };
-    const { items } = await this.list(workspaceId);
+    const items = await this.read(workspaceId);
     const existing = items.find(item => item.status === 'pending' && item.requestedBy.memberId === memberId && isDeepStrictEqual(item.grants, grants));
     if (existing) return { approvalId: existing.id, status: 'pending' as const };
     const { resources } = await readCatalog(this.store.home, ['identity', 'harness']);
@@ -95,10 +133,15 @@ export class BoundaryApprovals {
   async decide({ workspaceId, approvalId, decision }: { workspaceId: string; approvalId: string; decision: 'approve' | 'reject' }) {
     const { record, wakeMember, refreshing } = await this.store.queue.run(workspaceId, async () => {
       this.store.requireGroupAvailable(workspaceId);
-      const { items } = await this.list(workspaceId);
+      const items = await this.read(workspaceId);
       const record = items.find(row => row.id === approvalId);
       if (!record) throw notFound('未找到权限申请。');
       const snapshot = await this.store.snapshot(workspaceId);
+      if (record.status === 'expired') throw failedPrecondition('项目组权限申请已关闭。');
+      if (record.status === 'pending' && await this.completed(snapshot)) {
+        await this.expirePending(workspaceId, items);
+        throw failedPrecondition('项目组权限申请已关闭。');
+      }
       let refreshing: Promise<void> | undefined;
       if (record.status === 'pending') {
         if (decision === 'approve') await this.applyGrants(snapshot, record.grants);

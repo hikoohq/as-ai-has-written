@@ -1230,9 +1230,14 @@ export interface BoundaryApprovalRecord {
   requestedBy: { memberId: string; memberName: string };
   reason: string;
   grants: BoundaryApprovalGrants;
-  status: "pending" | "approved" | "rejected";
+  status: "pending" | "approved" | "rejected" | "expired";
   createdAt: string;
   decidedAt?: string;
+}
+
+export interface CliGroupCleanupWorktreeResult {
+  cleaned: boolean;
+  dirty: boolean;
 }
 
 export interface ChatListResponse {

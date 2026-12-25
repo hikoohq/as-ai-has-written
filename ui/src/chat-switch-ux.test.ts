@@ -1855,6 +1855,9 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
           if (method === "cliGroups.createPaneWorktree") {
             return { path: "/repo/new/.hikoo/wt/p1", branch: "wt-new" };
           }
+          if (method === "cliGroups.cleanupPaneWorktree") {
+            return { cleaned: true, dirty: false };
+          }
           if (method === "terminal.open") {
             return { ...runningSession, terminalId: "term-wt-2", cwd: (params as { cwd: string }).cwd };
           }
@@ -1939,8 +1942,8 @@ describe("v0.1.6 Wave 1 real React 19 evidence: 3-surface frame-1=18, stagger ca
         await React.act(async () => { dispatchClick(findPrimaryBtn()!); });
         assert.deepEqual(
           rpcLog,
-          ["cliGroups.inspectGitCwd", "cliGroups.createPaneWorktree", "terminal.kill", "terminal.open"],
-          "BULL-02: valid git cwd submitted before debounce must inspect and create worktree before killing & relaunching",
+          ["cliGroups.inspectGitCwd", "cliGroups.createPaneWorktree", "terminal.kill", "terminal.open", "cliGroups.cleanupPaneWorktree"],
+          "BULL-02: valid git cwd submitted before debounce must inspect and create worktree before killing & relaunching, then clean up detached old worktree",
         );
         assert.equal(savedPanes[0]?.worktreePath, "/repo/new/.hikoo/wt/p1");
       } finally {

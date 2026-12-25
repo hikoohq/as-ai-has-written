@@ -32,7 +32,7 @@ import { MemberFallback } from './member-fallback.js';
 import { DeliveryQueue } from './delivery.js';
 import { safeFailureReason } from './delivery-errors.js';
 import { Chat, type AfterGroupReceipt, type GroupStopResult } from './chat.js';
-import { CliGroupsStore, cliGroupDeleteInput, cliGroupInspectInput, cliGroupSaveInput, cliGroupWorktreeInput } from './cli-groups.js';
+import { CliGroupsStore, cliGroupCleanupWorktreeInput, cliGroupDeleteInput, cliGroupInspectInput, cliGroupSaveInput, cliGroupWorktreeInput } from './cli-groups.js';
 import { listDocs, readDoc } from './docs.js';
 import { localFileReadInput, readLocalFile } from './local-file.js';
 import { clearProgress, progressPatchSchema, readProgress, writeProgressPatch } from './progress.js';
@@ -368,7 +368,9 @@ export const createAsAiHasWrittenPlugin = (
     } finally {
       if (savedGroup) await chat.syncScheduledTasks(workspaceId, savedGroup.lifecycle === 'completed');
     }
-    return { ...saved, ...(previousGroup ? await stop(previousGroup) : { stopped: [], failed: [] }) };
+    const stopped = previousGroup ? await stop(previousGroup) : { stopped: [], failed: [] };
+    if (saved.group.lifecycle === 'completed') await chat.boundaryApprovals.closePending(workspaceId);
+    return { ...saved, ...stopped };
   };
   const prepareWorkspaceArchive = async (workspaceId: string, stopActive = false, standaloneOnly = false) => {
     await pendingSelfStops.get(workspaceId);
@@ -390,7 +392,7 @@ export const createAsAiHasWrittenPlugin = (
     await store.requireWorkspaceArchivable(workspaceId, root, hasActiveSessions);
     await members.workspaceServices.reclaim(workspaceId, true);
   };
-  const listPrefs = new ListPrefsStore(store, context.dataDir, async (workspaceId, archived) => {
+  const listPrefs: ListPrefsStore = new ListPrefsStore(store, context.dataDir, async (workspaceId, archived) => {
     groupList = undefined;
     if (!archived) await chat.syncScheduledTasks(workspaceId);
     await idleWatch.notifyActivity(workspaceId);
@@ -405,7 +407,7 @@ export const createAsAiHasWrittenPlugin = (
       if (!isVortexError(error) || error.details?.code !== 'WORKSPACE_NOT_FOUND') throw error;
       await members.workspaceServices.reclaim(workspaceId, true);
     }
-  });
+  }, (items, save) => relay.archiveThreads(items, save));
   const cliGroups = new CliGroupsStore(store, context.dataDir, listPrefs);
   store.setArchiveSyncHandler(async (workspaceId, archived) => {
     await listPrefs.syncGroupArchived(workspaceId, archived, false);
@@ -485,10 +487,10 @@ export const createAsAiHasWrittenPlugin = (
         actions: [{ kind: 'navigate', label: '查看成员', payload: { pageId: 'written-groups', section: 'groups', workspaceId, tab: 'members', itemId: memberId } }] };
     } : undefined),
   });
-  const relay = new RelayService(members, liveTurns, askUser, context.logger, ({ workspaceId, threadId }, catalogChanged) => {
+  const relay: RelayService = new RelayService(members, liveTurns, askUser, context.logger, ({ workspaceId, threadId }, catalogChanged) => {
     if (catalogChanged) groupList = undefined;
     kit.events.emit('changed', { workspaceId, threadId, relayChanged: true });
-  }, quota);
+  }, quota, ref => listPrefs.read().then(({ archived }) => archived.includes(`relay:${ref.workspaceId}:${ref.threadId}`)));
   const externalMcp = new ExternalMcpService(store, listPrefs, members, quota, relay, askUser, kit.events);
   const historian = new HistorianService(store, context.logger, payload => kit.events.emit('changed', payload), historianMode);
   const evalDistiller = new EvalScenarioDistiller(store.home, context.host);
@@ -575,6 +577,7 @@ export const createAsAiHasWrittenPlugin = (
     wasPatrolDeliveredSince: (wsId, sinceMs) => patrol.wasPatrolDeliveredSince(wsId, sinceMs),
     onSnapshot: (snapshot, states, escalatedToL2) => patrol.onSnapshot(snapshot, states, escalatedToL2),
     onCompleted: async workspaceId => {
+      await chat.boundaryApprovals.closePending(workspaceId);
       chat.cancelWorkspaceDeferredStarts(workspaceId);
       await chat.syncScheduledTasks(workspaceId, true);
       await reclaimWorkspaceServices(workspaceId);
@@ -953,6 +956,7 @@ export const createAsAiHasWrittenPlugin = (
     'cliGroups.delete': ownUi({ input: cliGroupDeleteInput, handler: ({ groupId }) => cliGroups.delete(groupId) }),
     'cliGroups.inspectGitCwd': ownUi({ input: cliGroupInspectInput, handler: ({ cwd }) => cliGroups.inspectGitCwd(cwd) }),
     'cliGroups.createPaneWorktree': ownUi({ input: cliGroupWorktreeInput, handler: input => cliGroups.createPaneWorktree(input) }),
+    'cliGroups.cleanupPaneWorktree': ownUi({ input: cliGroupCleanupWorktreeInput, handler: input => cliGroups.cleanupPaneWorktree(input) }),
     'workspaces.inspectTargets': rpcMethod({
       access: echoesOrOwnUi, capability: 'groups', forbiddenMessage: GROUP_FORBIDDEN,
       input: workspaceInspectTargetsSchema,
@@ -1284,7 +1288,10 @@ export const createAsAiHasWrittenPlugin = (
           const { root } = await store.project(workspaceId);
           return writeProgressPatch(root, progress, 'user');
         });
-        if (saved.status === 'completed') await idleWatch.finishCompletedGroup(workspaceId);
+        if (saved.status === 'completed') {
+          await chat.boundaryApprovals.closePending(workspaceId);
+          await idleWatch.finishCompletedGroup(workspaceId);
+        }
         await idleWatch.notifyActivity(workspaceId);
         store.changed(workspaceId, { progressChanged: true });
         return { progress: saved };

@@ -171,6 +171,41 @@ test('external policy changes commit with the user journal row and survive index
   assert.deepEqual(f.called('sessions.resume').at(-1)?.sandbox, { scope: 'none' });
 });
 
+test('a new external turn hides previous results and blocks archive until its active session is stopped', async t => {
+  const pending = deferred<Document>(), sent = deferred();
+  const f = await secretaryFixture(t, {}, undefined, loopback(new EventEmitter(), (method, params) => {
+    if (method !== 'harness.send') return;
+    const text = String(params.text);
+    if (text.endsWith('old failure')) return { accepted: true, complete: true, error: 'old failure' };
+    if (text.endsWith('old success')) return { accepted: true, complete: true, text: 'old reply' };
+    if (text.endsWith('new active')) {
+      sent.resolve();
+      return pending.promise;
+    }
+  }));
+  const workspaceId = 'independent';
+  await f.workspace(workspaceId, { grouped: false });
+  await setEnabled(dirname(f.dir), true);
+  const call = fixtureTools(f.rpc);
+  type Snapshot = { threadId: string; status: string; latestReply: string | null; latestError: { message: string } | null };
+  const first = await call<Snapshot>('failed', 'dispatch_task', { workspaceId, identityId: 'worker', prompt: 'old failure', wait: true });
+  assert.equal(first.latestError?.message, 'old failure');
+  const ref = { workspaceId, threadId: first.threadId };
+  const second = await call<Snapshot>('success', 'dispatch_task', { ...ref, prompt: 'old success', wait: true });
+  assert.deepEqual([second.latestReply, second.latestError], ['old reply', null]);
+  const archive = (stopActive?: boolean) => f.rpc('listPrefs.set', { key: `relay:${workspaceId}:${ref.threadId}`, archived: true, stopActive });
+  try {
+    await call('active', 'dispatch_task', { ...ref, prompt: 'new active' });
+    await sent.promise;
+    const active = await call<Snapshot>('active-snapshot', 'get_task', ref);
+    assert.deepEqual([active.status, active.latestReply, active.latestError], ['active', null, null]);
+    await assert.rejects(archive(), { details: { code: 'RELAY_ACTIVE' } });
+    await archive(true);
+    const archived = await call<Snapshot>('archived-snapshot', 'get_task', ref);
+    assert.deepEqual([archived.status, archived.latestReply, archived.latestError], ['archived', null, null]);
+  } finally { pending.resolve({ accepted: true, complete: true, text: 'late reply' }); }
+});
+
 test('cancelling an external dispatch during locked validation removes its unused thread', { timeout: 10_000 }, async t => {
   const entered = deferred(), release = deferred();
   let validations = 0;
@@ -687,9 +722,9 @@ test('the real daemon and bundled external stdio exercise all seven tools with t
   await tool('stop_task', ref(a));
   const stoppedQueued = await waitingQueued;
   assert.match(stoppedQueued.turnId, /^[a-f0-9-]{36}$/);
-  assert.equal(stoppedQueued.latestReply, 'reply:ask');
-  assert.equal(stoppedQueued.latestReplyAnchorSeq, approved.userSeq);
-  assert.ok(stoppedQueued.userSeq > stoppedQueued.latestReplyAnchorSeq);
+  assert.equal(stoppedQueued.latestReply, null);
+  assert.equal(stoppedQueued.latestReplyAnchorSeq, null);
+  assert.ok(stoppedQueued.userSeq > approved.userSeq);
   await setEnabled(home, false);
   await assert.rejects(mcp.listTools(), hasCode('EXTERNAL_MCP_DISABLED'));
   await assert.rejects(tool('list_tasks', {}), hasCode('EXTERNAL_MCP_DISABLED'));

@@ -20,6 +20,7 @@ import {
 import { t } from "./i18n.js";
 import { ChatPreviews } from "./chat-previews.js";
 import { buildForwardTargetsSignature } from "./chat-timeline-memo.js";
+import { resolveArchiveStopTargetName } from "./chat-ux-helpers.js";
 import {
   QUICK_CLI_GROUP_ID,
   appendPaneToGroup,
@@ -213,6 +214,10 @@ export function ChatWorkbenchPage({
   const [createCliGroupOpen, setCreateCliGroupOpen] = useState(false);
   const [renameCliTarget, setRenameCliTarget] = useState<CliGroup | null>(null);
   const [deleteCliTarget, setDeleteCliTarget] = useState<CliGroup | null>(null);
+  const [dirtyCliWorktreesConfirm, setDirtyCliWorktreesConfirm] = useState<
+    Array<{ groupId: string; paneId: string; path: string }> | null
+  >(null);
+  const [forcingDirtyCliWorktrees, setForcingDirtyCliWorktrees] = useState(false);
   const [deletingCliGroup, setDeletingCliGroup] = useState(false);
   const handledCliNavSeqRef = useRef(0);
 
@@ -245,6 +250,7 @@ export function ChatWorkbenchPage({
     setRenameTarget(null);
     setDeleteTarget(null);
     setArchiveStopTarget(null);
+    setDirtyCliWorktreesConfirm(null);
   }, [sectionEpoch]);
 
   const secretaries = catalog.secretaries ?? [];
@@ -748,6 +754,31 @@ export function ChatWorkbenchPage({
         onSelectId(null);
       }
       setDeleteCliTarget(null);
+      const dirtyWorktrees: Array<{ groupId: string; paneId: string; path: string }> = [];
+      const seenPaths = new Set<string>();
+      for (const pane of latestGroup.panes) {
+        const wtPath = pane.worktreePath?.trim();
+        if (!wtPath || seenPaths.has(wtPath)) continue;
+        seenPaths.add(wtPath);
+        try {
+          const cleanupRes = await bridge.invoke<import("./types.js").CliGroupCleanupWorktreeResult>(
+            "cliGroups.cleanupPaneWorktree",
+            {
+              groupId,
+              paneId: pane.id,
+              path: wtPath,
+            },
+          );
+          if (cleanupRes?.dirty === true && !cleanupRes.cleaned) {
+            dirtyWorktrees.push({ groupId, paneId: pane.id, path: wtPath });
+          }
+        } catch (cleanupErr) {
+          toast.push({ tone: "warn", text: formatVortexError(cleanupErr) });
+        }
+      }
+      if (dirtyWorktrees.length > 0) {
+        setDirtyCliWorktreesConfirm(dirtyWorktrees);
+      }
     } catch (err) {
       const msg = formatVortexError(err);
       onStatus(msg, true);
@@ -1090,16 +1121,19 @@ export function ChatWorkbenchPage({
         } catch (err) {
           const code = (err as { details?: { code?: string } } | null)?.details?.code;
           if (nextArchived && (code === "WORKSPACE_ACTIVE_SESSIONS" || code === "RELAY_ACTIVE")) {
-            const wsId = key.startsWith("group:") ? key.slice("group:".length) : "";
-            const groupName = catalog.groups.find((g) => g.workspaceId === wsId)?.name ?? wsId;
-            setArchiveStopTarget({ key, name: groupName || key });
+            const targetName = resolveArchiveStopTargetName(key, {
+              groups: catalog.groups,
+              relayThreads,
+              workspaces: catalog.workspaces,
+            });
+            setArchiveStopTarget({ key, name: targetName });
             return;
           }
           throw err;
         }
       });
     },
-    [bridge, catalog.groups, runKeyAction, onRefreshCatalog, onStatus],
+    [bridge, catalog.groups, catalog.workspaces, relayThreads, runKeyAction, onRefreshCatalog, onStatus],
   );
 
   const handleConfirmArchiveStopActive = useCallback(async () => {
@@ -1783,6 +1817,60 @@ export function ChatWorkbenchPage({
           if (!deletingCliGroup) setDeleteCliTarget(null);
         }}
         onConfirm={() => void handleDeleteCliGroupConfirm()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(dirtyCliWorktreesConfirm && dirtyCliWorktreesConfirm.length > 0)}
+        title={t("written.cli.dirtyWorktreeTitle", "Worktree 存在未提交改动")}
+        text={
+          dirtyCliWorktreesConfirm && dirtyCliWorktreesConfirm.length === 1
+            ? t(
+                "written.cli.dirtyWorktreeSingleText",
+                "Worktree 目录「{path}」存在未提交的本地改动，已暂保留在磁盘。要保留该目录，还是强制删除它？",
+                { path: dirtyCliWorktreesConfirm[0]!.path },
+              )
+            : dirtyCliWorktreesConfirm && dirtyCliWorktreesConfirm.length > 1
+              ? t(
+                  "written.cli.dirtyWorktreeMultiText",
+                  "以下 {count} 个 Worktree 目录存在未提交的本地改动，已暂保留在磁盘：{paths}。要保留在磁盘，还是强制删除？",
+                  {
+                    count: dirtyCliWorktreesConfirm.length,
+                    paths: dirtyCliWorktreesConfirm.map((w) => w.path).join("、"),
+                  },
+                )
+              : ""
+        }
+        confirmLabel={t("written.cli.dirtyWorktreeForceBtn", "强制删除 Worktree")}
+        cancelLabel={t("written.cli.dirtyWorktreeKeepBtn", "保留在磁盘")}
+        danger
+        busy={forcingDirtyCliWorktrees}
+        onCancel={() => {
+          if (!forcingDirtyCliWorktrees) setDirtyCliWorktreesConfirm(null);
+        }}
+        onConfirm={() => {
+          const items = dirtyCliWorktreesConfirm;
+          if (!items || items.length === 0 || !bridge || forcingDirtyCliWorktrees) return;
+          setForcingDirtyCliWorktrees(true);
+          void (async () => {
+            try {
+              for (const item of items) {
+                await bridge
+                  .invoke<import("./types.js").CliGroupCleanupWorktreeResult>("cliGroups.cleanupPaneWorktree", {
+                    groupId: item.groupId,
+                    paneId: item.paneId,
+                    path: item.path,
+                    force: true,
+                  })
+                  .catch((err) => {
+                    toast.push({ tone: "error", text: formatVortexError(err) });
+                  });
+              }
+            } finally {
+              setForcingDirtyCliWorktrees(false);
+              setDirtyCliWorktreesConfirm(null);
+            }
+          })();
+        }}
       />
     </div>
   );

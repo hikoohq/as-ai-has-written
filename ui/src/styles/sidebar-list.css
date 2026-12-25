@@ -244,6 +244,12 @@
     opacity: 1;
     pointer-events: auto;
   }
+
+  .written-chat-workbench .wsl-section-head:hover .wsl-section-main[data-sortable="true"] .wsl-section-toggle,
+  .written-chat-workbench .wsl-section-head:focus-within .wsl-section-main[data-sortable="true"] .wsl-section-toggle,
+  .written-chat-workbench .wsl-section[data-dragging="true"] .wsl-section-main[data-sortable="true"] .wsl-section-toggle {
+    padding-inline-end: 70px;
+  }
 }
 
 .written-chat-workbench .wsl-section-drag-grip {

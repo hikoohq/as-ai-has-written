@@ -4,7 +4,7 @@ import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_STEER_REASONS, timeoutError, unavailable, type GatewayQuotaSnapshot, type HarnessTurnResult, type QuotaScopeKind, type QuotaSource, type QuotaState } from '@hikoo-core/ai-law-contracts';
-import { readSessionIndex, readWorkspaceFile, resolveSandboxPolicy, workspacePaths, writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent, type WorkspaceSandboxPolicy } from '@hikoo-core/ai-scroll-spec';
+import { readGroup, readSessionIndex, readWorkspaceFile, resolveSandboxPolicy, workspacePaths, writeGroup, writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent, type WorkspaceSandboxPolicy } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { groupImageScope, uploadImage } from './attachments.js';
 import type { Chat } from './chat.js';
@@ -211,6 +211,41 @@ test('deleting and recreating a group clears the previous approval and resolves 
   assert.deepEqual(await f.rpc('groups.boundaryApprovals.list', { workspaceId }), { items: [] });
   await assert.rejects(f.rpc('groups.boundaryApprovals.decide', { workspaceId, approvalId, decision: 'approve' }), { code: 'NOT_FOUND' });
 });
+
+for (const completion of ['lifecycle RPC', 'progress RPC', 'member progress', 'legacy completed data'] as const) {
+  test(`group approval expiry closes pending notifications after ${completion}`, async t => {
+    const f = await secretaryFixture(t), workspaceId = 'main';
+    const request = (reason: string) => f.tool<{ approvalId: string }>('lead', 'request_boundary_access', {
+      reason, allowedLocalPorts: [41200],
+    }, groupCaller(workspaceId));
+    const { approvalId } = await request('Preview local output');
+    const input = { workspaceId, approvalId, decision: 'approve' };
+    const dedupKey = `system:BOUNDARY_APPROVAL:${workspaceId}:${approvalId}`;
+    const progress = { title: 'Inspection', status: 'completed' };
+    const list = () => f.rpc<{ items: Array<{ id: string; status: string; decidedAt?: string }> }>('groups.boundaryApprovals.list', { workspaceId });
+    assert.ok(f.called('notifications.upsert').some(row => row.dedupKey === dedupKey));
+    const sandbox = (await readWorkspaceFile(f.root))?.sandbox;
+    if (completion === 'lifecycle RPC') await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'completed' });
+    else if (completion === 'progress RPC') await f.rpc('progress.set', { workspaceId, progress });
+    else if (completion === 'member progress') await f.tool('lead', 'update_progress', progress, groupCaller(workspaceId));
+    else await writeGroup(f.root, { ...(await readGroup(f.root))!, lifecycle: 'completed' });
+
+    const { items: [expired] } = await list();
+    assert.deepEqual([expired.id, expired.status], [approvalId, 'expired']);
+    assert.ok(expired.decidedAt);
+    await assert.rejects(f.rpc('groups.boundaryApprovals.decide', input), { code: 'FAILED_PRECONDITION' });
+    assert.deepEqual((await readWorkspaceFile(f.root))?.sandbox, sandbox);
+    await until(() => f.called('notifications.resolve').some(row => row.dedupKey === dedupKey));
+    await f.reload();
+    assert.equal((await list()).items[0].status, 'expired');
+    assert.equal(f.called('notifications.resolve').filter(row => row.dedupKey === dedupKey).length, 1);
+
+    await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'active' });
+    const fresh = await request('A new request after reopening');
+    await assert.rejects(f.rpc('groups.boundaryApprovals.decide', input), { code: 'FAILED_PRECONDITION' });
+    assert.equal((await list()).items.find(item => item.id === fresh.approvalId)?.status, 'pending');
+  });
+}
 
 test('read-only members can list their worktrees and cannot create or remove them', async t => {
   const f = await groupFixture(t, { ...group, members: group.members.map(member => member.id === 'worker'

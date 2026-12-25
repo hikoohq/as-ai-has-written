@@ -91,13 +91,13 @@ function makeQuotaMap(): QuotaSnapshotMap {
     scopeId: "codex-cli",
     state: "ok",
     source: "adapter-query",
-    checkedAt: "2026-12-24T12:00:00.000Z",
+    checkedAt: new Date(Date.now() - 60_000).toISOString(),
     windows: [
       {
         key: "5h",
         label: "5h",
         usedPercent: 18,
-        resetsAt: "2026-12-24T17:00:00.000Z",
+        resetsAt: new Date(Date.now() + 5 * 3600_000).toISOString(),
       },
     ],
   };

@@ -17,6 +17,48 @@ export interface CreateGroupFeedback {
   hasPartialIssue: boolean;
 }
 
+export function resolveCreatedGroupWorkspaceLabel(
+  workspaceId: string,
+  workspaces?: ReadonlyArray<{ id: string; name?: string }>,
+): string {
+  const matched = workspaces?.find((w) => w.id === workspaceId)?.name?.trim();
+  return matched || workspaceId;
+}
+
+export function resolveArchiveStopTargetName(
+  key: string,
+  catalog: {
+    groups: ReadonlyArray<{ workspaceId: string; name?: string }>;
+    relayThreads?: ReadonlyArray<{ workspaceId: string; id: string; title?: string }>;
+    workspaces?: ReadonlyArray<{ id: string; name?: string }>;
+  },
+): string {
+  if (key.startsWith("group:")) {
+    const wsId = key.slice("group:".length);
+    return (
+      catalog.groups.find((g) => g.workspaceId === wsId)?.name?.trim() ||
+      catalog.workspaces?.find((w) => w.id === wsId)?.name?.trim() ||
+      wsId ||
+      key
+    );
+  }
+  if (key.startsWith("relay:")) {
+    const rest = key.slice("relay:".length);
+    const sep = rest.indexOf(":");
+    if (sep > 0) {
+      const workspaceId = rest.slice(0, sep);
+      const threadId = rest.slice(sep + 1);
+      const thread = catalog.relayThreads?.find((t) => t.workspaceId === workspaceId && t.id === threadId);
+      const threadTitle = thread?.title?.trim();
+      if (threadTitle) return threadTitle;
+      const wsName = catalog.workspaces?.find((w) => w.id === workspaceId)?.name?.trim();
+      if (wsName) return wsName;
+      if (threadId) return threadId;
+    }
+  }
+  return key;
+}
+
 /**
  * Formats user-facing feedback for `groups.create`, surfacing partial-success failures
  * (`initialTaskError`, `failedStarts`, `startDeferred`) so users always know the group was
@@ -25,7 +67,9 @@ export interface CreateGroupFeedback {
 export function formatCreateGroupFeedback(
   result: CreateGroupResponse,
   memberNames?: ReadonlyMap<string, string>,
+  workspaceLabel?: string,
 ): CreateGroupFeedback {
+  const wsDisplay = workspaceLabel?.trim() || result.workspaceId;
   const taskErr = result.initialTaskError?.trim();
   const failedStarts = result.failedStarts ?? [];
   const failedText = failedStarts
@@ -38,7 +82,7 @@ export function formatCreateGroupFeedback(
     return {
       tone: "warn",
       title: "项目组已创建（部分步骤未完成）",
-      text: `已创建至工作区 ${result.workspaceId}，但${issues.join("；")}。可进入项目组重试。`,
+      text: `已创建至工作区 ${wsDisplay}，但${issues.join("；")}。可进入项目组重试。`,
       hasPartialIssue: true,
     };
   }
@@ -46,14 +90,14 @@ export function formatCreateGroupFeedback(
     return {
       tone: "ok",
       title: "项目组已创建",
-      text: `已创建至工作区 ${result.workspaceId}（当前为非活动状态，已延后自动启动成员）。`,
+      text: `已创建至工作区 ${wsDisplay}（当前为非活动状态，已延后自动启动成员）。`,
       hasPartialIssue: false,
     };
   }
   return {
     tone: "ok",
     title: "项目组已创建",
-    text: `已创建至工作区 ${result.workspaceId}，现可进入群聊或继续调整配置`,
+    text: `已创建至工作区 ${wsDisplay}，现可进入群聊或继续调整配置`,
     hasPartialIssue: false,
   };
 }

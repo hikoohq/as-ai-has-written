@@ -502,7 +502,10 @@ export class Chat {
         const progress = await writeProgressPatch(snapshot.root, patch, memberId);
         return { memberId, progress };
       });
-      if (progress.status === 'completed') await this.idleWatch?.finishCompletedGroup(workspaceId);
+      if (progress.status === 'completed') {
+        await this.boundaryApprovals.closePending(workspaceId);
+        await this.idleWatch?.finishCompletedGroup(workspaceId);
+      }
       await this.idleWatch?.notifyActivity(workspaceId, undefined, [memberId]);
       this.store.changed(workspaceId, { progressChanged: true });
       return { progress };

@@ -3,6 +3,7 @@ import { readdir, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { busy, conflict, failedPrecondition, forbidden, HOST_MCP_BY_SCOPE, isValidHikooId, isVortexError, notFound, notSupported,
+  supportsTuiLaunch, supportsTuiResume,
   type ChatImageAttachment, type CoreIdentityItem, type CoreIdentityRef, type ExecutionPermissionMode, type HarnessCapabilities, type HarnessImageAttachment,
   type HarnessTurnEvent, type HarnessTurnResult, type IdentitiesListResult,
   type HarnessSessionStatus, type PluginLogger, type SessionSandboxSpec, type TerminalTuiExitedEvent } from '@hikoo-core/ai-law-contracts';
@@ -44,6 +45,7 @@ interface Turn extends RelayScope {
   startedAt: string;
   opening?: Promise<void>;
   closeOnArchive?: true;
+  preserveParticipant?: true;
   pendingSessionId?: string;
   session?: RelaySession;
   identity?: CoreIdentityItem;
@@ -64,7 +66,7 @@ const relayPermissionMode = (meta: Pick<RelayThreadMeta, 'permissionMode'>): Exe
   meta.permissionMode ?? 'full-access';
 const relaySandbox = (meta: Pick<RelayThreadMeta, 'workspaceId' | 'workspaceIsolation'>): { sandbox?: SessionSandboxSpec } =>
   meta.workspaceIsolation === undefined ? {} : { sandbox: meta.workspaceIsolation ? { scope: 'workspace', workspaceId: meta.workspaceId } : { scope: 'none' } };
-type RelayCommand = { id: string; status?: HarnessSessionStatus; cancellation?: AbortController; summarizingFrom?: string };
+type RelayCommand = { id: string; settled: Promise<void>; status?: HarnessSessionStatus; cancellation?: AbortController; summarizingFrom?: string };
 type RelayTakeover = { scope: RelayScope; participant: RelayParticipantSession; title: string; permissionMode: ExecutionPermissionMode; workspaceIsolation?: boolean;
   held?: HeldSession; history: TuiHistory };
 
@@ -145,6 +147,7 @@ export class RelayService {
   private readonly sessionThreads = new Map<string, RelayThreadRef>();
   private readonly tui: TuiTakeover<Document>;
   private readonly takeovers = new Map<string, RelayTakeover>();
+  private readonly archiving = new Set<string>();
   private readonly histories = new Map<string, TuiHistory>();
   private readonly seenAsyncReplies = new Set<string>();
   private disposed = false;
@@ -153,6 +156,7 @@ export class RelayService {
     private readonly logger: PluginLogger,
     private readonly changed: (scope: RelayScope, catalogChanged?: boolean) => void,
     private readonly quota?: Pick<GatewayQuota, 'isScopeExhaustedForBuckets' | 'resolveModelBuckets' | 'bucketedTargets'>,
+    private readonly isThreadArchived?: (ref: RelayThreadRef) => Promise<boolean>,
     private readonly autoCheckpointTimeoutMs = AUTO_CHECKPOINT_TIMEOUT_MS) {
     const remote = remoteTui(members.host);
     const target = (key: string) => this.takeovers.get(key)!;
@@ -160,18 +164,20 @@ export class RelayService {
       isRunning: key => this.activeTurns.has(key),
       interruptAndWait: async key => {
         const turn = this.activeTurns.get(key);
-        if (turn) await this.stopTurn(turn, 'session_switched');
+        if (turn) await this.stopTurn(turn, 'session_switched', true);
       },
       canAttach: async key => {
-        const { participant, held } = target(key);
-        return remote.requireTakeover(await this.members.adapterCapabilities(participant.targetId), held?.session.id, '当前接力引擎不支持原位 TUI。');
+        const { participant } = target(key), held = this.sessions.get(key);
+        const sessionId = !this.activeTurns.has(key) && held?.session.recordId === participant.recordId ? held.session.id : undefined;
+        return remote.requireTakeover(await this.members.adapterCapabilities(participant.targetId), sessionId, '当前接力引擎不支持原位 TUI。');
       },
       stopHeadless: key => this.closeHeld(key, 'session_switched'),
       prepare: async (key, attach) => {
-        const { scope, participant, title, permissionMode, history } = target(key);
+        const { scope, participant, title, permissionMode, workspaceIsolation, history } = target(key);
         await history.start(participant.recordId);
         return remote.prepare({ workspaceId: scope.workspaceId, relayThreadId: scope.threadId,
           recordId: participant.recordId, title, permissionMode,
+          ...(workspaceIsolation !== undefined && { workspaceIsolation }),
           ...(attach && { sessionId: this.sessions.get(key)?.session.id }) }, attach);
       },
       openTerminal: remote.openTerminal,
@@ -192,10 +198,13 @@ export class RelayService {
           ...(appliedOverride && { appliedOverride }) });
       },
       changed: key => this.changed(target(key).scope),
-      drainQueue: key => {
+      drainQueue: async (key, stopped) => {
         const { scope } = target(key);
         this.takeovers.delete(key);
         this.changed(scope);
+        if (!stopped) await this.disk.withThread(scope, async () => {
+          await this.startQueuedTurn(scope, await this.disk.load(scope));
+        }).catch(error => this.log(error));
       },
     });
   }
@@ -560,7 +569,8 @@ export class RelayService {
       if ((await this.members.store.location(scope.workspaceId)).workspace.archived) throw failedPrecondition('请先恢复已归档的工作区。');
       this.requireNoCommand(key);
       const state = await this.disk.load(scope), { meta } = state;
-      if (this.disposed || meta.status === 'archived' || this.takeovers.has(key))
+      if (this.disposed || meta.status === 'archived' || this.takeovers.has(key) ||
+          this.archiving.has(key) || await this.isThreadArchived?.(scope))
         throw failedPrecondition('当前接力线程无法开始新回合。');
       if (this.activeTurns.get(key)?.stopping) throw busy('接力正在停止当前回合，请稍后重试。');
       if (command && (meta.status !== 'idle' || this.activeTurns.has(key) || meta.queuedUserSeqs?.length))
@@ -573,8 +583,10 @@ export class RelayService {
       if (command) {
         if (command.name === 'handoff') this.members.privateCommands.select(command, 'relay',
           { mode: p.commandMode, quotes: p.quotes, attachments: p.attachments });
-        this.commandThreads.set(key, { id: turnId, ...(command.name === 'handoff' && { cancellation: new AbortController() }) });
-        return { command, meta, ref, turnId };
+        let complete!: () => void;
+        const settled = new Promise<void>(resolve => { complete = resolve; });
+        this.commandThreads.set(key, { id: turnId, settled, ...(command.name === 'handoff' && { cancellation: new AbortController() }) });
+        return { command, meta, ref, turnId, complete };
       }
       const override = validateIdentityOverride(meta.identityOverrides?.[identityKey(ref)], p, capabilities);
       const { quotes } = p;
@@ -603,6 +615,7 @@ export class RelayService {
       return await this.runPrivateCommand(scope, submission.meta, submission.ref, submission.turnId, submission.command, p);
     } finally {
       if (this.commandThreads.get(key)?.id === submission.turnId) this.commandThreads.delete(key);
+      submission.complete();
       if (!this.disposed) this.changed(scope);
     }
   }
@@ -610,10 +623,11 @@ export class RelayService {
   private async startQueuedTurn(scope: RelayScope, state: RelayThreadState, submitted?: RelayEvent) {
     const { meta } = state, key = threadKey(scope);
     const [seq, ...remaining] = meta.queuedUserSeqs ?? [];
-    const blocked = () => this.disposed || this.members.store.isArchiving(scope.workspaceId) || this.members.store.isDeleting(scope.workspaceId);
+    const blocked = () => this.disposed || this.archiving.has(key) ||
+      this.members.store.isArchiving(scope.workspaceId) || this.members.store.isDeleting(scope.workspaceId);
     if (seq === undefined || blocked() || meta.status !== 'idle' || this.activeTurns.has(key) ||
         this.commandThreads.has(key) || this.takeovers.has(key)) return;
-    if ((await this.members.store.location(scope.workspaceId)).workspace.archived) return;
+    if ((await this.members.store.location(scope.workspaceId)).workspace.archived || await this.isThreadArchived?.(scope)) return;
     const user = submitted?.seq === seq ? submitted : await this.disk.eventAt(state.paths, seq);
     if (user?.type !== 'user' || !user.messageId || !user.targetIdentityRef || !user.queued)
       throw failedPrecondition('接力队列无法读回对应的用户消息。');
@@ -927,19 +941,21 @@ export class RelayService {
 
   async enterTui(p: RelayInput<'enterTui'>) {
     const scope = await this.scope(p), key = threadKey(scope);
-    await this.disk.withThread(scope, async () => {
+    const { entering } = await this.disk.withThread(scope, async () => {
       this.requireNoCommand(key);
       const { meta } = await this.disk.load(scope);
       const ref = p.identityRef ?? meta.currentIdentityRef;
       if (this.takeovers.has(key)) throw busy('接力线程正在切换 TUI。');
-      if (meta.status === 'archived' || !ref || !meta.currentIdentityRef || identityKey(ref) !== identityKey(meta.currentIdentityRef))
+      if (meta.status === 'archived' || this.archiving.has(key) || await this.isThreadArchived?.(scope) ||
+          !ref || !meta.currentIdentityRef || identityKey(ref) !== identityKey(meta.currentIdentityRef))
         throw failedPrecondition('请先选择当前接力身份。');
       const participant = meta.participantSessions[identityKey(ref)];
       if (!participant?.nativeSessionId || participant.resumeBlocked) throw failedPrecondition('请先完成一个接力回合。');
-      const { identity } = await this.requireInteractiveBinding(ref);
+      const { identity, capabilities } = await this.requireInteractiveBinding(ref);
+      const running = this.activeTurns.has(key);
       let held = this.sessions.get(key);
-      if (held && held.session.recordId !== participant.recordId) throw busy('接力身份会话正在切换。');
-      if (!held && meta.workspaceIsolation !== undefined && !this.activeTurns.has(key)) {
+      if (!running && held && held.session.recordId !== participant.recordId) throw busy('接力身份会话正在切换。');
+      if (!running && !held && supportsTuiLaunch(capabilities) && !supportsTuiResume(capabilities)) {
         const session = await this.members.call<RelaySession>('sessions.resume', {
           recordId: participant.recordId, permissionMode: relayPermissionMode(meta), ...relaySandbox(meta),
         });
@@ -950,8 +966,9 @@ export class RelayService {
       const history = this.histories.get(key) ?? new TuiHistory(this.members.host, this.logger);
       this.histories.set(key, history);
       this.takeovers.set(key, { scope, participant, title: meta.title, permissionMode: relayPermissionMode(meta), workspaceIsolation: meta.workspaceIsolation, held, history });
+      return { entering: this.tui.enterTui(key, { interruptIfRunning: p.interruptIfRunning }) };
     });
-    const { terminalId, mode } = await this.tui.enterTui(key, { interruptIfRunning: p.interruptIfRunning });
+    const { terminalId, mode } = await entering;
     return { terminalId, mode };
   }
 
@@ -1206,7 +1223,12 @@ export class RelayService {
         await this.disk.append(state, { type: 'assistant', identityRef: turn.ref, displayName: turn.identity.name, targetId: session.targetId,
           ...reply, model: reply.model ?? appliedOverride?.model ?? turn.identity.model, syncMode, syncedDeltaCount, anchorSeq: turn.anchorSeq });
       } else {
-        if (turn.sent) delete meta.participantSessions[identityId];
+        const participant = meta.participantSessions[identityId];
+        if (turn.preserveParticipant && participant?.nativeSessionId) {
+          participant.unsyncedUserSeqs = [...new Set([
+            ...participant.unsyncedUserSeqs ?? [], turn.anchorSeq, ...meta.queuedUserSeqs ?? [],
+          ])];
+        } else if (turn.sent) delete meta.participantSessions[identityId];
         const held = this.sessions.get(key);
         if (held && held.session === turn.session) {
           this.forgetHeld(key, held);
@@ -1214,7 +1236,7 @@ export class RelayService {
         }
         if (result || error) {
           const code = isVortexError(error) ? String(error.details?.code ?? error.code) : undefined;
-          await this.disk.append(state, { type: 'error', identityRef: turn.ref, code,
+          await this.disk.append(state, { type: 'error', identityRef: turn.ref, code, anchorSeq: turn.anchorSeq,
             message: result?.error ?? (error instanceof Error ? error.message : '接力回合未完成。') });
         } else {
           meta.updatedAt = stamp();
@@ -1280,6 +1302,7 @@ export class RelayService {
     const stop = async () => {
       turn.stopping = true;
       if (close) turn.closeOnArchive = true;
+      if (reason === 'session_switched') turn.preserveParticipant = true;
       this.askUser.cancelScope(askScope(turn), reason);
       turn.abortSummary?.();
       if (close) {
@@ -1293,6 +1316,39 @@ export class RelayService {
       await this.finish(turn);
     };
     return turn.stopInFlight = stop().finally(() => { delete turn.stopInFlight; });
+  }
+
+  async archiveThreads<T>(items: readonly (RelayThreadRef & { stopActive?: boolean })[], save: () => Promise<T>) {
+    const keys = items.map(threadKey);
+    if (keys.some(key => this.archiving.has(key))) throw busy('接力线程正在归档。');
+    for (const key of keys) this.archiving.add(key);
+    try {
+      for (const item of items) if (!item.stopActive) await this.prepareArchive(item);
+      for (const item of items) if (item.stopActive) await this.prepareArchive(item, true);
+      return await save();
+    } finally {
+      for (const key of keys) this.archiving.delete(key);
+    }
+  }
+
+  async prepareArchive(ref: RelayThreadRef, stopActive = false) {
+    const scope = await this.scope(ref), key = threadKey(scope);
+    const { turn, command } = await this.disk.withThread(scope, async () => {
+      const state = await this.disk.load(scope);
+      const turn = this.activeTurns.get(key), command = this.commandThreads.get(key);
+      if (!stopActive && (turn || command || this.takeovers.has(key) || relayHasActiveWork(state.meta)))
+        throw failedPrecondition('接力线程仍在运行，请先停止后再归档。', { code: 'RELAY_ACTIVE' });
+      if (command && !command.cancellation) throw busy('接力线程正在执行命令，请结束后再归档。');
+      await this.cancelQueuedTurns(state);
+      return { turn, command };
+    });
+    if (command) {
+      command.cancellation?.abort();
+      await command.settled;
+    }
+    await this.tui.onMemberStop(key);
+    if (turn) await this.stopTurn(turn, 'session_stopped', true);
+    await this.closeHeld(key);
   }
 
   async stopWorkspace(workspaceId: string, stopActive = true) {

@@ -31,7 +31,7 @@ import {
   type WorkbenchCardProps,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { prefillChatDraft } from "./composer-drafts.js";
-import { formatCreateGroupFeedback } from "./chat-ux-helpers.js";
+import { formatCreateGroupFeedback, resolveCreatedGroupWorkspaceLabel } from "./chat-ux-helpers.js";
 import { DirtyNavigationDialog } from "./DirtyNavigationDialog.js";
 import {
   GroupEditorForm,
@@ -174,6 +174,8 @@ export function GroupsConfigPage({
   } | null>(null);
   const [dirtyNavSaving, setDirtyNavSaving] = useState(false);
   const editorSaveRef = useRef<(() => Promise<boolean>) | null>(null);
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
   const loadSeqRef = useRef(0);
   const inFlightWsRef = useRef<string | null>(null);
   const detailDirtyRef = useRef(false);
@@ -568,8 +570,10 @@ export function GroupsConfigPage({
     setCreateSubmitting(true);
     try {
       const created = await bridge.invoke<import("./types.js").CreateGroupResponse>("groups.create", payload);
-      await onRefreshCatalog();
-      const feedback = formatCreateGroupFeedback(created);
+      const refreshed = (await onRefreshCatalog()) as CatalogResponse | null | void;
+      const latestWorkspaces = refreshed?.workspaces ?? catalogRef.current.workspaces;
+      const workspaceLabel = resolveCreatedGroupWorkspaceLabel(created.workspaceId, latestWorkspaces);
+      const feedback = formatCreateGroupFeedback(created, undefined, workspaceLabel);
       if (createSeqRef.current !== seq || !createOpenRef.current) {
         onStatus(feedback.text, feedback.hasPartialIssue);
         return created.workspaceId;
@@ -608,7 +612,7 @@ export function GroupsConfigPage({
         text: feedback.hasPartialIssue || created.startDeferred
           ? feedback.text
           : t("written.groups.createdToastText", "已创建至工作区 {id}，现可进入群聊或继续调整配置", {
-              id: created.workspaceId,
+              id: workspaceLabel,
             }),
         durationMs: feedback.hasPartialIssue ? 9000 : 5500,
         action: {

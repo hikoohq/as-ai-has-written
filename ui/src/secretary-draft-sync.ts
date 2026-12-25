@@ -9,6 +9,8 @@ import {
 import { secretaryPermissionsEqual } from "./SecretaryPermissionsField.js";
 import {
   DEFAULT_SECRETARY_PERMISSIONS,
+  SCOPED_SECRETARY_DOMAINS,
+  SECRETARY_PERMISSION_DOMAINS,
   decodeSecretaryIdentityKey,
   encodeSecretaryIdentityKey,
   groupCoSecretaryIds,
@@ -115,6 +117,50 @@ export function secretarySandboxKey(
   localPortMode: SandboxLocalPortMode,
 ): string {
   return `${fileScope}\u0001${localPortMode}\u0001${extraWritePaths.join("\0")}`;
+}
+
+export function buildSecretarySandboxPatch(
+  submitted: Pick<SecretaryPageDraft, "sandboxFileScope" | "sandboxExtraWritePaths" | "sandboxLocalPortMode">,
+  base: Pick<SecretaryPageDraft, "sandboxFileScope" | "sandboxExtraWritePaths" | "sandboxLocalPortMode">,
+): SandboxPolicy | undefined {
+  const fileChanged =
+    submitted.sandboxFileScope !== base.sandboxFileScope ||
+    submitted.sandboxExtraWritePaths.join("\0") !== base.sandboxExtraWritePaths.join("\0");
+  const portChanged = submitted.sandboxLocalPortMode !== base.sandboxLocalPortMode;
+  if (!fileChanged && !portChanged) return undefined;
+  return {
+    ...(fileChanged
+      ? {
+          fileScope: submitted.sandboxFileScope,
+          extraWritePaths:
+            submitted.sandboxFileScope === "workspace-plus" ? [...submitted.sandboxExtraWritePaths] : [],
+        }
+      : {}),
+    ...(portChanged ? { localPortMode: submitted.sandboxLocalPortMode } : {}),
+  };
+}
+
+export function reconcileSavedSecretarySandbox(
+  savedDraft: SecretaryPageDraft,
+  persistedConfig?: { sandbox?: SandboxPolicy } | null,
+  isChief?: boolean,
+): SecretaryPageDraft {
+  if (!persistedConfig) return savedDraft;
+  return {
+    ...savedDraft,
+    ...resolveSecretarySandboxDraft(persistedConfig.sandbox, isChief),
+  };
+}
+
+export function countSecretaryVisiblePermissionDomains(
+  permissions: SecretaryPermissions,
+  isChief?: boolean,
+): { enabled: number; total: number } {
+  const visible = isChief ? SECRETARY_PERMISSION_DOMAINS : SCOPED_SECRETARY_DOMAINS;
+  return {
+    enabled: visible.filter((domain) => permissions[domain]).length,
+    total: visible.length,
+  };
 }
 
 export function emptySecretaryDraft(): SecretaryPageDraft {

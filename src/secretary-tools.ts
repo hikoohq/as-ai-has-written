@@ -506,7 +506,11 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
   if (ready.skipped) return { applied: false, result: ready.skipped };
   let status = '执行失败。';
   try {
-    if (ready.action.level !== 'read') assertCurrentActionApproval((await deps.requireToolSession(recordId)).config, ready.action);
+    if (ready.action.level !== 'read') {
+      const { config, isChief } = await deps.requireToolSession(recordId);
+      const action = requireSecretaryAction(config, ready.action.action, isChief, ready.params, deps.historianMode);
+      assertCurrentActionApproval(config, action);
+    }
     const result = await executeSecretaryAction(deps.actions, ready.action, ready.params, ready.context);
     const skipped = skippedBoundaryDecision(ready.action, result);
     if (skipped) {

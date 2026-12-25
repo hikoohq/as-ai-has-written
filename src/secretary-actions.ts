@@ -412,14 +412,22 @@ function hasSecretValue(value: unknown): boolean {
   return value !== null && typeof value === 'object' && Object.values(value).some(hasSecretValue);
 }
 
+function redactUrlParams(params: URLSearchParams) {
+  const keys = [...params].filter(([key, item]) => item && (sensitiveKey.test(key) || /^sig$/i.test(key)));
+  for (const [key] of keys) params.set(key, redactedValue);
+  return keys.length > 0;
+}
+
 function redactedUrl(value: string) {
   if (!value.includes('://')) return;
   let url: URL;
   try { url = new URL(value.trim()); } catch { return; }
-  const keys = [...url.searchParams].filter(([key, item]) => item && (sensitiveKey.test(key) || /^sig$/i.test(key)));
-  if (!url.username && !url.password && !keys.length) return;
+  const queryRedacted = redactUrlParams(url.searchParams);
+  const fragment = new URLSearchParams(url.hash.slice(1));
+  const fragmentRedacted = redactUrlParams(fragment);
+  if (!url.username && !url.password && !queryRedacted && !fragmentRedacted) return;
   url.username = url.password = '';
-  for (const [key] of keys) url.searchParams.set(key, redactedValue);
+  if (fragmentRedacted) url.hash = fragment.toString();
   return url.toString();
 }
 

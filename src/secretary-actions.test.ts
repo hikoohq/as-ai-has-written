@@ -712,8 +712,136 @@ test('shell.openExternal manual approval previews the normalized URL and delegat
   assert.deepEqual(f.called('secretary.delegate'), [{ target: 'host', method: openExternalAction, params }]);
 });
 
+test('automatic secretary actions recheck permissions, chief status and approval mode before delegation', async t => {
+  const urlParams = { url: 'https://example.test/docs' };
+  const cases = [
+    {
+      name: 'permission revoked', secretaryId: 'specialist', action: openExternalAction, params: urlParams,
+      change: (f: Fixture) => f.secretary('specialist', 'configure', { permissions: { selfAndPreferences: false } }),
+      restore: (f: Fixture) => f.secretary('specialist', 'configure', { permissions: { selfAndPreferences: true } }),
+      error: { code: 'FORBIDDEN', details: { code: 'PERMISSION_DOMAIN_DISABLED', domain: 'selfAndPreferences' } },
+    },
+    {
+      name: 'chief transferred', secretaryId: 'chief', action: 'autostart.set', params: { enabled: true },
+      change: (f: Fixture) => f.secretary('specialist', 'setChief'),
+      restore: (f: Fixture) => f.secretary('chief', 'setChief'),
+      error: { code: 'FORBIDDEN', details: { code: 'CHIEF_SECRETARY_REQUIRED', action: 'autostart.set' } },
+    },
+    {
+      name: 'manual approval enabled', secretaryId: 'specialist', action: openExternalAction, params: urlParams,
+      change: (f: Fixture) => f.secretary('specialist', 'configure', { approvalMode: 'manual' }),
+      restore: (f: Fixture) => f.secretary('specialist', 'configure', { approvalMode: 'auto-routine' }),
+      error: { code: 'FAILED_PRECONDITION', details: undefined },
+    },
+  ];
+  for (const { name, secretaryId, action, params, change, restore, error } of cases) await t.test(name, async t => {
+    const settings = { approvalMode: 'auto-routine' };
+    const f = await secretaryFixture(t, { chief: settings, specialist: settings });
+    const recordId = (await f.start(secretaryId)).session.recordId!;
+    const entered = deferred(), release = deferred(), requireToolSession = SecretarySlot.prototype.requireToolSession;
+    let reads = 0;
+    t.mock.method(SecretarySlot.prototype, 'requireToolSession', async function (this: SecretarySlot, record: string) {
+      if (record === recordId && ++reads === 2) {
+        entered.resolve();
+        await release.promise;
+      }
+      return requireToolSession.call(this, record);
+    });
+    const invoke = () => f.tool<{ applied?: boolean }>(recordId, 'invoke_hikoo_action', { action, params });
+    const invocation = Promise.allSettled([invoke()]);
+    try {
+      await Promise.race([entered.promise, invocation.then(() => assert.fail('Action finished before the execution-time check'))]);
+      await change(f);
+      assert.deepEqual(f.called('secretary.delegate'), []);
+    } finally { release.resolve(); }
+    const [result] = await invocation;
+    const outcome = result.status === 'fulfilled' ? result.value : { code: result.reason.code, details: result.reason.details };
+    assert.deepEqual({ outcome, delegations: f.called('secretary.delegate') }, { outcome: error, delegations: [] });
+
+    await restore(f);
+    assert.equal((await invoke()).applied, true);
+    assert.deepEqual(f.called('secretary.delegate'), [{ target: 'host', method: action, params }]);
+  });
+});
+
+test('shell.openExternal redacts fragment credentials from approvals and chat receipts', async t => {
+  const secretaryId = 'specialist';
+  const followUp = t.mock.method(SecretarySlot.prototype, 'enqueueApprovalFollowUp');
+  const f = await secretaryFixture(t, { chief: {}, [secretaryId]: { approvalMode: 'manual' } }, undefined, {
+    ...asAiHasWrittenPlugin,
+    activate: context => asAiHasWrittenPlugin.activate({ ...context, host: {
+      ...context.host,
+      async callCapability<T>(...args: Parameters<typeof context.host.callCapability>) {
+        const result = await context.host.callCapability<T>(...args);
+        const [, method, params] = args;
+        if (method === 'secretary.delegate' && params?.method === openExternalAction) {
+          return { opened: true, url: (params.params as Document).url } as T;
+        }
+        return result;
+      },
+    } }),
+  });
+  const recordId = (await f.start(secretaryId)).session.recordId!;
+  const token = 'fixture-fragment-token', signature = 'fixture-fragment-signature';
+  const url = `https://example.test/docs?view=compact#access_token=${token}&sig=${signature}&expires_in=3600`;
+  const safeUrl = 'https://example.test/docs?view=compact#access_token=%5BREDACTED%5D&sig=%5BREDACTED%5D&expires_in=3600';
+  const approvalPath = join(f.dir, 'items', secretaryId, 'approvals.json');
+  const { approval: pending } = await f.tool<{ approval: SecretaryApproval }>(recordId, 'invoke_hikoo_action', {
+    action: openExternalAction, params: { url }, reason: url,
+  });
+  assert.equal(pending.status, 'pending');
+  assert.deepEqual(f.called('secretary.delegate'), []);
+  const pendingFile = await readFile(approvalPath, 'utf8');
+
+  const { approval: approved } = await f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id: pending.id });
+  assert.equal(approved.status, 'approved');
+  const decidedFile = await readFile(approvalPath, 'utf8');
+  const chatFile = await readFile(join(f.dir, 'items', secretaryId, 'chat.jsonl'), 'utf8');
+  const { chat } = await f.state(secretaryId);
+  const receipt = chat.find(row => row.kind === 'action-result' && row.actionResult?.status === 'approved');
+  assert.ok(receipt);
+  assert.equal(followUp.mock.callCount(), 1);
+  const prompt = followUp.mock.calls[0].arguments[1];
+  const snapshots = {
+    pendingApproval: JSON.stringify(pending), pendingFile, approvedResult: JSON.stringify(approved.result), decidedFile,
+    chatReceipt: receipt.text, chatFile, followUp: prompt,
+  };
+  const leaks = Object.entries(snapshots).filter(([, text]) => text.includes(token) || text.includes(signature)).map(([name]) => name);
+  assert.deepEqual(leaks, []);
+  assert.equal(pending.governedAction?.hasEphemeralSecret, true);
+  assert.equal(pending.governedAction?.params, undefined);
+  assert.equal(pending.governedAction?.paramsPreview, JSON.stringify({ url: safeUrl }, null, 2));
+  assert.equal(pending.reason, undefined);
+  assert.deepEqual(approved.result, { summary: safeUrl, data: { opened: true, url: safeUrl } });
+  assert.ok(receipt.text.includes(safeUrl));
+  assert.ok(prompt.includes(safeUrl));
+  assert.deepEqual(f.called('secretary.delegate'), [{ target: 'host', method: openExternalAction, params: { url } }]);
+});
+
+test('shell.openExternal expires pending fragment credentials on reload and preserves ordinary anchors', async t => {
+  const secretaryId = 'specialist';
+  const f = await secretaryFixture(t, { chief: {}, [secretaryId]: { approvalMode: 'manual' } });
+  const recordId = (await f.start(secretaryId)).session.recordId!;
+  const invoke = async (url: string) => (await f.tool<{ approval: SecretaryApproval }>(recordId, 'invoke_hikoo_action', {
+    action: openExternalAction, params: { url },
+  })).approval;
+  const approve = (id: string) => f.secretary<{ approval: SecretaryApproval }>(secretaryId, 'approvals.approve', { id });
+  const withSecret = await invoke('https://example.test/docs#access_token=fixture-reload-token');
+  const anchor = 'https://example.test/docs#section-1';
+  const withAnchor = await invoke(anchor);
+  assert.deepEqual(withAnchor.governedAction, {
+    action: openExternalAction, domain: 'selfAndPreferences', level: 'routine', params: { url: anchor },
+    paramsPreview: JSON.stringify({ url: anchor }, null, 2),
+  });
+  await f.reload();
+  await assert.rejects(approve(withSecret.id), { code: 'FAILED_PRECONDITION', details: { code: 'SECRETARY_ACTION_SECRET_EXPIRED' } });
+  assert.deepEqual(f.called('secretary.delegate'), []);
+  assert.equal((await approve(withAnchor.id)).approval.status, 'approved');
+  assert.deepEqual(f.called('secretary.delegate'), [{ target: 'host', method: openExternalAction, params: { url: anchor } }]);
+});
+
 test('shell.openExternal rejects invalid URL and extra parameters before approval or delegation', async t => {
-  const f = await secretaryFixture(t, { chief: {}, specialist: {} });
+  const f = await secretaryFixture(t, { chief: {}, specialist: { approvalMode: 'manual' } });
   const secretaryId = 'specialist', recordId = (await f.start(secretaryId)).session.recordId!;
   const urls = [
     'file:///etc/passwd', 'file://localhost/Applications/Calculator.app', '/Applications/Calculator.app', './run.sh',
@@ -725,16 +853,20 @@ test('shell.openExternal rejects invalid URL and extra parameters before approva
     'https://trusted.com@evil.com/login', 'http://user:pass@example.com/', 'https://example.com/a b',
     'https://example.com/\nfoo', '', 'http://', 'https://example.test/' + 'a'.repeat(4096), 'https://example.test/' + 'é'.repeat(700),
   ];
-  const invalidParams = [...urls.map(url => ({ url })), {}, { url: 42 }, { url: 'https://example.test/', extra: 1 }];
-  for (const approvalMode of ['manual', 'auto-routine'] as const) {
-    await f.secretary(secretaryId, 'configure', { approvalMode });
-    for (const params of invalidParams) {
-      await assert.rejects(f.tool(recordId, 'invoke_hikoo_action', { action: openExternalAction, params }),
-        { code: 'INVALID_ARGUMENT' }, `${approvalMode} ${JSON.stringify(params).slice(0, 100)}`);
-      assert.equal(f.called('secretary.delegate').length, 0);
-    }
-    assert.equal((await f.state(secretaryId)).pendingApprovals, 0);
-  }
+  const extraParams = { url: 'https://example.test/', extra: 1 };
+  const invalidParams = [...urls.map(url => ({ url })), {}, { url: 42 }, extraParams];
+  const assertInvalid = async (params: Document, approvalMode: 'manual' | 'auto-routine') => {
+    await assert.rejects(f.tool(recordId, 'invoke_hikoo_action', { action: openExternalAction, params }),
+      { code: 'INVALID_ARGUMENT' }, `${approvalMode} ${JSON.stringify(params).slice(0, 100)}`);
+    assert.equal(f.called('secretary.delegate').length, 0);
+  };
+  for (const params of invalidParams) await assertInvalid(params, 'manual');
+  assert.equal((await f.state(secretaryId)).pendingApprovals, 0);
+
+  await f.secretary(secretaryId, 'configure', { approvalMode: 'auto-routine' });
+  await assertInvalid({ url: 'javascript:alert(1)' }, 'auto-routine');
+  await assertInvalid(extraParams, 'auto-routine');
+  assert.equal((await f.state(secretaryId)).pendingApprovals, 0);
 });
 
 test('billing and gateway routing changes require an approval in auto-all', async t => {

@@ -38,6 +38,7 @@ import {
 import {
   CliGroupCreateDialog,
   CliGroupWorkspaceView,
+  DirtyWorktreeConfirmDialog,
   sanitizeCliGroupForSave,
 } from "./CliGroupWorkspaceView.js";
 import {
@@ -1819,34 +1820,11 @@ export function ChatWorkbenchPage({
         onConfirm={() => void handleDeleteCliGroupConfirm()}
       />
 
-      <ConfirmDialog
+      <DirtyWorktreeConfirmDialog
         open={Boolean(dirtyCliWorktreesConfirm && dirtyCliWorktreesConfirm.length > 0)}
-        title={t("written.cli.dirtyWorktreeTitle", "Worktree 存在未提交改动")}
-        text={
-          dirtyCliWorktreesConfirm && dirtyCliWorktreesConfirm.length === 1
-            ? t(
-                "written.cli.dirtyWorktreeSingleText",
-                "Worktree 目录「{path}」存在未提交的本地改动，已暂保留在磁盘。要保留该目录，还是强制删除它？",
-                { path: dirtyCliWorktreesConfirm[0]!.path },
-              )
-            : dirtyCliWorktreesConfirm && dirtyCliWorktreesConfirm.length > 1
-              ? t(
-                  "written.cli.dirtyWorktreeMultiText",
-                  "以下 {count} 个 Worktree 目录存在未提交的本地改动，已暂保留在磁盘：{paths}。要保留在磁盘，还是强制删除？",
-                  {
-                    count: dirtyCliWorktreesConfirm.length,
-                    paths: dirtyCliWorktreesConfirm.map((w) => w.path).join("、"),
-                  },
-                )
-              : ""
-        }
-        confirmLabel={t("written.cli.dirtyWorktreeForceBtn", "强制删除 Worktree")}
-        cancelLabel={t("written.cli.dirtyWorktreeKeepBtn", "保留在磁盘")}
-        danger
+        paths={(dirtyCliWorktreesConfirm ?? []).map((w) => w.path)}
         busy={forcingDirtyCliWorktrees}
-        onCancel={() => {
-          if (!forcingDirtyCliWorktrees) setDirtyCliWorktreesConfirm(null);
-        }}
+        onCancel={() => setDirtyCliWorktreesConfirm(null)}
         onConfirm={() => {
           const items = dirtyCliWorktreesConfirm;
           if (!items || items.length === 0 || !bridge || forcingDirtyCliWorktrees) return;

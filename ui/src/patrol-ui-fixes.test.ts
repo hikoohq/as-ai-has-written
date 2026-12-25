@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import React from "react";
 import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
-import type { CliGroup } from "./types.js";
+import type { BoundaryApprovalRecord, CliGroup } from "./types.js";
 
 let hooksRegistered = false;
 function ensureUnifiedReactAndTerminalStub(): void {
@@ -140,6 +140,7 @@ class FakeElement extends FakeNode {
   disabled = false;
   value = "";
   type = "";
+  placeholder = "";
   checked = false;
   inert = false;
   _focusedLog: Array<{ id: string; tag: string }>;
@@ -426,112 +427,48 @@ describe("as-ai-has-written Wave 1 patrol UI fixes", () => {
     assert.doesNotMatch(sidebarCss, /transition\s*:\s*all\b/i);
   });
 
-  it("UI-C6: GroupsConfigPage creation feedback shows workspace friendly name instead of raw ws-xxxx", async () => {
+  it("UI-C6 + BEAR-04: GroupsConfigPage resolves workspace friendly name from refreshed catalog (including inline-created workspace) without dead void cast", async () => {
     const helpers = await import("./chat-ux-helpers.js");
-    const res = (helpers.formatCreateGroupFeedback as (
-      result: { workspaceId: string },
-      memberNames?: ReadonlyMap<string, string>,
-      workspaceLabel?: string,
-    ) => { text: string })({ workspaceId: "ws-9f3a12bc" }, undefined, "前端精修主仓");
+    const res = helpers.formatCreateGroupFeedback({ workspaceId: "ws-9f3a12bc" }, undefined, "前端精修主仓");
     assert.ok(res.text.includes("前端精修主仓"), `expected workspace name in feedback, got: ${res.text}`);
     assert.ok(!res.text.includes("ws-9f3a12bc"), `must not leak raw workspaceId when name exists, got: ${res.text}`);
-    const pageSrc = await readFile(join(UI_SRC_DIR, "GroupsConfigPage.tsx"), "utf8");
-    assert.match(pageSrc, /resolveCreatedGroupWorkspaceLabel/, "GroupsConfigPage must resolve workspace friendly name for creation toast");
+    assert.equal(
+      helpers.resolveCreatedGroupWorkspaceLabel("ws-inline-1", [{ id: "ws-inline-1", name: "就地新建工作区" }]),
+      "就地新建工作区",
+    );
+    assert.equal(helpers.resolveCreatedGroupWorkspaceLabel("ws-fallback", []), "ws-fallback");
+    const [pageSrc, appSrc] = await Promise.all([
+      readFile(join(UI_SRC_DIR, "GroupsConfigPage.tsx"), "utf8"),
+      readFile(join(UI_SRC_DIR, "App.tsx"), "utf8"),
+    ]);
+    assert.doesNotMatch(pageSrc, /as\s+CatalogResponse\s*\|\s*null\s*\|\s*void/, "GroupsConfigPage must not cast Promise<void> to CatalogResponse");
+    assert.match(appSrc, /onRefreshCatalog=\{refreshCatalogWithResult\}/, "App must pass CatalogResponse-returning refresh callback to GroupsConfigPage");
   });
 
-  it("WRI-02 UI: archiving an active relay thread shows real thread title instead of raw relay:<ws>:<id> key", async () => {
-    ensureUnifiedReactAndTerminalStub();
-    const [{ PaperToastProvider, UiBridgeProvider }, { ChatWorkbenchPage }] = await Promise.all([
-      import("@hikoo-core/ai-weaver-ui/react"),
-      import("./ChatWorkbenchPage.js"),
-    ]);
-    await withFakeDom(async ({ doc, container, createRoot }) => {
-      const bridge = createFakeBridge(async (method) => {
-        if (method === "listPrefs.set") {
-          const err = new Error("relay active") as Error & { details?: { code?: string } };
-          err.details = { code: "RELAY_ACTIVE" };
-          throw err;
-        }
-        return {};
-      });
-      const root = createRoot(container as unknown as Element);
-      try {
-        await React.act(async () => {
-          root.render(
-            React.createElement(UiBridgeProvider, {
-              bridge,
-              scrollbars: "native",
-              children: React.createElement(PaperToastProvider, {
-                children: React.createElement(ChatWorkbenchPage, {
-                  catalog: {
-                    groups: [],
-                    secretaries: [],
-                    relayThreads: [
-                      {
-                        workspaceId: "ws-abc",
-                        id: "rel-99",
-                        title: "发布前回归核对",
-                        status: "active",
-                        participantKeys: [],
-                        lastSeq: 1,
-                        createdAt: "2026-12-25T00:00:00.000Z",
-                        updatedAt: "2026-12-25T00:00:00.000Z",
-                      },
-                    ],
-                    cliGroups: [],
-                    identities: [],
-                    issues: [],
-                    workspaces: [{ id: "ws-abc", name: "前端工作区", rootPath: "/tmp/ws-abc" }],
-                  },
-                  loaded: true,
-                  selectedId: null,
-                  onSelectId() {},
-                  standardIdentities: [],
-                  chatSignal: 0,
-                  groupChangedSignal: 0,
-                  docsSignal: 0,
-                  progressSignal: 0,
-                  statusSignal: 0,
-                  secretarySignal: 0,
-                  relaySignal: 0,
-                  visible: true,
-                  sectionEpoch: 1,
-                  onNavigateSection() {},
-                  onRefreshCatalog: async () => {},
-                  onStatus() {},
-                }),
-              }),
-            }),
-          );
-          await flush();
-        });
-        // Check helper directly on rendered source and ChatWorkbenchPage
-        const pageSrc = await readFile(join(UI_SRC_DIR, "ChatWorkbenchPage.tsx"), "utf8");
-        assert.match(pageSrc, /resolveArchiveStopTargetName/, "ChatWorkbenchPage must resolve relay thread title on RELAY_ACTIVE");
-        const helpers = (await import("./chat-ux-helpers.js")) as Record<string, unknown>;
-        assert.equal(typeof helpers.resolveArchiveStopTargetName, "function", "resolveArchiveStopTargetName helper must be exported");
-        const resolved = (helpers.resolveArchiveStopTargetName as (key: string, cat: unknown) => string)(
-          "relay:ws-abc:rel-99",
-          {
-            groups: [],
-            relayThreads: [{ workspaceId: "ws-abc", id: "rel-99", title: "发布前回归核对" }],
-            workspaces: [{ id: "ws-abc", name: "前端工作区" }],
-          },
-        );
-        assert.equal(resolved, "发布前回归核对");
-        const fallbackWs = (helpers.resolveArchiveStopTargetName as (key: string, cat: unknown) => string)(
-          "relay:ws-abc:rel-untitled",
-          {
-            groups: [],
-            relayThreads: [{ workspaceId: "ws-abc", id: "rel-untitled", title: "" }],
-            workspaces: [{ id: "ws-abc", name: "前端工作区" }],
-          },
-        );
-        assert.equal(fallbackWs, "前端工作区");
-      } finally {
-        await React.act(async () => { root.unmount(); });
-      }
-    });
+  it("WRI-02 UI: resolveArchiveStopTargetName resolves real relay thread title and falls back to workspace name instead of raw relay key", async () => {
+    const { resolveArchiveStopTargetName } = await import("./chat-ux-helpers.js");
+    assert.equal(
+      resolveArchiveStopTargetName("relay:ws-abc:rel-99", {
+        groups: [],
+        relayThreads: [{ workspaceId: "ws-abc", id: "rel-99", title: "发布前回归核对" }],
+        workspaces: [{ id: "ws-abc", name: "前端工作区" }],
+      }),
+      "发布前回归核对",
+    );
+    assert.equal(
+      resolveArchiveStopTargetName("relay:ws-abc:rel-untitled", {
+        groups: [],
+        relayThreads: [{ workspaceId: "ws-abc", id: "rel-untitled", title: "" }],
+        workspaces: [{ id: "ws-abc", name: "前端工作区" }],
+      }),
+      "前端工作区",
+    );
+    assert.equal(
+      resolveArchiveStopTargetName("group:ws-abc", {
+        groups: [{ workspaceId: "ws-abc", name: "研发主组" }],
+      }),
+      "研发主组",
+    );
   });
 
   it("WRI-03 UI: closing a worktree pane calls cleanupPaneWorktree and prompts Keep vs Force Remove when dirty", async () => {
@@ -754,10 +691,207 @@ describe("as-ai-has-written Wave 1 patrol UI fixes", () => {
     });
   });
 
-  it("WRI-APPROVAL-CLOSE UI type: BoundaryApprovalRecord status includes 'expired'", async () => {
-    const typesSrc = await readFile(join(UI_SRC_DIR, "types.ts"), "utf8");
-    const match = typesSrc.match(/export interface BoundaryApprovalRecord[\s\S]*?\n\}/);
-    assert.ok(match, "expected BoundaryApprovalRecord interface");
-    assert.match(match[0], /"expired"/, "BoundaryApprovalRecord['status'] must include 'expired'");
+  it("WRI-03 rework (多审-02 & 多审-05): same-path branch switch kills running terminal BEFORE mutating worktree, invalidates resume & restarts, and dirty conflict offers Keep vs Force Switch", async () => {
+    ensureUnifiedReactAndTerminalStub();
+    const [
+      { PaperToastProvider, UiBridgeProvider },
+      { CliGroupWorkspaceView },
+      {
+        createCliGroupOperationCoordinator,
+        didCliPaneRuntimeConfigChange,
+        reconcileCliPaneEdit,
+      },
+    ] = await Promise.all([
+      import("@hikoo-core/ai-weaver-ui/react"),
+      import("./CliGroupWorkspaceView.js"),
+      import("./cli-group-layout.js"),
+    ]);
+
+    // 1) Pure layout/runtime contract check: same path + changed worktreeBranch invalidates resume & flags runtime change
+    const existingPane = {
+      id: "p1",
+      kind: "tui" as const,
+      cwd: "/repo/app",
+      identityRef: { identity: "neko" },
+      worktreePath: "/home/u/.hikoo/cli-worktrees/cli-sw/p1",
+      worktreeBranch: "feat-one",
+      lastNativeSessionId: "nat-old",
+      lastRecordId: "rec-old",
+      lastTerminalId: "term-1",
+      workspaceIsolation: false,
+    };
+    const nextPane = reconcileCliPaneEdit(existingPane, {
+      id: "p1",
+      kind: "tui",
+      cwd: "/repo/app",
+      identityRef: { identity: "neko" },
+      workspaceIsolation: false,
+      newWorktree: { path: "/home/u/.hikoo/cli-worktrees/cli-sw/p1", branch: "feat-two" },
+    });
+    assert.equal(didCliPaneRuntimeConfigChange(existingPane, nextPane), true, "same-path branch change must flag runtime change");
+    assert.equal(nextPane.lastNativeSessionId, undefined, "branch change must invalidate lastNativeSessionId");
+    assert.equal(nextPane.lastRecordId, undefined, "branch change must invalidate lastRecordId");
+
+    // 2) Live UI check: same-path branch switch kills running terminal first, prompts on dirty conflict, and retries with force:true & relaunches
+    await withFakeDom(async ({ doc, container, createRoot }) => {
+      const rpcOrder: string[] = [];
+      let dirtyOnce = true;
+      let currentGroup: CliGroup = {
+        id: "cli-sw",
+        name: "Branch Switch",
+        defaultCwd: "/repo/app",
+        layout: { type: "leaf", paneId: "p1" },
+        panes: [
+          {
+            id: "p1",
+            kind: "shell",
+            title: "Shell 1",
+            cwd: "/repo/app",
+            worktreePath: "/home/u/.hikoo/cli-worktrees/cli-sw/p1",
+            worktreeBranch: "feat-one",
+            lastTerminalId: "term-1",
+            workspaceIsolation: false,
+          },
+        ],
+        createdAt: "2026-12-25T00:00:00.000Z",
+        updatedAt: "2026-12-25T00:00:00.000Z",
+      };
+      let liveSessions: import("@hikoo-core/ai-law-contracts").TerminalSessionInfo[] = [
+        {
+          terminalId: "term-1",
+          kind: "shell",
+          title: "Shell 1",
+          cwd: "/home/u/.hikoo/cli-worktrees/cli-sw/p1",
+          cols: 80,
+          rows: 24,
+          status: "running",
+          createdAt: "2026-12-25T00:00:00.000Z",
+          meta: { cliGroupId: "cli-sw", cliPaneId: "p1", workbench: true },
+        },
+      ];
+      const bridge = createFakeBridge(async (method, rawParams) => {
+        const params = (rawParams ?? {}) as Record<string, unknown>;
+        rpcOrder.push(method === "cliGroups.createPaneWorktree" && params.force ? `${method}:force` : method);
+        if (method === "cliGroups.inspectGitCwd") {
+          return { isGitRepo: true, gitRoot: "/repo/app", repoName: "app", currentBranch: "main" };
+        }
+        if (method === "cliGroups.createPaneWorktree") {
+          if (dirtyOnce && !params.force) {
+            dirtyOnce = false;
+            const err = new Error("dirty worktree") as Error & { details?: Record<string, unknown> };
+            err.details = {
+              code: "WORKTREE_DIR_EXISTS",
+              dirty: true,
+              path: "/home/u/.hikoo/cli-worktrees/cli-sw/p1",
+            };
+            throw err;
+          }
+          return { path: "/home/u/.hikoo/cli-worktrees/cli-sw/p1", branch: String(params.branch ?? "feat-two") };
+        }
+        if (method === "terminal.open") {
+          return {
+            session: {
+              terminalId: "term-2",
+              kind: "shell",
+              title: "Shell 1",
+              cwd: "/home/u/.hikoo/cli-worktrees/cli-sw/p1",
+              cols: 80,
+              rows: 24,
+              status: "running",
+              createdAt: "2026-12-25T00:01:00.000Z",
+              meta: { cliGroupId: "cli-sw", cliPaneId: "p1", workbench: true },
+            },
+          };
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      const renderView = () =>
+        root.render(
+          React.createElement(UiBridgeProvider, {
+            bridge,
+            scrollbars: "native",
+            children: React.createElement(PaperToastProvider, {
+              children: React.createElement(CliGroupWorkspaceView, {
+                group: currentGroup,
+                sessions: liveSessions,
+                identities: [],
+                visible: true,
+                coordinator: createCliGroupOperationCoordinator(),
+                onMutateGroup: async (_gid, mut) => {
+                  const next = mut(currentGroup);
+                  if (next) currentGroup = next;
+                  return next;
+                },
+                onDeleteGroup() {},
+                onRenameGroup() {},
+                onSessionStarted(s) { liveSessions = [...liveSessions, s]; renderView(); },
+                onSessionKilled(tid) { liveSessions = liveSessions.filter((s) => s.terminalId !== tid); renderView(); },
+                onStatus() {},
+              }),
+            }),
+          }),
+        );
+
+      try {
+        await React.act(async () => { renderView(); await flush(); });
+        const cfgBtn = container.findAll((el) => el.getAttribute("data-action") === "configure-pane")[0];
+        assert.ok(cfgBtn, "expected configure-pane button");
+        await React.act(async () => {
+          reactProps(cfgBtn).onClick?.({ stopPropagation() {}, preventDefault() {} });
+          await flush();
+        });
+
+        const branchInput = doc.body.findAll(
+          (el) => el.tagName === "INPUT" && (el.placeholder || el.getAttribute("placeholder") || "").includes("分支"),
+        )[0];
+        assert.ok(branchInput, "expected worktree branch input");
+        await React.act(async () => {
+          reactProps(branchInput).onChange?.({ target: { value: "feat-two" } });
+          await flush();
+        });
+
+        const actionBtns = doc.body.findAll(
+          (el) =>
+            el.tagName === "BUTTON" &&
+            el.parentNode instanceof FakeElement &&
+            el.parentNode.classList.contains("clig-dialog-actions"),
+        );
+        const primaryBtn = actionBtns[actionBtns.length - 1];
+        assert.ok(primaryBtn, "expected Save & Restart button");
+        await React.act(async () => {
+          await reactProps(primaryBtn).onClick?.();
+          await flush();
+        });
+
+        // Must kill terminal BEFORE createPaneWorktree, and dirty conflict opens Keep vs Force Switch confirm
+        assert.deepEqual(rpcOrder, ["cliGroups.inspectGitCwd", "terminal.kill", "cliGroups.createPaneWorktree"]);
+        const forceSwitchBtn = doc.body.findAll(
+          (el) => el.tagName === "BUTTON" && el.textContent.includes("强制移除并切换"),
+        )[0];
+        assert.ok(forceSwitchBtn, "dirty conflict during branch switch must open Force Remove & Switch dialog");
+
+        await React.act(async () => {
+          await reactProps(forceSwitchBtn).onClick?.();
+          await flush();
+        });
+        assert.deepEqual(rpcOrder, [
+          "cliGroups.inspectGitCwd",
+          "terminal.kill",
+          "cliGroups.createPaneWorktree",
+          "cliGroups.createPaneWorktree:force",
+          "terminal.open",
+        ]);
+        assert.equal(currentGroup.panes[0]?.worktreeBranch, "feat-two");
+      } finally {
+        await React.act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("WRI-APPROVAL-CLOSE UI type: BoundaryApprovalRecord status accepts 'expired' at compile time", () => {
+    const expiredStatus: BoundaryApprovalRecord["status"] = "expired";
+    assert.equal(expiredStatus, "expired");
   });
 });

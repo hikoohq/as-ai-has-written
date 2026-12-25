@@ -109,6 +109,13 @@ export class ListPrefsStore {
       if (!isVortexError(error) || (error.code !== 'NOT_FOUND' && error.details?.code !== 'WORKSPACE_NOT_FOUND')) throw error;
     });
     if (location) await this.store.requireWorkspaceArchivable(workspaceId, location.root, this.hasActiveSessions);
+    return location !== undefined;
+  }
+
+  private async prepareArchiveWrites(workspaceIds: readonly string[]) {
+    const found: string[] = [];
+    for (const workspaceId of workspaceIds) if (await this.requireArchivable(workspaceId)) found.push(workspaceId);
+    for (const workspaceId of found) await this.store.beforeArchiveWrite(workspaceId);
   }
 
   private async prepareArchive(workspaceId: string, stopActive?: boolean) {
@@ -128,7 +135,7 @@ export class ListPrefsStore {
       const ready = groups.filter(row => row.lifecycle === 'completed' && pending.includes(row.workspaceId)).map(row => row.workspaceId);
       for (const workspaceId of ready) await this.prepareArchive(workspaceId);
       return this.store.queue.run(async () => {
-        for (const workspaceId of ready) await this.requireArchivable(workspaceId);
+        await this.prepareArchiveWrites(ready);
         const result = await this.fileQueue.run(async () => {
           const prefs = await this.readUnlocked();
           const pinned = new Set(prefs.pinned), archivedKeys = new Set(prefs.archived);
@@ -170,7 +177,7 @@ export class ListPrefsStore {
   private async saveItems(items: z.output<typeof listPrefsSetManyInput>['items'], archives: Array<{ workspaceId: string }>) {
     const synced: Array<{ workspaceId: string; archived: boolean }> = [];
     const saved = await this.store.queue.run(async () => {
-      for (const { workspaceId } of archives) await this.requireArchivable(workspaceId);
+      await this.prepareArchiveWrites(archives.map(({ workspaceId }) => workspaceId));
       const prefs = await this.fileQueue.run(async () => {
         const current = await this.readUnlocked();
         const pinnedKeys = new Set(current.pinned), archivedKeys = new Set(current.archived);

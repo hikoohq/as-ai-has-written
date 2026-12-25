@@ -5273,6 +5273,11 @@ const WRITTEN_MESSAGES: MessageBundle = {
   },
   "written.cli.dirtyWorktreeKeepBtn": { "zh-CN": "保留在磁盘", en: "Keep on Disk" },
   "written.cli.dirtyWorktreeForceBtn": { "zh-CN": "强制删除 Worktree", en: "Force Remove Worktree" },
+  "written.cli.dirtyWorktreeSwitchText": {
+    "zh-CN": "当前 Worktree 目录「{path}」存在未提交的本地改动，无法直接覆盖切换。要保留原目录并取消切换，还是强制移除后切换到新 Worktree？",
+    en: "Current Worktree “{path}” has uncommitted local changes and cannot be replaced automatically. Keep it on disk or force-remove and switch?",
+  },
+  "written.cli.dirtyWorktreeForceSwitchBtn": { "zh-CN": "强制移除并切换", en: "Force Remove & Switch" },
   "written.cli.worktreeRepoHint": {
     "zh-CN": "检测到 Git 仓库：{repo}（当前分支 {branch}）",
     en: "Git repo detected: {repo} (branch {branch})",

@@ -195,14 +195,24 @@ export class RelayStore {
   }
 
   async events({ events }: Paths, limit = Infinity): Promise<RelayEvent[]> {
-    return await withJsonlFile(events, async (handle, info) => {
+    return (await this.readEvents(events, limit)).events;
+  }
+
+  userAnchoredEvents({ events }: Paths, limit: number) {
+    return this.readEvents(events, limit, true);
+  }
+
+  private async readEvents(file: string, limit: number, seekUser = false): Promise<{ events: RelayEvent[]; latestUserSeq?: number }> {
+    return await withJsonlFile(file, async (handle, info) => {
       const rows: RelayEvent[] = [];
+      let latestUserSeq: number | undefined;
       for await (const row of newestRelayEvents(handle, info.size)) {
-        rows.push(row);
-        if (rows.length === limit) break;
+        if (rows.length < limit) rows.push(row);
+        if (row.type === 'user' && row.seq > 0) latestUserSeq ??= row.seq;
+        if (rows.length === limit && (!seekUser || latestUserSeq !== undefined)) break;
       }
-      return rows.reverse();
-    }) ?? [];
+      return { events: rows.reverse(), latestUserSeq };
+    }) ?? { events: [] };
   }
 
   async eventAt({ events }: Paths, seq: number) {

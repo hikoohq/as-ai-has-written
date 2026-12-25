@@ -177,7 +177,7 @@ export class RelayService {
         await history.start(participant.recordId);
         return remote.prepare({ workspaceId: scope.workspaceId, relayThreadId: scope.threadId,
           recordId: participant.recordId, title, permissionMode,
-          ...(workspaceIsolation !== undefined && { workspaceIsolation }),
+          ...relaySandbox({ workspaceId: scope.workspaceId, workspaceIsolation }),
           ...(attach && { sessionId: this.sessions.get(key)?.session.id }) }, attach);
       },
       openTerminal: remote.openTerminal,
@@ -354,18 +354,19 @@ export class RelayService {
     return { workspaceId: meta.workspaceId, threadId: meta.id, meta };
   }
 
-  async get(p: RelayInput<'get'>, { readOnly = false } = {}): Promise<RelayThreadDetailResponse> {
+  async get(p: RelayInput<'get'>, { readOnly = false } = {}): Promise<RelayThreadDetailResponse & { latestUserSeq?: number }> {
     const { workspace, root } = await this.location(p.workspaceId, { readOnly });
     const scope = { workspaceId: p.workspaceId, threadId: p.threadId, root };
-    const { meta, events, subagents, queuedEvents } = await this.disk.withThread(scope, async () => {
+    const { meta, events, latestUserSeq, subagents, queuedEvents } = await this.disk.withThread(scope, async () => {
       const state = await this.disk.load(scope);
       if (!readOnly && !workspace.archived) await this.startQueuedTurn(scope, state).catch(error => this.log(error));
       const { meta, paths, subagents } = state;
-      const events = await this.disk.events(paths, p.limit ?? 500);
-      return { meta, events, subagents, queuedEvents: readOnly ? [] : await this.disk.queuedEvents(paths, meta.queuedUserSeqs) };
+      const limit = p.limit ?? 500;
+      const recent = readOnly ? await this.disk.userAnchoredEvents(paths, limit) : { events: await this.disk.events(paths, limit) };
+      return { meta, ...recent, subagents, queuedEvents: readOnly ? [] : await this.disk.queuedEvents(paths, meta.queuedUserSeqs) };
     });
     const detail = { meta, workspaceName: workspace.name, workspaceRootPath: root, events, subagents };
-    if (readOnly) return { ...detail, ...(workspace.archived && { workspaceArchived: true }) };
+    if (readOnly) return { ...detail, latestUserSeq, ...(workspace.archived && { workspaceArchived: true }) };
     const key = threadKey(scope), ref = meta.currentIdentityRef;
     const held = this.sessions.get(key);
     const session = ref && held?.identityKey === identityKey(ref) ? held.session : undefined;
@@ -1322,12 +1323,22 @@ export class RelayService {
     const keys = items.map(threadKey);
     if (keys.some(key => this.archiving.has(key))) throw busy('接力线程正在归档。');
     for (const key of keys) this.archiving.add(key);
+    let committed = false;
     try {
       for (const item of items) if (!item.stopActive) await this.prepareArchive(item);
       for (const item of items) if (item.stopActive) await this.prepareArchive(item, true);
-      return await save();
+      const result = await save();
+      committed = true;
+      return result;
     } finally {
       for (const key of keys) this.archiving.delete(key);
+      if (!committed) {
+        const resumed = await Promise.allSettled(items.map(async item => {
+          const scope = await this.scope(item);
+          await this.disk.withThread(scope, async () => this.startQueuedTurn(scope, await this.disk.load(scope)));
+        }));
+        for (const result of resumed) if (result.status === 'rejected') this.log(result.reason);
+      }
     }
   }
 

@@ -479,8 +479,55 @@ test('idle resume-only TUI launches directly with the relay isolation policy', a
   const resumeCalls = f.called('sessions.resume').length;
   await f.rpc('relay.enterTui', f.key);
   assert.equal(f.called('sessions.resume').length, resumeCalls);
-  assert.equal(f.called('sessions.openTui').at(-1)?.workspaceIsolation, true);
+  const params = f.called('sessions.openTui').at(-1)!;
+  assert.deepEqual(params.sandbox, { scope: 'workspace', workspaceId: f.key.workspaceId });
+  assert.equal('workspaceIsolation' in params, false);
   await f.rpc('relay.exitTui', f.key);
+});
+
+test('relay isolation modes reach the planner through the real TerminalService RPC', async t => {
+  const f = await relayFixture(t);
+  const { TerminalService } = await import(new URL(
+    '../../../vortex-of-ai/packages/ai-throne-runtime/dist/terminal-service.js', import.meta.url).href);
+  const planned: Document[] = [];
+  const terminalId = 'terminal-service-fixture';
+  const pty = {
+    supported: true,
+    info: () => undefined,
+    open: async () => ({ terminalId }),
+    kill: async () => undefined,
+    disposeAll: async () => undefined,
+  };
+  const service = new TerminalService({
+    pty, shellOnline: () => true, publish() {},
+    chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
+  }, {
+    async plan(params: Document, _caller: RpcCallContext, mode: string) {
+      assert.equal(mode, 'resume');
+      planned.push(params);
+      return { targetId: 'first-cli', recordId: params.recordId, options: { action: 'resume', cwd: f.root, entryPath: process.execPath } };
+    },
+  }, f.root, () => ({
+    targetId: 'first-cli', capabilities: { openTui: true, tuiResume: true },
+    prepareTuiLaunch: async () => ({ args: [], env: {}, mode: 'resume' }),
+  }), () => false);
+  t.after(() => service.dispose());
+  const methods = service.methods(), caller = { callerKind: 'plugin', callerId: PLUGIN_ID };
+  f.intercept((method, params) => {
+    if (method === 'sessions.openTui' || method === 'terminal.kill') return methods[method](params, caller);
+  });
+  await f.turn('native history');
+  const recordId = (await f.get()).meta.participantSessions['identity:first'].recordId;
+  for (const workspaceIsolation of [undefined, true, false]) {
+    if (workspaceIsolation !== undefined) await f.rpc('relay.updatePolicy', { ...f.key, workspaceIsolation });
+    const resumed = f.called('sessions.resume').length;
+    assert.deepEqual(await f.rpc('relay.enterTui', f.key), { terminalId, mode: 'resume' });
+    assert.equal(f.called('sessions.resume').length, resumed);
+    assert.deepEqual(planned.at(-1), { recordId, permissionMode: 'full-access',
+      ...(workspaceIsolation === true ? { sandbox: { scope: 'workspace', workspaceId: f.key.workspaceId } } :
+        workspaceIsolation === false ? { sandbox: { scope: 'none' } } : {}) });
+    await f.rpc('relay.exitTui', f.key);
+  }
 });
 
 test('relay sidebar archive protects active and queued turns until confirmed and closes an attached TUI', async t => {

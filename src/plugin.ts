@@ -413,6 +413,7 @@ export const createAsAiHasWrittenPlugin = (
     await listPrefs.syncGroupArchived(workspaceId, archived, false);
   });
   store.setArchiveRuntimeHooks({
+    beforeArchiveWrite: async workspaceId => { await chat.boundaryApprovals.closePending(workspaceId, { archiving: true }); },
     committed: workspaceId => {
       scheduledTasks.disarmHost({ kind: 'group', workspaceId });
       chat.cancelWorkspaceDeferredStarts(workspaceId);

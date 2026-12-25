@@ -1,3 +1,4 @@
+import { t } from "./i18n.js";
 import {
   hasIdentityNamePlaceholder,
   memberDisplayName,
@@ -96,8 +97,10 @@ export function formatCreateGroupFeedback(
   }
   return {
     tone: "ok",
-    title: "项目组已创建",
-    text: `已创建至工作区 ${wsDisplay}，现可进入群聊或继续调整配置`,
+    title: t("written.groups.createdToastTitle", "项目组已创建"),
+    text: t("written.groups.createdToastText", "已创建至工作区 {id}，现可进入群聊或继续调整配置", {
+      id: wsDisplay,
+    }),
     hasPartialIssue: false,
   };
 }

@@ -159,7 +159,7 @@ test('standalone CLI worktrees keep their group and pane paths, reject aliases, 
   assert.equal((await runSafeGit(path, ['branch', '--show-current'])).trim(), args.branch);
   assert.equal((await runSafeGit(repo, ['branch', '--show-current'])).trim(), 'main');
   await writeFile(join(path, 'unsaved.txt'), 'untracked working data');
-  await assert.rejects(create({ ...args, branch: 'another' }), { code: 'INVALID_ARGUMENT', details: { code: 'WORKTREE_DIR_EXISTS', path } });
+  await assert.rejects(create({ ...args, branch: 'another' }), { code: 'INVALID_ARGUMENT', details: { code: 'WORKTREE_DIR_EXISTS', path, dirty: true } });
 
   const outside = join(base, 'outside');
   await mkdir(outside);
@@ -209,6 +209,44 @@ test('CLI pane cleanup releases real Git registrations across switching, closing
   assert.deepEqual(await rpc('cliGroups.delete', { groupId: args.groupId }), { deleted: true, cliGroups: [] });
   await assert.rejects(stat(path), { code: 'ENOENT' });
   assert.deepEqual((await refs()).filter(row => row.startsWith('worktree ')), ['worktree ' + (process.platform === 'win32' ? repo.split(sep).join('/') : repo)]);
+});
+
+test('same-path CLI worktree switching restores real Git data on add failure and only forces managed checkouts', async t => {
+  const { base, rpc } = await setup(t);
+  const first = await gitFixture(base), second = await gitFixture(join(base, 'independent'));
+  await runSafeGit(second.repo, ['branch', 'blocked']);
+  const groupId = quickGroup.id, paneId = 'shell';
+  const create = (cwd: string, branch: string, force?: boolean) =>
+    rpc<{ path: string }>('cliGroups.createPaneWorktree', { cwd, groupId, paneId, branch, ...(force !== undefined && { force }) });
+  const registration = (repo: string) => runSafeGit(repo, ['worktree', 'list', '--porcelain', '-z']);
+  const { path } = await create(first.cwd, 'first-pane');
+  const initial = await registration(first.repo);
+  assert.match(initial, /branch refs\/heads\/first-pane\0/);
+  await assert.rejects(create(first.cwd, 'first-pane/nested'), { code: 'FAILED_PRECONDITION' });
+  assert.equal(await registration(first.repo), initial);
+  assert.equal((await runSafeGit(path, ['branch', '--show-current'])).trim(), 'first-pane');
+  await assert.rejects(create(second.cwd, 'blocked/nested'), { code: 'FAILED_PRECONDITION' });
+  assert.equal(await registration(first.repo), initial);
+  assert.equal(await readFile(join(path, 'nested directory', 'file.txt'), 'utf8'), 'workspace data');
+
+  assert.equal((await create(second.cwd, 'second-pane')).path, path);
+  assert.doesNotMatch(await registration(first.repo), /branch refs\/heads\/first-pane\0/);
+  assert.match(await registration(second.repo), /branch refs\/heads\/second-pane\0/);
+  await writeFile(join(path, 'draft.txt'), 'keep for rollback');
+  await assert.rejects(create(first.cwd, 'first-pane'), { details: { code: 'WORKTREE_DIR_EXISTS', path, dirty: true } });
+  await assert.rejects(create(first.cwd, 'first-pane/nested', true), { code: 'FAILED_PRECONDITION' });
+  assert.match(await registration(second.repo), /branch refs\/heads\/second-pane\0/);
+  assert.equal(await readFile(join(path, 'draft.txt'), 'utf8'), 'keep for rollback');
+  assert.equal((await create(first.cwd, 'first-pane', true)).path, path);
+  await assert.rejects(stat(join(path, 'draft.txt')), { code: 'ENOENT' });
+  assert.doesNotMatch(await registration(second.repo), /branch refs\/heads\/second-pane\0/);
+
+  const stranger = join(dirname(path), 'stranger');
+  await mkdir(stranger);
+  await writeFile(join(stranger, 'keep.txt'), 'unmanaged data');
+  await assert.rejects(rpc('cliGroups.createPaneWorktree', { cwd: first.cwd, groupId, paneId: 'stranger', force: true }),
+    { code: 'INVALID_ARGUMENT', details: { code: 'WORKTREE_DIR_EXISTS', path: stranger } });
+  assert.equal(await readFile(join(stranger, 'keep.txt'), 'utf8'), 'unmanaged data');
 });
 
 test('a registered repository routes CLI pane worktrees through Library with local Git fallback', async t => {

@@ -836,6 +836,87 @@ interface PaneModalRequest {
   initialPane?: CliGroupPane;
 }
 
+interface PaneModalConfirmInput {
+  kind: CliGroupPaneKind;
+  title?: string;
+  cwd: string;
+  identityRef?: CoreIdentityRef;
+  workspaceIsolation: boolean;
+  createWorktree: boolean;
+  clearWorktree: boolean;
+  worktreeBranch?: string;
+  launchNow: boolean;
+}
+
+function extractDirtyWorktreeConflict(err: unknown, fallbackPath: string): { path: string } | null {
+  if (!err || typeof err !== "object") return null;
+  const details = (err as { details?: Record<string, unknown> }).details;
+  if (!details || details.code !== "WORKTREE_DIR_EXISTS" || details.dirty !== true) return null;
+  const path = typeof details.path === "string" && details.path.trim() ? details.path.trim() : fallbackPath;
+  return { path };
+}
+
+function isManagedUnregisteredWorktreePath(path: string, groupId: string, paneId: string): boolean {
+  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  return normalized.endsWith(`/cli-worktrees/${groupId}/${paneId}`);
+}
+
+export function DirtyWorktreeConfirmDialog({
+  open,
+  mode = "cleanup",
+  paths,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  open: boolean;
+  mode?: "cleanup" | "switch";
+  paths: readonly string[];
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const text =
+    paths.length === 0
+      ? ""
+      : mode === "switch"
+        ? t(
+            "written.cli.dirtyWorktreeSwitchText",
+            "当前 Worktree 目录「{path}」存在未提交的本地改动，无法直接覆盖切换。要保留原目录并取消切换，还是强制移除后切换到新 Worktree？",
+            { path: paths[0]! },
+          )
+        : paths.length === 1
+          ? t(
+              "written.cli.dirtyWorktreeSingleText",
+              "Worktree 目录「{path}」存在未提交的本地改动，已暂保留在磁盘。要保留该目录，还是强制删除它？",
+              { path: paths[0]! },
+            )
+          : t(
+              "written.cli.dirtyWorktreeMultiText",
+              "以下 {count} 个 Worktree 目录存在未提交的本地改动，已暂保留在磁盘：{paths}。要保留在磁盘，还是强制删除？",
+              { count: paths.length, paths: paths.join("、") },
+            );
+  return (
+    <ConfirmDialog
+      open={open && paths.length > 0}
+      title={t("written.cli.dirtyWorktreeTitle", "Worktree 存在未提交改动")}
+      text={text}
+      confirmLabel={
+        mode === "switch"
+          ? t("written.cli.dirtyWorktreeForceSwitchBtn", "强制移除并切换")
+          : t("written.cli.dirtyWorktreeForceBtn", "强制删除 Worktree")
+      }
+      cancelLabel={t("written.cli.dirtyWorktreeKeepBtn", "保留在磁盘")}
+      danger
+      busy={busy}
+      onCancel={() => {
+        if (!busy) onCancel();
+      }}
+      onConfirm={onConfirm}
+    />
+  );
+}
+
 function CliPaneConfigDialog({
   request,
   group,
@@ -851,17 +932,7 @@ function CliPaneConfigDialog({
   identities: readonly StandardIdentityItem[];
   adapterCapabilities?: AdapterCapabilitiesMap;
   onClose: () => void;
-  onConfirm: (input: {
-    kind: CliGroupPaneKind;
-    title?: string;
-    cwd: string;
-    identityRef?: CoreIdentityRef;
-    workspaceIsolation: boolean;
-    createWorktree: boolean;
-    clearWorktree: boolean;
-    worktreeBranch?: string;
-    launchNow: boolean;
-  }) => Promise<void>;
+  onConfirm: (input: PaneModalConfirmInput) => Promise<{ deferredDirtyConfirm?: boolean } | void>;
 }) {
   useUiLocale();
   const bridge = useUiBridge();
@@ -1033,7 +1104,7 @@ function CliPaneConfigDialog({
         shouldCreateWorktree = true;
       }
       const shouldClearWorktree = Boolean(existingWorktreePath && !createWorktree);
-      await onConfirm({
+      const outcome = await onConfirm({
         kind,
         title: title.trim() || undefined,
         cwd: trimmedCwd,
@@ -1044,7 +1115,7 @@ function CliPaneConfigDialog({
         worktreeBranch: worktreeBranch.trim() || undefined,
         launchNow,
       });
-      onClose();
+      if (!outcome?.deferredDirtyConfirm) onClose();
     } catch (err) {
       toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
@@ -1311,8 +1382,16 @@ export function CliGroupWorkspaceView({
   const [launchingPaneIds, setLaunchingPaneIds] = useState<ReadonlySet<string>>(() => new Set());
   const [launchingAll, setLaunchingAll] = useState(false);
   const [closePaneConfirm, setClosePaneConfirm] = useState<{ pane: CliGroupPane; session: TerminalSessionInfo } | null>(null);
-  const [dirtyWorktreeConfirm, setDirtyWorktreeConfirm] = useState<{ groupId: string; paneId: string; path: string } | null>(null);
+  const [dirtyWorktreeDialog, setDirtyWorktreeDialog] = useState<
+    | { mode: "cleanup"; groupId: string; paneId: string; path: string }
+    | { mode: "switch"; path: string; request: PaneModalRequest; input: PaneModalConfirmInput }
+    | null
+  >(null);
   const [forcingDirtyWorktree, setForcingDirtyWorktree] = useState(false);
+
+  useEffect(() => {
+    setDirtyWorktreeDialog(null);
+  }, [group.id]);
 
   const workspaceRef = useRef<HTMLElement | null>(null);
   const groupRef = useRef(group);
@@ -1619,7 +1698,7 @@ export function CliGroupWorkspaceView({
           path: worktreePath,
         });
         if (res?.dirty === true && !res.cleaned) {
-          setDirtyWorktreeConfirm({ groupId, paneId, path: worktreePath });
+          setDirtyWorktreeDialog({ mode: "cleanup", groupId, paneId, path: worktreePath });
         }
       } catch (err) {
         toast.push({ tone: "warn", text: formatVortexError(err) });
@@ -1721,36 +1800,76 @@ export function CliGroupWorkspaceView({
   );
 
   const handleModalConfirm = useCallback(
-    async (input: {
-      kind: CliGroupPaneKind;
-      title?: string;
-      cwd: string;
-      identityRef?: CoreIdentityRef;
-      workspaceIsolation: boolean;
-      createWorktree: boolean;
-      clearWorktree: boolean;
-      worktreeBranch?: string;
-      launchNow: boolean;
-    }) => {
-      if (!paneModal) return;
+    async (
+      input: PaneModalConfirmInput,
+      options?: { forceWorktree?: boolean; requestOverride?: PaneModalRequest },
+    ): Promise<{ deferredDirtyConfirm?: boolean }> => {
+      const modal = options?.requestOverride ?? paneModal;
+      if (!modal) return {};
       const groupId = groupRef.current.id;
-      const paneId = paneModal.mode === "configure" ? paneModal.targetPaneId : makeCliId("pane");
+      const paneId = modal.mode === "configure" ? modal.targetPaneId : makeCliId("pane");
       const existingBeforeEdit =
-        paneModal.mode === "configure" ? groupRef.current.panes.find((p) => p.id === paneId) : undefined;
+        modal.mode === "configure" ? groupRef.current.panes.find((p) => p.id === paneId) : undefined;
       const prevWorktreePath = existingBeforeEdit?.worktreePath?.trim() || undefined;
+      const prevWorktreeBranch = existingBeforeEdit?.worktreeBranch?.trim() || undefined;
+      const isSamePathReplacement = Boolean(
+        modal.mode === "configure" &&
+          input.createWorktree &&
+          prevWorktreePath &&
+          (normalizeCwdKey(input.cwd) === normalizeCwdKey(existingBeforeEdit?.cwd ?? "") ||
+            isManagedUnregisteredWorktreePath(prevWorktreePath, groupId, paneId)),
+      );
+
+      let preKilledLive = false;
+      if (isSamePathReplacement && existingBeforeEdit) {
+        if (coordinator.isPaneLaunching(groupId, paneId)) {
+          throw new Error(
+            t(
+              "written.cli.launchingReconfigBlocked",
+              "该窗格正在启动中，请稍候启动完成后再修改运行配置。",
+            ),
+          );
+        }
+        const liveSession = sessionByPaneIdRef.current.get(paneId);
+        if (liveSession && bridge) {
+          try {
+            await bridge.invoke("terminal.kill", { terminalId: liveSession.terminalId });
+          } catch (err) {
+            if (!isCliTerminalMissingError(err) && liveSession.status === "running") {
+              throw err;
+            }
+          }
+          onSessionKilled(liveSession.terminalId);
+          preKilledLive = true;
+        }
+      }
+
       let newWorktree: { path: string; branch: string } | undefined;
       if (input.createWorktree && bridge) {
-        const wt = await bridge.invoke<CliGroupCreateWorktreeResult>("cliGroups.createPaneWorktree", {
-          cwd: input.cwd,
-          groupId,
-          paneId,
-          ...(input.worktreeBranch ? { branch: input.worktreeBranch } : {}),
-        });
-        newWorktree = { path: wt.path, branch: wt.branch };
+        try {
+          const wt = await bridge.invoke<CliGroupCreateWorktreeResult>("cliGroups.createPaneWorktree", {
+            cwd: input.cwd,
+            groupId,
+            paneId,
+            ...(input.worktreeBranch ? { branch: input.worktreeBranch } : {}),
+            ...(options?.forceWorktree ? { force: true } : {}),
+          });
+          newWorktree = { path: wt.path, branch: wt.branch };
+        } catch (err) {
+          if (!options?.forceWorktree) {
+            const dirtyConflict = extractDirtyWorktreeConflict(err, prevWorktreePath || input.cwd);
+            if (dirtyConflict) {
+              setDirtyWorktreeDialog({ mode: "switch", path: dirtyConflict.path, request: modal, input });
+              return { deferredDirtyConfirm: true };
+            }
+          }
+          throw err;
+        }
       }
 
       const rollbackNewDraftWorktree = async () => {
-        if (bridge && newWorktree?.path && newWorktree.path !== prevWorktreePath) {
+        if (!bridge || !newWorktree?.path) return;
+        if (newWorktree.path !== prevWorktreePath) {
           await bridge
             .invoke("cliGroups.cleanupPaneWorktree", {
               groupId,
@@ -1758,16 +1877,32 @@ export function CliGroupWorkspaceView({
               path: newWorktree.path,
             })
             .catch(() => undefined);
+          return;
+        }
+        if (
+          existingBeforeEdit?.cwd &&
+          prevWorktreeBranch &&
+          (prevWorktreeBranch !== newWorktree.branch ||
+            normalizeCwdKey(existingBeforeEdit.cwd) !== normalizeCwdKey(input.cwd))
+        ) {
+          await bridge
+            .invoke("cliGroups.createPaneWorktree", {
+              cwd: existingBeforeEdit.cwd,
+              groupId,
+              paneId,
+              branch: prevWorktreeBranch,
+            })
+            .catch(() => undefined);
         }
       };
 
-      if (paneModal.mode === "configure") {
+      if (modal.mode === "configure") {
         const existing = existingBeforeEdit;
         if (!existing) {
           await rollbackNewDraftWorktree();
-          return;
+          return {};
         }
-        const liveSession = sessionByPaneIdRef.current.get(paneId);
+        const liveSession = preKilledLive ? undefined : sessionByPaneIdRef.current.get(paneId);
         const nextPane = reconcileCliPaneEdit(existing, {
           id: paneId,
           kind: input.kind,
@@ -1778,6 +1913,9 @@ export function CliGroupWorkspaceView({
           newWorktree,
           clearWorktree: input.clearWorktree,
         });
+        if (preKilledLive) {
+          delete nextPane.lastTerminalId;
+        }
         let outcome: Awaited<ReturnType<typeof applyCliPaneConfigureEdit>>;
         try {
           outcome = await applyCliPaneConfigureEdit({
@@ -1819,14 +1957,14 @@ export function CliGroupWorkspaceView({
         }
         if (!outcome.committed || !outcome.pane) {
           await rollbackNewDraftWorktree();
-          return;
+          return {};
         }
         focusPaneLocally(outcome.pane.id);
         const nextWtPath = outcome.pane.worktreePath?.trim() || undefined;
         if (prevWorktreePath && prevWorktreePath !== nextWtPath) {
           await cleanupDetachedWorktree(groupId, paneId, prevWorktreePath);
         }
-        return;
+        return {};
       }
 
       let resolvedPane: CliGroupPane | null = null;
@@ -1844,8 +1982,8 @@ export function CliGroupWorkspaceView({
             newWorktree,
           });
           const nextGroup = appendPaneToGroup(current, resolvedPane, {
-            targetPaneId: paneModal.targetPaneId,
-            direction: paneModal.direction,
+            targetPaneId: modal.targetPaneId,
+            direction: modal.direction,
           });
           if (!nextGroup) {
             maxPanesHit = true;
@@ -1865,17 +2003,18 @@ export function CliGroupWorkspaceView({
             max: MAX_CLI_GROUP_PANES,
           }),
         });
-        return;
+        return {};
       }
       if (!saved || !resolvedPane) {
         await rollbackNewDraftWorktree();
-        return;
+        return {};
       }
       setZoomedPaneIdState(undefined);
       focusPaneLocally((resolvedPane as CliGroupPane).id);
       if (input.launchNow) {
         await startPane(resolvedPane, { resume: false });
       }
+      return {};
     },
     [bridge, cleanupDetachedWorktree, coordinator, focusPaneLocally, onMutateGroup, onSessionKilled, paneModal, startPane, toast],
   );
@@ -2598,42 +2737,52 @@ export function CliGroupWorkspaceView({
         }}
       />
 
-      <ConfirmDialog
-        open={Boolean(dirtyWorktreeConfirm)}
-        title={t("written.cli.dirtyWorktreeTitle", "Worktree 存在未提交改动")}
-        text={
-          dirtyWorktreeConfirm
-            ? t(
-                "written.cli.dirtyWorktreeSingleText",
-                "Worktree 目录「{path}」存在未提交的本地改动，已暂保留在磁盘。要保留该目录，还是强制删除它？",
-                { path: dirtyWorktreeConfirm.path },
-              )
-            : ""
-        }
-        confirmLabel={t("written.cli.dirtyWorktreeForceBtn", "强制删除 Worktree")}
-        cancelLabel={t("written.cli.dirtyWorktreeKeepBtn", "保留在磁盘")}
-        danger
+      <DirtyWorktreeConfirmDialog
+        open={Boolean(dirtyWorktreeDialog)}
+        mode={dirtyWorktreeDialog?.mode ?? "cleanup"}
+        paths={dirtyWorktreeDialog ? [dirtyWorktreeDialog.path] : []}
         busy={forcingDirtyWorktree}
-        onCancel={() => {
-          if (!forcingDirtyWorktree) setDirtyWorktreeConfirm(null);
-        }}
+        onCancel={() => setDirtyWorktreeDialog(null)}
         onConfirm={() => {
-          const target = dirtyWorktreeConfirm;
-          if (!target || !bridge || forcingDirtyWorktree) return;
+          const target = dirtyWorktreeDialog;
+          if (!target || forcingDirtyWorktree) return;
           setForcingDirtyWorktree(true);
-          void bridge
-            .invoke<CliGroupCleanupWorktreeResult>("cliGroups.cleanupPaneWorktree", {
-              groupId: target.groupId,
-              paneId: target.paneId,
-              path: target.path,
-              force: true,
+          if (target.mode === "cleanup") {
+            if (!bridge) {
+              setForcingDirtyWorktree(false);
+              setDirtyWorktreeDialog(null);
+              return;
+            }
+            void bridge
+              .invoke<CliGroupCleanupWorktreeResult>("cliGroups.cleanupPaneWorktree", {
+                groupId: target.groupId,
+                paneId: target.paneId,
+                path: target.path,
+                force: true,
+              })
+              .catch((err) => {
+                toast.push({ tone: "error", text: formatVortexError(err) });
+              })
+              .finally(() => {
+                setForcingDirtyWorktree(false);
+                setDirtyWorktreeDialog(null);
+              });
+            return;
+          }
+          void handleModalConfirm(target.input, {
+            forceWorktree: true,
+            requestOverride: target.request,
+          })
+            .then(() => {
+              setDirtyWorktreeDialog(null);
+              setPaneModal(null);
             })
             .catch((err) => {
               toast.push({ tone: "error", text: formatVortexError(err) });
+              setDirtyWorktreeDialog(null);
             })
             .finally(() => {
               setForcingDirtyWorktree(false);
-              setDirtyWorktreeConfirm(null);
             });
         }}
       />

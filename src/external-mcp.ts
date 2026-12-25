@@ -232,16 +232,15 @@ export class ExternalMcpService {
   }
 
   private async snapshot(ref: RelayThreadRef) {
-    const [{ meta, workspaceName, workspaceRootPath, workspaceArchived, events }, { archived }] = await Promise.all([
+    const [{ meta, workspaceName, workspaceRootPath, workspaceArchived, events, latestUserSeq }, { archived }] = await Promise.all([
       this.relay.get({ workspaceId: ref.workspaceId, threadId: ref.threadId, limit: 50 }, { readOnly: true }), this.listPrefs.read(),
     ]);
     const pendingApproval = this.pendingApproval(ref);
     const status = externalTaskStatus(meta, pendingApproval !== null,
       workspaceArchived || archived.includes('group:' + ref.workspaceId) || archived.includes(relayKey(ref)));
     const newest = [...events].reverse();
-    const userSeq = newest.find(event => event.type === 'user')?.seq ?? 0;
     const inTurn = (event: { seq: number; anchorSeq?: number }) =>
-      event.seq > userSeq && (!userSeq || (event.anchorSeq ?? userSeq) === userSeq);
+      latestUserSeq !== undefined && event.seq > latestUserSeq && (event.anchorSeq ?? latestUserSeq) === latestUserSeq;
     const reply = newest.find((event): event is Extract<RelayEvent, { type: 'assistant' }> =>
       event.type === 'assistant' && inTurn(event));
     const error = newest.find(event => event.type === 'error' && event.cancelledUserSeq === undefined && inTurn(event));

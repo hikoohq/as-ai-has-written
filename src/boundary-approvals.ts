@@ -61,10 +61,7 @@ export class BoundaryApprovals {
     const items = await this.read(workspaceId);
     if (!items.some(item => item.status === 'pending') || !await this.completed(await this.store.workspaceGroup(workspaceId)))
       return { items };
-    void this.closePending(workspaceId).catch(error =>
-      this.delivery.logger.error('Could not close completed boundary approvals.', { workspaceId, message: String(error) }));
-    const decidedAt = new Date().toISOString();
-    return { items: items.map(item => item.status === 'pending' ? { ...item, status: 'expired' as const, decidedAt } : item) };
+    return { items: await this.closePending(workspaceId) };
   }
 
   private async expirePending(workspaceId: string, items: BoundaryApprovalRecord[]) {
@@ -80,12 +77,15 @@ export class BoundaryApprovals {
     await Promise.all(pending.map(item => this.notify('notifications.resolve', { dedupKey: notificationKey(item) })));
   }
 
-  closePending(workspaceId: string) {
-    return this.store.queue.run(workspaceId, async () => {
+  closePending(workspaceId: string, { archiving = false } = {}) {
+    const close = async () => {
       const items = await this.read(workspaceId);
-      if (items.some(item => item.status === 'pending') && await this.completed(await this.store.workspaceGroup(workspaceId)))
+      if (items.some(item => item.status === 'pending') && (archiving || await this.completed(await this.store.workspaceGroup(workspaceId))))
         await this.expirePending(workspaceId, items);
-    });
+      return items;
+    };
+    // The archive writer already owns the store queue and is about to persist completion.
+    return archiving ? close() : this.store.queue.run(workspaceId, close);
   }
 
   async discardWorkspace(workspaceId: string) {

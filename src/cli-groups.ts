@@ -1,4 +1,4 @@
-import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, realpath, rmdir } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { failedPrecondition, invalidArgument, isVortexError, type CoreIdentityRef } from '@hikoo-core/ai-law-contracts';
 import { configDigest, existingSandboxDirectory, readCatalog, worktreePath, type WorkspaceRepo } from '@hikoo-core/ai-scroll-spec';
@@ -92,7 +92,7 @@ export const cliGroupSaveInput = z.strictObject({ group: inputGroup, requireExis
 export const cliGroupDeleteInput = z.strictObject({ groupId: hikooIdSchema });
 export const cliGroupInspectInput = z.strictObject({ cwd: nonEmptyStringSchema });
 export const cliGroupWorktreeInput = cliGroupInspectInput.extend({
-  groupId: hikooIdSchema, paneId: hikooIdSchema, branch: optionalText, from: optionalText,
+  groupId: hikooIdSchema, paneId: hikooIdSchema, branch: optionalText, from: optionalText, force: z.boolean().optional(),
 });
 export const cliGroupCleanupWorktreeInput = z.strictObject({
   groupId: hikooIdSchema, paneId: hikooIdSchema, path: nonEmptyStringSchema, force: z.boolean().optional(),
@@ -127,8 +127,8 @@ async function ensureWorktreeParent(path: string) {
   if (!(await lstat(path)).isDirectory()) throw failedPrecondition('CLI worktree parent must be a real directory.');
 }
 
-const worktreeConflict = (path: string) =>
-  invalidArgument('CLI worktree target already exists.', { code: 'WORKTREE_DIR_EXISTS', path });
+const worktreeConflict = (path: string, dirty = false) =>
+  invalidArgument('CLI worktree target already exists.', { code: 'WORKTREE_DIR_EXISTS', path, ...(dirty && { dirty }) });
 
 async function linkedWorktree(path: string) {
   const info = await lstat(path).catch(missing);
@@ -146,9 +146,13 @@ async function linkedWorktree(path: string) {
   return existing;
 }
 
-async function removePaneWorktree(path: string, existing: GitDirectory, force = false) {
-  const dirty = Boolean(await runSafeGit(path, ['--no-optional-locks', 'status', '--porcelain=v1', '-z',
+async function paneWorktreeDirty(path: string) {
+  return Boolean(await runSafeGit(path, ['--no-optional-locks', 'status', '--porcelain=v1', '-z',
     '--untracked-files=all', '--ignore-submodules=none']));
+}
+
+async function removePaneWorktree(path: string, existing: GitDirectory, force = false) {
+  const dirty = await paneWorktreeDirty(path);
   if (dirty && !force) return { cleaned: false, dirty };
   await runSafeGit(dirname(path), ['--git-dir', existing.commonDir, 'worktree', 'remove', ...(force ? ['--force'] : []), '--', path]);
   return { cleaned: true, dirty };
@@ -257,7 +261,7 @@ export class CliGroupsStore {
     });
   }
 
-  createPaneWorktree({ cwd, groupId, paneId, branch: requestedBranch, from }: z.output<typeof cliGroupWorktreeInput>) {
+  createPaneWorktree({ cwd, groupId, paneId, branch: requestedBranch, from, force }: z.output<typeof cliGroupWorktreeInput>) {
     return this.worktreeQueue.run(async () => {
       const source = await gitDirectory(cwd);
       if (!source) throw failedPrecondition('CLI pane worktrees require a Git repository.', { code: 'GIT_NOT_REPO' });
@@ -275,30 +279,60 @@ export class CliGroupsStore {
       }
       const result = { path, branch, gitRoot, ...(match && { workspaceId: match.workspaceId, repoId: match.repo.id }) };
       const existing = await linkedWorktree(path);
-      if (existing && existing.commonDir !== source.commonDir) throw worktreeConflict(path);
-      if (existing?.currentBranch === branch) return result;
+      if (existing && match && existing.commonDir !== source.commonDir) throw worktreeConflict(path);
+      if (existing?.commonDir === source.commonDir && existing.currentBranch === branch) return result;
 
       const ref = 'refs/heads/' + branch;
       const refs = await runSafeGit(gitRoot, ['for-each-ref', '--format=%(refname)', ref]);
       const hasBranch = refs.split(/\r?\n/).includes(ref);
       const commit = hasBranch ? undefined : stripNewline(await runSafeGit(gitRoot, ['rev-parse', '--verify', '--end-of-options',
         (from ?? match?.repo.defaultBranch ?? 'HEAD').trim() + '^{commit}']));
-      if (existing) {
-        if (hasBranch) {
-          const registered = await runSafeGit(path, ['worktree', 'list', '--porcelain', '-z']);
-          if (registered.split('\0').includes('branch ' + ref))
-            throw failedPrecondition('目标分支已被工作树使用。', { code: 'GIT_BRANCH_OR_DIR_CONFLICT' });
+      const create = async () => {
+        if (match) {
+          const { workspaceId, root, repo } = match;
+          const worktree = await createWorkspaceWorktree(this.store.host, { workspaceId, root, repo, memberId, branch, from: commit ?? from });
+          return { ...result, path: worktree.path };
         }
-        if (!(await removePaneWorktree(path, existing)).cleaned) throw worktreeConflict(path);
+        await runSafeGit(gitRoot === path ? dirname(path) : gitRoot,
+          ['--git-dir', source.commonDir, 'worktree', 'add', ...(commit ? ['-b', branch, '--', path, commit] : ['--', path, branch])]);
+        return result;
+      };
+      if (!existing) return create();
+      if (hasBranch) {
+        const registered = await runSafeGit(gitRoot, ['worktree', 'list', '--porcelain', '-z']);
+        if (registered.split('\0').includes('branch ' + ref))
+          throw failedPrecondition('目标分支已被工作树使用。', { code: 'GIT_BRANCH_OR_DIR_CONFLICT' });
       }
-      if (match) {
-        const { workspaceId, root, repo } = match;
-        const worktree = await createWorkspaceWorktree(this.store.host, { workspaceId, root, repo, memberId, branch, from: commit ?? from });
-        return { ...result, path: worktree.path };
+      if (!force && await paneWorktreeDirty(path)) throw worktreeConflict(path, true);
+
+      const parent = dirname(path), staging = await mkdtemp(join(parent, '.cli-worktree-'));
+      const backup = join(staging, 'previous');
+      const move = (source: string, target: string) =>
+        runSafeGit(parent, ['--git-dir', existing.commonDir, 'worktree', 'move', '--', source, target]);
+      try {
+        await move(path, backup);
+        try {
+          const created = await create();
+          if (!(await removePaneWorktree(backup, existing, force)).cleaned) throw worktreeConflict(path, true);
+          return created;
+        } catch (error) {
+          try {
+            const replacement = await linkedWorktree(path);
+            if (replacement) {
+              if (replacement.commonDir !== source.commonDir || replacement.currentBranch !== branch) throw worktreeConflict(path);
+              await removePaneWorktree(path, replacement, true);
+            }
+            await move(backup, path);
+          } catch (restoreError) {
+            throw failedPrecondition('更换 CLI 工作树失败，无法恢复原路径，请检查备份目录。', {
+              path, backupPath: backup, reason: String(error), restoreReason: String(restoreError),
+            });
+          }
+          throw error;
+        }
+      } finally {
+        await rmdir(staging).catch(() => undefined);
       }
-      await runSafeGit(existing?.gitRoot === gitRoot ? dirname(path) : gitRoot,
-        ['--git-dir', source.commonDir, 'worktree', 'add', ...(commit ? ['-b', branch, '--', path, commit] : ['--', path, branch])]);
-      return result;
     });
   }
 }

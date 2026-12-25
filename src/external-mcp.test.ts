@@ -14,7 +14,7 @@ import { externalTaskStatus } from './external-mcp.js';
 import { asAiHasWrittenPlugin } from './plugin.js';
 import { RelayService } from './relay-runner.js';
 import { RelayStore } from './relay-store.js';
-import type { RelayScope, RelayThreadDetailResponse, RelayThreadMeta } from './relay-types.js';
+import type { RelayEventInput, RelayScope, RelayThreadDetailResponse, RelayThreadMeta } from './relay-types.js';
 import { USER_QUEUE_CANCELLED } from './rules.js';
 import { deferred, secretaryFixture } from '../testing/groups.js';
 
@@ -204,6 +204,85 @@ test('a new external turn hides previous results and blocks archive until its ac
     const archived = await call<Snapshot>('archived-snapshot', 'get_task', ref);
     assert.deepEqual([archived.status, archived.latestReply, archived.latestError], ['archived', null, null]);
   } finally { pending.resolve({ accepted: true, complete: true, text: 'late reply' }); }
+});
+
+test('a rejected archive starts an external dispatch committed while the thread was being archived', async t => {
+  let sends = 0;
+  const f = await secretaryFixture(t, {}, undefined, loopback(new EventEmitter(), (method, params) => {
+    if (method === 'harness.send' && params.text === 'queued external prompt') {
+      sends++;
+      return { accepted: true, complete: true, text: 'processed once' };
+    }
+  }));
+  const workspaceId = 'independent';
+  await f.workspace(workspaceId, { grouped: false });
+  await setEnabled(dirname(f.dir), true);
+  const { id: threadId } = await f.rpc<RelayThreadMeta>('relay.create', { workspaceId, identityRef: { identity: 'worker' } });
+  const ref = { workspaceId, threadId }, call = fixtureTools(f.rpc);
+  const committed = deferred(), release = deferred();
+  const append = RelayStore.prototype.append;
+  t.mock.method(RelayStore.prototype, 'append', async function(this: RelayStore, ...args: Parameters<typeof append>) {
+    const row = await append.apply(this, args);
+    if (row.type === 'user' && row.text === 'queued external prompt') {
+      committed.resolve();
+      await release.promise;
+    }
+    return row;
+  });
+  const prepare = RelayService.prototype.prepareArchive;
+  t.mock.method(RelayService.prototype, 'prepareArchive', function(this: RelayService, ...args: Parameters<typeof prepare>) {
+    release.resolve();
+    return prepare.apply(this, args);
+  });
+  const sending = call<{ accepted: boolean; queued: boolean }>('dispatch-race', 'dispatch_task', { ...ref, prompt: 'queued external prompt' });
+  await committed.promise;
+  const archived = f.rpc('listPrefs.set', { key: `relay:${workspaceId}:${threadId}`, archived: true });
+  await assert.rejects(archived, { details: { code: 'RELAY_ACTIVE' } });
+  assert.deepEqual(await sending.then(({ accepted, queued }) => ({ accepted, queued })), { accepted: true, queued: true });
+  const snapshot = await call<{ latestReply: string; queuedCount: number; timedOut: boolean }>(
+    'wait-race', 'wait_task', { ...ref, timeoutSeconds: 1 });
+  assert.deepEqual([snapshot.latestReply, snapshot.queuedCount, snapshot.timedOut], ['processed once', 0, false]);
+  assert.equal(sends, 1);
+});
+
+test('external snapshots use the latest committed user beyond the recent window and suppress unknown results', async t => {
+  const f = await secretaryFixture(t, {}, undefined, loopback(new EventEmitter()));
+  const workspaceId = 'independent';
+  const root = await realpath(await f.workspace(workspaceId, { grouped: false }));
+  await setEnabled(dirname(f.dir), true);
+  const call = fixtureTools(f.rpc), disk = new RelayStore();
+  const make = async () => {
+    const { id: threadId } = await f.rpc<RelayThreadMeta>('relay.create', { workspaceId, identityRef: { identity: 'worker' } });
+    return { workspaceId, threadId, root };
+  };
+  const scope = await make(), identityRef = { identity: 'worker' };
+  const append = (scope: RelayScope, ...events: Parameters<RelayStore['append']>[1][]) =>
+    disk.withThread(scope, async () => {
+      const state = await disk.load(scope);
+      const rows = [];
+      for (const event of events) rows.push(await disk.append(state, event));
+      return rows;
+    });
+  const [prior, current] = await append(scope, { type: 'user', text: 'first turn' }, { type: 'user', text: 'latest turn' });
+  const reply: RelayEventInput = { type: 'assistant', identityRef, displayName: 'Worker', text: 'old reply', syncMode: 'reuse',
+    anchorSeq: prior.seq, changedFiles: ['old.txt'], tools: [{ name: 'old-tool' }] };
+  const error = { type: 'error', anchorSeq: prior.seq, message: 'old failure' } as const;
+  const get = ({ workspaceId, threadId }: RelayScope) => call<{
+    latestReply: string | null; latestReplyAnchorSeq: number | null; latestError: { message: string } | null;
+    changedFiles: string[]; tools: Array<{ name: string }>;
+  }>('boundary', 'get_task', { workspaceId, threadId });
+  const values = (snapshot: Awaited<ReturnType<typeof get>>) =>
+    [snapshot.latestReply, snapshot.latestReplyAnchorSeq, snapshot.latestError?.message ?? null, snapshot.changedFiles, snapshot.tools];
+  await append(scope, ...Array.from({ length: 48 }, () => reply), error);
+  assert.deepEqual(values(await get(scope)), [null, null, null, [], []]);
+  await append(scope, reply);
+  assert.deepEqual(values(await get(scope)), [null, null, null, [], []]);
+  await append(scope, { ...reply, anchorSeq: current.seq, text: 'current reply', changedFiles: ['right.txt'], tools: [{ name: 'right-tool' }] });
+  assert.deepEqual(values(await get(scope)), ['current reply', current.seq, null, ['right.txt'], [{ name: 'right-tool' }]]);
+
+  const unknown = await make();
+  await append(unknown, { ...reply, anchorSeq: undefined }, { ...error, anchorSeq: undefined });
+  assert.deepEqual(values(await get(unknown)), [null, null, null, [], []]);
 });
 
 test('cancelling an external dispatch during locked validation removes its unused thread', { timeout: 10_000 }, async t => {

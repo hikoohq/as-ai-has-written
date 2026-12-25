@@ -2,19 +2,34 @@ import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 import {
+  DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES,
   HIDE_SYSTEM_NOTICES_STORAGE_KEY,
+  HIDDEN_SYSTEM_NOTICE_CATEGORIES_STORAGE_KEY,
+  SYSTEM_NOTICE_HIDE_CATEGORIES,
   bucketUnreportedTurns,
   computeTailUnread,
+  hideSystemNoticeCategory,
   isGroupSystemNotice,
+  isGroupSystemNoticeHidden,
   isSecretarySystemNotice,
+  isSecretarySystemNoticeHidden,
   readHideSystemNotices,
+  readHiddenSystemNoticeCategories,
   resolveVisibleAnchorId,
   sameUnreportedTurns,
   setHideSystemNotices,
+  setHiddenSystemNoticeCategories,
   subscribeHideSystemNotices,
+  subscribeHiddenSystemNoticeCategories,
+  toggleHiddenSystemNoticeCategory,
   writeHideSystemNotices,
+  writeHiddenSystemNoticeCategories,
 } from "./system-notice-pref.js";
-import { buildHideSystemNoticesMenuItem, formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
+import {
+  buildHideSystemNoticesMenuItem,
+  buildSystemNoticeHideAction,
+  formatHiddenSystemNoticesSummary,
+} from "./SystemNoticeToggle.js";
 
 function createMemoryStorage() {
   const map = new Map<string, string>();
@@ -268,4 +283,135 @@ test("unreported turn cards dedupe, survive hidden system notices, and bypass em
   const hiddenLead = bucketUnreportedTurns([105, 110], [tUnloaded, tHiddenSys], true, 101);
   assert.deepEqual(hiddenLead.leading.map((x) => x.id), ["s1:sys101"]);
   assert.equal(hiddenLead.afterRow.size, 0);
+});
+
+test("category-based system notice preference migrates legacy boolean values cleanly and syncs cross-window", () => {
+  const storage = createMemoryStorage();
+
+  // Default with empty storage hides only routine.
+  assert.deepEqual(readHiddenSystemNoticeCategories(storage), ["routine"]);
+
+  // Legacy "0" / "false" migrates to [] (show all).
+  storage.setItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY, "0");
+  assert.deepEqual(readHiddenSystemNoticeCategories(storage), []);
+  storage.setItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY, "false");
+  assert.deepEqual(readHiddenSystemNoticeCategories(storage), []);
+
+  // Legacy "1" migrates to ["routine"].
+  storage.setItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY, "1");
+  assert.deepEqual(readHiddenSystemNoticeCategories(storage), ["routine"]);
+
+  // Explicit new key [] overrides legacy "1" without rebounding.
+  storage.setItem(HIDDEN_SYSTEM_NOTICE_CATEGORIES_STORAGE_KEY, "[]");
+  assert.deepEqual(readHiddenSystemNoticeCategories(storage), []);
+
+  // Malformed new key falls back smoothly to legacy boolean.
+  storage.setItem(HIDDEN_SYSTEM_NOTICE_CATEGORIES_STORAGE_KEY, "{broken");
+  assert.deepEqual(readHiddenSystemNoticeCategories(storage), ["routine"]);
+
+  // Write normalizes duplicates, drops unknown keys, and preserves canonical order.
+  const written = writeHiddenSystemNoticeCategories(
+    ["collab", "routine", "collab", "channel-delivery"],
+    storage,
+  );
+  assert.deepEqual(written, ["routine", "channel-delivery", "collab"]);
+  assert.deepEqual(readHiddenSystemNoticeCategories(storage), ["routine", "channel-delivery", "collab"]);
+
+  // Live toggle/hide + cross-window storage event sync.
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const winStorage = createMemoryStorage();
+  const handlers: Array<(event: { key: string | null }) => void> = [];
+  (globalThis as { window?: unknown }).window = {
+    localStorage: winStorage,
+    addEventListener(type: string, fn: (event: { key: string | null }) => void) {
+      if (type === "storage") handlers.push(fn);
+    },
+  };
+  const updates: string[][] = [];
+  const off = subscribeHiddenSystemNoticeCategories((cats) => updates.push(cats));
+  try {
+    assert.deepEqual(hideSystemNoticeCategory("channel-delivery"), ["routine", "channel-delivery"]);
+    assert.deepEqual(toggleHiddenSystemNoticeCategory("routine"), ["channel-delivery"]);
+    assert.deepEqual(setHiddenSystemNoticeCategories([]), []);
+    winStorage.setItem(HIDDEN_SYSTEM_NOTICE_CATEGORIES_STORAGE_KEY, JSON.stringify(["handoff"]));
+    for (const fn of handlers) fn({ key: HIDDEN_SYSTEM_NOTICE_CATEGORIES_STORAGE_KEY });
+    assert.deepEqual(updates, [
+      ["routine", "channel-delivery"],
+      ["channel-delivery"],
+      [],
+      ["handoff"],
+    ]);
+  } finally {
+    off();
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test("category hiding filters only the 4 hideable categories and never hides approvals, blocking errors, generic notices, or real chat", () => {
+  const allHidden = new Set(SYSTEM_NOTICE_HIDE_CATEGORIES);
+
+  // Default hidden ["routine"] keeps channel-delivery, handoff, and collab visible.
+  assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "patrol", text: "巡检正常" }, DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES), true);
+  assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "channel-delivery-failed", text: "微信 2 小时回复窗口已失效" }, DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES), false);
+  assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "recovery", text: "会话已换代" }, DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES), false);
+  assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "action-result", text: "自动执行回执" }, DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES), false);
+
+  // Enabling each category hides its matching notices.
+  assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "channel-delivery-failed", text: "微信 2 小时回复窗口已失效" }, ["channel-delivery"]), true);
+  assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "recovery", text: "会话已换代" }, ["handoff"]), true);
+  assert.equal(isSecretarySystemNoticeHidden({ role: "system", kind: "action-result", text: "自动执行回执" }, ["collab"]), true);
+  assert.equal(isGroupSystemNoticeHidden({ from: "system", text: "已自动切换至备选身份 猫猫" }, ["handoff"]), true);
+  assert.equal(isGroupSystemNoticeHidden({ from: "system", text: "项目组已自动收口并暂停闲置成员" }, ["collab"]), true);
+
+  // Negative invariants: even with ALL 4 categories hidden, critical/approval/unknown/real messages stay visible!
+  const neverHideSecretary = [
+    { role: "system", kind: "action-result", text: "已批准", actionResult: { workspaceId: "ws", groupName: "G", status: "approved" as const } },
+    { role: "system", kind: "action-result", text: "执行失败", actionResult: { workspaceId: "ws", groupName: "G", status: "failed" as const } },
+    { role: "system", kind: "action-result", text: "已拒绝", actionResult: { workspaceId: "ws", groupName: "G", status: "rejected" as const } },
+    { role: "system", kind: "team-plan", text: "组队方案" },
+    { role: "system", kind: "group-reply", text: "成员回复" },
+    { role: "system", kind: "turn-failed", text: "回合失败" },
+    { role: "system", kind: "escalation", text: "超时升级" },
+    { role: "system", kind: "quota-alert", text: "额度耗尽", quotaAlert: { level: "exhausted" as const, scope: "harness" as const, scopeId: "h", windowKey: "primary" } },
+    { role: "system", kind: "unknown-future", text: "未知系统通知" },
+    { role: "user", text: "你好" },
+    { role: "secretary", text: "收到" },
+  ];
+  for (const msg of neverHideSecretary) {
+    assert.equal(isSecretarySystemNoticeHidden(msg, allHidden), false, `must never hide secretary msg: ${JSON.stringify(msg)}`);
+  }
+
+  const neverHideGroup = [
+    { from: "system", text: "写入路径被工作区沙箱拦截 SANDBOX_WRITE_DENIED" },
+    { from: "system", text: "消息未能送达（目标不可用）" },
+    { from: "system", text: "超时空闲提醒 · 泳道受阻", xIdleWatch: { level: 2, idleMinutes: 30 } },
+    { from: "system", text: "用户已拒绝权限申请" },
+    { from: "system", text: "用户已批准权限申请" },
+    { from: "system", text: "组队方案：新增前端席位已生效" },
+    { from: "system", text: "未命中的未来新型系统通知" },
+    { from: "user", text: "开工" },
+    { from: "lead", text: "收到" },
+  ];
+  for (const msg of neverHideGroup) {
+    assert.equal(isGroupSystemNoticeHidden(msg, allHidden), false, `must never hide group msg: ${JSON.stringify(msg)}`);
+  }
+
+  // Quick hide action helper returns localized ZH/EN labels for hideable categories and undefined for null.
+  const prevLocale = i18n.get();
+  try {
+    i18n.set("zh-CN");
+    const zhAct = buildSystemNoticeHideAction("channel-delivery", () => undefined);
+    assert.equal(zhAct?.label, "隐藏此类提示");
+    assert.match(zhAct?.title ?? "", /外部渠道回推告警/);
+    assert.equal(buildSystemNoticeHideAction(null, () => undefined), undefined);
+
+    i18n.set("en");
+    const enAct = buildSystemNoticeHideAction("channel-delivery", () => undefined);
+    assert.equal(enAct?.label, "Hide this type");
+    assert.match(enAct?.title ?? "", /Channel delivery alerts/);
+    assert.equal(/[\u4e00-\u9fff]/.test(`${enAct?.label ?? ""} ${enAct?.title ?? ""}`), false);
+  } finally {
+    i18n.set(prevLocale);
+  }
 });

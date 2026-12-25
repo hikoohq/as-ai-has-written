@@ -198,7 +198,15 @@ export function ChatWorkbenchPage({
   const hasAnyIdentity = catalog.identities.length > 0;
   const [search, setSearch] = useState("");
   const [desktopMode, setDesktopMode] = useState<ListDetailMode>("split");
-  const [mobileView, setMobileView] = useState<"list" | "detail">("list");
+  const [mobileView, setMobileView] = useState<"list" | "detail">(() =>
+    chatRevealSeq > 0 && selectedId ? "detail" : "list",
+  );
+  const lastChatRevealSeqRef = useRef(chatRevealSeq);
+  useEffect(() => {
+    if (chatRevealSeq === lastChatRevealSeqRef.current) return;
+    lastChatRevealSeqRef.current = chatRevealSeq;
+    if (selectedId) setMobileView("detail");
+  }, [chatRevealSeq, selectedId]);
   const [localRevealSeq, setLocalRevealSeq] = useState(0);
   const [createRelayOpen, setCreateRelayOpen] = useState(false);
   const [createRelayWsId, setCreateRelayWsId] = useState<string | undefined>(undefined);

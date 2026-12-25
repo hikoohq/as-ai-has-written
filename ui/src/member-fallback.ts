@@ -2,7 +2,8 @@ import { isValidHikooId, type ExecutionPermissionMode } from "@hikoo-core/ai-law
 import { stripHarnessDisplaySuffix } from "@hikoo-core/ai-weaver-ui";
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
-import { memberDisplayName, type IdentityOption, type MemberMemoryMode, type SecretaryMessage, type StandardIdentityItem } from "./types.js";
+import { isIdentityItemReady } from "./pending-setup.js";
+import { memberDisplayName, type AdapterCapabilitiesMap, type IdentityOption, type MemberMemoryMode, type SecretaryMessage, type StandardIdentityItem } from "./types.js";
 
 /** Max fallback seats rendered inline on a member card before collapsing into "+N". */
 export const MEMBER_CARD_INLINE_FALLBACK_LIMIT = 2;
@@ -12,6 +13,9 @@ export interface MemberChainIdentityCandidate {
   name?: string;
   default?: boolean;
   harnessId?: string;
+  targetId?: string;
+  pendingSetup?: boolean;
+  issues?: readonly unknown[];
   ref?: { identity?: string; harness?: string };
 }
 
@@ -160,6 +164,37 @@ export function resolvePrimaryFallbackKey(seat: {
   if (ref.startsWith("identity:")) return ref.slice("identity:".length).trim() || undefined;
   if (ref.startsWith("harness:")) return ref.slice("harness:".length).trim() || undefined;
   return undefined;
+}
+
+/**
+ * Filters eligible backup candidates for `MemberFallbackChainField` (#125):
+ * - Allows both trusted native default engines and saved named identities aligned with the primary picker;
+ * - Excludes pending-setup, missing-engine, and error-severity broken entries;
+ * - Preserves backend precedence when a saved identity shares a harness ID;
+ * - Auto-excludes the primary identity/harness and already selected backups;
+ * - When `interactiveOnly` is true (secretary), excludes `dispatchOnly` engines.
+ */
+export function filterFallbackCandidateIdentities<T extends MemberChainIdentityCandidate>(input: {
+  identities: readonly T[];
+  primaryFallbackKey?: string;
+  selectedFallbacks: readonly string[];
+  interactiveOnly?: boolean;
+  adapterCapabilities?: AdapterCapabilitiesMap;
+}): T[] {
+  const byFallbackId = indexFallbackIdentityCatalog(input.identities);
+  const selectedSet = new Set(input.selectedFallbacks);
+  return input.identities.filter((item) => {
+    const id = resolveFallbackCandidateId(item);
+    if (!id) return false;
+    if (byFallbackId.get(id) !== item) return false;
+    if (input.primaryFallbackKey && id === input.primaryFallbackKey) return false;
+    if (selectedSet.has(id)) return false;
+    if (!isIdentityItemReady(item)) return false;
+    if (input.interactiveOnly && item.targetId && input.adapterCapabilities?.[item.targetId]?.dispatchOnly === true) {
+      return false;
+    }
+    return true;
+  });
 }
 
 export function buildMemberFallbackChainSummary(input: {

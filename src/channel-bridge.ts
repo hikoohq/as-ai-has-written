@@ -64,6 +64,8 @@ type SecretaryBinding = { target: { secretaryId?: string } };
 type RawChannelDisk = { accounts: { secretaryId?: string | null; config: { bindings?: SecretaryBinding[] } }[] };
 type InboundEntry = { origin: ChannelOrigin; expiresAt: number; result: Promise<ChannelBridgeInboundResponse> };
 type DeliveryReport = { delivered?: string; warnings?: string[]; failure?: string };
+type DeliveryRoute = { secretaryId: string; pluginId: string; accountId?: string; externalChatId?: string };
+type PendingDelivery = DeliveryRoute & { recovered?: 'account' | 'chat' };
 
 type ProviderRoutes = {
   running: boolean;
@@ -142,6 +144,8 @@ export class ChannelBridge {
   private readonly inboundMessages = new Map<string, InboundEntry>();
   private readonly inboundOrigins = new Map<string, ChannelOrigin>();
   private readonly providers = new Map<string, ProviderRoutes>();
+  private readonly suppressedFailures = new Map<string, { route: DeliveryRoute; count: number }>();
+  private readonly pendingDeliveries = new Set<PendingDelivery>();
   private readonly outbound = new KeyedSerialQueue();
   private readonly lifecycleSubs: (() => void)[];
   private readonly lifetime = new AbortController();
@@ -291,6 +295,7 @@ export class ChannelBridge {
   }
 
   refresh(pluginId: string, accountId?: string, deleted = false) {
+    this.clearDeliveryFailures(pluginId, accountId);
     const provider = this.providers.get(pluginId);
     if (!provider) return;
     if (accountId && deleted) {
@@ -476,6 +481,7 @@ export class ChannelBridge {
     if (!selected && secretaryId) throw notFound('秘书不存在。', { code: 'SECRETARY_NOT_FOUND' });
     if (!selected && configs.some(isEnabled)) throw failedPrecondition('有多位可用秘书，请指定一位。', { code: 'SECRETARY_AMBIGUOUS' });
     if (!selected || !isEnabled(selected)) throw secretaryDisabled();
+    this.clearDeliveryFailures(channelPluginId, accountId, externalChatId);
     const accountLabel = account.label || account.accountLabel;
     const { messageId } = await this.secretary.send(selected.id, text, undefined, undefined, {
       source: { pluginId: channelPluginId, channelName: this.channelName(channelPluginId), accountId,
@@ -491,6 +497,7 @@ export class ChannelBridge {
     for (const [pluginId, provider] of this.providers) if (!ids.has(pluginId)) {
       provider.unsubscribe();
       this.providers.delete(pluginId);
+      this.clearDeliveryFailures(pluginId);
       this.events.emit('channels.changed', { pluginId });
       this.bindingsChanged();
     }
@@ -611,10 +618,14 @@ export class ChannelBridge {
       }
       if (current || targets.size) break;
       const waitMs = deliveryRetryDelays[attempt];
-      if (!waitMs) return [this.deliveryFailed(secretaryId, pluginId, undefined, undefined, routesUnavailable(), false).then(failure => ({ failure }))];
+      if (!waitMs) {
+        const failure = await this.deliveryFailed({ secretaryId, pluginId }, undefined, routesUnavailable(), false);
+        return [Promise.resolve({ failure })];
+      }
       await delay(waitMs, undefined, { signal });
     }
     return [...targets.values()].map(({ accountId, externalChatId, accountLabel }) => {
+      const target: PendingDelivery = { secretaryId, pluginId, accountId, externalChatId };
       let attempted = false;
       return this.outbound.run<DeliveryReport | undefined>(pluginId + '\0' + accountId, async () => {
         const input: ChannelDeliverInput = { accountId, externalChatId, text, ...(attachments?.length && { attachments }),
@@ -630,7 +641,10 @@ export class ChannelBridge {
             if (signal.aborted || !account?.enabled || boundSecretary(account, currentDefault) !== secretaryId ||
                 !account.bindings.some(binding => binding.externalChatId === externalChatId)) return;
             attempted = true;
+            target.recovered = undefined;
+            this.pendingDeliveries.add(target);
             const result = await this.context.host.callCapability<ChannelDeliverResponse>(CHANNEL_PROVIDER_CAPABILITY, 'channel.deliver', { ...input }, { pluginId });
+            if (result?.delivered && this.providers.get(pluginId) === provider) this.clearDeliveryFailures(pluginId, accountId, externalChatId);
             const warnings = Array.isArray(result?.warnings) ? result.warnings.filter(warning => typeof warning === 'string')
               .map(warning => warning.trim()).filter(Boolean) : undefined;
             if (warnings?.length) this.context.logger.warn('Channel delivery warnings.', { pluginId, accountId, warnings });
@@ -645,8 +659,8 @@ export class ChannelBridge {
           }
         }
       }).catch(async error => {
-        if (!signal.aborted) return { failure: await this.deliveryFailed(secretaryId, pluginId, accountId, accountLabel, error, attempted) };
-      });
+        if (!signal.aborted) return { failure: await this.deliveryFailed(target, accountLabel, error, attempted) };
+      }).finally(() => { this.pendingDeliveries.delete(target); });
     });
   }
 
@@ -654,13 +668,39 @@ export class ChannelBridge {
     return this.providers.get(pluginId)?.displayName || BUILTIN_CHANNELS[pluginId]?.displayName || pluginId;
   }
 
-  private async deliveryFailed(secretaryId: string, pluginId: string, accountId: string | undefined,
-    accountLabel: string | undefined, error: unknown, attempted: boolean) {
+  private clearDeliveryFailures(pluginId: string, accountId?: string, externalChatId?: string) {
+    const accountMatches = (route: DeliveryRoute) => route.pluginId === pluginId &&
+      (accountId === undefined || route.accountId === undefined || route.accountId === accountId);
+    const chatMatches = (route: DeliveryRoute) => externalChatId === undefined ||
+      route.externalChatId === undefined || route.externalChatId === externalChatId;
+    for (const [key, { route }] of this.suppressedFailures) {
+      if (accountMatches(route) && chatMatches(route)) this.suppressedFailures.delete(key);
+    }
+    for (const pending of this.pendingDeliveries) {
+      if (accountMatches(pending)) {
+        if (chatMatches(pending)) pending.recovered = 'chat';
+        else pending.recovered ??= 'account';
+      }
+    }
+  }
+
+  private async deliveryFailed(target: PendingDelivery, accountLabel: string | undefined, error: unknown, attempted: boolean) {
+    const { secretaryId, pluginId, accountId } = target;
     const rpcError = isVortexError(error) ? error : undefined;
     const { ret, errcode, httpStatus, deliveryUncertain } = rpcError?.details ?? {};
-    const { outcome, reason, delivered } = deliveryIssue(error, attempted);
+    const { outcome, reason, code, detailCode, delivered } = deliveryIssue(error, attempted);
+    const wechat = pluginId === 'hikoo.channel-wechat';
+    const windowExpired = wechat && (detailCode === 'WECHAT_CONTEXT_TOKEN_REJECTED' || detailCode === 'WECHAT_CONTEXT_MISSING');
+    const externalChatId = wechat && detailCode === 'WECHAT_SESSION_EXPIRED' ? undefined : target.externalChatId;
+    const route: DeliveryRoute = { secretaryId, pluginId, accountId, externalChatId };
+    const failureKey = outcome === 'not-sent'
+      ? windowExpired ? 'WECHAT_REPLY_WINDOW_EXPIRED' : code + ':' + (detailCode ?? reason) : undefined;
+    const recovered = target.recovered === 'chat' || (externalChatId === undefined && target.recovered === 'account');
+    const key = failureKey && !recovered ? JSON.stringify([secretaryId, pluginId, accountId, externalChatId, failureKey]) : undefined;
+    const repeat = key ? this.suppressedFailures.get(key) : undefined;
     this.context.logger.warn('Channel delivery failed.', {
       pluginId, accountId, code: rpcError?.code, delivered, deliveryUncertain,
+      ...(failureKey && { failureKey }), ...(repeat && { repeatCount: ++repeat.count }),
       ...(typeof ret === 'number' && { ret }), ...(typeof errcode === 'number' && { errcode }),
       ...(typeof httpStatus === 'number' && { httpStatus }),
     });
@@ -669,11 +709,17 @@ export class ChannelBridge {
       ? `前 ${delivered} 段已发到 ${channel}，后续内容未能发出。请先在渠道聊天里查看已收到的部分，再决定是否补发剩余内容。`
       : outcome === 'unverified'
         ? '暂时无法确认这条回复是否送达。请先打开对应的渠道聊天，确认没收到再重发。'
-        : `回复没发出，${reason}。`;
+        : windowExpired
+          ? '回复没发出，请先在微信聊天里发一条任意消息即可自动恢复。微信 2 小时回复窗口已失效，同类失败会暂停重复提醒。'
+          : `回复没发出，${reason}。`;
     const text = [channel, accountLabel, diagnosis].filter(Boolean).join(' · ');
+    if (repeat) return text;
+    const first = { route, count: 1 };
+    if (key) remember(this.suppressedFailures, key, first);
     try {
       await this.secretary.channelDeliveryFailed(secretaryId, text);
     } catch (failure) {
+      if (key && this.suppressedFailures.get(key) === first) this.suppressedFailures.delete(key);
       this.warn('Could not record channel delivery failure.', failure, pluginId);
     }
     return text;

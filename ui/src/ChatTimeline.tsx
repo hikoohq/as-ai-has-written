@@ -51,16 +51,19 @@ import {
   bucketUnreportedTurns,
   canConfirmResendDelivery,
   collectFullyCancelledMessageIds,
+  DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES,
   deliveryResendButtonLabel,
   HIDDEN_DELIVERY_REASONS,
   isDeliveryRetryable,
-  isGroupSystemNotice,
+  isGroupSystemNoticeHidden,
   isUncertainDelivery,
   messageSenderKey,
   resolveDeliveryStatusInfo,
+  type SystemNoticeHideCategory,
 } from "./system-notice-pref.js";
 import {
   isLongNoticeBody,
+  resolveGroupNoticeHideCategory,
   segmentGroupTimelineItems,
   truncateSingleLine,
   type GroupNoticeClassification,
@@ -73,7 +76,10 @@ import {
   SystemNoticeTier4QuietStrip,
   type Tier1DrawerEntry,
 } from "./SystemNoticeCards.js";
-import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
+import {
+  buildSystemNoticeHideAction,
+  formatHiddenSystemNoticesSummary,
+} from "./SystemNoticeToggle.js";
 import {
   readChatScrollAnchor,
   resolveVisibleAnchorId,
@@ -737,6 +743,7 @@ const GroupSystemNoticeBlock = memo(function GroupSystemNoticeBlock({
   onFileLink,
   onExternalLink,
   onOpenWorkspaceSettings,
+  onHideNoticeCategory,
 }: {
   block: Extract<GroupRenderBlock<ChatRowItem>, { type: "system-single" | "system-batch" }>;
   memberNames: ReadonlyMap<string, string>;
@@ -749,6 +756,7 @@ const GroupSystemNoticeBlock = memo(function GroupSystemNoticeBlock({
   onFileLink?: (file: FileLinkTarget) => void;
   onExternalLink?: (url: string) => void;
   onOpenWorkspaceSettings?: () => void;
+  onHideNoticeCategory?: (category: SystemNoticeHideCategory) => void;
 }) {
   const locale = useUiLocale();
   const secretaryFallback = t("written.chat.secretaryFallback", "秘书");
@@ -843,6 +851,10 @@ const GroupSystemNoticeBlock = memo(function GroupSystemNoticeBlock({
           wholeStripInteractive: true,
           numbered: true,
         }}
+        hideAction={buildSystemNoticeHideAction(
+          resolveGroupNoticeHideCategory(classification, latest.msg.text),
+          onHideNoticeCategory,
+        )}
         markdown={markdown}
       />
     );
@@ -850,6 +862,10 @@ const GroupSystemNoticeBlock = memo(function GroupSystemNoticeBlock({
 
   const { row, classification, day } = block;
   const { msg, deliveries } = row;
+  const hideAction = buildSystemNoticeHideAction(
+    resolveGroupNoticeHideCategory(classification, msg.text),
+    onHideNoticeCategory,
+  );
   const displayText = normalizeText(msg.text);
   const docRefs = extractDocRefs(msg.text, knownDocNames);
   const deliveryReasons = renderDeliveryReasons(deliveries);
@@ -920,6 +936,7 @@ const GroupSystemNoticeBlock = memo(function GroupSystemNoticeBlock({
               }
             : undefined
         }
+        hideAction={hideAction}
         markdown={markdown}
         footerExtra={deliveryReasons}
       />
@@ -968,6 +985,7 @@ const GroupSystemNoticeBlock = memo(function GroupSystemNoticeBlock({
         bodyText={displayText}
         collapsible={isLongNoticeBody(msg.text)}
         highlighted={quoteFlashed}
+        hideAction={hideAction}
         markdown={markdown}
       >
         {docChips}
@@ -1081,6 +1099,8 @@ export interface ChatTimelineProps {
   previewing?: boolean;
   statuses?: ReadonlyMap<string, MemberStatusItem>;
   hideSystemNotices?: boolean;
+  hiddenNoticeCategories?: readonly SystemNoticeHideCategory[];
+  onHideNoticeCategory?: (category: SystemNoticeHideCategory) => void;
   onShowSystemNotices?: () => void;
   memberAvatars?: ReadonlyMap<string, string>;
   secretaryAvatars?: ReadonlyMap<string, string>;
@@ -1115,6 +1135,8 @@ export function ChatTimeline({
   previewing = false,
   statuses,
   hideSystemNotices = true,
+  hiddenNoticeCategories,
+  onHideNoticeCategory,
   onShowSystemNotices,
   memberAvatars,
   secretaryAvatars,
@@ -1287,9 +1309,16 @@ export function ChatTimeline({
       queuedPositionByKey.set(`${row.messageId}\0${row.to}`, row.position);
     }
 
-    const visibleMsgs = hideSystemNotices
-      ? activeMsgs.filter((m) => !isGroupSystemNotice(m, byMsg.get(m.id)))
-      : activeMsgs;
+    const effectiveHiddenCategories =
+      hiddenNoticeCategories !== undefined
+        ? hiddenNoticeCategories
+        : hideSystemNotices
+          ? DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES
+          : [];
+    const visibleMsgs =
+      effectiveHiddenCategories.length > 0
+        ? activeMsgs.filter((m) => !isGroupSystemNoticeHidden(m, effectiveHiddenCategories, byMsg.get(m.id)))
+        : activeMsgs;
     const hiddenSysCount = activeMsgs.length - visibleMsgs.length;
 
     const saved = readChatScrollAnchor(sessionKey);
@@ -1320,7 +1349,7 @@ export function ChatTimeline({
       queuedPositionByKey,
       minAnchorRequired,
     };
-  }, [chat?.events, chat?.activeDeliveries, chat?.queuedDeliveries, hideSystemNotices, sessionKey]);
+  }, [chat?.events, chat?.activeDeliveries, chat?.queuedDeliveries, hideSystemNotices, hiddenNoticeCategories, sessionKey]);
 
   const progressive = useProgressiveChatWindow({
     sessionKey,
@@ -1623,6 +1652,7 @@ export function ChatTimeline({
                       onFileLink={onFileLink}
                       onExternalLink={onExternalLink}
                       onOpenWorkspaceSettings={onOpenWorkspaceSettings}
+                      onHideNoticeCategory={onHideNoticeCategory}
                     />
                     {trailingTurns?.map(renderUnreportedTurn)}
                   </div>

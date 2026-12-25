@@ -44,7 +44,12 @@ import { resolveTemplatesTabNav } from "./identity-options.js";
 import { t } from "./i18n.js";
 import { resolveBrowseTemplatesTarget } from "./onboarding-nav.js";
 import { inspectTemplatePendingSetup } from "./pending-setup.js";
-import { mergeSavedTemplateItem, type SavedTemplateRpcResult } from "./template-draft-helpers.js";
+import {
+  formatTemplateCardOverview,
+  mergeSavedTemplateItem,
+  summarizeTemplateCardModels,
+  type SavedTemplateRpcResult,
+} from "./template-draft-helpers.js";
 import { TemplateEditorPane, type TemplateDraftPreview, type TemplateSavePayload } from "./TemplateEditorPane.js";
 import { useWrittenIdentityContext } from "./v21-widgets.js";
 import { WRITTEN_ERROR_OVERRIDES } from "./written-errors.js";
@@ -370,6 +375,7 @@ export function TemplatesPage({
         tpl.description ?? "",
         ...(tpl.marketCategories ?? []),
         ...(tpl.userTags ?? []),
+        ...summarizeTemplateCardModels(tpl.members, catalog.identities, 6),
         ...tpl.members.map((m) => `${memberDisplayName(m, catalog.identities)} ${m.overrideName ?? ""} ${m.name} ${m.role}`),
       ]
         .join(" ")
@@ -593,11 +599,23 @@ export function TemplatesPage({
   };
 
   const renderCard = (tpl: GroupTemplateItem): WorkbenchCardProps => {
+    const en = locale.startsWith("en");
     const isMarket = Boolean(tpl.market || tpl.source === "market");
     const hasUserTags = (tpl.userTags?.length ?? 0) > 0;
     const leadMember = tpl.members.find((m) => m.id === tpl.leadMemberId);
     const leadLabel = leadMember ? memberDisplayName(leadMember, catalog.identities) || tpl.leadMemberId : tpl.leadMemberId;
     const pendingSetup = inspectTemplatePendingSetup(tpl.members, catalog.identities);
+    const overview = formatTemplateCardOverview({
+      description: tpl.description,
+      members: tpl.members,
+      identities: catalog.identities,
+      pendingSetup,
+      en,
+    });
+    const roleTags = tpl.members
+      .map((m) => m.role?.trim())
+      .filter((role): role is string => Boolean(role))
+      .slice(0, 4);
     return {
       title: tpl.name,
       leading: <AvatarBadge src={tpl.avatar} name={tpl.name} tone="ink" />,
@@ -616,8 +634,13 @@ export function TemplatesPage({
               }),
             }
         : undefined,
-      summary: tpl.description || tpl.members.map((m) => memberDisplayName(m, catalog.identities)).join(" · "),
-      tags: hasUserTags ? undefined : tpl.members.slice(0, 4).map((m) => m.role || memberDisplayName(m, catalog.identities)),
+      summary: overview.summary,
+      composition: overview.compositionText ? (
+        <p className="market-card-composition" title={overview.compositionText}>
+          {overview.compositionText}
+        </p>
+      ) : undefined,
+      tags: hasUserTags ? undefined : roleTags,
       footer: hasUserTags ? (
         <DualTagStrip userTags={tpl.userTags} max={5} />
       ) : undefined,

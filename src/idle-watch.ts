@@ -50,6 +50,7 @@ export interface Escalation {
 }
 export interface IdleAlert extends Escalation, AlertDetails { escalatedAt: number }
 export type EscalationDecision = { accepted: false } | { accepted: true; start: () => void };
+type EscalationNotice = { groupName: string; escalatedId: string; summary?: string; secretaryId?: string };
 interface Options {
   intervalMs?: number;
   stalledMinutes?: number;
@@ -57,17 +58,17 @@ interface Options {
   wasPatrolDeliveredSince?: (workspaceId: string, sinceMs: number) => boolean;
   onSnapshot?: (snapshot: IdleSnapshot, states: ReadonlyArray<{ memberId: string; status: { state: string; reason?: string } }>, escalatedToL2: boolean) => void;
   onCompleted?: (workspaceId: string) => Promise<void>;
-  onUserAlert?: (workspaceId: string, alert?: { groupName: string; escalatedId: string; summary?: string }) => void;
+  onUserAlert?: (workspaceId: string, alert?: EscalationNotice, scope?: string) => void;
 }
 type Stalled = { sinceMs: number; highestQueuedSeq: number; leadNotifiedSeq?: number; leadNotifiedAt?: number;
-  escalatedSeq?: number; escalatedId?: string; secretaryId?: string };
+  escalatedSeq?: number; escalatedId?: string; secretaryId?: string; summary?: string; escalatedToUser?: true };
 type LaneCycle = IdleClock & { memberIds: string[]; reminderCount?: number; lastRemindedAt?: number };
 type LaneCycles = Record<string, LaneCycle>;
 type LaneScan = { root: string; since: number; endSeq: number; global: number; byMember: Map<string, number>; groupKey: string };
 type IdleState = { cycle: Cycle | null; stalled: Record<string, Stalled>; lanes: LaneCycles };
 
 function activeSecretaryStall(stalled: IdleState['stalled'], escalatedId: string, secretaryId: string) {
-  return Object.values(stalled).some(item => item.escalatedId === escalatedId &&
+  return Object.values(stalled).find(item => item.escalatedId === escalatedId &&
     item.escalatedSeq === item.highestQueuedSeq && item.secretaryId === secretaryId);
 }
 type StalledEscalation = { memberId: string; highest: number; reminderId: string; escalation: Escalation & { blockedSummary: string } };
@@ -245,6 +246,7 @@ export class IdleWatcher {
   private readonly inFlight = new Set<string>();
   private readonly laneScans = new Map<string, LaneScan>();
   private readonly userAlerts = new Map<string, string>();
+  private readonly additionalAlerts = new Map<string, Map<string, EscalationNotice>>();
   private readonly lastErrors = new Map<string | undefined, { message: string; seenDuringCheck: boolean }>();
   private readonly timer: NodeJS.Timeout;
   private closed = false;
@@ -270,15 +272,59 @@ export class IdleWatcher {
   private clearScan(workspaceId: string) {
     this.laneScans.delete(workspaceId);
     if (this.userAlerts.delete(workspaceId)) this.options.onUserAlert?.(workspaceId);
+    for (const scope of this.additionalAlerts.get(workspaceId)?.keys() ?? []) this.setAdditionalAlert(workspaceId, scope);
   }
 
   private syncUserAlert({ workspaceId, group }: Pick<Project, 'workspaceId' | 'group'>, cycle: Cycle | null) {
-    const escalatedId = cycle?.recipient === 'user' && cycle.userAlertDismissedAt === null ? cycle.escalatedId : null;
+    const escalatedId = cycle?.recipient && cycle.userAlertDismissedAt === null ? cycle.escalatedId : null;
     if (escalatedId && cycle) {
-      if (this.userAlerts.get(workspaceId) === escalatedId) return;
-      this.userAlerts.set(workspaceId, escalatedId);
-      this.options.onUserAlert?.(workspaceId, { groupName: group.name, escalatedId, summary: cycle.summary ?? cycle.blockedSummary });
+      const secretaryId = cycle.source === 'secretary-escalated' ? cycle.secretaryId : undefined;
+      const fingerprint = secretaryId ? escalatedId + ':secretary' : escalatedId;
+      if (this.userAlerts.get(workspaceId) === fingerprint) return;
+      this.userAlerts.set(workspaceId, fingerprint);
+      this.options.onUserAlert?.(workspaceId, { groupName: group.name, escalatedId, summary: cycle.summary ?? cycle.blockedSummary,
+        ...(secretaryId && { secretaryId }) });
     } else if (this.userAlerts.delete(workspaceId)) this.options.onUserAlert?.(workspaceId);
+  }
+
+  private setAdditionalAlert(workspaceId: string, scope: string, alert?: EscalationNotice) {
+    const notices = this.additionalAlerts.get(workspaceId) ?? new Map<string, EscalationNotice>();
+    if (alert) {
+      if (isDeepStrictEqual(alert, notices.get(scope))) return;
+      notices.set(scope, alert);
+      this.additionalAlerts.set(workspaceId, notices);
+    } else {
+      if (!notices.delete(scope)) return;
+      if (!notices.size) this.additionalAlerts.delete(workspaceId);
+    }
+    this.options.onUserAlert?.(workspaceId, alert, scope);
+  }
+
+  private syncStalledAlerts({ workspaceId, group }: Pick<Project, 'workspaceId' | 'group'>, stalled: IdleState['stalled']) {
+    const active = new Set<string>();
+    for (const [memberId, item] of Object.entries(stalled)) {
+      const scope = 'stalled:' + memberId;
+      if (!item.escalatedId || item.highestQueuedSeq !== item.escalatedSeq || item.secretaryId !== group.secretaryId) continue;
+      active.add(scope);
+      this.setAdditionalAlert(workspaceId, scope, { groupName: group.name, escalatedId: item.escalatedId, summary: item.summary,
+        ...(item.escalatedToUser && { secretaryId: item.secretaryId }) });
+    }
+    for (const scope of this.additionalAlerts.get(workspaceId)?.keys() ?? []) {
+      if (scope.startsWith('stalled:') && !active.has(scope)) this.setAdditionalAlert(workspaceId, scope);
+    }
+  }
+
+  notifySecretaryEscalation(workspaceId: string, secretaryId: string, escalatedId: string, summary: string) {
+    return this.store.queue.run(workspaceId, async () => {
+      if (this.closed || this.store.isDeleting(workspaceId)) return;
+      const project = await this.store.workspaceGroup(workspaceId);
+      if (project && !project.workspaceArchived && (project.group.lifecycle ?? 'active') === 'active')
+        this.setAdditionalAlert(workspaceId, 'secretary:' + secretaryId, { groupName: project.group.name, escalatedId, summary, secretaryId });
+    }).catch(error => this.log(error, workspaceId));
+  }
+
+  clearSecretaryNotices(secretaryId: string) {
+    for (const workspaceId of this.additionalAlerts.keys()) this.setAdditionalAlert(workspaceId, 'secretary:' + secretaryId);
   }
 
   private log(error: unknown, workspaceId?: string) {
@@ -328,7 +374,7 @@ export class IdleWatcher {
       if (this.closed) return;
       this.lastErrors.delete(undefined);
       const workspaceIds = new Set(resources.map(({ id }) => id));
-      for (const cache of [this.laneScans, this.userAlerts, this.lastErrors]) {
+      for (const cache of [this.laneScans, this.userAlerts, this.additionalAlerts, this.lastErrors]) {
         for (const workspaceId of cache.keys()) {
           if (workspaceId !== undefined && !workspaceIds.has(workspaceId)) this.forget(workspaceId);
         }
@@ -406,9 +452,11 @@ export class IdleWatcher {
     return this.store.queue.run(workspaceId, async () => {
       if (this.closed) return;
       const project = await this.store.project(workspaceId);
-      const { cycle, lanes } = await readIdleState(project.root);
-      const hasLanes = Object.keys(lanes).length > 0;
-      if (!cycle && !hasLanes) return;
+      const { cycle, lanes, stalled } = await readIdleState(project.root);
+      const inactive = project.workspaceArchived || (project.group.lifecycle ?? 'active') !== 'active';
+      if (inactive) this.clearScan(workspaceId);
+      const hasLanes = Object.keys(lanes).length > 0, hasStalled = Object.keys(stalled).length > 0;
+      if (!cycle && !hasLanes && !hasStalled && !this.additionalAlerts.has(workspaceId)) return;
       const current = await this.store.inspectEvents(project, async (log, read) => {
         const events = idleEvents(log, read), lead = project.group.leadMemberId;
         if (event && hasLanes && await isReminderEvent(events, event, lead)) return;
@@ -419,6 +467,18 @@ export class IdleWatcher {
       });
       if (!current) return;
       const { snapshot, targets } = current;
+      if (event || !memberIds) {
+        for (const scope of this.additionalAlerts.get(workspaceId)?.keys() ?? []) {
+          if (scope.startsWith('secretary:')) this.setAdditionalAlert(workspaceId, scope);
+        }
+      }
+      if (!inactive && hasStalled) {
+        const queuedMembers = new Set(current.queued.map(row => row.to));
+        const remaining = Object.fromEntries(enabledMembers(snapshot.group).flatMap(member =>
+          queuedMembers.has(member.id) && Object.hasOwn(stalled, member.id) ? [[member.id, stalled[member.id]]] : []));
+        if (Object.keys(remaining).length !== Object.keys(stalled).length) await saveIdleState(project.root, { stalled: remaining });
+        this.syncStalledAlerts(snapshot, remaining);
+      }
       if (hasLanes) {
         const configured = configuredLanes(idleSettings(snapshot.group), enabledMembers(snapshot.group));
         await this.keepLanes(snapshot, lanes, current.queued, (laneId, lane) =>
@@ -462,8 +522,11 @@ export class IdleWatcher {
     if (group.lifecycle === 'completed' && Object.keys(stalled).length) await saveIdleState(root, { stalled: {} });
     const settings = idleSettings(group), patrol = patrolSettings(group);
     const activeMembers = enabledMembers(group);
-    const canStalled = (group.lifecycle ?? 'active') === 'active' && activeMembers.length > 0;
-    const canIdle = settings.active && activeMembers.length > 0;
+    const active = !project.workspaceArchived && (group.lifecycle ?? 'active') === 'active';
+    if (!active) this.clearScan(workspaceId);
+    const canStalled = active && activeMembers.length > 0;
+    if (!canStalled) this.syncStalledAlerts(project, {});
+    const canIdle = active && settings.active && activeMembers.length > 0;
     const configured = configuredLanes(settings, activeMembers);
     const laneMode = canIdle && configured.size > 0;
     const hadLanes = Object.keys(previousLanes).length > 0;
@@ -516,7 +579,7 @@ export class IdleWatcher {
     const { root, group, workspaceId } = snapshot;
     const stalled: Record<string, Stalled> = Object.create(null);
     const now = Date.now(), escalations: StalledEscalation[] = [];
-    const reminders = queued.length && (group.lifecycle ?? 'active') === 'active'
+    const reminders = queued.length && !snapshot.workspaceArchived && (group.lifecycle ?? 'active') === 'active'
       ? await this.store.inspectEvents(snapshot, async (log, read) => {
         const events = idleEvents(log, read);
         const leads: { item: Stalled; reminderId: string; summary: string; existing?: Message; to?: string; received: boolean }[] = [];
@@ -572,6 +635,7 @@ export class IdleWatcher {
     }
     if (JSON.stringify(prior) !== JSON.stringify(stalled))
       await saveIdleState(root, { stalled });
+    this.syncStalledAlerts(snapshot, stalled);
     return { kick: reminders.length > 0, escalations };
   }
 
@@ -768,18 +832,24 @@ export class IdleWatcher {
         if (!decision) continue;
         const saved = await this.store.queue.run(workspaceId, async () => {
           const project = await this.store.workspaceGroup(workspaceId);
-          if (!project || (project.group.lifecycle ?? 'active') !== 'active' || project.group.secretaryId !== escalation.secretaryId) return false;
+          if (!project || project.workspaceArchived || (project.group.lifecycle ?? 'active') !== 'active' ||
+            project.group.secretaryId !== escalation.secretaryId) return false;
           const { stalled } = await readIdleState(project.root), item = stalled[memberId];
           if (!item || item.highestQueuedSeq !== highest || (item.escalatedSeq === highest && item.secretaryId === escalation.secretaryId))
             return false;
+          const stillQueued = await this.store.inspectEvents(project, log => [...log.queuedDeliveries.values()].some(row =>
+            row.to === memberId && log.messageHeader(row.messageId)?.seq === highest));
+          if (!stillQueued) return false;
           if (!decision.accepted) {
             if (memberId === project.group.leadMemberId &&
               !await this.store.inspectEvents(project, log => log.messageHeader(reminderId)))
               await this.store.appendEvent(project, stalledReminderInput(reminderId, escalation.blockedSummary), reminderId);
             return false;
           }
-          Object.assign(item, { escalatedSeq: highest, escalatedId: escalation.escalatedId, secretaryId: escalation.secretaryId });
+          Object.assign(item, { escalatedSeq: highest, escalatedId: escalation.escalatedId, secretaryId: escalation.secretaryId,
+            summary: escalation.blockedSummary, escalatedToUser: undefined });
           await saveIdleState(project.root, { stalled });
+          this.syncStalledAlerts(project, stalled);
           return true;
         });
         if (saved && decision.accepted) decision.start();
@@ -838,10 +908,10 @@ export class IdleWatcher {
   async isActiveSecretaryEscalation(workspaceId: string, escalatedId: string, secretaryId: string): Promise<boolean> {
     try {
       const project = await this.store.workspaceGroup(workspaceId);
-      if (!project || project.group.secretaryId !== secretaryId) return false;
+      if (!project || project.workspaceArchived || project.group.secretaryId !== secretaryId) return false;
       const { cycle, stalled } = await readIdleState(project.root), groupActive = (project.group.lifecycle ?? 'active') === 'active';
       return (idleSettings(project.group).active && cycle?.escalatedId === escalatedId && cycle.recipient === 'secretary' && cycle.secretaryId === secretaryId) ||
-        (groupActive && activeSecretaryStall(stalled, escalatedId, secretaryId));
+        (groupActive && Boolean(activeSecretaryStall(stalled, escalatedId, secretaryId)));
     } catch { return false; }
   }
 
@@ -865,7 +935,14 @@ export class IdleWatcher {
       if (!current || current.snapshot.group.secretaryId !== secretaryId) return false;
       const { cycle, stalled, snapshot } = current;
       if (cycle?.escalatedId !== escalatedId || cycle.recipient !== 'secretary' || cycle.secretaryId !== secretaryId) {
-        return activeSecretaryStall(stalled, escalatedId, secretaryId) ? 'stalled' as const : false;
+        const item = activeSecretaryStall(stalled, escalatedId, secretaryId);
+        if (!item) return false;
+        if (source === 'secretary-escalated') {
+          Object.assign(item, { summary, escalatedToUser: true });
+          await saveIdleState(snapshot.root, { stalled });
+          this.syncStalledAlerts(snapshot, stalled);
+        }
+        return 'stalled' as const;
       }
       const next: Cycle = { ...cycle, recipient: 'user', source, summary };
       await saveIdleState(snapshot.root, { cycle: next });

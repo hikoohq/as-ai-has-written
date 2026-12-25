@@ -101,6 +101,17 @@ export function isIdentityItemHarnessMissing(
   return Boolean(item && hasIssueCode(item.issues, "HARNESS_NOT_FOUND"));
 }
 
+/**
+ * Checks whether a catalog identity or native engine entry is locally ready
+ * to be selected as a fallback backup (not pending setup, missing engine, or error-severity broken).
+ */
+export function isIdentityItemReady(
+  item?: Pick<IdentitySetupItem, "pendingSetup" | "harnessId" | "targetId" | "default" | "issues"> | null,
+): boolean {
+  if (!item) return false;
+  return !isIdentityItemPendingSetup(item) && !isIdentityItemHarnessMissing(item) && !hasErrorSeverityIssue(item.issues);
+}
+
 function findMatchingIdentity<T extends IdentitySetupItem>(
   identities: readonly T[],
   ref: { identity?: string; harness?: string },
@@ -133,8 +144,7 @@ function findFirstUsableFallback<T extends IdentitySetupItem>(
     const id = typeof raw === "string" ? raw.trim() : "";
     if (!id || id === primary) continue;
     const matched = indexed.get(id);
-    if (!matched) continue;
-    if (isIdentityItemPendingSetup(matched) || isIdentityItemHarnessMissing(matched) || hasErrorSeverityIssue(matched.issues)) {
+    if (!matched || !isIdentityItemReady(matched)) {
       continue;
     }
     if (options?.interactiveOnly && options.adapterCapabilities && matched.targetId) {

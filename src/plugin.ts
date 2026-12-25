@@ -482,7 +482,7 @@ export const createAsAiHasWrittenPlugin = (
       if (!project || !member) return;
       const name = await noticeDisplayName(member.overrideName?.trim() || member.name, member, '成员');
       return { severity: 'error', title: '成员会话异常', body: `项目组「${project.group.name}」的成员「${name}」会话需要检查。`,
-        actions: [{ kind: 'navigate', label: '查看成员', payload: { pageId: 'written-groups', section: 'groups', workspaceId, tab: 'members', itemId: memberId } }] };
+        actions: [{ kind: 'navigate', label: '查看群聊', payload: { pageId: 'written-chat', section: 'chat', workspaceId } }] };
     } : undefined),
   });
   const relay = new RelayService(members, liveTurns, askUser, context.logger, ({ workspaceId, threadId }, catalogChanged) => {
@@ -566,11 +566,16 @@ export const createAsAiHasWrittenPlugin = (
   const fallback = new MemberFallback(delivery, quota, kit.queue);
   const patrol = new PatrolCoordinator(store, delivery, context.logger);
   const idleWatch = new IdleWatcher(store, delivery, context.logger, {
-    onUserAlert: (workspaceId, alert) => notify(`system:written:idle:${workspaceId}`, alert ? () => ({
-      severity: 'warn', fingerprint: alert.escalatedId, title: '项目组超时空闲',
-      body: `「${alert.groupName}」正在等待下一步安排。`,
-      actions: [{ kind: 'navigate', label: '查看项目组', payload: { pageId: 'written-chat', section: 'chat', workspaceId } }],
-    }) : undefined),
+    onUserAlert: (workspaceId, alert, scope) => notify(`system:written:idle:${workspaceId}${scope ? ':' + scope : ''}`, alert ? () => {
+      const stalled = scope?.startsWith('stalled:'), { secretaryId } = alert;
+      return { severity: 'warn', fingerprint: alert.escalatedId + (secretaryId ? ':secretary' : ''),
+        title: secretaryId ? '秘书提醒您关注' : stalled ? '成员投递停滞' : '项目组超时空闲',
+        body: (secretaryId || stalled) && alert.summary ? `「${alert.groupName}」：${alert.summary}`
+          : `「${alert.groupName}」${stalled ? '有成员的消息等待投递。' : '正在等待下一步安排。'}`,
+        actions: [{ kind: 'navigate', label: secretaryId ? '查看秘书' : '查看项目组',
+          payload: { pageId: 'written-chat', section: 'chat', ...(secretaryId ? { secretaryId } : { workspaceId }) } }],
+      };
+    } : undefined),
     onEscalateToSecretary: info => secretary.prepareEscalation(info),
     wasPatrolDeliveredSince: (wsId, sinceMs) => patrol.wasPatrolDeliveredSince(wsId, sinceMs),
     onSnapshot: (snapshot, states, escalatedToL2) => patrol.onSnapshot(snapshot, states, escalatedToL2),
@@ -615,7 +620,7 @@ export const createAsAiHasWrittenPlugin = (
       if (!config) return;
       const name = await noticeDisplayName(config.name?.trim() || '秘书', config, '秘书');
       return { severity: 'error', title: '秘书会话异常', body: `秘书「${name}」的会话需要检查。`,
-        actions: [{ kind: 'navigate', label: '查看秘书', payload: { pageId: 'written-secretary', section: 'secretary', secretaryId } }] };
+        actions: [{ kind: 'navigate', label: '查看秘书', payload: { pageId: 'written-chat', section: 'chat', secretaryId } }] };
     } : undefined));
   const secretaryUsageStore = new SecretaryStore(store.home);
   const secretaryFallback = secretary.attachFallback(quota, kit.queue);

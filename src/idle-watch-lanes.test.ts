@@ -8,7 +8,7 @@ import { Chat } from './chat.js';
 import type { Escalation, IdleWatcher } from './idle-watch.js';
 import { IDLE_REMINDER_CANCELLED, idleWatchNotice, isValidRoot, pair } from './rules.js';
 import { appendTeamSummary } from './secretary-h5.js';
-import { group, groupFixture, logger, stamp, until } from '../testing/groups.js';
+import { deferred, group, groupFixture, logger, stamp, until } from '../testing/groups.js';
 
 const lane = (id: string) => ({ id, name: id + ' lane', memberIds: [id] });
 const scanLanes = (watch: IdleWatcher, { workspaceId, members }: Awaited<ReturnType<typeof groupFixture>>) =>
@@ -115,6 +115,26 @@ test('warm scans only read new work and repeat reminders once the last round has
   assert.deepEqual([cancelled?.status, cancelled?.reason, (await lanes())?.worker], ['failed', IDLE_REMINDER_CANCELLED, undefined]);
 });
 
+test('a secretary-handled L2 idle escalation also opens and resolves a notification', async t => {
+  const f = await groupFixture(t, { ...group, secretaryId: 'chief', members: [group.members[0]],
+    idleWatch: { enabled: true, mode: 'lanes', leadMinutes: 1, escalateMinutes: 2, lanes: [lane('lead')] } });
+  f.states.set('lead', 'idle');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const dispatched: Escalation[] = [];
+  const alertChanged = t.mock.fn<(workspaceId: string, alert?: { escalatedId: string }) => void>();
+  const watch = f.watch({ onUserAlert: alertChanged, onEscalateToSecretary: async escalation =>
+    ({ accepted: true, start: () => { dispatched.push(escalation); } }) });
+  await scanLanes(watch, f);
+  t.mock.timers.tick(60_001);
+  await scanLanes(watch, f);
+  t.mock.timers.tick(60_001);
+  await scanLanes(watch, f);
+  assert.equal(dispatched.length, 1);
+  assert.equal(alertChanged.mock.calls[0]?.arguments[1]?.escalatedId, dispatched[0].escalatedId);
+  await watch.notifyActivity(f.workspaceId);
+  assert.deepEqual(alertChanged.mock.calls.slice(1).map(call => call.arguments), [[f.workspaceId]]);
+});
+
 test('a queued message to a stopped lead does not enqueue a reminder to that lead', async t => {
   for (const secretaryId of [undefined, 'chief']) {
     const f = await groupFixture(t, { ...group, secretaryId });
@@ -144,7 +164,8 @@ test('an exited member with queued work reminds the lead and then escalates once
   t.mock.method(f.delivery, 'kick', () => {});
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const escalations: Escalation[] = [];
-  const watch = f.watch({ stalledMinutes: 3, onEscalateToSecretary: async escalation =>
+  const alerts = t.mock.fn<(workspaceId: string, alert?: { escalatedId: string }) => void>();
+  const watch = f.watch({ stalledMinutes: 3, onUserAlert: alerts, onEscalateToSecretary: async escalation =>
     ({ accepted: true, start: () => { escalations.push(escalation); } }) });
   const project = await f.store.project(f.workspaceId);
   await f.store.appendEvent(project, { type: 'message', from: 'user', text: 'Pending', mentions: ['worker'], rootUserMessageId: 'pending' }, 'pending');
@@ -166,6 +187,33 @@ test('an exited member with queued work reminds the lead and then escalates once
   await scanLanes(watch, f);
   assert.deepEqual(escalations.map(({ secretaryId, escalatedId, stalled, blockedSummary }) => [secretaryId, escalatedId, stalled, blockedSummary]),
     [['chief', reminder.id + '-escalation', true, 'worker（已退出，1 条待投递）']]);
+  assert.equal(alerts.mock.calls[0]?.arguments[1]?.escalatedId, reminder.id + '-escalation');
+  f.states.set('worker', 'idle');
+  await scanLanes(watch, f);
+  assert.equal(alerts.mock.callCount(), 2);
+  assert.equal(alerts.mock.calls[1].arguments[1], undefined);
+});
+
+test('a delivery settled during secretary preparation cannot open a stale stall notice', { timeout: 5_000 }, async t => {
+  const f = await groupFixture(t, { ...group, secretaryId: 'chief', idleWatch: { enabled: false } });
+  const entered = deferred(), prepared = deferred(), start = t.mock.fn(), alert = t.mock.fn();
+  t.after(() => prepared.resolve());
+  const watch = f.watch({ stalledMinutes: 0, onUserAlert: alert, onEscalateToSecretary: async () => {
+    entered.resolve();
+    await prepared.promise;
+    return { accepted: true, start };
+  } });
+  const project = await f.store.project(f.workspaceId);
+  await f.store.appendEvent(project, { type: 'message', from: 'user', text: 'Pending work', mentions: ['lead'], rootUserMessageId: 'pending' }, 'pending');
+  const receipt = { type: 'delivery' as const, messageId: 'pending', to: 'lead', auto: false };
+  await f.store.appendEvent(project, { ...receipt, status: 'queued' });
+  const scan = scanLanes(watch, f);
+  await entered.promise;
+  await f.store.appendEvent(project, { ...receipt, status: 'delivered' });
+  prepared.resolve();
+  await scan;
+  assert.equal(start.mock.callCount(), 0);
+  assert.equal(alert.mock.callCount(), 0);
 });
 
 test('a quota-blocked lane remains quiet while a healthy lane can remind', async t => {

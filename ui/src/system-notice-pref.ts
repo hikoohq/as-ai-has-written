@@ -3,12 +3,16 @@ import {
   classifyGroupSystemNotice,
   classifySecretarySystemNotice,
   LEGACY_PATROL_JSON_RE,
+  resolveGroupNoticeHideCategory,
+  resolveSecretaryNoticeHideCategory,
+  SYSTEM_NOTICE_HIDE_CATEGORIES,
   type GroupDeliveryHint,
   type GroupNoticeInput,
   type SecretaryNoticeInput,
+  type SystemNoticeHideCategory,
 } from "./system-notice-tiers.js";
 
-export { LEGACY_PATROL_JSON_RE };
+export { LEGACY_PATROL_JSON_RE, SYSTEM_NOTICE_HIDE_CATEGORIES, type SystemNoticeHideCategory };
 
 export const HIDDEN_DELIVERY_REASONS = new Set([
   "IDLE_REMINDER_CANCELLED",
@@ -150,11 +154,17 @@ export function messageSenderKey(msg: {
 }
 
 export const HIDE_SYSTEM_NOTICES_STORAGE_KEY = "written.hide-system-notices";
+export const HIDDEN_SYSTEM_NOTICE_CATEGORIES_STORAGE_KEY = "written.hidden-system-notice-categories";
+export const DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES: readonly SystemNoticeHideCategory[] = ["routine"];
+
+const VALID_HIDE_CATEGORY_SET = new Set<string>(SYSTEM_NOTICE_HIDE_CATEGORIES);
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
 type Listener = (hidden: boolean) => void;
+type CategoryListener = (categories: SystemNoticeHideCategory[]) => void;
 
 const listeners = new Set<Listener>();
+const categoryListeners = new Set<CategoryListener>();
 let boundWindow: Window | null = null;
 
 function defaultStorage(): StorageLike | null {
@@ -163,6 +173,17 @@ function defaultStorage(): StorageLike | null {
   } catch {
     return null;
   }
+}
+
+export function normalizeHiddenSystemNoticeCategories(raw: unknown): SystemNoticeHideCategory[] {
+  if (!Array.isArray(raw)) return [];
+  const chosen = new Set<SystemNoticeHideCategory>();
+  for (const item of raw) {
+    if (typeof item === "string" && VALID_HIDE_CATEGORY_SET.has(item)) {
+      chosen.add(item as SystemNoticeHideCategory);
+    }
+  }
+  return SYSTEM_NOTICE_HIDE_CATEGORIES.filter((cat) => chosen.has(cat));
 }
 
 export function readHideSystemNotices(storage: Pick<Storage, "getItem"> | null = defaultStorage()): boolean {
@@ -176,6 +197,26 @@ export function readHideSystemNotices(storage: Pick<Storage, "getItem"> | null =
   }
 }
 
+export function readHiddenSystemNoticeCategories(
+  storage: Pick<Storage, "getItem"> | null = defaultStorage(),
+): SystemNoticeHideCategory[] {
+  if (!storage) return [...DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES];
+  try {
+    const rawCategories = storage.getItem(HIDDEN_SYSTEM_NOTICE_CATEGORIES_STORAGE_KEY);
+    if (rawCategories !== null) {
+      try {
+        const parsed: unknown = JSON.parse(rawCategories);
+        if (Array.isArray(parsed)) return normalizeHiddenSystemNoticeCategories(parsed);
+      } catch {
+        // Malformed JSON falls back smoothly to legacy boolean preference.
+      }
+    }
+    return readHideSystemNotices(storage) ? [...DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES] : [];
+  } catch {
+    return [...DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES];
+  }
+}
+
 export function writeHideSystemNotices(hidden: boolean, storage: Pick<Storage, "setItem"> | null = defaultStorage()): void {
   if (!storage) return;
   try {
@@ -183,6 +224,21 @@ export function writeHideSystemNotices(hidden: boolean, storage: Pick<Storage, "
   } catch {
     // Ignore storage quota / security errors.
   }
+}
+
+export function writeHiddenSystemNoticeCategories(
+  categories: readonly SystemNoticeHideCategory[],
+  storage: Pick<Storage, "setItem"> | null = defaultStorage(),
+): SystemNoticeHideCategory[] {
+  const normalized = normalizeHiddenSystemNoticeCategories(categories);
+  if (!storage) return normalized;
+  try {
+    storage.setItem(HIDDEN_SYSTEM_NOTICE_CATEGORIES_STORAGE_KEY, JSON.stringify(normalized));
+    storage.setItem(HIDE_SYSTEM_NOTICES_STORAGE_KEY, normalized.length > 0 ? "1" : "0");
+  } catch {
+    // Ignore storage quota / security errors.
+  }
+  return normalized;
 }
 
 function emitHideSystemNotices(hidden: boolean): void {
@@ -195,18 +251,68 @@ function emitHideSystemNotices(hidden: boolean): void {
   }
 }
 
+function emitHiddenSystemNoticeCategories(categories: SystemNoticeHideCategory[]): void {
+  for (const listener of categoryListeners) {
+    try {
+      listener([...categories]);
+    } catch {
+      // Isolate listener errors.
+    }
+  }
+}
+
 function ensureStorageListener(): void {
   if (typeof window === "undefined" || boundWindow === window || typeof window.addEventListener !== "function") return;
   boundWindow = window;
   window.addEventListener("storage", (event) => {
-    if (event.key !== HIDE_SYSTEM_NOTICES_STORAGE_KEY && event.key !== null) return;
+    if (
+      event.key !== HIDE_SYSTEM_NOTICES_STORAGE_KEY &&
+      event.key !== HIDDEN_SYSTEM_NOTICE_CATEGORIES_STORAGE_KEY &&
+      event.key !== null
+    ) {
+      return;
+    }
     emitHideSystemNotices(readHideSystemNotices());
+    emitHiddenSystemNoticeCategories(readHiddenSystemNoticeCategories());
   });
 }
 
 export function setHideSystemNotices(hidden: boolean): void {
-  writeHideSystemNotices(hidden);
+  const storage = defaultStorage();
+  writeHideSystemNotices(hidden, storage);
+  let nextCategories: SystemNoticeHideCategory[];
+  if (storage && storage.getItem(HIDDEN_SYSTEM_NOTICE_CATEGORIES_STORAGE_KEY) !== null) {
+    const current = readHiddenSystemNoticeCategories(storage);
+    nextCategories = hidden
+      ? normalizeHiddenSystemNoticeCategories([...current, "routine"])
+      : [];
+    writeHiddenSystemNoticeCategories(nextCategories, storage);
+  } else {
+    nextCategories = hidden ? [...DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES] : [];
+  }
   emitHideSystemNotices(hidden);
+  emitHiddenSystemNoticeCategories(nextCategories);
+}
+
+export function setHiddenSystemNoticeCategories(categories: readonly SystemNoticeHideCategory[]): SystemNoticeHideCategory[] {
+  const normalized = writeHiddenSystemNoticeCategories(categories);
+  emitHiddenSystemNoticeCategories(normalized);
+  emitHideSystemNotices(normalized.length > 0);
+  return normalized;
+}
+
+export function toggleHiddenSystemNoticeCategory(category: SystemNoticeHideCategory): SystemNoticeHideCategory[] {
+  const current = readHiddenSystemNoticeCategories();
+  const next = current.includes(category)
+    ? current.filter((item) => item !== category)
+    : [...current, category];
+  return setHiddenSystemNoticeCategories(next);
+}
+
+export function hideSystemNoticeCategory(category: SystemNoticeHideCategory): SystemNoticeHideCategory[] {
+  const current = readHiddenSystemNoticeCategories();
+  if (current.includes(category)) return current;
+  return setHiddenSystemNoticeCategories([...current, category]);
 }
 
 export function subscribeHideSystemNotices(listener: Listener): () => void {
@@ -215,6 +321,44 @@ export function subscribeHideSystemNotices(listener: Listener): () => void {
   return () => {
     listeners.delete(listener);
   };
+}
+
+export function subscribeHiddenSystemNoticeCategories(listener: CategoryListener): () => void {
+  ensureStorageListener();
+  categoryListeners.add(listener);
+  return () => {
+    categoryListeners.delete(listener);
+  };
+}
+
+export function getSecretarySystemNoticeHideCategory(msg: SecretaryNoticeInput): SystemNoticeHideCategory | null {
+  return resolveSecretaryNoticeHideCategory(classifySecretarySystemNotice(msg));
+}
+
+export function getGroupSystemNoticeHideCategory(
+  msg: GroupNoticeInput,
+  deliveries?: readonly GroupDeliveryHint[],
+): SystemNoticeHideCategory | null {
+  return resolveGroupNoticeHideCategory(classifyGroupSystemNotice(msg, deliveries), msg.text);
+}
+
+export function isSecretarySystemNoticeHidden(
+  msg: SecretaryNoticeInput,
+  hiddenCategories: ReadonlySet<SystemNoticeHideCategory> | readonly SystemNoticeHideCategory[],
+): boolean {
+  const cat = getSecretarySystemNoticeHideCategory(msg);
+  if (!cat) return false;
+  return "has" in hiddenCategories ? hiddenCategories.has(cat) : hiddenCategories.includes(cat);
+}
+
+export function isGroupSystemNoticeHidden(
+  msg: GroupNoticeInput,
+  hiddenCategories: ReadonlySet<SystemNoticeHideCategory> | readonly SystemNoticeHideCategory[],
+  deliveries?: readonly GroupDeliveryHint[],
+): boolean {
+  const cat = getGroupSystemNoticeHideCategory(msg, deliveries);
+  if (!cat) return false;
+  return "has" in hiddenCategories ? hiddenCategories.has(cat) : hiddenCategories.includes(cat);
 }
 
 /**

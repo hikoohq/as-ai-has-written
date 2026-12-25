@@ -177,6 +177,7 @@ export interface SystemNoticeTier1StripProps {
     numbered?: boolean;
   };
   goto?: NoticeGotoAction;
+  hideAction?: { label: string; title?: string; onHide: () => void };
   markdown?: Omit<SystemNoticeMarkdownProps, "text">;
   footerExtra?: ReactNode;
 }
@@ -198,6 +199,7 @@ export const SystemNoticeTier1Strip = memo(function SystemNoticeTier1Strip({
   olderSection,
   drawer,
   goto,
+  hideAction,
   markdown,
   footerExtra,
 }: SystemNoticeTier1StripProps) {
@@ -375,14 +377,27 @@ export const SystemNoticeTier1Strip = memo(function SystemNoticeTier1Strip({
       <div className="sn-t1-line">
         <span className="sn-t1-rule" aria-hidden="true" />
         {wholeInteractive ? (
-          <button
-            type="button"
-            className={`sn-t1-strip is-interactive${variantClass}`}
-            aria-expanded={drawerOpen}
-            onClick={() => setDrawerOpen((v) => !v)}
-          >
-            {stripBody}
-          </button>
+          <>
+            <button
+              type="button"
+              className={`sn-t1-strip is-interactive${variantClass}`}
+              aria-expanded={drawerOpen}
+              onClick={() => setDrawerOpen((v) => !v)}
+            >
+              {stripBody}
+            </button>
+            {hideAction && (
+              <button
+                type="button"
+                className="sn-hide-type-btn sn-hide-type-btn--strip"
+                data-action="hide-notice-category"
+                title={hideAction.title ?? hideAction.label}
+                onClick={hideAction.onHide}
+              >
+                {hideAction.label}
+              </button>
+            )}
+          </>
         ) : (
           <div className={`sn-t1-strip${variantClass}`}>
             {stripBody}
@@ -406,6 +421,17 @@ export const SystemNoticeTier1Strip = memo(function SystemNoticeTier1Strip({
               >
                 <span>{toggleLabel}</span>
                 <FoldChevron />
+              </button>
+            )}
+            {hideAction && (
+              <button
+                type="button"
+                className="sn-hide-type-btn sn-hide-type-btn--strip"
+                data-action="hide-notice-category"
+                title={hideAction.title ?? hideAction.label}
+                onClick={hideAction.onHide}
+              >
+                {hideAction.label}
               </button>
             )}
           </div>
@@ -448,6 +474,7 @@ export interface SystemNoticeTier2CardProps {
   collapsible?: boolean;
   highlighted?: boolean;
   goto?: NoticeGotoAction;
+  hideAction?: { label: string; title?: string; onHide: () => void };
   markdown?: Omit<SystemNoticeMarkdownProps, "text">;
   children?: ReactNode;
   footerExtra?: ReactNode;
@@ -467,6 +494,7 @@ export const SystemNoticeTier2Card = memo(function SystemNoticeTier2Card({
   collapsible = false,
   highlighted = false,
   goto,
+  hideAction,
   markdown,
   children,
   footerExtra,
@@ -501,6 +529,17 @@ export const SystemNoticeTier2Card = memo(function SystemNoticeTier2Card({
           <time className="sn-card-time" dateTime={ts}>
             {formatTime(ts)}
           </time>
+          {hideAction && (
+            <button
+              type="button"
+              className="sn-hide-type-btn"
+              data-action="hide-notice-category"
+              title={hideAction.title ?? hideAction.label}
+              onClick={hideAction.onHide}
+            >
+              {hideAction.label}
+            </button>
+          )}
         </div>
 
         {bodyText.trim().length > 0 && (
@@ -572,6 +611,7 @@ export interface SystemNoticeTier3AlertCardProps {
   bodyText: string;
   highlighted?: boolean;
   goto?: NoticeGotoAction;
+  hideAction?: { label: string; title?: string; onHide: () => void };
   onOpenWorkspaceSettings?: () => void;
   markdown?: Omit<SystemNoticeMarkdownProps, "text">;
   children?: ReactNode;
@@ -591,6 +631,7 @@ export const SystemNoticeTier3AlertCard = memo(function SystemNoticeTier3AlertCa
   bodyText,
   highlighted = false,
   goto,
+  hideAction,
   onOpenWorkspaceSettings,
   markdown,
   children,
@@ -625,6 +666,17 @@ export const SystemNoticeTier3AlertCard = memo(function SystemNoticeTier3AlertCa
           <time className="sn-card-time" dateTime={ts}>
             {formatTime(ts)}
           </time>
+          {hideAction && (
+            <button
+              type="button"
+              className="sn-hide-type-btn"
+              data-action="hide-notice-category"
+              title={hideAction.title ?? hideAction.label}
+              onClick={hideAction.onHide}
+            >
+              {hideAction.label}
+            </button>
+          )}
         </div>
 
         {bodyText.trim().length > 0 && (

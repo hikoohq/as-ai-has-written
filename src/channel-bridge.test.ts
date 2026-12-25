@@ -185,6 +185,76 @@ test('WeChat first-reply setup is distinguished from an unconfirmed delivery', a
   }
 });
 
+test('WeChat reply-window alerts suppress only definite repeat failures and reset on recovery', async t => {
+  const pluginId = 'hikoo.channel-wechat', accountId = 'default', externalChatId = 'private';
+  const target = { kind: 'secretary' }, failures: string[] = [];
+  const started = deferred(), release = deferred();
+  const host = fixtureHost(async (method, input) => {
+    if (method === 'channel.status') return { accounts: [{ accountId, enabled: true, bindings: [{ externalChatId, target }] }] };
+    if (input?.text === 'success') return { delivered: true, externalMessageIds: ['sent'] };
+    if (input?.text === 'partial') throw unavailable('partial', {
+      code: 'WECHAT_CONTEXT_MISSING', deliveredExternalMessageIds: ['part'], deliveryUncertain: false,
+    });
+    if (input?.text === 'unknown') throw unavailable('unknown', { code: 'WECHAT_CONTEXT_MISSING', deliveryUncertain: true });
+    if (input?.text === 'held') {
+      started.resolve();
+      await release.promise;
+    }
+    throw failedPrecondition('private provider response', {
+      code: input?.text === 'token' ? 'WECHAT_CONTEXT_TOKEN_REJECTED' : 'WECHAT_CONTEXT_MISSING', deliveryUncertain: false,
+    });
+  }, { listCapabilityProviders: name => name === CHANNEL_PROVIDER_CAPABILITY ? [{ pluginId, capability: { name, version: 1 } }] : [] });
+  const bridge = new ChannelBridge(fixtureContext('', host), createEventBus(host, 'main'),
+    channelPort([{ id: 'primary', enabled: true, identity: 'worker' }], async (_id, reason) => { failures.push(reason); }), () => undefined);
+  t.after(() => { release.resolve(); bridge.dispose(); });
+  const send = (text: string) => bridge.sendSecretaryMessage('primary', text);
+  const inbound = () => bridge.inbound({ accountId, externalChatId, externalMessageId: 'inbound', text: 'Hello', target },
+    { callerKind: 'plugin', callerId: pluginId });
+
+  for (const reply of ['token', 'missing', 'missing']) await send(reply);
+  assert.equal(failures.length, 1);
+  assert.match(failures[0], /2 小时回复窗口.*重复提醒/);
+  for (const reply of ['partial', 'partial', 'unknown', 'unknown']) await send(reply);
+  assert.equal(failures.filter(reason => /前 1 段已发到/.test(reason)).length, 2);
+  assert.equal(failures.filter(reason => /暂时无法确认/.test(reason)).length, 2);
+
+  const late = send('held');
+  await started.promise;
+  await inbound();
+  release.resolve();
+  await late;
+  const afterInbound = failures.length;
+  await send('missing');
+  assert.equal(failures.length, afterInbound + 1, 'an old delivery result must not restore suppression after an inbound message');
+  assert.deepEqual((await send('success')).deliveredChannels.length, 1);
+  await send('missing');
+  assert.equal(failures.length, afterInbound + 2);
+  bridge.refresh(pluginId, accountId);
+  await send('missing');
+  assert.equal(failures.length, afterInbound + 3);
+});
+
+test('WeChat account failures coalesce across private chats and recovery clears only that account', async t => {
+  const pluginId = 'hikoo.channel-wechat', target = { kind: 'secretary' }, failures: string[] = [];
+  const host = fixtureHost(method => {
+    if (method === 'channel.status') return { accounts: ['one', 'two'].map(accountId => ({ accountId, label: accountId, enabled: true,
+      bindings: ['first', 'second'].map(externalChatId => ({ externalChatId, target })) })) };
+    throw failedPrecondition('expired', { code: 'WECHAT_SESSION_EXPIRED', deliveryUncertain: false });
+  }, { listCapabilityProviders: name => name === CHANNEL_PROVIDER_CAPABILITY ? [{ pluginId, capability: { name, version: 1 } }] : [] });
+  const bridge = new ChannelBridge(fixtureContext('', host), createEventBus(host, 'main'),
+    channelPort([{ id: 'primary', enabled: true, identity: 'worker' }], async (_id, reason) => { failures.push(reason); }), () => undefined);
+  t.after(() => bridge.dispose());
+  const send = () => bridge.sendSecretaryMessage('primary', 'reply');
+  await send();
+  await send();
+  assert.equal(failures.length, 2);
+  await bridge.inbound({ accountId: 'one', externalChatId: 'second', externalMessageId: 'new', text: 'Hello', target },
+    { callerKind: 'plugin', callerId: pluginId });
+  await send();
+  assert.equal(failures.length, 3);
+  assert.match(failures[2], / · one · /);
+});
+
 test('cold channels ignore retired bindings and stay asleep after worker exit', async t => {
   const home = await mkdtemp(join(tmpdir(), 'channel-')), directory = join(home, 'channels'), pluginId = 'hikoo.channel-telegram';
   t.after(() => rm(home, { recursive: true, force: true })); await mkdir(directory);

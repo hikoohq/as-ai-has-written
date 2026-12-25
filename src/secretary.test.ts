@@ -19,7 +19,7 @@ import { IdleWatcher } from './idle-watch.js';
 import { PrivateCommands } from './private-commands.js';
 import { MAX_STEPS, readProgress, writeProgressPatch } from './progress.js';
 import { GatewayQuota, quotaBucketLabel } from './quota.js';
-import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_SCHEDULE_RULE, pair, SECRETARY_DISPATCH_ONLY_RULE,
+import { deliveries, idleWatchNotice, INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_SCHEDULE_RULE, pair, resolveFallbackRef, SECRETARY_DISPATCH_ONLY_RULE,
   SECRETARY_OUTBOUND_FILES_RULE, SECRETARY_TOOL_DISCOVERY_RULE, type Message } from './rules.js';
 import { SecretaryFallback } from './secretary-fallback.js';
 import { SecretarySlot } from './secretary-session.js';
@@ -1182,6 +1182,37 @@ test('secretary refuses dispatch-only bindings and can disable existing bindings
   assert.equal((await f.state('legacy')).config.enabled, false);
   assert.equal(f.called('sessions.open').length, 0);
 });
+
+test('secretary fallback uses a saved native engine and skips dispatch-only backups at runtime', async t => {
+  const secretaryId = 'chief', f = await fixture(t, { [secretaryId]: {} }), home = dirname(f.dir);
+  for (const [id, targetId] of [['native-backup', 'native-cli'], ['dispatch-backup', 'dispatch-cli'], ['replacement', 'dispatch-cli']]) {
+    await writeResource(home, 'harness', id, { specVersion: '1', id, targetId, entryPath: process.execPath });
+  }
+  const resources = await Promise.all([readResource(home, 'harness', 'native-backup'), readResource(home, 'harness', 'replacement'),
+    readResource(home, 'identity', 'replacement')]);
+  assert.deepEqual(resolveFallbackRef(resources, 'native-backup'), { harness: 'native-backup' });
+  assert.deepEqual(resolveFallbackRef(resources, 'replacement'), { identity: 'replacement' });
+  let dispatchOnly = true;
+  t.mock.method(Members.prototype, 'adapters', async () => [
+    { targetId: 'test-cli', capabilities: {} },
+    { targetId: 'native-cli', capabilities: {} },
+    { targetId: 'dispatch-cli', capabilities: { dispatchOnly } },
+  ]);
+  const fallbackIdentities = ['dispatch-backup', 'native-backup'];
+  const configure = () => f.secretary(secretaryId, 'configure', { fallbackIdentities });
+  await assert.rejects(configure(), { code: 'NOT_SUPPORTED', details: { code: 'DISPATCH_ONLY_UNSUPPORTED', targetId: 'dispatch-cli' } });
+  dispatchOnly = false;
+  assert.deepEqual((await configure()).config.fallbackIdentities, fallbackIdentities);
+  await f.start(secretaryId);
+  dispatchOnly = true;
+  await assert.rejects(f.secretary(secretaryId, 'fallback.apply', { identityId: 'dispatch-backup' }),
+    { details: { code: 'FALLBACK_RECOMMENDATION_CHANGED', secretaryId } });
+  await f.secretary(secretaryId, 'fallback.apply');
+  const { config } = await f.state(secretaryId);
+  assert.deepEqual([config.identity, config.harness, config.fallbackOrigin], [undefined, 'native-backup', { identity: 'worker' }]);
+  assert.equal(f.called('sessions.open').at(-1)?.harness, 'native-backup');
+});
+
 test('secretary native candidates paginate the saved engine and exclude another secretary’s binding', async t => {
   const f = await fixture(t, { first: {}, second: {} });
   await f.secretary('second', 'session.attach', { nativeSessionId: 'thread', cwd: f.root });
@@ -2117,8 +2148,12 @@ test('session alerts use display names and resolve when the secretary starts aga
   f.live.delete(memberSessionId);
   f.emit(memberSessionId, { type: 'session-closed', reason: 'Fixture disconnected.' });
   await until(() => f.called('notifications.upsert').some(params => params.dedupKey === memberKey));
-  assert.equal(f.called('notifications.upsert').find(params => params.dedupKey === memberKey)?.body,
-    '项目组「Project」的成员「Lead」会话需要检查。');
+  const memberNotice = f.called('notifications.upsert').find(params => params.dedupKey === memberKey);
+  assert.equal(memberNotice?.body, '项目组「Project」的成员「Lead」会话需要检查。');
+  assert.deepEqual(memberNotice?.actions, [{ kind: 'navigate', label: '查看群聊',
+    payload: { pageId: 'written-chat', section: 'chat', workspaceId: 'main' } }]);
+  await f.rpc('members.start', { workspaceId: 'main', memberId: 'lead' });
+  await until(() => f.called('notifications.resolve').some(params => params.dedupKey === memberKey));
   const { session } = await f.start('chief');
   const sessionId = session.sessionId!;
   const dedupKey = 'system:written:session:secretary:chief';
@@ -2129,9 +2164,56 @@ test('session alerts use display names and resolve when the secretary starts aga
   assert.equal(notice.category, 'system');
   assert.equal(notice.body, '秘书「助理 · Worker」的会话需要检查。');
   assert.deepEqual(notice.actions, [{ kind: 'navigate', label: '查看秘书',
-    payload: { pageId: 'written-secretary', section: 'secretary', secretaryId: 'chief' } }]);
+    payload: { pageId: 'written-chat', section: 'chat', secretaryId: 'chief' } }]);
   await f.start('chief');
   await until(() => f.called('notifications.resolve').some(params => params.dedupKey === dedupKey));
+});
+
+test('a secretary escalation opens the secretary conversation and resolves when the group resumes', async t => {
+  const f = await fixture(t, { chief: {} }), workspaceId = 'main', secretaryId = 'chief';
+  await f.bind(secretaryId, workspaceId);
+  const { session } = await f.start(secretaryId);
+  const notify = (summary: string) => f.tool(session.recordId!, 'escalate_to_user', { workspaceId, summary });
+  const key = 'system:written:idle:main:secretary:chief';
+  const notices = () => f.called('notifications.upsert').filter(row => row.dedupKey === key);
+  const resolved = () => f.called('notifications.resolve').filter(row => row.dedupKey === key);
+  await notify('Please review the pending release');
+  await until(() => notices().length === 1);
+  assert.deepEqual(notices()[0].actions, [{ kind: 'navigate', label: '查看秘书',
+    payload: { pageId: 'written-chat', section: 'chat', secretaryId } }]);
+  await f.rpc('chat.send', { workspaceId, text: 'Release reviewed.' });
+  await until(() => resolved().length === 1);
+  await notify('Please confirm the launch');
+  await until(() => notices().length === 2);
+  await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'paused' });
+  await until(() => resolved().length === 2);
+});
+
+test('an L2 idle notification follows a secretary handoff and resolves on dismissal', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = await fixture(t, { chief: {} }), workspaceId = 'main', secretaryId = 'chief', escalatedId = 'current-alert';
+  await f.bind(secretaryId, workspaceId);
+  const { session } = await f.start(secretaryId);
+  await f.rpc('members.start', { workspaceId, memberId: 'lead' });
+  const timestamp = Date.now(), cycleId = 'current-cycle', { events } = workspacePaths(f.root);
+  const previous = (await f.rpc<{ events: GroupEvent[] }>('chat.list', { workspaceId })).events.at(-1)?.seq ?? 0;
+  await appendEvent(events, { id: escalatedId, seq: previous + 1, ts: new Date(timestamp).toISOString(), type: 'message', from: 'system',
+    text: 'Waited for group activity', mentions: [], rootUserMessageId: escalatedId, xIdleWatch: { cycleId, level: 2, recipient: 'secretary', secretaryId } });
+  await writeJsonAtomic(join(dirname(events), 'idle-watch.json'), {
+    cycleId, idleSinceMs: timestamp - 600_000, startSeq: previous, leadReminderId: null,
+    leadNotifiedAt: null, escalatedId, escalatedAt: timestamp, recipient: 'secretary', secretaryId, userAlertDismissedAt: null,
+  });
+  const key = 'system:written:idle:main';
+  const alerts = () => f.called('notifications.upsert').filter(row => row.dedupKey === key);
+  t.mock.timers.tick(15_000);
+  await until(() => alerts().length === 1);
+  assert.deepEqual(alerts()[0].actions, [{ kind: 'navigate', label: '查看项目组', payload: { pageId: 'written-chat', section: 'chat', workspaceId } }]);
+  await f.tool(session.recordId!, 'escalate_to_user', { workspaceId, escalatedId, summary: 'Needs attention' });
+  await until(() => alerts().length === 2);
+  assert.deepEqual(alerts()[1].actions, [{ kind: 'navigate', label: '查看秘书', payload: { pageId: 'written-chat', section: 'chat', secretaryId } }]);
+  assert.notEqual(alerts()[0].fingerprint, alerts()[1].fingerprint);
+  await f.rpc('idle.dismiss', { workspaceId, escalatedId });
+  await until(() => f.called('notifications.resolve').some(row => row.dedupKey === key));
 });
 
 test('live secretary adoption applies buffered starts, terminal events and commands in order', async t => {

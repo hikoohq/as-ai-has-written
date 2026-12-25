@@ -935,6 +935,7 @@ export class Secretary {
         finally { reconcileFallback(); }
       });
       if (disabled || groupOperationsDisabled || (old.autoEscalateIdle !== false && config.autoEscalateIdle === false)) {
+        if (disabled || groupOperationsDisabled) this.idleWatch.clearSecretaryNotices(id);
         const groups = await this.managedGroups(id);
         for (const workspaceId of groups) await slot.cancelEscalationTurns(workspaceId);
         const reason = disabled ? '秘书已停用' : groupOperationsDisabled
@@ -1105,6 +1106,7 @@ export class Secretary {
       try { await finishStop(); }
       finally { await afterDelete?.(); }
     }
+    this.idleWatch.clearSecretaryNotices(id);
     return { deleted: true, ...(selfDelete && { selfDeleted: true }), chiefSecretaryId: nextChiefId ?? null,
       ...(unboundChannels.length && { unboundChannels }) };
   }

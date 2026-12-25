@@ -1,9 +1,10 @@
-import { useMemo } from "react";
-import { Field, targetLabel, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { useCallback, useMemo, useRef } from "react";
+import { Button, Field, targetLabel, usePaperToast, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
 import { formatIdentityDisplayName } from "./identity-jump.js";
 import {
   appendFallbackIdentity,
+  filterFallbackCandidateIdentities,
   indexFallbackIdentityCatalog,
   isActiveFallbackCandidate,
   MAX_FALLBACK_IDENTITIES,
@@ -48,31 +49,65 @@ export function MemberFallbackChainField({
   onChange,
 }: MemberFallbackChainFieldProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const { quotaMap, quotaAccounts, adapterCapabilities, openQuickDerive } = useWrittenIdentityContext();
 
   const primaryIdentityId = resolvePrimaryIdentityId({ identityRef, fallbackOrigin });
   const primaryFallbackKey = resolvePrimaryFallbackKey({ identityRef, fallbackOrigin });
+
+  const latestRef = useRef({
+    fallbackIdentities,
+    primaryFallbackKey,
+    interactiveOnly,
+    adapterCapabilities,
+    onChange,
+  });
+  latestRef.current = {
+    fallbackIdentities,
+    primaryFallbackKey,
+    interactiveOnly,
+    adapterCapabilities,
+    onChange,
+  };
+
+  const handleQuickDerive = useCallback(() => {
+    openQuickDerive((created) => {
+      const latest = latestRef.current;
+      if (
+        latest.interactiveOnly &&
+        created.targetId &&
+        latest.adapterCapabilities?.[created.targetId]?.dispatchOnly === true
+      ) {
+        toast.push({
+          tone: "error",
+          text: t(
+            "written.fallback.chain.quickDeriveDispatchOnly",
+            "刚派生的身份属于「仅群聊派发」桌面适配器，不可作为秘书替补；身份已创建但未加入降级梯队。",
+          ),
+        });
+        return;
+      }
+      latest.onChange(
+        appendFallbackIdentity(latest.fallbackIdentities, created.id, latest.primaryFallbackKey),
+      );
+    });
+  }, [openQuickDerive, toast]);
 
   const identitiesByFallbackId = useMemo(
     () => indexFallbackIdentityCatalog(identities),
     [identities],
   );
 
-  const selectedSet = useMemo(() => new Set(fallbackIdentities), [fallbackIdentities]);
-
   const candidateOptions = useMemo(() => {
-    const eligible = identities.filter((item) => {
-      const id = resolveFallbackCandidateId(item);
-      if (!id) return false;
-      // Preserve backend precedence: when a saved identity shares a harness ID, only offer the saved identity.
-      if (identitiesByFallbackId.get(id) !== item) return false;
-      if (primaryFallbackKey && id === primaryFallbackKey) return false;
-      if (selectedSet.has(id)) return false;
-      if (interactiveOnly && isDispatchOnlyIdentity(item, adapterCapabilities)) return false;
-      return true;
+    const eligible = filterFallbackCandidateIdentities({
+      identities,
+      primaryFallbackKey,
+      selectedFallbacks: fallbackIdentities,
+      interactiveOnly,
+      adapterCapabilities,
     });
     return toIdentityOptions(eligible, quotaMap, (item) => resolveFallbackCandidateId(item), quotaAccounts);
-  }, [identities, identitiesByFallbackId, primaryFallbackKey, selectedSet, quotaMap, quotaAccounts, interactiveOnly, adapterCapabilities]);
+  }, [identities, primaryFallbackKey, fallbackIdentities, quotaMap, quotaAccounts, interactiveOnly, adapterCapabilities]);
 
   const atLimit = fallbackIdentities.length >= MAX_FALLBACK_IDENTITIES;
 
@@ -349,39 +384,67 @@ export function MemberFallbackChainField({
           <li className="written-fb-tier-seg written-fb-tier-seg--add">
             <span className="written-fb-tier-arrow" aria-hidden="true">→</span>
             <div className="written-fb-chain-picker written-fb-tier-add-card">
-              <IdentitySelect
-                size="small"
-                options={candidateOptions}
-                value=""
-                disabled={disabled || atLimit}
-                placeholder={
-                  atLimit
-                    ? t("written.fallback.chain.limitReached", "已达上限（最多 8 位替补）")
-                    : candidateOptions.length === 0
-                      ? t("written.fallback.chain.noMoreCandidates", "暂无可添加的替补身份")
-                      : t("written.fallback.chain.addBackupCard", "+ 添加替补")
-                }
-                emptyHint={
-                  interactiveOnly
-                    ? t("written.fallback.chain.emptyHintSecretary", "可选择本机原生引擎或已配置命名身份，也可直接快速派生新身份")
-                    : t("written.fallback.chain.emptyHint", "可选择本机原生引擎或已配置命名身份，也可直接快速派生新身份")
-                }
-                footerAction={
-                  !disabled && !atLimit
-                    ? {
-                        label: t("written.fallback.chain.quickDerive", "+ 快速派生身份"),
-                        onClick: () =>
-                          openQuickDerive((created) => {
-                            onChange(appendFallbackIdentity(fallbackIdentities, created.id, primaryFallbackKey));
-                          }),
-                      }
-                    : undefined
-                }
-                onChange={(pickedId) => {
-                  if (!pickedId) return;
-                  onChange(appendFallbackIdentity(fallbackIdentities, pickedId, primaryFallbackKey));
-                }}
-              />
+              {atLimit ? (
+                <span className="written-fb-empty-derive-hint">
+                  {t("written.fallback.chain.limitReached", "已达上限（最多 8 位替补）")}
+                </span>
+              ) : candidateOptions.length === 0 ? (
+                <div className="written-fb-empty-derive">
+                  <Button
+                    size="small"
+                    variant="default"
+                    className="written-fb-quick-derive-cta"
+                    data-action="fallback-quick-derive"
+                    disabled={disabled}
+                    onClick={handleQuickDerive}
+                  >
+                    {t("written.fallback.chain.quickDerive", "+ 快速派生身份")}
+                  </Button>
+                  <span className="written-fb-empty-derive-hint">
+                    {t(
+                      "written.fallback.chain.emptyDeriveHint",
+                      "暂无其他可用替补，可直接基于本机引擎派生新身份",
+                    )}
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <IdentitySelect
+                    size="small"
+                    options={candidateOptions}
+                    value=""
+                    disabled={disabled}
+                    placeholder={t("written.fallback.chain.addBackupCard", "+ 添加替补")}
+                    emptyHint={
+                      interactiveOnly
+                        ? t("written.fallback.chain.emptyHintSecretary", "可选择本机原生引擎或已配置命名身份，也可直接快速派生新身份")
+                        : t("written.fallback.chain.emptyHint", "可选择本机原生引擎或已配置命名身份，也可直接快速派生新身份")
+                    }
+                    footerAction={
+                      !disabled
+                        ? {
+                            label: t("written.fallback.chain.quickDerive", "+ 快速派生身份"),
+                            onClick: handleQuickDerive,
+                          }
+                        : undefined
+                    }
+                    onChange={(pickedId) => {
+                      if (!pickedId) return;
+                      onChange(appendFallbackIdentity(fallbackIdentities, pickedId, primaryFallbackKey));
+                    }}
+                  />
+                  {!disabled && (
+                    <button
+                      type="button"
+                      className="written-fb-quick-derive-link"
+                      data-action="fallback-quick-derive"
+                      onClick={handleQuickDerive}
+                    >
+                      {t("written.fallback.chain.quickDerive", "+ 快速派生身份")}
+                    </button>
+                  )}
+                </>
+              )}
             </div>
           </li>
         </ol>

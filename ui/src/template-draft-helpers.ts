@@ -1,5 +1,10 @@
-import { deepEqualSlice, type ActionMenuItem } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  deepEqualSlice,
+  formatGroupTemplateModelSummary,
+  type ActionMenuItem,
+} from "@hikoo-core/ai-weaver-ui/react";
 import { t } from "./i18n.js";
+import type { TemplatePendingSetupSummary } from "./pending-setup.js";
 import {
   decodeIdentityRef,
   resolveMemberNamesForSave,
@@ -283,4 +288,71 @@ export function mergeSavedTemplateItem(
     ...(market ? { market } : {}),
     ...(marketCategories ? { marketCategories } : {}),
   };
+}
+
+/**
+ * Extracts a concise, deduplicated list of primary models used/recommended by a local group template (#100).
+ * Reads bound local identity models first, then falls back to `identityHint.model`, capping at `maxModels` + `+N`.
+ */
+export function summarizeTemplateCardModels(
+  members: readonly GroupMember[],
+  identities: readonly IdentityOption[],
+  maxModels = 3,
+): string[] {
+  const byIdentityId = new Map<string, IdentityOption>();
+  const byHarnessId = new Map<string, IdentityOption>();
+  for (const item of identities) {
+    if (item.ref?.identity?.trim() && !byIdentityId.has(item.ref.identity.trim())) {
+      byIdentityId.set(item.ref.identity.trim(), item);
+    }
+    const hId = item.ref?.harness?.trim() || item.harnessId?.trim();
+    if (hId && !byHarnessId.has(hId)) byHarnessId.set(hId, item);
+  }
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const member of members) {
+    const matched = member.identity?.trim()
+      ? byIdentityId.get(member.identity.trim())
+      : member.harness?.trim()
+        ? byHarnessId.get(member.harness.trim())
+        : undefined;
+    const rawModel = matched?.model?.trim() || member.identityHint?.model?.trim() || "";
+    if (!rawModel) continue;
+    const key = rawModel.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(rawModel);
+  }
+  if (unique.length <= maxModels) return unique;
+  return [...unique.slice(0, maxModels), `+${unique.length - maxModels}`];
+}
+
+/**
+ * Formats a local group template card's plain-language summary and concise model/readiness line (#100):
+ * - When `description` is blank, never concatenates internal member nicknames;
+ * - Combines extracted model overview with pending / fallback-ready seat status.
+ */
+export function formatTemplateCardOverview(params: {
+  description?: string;
+  members: readonly GroupMember[];
+  identities: readonly IdentityOption[];
+  pendingSetup: TemplatePendingSetupSummary;
+  en: boolean;
+}): { summary: string; compositionText?: string; models: string[] } {
+  const summary =
+    params.description?.trim() ||
+    t("written.templates.defaultSummary", "包含 {n} 个协作岗位，可直接实例化为独立项目组。", {
+      n: params.members.length,
+    });
+  const models = summarizeTemplateCardModels(params.members, params.identities, 3);
+  const modelText = formatGroupTemplateModelSummary(models, params.en);
+  const seatStatus = params.pendingSetup.hasPending
+    ? params.pendingSetup.hasBlocked
+      ? t("written.templates.seatPendingShort", "待配 {n} 席", { n: params.pendingSetup.blockedCount })
+      : t("written.templates.seatFallbackReadyShort", "替补就绪 {n} 席", {
+          n: params.pendingSetup.fallbackReadyCount,
+        })
+    : undefined;
+  const compositionText = [modelText, seatStatus].filter(Boolean).join(" · ") || undefined;
+  return { summary, compositionText, models };
 }

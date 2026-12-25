@@ -3,6 +3,15 @@ import type { ChatMessage, DeliveryEvent, SecretaryMessage } from "./types.js";
 
 export type SystemNoticeTier = 1 | 2 | 3 | 4;
 
+export const SYSTEM_NOTICE_HIDE_CATEGORIES = [
+  "routine",
+  "channel-delivery",
+  "handoff",
+  "collab",
+] as const;
+
+export type SystemNoticeHideCategory = (typeof SYSTEM_NOTICE_HIDE_CATEGORIES)[number];
+
 export type SecretaryNoticeVariant =
   | "auto-action"
   | "manual-action"
@@ -134,6 +143,51 @@ const GROUP_IDLE_ROUTINE_RE =
   /^(?:空闲提醒|空闲复提醒)\s*·|^项目组全员已空闲\s+\d+\s+分钟，请确认进展/;
 const GROUP_FALLBACK_HANDOFF_RE =
   /已(?:自动|手动)?切换至备选身份|建议切换至备选身份|已(?:自动)?切回原身份|原身份.+已恢复|当前身份额度已恢复|^成员会话已换代\s*·/;
+const GROUP_NEVER_HIDE_COLLAB_RE = /用户已批准|组队方案/;
+const GROUP_LIFECYCLE_COLLAB_RE =
+  /自动收口|已暂停闲置成员|项目组已(?:创建|暂停|恢复|归档|结项|重新打开|启用|停用)|成员.*已(?:加入|添加|移除|启动|停止|重启|启用|停用|更新)|空闲监控已|泳道.*已更新/;
+
+function isHideableGroupCollabNotice(text: string): boolean {
+  if (!text || GROUP_NEVER_HIDE_COLLAB_RE.test(text)) return false;
+  return GROUP_LIFECYCLE_COLLAB_RE.test(text);
+}
+
+export function resolveSecretaryNoticeHideCategory(
+  classification: Pick<SecretaryNoticeClassification, "subtype"> | null | undefined,
+): SystemNoticeHideCategory | null {
+  if (!classification) return null;
+  switch (classification.subtype) {
+    case "patrol":
+    case "scheduled-task":
+      return "routine";
+    case "channel-delivery-failed":
+      return "channel-delivery";
+    case "recovery":
+      return "handoff";
+    case "action-auto":
+      return "collab";
+    default:
+      return null;
+  }
+}
+
+export function resolveGroupNoticeHideCategory(
+  classification: Pick<GroupNoticeClassification, "subtype"> | null | undefined,
+  text?: string,
+): SystemNoticeHideCategory | null {
+  if (!classification) return null;
+  switch (classification.subtype) {
+    case "scheduled-wake":
+    case "idle-routine":
+      return "routine";
+    case "fallback-handoff":
+      return "handoff";
+    case "lifecycle-collab":
+      return isHideableGroupCollabNotice((text ?? "").trim()) ? "collab" : null;
+    default:
+      return null;
+  }
+}
 
 export function resolveActionResultStatus(
   msg: Partial<Pick<SecretaryMessage, "actionResult" | "text">>,

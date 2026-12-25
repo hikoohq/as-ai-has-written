@@ -77,10 +77,16 @@ import { ProgressBar } from "./ProgressBar.js";
 import { ProgressEditorDrawer } from "./ProgressEditorDrawer.js";
 import {
   collectFullyCancelledMessageIds,
+  DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES,
+  getGroupSystemNoticeHideCategory,
   HIDDEN_DELIVERY_REASONS,
-  isGroupSystemNotice,
+  type SystemNoticeHideCategory,
 } from "./system-notice-pref.js";
-import { buildHideSystemNoticesMenuItem, useHideSystemNotices } from "./SystemNoticeToggle.js";
+import {
+  SystemNoticeToggle,
+  buildHideSystemNoticesMenuItem,
+  useHiddenSystemNoticeCategories,
+} from "./SystemNoticeToggle.js";
 import { t } from "./i18n.js";
 import { readQuoteDraft, saveQuoteDraft } from "./composer-drafts.js";
 import { appendDraftQuote, type DraftQuoteItem } from "./quote-helpers.js";
@@ -233,7 +239,15 @@ export function GroupWorkspaceView({
   const [progressFocus, setProgressFocus] = useState<{ query: string; seq: number } | null>(null);
   const [startConfirm, setStartConfirm] = useState<StartConfirmRequest | null>(null);
   const [confirmingStart, setConfirmingStart] = useState(false);
-  const [hideSystemNotices, setHideSystemNotices] = useHideSystemNotices();
+  const {
+    hiddenCategories: hiddenNoticeCategories,
+    hiddenSet: hiddenNoticeCategorySet,
+    hasHiddenCategories: hideSystemNotices,
+    toggleCategory: toggleHiddenNoticeCategory,
+    hideCategory: hideNoticeCategory,
+    showAll: showAllSystemNotices,
+    setCategories: setHiddenNoticeCategories,
+  } = useHiddenSystemNoticeCategories();
   const { maybePromptHistorian, historianDialog } = useHistorianClosePrompt(onStatus, onNavigateSection);
 
   const data = useWorkspaceData({
@@ -607,8 +621,7 @@ export function GroupWorkspaceView({
     [groups, workspaceId],
   );
 
-  const hiddenSystemCount = useMemo(() => {
-    if (!hideSystemNotices) return 0;
+  const { hiddenSystemCount, noticeCategoryCounts } = useMemo(() => {
     const events = timelineChat?.events ?? [];
     const latestDelivery = new Map<string, Extract<(typeof events)[number], { type: "delivery" }>>();
     for (const ev of events) {
@@ -622,14 +635,17 @@ export function GroupWorkspaceView({
       list.push(del);
       byMsg.set(del.messageId, list);
     }
-    let count = 0;
+    const counts: Partial<Record<SystemNoticeHideCategory, number>> = {};
+    let hiddenCount = 0;
     for (const ev of events) {
-      if (ev.type === "message" && !cancelledIds.has(ev.id) && isGroupSystemNotice(ev, byMsg.get(ev.id))) {
-        count += 1;
-      }
+      if (ev.type !== "message" || cancelledIds.has(ev.id)) continue;
+      const cat = getGroupSystemNoticeHideCategory(ev, byMsg.get(ev.id));
+      if (!cat) continue;
+      counts[cat] = (counts[cat] ?? 0) + 1;
+      if (hiddenNoticeCategorySet.has(cat)) hiddenCount += 1;
     }
-    return count;
-  }, [timelineChat?.events, hideSystemNotices]);
+    return { hiddenSystemCount: hiddenCount, noticeCategoryCounts: counts };
+  }, [timelineChat?.events, hiddenNoticeCategorySet]);
 
   const openMemberContext = useCallback((memberId: string) => {
     clearSeatResumeBusyNotice();
@@ -1272,7 +1288,10 @@ export function GroupWorkspaceView({
     buildHideSystemNoticesMenuItem(
       hideSystemNotices,
       hiddenSystemCount,
-      () => setHideSystemNotices((prev) => !prev),
+      () =>
+        setHiddenNoticeCategories(
+          hideSystemNotices ? [] : [...DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES],
+        ),
       { separatorBefore: true },
     ),
     {
@@ -1388,6 +1407,13 @@ export function GroupWorkspaceView({
                 ? t("written.action.pause", "暂停")
                 : t("written.action.resume", "恢复进行")}
             </Button>
+            <SystemNoticeToggle
+              hiddenCategories={hiddenNoticeCategories}
+              hiddenCount={hiddenSystemCount}
+              categoryCounts={noticeCategoryCounts}
+              onToggleCategory={toggleHiddenNoticeCategory}
+              onShowAll={showAllSystemNotices}
+            />
             <ActionMenu
               ariaLabel={t("written.groups.moreActions", "更多项目组操作")}
               items={groupMoreItems}
@@ -1523,7 +1549,9 @@ export function GroupWorkspaceView({
               previewing={Boolean(preview)}
               statuses={data.statuses}
               hideSystemNotices={hideSystemNotices}
-              onShowSystemNotices={() => setHideSystemNotices(false)}
+              hiddenNoticeCategories={hiddenNoticeCategories}
+              onHideNoticeCategory={hideNoticeCategory}
+              onShowSystemNotices={showAllSystemNotices}
               memberAvatars={memberAvatars}
               secretaryAvatars={secretaryAvatars}
               secretaryPrimarySeats={secretaryPrimarySeats}

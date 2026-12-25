@@ -744,6 +744,8 @@ export function App() {
             seq: ++navSeqRef.current,
           });
           void refreshCatalogRef.current?.();
+        } else if (!catalogRef.current.secretaries?.some((s) => s.id === payload.secretaryId)) {
+          void refreshCatalogRef.current?.();
         }
       } else if (payload.workspaceId) {
         setChatSelectedId(payload.workspaceId);
@@ -757,6 +759,9 @@ export function App() {
             memberId: payload.memberId,
             seq: ++navSeqRef.current,
           });
+        }
+        if (!catalogRef.current.groups.some((g) => g.workspaceId === payload.workspaceId)) {
+          void refreshCatalogRef.current?.();
         }
       }
     } else if (nextSection === "secretary") {

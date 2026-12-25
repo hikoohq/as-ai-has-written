@@ -87,8 +87,17 @@ import {
   type SecretaryViewSnapshot,
 } from "./secretary-snapshot.js";
 import { resolveRunningSlashCommand } from "./running-command.js";
-import { isSecretarySystemNotice } from "./system-notice-pref.js";
-import { buildHideSystemNoticesMenuItem, useHideSystemNotices } from "./SystemNoticeToggle.js";
+import {
+  DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES,
+  getSecretarySystemNoticeHideCategory,
+  isSecretarySystemNoticeHidden,
+  type SystemNoticeHideCategory,
+} from "./system-notice-pref.js";
+import {
+  SystemNoticeToggle,
+  buildHideSystemNoticesMenuItem,
+  useHiddenSystemNoticeCategories,
+} from "./SystemNoticeToggle.js";
 import {
   isPrivateCommandError,
   localizePrivateCommandNotice,
@@ -210,7 +219,15 @@ export function SecretaryView({
   quoteQueueRef.current = quoteQueue;
   const [liveTurn, setLiveTurn] = useState<SessionLiveTurn | null>(null);
   const [taskOverview, setTaskOverview] = useState<TaskOverviewGroup[]>([]);
-  const [hideSystemNotices, setHideSystemNotices] = useHideSystemNotices();
+  const {
+    hiddenCategories: hiddenNoticeCategories,
+    hiddenSet: hiddenNoticeCategorySet,
+    hasHiddenCategories: hideSystemNotices,
+    toggleCategory: toggleHiddenNoticeCategory,
+    hideCategory: hideNoticeCategory,
+    showAll: showAllSystemNotices,
+    setCategories: setHiddenNoticeCategories,
+  } = useHiddenSystemNoticeCategories();
   const [rightPreview, setRightPreview] = useState<RightPreviewTarget | null>(null);
   const rightPreviewSeqRef = useRef(0);
   const previewSplitRef = useRef<HTMLDivElement | null>(null);
@@ -265,9 +282,20 @@ export function SecretaryView({
     }
   }, []);
 
+  const noticeCategoryCounts = useMemo(() => {
+    const counts: Partial<Record<SystemNoticeHideCategory, number>> = {};
+    for (const m of chatMessages) {
+      const cat = getSecretarySystemNoticeHideCategory(m);
+      if (cat) counts[cat] = (counts[cat] ?? 0) + 1;
+    }
+    return counts;
+  }, [chatMessages]);
   const visibleChatMessages = useMemo(
-    () => (hideSystemNotices ? chatMessages.filter((m) => !isSecretarySystemNotice(m)) : chatMessages),
-    [chatMessages, hideSystemNotices],
+    () =>
+      hideSystemNotices
+        ? chatMessages.filter((m) => !isSecretarySystemNoticeHidden(m, hiddenNoticeCategorySet))
+        : chatMessages,
+    [chatMessages, hideSystemNotices, hiddenNoticeCategorySet],
   );
   const hiddenSystemCount = hideSystemNotices ? chatMessages.length - visibleChatMessages.length : 0;
   const allMessageKeys = useMemo(() => chatMessages.map((m) => m.id), [chatMessages]);
@@ -1819,7 +1847,10 @@ export function SecretaryView({
     buildHideSystemNoticesMenuItem(
       hideSystemNotices,
       hiddenSystemCount,
-      () => setHideSystemNotices((prev) => !prev),
+      () =>
+        setHiddenNoticeCategories(
+          hideSystemNotices ? [] : [...DEFAULT_HIDDEN_SYSTEM_NOTICE_CATEGORIES],
+        ),
       { separatorBefore: true },
     ),
     {
@@ -1954,6 +1985,13 @@ export function SecretaryView({
                 <Icon name="settings" />
                 <span>{t("written.action.config", "配置")}</span>
               </Button>
+              <SystemNoticeToggle
+                hiddenCategories={hiddenNoticeCategories}
+                hiddenCount={hiddenSystemCount}
+                categoryCounts={noticeCategoryCounts}
+                onToggleCategory={toggleHiddenNoticeCategory}
+                onShowAll={showAllSystemNotices}
+              />
               <ActionMenu
                 ariaLabel={t("written.sec.moreActions", "更多秘书操作")}
                 items={moreMenuItems}
@@ -2214,7 +2252,8 @@ export function SecretaryView({
                 allMessages={chatMessages}
                 hideSystemNotices={hideSystemNotices}
                 hiddenSystemCount={hiddenSystemCount}
-                onShowSystemNotices={() => setHideSystemNotices(false)}
+                onHideNoticeCategory={hideNoticeCategory}
+                onShowSystemNotices={showAllSystemNotices}
                 hasMore={hasMore}
                 loadingMore={loadingMore}
                 activeBusy={Boolean(session.busy)}

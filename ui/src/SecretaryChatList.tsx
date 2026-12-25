@@ -51,6 +51,7 @@ import {
   isLongNoticeBody,
   LEGACY_TEAM_PLAN_RE,
   parsePatrolMessage,
+  resolveSecretaryNoticeHideCategory,
   segmentSecretaryTimelineItems,
   summarizeActionBatchCategories,
   truncateSingleLine,
@@ -64,7 +65,11 @@ import {
   type NoticeGotoAction,
   type Tier1DrawerEntry,
 } from "./SystemNoticeCards.js";
-import { formatHiddenSystemNoticesSummary } from "./SystemNoticeToggle.js";
+import {
+  buildSystemNoticeHideAction,
+  formatHiddenSystemNoticesSummary,
+} from "./SystemNoticeToggle.js";
+import type { SystemNoticeHideCategory } from "./system-notice-pref.js";
 import { TuiHistoryCard } from "./TuiHistoryCard.js";
 import { readChatScrollAnchor, resolveVisibleAnchorId } from "./useChatScrollAnchor.js";
 import {
@@ -105,6 +110,7 @@ export interface SecretaryChatListProps {
   allMessages?: readonly SecretaryMessage[];
   hideSystemNotices?: boolean;
   hiddenSystemCount?: number;
+  onHideNoticeCategory?: (category: SystemNoticeHideCategory) => void;
   onShowSystemNotices?: () => void;
   hasMore: boolean;
   loadingMore: boolean;
@@ -316,11 +322,13 @@ const SecretaryPatrolRunCard = memo(function SecretaryPatrolRunCard({
   older,
   latest,
   quoteFlashed,
+  onHideNoticeCategory,
 }: {
   day?: string;
   older: readonly SecretaryMessage[];
   latest: SecretaryMessage;
   quoteFlashed: boolean;
+  onHideNoticeCategory?: (category: SystemNoticeHideCategory) => void;
 }) {
   const locale = useUiLocale();
   const parsed = useMemo(() => parsePatrolMessage(latest.text), [latest.text, locale]);
@@ -383,6 +391,7 @@ const SecretaryPatrolRunCard = memo(function SecretaryPatrolRunCard({
           : undefined
       }
       drawer={detailDrawer}
+      hideAction={buildSystemNoticeHideAction("routine", onHideNoticeCategory)}
     />
   );
 });
@@ -395,6 +404,7 @@ const SecretaryActionBatchCard = memo(function SecretaryActionBatchCard({
   onOpenWorkspace,
   onFileLink,
   onExternalLink,
+  onHideNoticeCategory,
 }: {
   day?: string;
   items: readonly SecretaryMessage[];
@@ -403,6 +413,7 @@ const SecretaryActionBatchCard = memo(function SecretaryActionBatchCard({
   onOpenWorkspace: (workspaceId: string) => void;
   onFileLink?: (file: FileLinkTarget) => void;
   onExternalLink?: (url: string) => void;
+  onHideNoticeCategory?: (category: SystemNoticeHideCategory) => void;
 }) {
   const locale = useUiLocale();
   const subSummary = useMemo(() => summarizeActionBatchCategories(items), [items, locale]);
@@ -437,6 +448,7 @@ const SecretaryActionBatchCard = memo(function SecretaryActionBatchCard({
         numbered: true,
       }}
       markdown={{ onFileLink, onExternalLink }}
+      hideAction={buildSystemNoticeHideAction("collab", onHideNoticeCategory)}
     />
   );
 });
@@ -448,6 +460,7 @@ const SecretaryScheduledRunCard = memo(function SecretaryScheduledRunCard({
   quoteFlashed,
   onFileLink,
   onExternalLink,
+  onHideNoticeCategory,
 }: {
   day?: string;
   items: readonly SecretaryMessage[];
@@ -455,6 +468,7 @@ const SecretaryScheduledRunCard = memo(function SecretaryScheduledRunCard({
   quoteFlashed: boolean;
   onFileLink?: (file: FileLinkTarget) => void;
   onExternalLink?: (url: string) => void;
+  onHideNoticeCategory?: (category: SystemNoticeHideCategory) => void;
 }) {
   useUiLocale();
   const entries = useMemo<Tier1DrawerEntry[]>(
@@ -487,6 +501,7 @@ const SecretaryScheduledRunCard = memo(function SecretaryScheduledRunCard({
         numbered: true,
       }}
       markdown={{ onFileLink, onExternalLink }}
+      hideAction={buildSystemNoticeHideAction("routine", onHideNoticeCategory)}
     />
   );
 });
@@ -501,6 +516,7 @@ const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
   onFileLink,
   onExternalLink,
   onOpenLightbox,
+  onHideNoticeCategory,
 }: {
   msg: SecretaryMessage;
   classification: SecretaryNoticeClassification;
@@ -511,8 +527,13 @@ const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
   onFileLink?: (file: FileLinkTarget) => void;
   onExternalLink?: (url: string) => void;
   onOpenLightbox: (images: readonly ChatAttachmentItem[], index: number) => void;
+  onHideNoticeCategory?: (category: SystemNoticeHideCategory) => void;
 }) {
   useUiLocale();
+  const hideAction = buildSystemNoticeHideAction(
+    resolveSecretaryNoticeHideCategory(classification),
+    onHideNoticeCategory,
+  );
   const markdown = useMemo(
     () => ({ onFileLink, onExternalLink }),
     [onFileLink, onExternalLink],
@@ -558,6 +579,7 @@ const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
                 }
               : undefined
           }
+          hideAction={hideAction}
           markdown={markdown}
         />
       );
@@ -596,6 +618,7 @@ const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
         ts={msg.ts}
         highlighted={quoteFlashed}
         goto={goto}
+        hideAction={hideAction}
         drawer={
           needsDetail
             ? {
@@ -657,6 +680,7 @@ const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
         collapsible={isLongNoticeBody(msg.text)}
         highlighted={quoteFlashed}
         goto={goto}
+        hideAction={hideAction}
         markdown={markdown}
       >
         {mediaChildren}
@@ -714,6 +738,7 @@ const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
         bodyText={bodyText}
         highlighted={quoteFlashed}
         goto={goto}
+        hideAction={hideAction}
         markdown={markdown}
       >
         {mediaChildren}
@@ -952,6 +977,7 @@ export function SecretaryChatList({
   allMessages,
   hideSystemNotices = true,
   hiddenSystemCount = 0,
+  onHideNoticeCategory,
   onShowSystemNotices,
   hasMore,
   loadingMore,
@@ -1304,6 +1330,7 @@ export function SecretaryChatList({
                       older={item.older}
                       latest={item.latest}
                       quoteFlashed={Boolean(quoteFlashedId && item.ids.includes(quoteFlashedId))}
+                      onHideNoticeCategory={onHideNoticeCategory}
                     />
                   );
                 }
@@ -1318,6 +1345,7 @@ export function SecretaryChatList({
                       onOpenWorkspace={onOpenWorkspace}
                       onFileLink={onFileLink}
                       onExternalLink={onExternalLink}
+                      onHideNoticeCategory={onHideNoticeCategory}
                     />
                   );
                 }
@@ -1331,6 +1359,7 @@ export function SecretaryChatList({
                       quoteFlashed={Boolean(quoteFlashedId && item.ids.includes(quoteFlashedId))}
                       onFileLink={onFileLink}
                       onExternalLink={onExternalLink}
+                      onHideNoticeCategory={onHideNoticeCategory}
                     />
                   );
                 }
@@ -1347,6 +1376,7 @@ export function SecretaryChatList({
                       onFileLink={onFileLink}
                       onExternalLink={onExternalLink}
                       onOpenLightbox={handleOpenLightbox}
+                      onHideNoticeCategory={onHideNoticeCategory}
                     />
                   );
                 }

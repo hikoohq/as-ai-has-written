@@ -206,10 +206,11 @@ async function escalateToUser(deps: SecretaryToolsDeps, input: SecretaryToolInpu
   });
   if (escalatedId && !await deps.idleWatch.handoffToUser(workspaceId, escalatedId, secretaryId, summary, 'secretary-escalated'))
     throw forbidden('Only the responsible primary secretary may hand off this idle alert.');
-  await deps.append({
+  const notice = await deps.append({
     role: 'secretary', kind: 'escalation', text: `「${groupName}」：${summary}`,
     escalation: escalation?.escalatedId === escalatedId ? escalation : undefined,
   });
+  if (!escalatedId && !deps.isDisposed()) await deps.idleWatch.notifySecretaryEscalation(workspaceId, secretaryId, notice.id, summary);
   deps.notifyChannel?.(escalationChannelNotice(groupName, summary));
   return { ok: true };
 }

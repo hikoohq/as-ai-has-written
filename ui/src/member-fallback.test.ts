@@ -24,6 +24,7 @@ import {
   DEFAULT_FALLBACK_MAX_WAIT_HOURS,
   DEFAULT_FALLBACK_MODE,
   fallbackOriginDisplayLabel,
+  filterFallbackCandidateIdentities,
   findMemberIndexByKeyOrId,
   formatFallbackHoursCompact,
   formatFallbackWaitHours,
@@ -1280,5 +1281,48 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
     });
     assert.equal(summary.fallbacks[0]?.displayName, "Claude 原生");
     assert.equal(summary.fallbacks[0]?.pending, false);
+  });
+
+  it("aligns fallback candidates with ready local engines/identities and excludes unready/dispatchOnly (#125)", () => {
+    const identities: IdentityOption[] = [
+      { name: "Codex 原生", default: true, harnessId: "codex", targetId: "codex-cli", ref: { harness: "codex" }, issues: [] },
+      { name: "Claude 原生", default: true, harnessId: "claude-code", targetId: "claude-code-cli", ref: { harness: "claude-code" }, issues: [] },
+      { name: "桌面派发引擎", default: true, harnessId: "cursor-desktop", targetId: "cursor", ref: { harness: "cursor-desktop" }, issues: [] },
+      { name: "猫猫", harnessId: "antigravity", targetId: "antigravity-cli", ref: { identity: "neko" }, issues: [] },
+      { name: "待配模板身份", pendingSetup: true, ref: { identity: "pending-id" }, issues: [{ code: "HARNESS_UNCONFIGURED" }] },
+      { name: "断连失效身份", harnessId: "gone-h", targetId: "codex-cli", ref: { identity: "broken-id" }, issues: [{ severity: "error", code: "HARNESS_NOT_FOUND" }] },
+    ];
+    const caps = {
+      cursor: { mcp: true, skills: true, modelOverride: true, dispatchOnly: true },
+      "codex-cli": { mcp: true, skills: true, modelOverride: true, dispatchOnly: false },
+      "claude-code-cli": { mcp: true, skills: true, modelOverride: true, dispatchOnly: false },
+      "antigravity-cli": { mcp: true, skills: true, modelOverride: true, dispatchOnly: false },
+    };
+
+    // Group/template (interactiveOnly=false): allows ready native engines + ready named identities, excludes primary, selected, pending, and broken.
+    const groupCandidates = filterFallbackCandidateIdentities({
+      identities,
+      primaryFallbackKey: "codex",
+      selectedFallbacks: ["neko"],
+      interactiveOnly: false,
+      adapterCapabilities: caps,
+    });
+    assert.deepEqual(
+      groupCandidates.map((item) => resolveFallbackCandidateId(item)),
+      ["claude-code", "cursor-desktop"],
+    );
+
+    // Secretary (interactiveOnly=true): also excludes dispatchOnly engine ("cursor-desktop").
+    const secCandidates = filterFallbackCandidateIdentities({
+      identities,
+      primaryFallbackKey: "codex",
+      selectedFallbacks: ["neko"],
+      interactiveOnly: true,
+      adapterCapabilities: caps,
+    });
+    assert.deepEqual(
+      secCandidates.map((item) => resolveFallbackCandidateId(item)),
+      ["claude-code"],
+    );
   });
 });

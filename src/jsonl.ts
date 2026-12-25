@@ -62,12 +62,19 @@ function unquote(token: string): string {
   return token.includes('\\') ? JSON.parse(token) as string : token.slice(1, -1);
 }
 
-// Project only top-level scalar fields. Quoted text and nested objects cannot supply event metadata.
-export function jsonlFields(text: string, keys: ReadonlySet<string>) {
-  const result: Record<string, string | number | undefined> = Object.create(null);
-  let depth = 0, key: string | undefined;
+// Project top-level scalars and array presence without decoding the rest of the row.
+export function jsonlFields(text: string, keys: ReadonlySet<string>, arrays?: ReadonlySet<string>) {
+  const result: Record<string, string | number | true | undefined> = Object.create(null);
+  let depth = 0, key: string | undefined, arrayKey: string | undefined;
   for (const [token] of text.matchAll(tokens)) {
-    if (token === '{' || token === '[') depth++;
+    if (arrayKey !== undefined) {
+      if (token !== ']') result[arrayKey] = true;
+      arrayKey = undefined;
+    }
+    if (token === '{' || token === '[') {
+      if (depth === 1 && token === '[' && key !== undefined && arrays?.has(key)) arrayKey = key;
+      depth++;
+    }
     else if (token === '}' || token === ']') depth--;
     else if (depth === 1) {
       if (token === ',') key = undefined;

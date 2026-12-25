@@ -429,6 +429,19 @@ export class GroupStore {
       return 0;
     });
   }
+  lastUserReplySeq(project: Project) {
+    return this.inspectEvents(project, log => {
+      for (let i = log.events.length - 1; i >= 0; i--) {
+        const event = log.events[i];
+        if (event.type !== 'message' || event.from === 'user' || event.from === 'system') continue;
+        if (event.replyTo !== undefined) {
+          if (log.messageHeader(event.replyTo)?.from === 'user') return event.seq;
+        } else if (event.handledMessageId !== undefined && !event.directed && !log.hasMemberDelivery(event.id) &&
+            log.messageHeader(event.handledMessageId)?.from === 'user') return event.seq;
+      }
+      return 0;
+    });
+  }
   async chatPage(workspaceId: unknown, input: ChatWindowInput) {
     const project = await this.project(workspaceId);
     const [{ deliveredCursors, ...page }, cursors] = await Promise.all([

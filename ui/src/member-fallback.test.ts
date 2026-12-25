@@ -1221,6 +1221,62 @@ describe("author snapshot avatar resolution & fallback seat avatar precedence", 
       resolveSecretaryMessageAuthor({ role: "secretary", kind: "chat" }, "秘书大肥鱼"),
       "秘书大肥鱼",
     );
+    assert.equal(
+      resolveSecretaryMessageAuthor({ role: "user", kind: "chat" }, "秘书大肥鱼"),
+      "我",
+    );
+    assert.equal(
+      resolveSecretaryMessageAuthor(
+        {
+          role: "user",
+          kind: "chat",
+          dispatchSource: { secretaryId: "chief-neko", secretaryName: "秘书长猫猫" },
+        },
+        "专项秘书",
+      ),
+      "秘书长猫猫",
+    );
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.equal(
+        resolveSecretaryMessageAuthor(
+          { role: "user", kind: "chat", dispatchSource: { secretaryId: "chief", secretaryName: "  " } },
+          "专项秘书",
+        ),
+        "秘书长",
+      );
+      assert.equal(
+        resolveSecretaryMessageAuthor({ role: "system", kind: "turn-interrupted", text: "已中断本轮回复" }, "秘书"),
+        "已中断",
+      );
+      assert.equal(
+        resolveSecretaryMessageAuthor({ role: "system", kind: "turn-failed", text: "已中断本轮回复" }, "秘书"),
+        "已中断",
+      );
+      assert.equal(
+        resolveSecretaryMessageAuthor({ role: "system", kind: "boundary-approval", text: "申请" }, "秘书"),
+        "边界权限申请",
+      );
+      i18n.set("en");
+      assert.equal(
+        resolveSecretaryMessageAuthor(
+          { role: "user", kind: "chat", dispatchSource: { secretaryId: "chief", secretaryName: "" } },
+          "Specialist",
+        ),
+        "Chief Secretary",
+      );
+      assert.equal(
+        resolveSecretaryMessageAuthor({ role: "system", kind: "turn-interrupted", text: "已中断本轮回复" }, "Sec"),
+        "Interrupted",
+      );
+      assert.equal(
+        resolveSecretaryMessageAuthor({ role: "system", kind: "boundary-approval", text: "req" }, "Sec"),
+        "Boundary Access Request",
+      );
+    } finally {
+      i18n.set(prevLocale);
+    }
 
     const memberAvatars = new Map([["dev", "avatar://whale.png"]]);
     const secretaryAvatars = new Map([["sec-main", "avatar://whale.png"]]);

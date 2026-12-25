@@ -91,6 +91,7 @@ import {
 import { AvatarBadge, useWrittenIdentityContext } from "./v21-widgets.js";
 
 const MAX_JUMP_LOAD_STEPS = 5;
+const BOUNDARY_GROUP_NAME_RE = /^项目组「([^」]+)」/;
 
 export interface SecretaryChatListProps {
   scrollRef: RefObject<HTMLDivElement | null>;
@@ -638,6 +639,19 @@ const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
         : undefined;
       badge = { label: t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉"), tone: "gold" };
       goto = buildGotoAction(msg.teamProposal?.workspaceId, msg.teamProposal?.groupName, onOpenWorkspace);
+    } else if (classification.subtype === "boundary-approval") {
+      const groupName = BOUNDARY_GROUP_NAME_RE.exec(msg.text.trim())?.[1];
+      source = groupName
+        ? t("written.sec.chat.boundaryApprovalWithGroup", "边界权限申请 · {group}", { group: groupName })
+        : t("written.sec.chat.boundaryApproval", "边界权限申请");
+      badge = { label: t("written.sec.chat.toSecretaryTag", "发给秘书 · 同步知悉"), tone: "gold" };
+      goto = msg.boundaryApproval?.workspaceId
+        ? buildGotoAction(
+            msg.boundaryApproval.workspaceId,
+            groupName || t("written.relay.defaultWorkspace", "工作区"),
+            onOpenWorkspace,
+          )
+        : undefined;
     } else if (classification.subtype === "recovery") {
       source = t("written.sec.chat.recovery", "重启恢复交接");
       badge = { label: t("written.sec.chat.recoveryTag", "运行时交接"), tone: "info" };
@@ -721,16 +735,23 @@ const SecretarySystemNoticeCard = memo(function SecretarySystemNoticeCard({
     );
   }
 
-  // Tier 4 · Rejected / Cancelled Quiet Dashed Strip
-  const goto = buildGotoAction(msg.actionResult?.workspaceId, msg.actionResult?.groupName, onOpenWorkspace);
+  // Tier 4 · Rejected / Cancelled / Interrupted Quiet Dashed Strip
+  const isInterrupted = classification.subtype === "turn-interrupted";
+  const goto = isInterrupted
+    ? undefined
+    : buildGotoAction(msg.actionResult?.workspaceId, msg.actionResult?.groupName, onOpenWorkspace);
   return (
     <SystemNoticeTier4QuietStrip
       msgId={msg.id}
       day={day}
       subtype={classification.subtype}
-      badge={t("written.sec.chat.actionStatusRejected", "已拒绝")}
+      badge={
+        isInterrupted
+          ? t("written.sn.badge.turnInterrupted", "已中断")
+          : t("written.sec.chat.actionStatusRejected", "已拒绝")
+      }
       ts={msg.ts}
-      bodyText={linkifyActionResultText(msg.text)}
+      bodyText={isInterrupted ? msg.text : linkifyActionResultText(msg.text)}
       highlighted={quoteFlashed}
       goto={goto}
       markdown={markdown}
@@ -812,6 +833,14 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
       .join(" · ");
     return { label, title };
   })();
+  const dispatchSourceBadge = (() => {
+    if (!isUser || !msg.dispatchSource) return null;
+    const src = msg.dispatchSource;
+    const name = src.secretaryName.trim() || t("written.sec.dispatch.chiefFallback", "秘书长");
+    const label = t("written.sec.dispatch.fromChiefTag", "来自秘书长交办");
+    const title = t("written.sec.dispatch.fromChiefTitle", "来自秘书长交办 · {name}", { name });
+    return { label, title };
+  })();
 
   if (!isUser && msg.kind === "escalation") {
     if (msg.escalation?.workspaceId) {
@@ -844,6 +873,11 @@ const SecretaryMessageRow = memo(function SecretaryMessageRow({
           {channelSourceBadge && (
             <span className="wsp-channel-source-tag" title={channelSourceBadge.title}>
               {channelSourceBadge.label}
+            </span>
+          )}
+          {dispatchSourceBadge && (
+            <span className="wsp-channel-source-tag" title={dispatchSourceBadge.title}>
+              {dispatchSourceBadge.label}
             </span>
           )}
           {audienceBadge && (

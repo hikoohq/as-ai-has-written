@@ -3,6 +3,7 @@ export const COMPLETION_READ_CURSORS_MAX = 200;
 
 const SECRETARY_SELECTION_PREFIX = "__secretary__:";
 const RELAY_SELECTION_PREFIX = "__relay__:";
+const CLI_SELECTION_PREFIX = "__cli__:";
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -32,9 +33,9 @@ export interface CompletionCatalogIssue {
 export interface CompletionCatalogSlice {
   secretaries?: readonly CompletionSecretaryEntry[];
   relayThreads?: readonly CompletionRelayEntry[];
-  /** Optional catalog issues used to avoid pruning relays from temporarily unavailable workspaces. */
+  /** Optional catalog issues used to avoid pruning relays/groups from temporarily unavailable workspaces. */
   issues?: readonly CompletionCatalogIssue[];
-  /** Accepted so callers can pass CatalogResponse directly; strictly ignored for unread tracking. */
+  /** Project groups tracked via direct-reply `lastCompletedSeq` alongside secretaries and relays. */
   groups?: readonly { workspaceId: string; lastCompletedSeq?: number; lastCompletedAt?: string }[];
 }
 
@@ -83,9 +84,16 @@ export function relayCompletionKey(workspaceId: string, threadId: string): strin
   return `relay:${workspaceId}:${threadId}`;
 }
 
+export function groupCompletionKey(workspaceId: string): string {
+  return `group:${workspaceId}`;
+}
+
 export function isManagedCompletionKey(key: string): boolean {
   if (key.startsWith("secretary:")) {
     return key.length > "secretary:".length;
+  }
+  if (key.startsWith("group:")) {
+    return key.length > "group:".length;
   }
   if (key.startsWith("relay:")) {
     const rest = key.slice("relay:".length);
@@ -93,6 +101,12 @@ export function isManagedCompletionKey(key: string): boolean {
     return sep > 0 && sep < rest.length - 1;
   }
   return false;
+}
+
+function groupWorkspaceIdFromKey(key: string): string | null {
+  if (!key.startsWith("group:")) return null;
+  const wsId = key.slice("group:".length);
+  return wsId ? wsId : null;
 }
 
 function relayWorkspaceIdFromKey(key: string): string | null {
@@ -104,6 +118,9 @@ function relayWorkspaceIdFromKey(key: string): string | null {
 
 export function selectionIdToCompletionKey(selectionId: string | null | undefined): string | null {
   if (!selectionId) return null;
+  if (selectionId.startsWith(CLI_SELECTION_PREFIX) || selectionId.startsWith("cli:")) {
+    return null;
+  }
   if (selectionId.startsWith(SECRETARY_SELECTION_PREFIX)) {
     const id = selectionId.slice(SECRETARY_SELECTION_PREFIX.length);
     return id ? secretaryCompletionKey(id) : null;
@@ -114,7 +131,8 @@ export function selectionIdToCompletionKey(selectionId: string | null | undefine
     if (sep <= 0 || sep >= rest.length - 1) return null;
     return relayCompletionKey(rest.slice(0, sep), rest.slice(sep + 1));
   }
-  return isManagedCompletionKey(selectionId) ? selectionId : null;
+  if (isManagedCompletionKey(selectionId)) return selectionId;
+  return groupCompletionKey(selectionId);
 }
 
 export function isActivelyViewingSession(key: string, ctx: ActiveViewContext): boolean {
@@ -205,7 +223,10 @@ export function extractCatalogCompletionSeqs(catalog: CompletionCatalogSlice): R
     if (!thread?.workspaceId || !thread?.id) continue;
     seqs[relayCompletionKey(thread.workspaceId, thread.id)] = normalizeSeq(thread.lastCompletedSeq);
   }
-  // Project groups are strictly excluded from completion unread state.
+  for (const group of catalog.groups ?? []) {
+    if (!group?.workspaceId) continue;
+    seqs[groupCompletionKey(group.workspaceId)] = normalizeSeq(group.lastCompletedSeq);
+  }
   return seqs;
 }
 
@@ -329,6 +350,7 @@ export function createCompletionUnreadTracker(
 
     const hasSecretaries = (catalog.secretaries?.length ?? 0) > 0;
     const hasRelays = (catalog.relayThreads?.length ?? 0) > 0;
+    const hasGroups = (catalog.groups?.length ?? 0) > 0;
     const unavailableWorkspaces = new Set<string>();
     for (const issue of catalog.issues ?? []) {
       if (issue?.workspaceId) unavailableWorkspaces.add(issue.workspaceId);
@@ -362,8 +384,13 @@ export function createCompletionUnreadTracker(
     // Prune deleted keys ONLY when their section is non-empty and their workspace is healthy;
     // never prune on empty catalog responses or temporarily unreachable workspaces.
     const shouldPreserveMissingKey = (key: string): boolean => {
-      if (!hasSecretaries && !hasRelays) return true;
+      if (!hasSecretaries && !hasRelays && !hasGroups) return true;
       if (key.startsWith("secretary:")) return !hasSecretaries;
+      if (key.startsWith("group:")) {
+        if (!hasGroups) return true;
+        const wsId = groupWorkspaceIdFromKey(key);
+        return Boolean(wsId && unavailableWorkspaces.has(wsId));
+      }
       if (key.startsWith("relay:")) {
         if (!hasRelays) return true;
         const wsId = relayWorkspaceIdFromKey(key);

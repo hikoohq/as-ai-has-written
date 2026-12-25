@@ -182,6 +182,7 @@ export interface SecretarySummary {
   identity?: string;
   harness?: string;
   pendingApprovals: number;
+  pendingQuestions?: number;
   groupCount: number;
   state: 'disabled' | SecretarySessionInfo['state'];
   sessionId?: string;
@@ -258,6 +259,11 @@ export interface AuthorSnapshot {
   avatar?: string;
 }
 
+export interface SecretaryDispatchSource {
+  secretaryId: string;
+  secretaryName: string;
+}
+
 export interface SecretaryMessage {
   xCancelled?: true;
   seq: number;
@@ -275,12 +281,14 @@ export interface SecretaryMessage {
   mediaAttachments?: SecretaryMediaAttachment[];
   xAttachmentOnly?: true;
   kind?: 'chat' | 'escalation' | 'action-result' | 'group-reply' | 'recovery' | 'patrol' | 'team-plan' | 'quota-alert' |
-    'channel-delivery-failed' | 'turn-failed' | 'scheduled-task';
+    'channel-delivery-failed' | 'turn-failed' | 'turn-interrupted' | 'scheduled-task' | 'boundary-approval';
   channelSource?: SecretaryChannelSource;
+  dispatchSource?: SecretaryDispatchSource;
   quotaAlert?: SecretaryQuotaAlert;
   escalation?: { workspaceId: string; groupName: string; escalatedId: string; escalateMinutes: number };
   groupReply?: { workspaceId: string; groupName: string; fromId: string; fromName: string; messageId: string; seq: number; via?: GroupReplyVia };
   teamProposal?: { workspaceId: string; groupName: string; proposalId: string; proposedByName?: string; memberCount?: number; userOnly?: boolean };
+  boundaryApproval?: { workspaceId: string; approvalId: string };
   actionResult?: { workspaceId: string; groupName: string; seq?: number; status?: Exclude<SecretaryApproval['status'], 'pending'> };
 }
 
@@ -364,6 +372,7 @@ function isCompletedSecretaryTurn({ role, kind }: SecretaryChatEntry) {
 export type ApprovalDraft = Omit<SecretaryApproval, 'id' | 'createdAt' | 'status'>;
 export type PersistedTurn = { messageId: string; chatSeq?: number; prompt: string; sent?: boolean; escalation?: SecretaryMessage['escalation']; patrol?: true;
   patrolWorkspaceIds?: string[]; groupReplyWorkspaceId?: string; channelSource?: SecretaryChannelSource; scheduledTask?: true; priority?: true;
+  dispatchSource?: SecretaryDispatchSource; dispatchSteer?: true; boundaryApproval?: SecretaryMessage['boundaryApproval'];
   attachments?: ChatImageAttachment[]; mediaAttachments?: SecretaryMediaAttachment[]; xAttachmentOnly?: true };
 
 const versionSchema = z.string().regex(/^1(?:\.\d+){0,2}$/);
@@ -501,6 +510,16 @@ export const secretaryRotateInputSchema = z.strictObject({
 export const secretaryGetInputSchema = secretaryTargetInputSchema.extend({
   limit: z.number().int().min(1).optional(),
   beforeSeq: z.number().int().min(1).optional(),
+});
+export const secretaryDispatchInputSchema = z.strictObject({
+  ...secretaryTargetInputSchema.shape,
+  text: z.string().trim().min(1).max(32_000),
+  busyMode: busySendModeSchema.optional(),
+});
+export const secretaryChatListInputSchema = z.strictObject({
+  ...secretaryTargetInputSchema.shape,
+  limit: z.number().int().min(1).max(50).default(20),
+  afterSeq: z.number().int().nonnegative().optional(),
 });
 
 const groupBindingsSchema = z.object({
@@ -1034,6 +1053,22 @@ export class SecretaryItemStore {
         if (!row.xCancelled) chat.push(row);
       }
       return { chat: chat.reverse(), hasMore: false };
+    }) ?? { chat: [], hasMore: false };
+  }
+
+  async readDispatchChatRows(limit: number, afterSeq?: number) {
+    return await this.withChatRows({ afterSeq: afterSeq ?? 0, throughSeq: Infinity }, async rows => {
+      const chat: SecretaryMessage[] = [];
+      let hasMore = false;
+      for await (const row of rows) {
+        if (chat.length === limit) {
+          hasMore = true;
+          if (afterSeq === undefined) break;
+          chat.shift();
+        }
+        chat.push(row);
+      }
+      return { chat: afterSeq === undefined ? chat : chat.reverse(), hasMore };
     }) ?? { chat: [], hasMore: false };
   }
 

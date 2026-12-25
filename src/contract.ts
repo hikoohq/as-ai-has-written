@@ -472,7 +472,7 @@ const groupTools = {
   manage_worktree: mcpTool(manageWorktreeSchema,
     'List, create or remove a worktree for your seat. The lead can specify another member. Read-only seats can list worktrees.'),
   request_boundary_access: mcpTool(boundaryRequestSchema,
-    'Request a file, local port or seat permission change from the user. The request returns immediately. Continue when the result arrives.'),
+    'Request a file, local port or seat permission change. An authorized primary secretary or the user reviews it. Continue when the result arrives.'),
   list_services: mcpTool(noArgs,
     'List services, preview URLs and port leases in your current workspace.', { readOnlyHint: true }),
   manage_service: mcpTool(z.strictObject({
@@ -558,10 +558,12 @@ export function parseGroupTool(tool: unknown, input: unknown): GroupToolCall {
 }
 
 export type { ProjectGroup, ProjectGroupMember, GroupPatrolConfig } from './store.js';
+export type { BoundaryApprovalAssignee, BoundaryApprovalDecider, BoundaryApprovalGrants, BoundaryApprovalRecord } from './boundary-approvals.js';
 export { DEFAULT_SECRETARY_PERMISSIONS, SECRETARY_PERMISSION_DOMAINS, resolveSecretaryPermissions, secretaryPermissionsPatchSchema } from './secretary-permissions.js';
 export type { SecretaryPermissionDomain, SecretaryPermissions } from './secretary-permissions.js';
 export type {
-  AuthorSnapshot, SecretaryApprovalMode, SecretaryConfig, SecretarySessionInfo, SecretarySummary, SecretaryMessage, SecretaryChannelSource, CreateGroupDraft, SecretaryApproval, GovernedActionDraft,
+  AuthorSnapshot, SecretaryApprovalMode, SecretaryConfig, SecretarySessionInfo, SecretarySummary, SecretaryMessage, SecretaryChannelSource, SecretaryDispatchSource,
+  CreateGroupDraft, SecretaryApproval, GovernedActionDraft,
 } from './secretary-store.js';
 export type {
   RelayCheckpoint, RelayCheckpointSource, RelayExternalSource, RelayIdentityOverride, RelayParticipantSession, RelayThreadMeta, RelayThreadSummary, RelaySyncMode, RelaySubagentStatus,

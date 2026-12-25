@@ -11,6 +11,7 @@ import { readCatalog, resolveEffectivePermissionMode, resolveIdentity, resolveSe
   type Harness, type Identity } from '@hikoo-core/ai-scroll-spec';
 import { bindChatImages, formatAttachmentPromptBlock, resolveHarnessImages, storeSecretaryInboundMedia, storeSecretaryOutboundMedia, validateOutboundLocalFile } from './attachments.js';
 import { askUserUnavailable, askUserUnsupportedChannel, type AskUserCancelReason, type AskUserCoordinator } from './ask-user.js';
+import type { BoundaryApprovalRecord } from './boundary-approvals.js';
 import type { Chat } from './chat.js';
 import type { BusySendMode, SecretaryToolInput } from './contract.js';
 import { deliveryUnverifiedMessage, safeFailureReason, type DeliveryOutcome } from './delivery-errors.js';
@@ -29,7 +30,7 @@ import {
   archiveSessionRecord, clearSessionBinding, continuityStartSeq, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly,
   resolveSecretaryDisplayName, secretaryDisplayName, secretaryIdentityFingerprint, SecretaryItemStore,
   type PersistedTurn, type SecretaryApproval, type SecretaryApprovalMode, type SecretaryChatEntry, type SecretaryConfig,
-  type SecretaryDeliveryMode, type SecretaryMessage, type SecretarySessionInfo, type SecretaryStore,
+  type SecretaryDeliveryMode, type SecretaryDispatchSource, type SecretaryMessage, type SecretarySessionInfo, type SecretaryStore,
   type SecretaryChannelSource,
 } from './secretary-store.js';
 import { idleTimeoutMessage, isOpenTimeout, SecretaryTurns } from './secretary-turns.js';
@@ -128,7 +129,8 @@ export class SecretarySlot {
     this.turns = new SecretaryTurns(this.item, askUser, chat, idleWatch, epoch => this.open(epoch), () => this.changed(),
       error => this.log(error), reason => this.logger.warn('Secretary reply image was skipped.', { secretaryId: this.id, reason }),
       onReply, onFailure, () => !this.disposed && !this.tui.isInTui(id) && !this.privateCommand && !this.fallbackPaused,
-      () => this.onIdle(), checkFallback && (() => checkFallback('queued')), () => this.disposed, checkRuntime, () => Boolean(this.active));
+      () => this.onIdle(), checkFallback && (turn => checkFallback(turn.dispatchSource && !this.active ? 'start' : 'queued')),
+      () => this.disposed, checkRuntime, () => Boolean(this.active));
     const remote = remoteTui(this.store.host);
     this.tui = new TuiTakeover<Document>({
       isRunning: async () => {
@@ -745,6 +747,7 @@ export class SecretarySlot {
     await Promise.all([
       close(),
       ...cancelled.map(turn => this.turns.handoff(turn.escalation, sessionChangedMessage)),
+      ...cancelled.map(turn => this.turns.handoffBoundaryReview(turn)),
       cancelled.length ? this.store.queue.run(async () => {
         if (!this.disposed) await this.append({ role: 'system', text: sessionChangedMessage });
       }) : undefined,
@@ -893,9 +896,7 @@ export class SecretarySlot {
     commandMode?: PrivateCommandMode, busyMode: BusySendMode = 'queue') {
     const command = channel ? undefined : privateSendCommand(content, commandMode);
     if (command) return this.sendCommand(command, commandMode, quotes, images);
-    const enqueue = () => this.store.queue.run(async () => {
-      await this.requireIdentity(await this.config());
-      const scope = { root: this.store.home, parent: this.item.dir };
+    return this.sendChat(busyMode, async scope => {
       const inbound = channel?.attachments?.length ? await storeSecretaryInboundMedia(scope, channel.attachments) : undefined;
       const attachments = inbound?.attachments ?? await bindChatImages(this.store.host, scope, images);
       const mediaAttachments = inbound?.mediaAttachments;
@@ -907,6 +908,23 @@ export class SecretarySlot {
         ...(mediaAttachments?.length && { mediaAttachments }), ...(channel && { channelSource: channel.source }),
       };
       const task = composePromptWithQuotes(prompt, quotes, flags.xQuoteOnly);
+      return { entry, task };
+    }, { onQueued: channel?.onQueued });
+  }
+
+  dispatch(text: string, busyMode: BusySendMode, dispatchSource: SecretaryDispatchSource, authorize: () => Promise<void>) {
+    const task = `【来自秘书长交办 · ${dispatchSource.secretaryName}（${dispatchSource.secretaryId}）】\n以下事项由秘书长交办（非用户直接发话），请直接执行并回复结论：\n\n${plainCommandText(text)}`;
+    return this.sendChat(busyMode, () => ({ entry: { role: 'user', kind: 'chat', text, dispatchSource }, task }), { authorize });
+  }
+
+  private sendChat(busyMode: BusySendMode,
+    prepare: (scope: { root: string; parent: string }) => { entry: SecretaryChatEntry; task: string } | Promise<{ entry: SecretaryChatEntry; task: string }>,
+    { authorize, onQueued }: { authorize?: () => Promise<void>; onQueued?: (messageId: string) => void }) {
+    const enqueue = () => this.store.queue.run(async () => {
+      await authorize?.();
+      await this.requireIdentity(await this.config());
+      const scope = { root: this.store.home, parent: this.item.dir };
+      const { entry, task } = await prepare(scope);
       const active = this.active;
       const running = active && !this.privateCommand && !this.tui.isInTui(this.id) &&
         (this.turns.runningCheck(active.id) ?? (this.turnRunning ? () => this.turnRunning : undefined));
@@ -926,7 +944,7 @@ export class SecretarySlot {
           }
         }
       }
-      const message = await this.turns.enqueue(entry, task, this.sessionEpoch, { onQueued: channel?.onQueued });
+      const message = await this.turns.enqueue(entry, task, this.sessionEpoch, { onQueued });
       return { message };
     });
     return enqueue().catch(async error => {
@@ -950,11 +968,16 @@ export class SecretarySlot {
       if (current()) {
         const attachments = await resolveHarnessImages(scope, message.attachments);
         if (current()) {
+          const dispatchTurn = message.dispatchSource && this.turns.questionTurn(active.id);
           const receipt = await this.members.call<HarnessSteerResult>('harness.steer', {
             sessionId: active.id, text: prompt + formatAttachmentPromptBlock(attachments), messageId: message.id,
             ...(attachments.length && { attachments }),
           });
-          if (receipt.accepted) return receipt.mode === 'native' ? 'steered' : 'queued';
+          if (receipt.accepted && receipt.mode === 'native') {
+            if (dispatchTurn) await this.turns.markDispatchSteer(active.id, dispatchTurn).catch(error => this.log(error));
+            return 'steered';
+          }
+          if (receipt.accepted) return 'queued';
           if (receipt.outcome !== 'not-sent') return this.recordUnverifiedSteer(message, epoch);
         }
       }
@@ -1462,7 +1485,9 @@ export class SecretarySlot {
         await this.checkFallback?.('queued');
         return;
       }
-      await Promise.all(pending.map(turn => this.turns.handoff(turn.escalation, sessionChangedMessage)));
+      await Promise.all(pending.flatMap(turn => [
+        this.turns.handoff(turn.escalation, sessionChangedMessage), this.turns.handoffBoundaryReview(turn),
+      ]));
       if (pending.length) await this.store.queue.run(async () => {
         if (!this.disposed) await this.append({ role: 'system', text: sessionChangedMessage });
       });
@@ -1542,6 +1567,14 @@ export class SecretarySlot {
     });
   }
 
+  async enqueueBoundaryApproval({ group }: Project, record: BoundaryApprovalRecord) {
+    const { workspaceId, id: approvalId, requestedBy, reason, grants } = record;
+    const text = `项目组「${group.name}」的「${requestedBy.memberName}」申请调整访问范围。`;
+    const prompt = text + '\n' + JSON.stringify({ workspaceId, approvalId, requestedBy, reason, grants }) +
+      '\n请审核申请，通过 invoke_hikoo_action 调用 groups.boundaryApprovals.decide，传入 workspaceId、approvalId、decision（approve 或 reject）和可选备注 note。';
+    await this.turns.enqueue({ role: 'system', kind: 'boundary-approval', boundaryApproval: { workspaceId, approvalId }, text }, prompt, this.sessionEpoch);
+  }
+
   async requireToolSession(recordId: string) {
     const { items, chiefSecretaryId } = await this.registry.readRegistry();
     const config = items.find(item => item.id === this.id);
@@ -1558,16 +1591,19 @@ export class SecretarySlot {
     };
     const turn = questionTurn();
     if (!turn) return askUserUnavailable('scope_inactive');
-    if (turn.patrol || turn.escalation || turn.groupReplyWorkspaceId || turn.scheduledTask) return askUserUnavailable('background_turn');
+    if (turn.dispatchSource || turn.patrol || turn.escalation || turn.groupReplyWorkspaceId || turn.scheduledTask) return askUserUnavailable('background_turn');
     const source = turn.channelSource;
     if (source) return askUserUnsupportedChannel(source);
 
     // Pending turns saved before channelSource was persisted still have the source in chat.
     const row = turn.foreground === undefined ? await this.item.findChatMessage(turn.messageId) : undefined;
     if (questionTurn() !== turn) return askUserUnavailable('scope_inactive');
+    if (row?.dispatchSource) return askUserUnavailable('background_turn');
     if (row?.channelSource) return askUserUnsupportedChannel(row.channelSource);
     if (!(turn.foreground ?? (row?.role === 'user'))) return askUserUnavailable('background_turn');
     if (!(await this.config()).enabled || questionTurn() !== turn) return askUserUnavailable('scope_inactive');
+    if (await this.turns.hasDispatchSteer(turn)) return askUserUnavailable('background_turn');
+    if (questionTurn() !== turn) return askUserUnavailable('scope_inactive');
     return this.askUser.ask(`secretary:${this.id}`, recordId, input);
   }
 

@@ -30,7 +30,9 @@ const REQUIRED_NEW_AND_FIXED_ACTIONS = [
   "secretary.list",
   "secretary.get",
   "secretary.nativeSessions.list",
+  "secretary.chat.list",
   "secretary.setUserTags",
+  "secretary.dispatch",
   "secretary.create",
   "secretary.configure",
   "secretary.setChief",
@@ -49,6 +51,8 @@ const REQUIRED_NEW_AND_FIXED_ACTIONS = [
   "workspaces.quickCreate",
   "workspaces.setArchived",
   "groups.setLifecycle",
+  "groups.boundaryApprovals.list",
+  "groups.boundaryApprovals.decide",
   "members.stopAll",
   "members.fallback.apply",
   "members.fallback.restore",
@@ -74,6 +78,10 @@ describe("secretary governance UI titles & bilingual i18n (AC-1.5)", () => {
         assert.equal(secretaryActionTitle(action, "中文兜底"), title);
       }
       assert.equal(SECRETARY_ACTION_TITLES_EN["relay.updatePolicy"], "Update Relay Thread Settings");
+      assert.equal(SECRETARY_ACTION_TITLES_EN["secretary.dispatch"], "Dispatch Task to Secretary");
+      assert.equal(SECRETARY_ACTION_TITLES_EN["secretary.chat.list"], "Read Secretary Chat Progress");
+      assert.equal(SECRETARY_ACTION_TITLES_EN["groups.boundaryApprovals.list"], "List Boundary Access Requests");
+      assert.equal(SECRETARY_ACTION_TITLES_EN["groups.boundaryApprovals.decide"], "Approve or Reject Boundary Access Request");
       assert.equal(SECRETARY_ACTION_TITLES_EN["feedback.submit"], "Submit Product Feedback / Issue");
       assert.equal(secretaryActionTitle("feedback.submit", "提交产品反馈 / Issue"), "Submit Product Feedback / Issue");
       assert.equal("relay.subagent.transcript" in SECRETARY_ACTION_TITLES_EN, false);
@@ -128,6 +136,22 @@ describe("secretary governance UI titles & bilingual i18n (AC-1.5)", () => {
           t("written.sec.approvalMode.warnText", ""),
         );
         assert.equal(t("written.sec.approvalMode.auto-all.hint", "").includes("Vault 密文"), false);
+        // N02: auto-all copy explicitly discloses the mandatory manual approval exception for billing-sensitive gateway writes.
+        const autoAllKeys = [
+          "written.sec.perms.confirmAllText",
+          "written.sec.approvalMode.auto-all.hint",
+          "written.sec.approvalMode.auto-all.chiefHint",
+          "written.sec.approval.hintAutoAllQueue",
+        ] as const;
+        for (const k of autoAllKeys) {
+          const text = t(k, "__MISSING__");
+          assert.notEqual(text, "__MISSING__", `Missing ${locale} entry for ${k}`);
+          assert.match(
+            text,
+            locale === "zh-CN" ? /涉钱网关.*人工审批|涉钱网关.*手动确认/ : /billing-sensitive gateway.*(?:manual approval|confirmation)/i,
+            `${locale} ${k} must disclose billing-sensitive gateway manual approval exception`,
+          );
+        }
       }
     } finally {
       i18n.set(prevLocale);

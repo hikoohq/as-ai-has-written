@@ -340,13 +340,31 @@ export function sameQueuedDeliveries(
 }
 
 export function sameBoundaryApprovals(
-  a?: readonly { id: string; status: string; decidedAt?: string }[],
-  b?: readonly { id: string; status: string; decidedAt?: string }[],
+  a?: readonly {
+    id: string;
+    status: string;
+    decidedAt?: string;
+    assignedSecretary?: { secretaryId: string; secretaryName: string };
+  }[],
+  b?: readonly {
+    id: string;
+    status: string;
+    decidedAt?: string;
+    assignedSecretary?: { secretaryId: string; secretaryName: string };
+  }[],
 ): boolean {
   const la = a ?? [], lb = b ?? [];
   if (la.length !== lb.length) return false;
   for (let i = 0; i < la.length; i += 1) {
-    if (la[i].id !== lb[i].id || la[i].status !== lb[i].status || la[i].decidedAt !== lb[i].decidedAt) return false;
+    if (
+      la[i].id !== lb[i].id ||
+      la[i].status !== lb[i].status ||
+      la[i].decidedAt !== lb[i].decidedAt ||
+      la[i].assignedSecretary?.secretaryId !== lb[i].assignedSecretary?.secretaryId ||
+      la[i].assignedSecretary?.secretaryName !== lb[i].assignedSecretary?.secretaryName
+    ) {
+      return false;
+    }
   }
   return true;
 }

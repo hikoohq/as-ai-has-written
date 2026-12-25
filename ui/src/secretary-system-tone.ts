@@ -1,5 +1,6 @@
 import { t } from "./i18n.js";
 import {
+  isInterruptedSecretaryTurnNotice,
   LEGACY_PATROL_JSON_RE,
   LEGACY_RECOVERY_RE,
   LEGACY_TEAM_PLAN_RE,
@@ -98,6 +99,7 @@ export function resolveSecretarySystemPresentation(
   if (
     msg.kind === "team-plan" ||
     msg.kind === "group-reply" ||
+    msg.kind === "boundary-approval" ||
     (!msg.kind && LEGACY_TEAM_PLAN_RE.test(trimmed))
   ) {
     return {
@@ -111,6 +113,17 @@ export function resolveSecretarySystemPresentation(
     return exhausted
       ? { tone: "alert-error", className: "wsp-system-msg wsp-sys-alert-error" }
       : { tone: "alert-low", className: "wsp-system-msg wsp-sys-alert-low" };
+  }
+
+  if (isInterruptedSecretaryTurnNotice(msg)) {
+    return {
+      tone: "action-rejected",
+      className: "wsp-system-msg wsp-sys-action-rejected",
+      badge: {
+        label: t("written.sn.badge.turnInterrupted", "已中断"),
+        tone: "action-rejected",
+      },
+    };
   }
 
   if (msg.kind === "turn-failed") {

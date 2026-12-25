@@ -65,6 +65,9 @@ test('promoting the active fallback clears its runtime state and keeps the origi
   assert.equal(rebound.harness, 'test-cli');
   assert.equal(Object.hasOwn(rebound, 'identity'), false);
   assert.equal(rebound.permissionMode, 'read-only');
+  await f.configure('other', { permissionMode: 'full-access' });
+  const elevated = (await readGroup(f.root))!.members[1];
+  assert.deepEqual([elevated.identity, elevated.permissionMode], ['other', 'full-access']);
 });
 
 test('identity rebind rejects unauthorized, unavailable, and busy targets before persistence', async t => {
@@ -72,7 +75,15 @@ test('identity rebind rejects unauthorized, unavailable, and busy targets before
   const before = await readGroup(f.root);
   await assert.rejects(f.configure('other', {}, 'worker'), { code: 'FORBIDDEN' });
   await assert.rejects(f.configure('other', {}, 'lead', 'lead'), { code: 'FORBIDDEN' });
-  await assert.rejects(f.configure('other', { permissionMode: 'full-access' }), { code: 'FORBIDDEN' });
+  await assert.rejects(f.chat.tool('configure_member', { memberId: 'lead', permissionMode: 'full-access' }, f.caller('lead')),
+    { code: 'FORBIDDEN' });
+  assert.deepEqual(await readGroup(f.root), before);
+  const restricted = { ...before!, leadFullControl: false };
+  await writeGroup(f.root, restricted);
+  await assert.rejects(f.configure('other', { permissionMode: 'full-access' }),
+    { code: 'FORBIDDEN', details: { code: 'LEAD_FULL_CONTROL_DISABLED' } });
+  assert.deepEqual(await readGroup(f.root), restricted);
+  await writeGroup(f.root, before!);
   await assert.rejects(f.configure('missing'), { code: 'NOT_FOUND' });
   await assert.rejects(f.configure('other', { fallbackIdentities: ['other'] }), { code: 'INVALID_ARGUMENT', details: { code: 'FALLBACK_SELF_IDENTITY', memberId: 'worker', identity: 'other' } });
   f.state.available = false;

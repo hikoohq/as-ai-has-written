@@ -96,8 +96,15 @@ export function sanitizeRuntimeErrorSummary(raw: string): string {
     .replace(/(?<![\w:/])(?:\/(?:Users|home|private|Volumes|tmp|var)\/)[^\s"']+/g, '[REDACTED]').slice(0, 160);
 }
 
-export function runtimeTurnInterrupted(error?: string) {
-  return !!error && /\b(?:turn (?:was )?interrupted|aborted|cancelled|canceled)\b/i.test(error);
+export function runtimeTurnInterrupted(error: unknown) {
+  const fault = isVortexError(error) ? error : undefined;
+  const code = fault?.code ?? (error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined);
+  if (code === 'UNAVAILABLE' || localTurnDetails.has(code ?? '') || localSystemCodes.has(code ?? '') ||
+      localTurnDetails.has(String(fault?.details?.code ?? '')) ||
+      localSystemCodes.has(String(fault?.details?.sysCode ?? ''))) return false;
+  const message = typeof error === 'string' ? error : fault?.message ?? (error instanceof Error ? error.message : undefined);
+  return message !== undefined &&
+    /^(?:(?:the )?turn (?:was )?(?:interrupted(?: before dispatch)?|cancelled|canceled)|aborted|cancelled|canceled)\.?$/i.test(message.trim());
 }
 
 export function classifyRuntimeTurnError(errorText = '', httpStatus?: number): {

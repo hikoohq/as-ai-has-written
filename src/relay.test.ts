@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { busy, failedPrecondition, isVortexError, notFound, type ChatImageAttachment, type CoreIdentityRef,
+import { busy, failedPrecondition, isVortexError, notFound, timeoutError, type ChatImageAttachment, type CoreIdentityRef,
   type HarnessNativeCommand, type HarnessTurnResult, type BuiltinMcpListResult, type RpcCallContext } from '@hikoo-core/ai-law-contracts';
 import { createWorkspace, readWorkspaceFile, relayThreadPaths, worktreePath, writeWorkspaceFile, type Document } from '@hikoo-core/ai-scroll-spec';
 import { runSafeGit } from '@hikoo-core/ai-tide-core';
@@ -13,7 +13,7 @@ import { GatewayQuota } from './quota.js';
 import { RelayStore, type RelayThreadState } from './relay-store.js';
 import { RelayService } from './relay-runner.js';
 import type { RelayEvent, RelayEventInput } from './relay-types.js';
-import { INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, NO_BLOCKING_SCHEDULE_RULE } from './rules.js';
+import { INTERACTIVE_ASK_USER_RULE, NO_BLOCKING_QUESTION_TOOL_RULE, NO_BLOCKING_SCHEDULE_RULE, USER_QUEUE_CANCELLED } from './rules.js';
 import { deferred, fixtureContext, fixtureHost, fixtureMcp, fixturePlugin, harnessEvents, pngUpload, secretaryFixture, stamp, until } from '../testing/groups.js';
 
 async function completionFixture(t: TestContext) {
@@ -514,6 +514,7 @@ test('relay routes pending questions to its own UI and releases them before stop
   const caller = relayCaller(recordId), scope = `relay:${f.key.workspaceId}:${f.key.threadId}`;
   const list = () => f.rpc<{ items: AskUserPendingItem[] }>('askUser.list', { scope });
   const ask = () => fixtureMcp<Document>(f.rpc, caller, 'hikoo-relay', 'ask_user', questions);
+  const summary = async () => (await f.rpc<RelayThreadSummary[]>('relay.list', { workspaceId: f.key.workspaceId })).find(row => row.id === f.key.threadId)!;
   const tools = await f.rpc<{ tools: Array<{ name: string }> }>('hostMcp.tools', { name: 'hikoo-relay' }, caller);
   assert.deepEqual(tools.tools.map(tool => tool.name), ['ask_user']);
   assert.equal((await ask()).reason, 'scope_inactive');
@@ -534,6 +535,10 @@ test('relay routes pending questions to its own UI and releases them before stop
   await f.send('choose');
   const item = await pending();
   assert.deepEqual(f.changes.at(-1), { scope });
+  const row = await summary();
+  assert.deepEqual([row.pendingQuestions, row.waitingApproval], [1, true]);
+  const { relayThreads } = await f.rpc<{ relayThreads: RelayThreadSummary[] }>('groups.list');
+  assert.equal(relayThreads.find(thread => thread.id === row.id)?.pendingQuestions, 1);
   assert.equal(item.recordId, recordId);
   const answers = [{ questionId: 'q1', selected: ['A'] }];
   await assert.rejects(f.rpc('askUser.answer', { scope, requestId: item.id, answers }, caller), { code: 'FORBIDDEN' });
@@ -541,6 +546,7 @@ test('relay routes pending questions to its own UI and releases them before stop
   assert.deepEqual(await f.rpc('askUser.answer', { scope, requestId: item.id, answers }), { ok: true, ...answer });
   assert.deepEqual(await result.promise, answer);
   await f.idle();
+  assert.equal((await summary()).pendingQuestions, undefined);
 
   result = deferred<Document>();
   await f.send('stop this question');
@@ -550,6 +556,71 @@ test('relay routes pending questions to its own UI and releases them before stop
   for (const method of ['harness.interrupt', 'harness.closeSession'])
     assert.deepEqual(await pendingAtEngineStop.get(method), { items: [] }, method);
   assert.equal((await list()).items.length, 0);
+  assert.equal((await summary()).pendingQuestions, undefined);
+});
+
+test('stopping a relay cancels queued messages with the withdrawal code and preserves the completion cursor', { timeout: 5000 }, async t => {
+  const f = await relayFixture(t);
+  const reply = await f.turn('Completed turn');
+  const started = deferred(), running = deferred<Document>();
+  t.after(() => running.resolve({ accepted: true, complete: true }));
+  f.intercept(method => {
+    if (method === 'harness.send') { started.resolve(); return running.promise; }
+    if (method === 'harness.interrupt') { running.resolve({ accepted: true, complete: false, error: 'Turn interrupted.' }); return {}; }
+  });
+  await f.send('Running turn');
+  await started.promise;
+  const { userEvent } = await f.send('Queued turn');
+  assert.ok(userEvent);
+  await f.rpc('relay.stop', f.key);
+  const { meta, events } = await f.get();
+  assert.equal(meta.lastCompletedSeq, reply.seq);
+  assert.deepEqual(meta.queuedUserSeqs ?? [], []);
+  const cancelled = events.filter(row => row.type === 'error').map(row => [row.cancelledUserSeq, row.code, row.message]);
+  assert.deepEqual(cancelled, [[userEvent.seq, USER_QUEUE_CANCELLED, '已取消排队中的接力消息。']]);
+});
+
+test('relay records interrupted engine returns and exceptions without advancing the completion cursor', async t => {
+  const f = await relayFixture(t);
+  const reply = await f.turn('Completed turn');
+  for (const throws of [false, true]) {
+    f.intercept(method => {
+      if (method !== 'harness.send') return;
+      if (throws) throw new Error('Turn interrupted.');
+      return { accepted: true, complete: false, error: 'Turn interrupted.' };
+    });
+    await f.send(throws ? 'Throw while interrupted' : 'Return while interrupted');
+    const { events, meta } = await f.idle();
+    const state = events.at(-1);
+    assert.equal(state?.type, 'error');
+    assert.deepEqual([state.code, state.message, meta.lastCompletedSeq], ['TURN_INTERRUPTED', '已中断本轮回复', reply.seq]);
+  }
+
+  const stored = (await f.get()).meta;
+  delete stored.lastCompletedSeq;
+  delete stored.lastCompletedAt;
+  await writeFile(f.paths.meta, JSON.stringify(stored));
+  await f.reload();
+  assert.equal((await f.get()).meta.lastCompletedSeq, reply.seq);
+
+  f.intercept(method => {
+    if (method === 'harness.send') throw failedPrecondition('Fixture engine disconnected', { code: 'FIXTURE_ENGINE_DISCONNECTED' });
+  });
+  await f.send('Real engine failure');
+  const { events, meta } = await f.idle();
+  const failure = events.at(-1);
+  assert.equal(failure?.type, 'error');
+  assert.deepEqual([failure.code, failure.message, meta.lastCompletedSeq], ['FIXTURE_ENGINE_DISCONNECTED', 'Fixture engine disconnected', failure.seq]);
+
+  const message = 'The operation was aborted due to timeout';
+  for (const [error, code] of [[timeoutError(message), 'TIMEOUT'], [new Error(message), undefined]] as const) {
+    f.intercept(method => { if (method === 'harness.send') throw error; });
+    await f.send('Aborted timeout');
+    const { events, meta } = await f.idle();
+    const failure = events.at(-1);
+    assert.equal(failure?.type, 'error');
+    assert.deepEqual([failure.code, failure.message, meta.lastCompletedSeq], [code, message, failure.seq]);
+  }
 });
 
 test('relay uses plain-text questions when the engine does not support host MCP', async t => {

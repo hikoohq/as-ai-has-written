@@ -139,7 +139,7 @@
   min-width: 18px;
   height: 16px;
   padding: 0 5px;
-  border-radius: var(--sp-radius-pill);
+  border-radius: var(--sp-radius-pill, 999px);
   background: color-mix(in srgb, var(--sp-ink) 6%, transparent);
   color: var(--sp-ink-2);
   font-family: var(--sp-font-mono);
@@ -311,7 +311,7 @@
   align-items: center;
   gap: 3px;
   padding: 1px 5px;
-  border-radius: var(--sp-radius-pill);
+  border-radius: var(--sp-radius-pill, 999px);
   font-size: var(--sp-text-data-tiny);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -911,7 +911,7 @@
   display: inline-flex;
   align-items: center;
   padding: 0 5px;
-  border-radius: var(--sp-radius-pill);
+  border-radius: var(--sp-radius-pill, 999px);
   border: 1px solid color-mix(in srgb, var(--sp-tone-ok) 32%, transparent);
   background: color-mix(in srgb, var(--sp-tone-ok) 11%, var(--sp-surface-2));
   color: color-mix(in srgb, var(--sp-tone-ok) 68%, var(--sp-ink));
@@ -1171,8 +1171,8 @@
 }
 
 .written-chat-workbench .wsl-avatar-wrap.has-fallback-origin .wsl-dot.wsl-dot--corner {
-  top: -3px;
-  right: -3px;
+  top: -4px;
+  right: -4px;
   bottom: auto;
   z-index: var(--sp-z-controls);
 }
@@ -1240,34 +1240,6 @@
 .written-chat-workbench .wsl-pin-badge .icon {
   width: 11px;
   height: 11px;
-}
-
-.written-chat-workbench .wsl-unread-dot {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex: none;
-  flex-shrink: 0;
-  background: var(--sp-seal);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sp-seal) 18%, transparent);
-  animation: wsl-unread-dot-in 150ms ease-out both;
-}
-
-:root[data-sp-theme="night"] .written-chat-workbench .wsl-unread-dot {
-  background: var(--sp-tone-error);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sp-tone-error) 22%, transparent);
-}
-
-@keyframes wsl-unread-dot-in {
-  from {
-    opacity: 0;
-    transform: scale(0.7);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
 }
 
 .written-chat-workbench .wsl-time-slot {
@@ -1448,60 +1420,152 @@
    (the colored core stays), the same resting look as reduced motion. Endless rings kept the
    compositor and GPU busy for as long as any group was working. */
 
-/* 1. Attention (blocked / error / idleAlert / pendingApprovals) */
-.written-chat-workbench .wsl-dot[data-state="attention"] .wsl-dot-core {
-  width: 8px;
-  height: 8px;
-}
-.written-chat-workbench .wsl-dot[data-state="attention"][data-alert-kind="error"] .wsl-dot-core {
+/* Collapsed relay workspace folder dot (3 states only: error, warn, working) */
+.written-chat-workbench .wsl-dot.wsl-ws-dot[data-state="attention"][data-alert-kind="error"] .wsl-dot-core {
   background: var(--sp-tone-error);
 }
-.written-chat-workbench .wsl-dot[data-state="attention"][data-alert-kind="error"]::after {
+.written-chat-workbench .wsl-dot.wsl-ws-dot[data-state="attention"][data-alert-kind="error"]::after {
   background: var(--sp-tone-error);
   animation: wsl-pulse-ring 1.8s var(--sp-ease-out-fast) 8;
 }
-.written-chat-workbench .wsl-dot[data-state="attention"][data-alert-kind="warn"] .wsl-dot-core {
+.written-chat-workbench .wsl-dot.wsl-ws-dot[data-state="attention"][data-alert-kind="warn"] .wsl-dot-core {
   background: var(--sp-tone-waiting);
 }
-.written-chat-workbench .wsl-dot[data-state="attention"][data-alert-kind="warn"]::after {
+.written-chat-workbench .wsl-dot.wsl-ws-dot[data-state="attention"][data-alert-kind="warn"]::after {
   background: var(--sp-tone-waiting);
   animation: wsl-pulse-ring 1.9s var(--sp-ease-out-fast) 8;
 }
-
-/* 2. Working (runningCount > 0 / secretary busy / relay active) */
-.written-chat-workbench .wsl-dot[data-state="working"] .wsl-dot-core {
+.written-chat-workbench .wsl-dot.wsl-ws-dot[data-state="working"] .wsl-dot-core {
   background: var(--sp-tone-working);
 }
-.written-chat-workbench .wsl-dot[data-state="working"]::after {
+.written-chat-workbench .wsl-dot.wsl-ws-dot[data-state="working"]::after {
   background: var(--sp-tone-working);
   animation: wsl-breathe-ring 2.4s ease-in-out 5;
 }
 
-/* 3. Standby (active, 0 running — distinct teal-indigo info hue, separated from amber idleAlert) */
-.written-chat-workbench .wsl-dot[data-state="standby"] .wsl-dot-core {
-  background: var(--sp-tone-info, var(--sp-tone-working));
+/* Unified 5-level mutually exclusive single-indicator styles (v0.1.8 Task 4) */
+.written-chat-workbench .wsl-dot[data-indicator="error"] .wsl-dot-core {
+  width: 8px;
+  height: 8px;
+  border: 0;
+  background: var(--sp-tone-error);
+  box-shadow: none;
 }
 
-/* 4. Paused (high-contrast slate ring — aligned with paper-card paused capsule) */
-.written-chat-workbench .wsl-dot[data-state="paused"] .wsl-dot-core {
+.written-chat-workbench .wsl-dot[data-indicator="error"]::after {
+  background: var(--sp-tone-error);
+  animation: wsl-pulse-ring 1.8s var(--sp-ease-out-fast) 8;
+}
+
+.written-chat-workbench .wsl-dot[data-indicator="pending"] {
+  width: auto;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--sp-radius-pill, 999px);
+  background: var(--sp-tone-waiting-ink);
+  color: var(--sp-primary-ink);
+  box-shadow: 0 0 0 1.5px var(--sp-paper-raised);
+}
+
+:root[data-sp-theme="night"] .written-chat-workbench .wsl-dot[data-indicator="pending"] {
+  background: var(--sp-tone-waiting);
+  color: var(--sp-action-ink);
+}
+
+.written-chat-workbench .wsl-row[data-selected="true"] .wsl-dot[data-indicator="pending"] {
+  background: var(--sp-tone-waiting-ink);
+  box-shadow: 0 0 0 1.5px var(--sp-raised-hover);
+}
+
+:root[data-sp-theme="night"] .written-chat-workbench .wsl-row[data-selected="true"] .wsl-dot[data-indicator="pending"] {
+  background: var(--sp-tone-waiting);
+  box-shadow: 0 0 0 1.5px var(--sp-raised-hover);
+}
+
+.written-chat-workbench .wsl-dot.wsl-dot--corner[data-indicator="pending"] {
+  right: -4px;
+  bottom: -4px;
+}
+
+.written-chat-workbench .wsl-avatar-wrap.has-fallback-origin .wsl-dot.wsl-dot--corner[data-indicator="pending"] {
+  top: -4px;
+  right: -4px;
+  bottom: auto;
+  z-index: var(--sp-z-controls);
+}
+
+.written-chat-workbench .wsl-dot[data-indicator="pending"]::after {
+  animation: none;
+  opacity: 0;
+}
+
+.written-chat-workbench .wsl-dot-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--sp-font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.written-chat-workbench .wsl-dot[data-indicator="unread"] .wsl-dot-core {
+  width: 8px;
+  height: 8px;
+  border: 0;
+  background: var(--sp-accent, var(--sp-gold));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sp-accent, var(--sp-gold)) 22%, transparent);
+}
+
+.written-chat-workbench .wsl-dot[data-indicator="unread"]::after {
+  animation: none;
+  opacity: 0;
+}
+
+.written-chat-workbench .wsl-dot[data-indicator="working"] .wsl-dot-core {
+  width: 8px;
+  height: 8px;
+  border: 0;
+  background: var(--sp-tone-working);
+  box-shadow: none;
+}
+
+.written-chat-workbench .wsl-dot[data-indicator="working"]::after {
+  background: var(--sp-tone-working);
+  animation: wsl-breathe-ring 2.4s ease-in-out 5;
+}
+
+.written-chat-workbench .wsl-dot[data-indicator="standby"] .wsl-dot-core {
+  width: 8px;
+  height: 8px;
+  border: 0;
+  background: var(--sp-tone-info, var(--sp-tone-working));
+  box-shadow: none;
+}
+
+.written-chat-workbench .wsl-dot[data-indicator="paused"] .wsl-dot-core {
   background: transparent;
   border: 1.75px solid var(--sp-tone-idle-ink, var(--sp-tone-idle));
   opacity: 1;
+  box-shadow: none;
 }
 
-/* 5. Completed (static bamboo green + light check) */
-.written-chat-workbench .wsl-dot[data-state="completed"] {
+.written-chat-workbench .wsl-dot[data-indicator="completed"] {
   color: var(--sp-tone-ok);
 }
-.written-chat-workbench .wsl-dot[data-state="completed"] .wsl-dot-check {
+
+.written-chat-workbench .wsl-dot[data-indicator="completed"] .wsl-dot-check {
   width: 12px;
   height: 12px;
 }
 
-/* 6. Disabled / Unconfigured (hollow gray ring) */
-.written-chat-workbench .wsl-dot[data-state="disabled"] .wsl-dot-core {
+.written-chat-workbench .wsl-dot[data-indicator="disabled"] .wsl-dot-core {
   background: transparent;
   border: 1.5px solid var(--sp-tone-idle);
+  box-shadow: none;
 }
 
 @keyframes wsl-pulse-ring {
@@ -1865,9 +1929,6 @@
     animation: none !important;
     opacity: 0 !important;
   }
-  .written-chat-workbench .wsl-unread-dot {
-    animation: none !important;
-  }
   .written-chat-workbench .wsl-section-body,
   .written-chat-workbench .wsl-section-toggle,
   .written-chat-workbench .wsl-section-chevron,
@@ -1898,10 +1959,6 @@
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-dot::after {
   animation: none !important;
   opacity: 0 !important;
-}
-
-:root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-unread-dot {
-  animation: none !important;
 }
 
 :root[data-sp-reduced-motion="true"] .written-chat-workbench .wsl-section-body,

@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { failedPrecondition, forbidden, invalidArgument, isValidHikooId, isVortexError, notFound, type HistorianFeatureMode } from '@hikoo-core/ai-law-contracts';
 import { object, readCatalog } from '@hikoo-core/ai-scroll-spec';
 import { parseWithSchema } from '@hikoo-core/ai-tide-core';
+import { boundaryApprovalAlreadyDecided, boundaryApprovalDecideInput, boundaryGrantsTouchSandbox } from './boundary-approvals.js';
 import type { Chat } from './chat.js';
-import { isElevatedExecutionPermission, parseSecretaryTool, secretaryMemorySchema, type SecretaryToolCall, type SecretaryToolInput } from './contract.js';
+import { parseSecretaryTool, secretaryMemorySchema, type SecretaryToolCall, type SecretaryToolInput } from './contract.js';
 import { callEchoesReadMemberContext, callEchoesSearchWorkspace } from './context.js';
 import { readPreviousContext, searchPreviousContext } from './secretary-context.js';
 import { listDocs, readDoc } from './docs.js';
@@ -13,7 +14,7 @@ import { clearProgress, previewProgressUpdate, readProgress, updateProgress, typ
 import { memberDisplayName, memberRef, messageMemberIds, pendingBatch, resolveMemberIdentityName, SECRETARY_ID, type Message } from './rules.js';
 import { quotaWarning, scopedQuota } from './quota.js';
 import {
-  actionParams, assertActionWorkspace, assertIdleScope, assertManagedGroup, executeSecretaryAction, governedActionDraft,
+  actionParams, assertActionWorkspace, assertCurrentActionApproval, assertIdleScope, assertManagedGroup, executeSecretaryAction, governedActionDraft,
   listSecretaryActions, needsActionApproval, redactSecretaryAction, requireCreateGroupWorkspaceAccess,
   requireGroupActionMember, requireSecretaryAction,
   type SecretaryAction, type SecretaryActionContext, type SecretaryActionServices,
@@ -347,6 +348,11 @@ function governedResult(value: unknown): NonNullable<SecretaryApproval['result']
   return { summary: [summary, reference, url].filter(Boolean).join(' ') || '操作完成。', data: sanitized };
 }
 
+function skippedBoundaryDecision(action: SecretaryAction, result: unknown) {
+  if (action.action === 'groups.boundaryApprovals.decide' && result && typeof result === 'object' &&
+      'applied' in result && result.applied === false && 'summary' in result && typeof result.summary === 'string') return result.summary;
+}
+
 const PERMISSION_DOMAIN_LABELS: Readonly<Record<string, string>> = {
   selfAndPreferences: '个人与偏好',
   groupOperations: '项目组事务',
@@ -391,6 +397,7 @@ async function executeClaimedApproval(deps: SecretaryToolsDeps, approval: Secret
   const { store, delivery } = deps.chat;
   try {
     let error: unknown;
+    let skipped: string | undefined;
     try {
       if (governed) {
         const { action, params, context } = governed;
@@ -403,7 +410,9 @@ async function executeClaimedApproval(deps: SecretaryToolsDeps, approval: Secret
           const location = await approvedWorkspaceLocation(store.home, planned, parent);
           approval.result = governedResult(await execute(withWorkspaceParams(action.action, params, location)));
         } else {
-          approval.result = governedResult(await execute(params));
+          const result = await execute(params);
+          skipped = skippedBoundaryDecision(action, result);
+          approval.result = governedResult(result);
         }
       } else {
         approval.result = await applySetupApproval(deps, approval);
@@ -419,7 +428,7 @@ async function executeClaimedApproval(deps: SecretaryToolsDeps, approval: Secret
     approval.decidedAt = new Date().toISOString();
     if (deps.isDisposed()) return error;
     const status = approval.result.error ? '执行失败：' + approval.result.error
-      : governed ? '已执行：' + approval.result.summary : setupResultText(approval);
+      : governed ? skipped ?? '已执行：' + approval.result.summary : setupResultText(approval);
     await store.queue.run(async () => {
       if (deps.isDisposed()) return;
       const approvals = await deps.item.readApprovals();
@@ -437,9 +446,15 @@ async function executeClaimedApproval(deps: SecretaryToolsDeps, approval: Secret
 }
 
 async function assertGovernedInputAccess(
-  templates: GroupTemplates, config: SecretaryConfig, isChief: boolean, action: string, params: Record<string, unknown>,
+  { chat, templates }: SecretaryToolsDeps, config: SecretaryConfig, isChief: boolean, action: string, params: Record<string, unknown>,
 ) {
   if (action === 'groups.create') requireCreateGroupWorkspaceAccess(config, params);
+  if (action === 'groups.boundaryApprovals.decide') {
+    const { workspaceId, approvalId } = parseWithSchema(boundaryApprovalDecideInput, params, action);
+    const record = await chat.boundaryApprovals.requireRecord(workspaceId, approvalId);
+    if (boundaryGrantsTouchSandbox(record.grants)) requireSecretaryPermission(config, 'workspaceAndRepos');
+    return record;
+  }
   if (!isChief && (action === 'templates.save' || action === 'templates.extract') && isValidHikooId(params.id) && await templates.has(params.id))
     throw chiefSecretaryRequired(action);
 }
@@ -451,7 +466,6 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     const action = requireSecretaryAction(config, input.action, isChief, inputParams, deps.historianMode);
     const idleScopeWorkspaceId = deps.runningEscalation()?.workspaceId, patrol = deps.runningPatrol();
     const params = actionParams(action, inputParams, config.id, isChief);
-    await assertGovernedInputAccess(deps.templates, config, isChief, action.action, params);
     const author = await resolveSecretaryAuthor(deps.chat.store.home, config);
     const context = { secretaryId: config.id, author, isChief, idleScopeWorkspaceId, patrol };
     const draft = {
@@ -459,7 +473,9 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
       summaryText: action.action === 'market.install' ? `${action.title}：${params.id}@${params.version}` : action.title,
     };
     await assertActionWorkspace(deps.chat.store, action, params, context);
-    if (action.level === 'read' || !needsActionApproval(config, action, params)) return { action, params, draft, context };
+    const boundary = await assertGovernedInputAccess(deps, config, isChief, action.action, params);
+    if (boundary && boundary.status !== 'pending') return { skipped: boundaryApprovalAlreadyDecided(boundary) };
+    if (action.level === 'read' || !needsActionApproval(config, action)) return { action, params, draft, context };
     const workspace = workspaceForDefaultDirectory(action.action, params);
     let plannedRootPath: string | undefined;
     let approvalParams = params;
@@ -486,9 +502,16 @@ async function invokeHikooAction(deps: SecretaryToolsDeps, input: SecretaryToolI
     notifyPendingApproval(deps, ready.approval);
     return { approval: ready.approval };
   }
+  if (ready.skipped) return { applied: false, result: ready.skipped };
   let status = '执行失败。';
   try {
+    if (ready.action.level !== 'read') assertCurrentActionApproval((await deps.requireToolSession(recordId)).config, ready.action);
     const result = await executeSecretaryAction(deps.actions, ready.action, ready.params, ready.context);
+    const skipped = skippedBoundaryDecision(ready.action, result);
+    if (skipped) {
+      status = skipped;
+      return { applied: false, result };
+    }
     if (ready.action.action === 'market.install' && result !== null && typeof result === 'object' && 'ok' in result && result.ok === false) {
       status = '执行失败：' + governedResult(result).error;
       return { applied: false, result };
@@ -667,8 +690,7 @@ export async function decideSecretaryApproval(
       if (approval.kind !== 'team-plan' || approval.workspaceId !== teamDecision.workspaceId) throw notFound('Team proposal not found.');
       assertIdleScope(deps.runningEscalation()?.workspaceId, teamDecision.workspaceId);
       assertManagedGroup(config.id, await store.project(teamDecision.workspaceId), isChief, 'decide_team_proposal', deps.runningPatrol());
-      if (approval.userOnly !== false || resolveApprovalMode(config) !== 'auto-all' ||
-          approval.teamPlan?.members.some(member => isElevatedExecutionPermission(member.permissionMode))) {
+      if (approval.userOnly !== false || resolveApprovalMode(config) !== 'auto-all') {
         throw forbidden('Ask the user to decide this team proposal in Hikoo.');
       }
     }
@@ -681,8 +703,9 @@ export async function decideSecretaryApproval(
       const author = await resolveSecretaryAuthor(store.home, config);
       const context = { secretaryId: config.id, author, isChief, approvalId: approval.id };
       const governed = { action, params: actionParams(action, params, config.id, isChief), context };
-      await assertGovernedInputAccess(deps.templates, config, isChief, action.action, governed.params);
-      if (action.domain === 'knowledgeAndArchive') await assertActionWorkspace(store, action, governed.params, context);
+      if (action.domain === 'knowledgeAndArchive' || action.method === 'groups.boundaryApprovals.decide')
+        await assertActionWorkspace(store, action, governed.params, context);
+      await assertGovernedInputAccess(deps, config, isChief, action.action, governed.params);
       inFlightApprovals.add(approval.id);
       return { approval, execute: true, governed };
     }

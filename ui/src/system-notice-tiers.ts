@@ -23,8 +23,10 @@ export type SecretaryNoticeSubtype =
   | "scheduled-task"
   | "group-reply"
   | "team-plan"
+  | "boundary-approval"
   | "recovery"
   | "turn-failed"
+  | "turn-interrupted"
   | "channel-delivery-failed"
   | "escalation"
   | "quota-low"
@@ -120,6 +122,14 @@ function hasUnrecoveredDeliveryFailure(deliveries?: readonly GroupDeliveryHint[]
 export const LEGACY_PATROL_JSON_RE = /^定时巡检[：:]\s*(\[[\s\S]*)$/;
 export const LEGACY_TEAM_PLAN_RE = /^项目组「([^」]+)」.*提交了\s*\d+\s*人组队方案/;
 export const LEGACY_RECOVERY_RE = /(?:^\/handoff\b|会话已换代|已绑定原生会话)/;
+export const LEGACY_INTERRUPTED_TURN_TEXT = "已中断本轮回复";
+
+export function isInterruptedSecretaryTurnNotice(
+  msg: Pick<SecretaryNoticeInput, "kind" | "text">,
+): boolean {
+  if (msg.kind === "turn-interrupted") return true;
+  return msg.kind === "turn-failed" && (msg.text ?? "").trim() === LEGACY_INTERRUPTED_TURN_TEXT;
+}
 
 const GROUP_SANDBOX_ERROR_RE =
   /SANDBOX_WRITE_DENIED|沙箱.*(?:拦截|阻断|拒绝)|写入.*被.*(?:拦截|阻断|拒绝)/;
@@ -128,7 +138,7 @@ const GROUP_CRITICAL_ERROR_RE =
 const GROUP_STALLED_WARN_RE =
   /^超时空闲提醒\s*·|严重停滞|投递滞留|未收到确认，可能已送达/;
 const GROUP_REJECTED_RE =
-  /用户已拒绝权限申请|已取消边界权限申请|^组队方案已拒绝/;
+  /(?:用户|秘书(?:「[^」]+」)?)已拒绝权限申请|已取消边界权限申请|^组队方案已拒绝/;
 const GROUP_SCHEDULED_WAKE_RE = /【Hikoo 定时任务】|^定时巡检唤醒/;
 const GROUP_IDLE_ROUTINE_RE =
   /^(?:空闲提醒|空闲复提醒)\s*·|^项目组全员已空闲\s+\d+\s+分钟，请确认进展/;
@@ -244,11 +254,33 @@ export function classifySecretarySystemNotice(
     };
   }
 
+  if (msg.kind === "boundary-approval") {
+    return {
+      tier: 2,
+      variant: "collab",
+      subtype: "boundary-approval",
+      foldGroup: null,
+      lowNoiseHideable: false,
+      neverFold: false,
+    };
+  }
+
   if (msg.kind === "recovery" || (!msg.kind && LEGACY_RECOVERY_RE.test(trimmed))) {
     return {
       tier: 2,
       variant: "handoff",
       subtype: "recovery",
+      foldGroup: null,
+      lowNoiseHideable: false,
+      neverFold: false,
+    };
+  }
+
+  if (isInterruptedSecretaryTurnNotice(msg)) {
+    return {
+      tier: 4,
+      variant: "rejected",
+      subtype: "turn-interrupted",
       foldGroup: null,
       lowNoiseHideable: false,
       neverFold: false,
@@ -326,7 +358,11 @@ export function classifyGroupSystemNotice(
   const hasSandboxDelivery = Boolean(
     deliveries?.some((d) => d.xDeliveryError?.code === "SANDBOX_WRITE_DENIED"),
   );
-  const sandboxDenied = hasSandboxDelivery || GROUP_SANDBOX_ERROR_RE.test(trimmed);
+  const hasDeliveryFailure = hasUnrecoveredDeliveryFailure(deliveries);
+  const isKnownBoundaryRejected =
+    !hasSandboxDelivery && !hasDeliveryFailure && GROUP_REJECTED_RE.test(trimmed);
+  const sandboxDenied =
+    hasSandboxDelivery || (!isKnownBoundaryRejected && GROUP_SANDBOX_ERROR_RE.test(trimmed));
   const idleLevel =
     msg.xIdleWatch && typeof msg.xIdleWatch === "object" && "level" in msg.xIdleWatch
       ? (msg.xIdleWatch as { level?: unknown }).level
@@ -344,7 +380,7 @@ export function classifyGroupSystemNotice(
       sandboxDenied: true,
     };
   }
-  if (GROUP_CRITICAL_ERROR_RE.test(trimmed) || hasUnrecoveredDeliveryFailure(deliveries)) {
+  if ((!isKnownBoundaryRejected && GROUP_CRITICAL_ERROR_RE.test(trimmed)) || hasDeliveryFailure) {
     return {
       tier: 3,
       variant: "error",
@@ -357,7 +393,7 @@ export function classifyGroupSystemNotice(
   }
 
   // Priority 2: G5a severe stall / unverified delivery warning (Tier 3 warm orange)
-  if (idleLevel === 2 || GROUP_STALLED_WARN_RE.test(trimmed)) {
+  if (idleLevel === 2 || (!isKnownBoundaryRejected && GROUP_STALLED_WARN_RE.test(trimmed))) {
     return {
       tier: 3,
       variant: "warn",

@@ -76,7 +76,7 @@ function historicalSubagent(item: unknown, meta: RelayThreadMeta): RelaySubagent
 }
 
 function isCompletedRelayTurn(event: RelayEventInput) {
-  return event.type === 'assistant' || event.type === 'error' && event.cancelledUserSeq === undefined ||
+  return event.type === 'assistant' || event.type === 'error' && event.cancelledUserSeq === undefined && event.code !== 'TURN_INTERRUPTED' ||
     (event.type === 'subagent-done' && (event.status === 'completed' || event.status === 'failed'));
 }
 

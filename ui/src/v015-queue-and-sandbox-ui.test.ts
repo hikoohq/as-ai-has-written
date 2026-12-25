@@ -21,6 +21,7 @@ import {
   restoreUploadedDraftAttachments,
 } from "./useChatAttachments.js";
 import { formatBoundaryGrantTags } from "./GroupBoundaryBanner.js";
+import { formatBoundaryDecisionToast } from "./useWorkspaceData.js";
 import {
   collectFullyCancelledMessageIds,
   resolveDeliveryStatusInfo,
@@ -207,6 +208,65 @@ describe("v0.1.5 three-end queue UI, boundary banner, and sandbox helpers", () =
       sameBoundaryApprovals([{ id: "a1", status: "pending" }], [{ id: "a1", status: "approved", decidedAt: "t" }]),
       false,
     );
+    assert.equal(
+      sameBoundaryApprovals(
+        [{ id: "a1", status: "pending", assignedSecretary: { secretaryId: "sec-1", secretaryName: "秘书猫猫" } }],
+        [{ id: "a1", status: "pending" }],
+      ),
+      false,
+    );
+    assert.equal(
+      sameBoundaryApprovals(
+        [{ id: "a1", status: "pending", assignedSecretary: { secretaryId: "sec-1", secretaryName: "秘书猫猫" } }],
+        [{ id: "a1", status: "pending", assignedSecretary: { secretaryId: "sec-1", secretaryName: "秘书猫猫" } }],
+      ),
+      true,
+    );
+
+    // B05: boundary decision toast always reflects authoritative RPC item.status & decidedBy, never contradicting persisted state.
+    const prevToastLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.match(
+        formatBoundaryDecisionToast("reject", {
+          status: "approved",
+          decidedBy: { kind: "secretary", secretaryId: "sec-1", secretaryName: "秘书猫猫" },
+        }),
+        /秘书「秘书猫猫」已先行批准/,
+      );
+      assert.match(
+        formatBoundaryDecisionToast("approve", {
+          status: "rejected",
+          decidedBy: { kind: "secretary", secretaryId: "sec-1", secretaryName: "秘书猫猫" },
+        }),
+        /秘书「秘书猫猫」已先行拒绝/,
+      );
+      assert.match(
+        formatBoundaryDecisionToast("reject", {
+          status: "approved",
+          decidedBy: { kind: "secretary", secretaryId: "sec-raw", secretaryName: " " },
+        }),
+        /秘书「秘书」已先行批准/,
+      );
+      assert.match(
+        formatBoundaryDecisionToast("approve", { status: "approved", decidedBy: { kind: "user" } }),
+        /已批准跨界权限申请/,
+      );
+      assert.match(
+        formatBoundaryDecisionToast("reject", { status: "rejected", decidedBy: { kind: "user" } }),
+        /已拒绝该条跨界权限申请/,
+      );
+      i18n.set("en");
+      const enSecApproved = formatBoundaryDecisionToast("reject", {
+        status: "approved",
+        decidedBy: { kind: "secretary", secretaryId: "sec-raw", secretaryName: "Aster" },
+      });
+      assert.match(enSecApproved, /Aster.*already approved/i);
+      assert.equal(CJK_RE.test(enSecApproved), false);
+      assert.equal(enSecApproved.includes("sec-raw"), false);
+    } finally {
+      i18n.set(prevToastLocale);
+    }
 
     const queuedBadge = resolveDeliveryStatusInfo(
       { status: "queued", to: "dev" },
@@ -405,6 +465,21 @@ describe("v0.1.5 three-end queue UI, boundary banner, and sandbox helpers", () =
       ["written.boundary.grantSeatPerm", { member: "QA", mode: "Edits" }],
       ["written.boundary.approveBtn", undefined],
       ["written.boundary.rejectBtn", undefined],
+      ["written.boundary.alreadyApprovedBySecretary", { name: "Aster" }],
+      ["written.boundary.alreadyRejectedBySecretary", { name: "Aster" }],
+      ["written.boundary.secretaryReviewing", { name: "Aster" }],
+      ["written.boundary.pendingUser", undefined],
+      ["written.sec.chat.boundaryApproval", undefined],
+      ["written.sec.chat.boundaryApprovalWithGroup", { group: "Alpha" }],
+      ["written.sec.dispatch.chiefFallback", undefined],
+      ["written.sec.dispatch.fromChiefTag", undefined],
+      ["written.sec.dispatch.fromChiefTitle", { name: "Chief" }],
+      ["written.sec.genericName", undefined],
+      ["written.groups.runtime.pendingCount", { count: 2 }],
+      ["written.groups.runtime.pendingItemsCount", { count: 3 }],
+      ["written.sidebar.pendingItems", { count: 3 }],
+      ["written.sidebar.pendingBoundaryApprovals", { count: 2 }],
+      ["written.sidebar.pendingIndicatorAria", { count: 2 }],
       ["written.quoteTray.regionAria", { count: 2 }],
       ["written.quoteTray.countSingle", { count: 1 }],
       ["written.quoteTray.countMulti", { count: 3 }],

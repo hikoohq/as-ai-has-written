@@ -9,6 +9,7 @@ import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from '@hikoo-
 import { definePlugin, rpcMethod, type RpcMethodSpec } from '@hikoo-core/ai-tide-core/plugin';
 import { groupImageScope, imageReadInput, imageUploadInput, readImage, uploadImage, type AttachmentScope } from './attachments.js';
 import { AskUserCoordinator, askUserInputs } from './ask-user.js';
+import { boundaryApprovalDecideInput, boundaryGrantsTouchSandbox } from './boundary-approvals.js';
 import { ECHOES_PLUGIN_ID, GROUP_TOOLS, externalMcpInputs, groupUsageRangeSchema, initialTaskSchema, memberRestartSchema, PLUGIN_ID, PLUGIN_MANIFEST, RELAY_TOOLS, SECRETARY_TOOLS, startModeSchema,
   setupWorkspaceSchema, workspaceInspectTargetsSchema, type WorkspaceCleanupSummary, type WorkspaceInspectTargetsResult } from './contract.js';
 import { PLUGIN_ERROR_REGISTRY } from './error-registry.js';
@@ -40,9 +41,10 @@ import { IdleWatcher } from './idle-watch.js';
 import { SessionAutoRotator } from './session-rotation.js';
 import { PatrolCoordinator } from './patrol.js';
 import { Secretary, secretaryMarketLocalOptions } from './secretary.js';
-import { assertActionWorkspace, assertIdleScope, assertManagedGroup, isSecretaryDirectoryMethod, requireGroupActionMember, secretaryActionDenied, type SecretaryActionContext } from './secretary-actions.js';
+import { assertActionWorkspace, assertCurrentActionApproval, assertIdleScope, assertManagedGroup, assertSecretaryDispatchTarget, isSecretaryDirectoryMethod, requireGroupActionMember,
+  secretaryActionDenied, type SecretaryActionContext } from './secretary-actions.js';
 import { listSecretaryGroups } from './secretary-tools.js';
-import { chiefSecretaryRequired } from './secretary-permissions.js';
+import { chiefSecretaryRequired, requireSecretaryPermission } from './secretary-permissions.js';
 import { callEchoes, memberContextInputSchema, readMemberContextView } from './context.js';
 import { LiveTurnTracker } from './live-turns.js';
 import { ExternalMcpService, externalMcpCaller } from './external-mcp.js';
@@ -55,7 +57,8 @@ import { memberDisplayName, memberRef, resolveMemberIdentityName } from './rules
 import { LIST_PREFS_SECTION_IDS, ListPrefsStore, listPrefsSetInput, listPrefsSetManyInput, listPrefsSetSectionOrderInput } from './list-prefs.js';
 import {
   SecretaryStore,
-  secretaryAttachInputSchema, secretaryConfigureInputSchema, secretaryCreateInputSchema, secretaryDecideInputSchema, secretaryDeleteInputSchema,
+  secretaryAttachInputSchema, secretaryChatListInputSchema, secretaryConfigureInputSchema, secretaryCreateInputSchema, secretaryDecideInputSchema,
+  secretaryDeleteInputSchema, secretaryDispatchInputSchema,
   secretaryBinding, secretaryDisplayName, secretaryGetInputSchema, secretaryRotateInputSchema, secretarySendInputSchema, secretarySetGroupsInputSchema, secretaryTargetInputSchema,
 } from './secretary-store.js';
 
@@ -458,6 +461,8 @@ export const createAsAiHasWrittenPlugin = (
     if (scope.startsWith('relay:')) {
       const [, workspaceId, threadId] = scope.split(':');
       kit.events.emit('changed', { workspaceId, threadId, relayChanged: true });
+    } else if (scope.startsWith('secretary:')) {
+      kit.events.emit('changed', { workspaceId: '', secretaryChanged: true, secretaryId: scope.slice('secretary:'.length) });
     }
   });
   const resumeDeliveries = (recovery?: Parameters<DeliveryQueue['all']>[0]) => {
@@ -920,7 +925,25 @@ export const createAsAiHasWrittenPlugin = (
           listPrefs.read().catch(() => ({ pinned: [], archived: [], sectionOrder: [...LIST_PREFS_SECTION_IDS] })),
           members.call<SessionSummary[]>('harness.listSessions').catch(() => undefined)
             .then(sessions => members.summarizeGroups(projects, sessions, versions)),
-          Promise.all(rows.map(({ rootPath }) => groupActivity(rootPath))),
+          Promise.all(projects.map(async project => {
+            const { workspaceId } = project;
+            const [activity, approvals, completion] = await Promise.allSettled([
+              groupActivity(project.root), chat.boundaryApprovals.list(workspaceId)
+                .then(({ items }) => items.filter(row => row.status === 'pending' && !row.assignedSecretary).length),
+              store.lastUserReplySeq(project),
+            ]);
+            const issues = [
+              ...(activity.status === 'rejected' ? [{ workspaceId, message: '无法读取项目组动态。' }] : []),
+              ...(approvals.status === 'rejected' ? [{ workspaceId, message: '无法读取项目组待审批申请。' }] : []),
+              ...(completion.status === 'rejected' ? [{ workspaceId, message: '无法读取项目组消息完成游标。' }] : []),
+            ];
+            const summary = {
+              ...(activity.status === 'fulfilled' && activity.value),
+              ...(approvals.status === 'fulfilled' && { pendingBoundaryApprovals: approvals.value }),
+              ...(completion.status === 'fulfilled' && completion.value > 0 && { lastCompletedSeq: completion.value }),
+            };
+            return { summary, issues };
+          })),
           cliGroups.list().catch(() => []),
         ]);
         const archivedKeys = new Set(prefs.archived);
@@ -932,7 +955,8 @@ export const createAsAiHasWrittenPlugin = (
             archivedKeys.has('group:' + ws.id),
           ),
         }));
-        const groups = rows.map((row, index) => ({ ...row, ...memberSummaries.get(row.workspaceId), ...activities[index] }));
+        const groups = rows.map((row, index) => ({ ...row, ...memberSummaries.get(row.workspaceId), ...activities[index].summary }));
+        const issues = [...result.issues, ...activities.flatMap(activity => activity.issues)];
         const adapterCapabilities = Object.fromEntries(adapters.map(adapter => {
           const { targetId, displayName, capabilities } = adapter;
           return [targetId, { displayName, nativeCommands: capabilities?.nativeCommands,
@@ -944,7 +968,7 @@ export const createAsAiHasWrittenPlugin = (
             supportedModelProtocols: capabilities?.supportedModelProtocols, quotaMode: capabilities?.quotaMode,
             supportsOfflineQuota: 'supportsOfflineQuota' in adapter && adapter.supportsOfflineQuota === true }];
         }));
-        return { ...result, workspaces, groups, idleAlerts, ...summaries, adapterCapabilities, relayThreads, listPrefs: prefs, cliGroups: terminalGroups };
+        return { ...result, issues, workspaces, groups, idleAlerts, ...summaries, adapterCapabilities, relayThreads, listPrefs: prefs, cliGroups: terminalGroups };
       },
     }),
     'groups.identities.detail': ownUi({ handler: () => store.identityDetails() }),
@@ -1080,8 +1104,8 @@ export const createAsAiHasWrittenPlugin = (
     'groups.update': ownUi({ input: groupsUpdateInput, handler: p => updateGroupSettings(p) }),
     'groups.boundaryApprovals.list': ownUi({ input: workspaceInput, handler: p => chat.boundaryApprovals.list(p.workspaceId) }),
     'groups.boundaryApprovals.decide': ownUi({
-      input: workspaceInput.extend({ approvalId: nonEmptyStringSchema, decision: z.enum(['approve', 'reject']) }).strict(),
-      handler: p => chat.boundaryApprovals.decide(p),
+      input: boundaryApprovalDecideInput,
+      handler: p => chat.boundaryApprovals.decide(p, { kind: 'user' }),
     }),
     'groups.delete': ownUi({
       input: workspaceInput,
@@ -1486,16 +1510,36 @@ export const createAsAiHasWrittenPlugin = (
   };
   secretary.attachLocalActionCaller(async (action, params, actor) => {
     const { domain, method } = action, { secretaryId, author } = actor;
+    const crossSecretaryAction = method === 'secretary.dispatch' || method === 'secretary.chat.list';
     if (alwaysBlockedSecretaryMethods.has(method) || method.startsWith('secretary.approvals.') ||
         method.startsWith('hostMcp.') || method.startsWith('externalMcp.') || method.startsWith('askUser.') ||
-        !Object.hasOwn(methods, method)) throw secretaryActionDenied(method);
+        (!crossSecretaryAction && !Object.hasOwn(methods, method))) throw secretaryActionDenied(method);
     if (!actor.isChief && (action.scope === 'chief' || method.startsWith('secretary.') && !isSecretaryDirectoryMethod(method)))
       throw chiefSecretaryRequired(action.action);
+    if (crossSecretaryAction) {
+      const authorize = async () => {
+        const { config, isChief } = await secretary.activeGroupActor(secretaryId);
+        if (!isChief) throw chiefSecretaryRequired(action.action);
+        requireSecretaryPermission(config, 'selfAndPreferences');
+        assertCurrentActionApproval(config, action, actor.approvalId);
+      };
+      if (method === 'secretary.dispatch') {
+        const input = parseWithSchema(secretaryDispatchInputSchema, params, method);
+        assertSecretaryDispatchTarget(secretaryId, input.secretaryId);
+        return secretary.dispatch(input, { secretaryId, secretaryName: author.name }, authorize);
+      }
+      const input = parseWithSchema(secretaryChatListInputSchema, params, method);
+      assertSecretaryDispatchTarget(secretaryId, input.secretaryId);
+      await authorize();
+      return secretary.readDispatchChat(input);
+    }
     if (method === 'secretary.configure' || method === 'secretary.delete' || method === 'secretary.setChief' ||
         method === 'secretary.create' || method === 'secretary.setUserTags' || method === 'secretary.setGroups') {
       let deletedSecretaryId: string | undefined;
       const result = await kit.queue.run('secretary-config', async () => {
-        if (!(await secretary.activeGroupActor(secretaryId)).isChief) throw chiefSecretaryRequired(action.action);
+        const { config, isChief } = await secretary.activeGroupActor(secretaryId);
+        if (!isChief) throw chiefSecretaryRequired(action.action);
+        assertCurrentActionApproval(config, action, actor.approvalId);
         if (method === 'secretary.create') return secretary.create(parseWithSchema(secretaryCreateInputSchema, params, method), actor.idleScopeWorkspaceId);
         if (method === 'secretary.setChief') return secretary.setChief(parseWithSchema(secretaryTargetInputSchema, params, method).secretaryId);
         if (method === 'secretary.setUserTags') {
@@ -1562,6 +1606,17 @@ export const createAsAiHasWrittenPlugin = (
       const input = parseWithSchema(groupsUpdateInput, params, method);
       assertIdleScope(actor.idleScopeWorkspaceId, input.workspaceId);
       return updateGroupSettings(input, actor);
+    }
+    if (method === 'groups.boundaryApprovals.decide') {
+      const input = parseWithSchema(boundaryApprovalDecideInput, params, method);
+      assertIdleScope(actor.idleScopeWorkspaceId, input.workspaceId);
+      return chat.boundaryApprovals.decide(input, { kind: 'secretary', secretaryId, secretaryName: author.name }, async (record, project) => {
+        const { config, isChief } = await secretary.activeGroupActor(secretaryId);
+        assertManagedGroup(secretaryId, project, isChief, action.action, actor.patrol);
+        requireSecretaryPermission(config, 'groupOperations');
+        if (boundaryGrantsTouchSandbox(record.grants)) requireSecretaryPermission(config, 'workspaceAndRepos');
+      if (record.status === 'pending') assertCurrentActionApproval(config, action, actor.approvalId);
+      });
     }
     if (method === 'members.fallback.apply' || method === 'members.fallback.restore') {
       const input = parseWithSchema(fallbackApplyInput, params, method);

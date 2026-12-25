@@ -744,7 +744,7 @@ export function SecretaryApprovals({
               )
             : t(
                 "written.sec.approval.hintAutoAllQueue",
-                "当前「全部自动通过（高权限）」，队列中历史草稿仍需您手动确认。",
+                "当前「全部自动通过（高权限）」，涉钱网关写操作与队列中历史草稿仍需您手动确认。",
               );
 
   const recentRecords = recentDecided.map(formatApprovalDecisionRecord);

@@ -8,6 +8,8 @@ import { t } from "./i18n.js";
 import {
   classifyGroupSystemNotice,
   classifySecretarySystemNotice,
+  isInterruptedSecretaryTurnNotice,
+  LEGACY_INTERRUPTED_TURN_TEXT,
   segmentGroupTimelineItems,
   segmentSecretaryTimelineItems,
   summarizeActionBatchCategories,
@@ -109,6 +111,19 @@ describe("v0.1.6 4-Tier System Notice Classification, Auto-Folding & Failure Bre
     // 4-6. Tier 2 Collab & Handoff cards
     assert.equal(classifySecretarySystemNotice({ role: "system", kind: "group-reply", text: "进展同步" })?.variant, "collab");
     assert.equal(classifySecretarySystemNotice({ role: "system", kind: "team-plan", text: "9 席方案" })?.variant, "collab");
+    const boundaryNotice = classifySecretarySystemNotice({
+      role: "system",
+      kind: "boundary-approval",
+      text: "项目组「研发组」的「后端」申请调整访问范围。",
+    });
+    assert.deepEqual(boundaryNotice, {
+      tier: 2,
+      variant: "collab",
+      subtype: "boundary-approval",
+      foldGroup: null,
+      lowNoiseHideable: false,
+      neverFold: false,
+    });
     assert.equal(
       classifySecretarySystemNotice({ role: "system", text: "项目组「研发组」的组长提交了 4 人组队方案" })?.subtype,
       "team-plan",
@@ -116,7 +131,25 @@ describe("v0.1.6 4-Tier System Notice Classification, Auto-Folding & Failure Bre
     assert.equal(classifySecretarySystemNotice({ role: "system", kind: "recovery", text: "应用已重启" })?.variant, "handoff");
     assert.equal(classifySecretarySystemNotice({ role: "system", text: "/handoff 已完成交接" })?.variant, "handoff");
 
-    // 7-10. Tier 3 Alerts (turn-failed, channel-delivery-failed, escalation, quota-alert low/exhausted)
+    // Task 5: user-initiated turn interruption (new kind + legacy turn-failed with exact text) -> Tier 4 neutral quiet strip
+    for (const interrupted of [
+      { role: "system" as const, kind: "turn-interrupted", text: LEGACY_INTERRUPTED_TURN_TEXT },
+      { role: "system" as const, kind: "turn-failed", text: LEGACY_INTERRUPTED_TURN_TEXT },
+      { role: "system" as const, kind: "turn-failed", text: `  ${LEGACY_INTERRUPTED_TURN_TEXT}\n` },
+    ]) {
+      assert.equal(isInterruptedSecretaryTurnNotice(interrupted), true);
+      assert.deepEqual(classifySecretarySystemNotice(interrupted), {
+        tier: 4,
+        variant: "rejected",
+        subtype: "turn-interrupted",
+        foldGroup: null,
+        lowNoiseHideable: false,
+        neverFold: false,
+      });
+    }
+
+    // 7-10. Tier 3 Alerts (real turn-failed, channel-delivery-failed, escalation, quota-alert low/exhausted)
+    assert.equal(isInterruptedSecretaryTurnNotice({ kind: "turn-failed", text: "上游断连" }), false);
     const turnFailed = classifySecretarySystemNotice({ role: "system", kind: "turn-failed", text: "上游断连" });
     assert.equal(turnFailed?.tier, 3);
     assert.equal(turnFailed?.variant, "error");
@@ -356,11 +389,24 @@ describe("v0.1.6 4-Tier System Notice Classification, Auto-Folding & Failure Bre
     assert.equal(g1Recovered?.tier, 1);
     assert.equal(g1Recovered?.lowNoiseHideable, true);
 
-    // G5b: rejected / cancelled boundary or team-plan
-    for (const text of ["用户已拒绝权限申请", "已取消边界权限申请 · 端口 9222", "组队方案已拒绝"]) {
+    // G5b: rejected / cancelled boundary or team-plan (user & secretary deciders, with/without note,
+    // including B13 notes mentioning sandbox/blocked/delivery keywords without actual SANDBOX_WRITE_DENIED delivery)
+    for (const text of [
+      "用户已拒绝权限申请",
+      "@backend 用户已拒绝权限申请（超出范围），请在现有访问范围内调整方案。",
+      "@backend 秘书已拒绝权限申请，请在现有访问范围内调整方案。",
+      "@backend 秘书「秘书猫猫」已拒绝权限申请（路径不在工作区白名单），请在现有访问范围内调整方案。",
+      "@lead 秘书「Ops」已拒绝权限申请（沙箱拒绝该目录写入），请在现有访问范围内调整方案。",
+      "@lead 秘书「Ops」已拒绝权限申请（写入被拦截，请缩小范围），请在现有访问范围内调整方案。",
+      "@lead 用户已拒绝权限申请（未能送达（模拟备注）），请在现有访问范围内调整方案。",
+      "已取消边界权限申请 · 端口 9222",
+      "组队方案已拒绝",
+    ]) {
       const g5b = classifyGroupSystemNotice({ from: "system", text });
       assert.equal(g5b?.tier, 4, text);
       assert.equal(g5b?.variant, "rejected", text);
+      assert.equal(g5b?.subtype, "boundary-rejected", text);
+      assert.equal(g5b?.sandboxDenied, false, text);
       assert.equal(g5b?.lowNoiseHideable, false, text);
     }
 
@@ -392,6 +438,7 @@ describe("v0.1.6 4-Tier System Notice Classification, Auto-Folding & Failure Bre
       ["written.sn.badge.manualApproved", undefined],
       ["written.sn.badge.scheduledTask", undefined],
       ["written.sn.badge.turnFailed", undefined],
+      ["written.sn.badge.turnInterrupted", undefined],
       ["written.sn.badge.escalation", undefined],
       ["written.sn.badge.idleRoutine", undefined],
       ["written.sn.badge.sessionRotated", undefined],

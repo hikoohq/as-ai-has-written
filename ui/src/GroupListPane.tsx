@@ -15,6 +15,7 @@ import {
   GROUP_ROW_COLLAPSED_KEY,
   buildArchiveCompletedPlan,
   deriveGroupRuntimeStatus,
+  deriveSidebarIndicator,
   filterVisibleActiveMembers,
   getGroupActivityTs,
   isRowChildrenExpanded,
@@ -156,6 +157,7 @@ interface SidebarEntry {
   stateLabel?: string;
   alertKind?: "error" | "warn";
   alertBadge?: string;
+  pendingCount?: number;
   title: string;
   avatar?: string;
   fallbackSource?: FallbackAvatarSource;
@@ -448,13 +450,22 @@ const SessionRow = memo(function SessionRow({
 }) {
   useUiLocale();
   const workingTime = entry.state === "working" && Boolean(entry.activeSince && timeText);
-  const showUnreadDot = unread && entry.kind !== "group";
-  const unreadLabel = showUnreadDot
-    ? t("written.sidebar.unreadCompleted", "有新完成的回复")
-    : undefined;
-
   const badgeTone = entry.summaryTone ?? entry.alertKind;
   const stateLabel = entry.stateLabel ?? visualStateLabel(entry.state);
+  const indicator = deriveSidebarIndicator({
+    state: entry.state,
+    alertKind: entry.alertKind,
+    pendingCount: entry.pendingCount,
+    unread,
+  });
+  const indicatorLabel =
+    indicator.kind === "pending"
+      ? t("written.sidebar.pendingIndicatorAria", "{count} 项待你处理", {
+          count: indicator.count ?? 1,
+        })
+      : indicator.kind === "unread"
+        ? t("written.sidebar.unreadCompleted", "有新完成的回复")
+        : stateLabel;
   const hasFallbackOrigin =
     entry.kind === "secretary" &&
     Boolean(entry.fallbackStatus?.origin || entry.fallbackSource?.fallbackOrigin);
@@ -474,7 +485,7 @@ const SessionRow = memo(function SessionRow({
       data-state={entry.state}
       data-alert-kind={entry.alertKind}
       data-selected={selected ? "true" : undefined}
-      data-unread={showUnreadDot ? "true" : undefined}
+      data-unread={indicator.kind === "unread" ? "true" : undefined}
       data-archived={entry.archived ? "true" : undefined}
       data-menu-open={menuOpen ? "true" : undefined}
       data-kind={entry.kind}
@@ -529,13 +540,16 @@ const SessionRow = memo(function SessionRow({
               )}
               <span
                 className="wsl-dot wsl-dot--corner"
-                data-state={entry.state}
-                data-alert-kind={entry.alertKind}
-                title={stateLabel}
-                aria-label={stateLabel}
+                data-indicator={indicator.kind}
+                title={indicatorLabel}
+                aria-label={indicatorLabel}
               >
-                {entry.state === "completed" ? (
+                {indicator.kind === "completed" ? (
                   <Icon name="check" className="icon wsl-dot-check" />
+                ) : indicator.kind === "pending" ? (
+                  <span className="wsl-dot-count" aria-hidden="true">
+                    {indicator.badgeText}
+                  </span>
                 ) : (
                   <span className="wsl-dot-core" aria-hidden="true" />
                 )}
@@ -554,14 +568,6 @@ const SessionRow = memo(function SessionRow({
                   >
                     <Icon name="pin" />
                   </span>
-                )}
-                {showUnreadDot && (
-                  <span
-                    className="wsl-unread-dot"
-                    role="img"
-                    title={unreadLabel}
-                    aria-label={unreadLabel}
-                  />
                 )}
                 {timeText && (
                   <span className={`wsl-time-slot${workingTime ? " is-working" : ""}`}>
@@ -615,13 +621,16 @@ const SessionRow = memo(function SessionRow({
             <span className="wsl-line1">
               <span
                 className="wsl-dot"
-                data-state={entry.state}
-                data-alert-kind={entry.alertKind}
-                title={stateLabel}
-                aria-label={stateLabel}
+                data-indicator={indicator.kind}
+                title={indicatorLabel}
+                aria-label={indicatorLabel}
               >
-                {entry.state === "completed" ? (
+                {indicator.kind === "completed" ? (
                   <Icon name="check" className="icon wsl-dot-check" />
+                ) : indicator.kind === "pending" ? (
+                  <span className="wsl-dot-count" aria-hidden="true">
+                    {indicator.badgeText}
+                  </span>
                 ) : (
                   <span className="wsl-dot-core" aria-hidden="true" />
                 )}
@@ -643,14 +652,6 @@ const SessionRow = memo(function SessionRow({
                 >
                   <Icon name="pin" />
                 </span>
-              )}
-              {showUnreadDot && (
-                <span
-                  className="wsl-unread-dot"
-                  role="img"
-                  title={unreadLabel}
-                  aria-label={unreadLabel}
-                />
               )}
               {timeText && (
                 <span className={`wsl-time-slot${workingTime ? " is-working" : ""}`}>
@@ -880,7 +881,9 @@ export function SessionListPane({
       const key = secretaryListKey(sec.id);
       const archived = archivedSet.has(key);
       const pinned = !archived && pinnedSet.has(key);
-      const pending = sec.pendingApprovals ?? 0;
+      const pendingApprovals = Math.max(0, sec.pendingApprovals ?? 0);
+      const pendingQuestions = Math.max(0, sec.pendingQuestions ?? 0);
+      const pending = pendingApprovals + pendingQuestions;
       const isRotating = rotatingSecretaries.has(sec.id);
       const isLive = sec.enabled && (sec.state === "running" || sec.state === "starting" || sec.state === "idle");
       const isWorking = isRotating || (sec.enabled && (sec.busy || sec.state === "running" || sec.state === "starting"));
@@ -890,7 +893,7 @@ export function SessionListPane({
       let state: SessionVisualState;
       let stateLabel: string | undefined;
       let alertKind: "error" | "warn" | undefined;
-      if (pending > 0 || isError) {
+      if (isError || pending > 0) {
         state = "attention";
         alertKind = isError ? "error" : "warn";
       } else if (isWorking) {
@@ -911,14 +914,17 @@ export function SessionListPane({
       let alertBadge: string | undefined;
       if (isRotating) {
         summary = t("written.sec.rotate.busy", "正在换代…");
-      } else if (pending > 0) {
-        alertBadge = t("written.sidebar.alertPending", "待处理");
-        summary = t("written.sidebar.pendingApprovals", "{count} 项待审批", { count: pending });
-        summaryTone = "warn";
       } else if (isError) {
         alertBadge = t("written.status.error", "异常");
         summary = t("written.sec.state.errorSummary", "会话异常");
         summaryTone = "error";
+      } else if (pending > 0) {
+        alertBadge = t("written.sidebar.alertPending", "待处理");
+        summary =
+          pendingQuestions > 0
+            ? t("written.sidebar.pendingItems", "{count} 项待处理", { count: pending })
+            : t("written.sidebar.pendingApprovals", "{count} 项待审批", { count: pendingApprovals });
+        summaryTone = "warn";
       } else if (!sec.configured) {
         summary = t("written.sidebar.secPendingIdentity", "待选身份");
       } else if (!sec.enabled) {
@@ -1021,6 +1027,7 @@ export function SessionListPane({
         stateLabel,
         alertKind,
         alertBadge,
+        pendingCount: pending,
         title: secretaryDisplayName(sec, identities, "未命名秘书"),
         avatar: resolveSecretaryAvatar(sec, identities),
         fallbackSource: {
@@ -1051,7 +1058,8 @@ export function SessionListPane({
       const archived = archivedSet.has(key);
       const pinned = !archived && pinnedSet.has(key);
       const isExternal = Boolean(thread.externalSource);
-      const waitingApproval = Boolean(thread.waitingApproval);
+      const pendingCount = Math.max(0, thread.pendingQuestions ?? (thread.waitingApproval ? 1 : 0));
+      const waitingApproval = pendingCount > 0 || Boolean(thread.waitingApproval);
       const isWorking =
         thread.status === "active" ||
         Boolean(thread.activeTurnId);
@@ -1150,6 +1158,7 @@ export function SessionListPane({
         state,
         alertKind,
         alertBadge,
+        pendingCount,
         title,
         summary,
         summaryTone,
@@ -1183,6 +1192,7 @@ export function SessionListPane({
       const secName = group.secretaryId ? (secretaryNames.get(group.secretaryId) ?? "") : "";
       const state: SessionVisualState = runtime.visualState;
       const alertKind = runtime.alertKind;
+      const pendingBoundary = Math.max(0, group.pendingBoundaryApprovals ?? 0);
 
       let summary: string;
       let summaryTone: "error" | "warn" | undefined;
@@ -1209,7 +1219,14 @@ export function SessionListPane({
           summaryTone = "error";
         } else {
           alertBadge = t("written.sidebar.alertPending", "待处理");
-          summary = alert?.blockedSummary || alert?.summary || t("written.sidebar.idleAlertSummary", "空闲提醒 · 待决策");
+          summary =
+            pendingBoundary > 0 && alert
+              ? t("written.sidebar.pendingItems", "{count} 项待处理", { count: runtime.pendingCount })
+              : pendingBoundary > 0
+                ? t("written.sidebar.pendingBoundaryApprovals", "{count} 项权限申请待审批", {
+                    count: pendingBoundary,
+                  })
+                : alert?.blockedSummary || alert?.summary || t("written.sidebar.idleAlertSummary", "空闲提醒 · 待决策");
           summaryTone = "warn";
         }
       } else if (lifecycle === "completed") {
@@ -1403,6 +1420,7 @@ export function SessionListPane({
         state,
         alertKind,
         alertBadge,
+        pendingCount: runtime.pendingCount,
         title,
         avatar: group.avatar,
         summary,
@@ -1615,6 +1633,7 @@ export function SessionListPane({
         state: rt.visualState,
         alertKind: rt.alertKind,
         alertBadge,
+        pendingCount: rt.awaitingCount,
         title,
         summary,
         summaryTone,
@@ -2131,7 +2150,7 @@ export function SessionListPane({
         identities={identities}
         selected={isSelectedRow}
         busy={busyKeys.has(entry.key)}
-        unread={entry.kind !== "group" && Boolean(unreadKeys?.has(entry.key))}
+        unread={Boolean(unreadKeys?.has(entry.key))}
         menuOpen={menuState?.key === entry.key}
         showKindGlyph={showKindGlyph}
         nested={nested}

@@ -185,24 +185,30 @@ async function assertSecretaryHandoff(f: Fixture, handoffMessageId: string | und
   return handoff;
 }
 
-test('auto-all still requires approval for another secretary execution permission and restarts it after approval', async t => {
-  const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' }, beryl: { permissionMode: 'full-access' } });
-  const { session: { recordId } } = await f.start('aster');
-  const original = await f.start('beryl');
-  const { approval } = await f.tool<{ approval: SecretaryApproval }>(recordId!, 'invoke_hikoo_action', {
-    action: 'secretary.configure', params: { secretaryId: 'beryl', permissionMode: 'read-only' },
+for (const approvalMode of ['auto-routine', 'auto-all'] as const) {
+  test(`${approvalMode} restarts the other secretary after its execution permission change is authorized`, async t => {
+    const f = await secretaryFixture(t, { aster: { approvalMode }, beryl: { permissionMode: 'full-access' } });
+    const { session: { recordId } } = await f.start('aster');
+    const original = await f.start('beryl');
+    const reply = await f.tool<{ approval?: SecretaryApproval; applied?: true }>(recordId!, 'invoke_hikoo_action', {
+      action: 'secretary.configure', params: { secretaryId: 'beryl', permissionMode: 'read-only' },
+    });
+    if (approvalMode === 'auto-routine') {
+      const { approval } = reply;
+      assert.ok(approval);
+      assert.equal(approval.status, 'pending');
+      assert.equal((await f.state('beryl')).config.permissionMode, 'full-access');
+      assert.equal(f.live.has(original.session.sessionId!), true);
+      const decided = await f.secretary<{ approval: SecretaryApproval }>('aster', 'approvals.approve', { id: approval.id });
+      assert.equal(decided.approval.status, 'approved');
+    } else assert.equal(reply.applied, true);
+    const updated = await f.state('beryl');
+    assert.equal(updated.config.permissionMode, 'read-only');
+    assert.ok(updated.session.sessionId && updated.session.sessionId !== original.session.sessionId);
+    assert.equal(f.live.has(original.session.sessionId!), false);
+    assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'read-only');
   });
-  assert.equal(approval.status, 'pending');
-  assert.equal((await f.state('beryl')).config.permissionMode, 'full-access');
-  assert.equal(f.live.has(original.session.sessionId!), true);
-  const decided = await f.secretary<{ approval: SecretaryApproval }>('aster', 'approvals.approve', { id: approval.id });
-  assert.equal(decided.approval.status, 'approved');
-  const updated = await f.state('beryl');
-  assert.equal(updated.config.permissionMode, 'read-only');
-  assert.ok(updated.session.sessionId && updated.session.sessionId !== original.session.sessionId);
-  assert.equal(f.live.has(original.session.sessionId!), false);
-  assert.equal(f.called('sessions.open').at(-1)?.permissionMode, 'read-only');
-});
+}
 
 test('background member management can stop, start and restart healthy sessions', async t => {
   const f = await secretaryFixture(t, { aster: { approvalMode: 'auto-all' } });
@@ -544,13 +550,21 @@ test('high-impact secretary tools use the configured approval mode in every turn
   const decide = (proposalId: string, target = workspaceId) => f.tool<{ approval: SecretaryApproval }>(recordId, 'decide_team_proposal', {
     workspaceId: target, proposalId, approve: true,
   });
-  const elevated = await propose('elevated', 'full-access');
   for (const turn of secretaryTurns) {
     setTurn(turn);
     const id = `helper-${turn}`, plan = await propose(id, 'read-only');
     assert.deepEqual((await decide(plan.approval.id)).approval.result?.addedMembers, [id]);
+    const elevated = await propose(`elevated-${turn}`, 'full-access');
+    assert.equal(elevated.approval.userOnly, false);
+    assert.deepEqual((await decide(elevated.approval.id)).approval.result?.addedMembers, [`elevated-${turn}`]);
+  }
+  for (const approvalMode of ['manual', 'auto-routine'] as const) {
+    await f.secretary('aster', 'configure', { approvalMode });
+    const elevated = await propose(`elevated-${approvalMode}`, 'full-access');
+    assert.equal(elevated.approval.userOnly, true);
     await assert.rejects(decide(elevated.approval.id), { code: 'FORBIDDEN', message: /Ask the user/ });
   }
+  await f.secretary('aster', 'configure', { approvalMode: 'auto-all' });
   await f.bind('aster', workspaceId, 'other');
   const reassigned = await propose('reassigned', 'read-only', 'other');
   await f.bind('beryl', 'other');
@@ -595,7 +609,7 @@ test('idle binding edits check actual primary and co-secretary changes through t
   assert.equal((await groupAt('other')).secretaryId, 'aster');
 });
 
-test('a non-chief secretary needs approval for feedback even with auto-all enabled', async t => {
+test('feedback uses the configured approval mode and always forwards an idempotency key', async t => {
   const f = await secretaryFixture(t, { aster: {}, beryl: {
     approvalMode: 'auto-all', autonomousGroupControl: true, permissions: { selfAndPreferences: true },
   } });
@@ -605,25 +619,56 @@ test('a non-chief secretary needs approval for feedback even with auto-all enabl
   const { actions } = await f.tool<{ actions: Document[] }>(recordId!, 'list_hikoo_actions', { query: 'feedback.submit' });
   assert.deepEqual(actions, [{ action: 'feedback.submit', title: '提交产品反馈 / Issue', domain: 'selfAndPreferences', level: 'high' }]);
 
-  for (const idempotencyKey of [undefined, 'feedback-explicit-key']) {
-    const params = {
-      category: 'bug', description: ' 保存后设置没有生效。 ', originPageId: 'written-secretary',
-      includeDiagnostics: true, publishPublicIssue: false, ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
-    };
-    const before = f.called('secretary.delegate');
-    const { approval } = await f.tool<{ approval: SecretaryApproval }>(recordId!, 'invoke_hikoo_action', {
-      action: 'feedback.submit', params: { ...params, contact: undefined, attachments: undefined },
-    });
-    assert.equal(approval.status, 'pending');
-    assert.equal(approval.kind, 'governed-action');
-    assert.deepEqual(approval.governedAction?.params, params);
-    assert.deepEqual(f.called('secretary.delegate'), before);
-    const decided = await f.secretary<{ approval: SecretaryApproval }>('beryl', 'approvals.approve', { id: approval.id });
-    assert.equal(decided.approval.status, 'approved');
-    assert.deepEqual(f.called('secretary.delegate'), [...before, {
-      target: 'host', method: 'feedback.submit', params: { ...params, idempotencyKey: idempotencyKey ?? approval.id },
-    }]);
+  for (const approvalMode of ['auto-all', 'manual', 'auto-routine'] as const) {
+    await f.secretary('beryl', 'configure', { approvalMode });
+    for (const idempotencyKey of [undefined, 'feedback-explicit-key']) {
+      const params = {
+        category: 'bug', description: ' 保存后设置没有生效。 ', originPageId: 'written-secretary',
+        includeDiagnostics: true, publishPublicIssue: false, ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+      };
+      const before = f.called('secretary.delegate');
+      const reply = await f.tool<{ approval?: SecretaryApproval; applied?: true }>(recordId!, 'invoke_hikoo_action', {
+        action: 'feedback.submit', params: { ...params, contact: undefined, attachments: undefined },
+      });
+      if (approvalMode === 'auto-all') {
+        assert.equal(reply.applied, true);
+        const delegated = f.called('secretary.delegate').at(-1)!;
+        const key = (delegated.params as Document).idempotencyKey;
+        if (idempotencyKey === undefined) assert.match(String(key), /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u);
+        assert.deepEqual(f.called('secretary.delegate'), [...before, {
+          target: 'host', method: 'feedback.submit', params: { ...params, idempotencyKey: idempotencyKey ?? key },
+        }]);
+        continue;
+      }
+      const { approval } = reply;
+      assert.ok(approval);
+      assert.equal(approval.status, 'pending');
+      assert.equal(approval.kind, 'governed-action');
+      assert.deepEqual(approval.governedAction?.params, params);
+      assert.deepEqual(f.called('secretary.delegate'), before);
+      const decided = await f.secretary<{ approval: SecretaryApproval }>('beryl', 'approvals.approve', { id: approval.id });
+      assert.equal(decided.approval.status, 'approved');
+      assert.deepEqual(f.called('secretary.delegate'), [...before, {
+        target: 'host', method: 'feedback.submit', params: { ...params, idempotencyKey: idempotencyKey ?? approval.id },
+      }]);
+    }
   }
+});
+
+test('billing and gateway routing changes require an approval in auto-all', async t => {
+  const f = await secretaryFixture(t, { chief: { approvalMode: 'auto-all', permissions: { aiInfraAndTooling: true } } });
+  const { session: { recordId } } = await f.start('chief');
+  const invoke = (action: string) => f.tool<{ approval?: SecretaryApproval; applied?: true }>(recordId!, 'invoke_hikoo_action', {
+    action, params: { id: 'fixture' },
+  });
+  for (const action of ['gateways.save', 'gateways.delete', 'gateway.network.save']) {
+    const { approval } = await invoke(action);
+    assert.equal(approval?.status, 'pending', action);
+    assert.equal(approval?.governedAction?.action, action);
+  }
+  assert.deepEqual(f.called('secretary.delegate'), []);
+  for (const action of ['gateways.test', 'gateways.listModels', 'gateways.list', 'gateways.get', 'gateway.network.get',
+    'gateway.usage.get', 'gateway.pricing.get']) assert.equal((await invoke(action)).applied, true, action);
 });
 
 test('feedback rejects contact, attachments and other invalid parameters before creating a proposal', async t => {

@@ -33,6 +33,8 @@ import {
   shouldSuppressAssistantSyncChip,
 } from "./relay-presentation.js";
 import { RelaySubagentCard } from "./RelaySubagentCard.js";
+import { LEGACY_INTERRUPTED_TURN_TEXT } from "./system-notice-tiers.js";
+import { SystemNoticeTier4QuietStrip } from "./SystemNoticeCards.js";
 import {
   encodeSecretaryIdentityKey,
   formatDay,
@@ -387,6 +389,21 @@ const RelayErrorRow = memo(function RelayErrorRow({
   ev: Extract<RelayEvent, { type: "error" }>;
   day?: string;
 }) {
+  useUiLocale();
+  if (ev.code === "TURN_INTERRUPTED" || ev.message.trim() === LEGACY_INTERRUPTED_TURN_TEXT) {
+    return (
+      <div className="relay-error-row" data-scroll-anchor={`seq:${ev.seq}`}>
+        <SystemNoticeTier4QuietStrip
+          msgId={`seq:${ev.seq}`}
+          day={day}
+          subtype="turn-interrupted"
+          badge={t("written.sn.badge.turnInterrupted", "已中断")}
+          ts={ev.ts}
+          bodyText={ev.message}
+        />
+      </div>
+    );
+  }
   return (
     <>
       <DayLabel day={day} />

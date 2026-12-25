@@ -23,7 +23,7 @@ import { GroupStore, type EventInput, type ProjectGroup } from './store.js';
 import { extractPortableGroupTemplate, GroupTemplates } from './templates.js';
 import { inferAutoOrgChart, orgChartPath, OrgChartService, reconcileOrgChart, type OrgChartGetResult } from './org-chart.js';
 import { Tasks } from './tasks.js';
-import { capabilityStub, deferred, fixtureContext, fixtureHost, fixturePlugin, group, groupFixture, secretaryFixture, secretaryGroup, stamp, until } from '../testing/groups.js';
+import { capabilityStub, deferred, fixtureContext, fixtureHost, fixturePlugin, group, groupCaller, groupFixture, secretaryFixture, secretaryGroup, stamp, until } from '../testing/groups.js';
 
 function mockNoActiveWorkspaceSessions(t: TestContext) {
   const call = Members.prototype.call;
@@ -766,6 +766,111 @@ test('sidebar RPCs update lifecycle, reconcile activity and stop only live membe
   const { runningCount, activeSince } = await summary(); assert.deepEqual([runningCount, activeSince], [0, undefined]);
   const stop = () => rpc('members.stopAll', { workspaceId });
   assert.deepEqual([await stop(), live.has(id), await stop()], [{ workspaceId, stopped: [memberId], failed: [] }, false, { workspaceId, stopped: [], failed: [] }]);
+});
+
+test('groups.list counts user-owned pending boundary approvals and omits assigned or settled requests', async t => {
+  const f = await secretaryFixture(t, { primary: { approvalMode: 'auto-all' } });
+  const workspaceId = 'main';
+  const summary = async () => (await f.rpc<{ groups: Document[] }>('groups.list')).groups[0];
+  const request = (grants: Document) => f.tool<{ approvalId: string }>('lead', 'request_boundary_access', { reason: 'Preview', ...grants },
+    groupCaller(workspaceId));
+  const decide = (approvalId: string, decision: 'approve' | 'reject') =>
+    f.rpc('groups.boundaryApprovals.decide', { workspaceId, approvalId, decision });
+  assert.equal((await summary()).pendingBoundaryApprovals, 0);
+  const { approvalId: unbound } = await request({ seatPermission: { permissionMode: 'edits' } });
+  assert.equal((await summary()).pendingBoundaryApprovals, 1);
+  await decide(unbound, 'reject');
+  assert.equal((await summary()).pendingBoundaryApprovals, 0);
+  await f.bind('primary', workspaceId);
+  const { approvalId: assigned } = await request({ seatPermission: { permissionMode: 'edits' } });
+  const { items } = await f.rpc<{ items: Document[] }>('groups.boundaryApprovals.list', { workspaceId });
+  assert.deepEqual(items.find(row => row.id === assigned)?.assignedSecretary, { secretaryId: 'primary', secretaryName: 'primary' });
+  assert.equal((await summary()).pendingBoundaryApprovals, 0);
+  const { approvalId: userOnly } = await request({ allowedLocalPorts: [41200] });
+  assert.equal((await summary()).pendingBoundaryApprovals, 1);
+  await decide(userOnly, 'approve');
+  assert.equal((await summary()).pendingBoundaryApprovals, 0);
+});
+
+test('groups.list isolates broken event logs and approval files while keeping healthy group summaries', async t => {
+  const f = await secretaryFixture(t, { writer: {} });
+  const brokenApprovals = 'broken-approvals', healthy = 'healthy';
+  const [brokenRoot, healthyRoot] = await Promise.all([f.workspace(brokenApprovals), f.workspace(healthy)]);
+  for (const [workspaceId, root] of [[brokenApprovals, brokenRoot], [healthy, healthyRoot]]) {
+    const { messageId } = await f.rpc<{ messageId: string }>('chat.send', { workspaceId, text: 'Ask', mentions: [] });
+    const events = await readEvents(workspacePaths(root).events);
+    await appendEvent(workspacePaths(root).events, { id: 'reply', seq: events.at(-1)!.seq + 1, ts: stamp, type: 'message',
+      from: 'lead', text: 'Direct answer', mentions: [], replyTo: messageId, rootUserMessageId: messageId });
+    await f.tool('lead', 'request_boundary_access', { reason: 'Preview', seatPermission: { permissionMode: 'edits' } }, groupCaller(workspaceId));
+  }
+  await f.rpc('chat.send', { workspaceId: 'main', text: 'Before log corruption', mentions: [] });
+  await appendFile(workspacePaths(f.root).events, '{"id":"bad","type":"message"}\n');
+  const brokenFile = join(dirname(f.dir), 'plugins', PLUGIN_ID, 'data', 'boundary-approvals', brokenApprovals + '.json');
+  await writeFile(brokenFile, '{');
+  const { groups, issues, secretaries } = await f.rpc<{ groups: Document[]; issues: Document[]; secretaries: Document[] }>('groups.list');
+  const row = (id: string) => groups.find(group => group.workspaceId === id)!;
+  assert.equal(secretaries[0].id, 'writer');
+  assert.deepEqual([row('main').lastCompletedSeq, row('main').pendingBoundaryApprovals], [undefined, 0]);
+  assert.equal(row(brokenApprovals).pendingBoundaryApprovals, undefined);
+  assert.ok(Number(row(brokenApprovals).lastCompletedSeq) > 0);
+  assert.equal(row(healthy).pendingBoundaryApprovals, 1);
+  assert.ok(Number(row(healthy).lastCompletedSeq) > 0);
+  assert.ok(issues.some(issue => issue.workspaceId === 'main' && /消息完成游标/u.test(String(issue.message))));
+  assert.ok(issues.some(issue => issue.workspaceId === brokenApprovals && /待审批申请/u.test(String(issue.message))));
+});
+
+test('groups.list advances lastCompletedSeq only for direct replies to user messages', async t => {
+  const f = await secretaryFixture(t);
+  const file = workspacePaths(f.root).events;
+  const last = async () => (await f.rpc<{ groups: Document[] }>('groups.list')).groups[0].lastCompletedSeq;
+  const message = (seq: number, from: string, references: Pick<Message, 'replyTo' | 'handledMessageId' | 'xSecretaryMentions'> & { mentions?: string[]; text?: string } = {}) =>
+    appendEvent(file, { id: `m${seq}`, seq, ts: stamp, type: 'message', from, text: 'Fixture message',
+      mentions: [], rootUserMessageId: from === 'user' ? `m${seq}` : seq > 6 ? 'm6' : 'm1', ...references });
+  assert.equal(await last(), undefined);
+  await message(1, 'user');
+  await message(2, 'system', { replyTo: 'm1' });
+  await message(3, 'lead');
+  assert.equal(await last(), undefined);
+  await message(4, 'lead', { replyTo: 'm1' });
+  assert.equal(await last(), 4);
+  await message(5, 'reviewer', { replyTo: 'm4', handledMessageId: 'm4' });
+  await message(6, 'user', { replyTo: 'm4' });
+  assert.equal(await last(), 4);
+  await message(7, 'secretary', { handledMessageId: 'm6' });
+  assert.equal(await last(), 7);
+  await message(8, 'reviewer', { replyTo: 'm7', handledMessageId: 'm7' });
+  const parses = t.mock.method(JSON, 'parse').mock;
+  assert.equal(await last(), 7);
+  await message(9, 'lead', { handledMessageId: 'm6', mentions: ['reviewer'] });
+  await message(10, 'lead', { handledMessageId: 'm6', xSecretaryMentions: ['deputy'] });
+  await message(11, 'lead', { handledMessageId: 'm6' });
+  await appendEvent(file, { type: 'delivery', id: 'm12', seq: 12, ts: stamp, messageId: 'm11', to: 'reviewer', status: 'queued', auto: false });
+  await message(13, 'reviewer', { replyTo: 'm9', handledMessageId: 'm6' });
+  assert.equal(await last(), 7);
+  await message(14, 'reviewer', { handledMessageId: 'm6', xSecretaryMentions: [], text: 'A quoted fragment: {"mentions":["reviewer"]}' });
+  assert.equal(await last(), 14);
+  await message(15, 'lead', { replyTo: 'm6', handledMessageId: 'm9', mentions: ['reviewer'] });
+  assert.equal(await last(), 15);
+  assert.equal(parses.calls.filter(call => call.result?.type === 'message').length, 0);
+});
+
+test('a member handling user work can assign a teammate without completing the user reply', async t => {
+  const f = await groupFixture(t);
+  f.open('lead');
+  const { messageId, seq } = await f.send({ text: 'Please review this', mentions: ['lead'], busyMode: 'queue' });
+  await f.deliveredPrompt(messageId, 'lead');
+  const caller = f.caller('lead');
+  await f.chat.tool('read_unread', { ackSeq: seq }, caller);
+  const post = (params: Document) => f.chat.tool('send_message', params, caller) as Promise<{ messageId: string; seq: number }>;
+  const assigned = await post({ text: 'Review the tests', mentions: ['worker'] });
+  const { events } = await f.snapshot();
+  const assignedEvent = events.find(event => event.type === 'message' && event.id === assigned.messageId);
+  assert.equal(assignedEvent?.type, 'message');
+  assert.deepEqual([assignedEvent.replyTo, assignedEvent.handledMessageId, assignedEvent.mentions], [undefined, messageId, ['worker']]);
+  const latest = () => f.store.project(f.workspaceId).then(project => f.store.lastUserReplySeq(project));
+  assert.equal(await latest(), 0);
+  const reply = await post({ text: 'Review completed', replyTo: messageId, mentions: ['worker'] });
+  assert.equal(await latest(), reply.seq);
 });
 
 test('archiveCompleted uses the committed lifecycle inside the list preferences mutation', async t => {

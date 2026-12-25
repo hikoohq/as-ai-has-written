@@ -15,8 +15,9 @@ import { configDigest, issueCodes, legacyPermissionIdentity, normalizeUserTags, 
 import { parseWithSchema, SerialQueue, type KeyedSerialQueue, type z } from '@hikoo-core/ai-tide-core';
 import type { Chat } from './chat.js';
 import { askUserUnavailable, type AskUserCoordinator } from './ask-user.js';
+import { boundaryGrantsTouchSandbox, type BoundaryApprovalGrants } from './boundary-approvals.js';
 import type { UnboundChannelAccount } from './channel-bridge.js';
-import { isElevatedExecutionPermission, SECRETARY_TOOLS, type GroupToolInput } from './contract.js';
+import { SECRETARY_TOOLS, type GroupToolInput } from './contract.js';
 import type { DeliveryOutcome } from './delivery-errors.js';
 import type { Escalation, EscalationDecision, IdleWatcher } from './idle-watch.js';
 import { legacyBindingPermissionMode, resolveChainUsability, resolveFallbackRef, type FallbackIdentity } from './fallback.js';
@@ -34,14 +35,16 @@ import { SecretarySlot, type ChannelSecretarySend } from './secretary-session.js
 import type { PrivateCommandMode, PrivateCommandResult } from './native-command-policy.js';
 import type { BusySendMode } from './contract.js';
 import { assertSecretaryBindingScope, isSecretaryApprovalVisible, type AfterSecretaryReceipt, type LocalSecretaryActionCaller } from './secretary-actions.js';
+import { dispatchSpeaker } from './secretary-context.js';
 import { prepareTeamPlan } from './secretary-h5.js';
 import { resolveSecretaryPermissions, secretaryMetaLocked } from './secretary-permissions.js';
 import {
-  archiveSessionRecord, clearActiveSession, pendingApprovalCount, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly,
+  archiveSessionRecord, clearActiveSession, pendingApprovalCount, readSecretaryIdentity, resolveApprovalMode, resolveSecretaryDispatchOnly, resolveSecretaryDisplayName,
   secretaryDisplayName, secretaryMarketGovernanceSchema, secretaryNameOf, secretaryPrimaryIdentity,
+  type secretaryChatListInputSchema, type secretaryDispatchInputSchema,
   secretarySelfSettingsSchema, secretarySettingsSchema, SecretaryStore,
   type PersistedTurn, type RegisterDeleteRollback, type SecretaryApproval, type SecretaryConfig, type SecretaryGroupBindings,
-  type SecretaryDeliveryMode, type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySessionInfo, type SecretarySettings, type SecretarySummary,
+  type SecretaryDeliveryMode, type SecretaryDispatchSource, type SecretaryMessage, type SecretaryQuotaAlert, type SecretarySessionInfo, type SecretarySettings, type SecretarySummary,
 } from './secretary-store.js';
 import { decideSecretaryApproval, notifyPendingApproval, runSecretaryTool, savePendingApproval, type SecretaryToolsDeps } from './secretary-tools.js';
 import { enabledMembers, hasGroupSecretary, type Project } from './store.js';
@@ -54,6 +57,8 @@ export type {
 } from './secretary-store.js';
 
 type GroupBinding = Pick<Project['group'], 'secretaryId' | 'coSecretaryIds'> & { workspaceId: string };
+const MAX_DISPATCH_READ_MESSAGE_CHARS = 2_000;
+const MAX_DISPATCH_READ_TOTAL_CHARS = 16_000;
 type AdapterList = Awaited<ReturnType<Chat['delivery']['members']['adapters']>>;
 type StopOptions = { deferStop?: AfterSecretaryReceipt };
 type SecretarySessionView = ReturnType<SecretarySlot['sessionInfoSnapshot']>;
@@ -175,6 +180,17 @@ export class Secretary {
     private readonly quota?: GatewayQuota, private readonly historianMode?: HistorianFeatureMode, private readonly now = () => Date.now(),
     private readonly onSessionProblem?: (secretaryId: string, active: boolean) => void) {
     this.registry = new RuntimeProbeRegistry(chat.store.home, () => this.runtimeMetaCache.clear());
+    chat.boundaryApprovals.attachSecretaryRelay({
+      assignee: (id, grants) => this.boundaryApprovalAssignee(id, grants),
+      enqueue: async (project, record, id) => {
+        if (this.disposed) return false;
+        await this.slot(id).enqueueBoundaryApproval(project, record);
+        return true;
+      },
+      notify: async (id, text, requireEnabled) => {
+        if ((await this.configs()).some(config => config.id === id && (!requireEnabled || config.enabled))) await this.onChannelMessage?.(id, text);
+      },
+    });
     this.stopRuntimeInvalidation = this.store.host.onEvent('opendata.changed', payload => {
       const kind = (payload as { kind?: string } | undefined)?.kind;
       if (!kind || kind === 'identity' || kind === 'harness' || kind === 'gateway') this.runtimeMetaCache.clear();
@@ -201,7 +217,7 @@ export class Secretary {
         void slot.item.findChatMessage(messageId).then(row => {
           const proposalId = row?.kind === 'team-plan' ? row.teamProposal?.proposalId : undefined;
           if (proposalId) return this.handoffTeamProposalToUser(slot, proposalId);
-        }).catch(error => this.logger.error('Could not hand off a team proposal to the user.', { secretaryId: id, message: String(error) }));
+        }).catch(error => this.logger.error('Could not hand off an approval to the user.', { secretaryId: id, message: String(error) }));
       }, trigger => this.fallback?.reconcile(id, trigger) ?? Promise.resolve(), this.historianMode,
       (turn, requeue) => this.fallback?.runtimeTurn(id, turn, requeue) ?? Promise.resolve(undefined),
       active => this.onSessionProblem?.(id, active));
@@ -229,8 +245,9 @@ export class Secretary {
 
   async activeGroupActor(id: string) {
     const { items, chiefSecretaryId } = await this.registry.readRegistry();
-    if (!items.some(item => item.id === id && item.enabled)) throw forbidden('Active secretary required.');
-    return { isChief: chiefSecretaryId === id };
+    const config = items.find(item => item.id === id && item.enabled);
+    if (!config) throw forbidden('Active secretary required.');
+    return { config, isChief: chiefSecretaryId === id };
   }
 
   attachLocalActionCaller(call: LocalSecretaryActionCaller) { this.callLocalAction = call; }
@@ -326,6 +343,7 @@ export class Secretary {
     const { snapshot: quota, buckets: quotaBuckets } = projection ?? {};
     const fallbackStatus = fallback && await this.fallback?.status(config, slot, fallback);
     const legacyPermissionMode = config.permissionMode === undefined ? legacyBindingPermissionMode(config, catalog.resources) : undefined;
+    const pendingQuestions = this.askUser.list({ scope: `secretary:${config.id}` }).items.length;
     return {
       id: config.id, isChief, enabled: config.enabled, configured: Boolean(config.identity || config.harness),
       pendingSetup: secretaryPendingSetup(config, catalog, fallback),
@@ -338,6 +356,7 @@ export class Secretary {
       fromMarket: Boolean(config[MARKET_MARKER] || adoptedSecretaries.has(config.id)),
       ...profileLabels(config, tags),
       pendingApprovals: pendingApprovalCount(approvals.filter(row => isSecretaryApprovalVisible(row, this.historianMode))),
+      ...(pendingQuestions > 0 && { pendingQuestions }),
       groupCount, state: config.enabled ? session.state : 'disabled',
       ...(config.enabled && session.sessionId && { sessionId: session.sessionId }), ...(metrics && { metrics }),
       busy, autoStart: config.autoStart === true,
@@ -473,6 +492,40 @@ export class Secretary {
     const { chat: rows, hasMore } = await slot.item.readChatPage(Math.min(limit, 200), before);
     const chat = await this.chatWithMediaPaths(slot, rows);
     return { chat, hasMore, oldestSeq: chat[0]?.seq ?? null };
+  }
+
+  async readDispatchChat({ secretaryId, limit, afterSeq }: z.output<typeof secretaryChatListInputSchema>) {
+    const config = await this.registry.requireConfig(secretaryId), slot = this.slot(secretaryId);
+    const [name, { chat, hasMore }, latestSeq, activity, queue] = await Promise.all([
+      resolveSecretaryDisplayName(this.store.home, config), slot.item.readDispatchChatRows(limit, afterSeq),
+      slot.item.chatSequence(), slot.item.chatActivity(), slot.queueState(),
+    ]);
+    const { info } = slot.sessionInfoSnapshot();
+    const messages = [];
+    let remaining = MAX_DISPATCH_READ_TOTAL_CHARS, truncated = false;
+    for (const row of chat) {
+      const chars = Array.from(row.text), textTruncated = chars.length > MAX_DISPATCH_READ_MESSAGE_CHARS;
+      const size = textTruncated ? MAX_DISPATCH_READ_MESSAGE_CHARS + 1 : chars.length;
+      if (size > remaining && messages.length) {
+        truncated = true;
+        break;
+      }
+      remaining -= size;
+      truncated ||= textTruncated;
+      const { seq, id, ts, role, kind, dispatchSource, replyToMessageId, anchorSeq } = row;
+      const author = dispatchSource ? dispatchSpeaker(dispatchSource)
+        : role === 'user' ? '用户' : role === 'secretary' ? row.xAuthorSnapshot?.name ?? name : '系统';
+      messages.push({ seq, id, ts, role, kind, author, dispatchSource, replyToMessageId, anchorSeq,
+        text: textTruncated ? chars.slice(0, MAX_DISPATCH_READ_MESSAGE_CHARS).join('') + '…' : row.text,
+        ...(textTruncated && { textTruncated: true as const }) });
+    }
+    const activeTurnSeq = queue.activeTurn?.seq;
+    return {
+      secretary: { id: secretaryId, name, enabled: config.enabled, state: config.enabled ? info.state : 'disabled' as const,
+        busy: config.enabled && info.busy, ...(activeTurnSeq !== undefined && { activeTurnSeq }), queuedCount: queue.queuedTurns.length,
+        latestSeq, lastCompletedSeq: activity?.lastCompletedSeq, lastCompletedAt: activity?.lastCompletedAt },
+      messages: afterSeq === undefined ? messages.reverse() : messages, truncated, hasMore: hasMore || messages.length < chat.length,
+    };
   }
 
   async promoteQueued(id: string, messageId: string) { return (await this.requireSlot(id)).promoteQueued(messageId); }
@@ -1125,6 +1178,14 @@ export class Secretary {
     return { ...receipt, message };
   }
 
+  async dispatch({ secretaryId, text, busyMode = 'queue' }: z.output<typeof secretaryDispatchInputSchema>,
+    source: SecretaryDispatchSource, authorize: () => Promise<void>) {
+    const config = await this.registry.requireConfig(secretaryId);
+    const secretaryName = await resolveSecretaryDisplayName(this.store.home, config);
+    const { messageId, seq, deliveryMode } = await this.slot(secretaryId).dispatch(text, busyMode, source, authorize);
+    return { secretaryId, secretaryName, messageId, seq, deliveryMode };
+  }
+
   async channelDeliveryWarning(id: string, text: string) {
     await (await this.requireSlot(id)).append({ role: 'system', text });
   }
@@ -1332,8 +1393,7 @@ export class Secretary {
       }
       const draft = await prepareTeamPlan(this.store, project, leadId, input);
       const deps = this.toolDeps(this.slot(bound.id));
-      const elevated = input.members.some(member => isElevatedExecutionPermission(member.permissionMode));
-      const approval = await savePendingApproval(deps, { ...draft, userOnly: elevated || resolveApprovalMode(bound) !== 'auto-all' });
+      const approval = await savePendingApproval(deps, { ...draft, userOnly: resolveApprovalMode(bound) !== 'auto-all' });
       return { project, approval, deps };
     });
     notifyPendingApproval(deps, approval);
@@ -1362,6 +1422,16 @@ export class Secretary {
       return approval;
     });
     if (updated) notifyPendingApproval(this.toolDeps(slot), updated);
+  }
+
+  private async boundaryApprovalAssignee(secretaryId: string, grants: BoundaryApprovalGrants) {
+    const config = (await this.configs()).find(row => row.id === secretaryId);
+    if (!config?.enabled || !(config.identity || config.harness) || resolveApprovalMode(config) !== 'auto-all') return;
+    const { groupOperations, workspaceAndRepos } = resolveSecretaryPermissions(config);
+    if (!groupOperations || (boundaryGrantsTouchSandbox(grants) && !workspaceAndRepos)) return;
+    const identity = await readSecretaryIdentity(this.store.home, config).catch(() => undefined);
+    if (!identity) return;
+    return { secretaryId, secretaryName: secretaryDisplayName(config, identity.kind === 'identity' ? identity.name : identity.label ?? identity.name) };
   }
 
   private async toolSlot(recordId: string) {

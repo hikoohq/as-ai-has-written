@@ -2,10 +2,11 @@ import { strict as assert } from 'node:assert';
 import { mkdir, readFile, realpath, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { notFound } from '@hikoo-core/ai-law-contracts';
+import { failedPrecondition, invalidArgument, isVortexError, notFound } from '@hikoo-core/ai-law-contracts';
 import { createWorkspace } from '@hikoo-core/ai-scroll-spec';
 import { runSafeGit } from '@hikoo-core/ai-tide-core';
-import { capabilityStub, deferred, fixtureContext, fixturePlugin, groupFixture } from '../testing/groups.js';
+import { capabilityStub, deferred, fixtureContext, fixtureHost, fixturePlugin, groupFixture } from '../testing/groups.js';
+import { createWorkspaceWorktree } from './worktree-fallback.js';
 
 const sections = ['secretary', 'group', 'relay', 'cli', 'external'];
 const quickGroup = {
@@ -141,6 +142,32 @@ async function gitFixture(base: string) {
   await runSafeGit(repo, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Initial']);
   return { repo: await realpath(repo), cwd };
 }
+
+test('F-04 reuses a local branch after Library reports GIT_BRANCH_EXISTS on a real Git repository', async t => {
+  const { base, root: workspaceRoot, workspaceId } = await groupFixture(t, null);
+  const root = await realpath(workspaceRoot), { repo } = await gitFixture(await realpath(base));
+  const branch = 'feat/existing';
+  await runSafeGit(repo, ['branch', branch]);
+  const invalid = invalidArgument('Git 分支名无效。', { code: 'INVALID_BRANCH_NAME' });
+  const host = fixtureHost((method, params, capability, pluginId) => {
+    assert.deepEqual([capability, pluginId], ['workspaces', 'hikoo.library-of-ai']);
+    if (method === 'branches.create') {
+      if (params.name !== branch) throw invalid;
+      throw failedPrecondition('Git 分支已存在，请换一个分支名后再试。', { code: 'GIT_BRANCH_EXISTS' });
+    }
+    assert.equal(method, 'worktrees.create');
+    throw notFound('Worktree capability unavailable in this fixture.', { capability, pluginId });
+  });
+  const args = { workspaceId, root, repo: { id: 'app', path: repo }, memberId: 'lead', branch };
+  const { path } = await createWorkspaceWorktree(host, args);
+  assert.equal(path, join(root, 'worktrees', 'lead', 'app'));
+  assert.equal((await runSafeGit(path, ['branch', '--show-current'])).trim(), branch);
+  assert.equal(await readFile(join(path, 'nested directory', 'file.txt'), 'utf8'), 'workspace data');
+  await assert.rejects(createWorkspaceWorktree(host, { ...args, branch: 'invalid branch' }), error => error === invalid);
+  await assert.rejects(createWorkspaceWorktree(host, { ...args, memberId: 'worker' }), error =>
+    isVortexError(error) && error.code === 'FAILED_PRECONDITION' && error.details?.code === 'GIT_BRANCH_OR_DIR_CONFLICT' &&
+    String(error.details.reason).includes(branch));
+});
 
 test('standalone CLI worktrees keep their group and pane paths, reject aliases, and support safe retry', async t => {
   const { base, home, rpc } = await setup(t);

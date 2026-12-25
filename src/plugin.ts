@@ -418,7 +418,7 @@ export const createAsAiHasWrittenPlugin = (
     await listPrefs.syncGroupArchived(workspaceId, archived, false);
   });
   store.setArchiveRuntimeHooks({
-    beforeArchiveWrite: async workspaceId => { await chat.boundaryApprovals.closePending(workspaceId, { archiving: true }); },
+    beforeArchiveWrite: workspaceId => chat.boundaryApprovals.closePendingUnderLock(workspaceId),
     committed: workspaceId => {
       scheduledTasks.disarmHost({ kind: 'group', workspaceId });
       chat.cancelWorkspaceDeferredStarts(workspaceId);
@@ -550,6 +550,8 @@ export const createAsAiHasWrittenPlugin = (
       liveTurns.forgetGroup(wsId);
       members.forgetWorkspaceMetrics(wsId);
       store.changed(wsId, { groupChanged: true });
+      void store.queue.run(wsId, () => secretary.discardWorkspaceApprovals(wsId))
+        .catch(error => context.logger.error('Could not discard workspace approvals.', { workspaceId: wsId, message: String(error) }));
       void listPrefs.remove('group:' + wsId).then(() => store.changed(wsId, { listPrefsChanged: true }))
         .catch(error => context.logger.error('Could not remove workspace list preferences.', { workspaceId: wsId, message: String(error) }));
     } else if (typeof data.workspaceId === 'string' && typeof data.archived === 'boolean' && data.groupSynced) {
@@ -1142,6 +1144,9 @@ export const createAsAiHasWrittenPlugin = (
           await secretary.groupBindingChanged(workspaceId, group.secretaryId, group.coSecretaryIds);
           await chat.boundaryApprovals.discardWorkspace(workspaceId);
           groupList = undefined;
+        }, async () => {
+          await secretary.discardWorkspaceApprovals(workspaceId)
+            .catch(error => context.logger.error('Could not discard workspace approvals.', { workspaceId, message: String(error) }));
         });
         idleWatch.forget(workspaceId);
         scheduledTasks.disarmHost({ kind: 'group', workspaceId });

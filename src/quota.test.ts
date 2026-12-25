@@ -96,3 +96,26 @@ test('CA-05 a pending pool account listing does not expose quota from before the
   assert.deepEqual(await pending, {});
   assert.equal(calls, 2);
 });
+
+test('B03 GatewayQuota uses the same availability for undeclared, Codex and Spark model buckets', async t => {
+  const scope = { scope: 'account', id: 'work' } as const;
+  const checkedAt = new Date().toISOString(), resetsAt = new Date(Date.now() + 60_000).toISOString();
+  const mixed: UnifiedQuotaSnapshot = { scope: 'account', scopeId: scope.id, checkedAt, source: 'adapter-query',
+    state: 'exhausted', remaining: 15, unit: 'credits', paidCreditsAvailable: true, runtimeErrorBuckets: ['spark'],
+    windows: [
+      { key: '5h', usedPercent: 100, resetsAt },
+      { key: 'spark-5h', bucket: 'spark', status: 'exhausted', resetsAt },
+    ] };
+  const accounts: HarnessAccountsListResult = { accounts: [{ id: scope.id, targetId: 'codex', label: 'Work', rank: 1,
+    enabled: true, createdAt: checkedAt, updatedAt: checkedAt, quota: mixed, usedBy: [] }] };
+  const { quota, emit } = quotaFixture(t, method => method === 'harnessAccounts.list' ? accounts : undefined);
+  emit(scope, mixed);
+  for (const buckets of [undefined, ['codex'], ['spark']]) {
+    const blocked = buckets?.[0] === 'spark';
+    const selection = await quota.resolvePoolScope('codex', buckets);
+    assert.deepEqual(['scope' in selection ? selection.scope : undefined, selection.poolExhausted, selection.poolSnapshot?.state, selection.poolSnapshot?.paidCreditsFallback,
+      quota.getScopeForBuckets(scope, buckets)?.state, quota.isScopeExhaustedForBuckets(scope, buckets)],
+    blocked ? [undefined, true, 'exhausted', undefined, 'exhausted', true] : [scope, undefined, 'low', true, 'low', false], buckets?.[0] ?? 'undeclared');
+  }
+  assert.equal(quota.getScope(scope)?.state, 'exhausted');
+});

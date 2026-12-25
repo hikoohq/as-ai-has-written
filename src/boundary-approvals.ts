@@ -78,7 +78,8 @@ function decisionActor(record: BoundaryApprovalRecord) {
 
 export function boundaryApprovalAlreadyDecided(item: BoundaryApprovalRecord) {
   return { item, applied: false as const,
-    summary: `${decisionActor(item)}已${item.status === 'approved' ? '批准' : '拒绝'}权限申请。本次未重复执行。` };
+    summary: item.status === 'expired' ? '权限申请已失效。'
+      : `${decisionActor(item)}已${item.status === 'approved' ? '批准' : '拒绝'}权限申请。本次未重复执行。` };
 }
 
 const publicRecord = ({ grantWrite, refreshMemberIds, ...record }: StoredApproval): BoundaryApprovalRecord => record;
@@ -134,6 +135,16 @@ export class BoundaryApprovals {
     return record;
   }
 
+  // Secretary preflight may already hold the store queue.
+  async peekRecord(workspaceId: string, approvalId: string): Promise<BoundaryApprovalRecord> {
+    const record = (await this.read(workspaceId)).find(row => row.id === approvalId);
+    if (!record) throw notFound('未找到权限申请。');
+    const visible = publicRecord(record);
+    if (record.status === 'pending' && await this.completed(await this.store.workspaceGroup(workspaceId)))
+      return { ...visible, status: 'expired' };
+    return visible;
+  }
+
   private async expirePending(workspaceId: string, items: StoredApproval[]) {
     const pending = items.filter(item => item.status === 'pending');
     if (!pending.length) return;
@@ -147,15 +158,18 @@ export class BoundaryApprovals {
     await Promise.all(pending.map(item => this.notify('notifications.resolve', { dedupKey: notificationKey(item) })));
   }
 
-  closePending(workspaceId: string, { archiving = false } = {}) {
-    const close = async () => {
+  closePending(workspaceId: string) {
+    return this.store.queue.run(workspaceId, async () => {
       const items = await this.read(workspaceId);
-      if (items.some(item => item.status === 'pending') && (archiving || await this.completed(await this.store.workspaceGroup(workspaceId))))
+      if (items.some(item => item.status === 'pending') && await this.completed(await this.store.workspaceGroup(workspaceId)))
         await this.expirePending(workspaceId, items);
       return items;
-    };
-    // The archive writer already owns the store queue and is about to persist completion.
-    return archiving ? close() : this.store.queue.run(workspaceId, close);
+    });
+  }
+
+  // Completion and archive writers already hold the workspace queue.
+  async closePendingUnderLock(workspaceId: string) {
+    await this.expirePending(workspaceId, await this.read(workspaceId));
   }
 
   async discardWorkspace(workspaceId: string) {

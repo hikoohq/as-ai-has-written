@@ -7,7 +7,7 @@ import {
   alreadyExists, busy, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, SANDBOX_FILE_SCOPES, type CoreIdentityIssue, type CoreIdentityRef, type IdentitiesListResult, type PluginHostBridge,
 } from '@hikoo-core/ai-law-contracts';
 import { isPathWithin, KeyedSerialQueue, hikooIdSchema, z, parseWithSchema, runProcess } from '@hikoo-core/ai-tide-core';
-import { appendEvent, canonicalSandboxPath, checkId, createWorkspace, createWorkspaceInDefaultDir, inspectRelayCleanupGuard, normalizeUserTags, object, otherWorkspaceLocations, readCatalog, readCursors, readEvents, readGroup, readResource, readUserTagsFile, readWorkspaceFile, RESERVED_GROUP_MEMBER_IDS, resolveIdentity, resolveResourceUserTags, resolveTools, resolveWorkspaceArchived, validateGroup, validateWorkspaceFile, workspacePaths, writeGroup, writeWorkspaceFile, type Catalog, type Cursors, type Document, type Group, type GroupEvent, type GroupMember, type WorkspaceEntry, type WorkspaceRepo, type WorkspaceSandboxPolicy } from '@hikoo-core/ai-scroll-spec';
+import { appendEvent, canonicalSandboxPath, checkId, createWorkspace, createWorkspaceInDefaultDir, inspectRelayCleanupGuard, normalizeUserTags, object, otherWorkspaceLocations, readCatalog, readCursors, readEvents, readGroup, readResource, readUserTagsFile, readWorkspaceFile, RESERVED_GROUP_MEMBER_IDS, resolveIdentity, resolveResourceUserTags, resolveTools, resolveWorkspaceArchived, validateGroup, validateWorkspaceFile, workspacePaths, writeGroup, writeWorkspaceFile, type Catalog, type Cursors, type Document, type Group, type GroupEvent, type GroupMember, type WorkspaceEntry, type WorkspaceFile, type WorkspaceRepo, type WorkspaceSandboxPolicy } from '@hikoo-core/ai-scroll-spec';
 import { DEFAULT_GROUP_RULES, memberDisplayName, memberRef, memberTools, type DeliveryIntent, type IdleWatchNotice, type Message, type MessagePart, type SecretaryAuthor } from './rules.js';
 import { ChatEventLog, ChatEventReader, type ChatWindowInput, type InspectChatEvents } from './chat-events.js';
 import { fallbackConfigSchema, fallbackIdentitiesSchema, idleWatchConfigSchema, initialTaskSchema, memberMemoryModeSchema, sessionRotationConfigSchema,
@@ -103,6 +103,7 @@ export type InactiveGroupSaved = (previous: ProjectGroup, group: ProjectGroup) =
 export function isActiveGroup(project: Pick<Project, 'group' | 'workspaceArchived'>): boolean {
   return !project.workspaceArchived && (project.group.lifecycle ?? 'active') === 'active';
 }
+
 export interface GroupHistory extends Project { events: GroupEvent[] }
 export interface Snapshot extends GroupHistory { cursors: Cursors }
 export const fileSize = (file: string) => stat(file).then(({ size }) => size, (error: NodeJS.ErrnoException) => {
@@ -792,10 +793,7 @@ export class GroupStore {
       }
       throw error;
     }
-    if (loc.workspace.archived !== archived) {
-      await writeWorkspaceFile(loc.root, { ...loc.workspace, archived });
-    }
-    const { groupChanged } = await this.writeGroupArchiveState(loc.root, archived);
+    const { groupChanged } = await this.writeGroupArchiveState(loc.root, loc.workspace, archived);
     if (archived) this.archiveRuntimeHooks?.committed(workspaceId);
     return { synced: true, groupChanged };
   }
@@ -821,31 +819,46 @@ export class GroupStore {
       if (archived) await this.requireWorkspaceArchivable(key, root, options?.hasActiveSessions);
       const workspace = await this.readRegisteredWorkspace(root, key);
       if (archived) await this.beforeArchiveWrite(key);
-      if (workspace.archived !== archived) {
-        await writeWorkspaceFile(root, { ...workspace, archived });
-      }
-      const { hasGroup, groupChanged } = await this.writeGroupArchiveState(root, archived);
+      const { hasGroup, groupChanged, progressChanged } = await this.writeGroupArchiveState(root, workspace, archived);
       if (archived) this.archiveRuntimeHooks?.committed(key);
       if (hasGroup) await this.archiveSyncHandler?.(key, archived);
-      this.changed(key, { groupChanged: true, ...(hasGroup ? { listPrefsChanged: true } : {}) });
+      this.changed(key, { groupChanged: true, ...(hasGroup && { listPrefsChanged: true }), ...(progressChanged && { progressChanged }) });
       return { workspaceId: key, archived, hasGroup, groupChanged };
     });
   }
 
-  private async writeGroupArchiveState(root: string, archived: boolean) {
-    const raw = await readGroup(root).catch(() => undefined);
-    if (!raw) return { hasGroup: false, groupChanged: false };
-    const group = groupDocument(raw, 'stored'), lifecycle = archived ? 'completed' : 'active';
-    const quotaStopped = archived && group.members.some(member => member.fallbackRun?.stopped);
-    if (group.lifecycle === lifecycle && !quotaStopped) return { hasGroup: true, groupChanged: false };
-    if (!archived) {
-      const { progress } = await readProgress(root);
-      if (progress?.status === 'completed') await writeProgressPatch(root, { status: 'in_progress' }, 'user', progress);
+  private async writeGroupArchiveState(root: string, workspace: WorkspaceFile, archived: boolean) {
+    const raw = archived ? await readGroup(root).catch(() => undefined) : await readGroup(root);
+    const group = raw && groupDocument(raw, 'stored');
+    const { progress, error } = group && !archived ? await readProgress(root) : { progress: null };
+    if (error) throw failedPrecondition(error);
+    const progressChanged = progress?.status === 'completed';
+    const lifecycle = archived ? 'completed' : 'active';
+    const quotaStopped = archived && group?.members.some(member => member.fallbackRun?.stopped);
+    const groupChanged = Boolean(group && (group.lifecycle !== lifecycle || quotaStopped));
+    const undo: Array<() => Promise<void>> = [];
+    const saveWorkspace = async () => {
+      if (workspace.archived === archived) return;
+      await writeWorkspaceFile(root, { ...workspace, archived });
+      undo.push(() => writeWorkspaceFile(root, workspace));
+    };
+    try {
+      if (archived) await saveWorkspace();
+      if (raw && group && groupChanged) {
+        const members = quotaStopped ? group.members.map(member => member.fallbackRun?.stopped
+          ? { ...member, fallbackRun: { ...member.fallbackRun, stopped: undefined } } : member) : group.members;
+        await writeGroup(root, { ...group, lifecycle, members });
+        undo.push(() => writeGroup(root, raw));
+      }
+      if (!archived) await saveWorkspace();
+      if (progressChanged) await writeProgressPatch(root, { status: 'in_progress' }, 'user', progress);
+    } catch (error) {
+      const failures: unknown[] = [];
+      for (const rollback of undo.reverse()) await rollback().catch(failure => failures.push(failure));
+      if (failures.length) throw new AggregateError([error, ...failures], 'Could not restore workspace archive state.');
+      throw error;
     }
-    const members = quotaStopped ? group.members.map(member => member.fallbackRun?.stopped
-      ? { ...member, fallbackRun: { ...member.fallbackRun, stopped: undefined } } : member) : group.members;
-    await writeGroup(root, { ...group, lifecycle, members });
-    return { hasGroup: true, groupChanged: true };
+    return { hasGroup: Boolean(group), groupChanged, progressChanged };
   }
   isDeleting(workspaceId: string): boolean { return this.deletingGroups.has(workspaceId); }
   isArchiving(workspaceId: string): boolean { return this.archivingWorkspaces.has(workspaceId); }
@@ -866,7 +879,7 @@ export class GroupStore {
   }
 
   async delete(workspaceId: string, stopMembers: (memberIds: string[]) => Promise<void>,
-    stopServices: (group: ProjectGroup) => Promise<void>) {
+    beforeUnlink: (group: ProjectGroup) => Promise<void>, afterUnlink?: () => Promise<void>) {
     this.requireGroupAvailable(workspaceId);
     this.deletingGroups.add(workspaceId);
     try {
@@ -875,12 +888,13 @@ export class GroupStore {
       await stopMembers(group.members.map(member => member.id));
       return await this.queue.run(workspaceId, async () => {
         const { group, root } = await this.project(workspaceId);
-        await stopServices(group);
+        await beforeUnlink(group);
         await unlink(workspacePaths(root).group);
         this.invalidateGroupBindings();
         this.eventLogs.delete(workspaceId);
         this.chatReaders.delete(workspaceId);
         await removeOrgChartFile(root).catch(() => undefined);
+        await afterUnlink?.();
         this.changed(workspaceId, { groupChanged: true, secretaryId: group.secretaryId });
         return { workspaceId, removed: true };
       });

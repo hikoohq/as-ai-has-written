@@ -5301,6 +5301,14 @@ const WRITTEN_MESSAGES: MessageBundle = {
   "written.cli.groupNamePh": { "zh-CN": "例如：后端联调终端组", en: "e.g. Backend Dev Terminals" },
   "written.cli.defaultCwdLabel": { "zh-CN": "默认工作目录", en: "Default Directory" },
   "written.cli.cwdPh": { "zh-CN": "输入或选择本地目录路径", en: "Enter or pick a local directory" },
+  "written.cli.cwdRequired": {
+    "zh-CN": "请选择或输入有效的默认工作目录。",
+    en: "Please choose or enter a default working directory.",
+  },
+  "written.cli.identityRequired": {
+    "zh-CN": "请选择该窗格要使用的 AI 身份，或切换为普通终端。",
+    en: "Choose an AI identity for this pane, or switch it to a shell.",
+  },
   "written.cli.pickDir": { "zh-CN": "选择目录", en: "Browse" },
   "written.cli.layoutPresetLabel": { "zh-CN": "初始布局", en: "Initial Layout" },
   "written.cli.presetSingle": { "zh-CN": "单格", en: "Single" },
@@ -5370,13 +5378,32 @@ const WRITTEN_MESSAGES: MessageBundle = {
     en: "Worktree · {branch}",
   },
   "written.cli.worktreeExistingHint": {
-    "zh-CN": "当前已绑定独立 Worktree（分支 {branch}）；取消勾选将改回原目录（不删除磁盘文件）",
-    en: "Using isolated Worktree (branch {branch}); unchecking switches back to the base directory without deleting files",
+    "zh-CN": "当前已绑定独立 Worktree（分支 {branch}）；取消勾选将改回原目录并自动清理干净的旧 Worktree（有未提交改动时会提示确认）",
+    en: "Using isolated Worktree (branch {branch}); unchecking switches back and cleans up a clean Worktree (prompts if dirty)",
   },
   "written.cli.worktreeDetachedHint": {
-    "zh-CN": "取消勾选将解除旧 Worktree 引用（不删除磁盘文件）",
-    en: "Unchecking detaches the old Worktree reference without deleting files on disk",
+    "zh-CN": "取消勾选将解除旧 Worktree 引用并自动清理干净目录（有未提交改动时会提示确认）",
+    en: "Unchecking detaches the old Worktree and cleans it up if clean (prompts if dirty)",
   },
+  "written.cli.dirtyWorktreeTitle": {
+    "zh-CN": "Worktree 存在未提交改动",
+    en: "Worktree has uncommitted changes",
+  },
+  "written.cli.dirtyWorktreeSingleText": {
+    "zh-CN": "Worktree 目录「{path}」存在未提交的本地改动，已暂保留在磁盘。要保留该目录，还是强制删除它？",
+    en: "Worktree “{path}” has uncommitted local changes and was kept on disk. Keep it or force-remove it?",
+  },
+  "written.cli.dirtyWorktreeMultiText": {
+    "zh-CN": "以下 {count} 个 Worktree 目录存在未提交的本地改动，已暂保留在磁盘：{paths}。要保留在磁盘，还是强制删除？",
+    en: "{count} Worktree directories have uncommitted local changes and were kept on disk: {paths}. Keep them or force-remove?",
+  },
+  "written.cli.dirtyWorktreeKeepBtn": { "zh-CN": "保留在磁盘", en: "Keep on Disk" },
+  "written.cli.dirtyWorktreeForceBtn": { "zh-CN": "强制删除 Worktree", en: "Force Remove Worktree" },
+  "written.cli.dirtyWorktreeSwitchText": {
+    "zh-CN": "当前 Worktree 目录「{path}」存在未提交的本地改动，无法直接覆盖切换。要保留原目录并取消切换，还是强制移除后切换到新 Worktree？",
+    en: "Current Worktree “{path}” has uncommitted local changes and cannot be replaced automatically. Keep it on disk or force-remove and switch?",
+  },
+  "written.cli.dirtyWorktreeForceSwitchBtn": { "zh-CN": "强制移除并切换", en: "Force Remove & Switch" },
   "written.cli.worktreeRepoHint": {
     "zh-CN": "检测到 Git 仓库：{repo}（当前分支 {branch}）",
     en: "Git repo detected: {repo} (branch {branch})",

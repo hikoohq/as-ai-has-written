@@ -1178,6 +1178,14 @@ export function App() {
     const next = await refreshCatalog({ includeQuota: Boolean(options?.includeQuota) });
     if (!next && options?.throwOnError) throw new Error("catalog_refresh_failed");
   }, [refreshCatalog]);
+  const refreshCatalogWithResult = useCallback(
+    async (options?: { throwOnError?: boolean; includeQuota?: boolean }): Promise<CatalogResponse | null> => {
+      const next = await refreshCatalog({ includeQuota: Boolean(options?.includeQuota) });
+      if (!next && options?.throwOnError) throw new Error("catalog_refresh_failed");
+      return next;
+    },
+    [refreshCatalog],
+  );
 
   const scheduleCatalogRefresh = useCallback(() => {
     if (!viewVisibleRef.current) {
@@ -2208,7 +2216,7 @@ export function App() {
                     sectionEpoch={sectionEpoch}
                     onNavigateSection={navigateSection}
                     onHandoffToGroup={handoffTaskToExistingGroup}
-                    onRefreshCatalog={refreshCatalogVoid}
+                    onRefreshCatalog={refreshCatalogWithResult}
                     onStatus={setStatus}
                   />
                 </SectionHost>

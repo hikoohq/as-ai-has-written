@@ -343,7 +343,7 @@ function CollapsibleSection({
       onDrop={sortable?.onDrop}
     >
       <div className="wsl-section-head">
-        <div className="wsl-section-main">
+        <div className="wsl-section-main" data-sortable={sortable ? "true" : undefined}>
           <button
             type="button"
             className="wsl-section-toggle"

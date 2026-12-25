@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { invalidArgument, isValidHikooId, isVortexError } from '@hikoo-core/ai-law-contracts';
 import { readJsonValidated, SerialQueue, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import { LIST_PREFS_SECTION_IDS, PLUGIN_ID, type ListPrefs, type SidebarSortableSectionId } from './contract.js';
+import type { RelayThreadRef } from './relay-types.js';
 import type { GroupStore } from './store.js';
 
 export { LIST_PREFS_SECTION_IDS, type ListPrefs, type SidebarSortableSectionId } from './contract.js';
@@ -54,6 +55,7 @@ export class ListPrefsStore {
     private readonly onGroupArchiveSynced?: (workspaceId: string, archived: boolean) => Promise<void> | void,
     private readonly hasActiveSessions?: (workspaceId: string) => Promise<boolean>,
     private readonly prepareWorkspaceArchive?: (workspaceId: string, stopActive?: boolean) => Promise<void>,
+    private readonly archiveRelays?: (items: Array<RelayThreadRef & { stopActive?: boolean }>, save: () => Promise<ListPrefs>) => Promise<ListPrefs>,
   ) {
     this.file = join(dataDir || join(store.home, 'data', PLUGIN_ID), 'list-prefs.json');
   }
@@ -107,6 +109,13 @@ export class ListPrefsStore {
       if (!isVortexError(error) || (error.code !== 'NOT_FOUND' && error.details?.code !== 'WORKSPACE_NOT_FOUND')) throw error;
     });
     if (location) await this.store.requireWorkspaceArchivable(workspaceId, location.root, this.hasActiveSessions);
+    return location !== undefined;
+  }
+
+  private async prepareArchiveWrites(workspaceIds: readonly string[]) {
+    const found: string[] = [];
+    for (const workspaceId of workspaceIds) if (await this.requireArchivable(workspaceId)) found.push(workspaceId);
+    for (const workspaceId of found) await this.store.beforeArchiveWrite(workspaceId);
   }
 
   private async prepareArchive(workspaceId: string, stopActive?: boolean) {
@@ -126,7 +135,7 @@ export class ListPrefsStore {
       const ready = groups.filter(row => row.lifecycle === 'completed' && pending.includes(row.workspaceId)).map(row => row.workspaceId);
       for (const workspaceId of ready) await this.prepareArchive(workspaceId);
       return this.store.queue.run(async () => {
-        for (const workspaceId of ready) await this.requireArchivable(workspaceId);
+        await this.prepareArchiveWrites(ready);
         const result = await this.fileQueue.run(async () => {
           const prefs = await this.readUnlocked();
           const pinned = new Set(prefs.pinned), archivedKeys = new Set(prefs.archived);
@@ -150,17 +159,25 @@ export class ListPrefsStore {
       throw invalidArgument('A list item cannot be pinned and archived.');
     const archives = items.filter(({ key, archived }) => archived === true && key.startsWith('group:'))
       .map(({ key, stopActive }) => ({ workspaceId: key.slice('group:'.length), stopActive }));
+    const relays = items.filter(({ key, archived }) => archived === true && key.startsWith('relay:'))
+      .map(({ key, stopActive }) => {
+        const [, workspaceId, threadId] = key.split(':');
+        return { workspaceId, threadId, stopActive };
+      });
     return this.store.withArchiving(archives.map(({ workspaceId }) => workspaceId), async () => {
       for (const { workspaceId, stopActive } of archives) if (!stopActive) await this.prepareArchive(workspaceId);
-      for (const { workspaceId, stopActive } of archives) if (stopActive) await this.prepareArchive(workspaceId, true);
-      return this.saveItems(items, archives);
+      const save = async () => {
+        for (const { workspaceId, stopActive } of archives) if (stopActive) await this.prepareArchive(workspaceId, true);
+        return this.saveItems(items, archives);
+      };
+      return relays.length && this.archiveRelays ? this.archiveRelays(relays, save) : save();
     });
   }
 
   private async saveItems(items: z.output<typeof listPrefsSetManyInput>['items'], archives: Array<{ workspaceId: string }>) {
     const synced: Array<{ workspaceId: string; archived: boolean }> = [];
     const saved = await this.store.queue.run(async () => {
-      for (const { workspaceId } of archives) await this.requireArchivable(workspaceId);
+      await this.prepareArchiveWrites(archives.map(({ workspaceId }) => workspaceId));
       const prefs = await this.fileQueue.run(async () => {
         const current = await this.readUnlocked();
         const pinnedKeys = new Set(current.pinned), archivedKeys = new Set(current.archived);

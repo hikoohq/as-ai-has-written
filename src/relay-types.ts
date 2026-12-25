@@ -105,7 +105,7 @@ type RelayEventData =
       syncMode?: RelaySyncMode; syncedDeltaCount?: number; note?: string; anchorSeq?: number }
   | { type: 'subagent-start' | 'subagent-done'; subagentId: string; role: string; identityRef: CoreIdentityRef; displayName: string;
       mode: RelaySubagentMode; repoId?: string; branch?: string; status: RelaySubagentStatus; summary?: string; changedFiles?: string[]; error?: string }
-  | { type: 'error'; message: string; code?: string; identityRef?: CoreIdentityRef; cancelledUserSeq?: number };
+  | { type: 'error'; message: string; code?: string; identityRef?: CoreIdentityRef; anchorSeq?: number; cancelledUserSeq?: number };
 export type RelayEvent = RelayEventData & { seq: number; ts: string };
 export interface RelaySubagentRun {
   id: string;

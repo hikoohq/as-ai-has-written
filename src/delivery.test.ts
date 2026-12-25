@@ -1,12 +1,12 @@
 import { strict as assert } from 'node:assert';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
-import { syncBuiltinESMExports } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import os = require('node:os');
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CORE_QUOTA_CHANGED_EVENT, failedPrecondition, HARNESS_STEER_REASONS, timeoutError, unavailable, type GatewayQuotaSnapshot, type HarnessTurnResult, type QuotaScopeKind, type QuotaSource, type QuotaState } from '@hikoo-core/ai-law-contracts';
-import { readSessionIndex, readWorkspaceFile, resolveSandboxPolicy, workspacePaths, writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent, type WorkspaceSandboxPolicy } from '@hikoo-core/ai-scroll-spec';
+import { readGroup, readSessionIndex, readWorkspaceFile, resolveSandboxPolicy, workspacePaths, writeGroup, writeResource, writeSessionIndex, writeWorkspaceFile, type Document, type GroupEvent, type WorkspaceSandboxPolicy } from '@hikoo-core/ai-scroll-spec';
 import { readJsonFile, writeJsonAtomic } from '@hikoo-core/ai-tide-core';
 import { groupImageScope, uploadImage } from './attachments.js';
 import { BoundaryApprovals, type BoundaryApprovalRecord } from './boundary-approvals.js';
@@ -15,6 +15,7 @@ import type { readMemberContextView } from './context.js';
 import { PLUGIN_ID } from './contract.js';
 import { LiveTurnTracker, type UnreportedTurnNotice } from './live-turns.js';
 import { Members } from './members.js';
+import { asAiHasWrittenPlugin } from './plugin.js';
 import { writeProgressPatch } from './progress.js';
 import { deliveries, pair, route, teamPrompt, USER_QUEUE_CANCELLED, type Message } from './rules.js';
 import { DEFAULT_HANDOFF_TIMEOUT_MS, SessionAutoRotator } from './session-rotation.js';
@@ -276,6 +277,113 @@ test('deleting and recreating a group clears the previous approval and resolves 
   assert.deepEqual(await f.rpc('groups.boundaryApprovals.list', { workspaceId }), { items: [] });
   await assert.rejects(f.rpc('groups.boundaryApprovals.decide', { workspaceId, approvalId, decision: 'approve' }), { code: 'NOT_FOUND' });
 });
+
+for (const completion of ['lifecycle RPC', 'progress RPC', 'member progress', 'legacy completed data'] as const) {
+  test(`group approval expiry closes pending notifications after ${completion}`, async t => {
+    const f = await secretaryFixture(t), workspaceId = 'main';
+    const request = (reason: string) => f.tool<{ approvalId: string }>('lead', 'request_boundary_access', {
+      reason, allowedLocalPorts: [41200],
+    }, groupCaller(workspaceId));
+    const { approvalId } = await request('Preview local output');
+    const input = { workspaceId, approvalId, decision: 'approve' };
+    const dedupKey = `system:BOUNDARY_APPROVAL:${workspaceId}:${approvalId}`;
+    const progress = { title: 'Inspection', status: 'completed' };
+    const list = () => f.rpc<{ items: Array<{ id: string; status: string; decidedAt?: string }> }>('groups.boundaryApprovals.list', { workspaceId });
+    assert.ok(f.called('notifications.upsert').some(row => row.dedupKey === dedupKey));
+    const sandbox = (await readWorkspaceFile(f.root))?.sandbox;
+    if (completion === 'lifecycle RPC') await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'completed' });
+    else if (completion === 'progress RPC') await f.rpc('progress.set', { workspaceId, progress });
+    else if (completion === 'member progress') await f.tool('lead', 'update_progress', progress, groupCaller(workspaceId));
+    else await writeGroup(f.root, { ...(await readGroup(f.root))!, lifecycle: 'completed' });
+
+    const { items: [expired] } = await list();
+    assert.deepEqual([expired.id, expired.status], [approvalId, 'expired']);
+    assert.ok(expired.decidedAt);
+    if (completion === 'legacy completed data') {
+      const file = join(dirname(f.dir), 'plugins', PLUGIN_ID, 'data', 'boundary-approvals', workspaceId + '.json');
+      assert.deepEqual(await readJsonFile(file, []), [expired]);
+    }
+    await assert.rejects(f.rpc('groups.boundaryApprovals.decide', input), { code: 'FAILED_PRECONDITION' });
+    assert.deepEqual((await readWorkspaceFile(f.root))?.sandbox, sandbox);
+    await until(() => f.called('notifications.resolve').some(row => row.dedupKey === dedupKey));
+    await f.reload();
+    assert.equal((await list()).items[0].status, 'expired');
+    assert.equal(f.called('notifications.resolve').filter(row => row.dedupKey === dedupKey).length, 1);
+
+    await f.rpc('groups.setLifecycle', { workspaceId, lifecycle: 'active' });
+    const fresh = await request('A new request after reopening');
+    await assert.rejects(f.rpc('groups.boundaryApprovals.decide', input), { code: 'FAILED_PRECONDITION' });
+    assert.equal((await list()).items.find(item => item.id === fresh.approvalId)?.status, 'pending');
+  });
+}
+
+for (const method of ['listPrefs.set', 'workspaces.setArchived'] as const) {
+  test(`archiving through ${method} expires approvals before reopening without a prior list read`, async t => {
+    const { Notifications } = await import(new URL(
+      '../../../vortex-of-ai/packages/ai-throne-runtime/dist/notifications.js', import.meta.url).href);
+    let notificationCount = 0;
+    const plugin: typeof asAiHasWrittenPlugin = {
+      ...asAiHasWrittenPlugin,
+      activate(context) {
+        const methods = new Notifications(join(context.dataDir, 'notifications.json'), async () => [],
+          (snapshot: { items: unknown[] }) => { notificationCount = snapshot.items.length; }).methods();
+        const call = context.host.callCapability.bind(context.host);
+        const host = { ...context.host, callCapability: capabilityStub(async (name, params, capability, pluginId) => {
+          if (name === 'sessions.activeInWorkspace') return [];
+          const result = await call(capability, name, params, { pluginId });
+          return name === 'notifications.upsert' || name === 'notifications.resolve' ? methods[name](params) : result;
+        }) };
+        return asAiHasWrittenPlugin.activate({ ...context, host });
+      },
+    };
+    const f = await secretaryFixture(t, {}, undefined, plugin), workspaceId = 'main';
+    const archive = (archived: boolean) => f.rpc(method, method === 'listPrefs.set' ? { key: 'group:main', archived } : { workspaceId, archived });
+    const request = () => f.tool<{ approvalId: string }>('lead', 'request_boundary_access', {
+      reason: 'Preview local output', allowedLocalPorts: [41200],
+    }, groupCaller(workspaceId));
+    const { approvalId } = await request();
+    const dedupKey = `system:BOUNDARY_APPROVAL:${workspaceId}:${approvalId}`;
+    assert.equal(f.called('notifications.upsert').filter(row => row.dedupKey === dedupKey).length, 1);
+    assert.equal(notificationCount, 1);
+    await archive(true);
+    assert.equal((await readGroup(f.root))?.lifecycle, 'completed');
+    assert.equal(f.called('notifications.resolve').filter(row => row.dedupKey === dedupKey).length, 1);
+    assert.equal(notificationCount, 0);
+    await archive(false);
+    assert.equal((await readGroup(f.root))?.lifecycle, 'active');
+    assert.equal(notificationCount, 0);
+    const { items } = await f.rpc<{ items: Array<{ id: string; status: string; decidedAt?: string }> }>('groups.boundaryApprovals.list', { workspaceId });
+    assert.deepEqual(items.map(({ id, status }) => [id, status]), [[approvalId, 'expired']]);
+    assert.ok(items[0].decidedAt);
+    const file = join(dirname(f.dir), 'plugins', PLUGIN_ID, 'data', 'boundary-approvals', workspaceId + '.json');
+    assert.deepEqual(items, JSON.parse(await readFile(file, 'utf8')));
+    await assert.rejects(f.rpc('groups.boundaryApprovals.decide', { workspaceId, approvalId, decision: 'approve' }),
+      { code: 'FAILED_PRECONDITION' });
+
+    const next = await request();
+    const fs = createRequire(import.meta.url)('node:fs/promises') as typeof import('node:fs/promises');
+    const rename = fs.rename;
+    let failApprovalWrite = true;
+    const probe = t.mock.method(fs, 'rename', async (...args: Parameters<typeof rename>) => {
+      if (failApprovalWrite && args[1] === file) throw new Error('Approval write rejected by fixture.');
+      await rename(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { probe.mock.restore(); syncBuiltinESMExports(); });
+    await assert.rejects(archive(true), /Approval write rejected by fixture/);
+    assert.equal((await readWorkspaceFile(f.root))?.archived, false);
+    assert.equal((await readGroup(f.root))?.lifecycle, 'active');
+    const prefs = await readJsonFile(join(dirname(dirname(f.dir)), 'list-prefs.json'), { archived: [] as string[] });
+    assert.ok(!prefs.archived.includes('group:' + workspaceId));
+    assert.equal(notificationCount, 1);
+    const stored = JSON.parse(await readFile(file, 'utf8')) as Array<{ id: string; status: string }>;
+    assert.equal(stored.find(item => item.id === next.approvalId)?.status, 'pending');
+    failApprovalWrite = false;
+    await archive(true);
+    assert.equal((await readGroup(f.root))?.lifecycle, 'completed');
+    assert.equal(notificationCount, 0);
+  });
+}
 
 test('read-only members can list their worktrees and cannot create or remove them', async t => {
   const f = await groupFixture(t, { ...group, members: group.members.map(member => member.id === 'worker'

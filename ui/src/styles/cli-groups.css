@@ -705,6 +705,17 @@
   padding-top: 4px;
 }
 
+.paper-drawer-foot .clig-dialog-actions {
+  padding-top: 0;
+  width: 100%;
+}
+
+.clig-pane-draft-error {
+  margin: 4px 0 0;
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-danger);
+}
+
 /* AI Pane Harness Badge & Read-only Quick-Look Popover */
 .clig-pane-harness-btn {
   appearance: none;

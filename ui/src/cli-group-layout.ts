@@ -643,13 +643,16 @@ export function reconcileCliPaneEdit(
 
   const prevEffectiveCwd = normalizeCwdKey(existing?.worktreePath || existing?.cwd);
   const nextEffectiveCwd = normalizeCwdKey(worktreePath || nextCwd);
+  const prevBranch = existing?.worktreePath ? (existing.worktreeBranch?.trim() ?? "") : "";
+  const nextBranch = worktreePath ? (worktreeBranch?.trim() ?? "") : "";
   const prevIdentityKey = encodeSecretaryIdentityKey(existing?.identityRef);
   const nextIdentityKey = patch.kind === "tui" ? encodeSecretaryIdentityKey(patch.identityRef) : "";
   const resumeInvalidated =
     patch.kind !== "tui" ||
     existing?.kind !== patch.kind ||
     prevIdentityKey !== nextIdentityKey ||
-    prevEffectiveCwd !== nextEffectiveCwd;
+    prevEffectiveCwd !== nextEffectiveCwd ||
+    prevBranch !== nextBranch;
 
   const out: CliGroupPane = {
     id: patch.id,
@@ -893,8 +896,8 @@ export function createCliGroupOperationCoordinator(): CliGroupOperationCoordinat
  * Title-only edits return `false` so running processes are never killed or restarted.
  */
 export function didCliPaneRuntimeConfigChange(
-  existing: Pick<CliGroupPane, "kind" | "identityRef" | "cwd" | "worktreePath" | "workspaceIsolation"> | undefined,
-  next: Pick<CliGroupPane, "kind" | "identityRef" | "cwd" | "worktreePath" | "workspaceIsolation">,
+  existing: Pick<CliGroupPane, "kind" | "identityRef" | "cwd" | "worktreePath" | "worktreeBranch" | "workspaceIsolation"> | undefined,
+  next: Pick<CliGroupPane, "kind" | "identityRef" | "cwd" | "worktreePath" | "worktreeBranch" | "workspaceIsolation">,
 ): boolean {
   if (!existing) return false;
   if (existing.kind !== next.kind) return true;
@@ -904,6 +907,9 @@ export function didCliPaneRuntimeConfigChange(
   const prevEffectiveCwd = normalizeCwdKey(existing.worktreePath || existing.cwd);
   const nextEffectiveCwd = normalizeCwdKey(next.worktreePath || next.cwd);
   if (prevEffectiveCwd !== nextEffectiveCwd) return true;
+  const prevBranch = existing.worktreePath ? (existing.worktreeBranch?.trim() ?? "") : "";
+  const nextBranch = next.worktreePath ? (next.worktreeBranch?.trim() ?? "") : "";
+  if (prevBranch !== nextBranch) return true;
   return Boolean(existing.workspaceIsolation) !== Boolean(next.workspaceIsolation);
 }
 

@@ -339,7 +339,11 @@ export class GroupStore {
   };
   private readonly emitChanged?: (payload: Record<string, unknown>) => void;
   private archiveSyncHandler?: (workspaceId: string, archived: boolean) => Promise<void>;
-  private archiveRuntimeHooks?: { committed: (workspaceId: string) => void; released: (workspaces: readonly string[]) => void };
+  private archiveRuntimeHooks?: {
+    beforeArchiveWrite: (workspaceId: string) => Promise<void>;
+    committed: (workspaceId: string) => void;
+    released: (workspaces: readonly string[]) => void;
+  };
   constructor(readonly home: string, readonly host: PluginHostBridge, queue?: QueueLike, emitChanged?: (payload: Record<string, unknown>) => void) {
     this.queue = queue ?? createStoreQueue();
     this.emitChanged = emitChanged;
@@ -349,6 +353,10 @@ export class GroupStore {
   }
   setArchiveRuntimeHooks(hooks: NonNullable<GroupStore['archiveRuntimeHooks']>) {
     this.archiveRuntimeHooks = hooks;
+  }
+  /** The archive writer holds the store queue here. */
+  beforeArchiveWrite(workspaceId: string) {
+    return this.archiveRuntimeHooks?.beforeArchiveWrite(workspaceId);
   }
   async location(workspaceId: unknown) {
     const entry = await readResource(this.home, 'workspace', id(workspaceId)).catch(workspaceLookupError) as WorkspaceEntry;
@@ -812,6 +820,7 @@ export class GroupStore {
       if (options?.standaloneOnly && await readGroup(root)) throw workspaceBoundToGroup(key);
       if (archived) await this.requireWorkspaceArchivable(key, root, options?.hasActiveSessions);
       const workspace = await this.readRegisteredWorkspace(root, key);
+      if (archived) await this.beforeArchiveWrite(key);
       if (workspace.archived !== archived) {
         await writeWorkspaceFile(root, { ...workspace, archived });
       }

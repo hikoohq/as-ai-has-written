@@ -138,7 +138,7 @@ export interface GroupEditorFormProps {
   onDirtyChange?: (dirty: boolean) => void;
   onPreviewChange?: (preview: GroupDraftPreview) => void;
   onOpenWorkspace?: (workspaceId: string) => void;
-  onRefreshCatalog?: () => Promise<void> | void;
+  onRefreshCatalog?: () => Promise<unknown> | void;
   onSubmitCreate: (payload: Record<string, unknown>) => Promise<string>;
   onSubmitUpdate: (workspaceId: string, group: Group, orgChart?: GroupOrgChartUpdateInput) => Promise<GroupUpdateResult | void>;
   onStatus?: (text: string, error?: boolean) => void;

@@ -7,6 +7,7 @@ import { readCatalog, resolveSandboxPolicy, resolveWorkspaceExtraWritePaths } fr
 import { hikooIdSchema, nonEmptyStringSchema, readJsonFile, writeJsonAtomic, z } from '@hikoo-core/ai-tide-core';
 import type { GroupToolInput } from './contract.js';
 import type { DeliveryQueue } from './delivery.js';
+import { readProgress } from './progress.js';
 import { deliveries, memberDisplayName, pair, resolveMemberIdentityName, type Message } from './rules.js';
 import { id, isActiveGroup, type GroupStore, type Project, type ProjectGroupMember } from './store.js';
 
@@ -40,7 +41,7 @@ export interface BoundaryApprovalRecord {
   requestedBy: { memberId: string; memberName: string };
   reason: string;
   grants: BoundaryApprovalGrants;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'expired';
   createdAt: string;
   decidedAt?: string;
   assignedSecretary?: BoundaryApprovalAssignee;
@@ -110,8 +111,16 @@ export class BoundaryApprovals {
     return readJsonFile<StoredApproval[]>(this.file(workspaceId), []);
   }
 
+  private async completed(project?: Project) {
+    return project !== undefined && (project.group.lifecycle === 'completed' ||
+      (await readProgress(project.root)).progress?.status === 'completed');
+  }
+
   async list(workspaceId: string) {
-    return { items: (await this.read(workspaceId)).map(publicRecord) };
+    const items = await this.read(workspaceId);
+    if (!items.some(item => item.status === 'pending') || !await this.completed(await this.store.workspaceGroup(workspaceId)))
+      return { items: items.map(publicRecord) };
+    return { items: (await this.closePending(workspaceId)).map(publicRecord) };
   }
 
   async requireRecord(workspaceId: string, approvalId: string) {
@@ -121,8 +130,32 @@ export class BoundaryApprovals {
     return record;
   }
 
+  private async expirePending(workspaceId: string, items: StoredApproval[]) {
+    const pending = items.filter(item => item.status === 'pending');
+    if (!pending.length) return;
+    const decidedAt = new Date().toISOString();
+    for (const item of pending) {
+      item.status = 'expired';
+      item.decidedAt = decidedAt;
+    }
+    await this.save(workspaceId, items);
+    this.store.changed(workspaceId, { groupChanged: true });
+    await Promise.all(pending.map(item => this.notify('notifications.resolve', { dedupKey: notificationKey(item) })));
+  }
+
+  closePending(workspaceId: string, { archiving = false } = {}) {
+    const close = async () => {
+      const items = await this.read(workspaceId);
+      if (items.some(item => item.status === 'pending') && (archiving || await this.completed(await this.store.workspaceGroup(workspaceId))))
+        await this.expirePending(workspaceId, items);
+      return items;
+    };
+    // The archive writer already owns the store queue and is about to persist completion.
+    return archiving ? close() : this.store.queue.run(workspaceId, close);
+  }
+
   async discardWorkspace(workspaceId: string) {
-    const { items } = await this.list(workspaceId);
+    const items = await this.read(workspaceId);
     if (!items.length) return;
     await this.save(workspaceId, []);
     await Promise.all(items.filter(item => item.status === 'pending').map(item =>
@@ -133,6 +166,7 @@ export class BoundaryApprovals {
     GroupToolInput<'request_boundary_access'>) {
     const { workspaceId, group } = project;
     this.store.requireGroupAvailable(workspaceId);
+    if (await this.completed(project)) throw failedPrecondition('项目组已结项，权限申请已关闭。');
     const member = group.members.find(row => row.id === memberId)!;
     const targetId = seatPermission?.memberId ?? memberId;
     if (seatPermission && targetId !== memberId && memberId !== group.leadMemberId)
@@ -234,6 +268,11 @@ export class BoundaryApprovals {
       if (!record) throw notFound('未找到权限申请。');
       const snapshot = await this.store.snapshot(workspaceId);
       await authorize?.(record, snapshot);
+      if (record.status === 'expired') throw failedPrecondition('项目组权限申请已关闭。');
+      if (record.status === 'pending' && await this.completed(snapshot)) {
+        await this.expirePending(workspaceId, items);
+        throw failedPrecondition('项目组权限申请已关闭。');
+      }
       let refreshing: Promise<void> | undefined;
       const applied = record.status === 'pending';
       if (applied) {

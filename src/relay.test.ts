@@ -424,6 +424,155 @@ test('relay promotes the selected queued turn and later syncs the skipped lower 
   assert.equal((await f.get()).meta.participantSessions['identity:third'].unsyncedUserSeqs, undefined);
 });
 
+test('TUI takeover waits for the headless close, preserves the prior native session and drains queued turns', async t => {
+  const f = await relayFixture(t);
+  await f.turn('establish native session');
+  const prior = (await f.get()).meta.participantSessions['identity:first'];
+  const closing = deferred<void>(), release = deferred<void>(), late = deferred<object>();
+  const order: string[] = [];
+  const held = [...f.live][0];
+  f.intercept((method, p) => {
+    if (method === 'harness.send' && p.text === 'interrupt me') return late.promise;
+    if (method === 'harness.closeSession' && p.sessionId === held) {
+      closing.resolve();
+      return release.promise.then(() => {
+        f.live.delete(held);
+        order.push('headless closed');
+      });
+    }
+    if (method === 'sessions.openTui') {
+      if (f.live.has(held)) throw busy('Native session is still held.');
+      order.push('TUI opened');
+      assert.equal(p.recordId, prior.recordId);
+    }
+  });
+  const interrupted = await f.send('interrupt me');
+  await until(() => f.sent() === 'interrupt me');
+  const queued = await f.send('queued while headless was busy');
+  assert.equal(queued.queued, true);
+  const entering = f.rpc('relay.enterTui', { ...f.key, interruptIfRunning: true });
+  void entering.catch(() => undefined);
+  try {
+    await closing.promise;
+    assert.equal((await f.get()).tui?.state, 'entering-tui');
+    assert.deepEqual(order, []);
+  } finally {
+    release.resolve();
+    late.resolve({ accepted: true, complete: true, text: 'late interrupted reply' });
+  }
+  assert.deepEqual(await entering, { terminalId: 'relay-pty', mode: 'resume' });
+  assert.deepEqual(order, ['headless closed', 'TUI opened']);
+  const inTui = await f.get();
+  assert.deepEqual(inTui.meta.participantSessions['identity:first'], { ...prior,
+    unsyncedUserSeqs: [interrupted.userEvent!.seq, queued.userEvent!.seq] });
+  assert.equal(inTui.events.some(row => row.type === 'assistant' && row.text === 'late interrupted reply'), false);
+  await f.rpc('relay.exitTui', f.key);
+  await until(() => f.sent().includes('queued while headless was busy'));
+  assert.equal((await f.idle()).meta.queuedUserSeqs, undefined);
+});
+
+test('idle resume-only TUI launches directly with the relay isolation policy', async t => {
+  const f = await relayFixture(t);
+  await f.turn('native history');
+  await f.rpc('relay.updatePolicy', { ...f.key, workspaceIsolation: true });
+  assert.equal(f.live.size, 0);
+  const resumeCalls = f.called('sessions.resume').length;
+  await f.rpc('relay.enterTui', f.key);
+  assert.equal(f.called('sessions.resume').length, resumeCalls);
+  const params = f.called('sessions.openTui').at(-1)!;
+  assert.deepEqual(params.sandbox, { scope: 'workspace', workspaceId: f.key.workspaceId });
+  assert.equal('workspaceIsolation' in params, false);
+  await f.rpc('relay.exitTui', f.key);
+});
+
+test('relay isolation modes reach the planner through the real TerminalService RPC', async t => {
+  const f = await relayFixture(t);
+  const { TerminalService } = await import(new URL(
+    '../../../vortex-of-ai/packages/ai-throne-runtime/dist/terminal-service.js', import.meta.url).href);
+  const planned: Document[] = [];
+  const terminalId = 'terminal-service-fixture';
+  const pty = {
+    supported: true,
+    info: () => undefined,
+    open: async () => ({ terminalId }),
+    kill: async () => undefined,
+    disposeAll: async () => undefined,
+  };
+  const service = new TerminalService({
+    pty, shellOnline: () => true, publish() {},
+    chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
+  }, {
+    async plan(params: Document, _caller: RpcCallContext, mode: string) {
+      assert.equal(mode, 'resume');
+      planned.push(params);
+      return { targetId: 'first-cli', recordId: params.recordId, options: { action: 'resume', cwd: f.root, entryPath: process.execPath } };
+    },
+  }, f.root, () => ({
+    targetId: 'first-cli', capabilities: { openTui: true, tuiResume: true },
+    prepareTuiLaunch: async () => ({ args: [], env: {}, mode: 'resume' }),
+  }), () => false);
+  t.after(() => service.dispose());
+  const methods = service.methods(), caller = { callerKind: 'plugin', callerId: PLUGIN_ID };
+  f.intercept((method, params) => {
+    if (method === 'sessions.openTui' || method === 'terminal.kill') return methods[method](params, caller);
+  });
+  await f.turn('native history');
+  const recordId = (await f.get()).meta.participantSessions['identity:first'].recordId;
+  for (const workspaceIsolation of [undefined, true, false]) {
+    if (workspaceIsolation !== undefined) await f.rpc('relay.updatePolicy', { ...f.key, workspaceIsolation });
+    const resumed = f.called('sessions.resume').length;
+    assert.deepEqual(await f.rpc('relay.enterTui', f.key), { terminalId, mode: 'resume' });
+    assert.equal(f.called('sessions.resume').length, resumed);
+    assert.deepEqual(planned.at(-1), { recordId, permissionMode: 'full-access',
+      ...(workspaceIsolation === true ? { sandbox: { scope: 'workspace', workspaceId: f.key.workspaceId } } :
+        workspaceIsolation === false ? { sandbox: { scope: 'none' } } : {}) });
+    await f.rpc('relay.exitTui', f.key);
+  }
+});
+
+test('relay sidebar archive protects active and queued turns until confirmed and closes an attached TUI', async t => {
+  const f = await relayFixture(t);
+  const key = 'relay:' + f.key.workspaceId + ':' + f.key.threadId;
+  const archive = (stopActive?: boolean) => f.rpc('listPrefs.set', { key, archived: true, stopActive });
+  const restore = () => f.rpc('listPrefs.set', { key, archived: false });
+  const active = deferred<object>();
+  f.intercept((method, p) => method === 'harness.send' && p.text === 'active' ? active.promise : undefined);
+  await f.send('active');
+  await until(() => f.sent() === 'active');
+  const queued = await f.send('will be cancelled');
+  await assert.rejects(archive(), { code: 'FAILED_PRECONDITION', details: { code: 'RELAY_ACTIVE' } });
+  const closing = deferred<void>(), release = deferred<void>();
+  f.intercept((method, p) => {
+    if (method === 'harness.closeSession') {
+      closing.resolve();
+      return release.promise.then(() => f.live.delete(String(p.sessionId)));
+    }
+  });
+  const saving = archive(true);
+  try {
+    await closing.promise;
+    await assert.rejects(f.send('during archive'), { code: 'FAILED_PRECONDITION' });
+  } finally {
+    release.resolve();
+    active.resolve({ accepted: true, complete: true, text: 'late reply' });
+  }
+  await saving;
+  const stopped = await f.get();
+  assert.equal(stopped.meta.status, 'idle');
+  assert.equal(f.live.size, 0);
+  assert.ok(stopped.events.some(row => row.type === 'error' && row.cancelledUserSeq === queued.userEvent!.seq));
+  await assert.rejects(f.send('after archive'), { code: 'FAILED_PRECONDITION' });
+  f.intercept();
+  await restore();
+  await f.turn('start after restore');
+  await f.rpc('relay.enterTui', f.key);
+  await assert.rejects(archive(), { details: { code: 'RELAY_ACTIVE' } });
+  const before = f.called('sessions.resume').length;
+  await archive(true);
+  assert.equal(f.called('terminal.kill').at(-1)?.terminalId, 'relay-pty');
+  assert.equal(f.called('sessions.resume').length, before);
+});
+
 test('confirmed archive closes the active relay before stopping services and keeps the ledger readable', async t => {
   const f = await relayFixture(t), started = deferred<Document>(), finish = deferred<Document>();
   t.after(() => finish.resolve({ accepted: false, complete: true }));

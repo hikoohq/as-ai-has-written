@@ -1238,6 +1238,10 @@ export interface QueuedDeliveryItem {
   canInterrupt: boolean;
 }
 
+export interface CliGroupCleanupWorktreeResult {
+  cleaned: boolean;
+  dirty: boolean;
+}
 export interface ChatListResponse {
   group: Group;
   events: GroupEvent[];
